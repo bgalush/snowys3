@@ -11,6 +11,7 @@ import (
 	"time"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/bootstrap"
 )
@@ -54,7 +55,13 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	mux.HandleFunc("/snowy/readyz", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/snowy/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := db.SelectOne[int](app.Context(r.Context()), "select 1"); err != nil {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("unavailable\n"))
+			return
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
