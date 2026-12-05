@@ -82,4 +82,11 @@ Because SnowyS3 embeds `*laravel.App` inside a dual-mode CLI/daemon rather than 
    - `go.laravel.com/db` has no `db.ErrNotFound` sentinel variable; always check `db.IsNotFound(err)`.
 
 8. **Pure-Go static builds (`CGO_ENABLED=0`):**
-   - Always maintain `CGO_ENABLED=0` compatibility (`go.laravel.com/db/sqlite` uses pure-Go `modernc.org/sqlite` with WAL, `busy_timeout(5000)`, `foreign_keys(1)`, and `_txlock=immediate` enabled automatically).
+   - Always maintain `CGO_ENABLED=0` compatibility (`go.laravel.com/db/sqlite` uses pure-Go `modernc.org/sqlite` with WAL, `busy_timeout(5000)`, `foreign_keys(1)`, and `_txlock=immediate` enabled automatically), and keep the repository free of Node.js build dependencies (`site/` uses Hugo + Hextra deployed to GitHub Pages, never embedded into `snowy`).
+
+## Testing, PR & Release Conventions
+
+- **Never hide tests behind `//go:build` tags:** `mise exec -- go test -race ./...` must run unit tests, `rapid` stateful storage property tests, `laraveltest` Control-Plane tests (`tests/feature/`), `aws-sdk-go-v2` black-box S3 integration tests (`tests/integration/`), `testscript` CLI binary tests (`tests/cli/`), and deterministic fuzz seed corpora.
+- **Isolate CLI tests:** Never run `snowy` commands that write profiles against the host user's real home directory; always isolate `HOME` and `XDG_CONFIG_HOME` to `t.TempDir()` (or `testscript`'s sandbox).
+- **Fuzz untrusted parsers:** Maintain native `FuzzXxx(f *testing.F)` targets for `SafePath`, SigV4 headers/queries, `Range` headers, name/source validators, and S3 XML / POST policy decoders.
+- **Conventional PRs & Release Please:** PR titles must follow Conventional Commits (`feat(scope): ...`, `fix(scope): ...`, etc.) for squash-merging into `main`, and behavioral PRs must sync `openspec/specs/` in the same PR. Never manually push release tags or hand-roll `CHANGELOG.md` bumps—Google `release-please` manages Release PRs, `CHANGELOG.md`, and GoReleaser triggers automatically.
