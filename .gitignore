@@ -1,6 +1,8 @@
-# Binaries for programs and plugins
+# Binaries and release outputs
 /snowy
 /target/
+/dist/
+/completions/
 *.exe
 *.exe~
 *.dll

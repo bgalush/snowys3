@@ -1,0 +1,13 @@
+FROM gcr.io/distroless/static-debian12:nonroot
+
+ARG TARGETPLATFORM
+COPY ${TARGETPLATFORM}/snowy /usr/local/bin/snowy
+
+ENV SNOWY_SERVER_LISTEN=":9000"
+ENV SNOWY_SERVER_DATA_DIR="/data"
+
+EXPOSE 9000
+USER nonroot:nonroot
+
+ENTRYPOINT ["/usr/local/bin/snowy"]
+CMD ["serve"]

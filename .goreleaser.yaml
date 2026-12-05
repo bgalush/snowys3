@@ -1,0 +1,111 @@
+version: 2
+
+before:
+  hooks:
+    - sh packaging/generate-completions.sh
+
+builds:
+  - id: snowy
+    binary: snowy
+    main: ./cmd/snowy
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      - goos: windows
+        goarch: arm64
+    ldflags:
+      - -s -w
+      - -X github.com/bgalush/snowys3/internal/build.Version={{.Version}}
+      - -X github.com/bgalush/snowys3/internal/build.Commit={{.Commit}}
+      - -X github.com/bgalush/snowys3/internal/build.Date={{.Date}}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "snowy_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - CHANGELOG*
+      - completions/*
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+release:
+  mode: keep-existing
+
+nfpms:
+  - id: packages
+    package_name: snowy
+    file_name_template: "{{ .ConventionalFileName }}"
+    homepage: https://github.com/bgalush/snowys3
+    maintainer: "Ben Galush <ben@galu.one>"
+    description: "Single-node S3-compatible object storage server backed by SQLite"
+    license: Apache-2.0
+    formats:
+      - deb
+      - rpm
+      - apk
+      - archlinux
+    bindir: /usr/bin
+    contents:
+      - src: packaging/snowy.service
+        dst: /etc/systemd/system/snowy.service
+        type: config
+      - src: packaging/snowy.env
+        dst: /etc/snowy/snowy.env
+        type: config|noreplace
+      - src: completions/snowy.bash
+        dst: /usr/share/bash-completion/completions/snowy
+        file_info:
+          mode: 0644
+      - src: completions/_snowy
+        dst: /usr/share/zsh/vendor-completions/_snowy
+        file_info:
+          mode: 0644
+      - src: completions/snowy.fish
+        dst: /usr/share/fish/vendor_completions.d/snowy.fish
+        file_info:
+          mode: 0644
+    scripts:
+      postinstall: packaging/postinstall.sh
+      postremove: packaging/postremove.sh
+
+dockers_v2:
+  - id: snowys3
+    ids:
+      - snowy
+    dockerfile: Dockerfile.goreleaser
+    images:
+      - "ghcr.io/bgalush/snowys3"
+    tags:
+      - "{{ .Version }}"
+      - "v{{ .Major }}.{{ .Minor }}"
+      - "v{{ .Major }}"
+      - latest
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    labels:
+      "org.opencontainers.image.title": "snowys3"
+      "org.opencontainers.image.description": "Single-node S3-compatible object storage server backed by SQLite"
+      "org.opencontainers.image.url": "https://github.com/bgalush/snowys3"
+      "org.opencontainers.image.source": "https://github.com/bgalush/snowys3"
+      "org.opencontainers.image.licenses": "Apache-2.0"
+      "org.opencontainers.image.version": "{{ .Version }}"
+      "org.opencontainers.image.revision": "{{ .FullCommit }}"
+      "org.opencontainers.image.created": "{{ .Date }}"

@@ -1,0 +1,32 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Scheduled Go Fuzzing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run fuzz targets
+        run: |
+          packages=$(go list ./...)
+          for pkg in $packages; do
+            targets=$(go test -list='^Fuzz' "$pkg" | grep '^Fuzz' || true)
+            for target in $targets; do
+              echo "Fuzzing $pkg $target..."
+              go test "$pkg" -run="^$" -fuzz="^${target}$" -fuzztime=30s
+            done
+          done

@@ -1,0 +1,31 @@
+[Unit]
+Description=SnowyS3 Object Storage Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/snowy serve
+Restart=on-failure
+RestartSec=5
+User=snowy
+Group=snowy
+
+StateDirectory=snowy
+ConfigurationDirectory=snowy
+Environment=SNOWY_SERVER_DATA_DIR=/var/lib/snowy
+Environment=SNOWY_SERVER_LISTEN=:9000
+EnvironmentFile=-/etc/snowy/snowy.env
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/snowy
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
