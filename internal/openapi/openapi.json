@@ -1,0 +1,63 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "SnowyS3 Control Plane API",
+    "version": "0.1.0",
+    "description": "REST Control Plane for SnowyS3 single-node S3-compatible object storage.",
+    "license": {
+      "name": "Apache-2.0",
+      "url": "https://www.apache.org/licenses/LICENSE-2.0"
+    }
+  },
+  "paths": {
+    "/snowy/healthz": {
+      "get": {
+        "operationId": "getHealthz",
+        "summary": "Liveness probe",
+        "responses": {
+          "200": {
+            "description": "Process is alive"
+          }
+        }
+      }
+    },
+    "/snowy/readyz": {
+      "get": {
+        "operationId": "getReadyz",
+        "summary": "Readiness probe (verifies SQLite responsiveness)",
+        "responses": {
+          "200": {
+            "description": "Server and SQLite are ready"
+          },
+          "503": {
+            "description": "Database is unreachable"
+          }
+        }
+      }
+    },
+    "/snowy/api/status": {
+      "get": {
+        "operationId": "getStatus",
+        "summary": "Server status and version metadata",
+        "responses": {
+          "200": {
+            "description": "Current server status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["status", "version", "laravel_version"],
+                  "properties": {
+                    "status": { "type": "string" },
+                    "version": { "type": "string" },
+                    "laravel_version": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

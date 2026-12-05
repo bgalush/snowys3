@@ -30,3 +30,8 @@ go.work.sum
 *.sqlite-shm
 *.sqlite-wal
 /data/
+
+# Hugo documentation build output
+/site/public/
+/site/resources/
+/site/.hugo_build.lock
