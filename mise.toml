@@ -1,3 +1,40 @@
 [tools]
 go = "1.27"
-"npm:@fission-ai/openspec" = "latest"
+
+[tasks.build]
+description = "Build static snowy binary into target/snowy"
+env = { CGO_ENABLED = "0" }
+run = "go build -o target/snowy ./cmd/snowy"
+
+[tasks.dev]
+description = "Run snowy server in ephemeral --dev mode"
+env = { CGO_ENABLED = "0" }
+run = "go run ./cmd/snowy serve --dev"
+
+[tasks.test]
+description = "Run all Go tests with race detector"
+run = "go test -race ./..."
+
+[tasks.fmt]
+description = "Format Go source files"
+run = "gofmt -w ."
+
+[tasks."fmt:check"]
+description = "Verify Go source files are formatted"
+run = 'unformatted=$(gofmt -l .); if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi'
+
+[tasks.vet]
+description = "Run go vet static analysis"
+run = "go vet ./..."
+
+[tasks."spec:validate"]
+description = "Validate all OpenSpec specifications and changes in strict mode"
+run = "openspec validate --all --strict"
+
+[tasks.check]
+description = "Run all formatting, static analysis, spec, test, and build checks"
+depends = ["fmt:check", "vet", "spec:validate", "test", "build"]
+
+[tasks.clean]
+description = "Remove build artifacts"
+run = "rm -rf target snowy"
