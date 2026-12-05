@@ -1,5 +1,6 @@
 [tools]
 go = "1.27"
+hugo-extended = "0.166.0"
 
 [tasks.build]
 description = "Build static snowy binary into target/snowy"
@@ -31,10 +32,20 @@ run = "go vet ./..."
 description = "Validate all OpenSpec specifications and changes in strict mode"
 run = "openspec validate --all --strict"
 
+[tasks."docs:build"]
+description = "Build Hugo documentation site"
+dir = "site"
+run = "hugo --gc --minify"
+
+[tasks."docs:dev"]
+description = "Serve Hugo documentation site locally with live reload"
+dir = "site"
+run = "hugo server --buildDrafts"
+
 [tasks.check]
 description = "Run all formatting, static analysis, spec, test, and build checks"
 depends = ["fmt:check", "vet", "spec:validate", "test", "build"]
 
 [tasks.clean]
 description = "Remove build artifacts"
-run = "rm -rf target snowy"
+run = "rm -rf target snowy site/public site/resources"
