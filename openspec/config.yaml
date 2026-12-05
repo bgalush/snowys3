@@ -1,0 +1,9 @@
+schema: spec-driven
+
+context: |
+  - SnowyS3 ships as a single static binary (`snowy`, `CGO_ENABLED=0`) supporting Linux, macOS, and Windows, with both server daemon (`snowy serve`) and remote client CLI commands in one binary.
+  - Zero external runtime services are required: `snowy serve --dev` must start immediately on pure-Go SQLite with in-process background workers.
+  - v1 is headless (no SPA/browser Admin UI): `/snowy` serves a minimal static landing page, `/snowy/api/*` serves the REST control plane via Laravel Go, and `/` serves the raw streaming S3 data plane via `net/http`.
+  - Storage is CAS-first (optimized for deduplication and high-concurrency HTTP `Range` GET workloads such as Xet `xet-core`), alongside a pure POSIX directory `filetree` backend (no hardlinks into CAS) for homelab browse/backup workflows.
+  - Configuration strictly separates server and client: `snowy serve` uses CLI flags mapped 1:1 to `SNOWY_SERVER_*` environment variables (with `*_FILE` secret support and no `server.yaml` file); remote client commands use `~/.config/snowy/profiles.yaml` and `SNOWY_ADDR` / `SNOWY_TOKEN` / `SNOWY_PROFILE`. Never rely on unprefixed `.env` globals.
+  - Security invariants: S3 object keys are untrusted input (prevent path traversal and symlink escapes on filetree paths), never log secrets or `Authorization` headers, and enforce constant-time secret comparisons.

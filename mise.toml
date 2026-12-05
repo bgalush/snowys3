@@ -1,0 +1,3 @@
+[tools]
+go = "1.27"
+"npm:@fission-ai/openspec" = "latest"

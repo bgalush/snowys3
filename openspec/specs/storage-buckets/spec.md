@@ -1,0 +1,60 @@
+# Storage Buckets Specification
+
+## Purpose
+
+Defines the three SnowyS3 bucket storage kinds (`cas`, `filetree`, `memory`), bucket naming rules, creation type resolution, concrete on-disk directory topology, and unversioned v1 object identity with forward-compatible schema seams.
+
+## Requirements
+
+### Requirement: Three Immutable Bucket Kinds
+The system SHALL support three bucket kinds—`cas` (persistent content-addressable storage), `filetree` (persistent plain POSIX directory tree), and `memory` (ephemeral in-RAM content-addressable storage)—and MUST reject any attempt to modify a bucket's kind after creation. There is no server-wide `--in-memory-only` lock flag.
+
+#### Scenario: Rejecting post-creation bucket kind conversion
+- **WHEN** a client or operator attempts to update an existing bucket's `storage_type`
+- **THEN** the system rejects the request with a validation error and leaves `storage_type` unchanged
+
+### Requirement: Pure In-RAM State for Memory Buckets
+For `memory` buckets, the system SHALL persist only the `buckets` table row in SQLite (preserving ownership and `bucket_grants` foreign keys), while storing all `memory` bucket objects, segment manifests, multipart uploads, and shared deduplicated blobs exclusively in Go RAM bounded by `memory_max_bytes`.
+
+#### Scenario: Memory bucket uploads perform zero disk writes and reset on restart
+- **WHEN** objects are uploaded to a `memory` bucket and the server later restarts
+- **THEN** uploads perform zero disk or SQLite object-row writes, and after restart the `memory` bucket row remains in SQLite with zero objects
+
+### Requirement: S3 Bucket Naming Rules and Sole Reserved Name
+Bucket names MUST conform to AWS general-purpose bucket rules (`3–63` chars `[a-z0-9.-]`, alphanumeric start/end, no `..`, no `.-`/`-.`, not IPv4, no AWS reserved prefixes/suffixes), with `snowy` as the sole reserved bucket name in the system.
+
+#### Scenario: Bucket named metrics succeeds while snowy is rejected
+- **WHEN** a client creates a bucket named `metrics` or `my.dotted.bucket` versus a bucket named `snowy`
+- **THEN** `metrics` and `my.dotted.bucket` succeed, while `snowy` is rejected as reserved
+
+### Requirement: Universal CAS-First Creation Defaults and S3 Precedence
+Across all surfaces, the server default bucket kind SHALL be `cas` (`memory` under `--dev`, unless `SNOWY_SERVER_DEFAULT_BUCKET_TYPE` is set). On S3 `CreateBucket`, kind resolution MUST follow: (1) `X-Snowy-Storage-Type` header, (2) credential `default_bucket_type`, (3) server default.
+
+#### Scenario: Credential default overrides server default and header overrides both
+- **WHEN** a credential with `default_bucket_type = filetree` calls `PUT /photos` (no header) and `PUT /cache` (`X-Snowy-Storage-Type: memory`)
+- **THEN** `photos` is created as `filetree` and `cache` is created as `memory`
+
+### Requirement: Concrete Split-Volume Data Directory Layout
+Under `SNOWY_SERVER_DATA_DIR` (with per-subtree overrides `SNOWY_SERVER_DB_DIR`, `SNOWY_SERVER_CAS_DIR`, `SNOWY_SERVER_BUCKETS_DIR`, `SNOWY_SERVER_BACKUP_DIR`), on-disk paths MUST follow:
+- `db/snowy.sqlite` (plus `-wal` and `-shm`)
+- `cas/blobs/{aa}/{sha256}` (256 lowercase hex dirs `00`..`ff`, file mode `0444`) and `cas/staging/put-{uuid}.tmp`
+- `buckets/{bucket}/{key...}` and `buckets/{bucket}/.snowy-staging/`
+- `backups/snowy-{YYYYMMDDTHHMMSSZ}.sqlite`
+
+#### Scenario: Split NVMe and NAS mount layout preserves atomic renames
+- **WHEN** `SNOWY_SERVER_DB_DIR` is on NVMe and `SNOWY_SERVER_CAS_DIR` and `SNOWY_SERVER_BUCKETS_DIR` are on separate HDD mounts
+- **THEN** CAS staging stays inside `SNOWY_SERVER_CAS_DIR` and `filetree` staging stays inside each bucket directory so every `rename` stays on one filesystem
+
+### Requirement: Unversioned v1 Contract with Versioning Schema Seam
+In v1, all buckets SHALL operate unversioned (`GetBucketVersioning` returns empty `<VersioningConfiguration/>` and `PutBucketVersioning` returns `501 NotImplemented`), while storing CAS objects with `int64` `id`, `version_id = 'null'`, and `is_latest = true` for post-1.0 versioning compatibility.
+
+#### Scenario: Versioning API calls on v1 buckets
+- **WHEN** an S3 client calls `GetBucketVersioning` or `PutBucketVersioning` on any bucket in v1
+- **THEN** `GetBucketVersioning` returns `200 OK` with empty `<VersioningConfiguration/>` and `PutBucketVersioning` returns `501 NotImplemented`
+
+### Requirement: Linearizable Unversioned Conditional Writes
+Unversioned `PutObject` with `If-None-Match: *` or `If-Match: "<etag>"` MUST execute as a linearizable compare-and-swap across all three bucket kinds (`cas`, `filetree`, and `memory`).
+
+#### Scenario: Concurrent create-only conditional writes race on same key
+- **WHEN** two concurrent `PutObject` requests with `If-None-Match: *` target the same `(bucket, key)` on any bucket kind
+- **THEN** at most one succeeds with `200 OK` and the loser fails with `412 PreconditionFailed`
