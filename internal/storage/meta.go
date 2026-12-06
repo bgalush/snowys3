@@ -1,0 +1,144 @@
+package storage
+
+import (
+	"crypto/md5" // #nosec G501 -- S3 multipart ETag specification requires MD5
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+)
+
+const (
+	DefaultContentType     = "application/octet-stream"
+	MaxUserMetadataBytes   = 2048
+	MinMultipartPartSize   = 5 << 20 // 5 MiB
+	MaxMultipartPartNumber = 10000
+	EmptySHA256            = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	EmptyMD5               = "d41d8cd98f00b204e9800998ecf8427e"
+	metaHeaderPrefix       = "x-amz-meta-"
+)
+
+// NormalizeContentType returns contentType trimmed, defaulting to application/octet-stream.
+func NormalizeContentType(contentType string) string {
+	trimmed := strings.TrimSpace(contentType)
+	if trimmed == "" {
+		return DefaultContentType
+	}
+	return trimmed
+}
+
+// NormalizeAndValidateUserMetadata normalizes x-amz-meta-* keys to lowercase without the
+// "x-amz-meta-" prefix and enforces the 2048-byte limit across all
+// ("x-amz-meta-" + lowercase key + value) pairs.
+func NormalizeAndValidateUserMetadata(meta map[string]string) (map[string]string, error) {
+	if len(meta) == 0 {
+		return map[string]string{}, nil
+	}
+	out := make(map[string]string, len(meta))
+	for rawKey, val := range meta {
+		k := strings.ToLower(strings.TrimSpace(rawKey))
+		k = strings.TrimPrefix(k, metaHeaderPrefix)
+		if k == "" {
+			return nil, fmt.Errorf("%w: empty metadata key", ErrInvalidArgument)
+		}
+		out[k] = val
+	}
+
+	totalBytes := 0
+	for k, v := range out {
+		totalBytes += len(metaHeaderPrefix) + len(k) + len(v)
+		if totalBytes > MaxUserMetadataBytes {
+			return nil, ErrMetadataTooLarge
+		}
+	}
+	return out, nil
+}
+
+// NormalizeETag trims optional whitespace, weak validator prefix ("W/"), and surrounding quotes.
+func NormalizeETag(raw string) string {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "W/") {
+		s = strings.TrimSpace(s[2:])
+	}
+	s = strings.TrimPrefix(s, "\"")
+	s = strings.TrimSuffix(s, "\"")
+	return s
+}
+
+// ComputeMultipartETag computes the S3 multipart ETag "<md5-of-raw-part-md5s>-N".
+func ComputeMultipartETag(partETags []string) (string, error) {
+	if len(partETags) == 0 {
+		return "", fmt.Errorf("%w: multipart upload requires at least one part", ErrInvalidPart)
+	}
+	h := md5.New() // #nosec G401 -- S3 multipart ETag specification requires MD5
+	for _, raw := range partETags {
+		norm := NormalizeETag(raw)
+		digest, err := hex.DecodeString(norm)
+		if err != nil || len(digest) != md5.Size {
+			return "", fmt.Errorf("%w: invalid part ETag %q", ErrInvalidPart, raw)
+		}
+		_, _ = h.Write(digest)
+	}
+	return fmt.Sprintf("%x-%d", h.Sum(nil), len(partETags)), nil
+}
+
+// EvaluatePreconditions evaluates HTTP/S3 preconditions in RFC 9110 precedence:
+// If-Match -> If-Unmodified-Since -> If-None-Match -> If-Modified-Since.
+//
+// When isWrite is true (PutObject, CopyObject source/dest, UploadPartCopy source,
+// CompleteMultipartUpload, RenameObject), If-None-Match and If-Modified-Since failures
+// return ErrPreconditionFailed (412); when isWrite is false (GetObject, HeadObject),
+// they return ErrNotModified (304).
+func EvaluatePreconditions(obj *Object, cond Preconditions, isWrite bool) error {
+	var objMod time.Time
+	if obj != nil {
+		objMod = obj.UpdatedAt.UTC().Truncate(time.Second)
+	}
+
+	if cond.IfMatch != "" {
+		if obj == nil || !etagMatches(cond.IfMatch, obj.ETag) {
+			return ErrPreconditionFailed
+		}
+	} else if cond.IfUnmodifiedSince != nil && obj != nil {
+		ius := cond.IfUnmodifiedSince.UTC().Truncate(time.Second)
+		if objMod.After(ius) {
+			return ErrPreconditionFailed
+		}
+	}
+
+	if cond.IfNoneMatch != "" {
+		if obj != nil && etagMatches(cond.IfNoneMatch, obj.ETag) {
+			if isWrite {
+				return ErrPreconditionFailed
+			}
+			return ErrNotModified
+		}
+	} else if cond.IfModifiedSince != nil && obj != nil {
+		ims := cond.IfModifiedSince.UTC().Truncate(time.Second)
+		if !objMod.After(ims) {
+			if isWrite {
+				return ErrPreconditionFailed
+			}
+			return ErrNotModified
+		}
+	}
+
+	return nil
+}
+
+func etagMatches(headerVal, objETag string) bool {
+	objNorm := NormalizeETag(objETag)
+	for part := range strings.SplitSeq(headerVal, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if p == "*" {
+			return true
+		}
+		if objNorm != "" && NormalizeETag(p) == objNorm {
+			return true
+		}
+	}
+	return false
+}

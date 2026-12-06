@@ -1,0 +1,2815 @@
+package cas
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5" // #nosec G501 -- S3 ETag specification requires MD5
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+	"go.laravel.com/date"
+	"go.laravel.com/db"
+
+	"github.com/bgalush/snowys3/internal/naming"
+	"github.com/bgalush/snowys3/internal/sqlitex"
+	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/internal/storage/quota"
+)
+
+const (
+	defaultMultipartTTL = 7 * 24 * time.Hour
+	blobFileMode        = os.FileMode(0o444)
+	maxListLimit        = 1000
+	segmentInsertBatch  = 1000
+)
+
+// Config configures a CAS storage backend.
+type Config struct {
+	Dirs         layout.Dirs
+	Gate         *sqlitex.WriterGate
+	Quota        *quota.Manager
+	DevMode      bool
+	MultipartTTL time.Duration
+}
+
+// Backend implements storage.Backend and storage.BlobStore for content-addressable `cas` buckets.
+type Backend struct {
+	dirs         layout.Dirs
+	gate         *sqlitex.WriterGate
+	quota        *quota.Manager
+	devMode      bool
+	multipartTTL time.Duration
+	digestLock   digestLocker
+	staging      *StagingRegistry
+}
+
+// CasBackend aliases Backend for callers referencing the component name directly.
+type CasBackend = Backend
+
+var (
+	_ storage.Backend   = (*Backend)(nil)
+	_ storage.BlobStore = (*Backend)(nil)
+)
+
+// New constructs a CasBackend and ensures CAS blob and staging directories exist.
+func New(cfg Config) (*Backend, error) {
+	if strings.TrimSpace(cfg.Dirs.CASDir) == "" {
+		return nil, errors.New("cas backend requires non-empty Dirs.CASDir")
+	}
+	gate := cfg.Gate
+	if gate == nil {
+		gate = sqlitex.NewWriterGate()
+	}
+	qm := cfg.Quota
+	if qm == nil {
+		qm = quota.NewManager(quota.Config{
+			DBDir:      cfg.Dirs.DBDir,
+			CASDir:     cfg.Dirs.CASDir,
+			BucketsDir: cfg.Dirs.BucketsDir,
+		})
+	}
+	ttl := cfg.MultipartTTL
+	if ttl <= 0 {
+		ttl = defaultMultipartTTL
+	}
+
+	for _, dir := range []string{cfg.Dirs.CASDir, cfg.Dirs.CASBlobsDir(), cfg.Dirs.CASStagingDir()} {
+		if err := os.MkdirAll(dir, layout.DirMode); err != nil {
+			return nil, fmt.Errorf("create cas dir %s: %w", dir, err)
+		}
+	}
+
+	return &Backend{
+		dirs:         cfg.Dirs,
+		gate:         gate,
+		quota:        qm,
+		devMode:      cfg.DevMode,
+		multipartTTL: ttl,
+		staging:      NewStagingRegistry(time.Now().UTC()),
+	}, nil
+}
+
+// Kind returns storage.StorageCAS.
+func (b *Backend) Kind() storage.StorageType {
+	return storage.StorageCAS
+}
+
+// TrackStaging registers an active staging temp path so orphan sweepers skip it.
+func (b *Backend) TrackStaging(path string) func() {
+	return b.staging.Track(path)
+}
+
+// BootWatermark returns the server boot watermark recorded when the backend started.
+func (b *Backend) BootWatermark() time.Time {
+	return b.staging.BootWatermark()
+}
+
+// IsStagingActive reports whether path is currently registered in the active staging registry.
+func (b *Backend) IsStagingActive(path string) bool {
+	return b.staging.IsActive(path)
+}
+
+// CreateBucket creates a new `cas` bucket row in SQLite.
+func (b *Backend) CreateBucket(ctx context.Context, in storage.CreateBucketInput) (storage.Bucket, error) {
+	if !naming.ValidBucketName(in.Name) {
+		return storage.Bucket{}, storage.ErrInvalidBucketName
+	}
+	kind := in.StorageType
+	if kind == "" {
+		kind = storage.StorageCAS
+	}
+	if !kind.Valid() {
+		return storage.Bucket{}, fmt.Errorf("%w: %q", storage.ErrInvalidStorageType, in.StorageType)
+	}
+	if kind != storage.StorageCAS {
+		return storage.Bucket{}, fmt.Errorf("%w: cas backend cannot create %q bucket", storage.ErrConflict, kind)
+	}
+
+	access := in.AnonymousAccess
+	if access == "" {
+		access = storage.AccessPrivate
+	}
+	if !access.Valid() {
+		return storage.Bucket{}, fmt.Errorf("%w: invalid anonymous access %q", storage.ErrInvalidArgument, in.AnonymousAccess)
+	}
+	if in.MaxBytes < 0 || in.MaxObjects < 0 {
+		return storage.Bucket{}, fmt.Errorf("%w: bucket quota limits must be non-negative", storage.ErrInvalidArgument)
+	}
+
+	return sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) (storage.Bucket, error) {
+		now := date.Now(txCtx).UTC()
+		var corsRules *string
+		if in.CORSRules != "" {
+			cors := in.CORSRules
+			corsRules = &cors
+		}
+		id, err := db.Table("buckets").InsertGetID(txCtx, db.Values{
+			"name":             in.Name,
+			"storage_type":     string(storage.StorageCAS),
+			"owner_id":         in.OwnerID,
+			"anonymous_access": string(access),
+			"cors_rules":       corsRules,
+			"max_bytes":        in.MaxBytes,
+			"max_objects":      in.MaxObjects,
+			"logical_bytes":    int64(0),
+			"object_count":     int64(0),
+			"dirty_scan":       false,
+			"created_at":       now,
+			"updated_at":       now,
+		})
+		if err != nil {
+			if db.IsUniqueViolation(err) {
+				return storage.Bucket{}, storage.ErrBucketAlreadyExists
+			}
+			return storage.Bucket{}, err
+		}
+
+		return selectBucketByID(txCtx, id)
+	})
+}
+
+// GetBucket returns the metadata for a `cas` bucket.
+func (b *Backend) GetBucket(ctx context.Context, name string) (storage.Bucket, error) {
+	return selectCASBucketByName(ctx, name)
+}
+
+// DeleteBucket deletes an empty `cas` bucket, rejecting non-empty buckets with ErrBucketNotEmpty.
+func (b *Backend) DeleteBucket(ctx context.Context, name string) error {
+	return b.gate.Write(ctx, func(txCtx context.Context) error {
+		bucket, err := selectCASBucketByName(txCtx, name)
+		if err != nil {
+			return err
+		}
+
+		objCount, err := db.SelectOne[int64](txCtx, "SELECT COUNT(*) FROM objects WHERE bucket_id = ?", bucket.ID)
+		if err != nil {
+			return err
+		}
+		if objCount > 0 {
+			return storage.ErrBucketNotEmpty
+		}
+
+		upCount, err := db.SelectOne[int64](txCtx, "SELECT COUNT(*) FROM multipart_uploads WHERE bucket_id = ?", bucket.ID)
+		if err != nil {
+			return err
+		}
+		if upCount > 0 {
+			return storage.ErrBucketNotEmpty
+		}
+
+		_, err = db.Exec(txCtx, "DELETE FROM buckets WHERE id = ?", bucket.ID)
+		return err
+	})
+}
+
+// PutObject streams payload to staging, promotes/deduplicates or heals the CAS blob under
+// digestLock(sha256), commits metadata under QuotaManager.WriteGateCommit, and eagerly unlinks
+// any overwritten unreferenced blobs.
+func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (storage.Object, error) {
+	if err := validateCASKey(in.Key); err != nil {
+		return storage.Object{}, err
+	}
+	if in.ContentLength > 0 && in.Body == nil {
+		return storage.Object{}, fmt.Errorf("%w: nil body with positive content length", storage.ErrInvalidArgument)
+	}
+
+	contentType := storage.NormalizeContentType(in.ContentType)
+	userMeta, err := storage.NormalizeAndValidateUserMetadata(in.UserMetadata)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	metaJSON, err := encodeUserMetadata(userMeta)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	bucket, err := selectCASBucketByName(ctx, in.Bucket)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	existingObj, err := selectLatestObjectOptional(ctx, bucket.ID, in.Key)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if err := storage.EvaluatePreconditions(existingObj, in.Preconditions, true); err != nil {
+		return storage.Object{}, err
+	}
+
+	res, err := b.quota.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      bucket.ID,
+		StorageType:   storage.StorageCAS,
+		ContentLength: in.ContentLength,
+		IsNewObject:   existingObj == nil,
+	}, b.quotaSnapshotFn(bucket.ID))
+	if err != nil {
+		return storage.Object{}, err
+	}
+	defer res.Release()
+
+	staged, err := b.stagePayload(in.Body, in.ContentLength, res)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	defer staged.cleanup()
+
+	obj, oldBlobs, err := b.commitPutObjectUnderDigestLock(ctx, res, &staged, bucket.ID, in.Key, contentType, metaJSON, in.Preconditions)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	if len(oldBlobs) > 0 {
+		if unlinkErr := b.eagerUnlinkBlobs(context.WithoutCancel(ctx), oldBlobs); unlinkErr != nil {
+			return storage.Object{}, unlinkErr
+		}
+	}
+	return obj, nil
+}
+
+func (b *Backend) commitPutObjectUnderDigestLock(
+	ctx context.Context,
+	res *quota.Reservation,
+	staged *stagedBlob,
+	bucketID int64,
+	key string,
+	contentType string,
+	metaJSON string,
+	cond storage.Preconditions,
+) (storage.Object, []blobRef, error) {
+	unlock := b.digestLock.Lock(staged.sha256Hex)
+	defer unlock()
+
+	wroteNewDiskFile, err := b.ensureBlobOnDiskLocked(ctx, staged)
+	if err != nil {
+		if wroteNewDiskFile {
+			b.cleanupUncommittedBlobLocked(context.WithoutCancel(ctx), staged.sha256Hex, staged.blobPath)
+		}
+		return storage.Object{}, nil, err
+	}
+
+	var (
+		committed storage.Object
+		oldBlobs  []blobRef
+	)
+	commitErr := b.quota.WriteGateCommitWithInFlight(ctx, b.gate, res, bucketID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
+		bucket, err := selectCASBucketByID(txCtx, bucketID)
+		if err != nil {
+			return err
+		}
+
+		now := date.Now(txCtx).UTC()
+		blobID, err := upsertBlobRow(txCtx, staged.sha256Hex, staged.size, staged.storageKey, now)
+		if err != nil {
+			return err
+		}
+
+		existingObj, err := selectLatestObjectOptional(txCtx, bucket.ID, key)
+		if err != nil {
+			return err
+		}
+		if err := storage.EvaluatePreconditions(existingObj, cond, true); err != nil {
+			return err
+		}
+		var oldSize int64
+		if existingObj != nil {
+			oldSize = existingObj.Size
+		}
+		if bucket.MaxBytes > 0 && bucket.LogicalBytes+otherInFlightBucketBytes-oldSize+staged.size > bucket.MaxBytes {
+			return storage.ErrQuotaExceeded
+		}
+		if existingObj == nil && bucket.MaxObjects > 0 && bucket.ObjectCount+1 > bucket.MaxObjects {
+			return storage.ErrQuotaExceeded
+		}
+
+		var deltaObjects int64
+		var objID int64
+		if existingObj != nil {
+			refs, err := selectObjectBlobRefs(txCtx, existingObj.ID)
+			if err != nil {
+				return err
+			}
+			oldBlobs = filterBlobRefsExcludingSHA(refs, staged.sha256Hex)
+
+			if _, err := db.Exec(txCtx, `
+				UPDATE objects
+				SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?, corrupted_at = NULL, updated_at = ?
+				WHERE id = ?
+			`, staged.size, staged.md5Hex, staged.sha256Hex, contentType, metaJSON, now, existingObj.ID); err != nil {
+				return err
+			}
+			if _, err := db.Exec(txCtx, "DELETE FROM object_segments WHERE object_id = ?", existingObj.ID); err != nil {
+				return err
+			}
+			objID = existingObj.ID
+		} else {
+			deltaObjects = 1
+			shaCopy := staged.sha256Hex
+			objID, err = db.Table("objects").InsertGetID(txCtx, db.Values{
+				"bucket_id":     bucket.ID,
+				"key":           key,
+				"version_id":    "null",
+				"is_latest":     true,
+				"size":          staged.size,
+				"etag":          staged.md5Hex,
+				"sha256":        &shaCopy,
+				"content_type":  contentType,
+				"user_metadata": metaJSON,
+				"created_at":    now,
+				"updated_at":    now,
+			})
+			if err != nil {
+				return err
+			}
+		}
+
+		if err := db.Table("object_segments").Insert(txCtx, db.Values{
+			"object_id":   objID,
+			"seq":         0,
+			"byte_offset": int64(0),
+			"blob_offset": int64(0),
+			"size":        staged.size,
+			"blob_id":     blobID,
+		}); err != nil {
+			return err
+		}
+
+		if _, err := db.Exec(txCtx, `
+			UPDATE buckets
+			SET logical_bytes = logical_bytes + ?, object_count = object_count + ?, updated_at = ?
+			WHERE id = ?
+		`, staged.size-oldSize, deltaObjects, now, bucket.ID); err != nil {
+			return err
+		}
+
+		committed, err = selectObjectByID(txCtx, objID)
+		return err
+	})
+	if commitErr != nil {
+		if wroteNewDiskFile {
+			b.cleanupUncommittedBlobLocked(context.WithoutCancel(ctx), staged.sha256Hex, staged.blobPath)
+		}
+		return storage.Object{}, nil, commitErr
+	}
+
+	return committed, oldBlobs, nil
+}
+
+// GetObject loads object and segment metadata via read-only SQLite queries, enforces corruption
+// and preconditions, and returns a lock-free single- or multi-segment streaming reader.
+func (b *Backend) GetObject(ctx context.Context, in storage.GetObjectInput) (storage.GetObjectOutput, error) {
+	if err := validateCASKey(in.Key); err != nil {
+		return storage.GetObjectOutput{}, err
+	}
+
+	bucket, err := selectCASBucketByName(ctx, in.Bucket)
+	if err != nil {
+		return storage.GetObjectOutput{}, err
+	}
+
+	obj, err := selectLatestObjectRequired(ctx, bucket.ID, in.Key)
+	if err != nil {
+		return storage.GetObjectOutput{}, err
+	}
+	if obj.CorruptedAt != nil {
+		return storage.GetObjectOutput{}, fmt.Errorf("%w: object %q is flagged corrupted", storage.ErrCorruptedObject, in.Key)
+	}
+	if err := storage.EvaluatePreconditions(&obj, in.Preconditions, false); err != nil {
+		return storage.GetObjectOutput{}, err
+	}
+
+	segments, err := selectObjectSegmentsWithBlobs(ctx, obj.ID)
+	if err != nil {
+		return storage.GetObjectOutput{}, err
+	}
+
+	var (
+		slices       []segmentSlice
+		contentRange *storage.ResolvedRange
+		statusCode   = http.StatusOK
+	)
+
+	if in.Range != nil {
+		resolved, err := in.Range.Resolve(obj.Size)
+		if err != nil {
+			return storage.GetObjectOutput{}, err
+		}
+		slices = sliceSegmentsForRange(segments, resolved.Start, resolved.Length)
+		for _, sl := range slices {
+			if sl.blob.CorruptedAt != nil {
+				return storage.GetObjectOutput{}, fmt.Errorf("%w: blob %s is flagged corrupted", storage.ErrCorruptedObject, sl.blob.SHA256)
+			}
+		}
+		contentRange = &resolved
+		statusCode = http.StatusPartialContent
+	} else {
+		for _, seg := range segments {
+			if seg.Blob.CorruptedAt != nil {
+				return storage.GetObjectOutput{}, fmt.Errorf("%w: blob %s is flagged corrupted", storage.ErrCorruptedObject, seg.Blob.SHA256)
+			}
+		}
+		if obj.Size == 0 {
+			if len(segments) > 0 {
+				rc, err := b.OpenRange(ctx, segments[0].Blob, 0, 0)
+				if err != nil {
+					return storage.GetObjectOutput{}, err
+				}
+				_ = rc.Close()
+			}
+			return storage.GetObjectOutput{
+				Object:     obj,
+				Body:       io.NopCloser(bytes.NewReader(nil)),
+				StatusCode: http.StatusOK,
+			}, nil
+		}
+		slices = sliceSegmentsForRange(segments, 0, obj.Size)
+	}
+
+	body, err := newMultiSegmentReader(ctx, b, slices)
+	if err != nil {
+		return storage.GetObjectOutput{}, err
+	}
+
+	return storage.GetObjectOutput{
+		Object:       obj,
+		Body:         body,
+		ContentRange: contentRange,
+		StatusCode:   statusCode,
+	}, nil
+}
+
+// HeadObject returns object metadata after verifying integrity and HTTP/S3 preconditions.
+func (b *Backend) HeadObject(ctx context.Context, in storage.HeadObjectInput) (storage.Object, error) {
+	if err := validateCASKey(in.Key); err != nil {
+		return storage.Object{}, err
+	}
+
+	bucket, err := selectCASBucketByName(ctx, in.Bucket)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	obj, err := selectLatestObjectRequired(ctx, bucket.ID, in.Key)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if obj.CorruptedAt != nil {
+		return storage.Object{}, fmt.Errorf("%w: object %q is flagged corrupted", storage.ErrCorruptedObject, in.Key)
+	}
+
+	hasCorruptBlob, err := db.SelectOne[int](ctx, `
+		SELECT EXISTS(
+			SELECT 1
+			FROM object_segments os
+			JOIN blobs b ON b.id = os.blob_id
+			WHERE os.object_id = ? AND b.corrupted_at IS NOT NULL
+		)
+	`, obj.ID)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if hasCorruptBlob != 0 {
+		return storage.Object{}, fmt.Errorf("%w: object %q references corrupted blob", storage.ErrCorruptedObject, in.Key)
+	}
+
+	if err := storage.EvaluatePreconditions(&obj, in.Preconditions, false); err != nil {
+		return storage.Object{}, err
+	}
+	return obj, nil
+}
+
+// DeleteObject removes an object's metadata row (idempotent if missing) and eagerly unlinks any
+// blobs left with zero remaining references.
+func (b *Backend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput) error {
+	if err := validateCASKey(in.Key); err != nil {
+		return err
+	}
+
+	oldBlobs, err := sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) ([]blobRef, error) {
+		bucket, err := selectCASBucketByName(txCtx, in.Bucket)
+		if err != nil {
+			return nil, err
+		}
+
+		obj, err := selectLatestObjectOptional(txCtx, bucket.ID, in.Key)
+		if err != nil {
+			return nil, err
+		}
+		if obj == nil {
+			return nil, nil
+		}
+
+		refs, err := selectObjectBlobRefs(txCtx, obj.ID)
+		if err != nil {
+			return nil, err
+		}
+
+		if _, err := db.Exec(txCtx, "DELETE FROM objects WHERE id = ?", obj.ID); err != nil {
+			return nil, err
+		}
+
+		now := date.Now(txCtx).UTC()
+		if _, err := db.Exec(txCtx, `
+			UPDATE buckets
+			SET logical_bytes = logical_bytes - ?, object_count = object_count - 1, updated_at = ?
+			WHERE id = ?
+		`, obj.Size, now, bucket.ID); err != nil {
+			return nil, err
+		}
+
+		return refs, nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if len(oldBlobs) > 0 {
+		return b.eagerUnlinkBlobs(context.WithoutCancel(ctx), oldBlobs)
+	}
+	return nil
+}
+
+// ListObjectsV2 lists objects in strict UTF-8 byte order (COLLATE BINARY) with prefix filtering
+// and S3 Delimiter CommonPrefix grouping.
+func (b *Backend) ListObjectsV2(ctx context.Context, in storage.ListObjectsInput) (storage.ListObjectsOutput, error) {
+	bucket, err := selectCASBucketByName(ctx, in.Bucket)
+	if err != nil {
+		return storage.ListObjectsOutput{}, err
+	}
+
+	maxKeys, err := resolveListLimit(in.MaxKeys)
+	if err != nil {
+		return storage.ListObjectsOutput{}, err
+	}
+
+	out := storage.ListObjectsOutput{
+		Name:              in.Bucket,
+		Prefix:            in.Prefix,
+		Delimiter:         in.Delimiter,
+		ContinuationToken: in.ContinuationToken,
+		StartAfter:        in.StartAfter,
+		MaxKeys:           maxKeys,
+	}
+	if maxKeys == 0 {
+		return out, nil
+	}
+
+	cursor := in.StartAfter
+	if in.ContinuationToken != "" {
+		cursor = in.ContinuationToken
+	}
+
+	if in.Delimiter == "" {
+		rows, err := selectObjectListBatch(ctx, bucket.ID, in.Prefix, cursor, maxKeys+1)
+		if err != nil {
+			return storage.ListObjectsOutput{}, err
+		}
+		if len(rows) > maxKeys {
+			out.IsTruncated = true
+			rows = rows[:maxKeys]
+		}
+		out.Contents = make([]storage.Object, 0, len(rows))
+		for _, row := range rows {
+			obj, convErr := row.toStorageObject()
+			if convErr != nil {
+				return storage.ListObjectsOutput{}, convErr
+			}
+			out.Contents = append(out.Contents, obj)
+		}
+		out.KeyCount = len(out.Contents)
+		if out.IsTruncated && len(out.Contents) > 0 {
+			out.NextContinuationToken = out.Contents[len(out.Contents)-1].Key
+		}
+		return out, nil
+	}
+
+	batchLimit := min(max(maxKeys*2, 256), maxListLimit)
+	var (
+		slotCount int
+		activeCP  string
+		lastKey   string
+		batchCur  = cursor
+	)
+
+	for {
+		rows, err := selectObjectListBatch(ctx, bucket.ID, in.Prefix, batchCur, batchLimit)
+		if err != nil {
+			return storage.ListObjectsOutput{}, err
+		}
+		if len(rows) == 0 {
+			break
+		}
+
+		for _, row := range rows {
+			rest := strings.TrimPrefix(row.Key, in.Prefix)
+			if idx := strings.Index(rest, in.Delimiter); idx >= 0 {
+				cp := in.Prefix + rest[:idx+len(in.Delimiter)]
+				if cp == activeCP {
+					lastKey = row.Key
+					continue
+				}
+				if slotCount >= maxKeys {
+					out.IsTruncated = true
+					out.NextContinuationToken = lastKey
+					out.KeyCount = len(out.Contents) + len(out.CommonPrefixes)
+					return out, nil
+				}
+				activeCP = cp
+				out.CommonPrefixes = append(out.CommonPrefixes, storage.CommonPrefix{Prefix: cp})
+				slotCount++
+				lastKey = row.Key
+			} else {
+				activeCP = ""
+				if slotCount >= maxKeys {
+					out.IsTruncated = true
+					out.NextContinuationToken = lastKey
+					out.KeyCount = len(out.Contents) + len(out.CommonPrefixes)
+					return out, nil
+				}
+				obj, convErr := row.toStorageObject()
+				if convErr != nil {
+					return storage.ListObjectsOutput{}, convErr
+				}
+				out.Contents = append(out.Contents, obj)
+				slotCount++
+				lastKey = row.Key
+			}
+		}
+
+		if len(rows) < batchLimit {
+			break
+		}
+		batchCur = rows[len(rows)-1].Key
+	}
+
+	out.KeyCount = len(out.Contents) + len(out.CommonPrefixes)
+	return out, nil
+}
+
+// CopyObject performs zero-copy segment cloning between two `cas` buckets (or within one bucket).
+func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (storage.Object, error) {
+	if err := validateCASKey(in.SourceKey); err != nil {
+		return storage.Object{}, err
+	}
+	if err := validateCASKey(in.DestKey); err != nil {
+		return storage.Object{}, err
+	}
+	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
+		return storage.Object{}, fmt.Errorf("%w: versioned copy is not supported in v1", storage.ErrInvalidArgument)
+	}
+
+	var replaceContentType string
+	var replaceMetaJSON string
+	if in.ReplaceMetadata {
+		replaceContentType = storage.NormalizeContentType(in.ContentType)
+		normMeta, err := storage.NormalizeAndValidateUserMetadata(in.UserMetadata)
+		if err != nil {
+			return storage.Object{}, err
+		}
+		replaceMetaJSON, err = encodeUserMetadata(normMeta)
+		if err != nil {
+			return storage.Object{}, err
+		}
+	}
+
+	type copyResult struct {
+		obj      storage.Object
+		oldBlobs []blobRef
+	}
+
+	dstBucketInit, err := selectCASBucketByName(ctx, in.DestBucket)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	var res copyResult
+	err = b.quota.WriteGateCommitWithInFlight(ctx, b.gate, nil, dstBucketInit.ID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
+		srcBucket, err := selectCASBucketByName(txCtx, in.SourceBucket)
+		if err != nil {
+			return err
+		}
+		dstBucket, err := selectCASBucketByName(txCtx, in.DestBucket)
+		if err != nil {
+			return err
+		}
+
+		srcObj, err := selectLatestObjectRequired(txCtx, srcBucket.ID, in.SourceKey)
+		if err != nil {
+			return err
+		}
+		if srcObj.CorruptedAt != nil {
+			return fmt.Errorf("%w: source object %q is flagged corrupted", storage.ErrCorruptedObject, in.SourceKey)
+		}
+		if err := storage.EvaluatePreconditions(&srcObj, in.SourcePreconditions, true); err != nil {
+			return err
+		}
+
+		srcSegs, err := selectObjectSegmentsWithBlobs(txCtx, srcObj.ID)
+		if err != nil {
+			return err
+		}
+		keepBlobIDs := make(map[int64]struct{}, len(srcSegs))
+		for _, seg := range srcSegs {
+			if seg.Blob.CorruptedAt != nil {
+				return fmt.Errorf("%w: source blob %s is flagged corrupted", storage.ErrCorruptedObject, seg.Blob.SHA256)
+			}
+			keepBlobIDs[seg.BlobID] = struct{}{}
+		}
+
+		dstObj, err := selectLatestObjectOptional(txCtx, dstBucket.ID, in.DestKey)
+		if err != nil {
+			return err
+		}
+		if err := storage.EvaluatePreconditions(dstObj, in.DestPreconditions, true); err != nil {
+			return err
+		}
+
+		var oldDstSize int64
+		var deltaObjects int64 = 1
+		if dstObj != nil {
+			oldDstSize = dstObj.Size
+			deltaObjects = 0
+		}
+		if dstBucket.MaxBytes > 0 && dstBucket.LogicalBytes+otherInFlightBucketBytes-oldDstSize+srcObj.Size > dstBucket.MaxBytes {
+			return storage.ErrQuotaExceeded
+		}
+		if dstObj == nil && dstBucket.MaxObjects > 0 && dstBucket.ObjectCount+1 > dstBucket.MaxObjects {
+			return storage.ErrQuotaExceeded
+		}
+
+		contentType := srcObj.ContentType
+		metaJSON, err := encodeUserMetadata(srcObj.UserMetadata)
+		if err != nil {
+			return err
+		}
+		if in.ReplaceMetadata {
+			contentType = replaceContentType
+			metaJSON = replaceMetaJSON
+		}
+
+		now := date.Now(txCtx).UTC()
+		var oldBlobs []blobRef
+		var dstObjID int64
+
+		if dstObj != nil {
+			refs, err := selectObjectBlobRefs(txCtx, dstObj.ID)
+			if err != nil {
+				return err
+			}
+			oldBlobs = filterBlobRefsExcludingIDs(refs, keepBlobIDs)
+
+			if _, err := db.Exec(txCtx, `
+				UPDATE objects
+				SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?, corrupted_at = NULL, updated_at = ?
+				WHERE id = ?
+			`, srcObj.Size, srcObj.ETag, srcObj.SHA256, contentType, metaJSON, now, dstObj.ID); err != nil {
+				return err
+			}
+			if _, err := db.Exec(txCtx, "DELETE FROM object_segments WHERE object_id = ?", dstObj.ID); err != nil {
+				return err
+			}
+			dstObjID = dstObj.ID
+		} else {
+			dstObjID, err = db.Table("objects").InsertGetID(txCtx, db.Values{
+				"bucket_id":     dstBucket.ID,
+				"key":           in.DestKey,
+				"version_id":    "null",
+				"is_latest":     true,
+				"size":          srcObj.Size,
+				"etag":          srcObj.ETag,
+				"sha256":        srcObj.SHA256,
+				"content_type":  contentType,
+				"user_metadata": metaJSON,
+				"created_at":    now,
+				"updated_at":    now,
+			})
+			if err != nil {
+				return err
+			}
+		}
+
+		segRows := make([]db.Values, 0, len(srcSegs))
+		for _, seg := range srcSegs {
+			segRows = append(segRows, db.Values{
+				"object_id":   dstObjID,
+				"seq":         seg.Seq,
+				"byte_offset": seg.ByteOffset,
+				"blob_offset": seg.BlobOffset,
+				"size":        seg.Size,
+				"blob_id":     seg.BlobID,
+			})
+		}
+		if err := insertObjectSegmentsBatched(txCtx, segRows); err != nil {
+			return err
+		}
+
+		if _, err := db.Exec(txCtx, `
+			UPDATE buckets
+			SET logical_bytes = logical_bytes + ?, object_count = object_count + ?, updated_at = ?
+			WHERE id = ?
+		`, srcObj.Size-oldDstSize, deltaObjects, now, dstBucket.ID); err != nil {
+			return err
+		}
+
+		outObj, err := selectObjectByID(txCtx, dstObjID)
+		if err != nil {
+			return err
+		}
+		res = copyResult{obj: outObj, oldBlobs: oldBlobs}
+		return nil
+	})
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	if len(res.oldBlobs) > 0 {
+		if err := b.eagerUnlinkBlobs(context.WithoutCancel(ctx), res.oldBlobs); err != nil {
+			return storage.Object{}, err
+		}
+	}
+	return res.obj, nil
+}
+
+// RenameObject atomically renames an object within the same `cas` bucket, overwriting any
+// existing destination key (and eagerly unlinking its unreferenced blobs) while preserving
+// object_count ceilings.
+func (b *Backend) RenameObject(ctx context.Context, in storage.RenameObjectInput) (storage.Object, error) {
+	bucketName := in.Bucket
+	if bucketName == "" {
+		bucketName = in.SourceBucket
+	}
+	if bucketName == "" {
+		return storage.Object{}, storage.ErrNoSuchBucket
+	}
+	if in.Bucket != "" && in.SourceBucket != "" && in.Bucket != in.SourceBucket {
+		return storage.Object{}, fmt.Errorf("%w: rename requires same source and destination bucket", storage.ErrInvalidArgument)
+	}
+	if in.SourceVersionID != "" {
+		return storage.Object{}, fmt.Errorf("%w: versionId is not supported on rename", storage.ErrInvalidArgument)
+	}
+	if err := validateCASKey(in.SourceKey); err != nil {
+		return storage.Object{}, err
+	}
+	if err := validateCASKey(in.DestKey); err != nil {
+		return storage.Object{}, err
+	}
+
+	type renameResult struct {
+		obj      storage.Object
+		oldBlobs []blobRef
+	}
+
+	res, err := sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) (renameResult, error) {
+		bucket, err := selectCASBucketByName(txCtx, bucketName)
+		if err != nil {
+			return renameResult{}, err
+		}
+
+		srcObj, err := selectLatestObjectRequired(txCtx, bucket.ID, in.SourceKey)
+		if err != nil {
+			return renameResult{}, err
+		}
+		if err := storage.EvaluatePreconditions(&srcObj, in.SourcePreconditions, true); err != nil {
+			return renameResult{}, err
+		}
+
+		if in.SourceKey == in.DestKey {
+			if err := storage.EvaluatePreconditions(&srcObj, in.DestPreconditions, true); err != nil {
+				return renameResult{}, err
+			}
+			return renameResult{obj: srcObj}, nil
+		}
+
+		dstObj, err := selectLatestObjectOptional(txCtx, bucket.ID, in.DestKey)
+		if err != nil {
+			return renameResult{}, err
+		}
+		if err := storage.EvaluatePreconditions(dstObj, in.DestPreconditions, true); err != nil {
+			return renameResult{}, err
+		}
+
+		now := date.Now(txCtx).UTC()
+		var oldBlobs []blobRef
+		if dstObj != nil {
+			refs, err := selectObjectBlobRefs(txCtx, dstObj.ID)
+			if err != nil {
+				return renameResult{}, err
+			}
+			srcRefs, err := selectObjectBlobRefs(txCtx, srcObj.ID)
+			if err != nil {
+				return renameResult{}, err
+			}
+			keepIDs := make(map[int64]struct{}, len(srcRefs))
+			for _, r := range srcRefs {
+				keepIDs[r.ID] = struct{}{}
+			}
+			oldBlobs = filterBlobRefsExcludingIDs(refs, keepIDs)
+
+			// Delete destination row before updating source key to satisfy objects_bucket_key_version_unique.
+			if _, err := db.Exec(txCtx, "DELETE FROM objects WHERE id = ?", dstObj.ID); err != nil {
+				return renameResult{}, err
+			}
+			if _, err := db.Exec(txCtx, `
+				UPDATE buckets
+				SET logical_bytes = logical_bytes - ?, object_count = object_count - 1, updated_at = ?
+				WHERE id = ?
+			`, dstObj.Size, now, bucket.ID); err != nil {
+				return renameResult{}, err
+			}
+		}
+
+		if _, err := db.Exec(txCtx, "UPDATE objects SET key = ?, updated_at = ? WHERE id = ?", in.DestKey, now, srcObj.ID); err != nil {
+			return renameResult{}, err
+		}
+
+		outObj, err := selectObjectByID(txCtx, srcObj.ID)
+		if err != nil {
+			return renameResult{}, err
+		}
+		return renameResult{obj: outObj, oldBlobs: oldBlobs}, nil
+	})
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	if len(res.oldBlobs) > 0 {
+		if err := b.eagerUnlinkBlobs(context.WithoutCancel(ctx), res.oldBlobs); err != nil {
+			return storage.Object{}, err
+		}
+	}
+	return res.obj, nil
+}
+
+// CreateMultipartUpload initializes a new multipart upload record in SQLite.
+func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMultipartUploadInput) (storage.MultipartUpload, error) {
+	if err := validateCASKey(in.Key); err != nil {
+		return storage.MultipartUpload{}, err
+	}
+
+	contentType := storage.NormalizeContentType(in.ContentType)
+	userMeta, err := storage.NormalizeAndValidateUserMetadata(in.UserMetadata)
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
+	metaJSON, err := encodeUserMetadata(userMeta)
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
+
+	return sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) (storage.MultipartUpload, error) {
+		bucket, err := selectCASBucketByName(txCtx, in.Bucket)
+		if err != nil {
+			return storage.MultipartUpload{}, err
+		}
+
+		now := date.Now(txCtx).UTC()
+		expiresAt := now.Add(b.multipartTTL)
+		uploadID := uuid.NewString()
+
+		id, err := db.Table("multipart_uploads").InsertGetID(txCtx, db.Values{
+			"upload_id":     uploadID,
+			"bucket_id":     bucket.ID,
+			"key":           in.Key,
+			"content_type":  contentType,
+			"user_metadata": metaJSON,
+			"staged_bytes":  int64(0),
+			"expires_at":    expiresAt,
+			"created_at":    now,
+			"updated_at":    now,
+		})
+		if err != nil {
+			return storage.MultipartUpload{}, err
+		}
+
+		return selectMultipartUploadByID(txCtx, id, bucket.Name)
+	})
+}
+
+// UploadPart streams a multipart part to staging, promotes/deduplicates or heals the CAS blob
+// under digestLock, commits multipart_parts + multipart_part_segments, and eagerly unlinks
+// any replaced part blob.
+func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (storage.MultipartPart, error) {
+	if err := validateCASKey(in.Key); err != nil {
+		return storage.MultipartPart{}, err
+	}
+	if in.PartNumber < 1 || in.PartNumber > storage.MaxMultipartPartNumber {
+		return storage.MultipartPart{}, fmt.Errorf("%w: part number %d must be between 1 and %d", storage.ErrInvalidPart, in.PartNumber, storage.MaxMultipartPartNumber)
+	}
+	if in.ContentLength > 0 && in.Body == nil {
+		return storage.MultipartPart{}, fmt.Errorf("%w: nil body with positive content length", storage.ErrInvalidArgument)
+	}
+
+	bucket, err := selectCASBucketByName(ctx, in.Bucket)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	if _, err := selectMultipartUploadRequired(ctx, bucket.ID, in.Key, in.UploadID, bucket.Name); err != nil {
+		return storage.MultipartPart{}, err
+	}
+
+	res, err := b.quota.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      bucket.ID,
+		StorageType:   storage.StorageCAS,
+		ContentLength: in.ContentLength,
+		IsNewObject:   false,
+	}, b.quotaSnapshotFn(bucket.ID))
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	defer res.Release()
+
+	staged, err := b.stagePayload(in.Body, in.ContentLength, res)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	defer staged.cleanup()
+
+	part, oldBlobs, err := b.commitUploadPartUnderDigestLock(ctx, res, &staged, bucket.ID, bucket.Name, in.Key, in.UploadID, in.PartNumber)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+
+	if len(oldBlobs) > 0 {
+		if unlinkErr := b.eagerUnlinkBlobs(context.WithoutCancel(ctx), oldBlobs); unlinkErr != nil {
+			return storage.MultipartPart{}, unlinkErr
+		}
+	}
+	return part, nil
+}
+
+func (b *Backend) commitUploadPartUnderDigestLock(
+	ctx context.Context,
+	res *quota.Reservation,
+	staged *stagedBlob,
+	bucketID int64,
+	bucketName string,
+	key string,
+	uploadID string,
+	partNumber int,
+) (storage.MultipartPart, []blobRef, error) {
+	unlock := b.digestLock.Lock(staged.sha256Hex)
+	defer unlock()
+
+	wroteNewDiskFile, err := b.ensureBlobOnDiskLocked(ctx, staged)
+	if err != nil {
+		if wroteNewDiskFile {
+			b.cleanupUncommittedBlobLocked(context.WithoutCancel(ctx), staged.sha256Hex, staged.blobPath)
+		}
+		return storage.MultipartPart{}, nil, err
+	}
+
+	var (
+		part     storage.MultipartPart
+		oldBlobs []blobRef
+	)
+	commitErr := b.quota.WriteGateCommitWithInFlight(ctx, b.gate, res, bucketID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
+		bucket, err := selectCASBucketByID(txCtx, bucketID)
+		if err != nil {
+			return err
+		}
+		upload, err := selectMultipartUploadRequired(txCtx, bucket.ID, key, uploadID, bucketName)
+		if err != nil {
+			return err
+		}
+
+		now := date.Now(txCtx).UTC()
+		blobID, err := upsertBlobRow(txCtx, staged.sha256Hex, staged.size, staged.storageKey, now)
+		if err != nil {
+			return err
+		}
+
+		existingPart, err := selectMultipartPartOptional(txCtx, upload.ID, partNumber)
+		if err != nil {
+			return err
+		}
+
+		var oldPartSize int64
+		if existingPart != nil {
+			oldPartSize = existingPart.Size
+		}
+		if bucket.MaxBytes > 0 && bucket.LogicalBytes+otherInFlightBucketBytes-oldPartSize+staged.size > bucket.MaxBytes {
+			return storage.ErrQuotaExceeded
+		}
+
+		var partID int64
+		if existingPart != nil {
+			refs, err := selectPartBlobRefs(txCtx, existingPart.ID, existingPart.BlobID)
+			if err != nil {
+				return err
+			}
+			oldBlobs = filterBlobRefsExcludingSHA(refs, staged.sha256Hex)
+
+			if _, err := db.Exec(txCtx, `
+				UPDATE multipart_parts
+				SET size = ?, etag = ?, blob_id = ?, blob_offset = 0, updated_at = ?
+				WHERE id = ?
+			`, staged.size, staged.md5Hex, blobID, now, existingPart.ID); err != nil {
+				return err
+			}
+			if _, err := db.Exec(txCtx, "DELETE FROM multipart_part_segments WHERE multipart_part_id = ?", existingPart.ID); err != nil {
+				return err
+			}
+			partID = existingPart.ID
+		} else {
+			partID, err = db.Table("multipart_parts").InsertGetID(txCtx, db.Values{
+				"multipart_upload_id": upload.ID,
+				"part_number":         partNumber,
+				"size":                staged.size,
+				"etag":                staged.md5Hex,
+				"blob_id":             blobID,
+				"blob_offset":         int64(0),
+				"created_at":          now,
+				"updated_at":          now,
+			})
+			if err != nil {
+				return err
+			}
+		}
+
+		if err := db.Table("multipart_part_segments").Insert(txCtx, db.Values{
+			"multipart_part_id": partID,
+			"seq":               0,
+			"blob_offset":       int64(0),
+			"size":              staged.size,
+			"blob_id":           blobID,
+		}); err != nil {
+			return err
+		}
+
+		deltaBytes := staged.size - oldPartSize
+		if _, err := db.Exec(txCtx, `
+			UPDATE multipart_uploads
+			SET staged_bytes = staged_bytes + ?, updated_at = ?
+			WHERE id = ?
+		`, deltaBytes, now, upload.ID); err != nil {
+			return err
+		}
+		if _, err := db.Exec(txCtx, `
+			UPDATE buckets
+			SET logical_bytes = logical_bytes + ?, updated_at = ?
+			WHERE id = ?
+		`, deltaBytes, now, bucket.ID); err != nil {
+			return err
+		}
+
+		part, err = selectMultipartPartByID(txCtx, partID)
+		return err
+	})
+	if commitErr != nil {
+		if wroteNewDiskFile {
+			b.cleanupUncommittedBlobLocked(context.WithoutCancel(ctx), staged.sha256Hex, staged.blobPath)
+		}
+		return storage.MultipartPart{}, nil, commitErr
+	}
+
+	return part, oldBlobs, nil
+}
+
+// UploadPartCopy performs zero-copy segment slicing from a `cas` source object into a `cas`
+// multipart upload part without reading blob payload bytes.
+func (b *Backend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyInput) (storage.MultipartPart, error) {
+	if err := validateCASKey(in.SourceKey); err != nil {
+		return storage.MultipartPart{}, err
+	}
+	if err := validateCASKey(in.DestKey); err != nil {
+		return storage.MultipartPart{}, err
+	}
+	if in.PartNumber < 1 || in.PartNumber > storage.MaxMultipartPartNumber {
+		return storage.MultipartPart{}, fmt.Errorf("%w: part number %d must be between 1 and %d", storage.ErrInvalidPart, in.PartNumber, storage.MaxMultipartPartNumber)
+	}
+	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
+		return storage.MultipartPart{}, fmt.Errorf("%w: versioned copy is not supported in v1", storage.ErrInvalidArgument)
+	}
+	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix > 0 || in.CopySourceRange.End < 0) {
+		return storage.MultipartPart{}, storage.ErrInvalidRange
+	}
+
+	type copyPartResult struct {
+		part     storage.MultipartPart
+		oldBlobs []blobRef
+	}
+
+	dstBucketInit, err := selectCASBucketByName(ctx, in.DestBucket)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+
+	var res copyPartResult
+	err = b.quota.WriteGateCommitWithInFlight(ctx, b.gate, nil, dstBucketInit.ID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
+		srcBucket, err := selectCASBucketByName(txCtx, in.SourceBucket)
+		if err != nil {
+			return err
+		}
+		dstBucket, err := selectCASBucketByName(txCtx, in.DestBucket)
+		if err != nil {
+			return err
+		}
+
+		upload, err := selectMultipartUploadRequired(txCtx, dstBucket.ID, in.DestKey, in.UploadID, dstBucket.Name)
+		if err != nil {
+			return err
+		}
+
+		srcObj, err := selectLatestObjectRequired(txCtx, srcBucket.ID, in.SourceKey)
+		if err != nil {
+			return err
+		}
+		if srcObj.CorruptedAt != nil {
+			return fmt.Errorf("%w: source object %q is flagged corrupted", storage.ErrCorruptedObject, in.SourceKey)
+		}
+		if err := storage.EvaluatePreconditions(&srcObj, in.SourcePreconditions, true); err != nil {
+			return err
+		}
+
+		var rangeStart, rangeLen int64
+		if in.CopySourceRange != nil {
+			resolved, err := in.CopySourceRange.Resolve(srcObj.Size)
+			if err != nil {
+				return err
+			}
+			rangeStart = resolved.Start
+			rangeLen = resolved.Length
+		} else {
+			rangeStart = 0
+			rangeLen = srcObj.Size
+		}
+
+		srcSegs, err := selectObjectSegmentsWithBlobs(txCtx, srcObj.ID)
+		if err != nil {
+			return err
+		}
+
+		type slicedPartSeg struct {
+			blobID     int64
+			blobOffset int64
+			size       int64
+		}
+
+		var newSegs []slicedPartSeg
+		if rangeLen == 0 {
+			var emptyBlobID int64
+			if len(srcSegs) > 0 {
+				if srcSegs[0].Blob.CorruptedAt != nil {
+					return fmt.Errorf("%w: source blob %s is flagged corrupted", storage.ErrCorruptedObject, srcSegs[0].Blob.SHA256)
+				}
+				emptyBlobID = srcSegs[0].BlobID
+			} else {
+				return fmt.Errorf("%w: source object %q has no segments", storage.ErrCorruptedObject, in.SourceKey)
+			}
+			newSegs = []slicedPartSeg{{
+				blobID:     emptyBlobID,
+				blobOffset: 0,
+				size:       0,
+			}}
+		} else {
+			slices := sliceSegmentsForRange(srcSegs, rangeStart, rangeLen)
+			newSegs = make([]slicedPartSeg, 0, len(slices))
+			for _, sl := range slices {
+				if sl.blob.CorruptedAt != nil {
+					return fmt.Errorf("%w: source blob %s is flagged corrupted", storage.ErrCorruptedObject, sl.blob.SHA256)
+				}
+				newSegs = append(newSegs, slicedPartSeg{
+					blobID:     sl.blob.ID,
+					blobOffset: sl.blobOffset,
+					size:       sl.length,
+				})
+			}
+		}
+
+		keepIDs := make(map[int64]struct{}, len(newSegs))
+		for _, s := range newSegs {
+			keepIDs[s.blobID] = struct{}{}
+		}
+
+		existingPart, err := selectMultipartPartOptional(txCtx, upload.ID, in.PartNumber)
+		if err != nil {
+			return err
+		}
+		var oldPartSize int64
+		var oldBlobs []blobRef
+		if existingPart != nil {
+			oldPartSize = existingPart.Size
+			refs, err := selectPartBlobRefs(txCtx, existingPart.ID, existingPart.BlobID)
+			if err != nil {
+				return err
+			}
+			oldBlobs = filterBlobRefsExcludingIDs(refs, keepIDs)
+		}
+
+		if dstBucket.MaxBytes > 0 && dstBucket.LogicalBytes+otherInFlightBucketBytes-oldPartSize+rangeLen > dstBucket.MaxBytes {
+			return storage.ErrQuotaExceeded
+		}
+
+		var partETag string
+		if !strings.Contains(srcObj.ETag, "-") && in.CopySourceRange == nil {
+			partETag = storage.NormalizeETag(srcObj.ETag)
+		} else {
+			h := md5.New() // #nosec G401 -- deterministic S3 copy-part ETag digest
+			_, _ = fmt.Fprintf(h, "%d:%s:%d:%d", srcBucket.ID, srcObj.ETag, rangeStart, rangeLen)
+			for _, s := range newSegs {
+				_, _ = fmt.Fprintf(h, ";%d:%d:%d", s.blobID, s.blobOffset, s.size)
+			}
+			partETag = hex.EncodeToString(h.Sum(nil))
+		}
+
+		var partBlobID *int64
+		var partBlobOffset int64
+		if len(newSegs) == 1 {
+			id := newSegs[0].blobID
+			partBlobID = &id
+			partBlobOffset = newSegs[0].blobOffset
+		}
+
+		now := date.Now(txCtx).UTC()
+		var partID int64
+		if existingPart != nil {
+			if _, err := db.Exec(txCtx, `
+				UPDATE multipart_parts
+				SET size = ?, etag = ?, blob_id = ?, blob_offset = ?, updated_at = ?
+				WHERE id = ?
+			`, rangeLen, partETag, partBlobID, partBlobOffset, now, existingPart.ID); err != nil {
+				return err
+			}
+			if _, err := db.Exec(txCtx, "DELETE FROM multipart_part_segments WHERE multipart_part_id = ?", existingPart.ID); err != nil {
+				return err
+			}
+			partID = existingPart.ID
+		} else {
+			partID, err = db.Table("multipart_parts").InsertGetID(txCtx, db.Values{
+				"multipart_upload_id": upload.ID,
+				"part_number":         in.PartNumber,
+				"size":                rangeLen,
+				"etag":                partETag,
+				"blob_id":             partBlobID,
+				"blob_offset":         partBlobOffset,
+				"created_at":          now,
+				"updated_at":          now,
+			})
+			if err != nil {
+				return err
+			}
+		}
+
+		segRows := make([]db.Values, 0, len(newSegs))
+		for seq, s := range newSegs {
+			segRows = append(segRows, db.Values{
+				"multipart_part_id": partID,
+				"seq":               seq,
+				"blob_offset":       s.blobOffset,
+				"size":              s.size,
+				"blob_id":           s.blobID,
+			})
+		}
+		if err := insertMultipartPartSegmentsBatched(txCtx, segRows); err != nil {
+			return err
+		}
+
+		deltaBytes := rangeLen - oldPartSize
+		if _, err := db.Exec(txCtx, `
+			UPDATE multipart_uploads
+			SET staged_bytes = staged_bytes + ?, updated_at = ?
+			WHERE id = ?
+		`, deltaBytes, now, upload.ID); err != nil {
+			return err
+		}
+		if _, err := db.Exec(txCtx, `
+			UPDATE buckets
+			SET logical_bytes = logical_bytes + ?, updated_at = ?
+			WHERE id = ?
+		`, deltaBytes, now, dstBucket.ID); err != nil {
+			return err
+		}
+
+		outPart, err := selectMultipartPartByID(txCtx, partID)
+		if err != nil {
+			return err
+		}
+		res = copyPartResult{part: outPart, oldBlobs: oldBlobs}
+		return nil
+	})
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+
+	if len(res.oldBlobs) > 0 {
+		if err := b.eagerUnlinkBlobs(context.WithoutCancel(ctx), res.oldBlobs); err != nil {
+			return storage.MultipartPart{}, err
+		}
+	}
+	return res.part, nil
+}
+
+// CompleteMultipartUpload validates part ordering/ETags/sizes, flattens part segments into
+// object_segments without copying payload bytes, and eagerly unlinks overwritten object blobs
+// as well as any unused uploaded part blobs.
+func (b *Backend) CompleteMultipartUpload(ctx context.Context, in storage.CompleteMultipartUploadInput) (storage.Object, error) {
+	if err := validateCASKey(in.Key); err != nil {
+		return storage.Object{}, err
+	}
+
+	type completeResult struct {
+		obj      storage.Object
+		oldBlobs []blobRef
+	}
+
+	bucketInit, err := selectCASBucketByName(ctx, in.Bucket)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	var res completeResult
+	err = b.quota.WriteGateCommitWithInFlight(ctx, b.gate, nil, bucketInit.ID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
+		bucket, err := selectCASBucketByName(txCtx, in.Bucket)
+		if err != nil {
+			return err
+		}
+
+		upload, err := selectMultipartUploadRequired(txCtx, bucket.ID, in.Key, in.UploadID, bucket.Name)
+		if err != nil {
+			return err
+		}
+
+		if len(in.Parts) == 0 {
+			return fmt.Errorf("%w: at least one part is required", storage.ErrInvalidPart)
+		}
+
+		prevPartNum := 0
+		for i, cp := range in.Parts {
+			if cp.PartNumber < 1 || cp.PartNumber > storage.MaxMultipartPartNumber {
+				return fmt.Errorf("%w: part number %d out of range", storage.ErrInvalidPart, cp.PartNumber)
+			}
+			if i > 0 && cp.PartNumber <= prevPartNum {
+				return storage.ErrInvalidPartOrder
+			}
+			prevPartNum = cp.PartNumber
+		}
+
+		uploadedParts, err := selectAllMultipartParts(txCtx, upload.ID)
+		if err != nil {
+			return err
+		}
+		partsByNumber := make(map[int]storage.MultipartPart, len(uploadedParts))
+		for _, p := range uploadedParts {
+			partsByNumber[p.PartNumber] = p
+		}
+
+		segsByPartID, err := selectAllMultipartPartSegments(txCtx, upload.ID)
+		if err != nil {
+			return err
+		}
+
+		requestedPartIDs := make(map[int64]struct{}, len(in.Parts))
+		partETags := make([]string, 0, len(in.Parts))
+		var totalSize int64
+
+		for i, reqPart := range in.Parts {
+			up, ok := partsByNumber[reqPart.PartNumber]
+			if !ok {
+				return fmt.Errorf("%w: missing part %d", storage.ErrInvalidPart, reqPart.PartNumber)
+			}
+			if storage.NormalizeETag(reqPart.ETag) != storage.NormalizeETag(up.ETag) {
+				return fmt.Errorf("%w: part %d ETag mismatch", storage.ErrInvalidPart, reqPart.PartNumber)
+			}
+			if i < len(in.Parts)-1 && up.Size < storage.MinMultipartPartSize {
+				return fmt.Errorf("%w: part %d size %d is below minimum %d", storage.ErrEntityTooSmall, reqPart.PartNumber, up.Size, storage.MinMultipartPartSize)
+			}
+			requestedPartIDs[up.ID] = struct{}{}
+			partETags = append(partETags, up.ETag)
+			totalSize += up.Size
+		}
+
+		multipartETag, err := storage.ComputeMultipartETag(partETags)
+		if err != nil {
+			return err
+		}
+
+		existingObj, err := selectLatestObjectOptional(txCtx, bucket.ID, in.Key)
+		if err != nil {
+			return err
+		}
+		if err := storage.EvaluatePreconditions(existingObj, in.DestinationPreconditions, true); err != nil {
+			return err
+		}
+		if existingObj == nil && bucket.MaxObjects > 0 && bucket.ObjectCount+1 > bucket.MaxObjects {
+			return storage.ErrQuotaExceeded
+		}
+
+		var oldObjSize int64
+		var deltaObjects int64 = 1
+		if existingObj != nil {
+			oldObjSize = existingObj.Size
+			deltaObjects = 0
+		}
+		newLogical := bucket.LogicalBytes - upload.StagedBytes - oldObjSize + totalSize
+		if newLogical < 0 {
+			newLogical = 0
+		}
+		if bucket.MaxBytes > 0 && newLogical+otherInFlightBucketBytes > bucket.MaxBytes {
+			return storage.ErrQuotaExceeded
+		}
+
+		type flatSeg struct {
+			blobID     int64
+			blobOffset int64
+			byteOffset int64
+			size       int64
+		}
+
+		flatSegs := make([]flatSeg, 0, len(in.Parts))
+		keepBlobIDs := make(map[int64]struct{}, len(in.Parts))
+		var droppedZeroRefs []int64
+		var byteOffset int64
+
+		for _, reqPart := range in.Parts {
+			up := partsByNumber[reqPart.PartNumber]
+			partSegs := segsByPartID[up.ID]
+			if len(partSegs) == 0 && up.BlobID != nil {
+				partSegs = []partSegmentRow{{
+					MultipartPartID: up.ID,
+					Seq:             0,
+					BlobOffset:      up.BlobOffset,
+					Size:            up.Size,
+					BlobID:          *up.BlobID,
+				}}
+			}
+			for _, ps := range partSegs {
+				if totalSize > 0 && ps.Size == 0 {
+					droppedZeroRefs = append(droppedZeroRefs, ps.BlobID)
+					continue
+				}
+				flatSegs = append(flatSegs, flatSeg{
+					blobID:     ps.BlobID,
+					blobOffset: ps.BlobOffset,
+					byteOffset: byteOffset,
+					size:       ps.Size,
+				})
+				keepBlobIDs[ps.BlobID] = struct{}{}
+				byteOffset += ps.Size
+				if totalSize == 0 {
+					break
+				}
+			}
+		}
+
+		// Collect old blob refs from overwritten object AND unused (or dropped 0-byte) parts before deleting upload.
+		var candidateRefs []blobRef
+		if existingObj != nil {
+			objRefs, err := selectObjectBlobRefs(txCtx, existingObj.ID)
+			if err != nil {
+				return err
+			}
+			candidateRefs = append(candidateRefs, objRefs...)
+		}
+		uploadBlobRefs, err := selectUploadBlobRefsForUnusedParts(txCtx, upload.ID, requestedPartIDs, droppedZeroRefs)
+		if err != nil {
+			return err
+		}
+		candidateRefs = append(candidateRefs, uploadBlobRefs...)
+		oldBlobs := filterBlobRefsExcludingIDs(candidateRefs, keepBlobIDs)
+
+		if _, err := db.Exec(txCtx, "DELETE FROM multipart_uploads WHERE id = ?", upload.ID); err != nil {
+			return err
+		}
+
+		metaJSON, err := encodeUserMetadata(upload.UserMetadata)
+		if err != nil {
+			return err
+		}
+		now := date.Now(txCtx).UTC()
+		var objID int64
+		var nilSHA *string
+
+		if existingObj != nil {
+			if _, err := db.Exec(txCtx, `
+				UPDATE objects
+				SET is_latest = 1, size = ?, etag = ?, sha256 = NULL, content_type = ?, user_metadata = ?, corrupted_at = NULL, updated_at = ?
+				WHERE id = ?
+			`, totalSize, multipartETag, upload.ContentType, metaJSON, now, existingObj.ID); err != nil {
+				return err
+			}
+			if _, err := db.Exec(txCtx, "DELETE FROM object_segments WHERE object_id = ?", existingObj.ID); err != nil {
+				return err
+			}
+			objID = existingObj.ID
+		} else {
+			objID, err = db.Table("objects").InsertGetID(txCtx, db.Values{
+				"bucket_id":     bucket.ID,
+				"key":           in.Key,
+				"version_id":    "null",
+				"is_latest":     true,
+				"size":          totalSize,
+				"etag":          multipartETag,
+				"sha256":        nilSHA,
+				"content_type":  upload.ContentType,
+				"user_metadata": metaJSON,
+				"created_at":    now,
+				"updated_at":    now,
+			})
+			if err != nil {
+				return err
+			}
+		}
+
+		segRows := make([]db.Values, 0, len(flatSegs))
+		for seq, fs := range flatSegs {
+			segRows = append(segRows, db.Values{
+				"object_id":   objID,
+				"seq":         seq,
+				"byte_offset": fs.byteOffset,
+				"blob_offset": fs.blobOffset,
+				"size":        fs.size,
+				"blob_id":     fs.blobID,
+			})
+		}
+		if err := insertObjectSegmentsBatched(txCtx, segRows); err != nil {
+			return err
+		}
+
+		if _, err := db.Exec(txCtx, `
+			UPDATE buckets
+			SET logical_bytes = ?, object_count = object_count + ?, updated_at = ?
+			WHERE id = ?
+		`, newLogical, deltaObjects, now, bucket.ID); err != nil {
+			return err
+		}
+
+		outObj, err := selectObjectByID(txCtx, objID)
+		if err != nil {
+			return err
+		}
+		res = completeResult{obj: outObj, oldBlobs: oldBlobs}
+		return nil
+	})
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	if len(res.oldBlobs) > 0 {
+		if err := b.eagerUnlinkBlobs(context.WithoutCancel(ctx), res.oldBlobs); err != nil {
+			return storage.Object{}, err
+		}
+	}
+	return res.obj, nil
+}
+
+// AbortMultipartUpload deletes the multipart upload, subtracts staged_bytes from the bucket,
+// and eagerly unlinks any uploaded part blobs with zero remaining references.
+func (b *Backend) AbortMultipartUpload(ctx context.Context, in storage.AbortMultipartUploadInput) error {
+	if err := validateCASKey(in.Key); err != nil {
+		return err
+	}
+
+	partBlobs, err := sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) ([]blobRef, error) {
+		bucket, err := selectCASBucketByName(txCtx, in.Bucket)
+		if err != nil {
+			return nil, err
+		}
+
+		upload, err := selectMultipartUploadRequired(txCtx, bucket.ID, in.Key, in.UploadID, bucket.Name)
+		if err != nil {
+			return nil, err
+		}
+
+		refs, err := selectAllUploadBlobRefs(txCtx, upload.ID)
+		if err != nil {
+			return nil, err
+		}
+
+		if _, err := db.Exec(txCtx, "DELETE FROM multipart_uploads WHERE id = ?", upload.ID); err != nil {
+			return nil, err
+		}
+
+		now := date.Now(txCtx).UTC()
+		if _, err := db.Exec(txCtx, `
+			UPDATE buckets
+			SET logical_bytes = MAX(0, logical_bytes - ?), updated_at = ?
+			WHERE id = ?
+		`, upload.StagedBytes, now, bucket.ID); err != nil {
+			return nil, err
+		}
+
+		return refs, nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if len(partBlobs) > 0 {
+		return b.eagerUnlinkBlobs(context.WithoutCancel(ctx), partBlobs)
+	}
+	return nil
+}
+
+// ListMultipartUploads lists active multipart uploads ordered by (key COLLATE BINARY, upload_id)
+// with optional Prefix and Delimiter CommonPrefix grouping.
+func (b *Backend) ListMultipartUploads(ctx context.Context, in storage.ListMultipartUploadsInput) (storage.ListMultipartUploadsOutput, error) {
+	bucket, err := selectCASBucketByName(ctx, in.Bucket)
+	if err != nil {
+		return storage.ListMultipartUploadsOutput{}, err
+	}
+
+	maxUploads, err := resolveListLimit(in.MaxUploads)
+	if err != nil {
+		return storage.ListMultipartUploadsOutput{}, err
+	}
+
+	out := storage.ListMultipartUploadsOutput{
+		Bucket:         in.Bucket,
+		Prefix:         in.Prefix,
+		Delimiter:      in.Delimiter,
+		KeyMarker:      in.KeyMarker,
+		UploadIDMarker: in.UploadIDMarker,
+		MaxUploads:     maxUploads,
+	}
+	if maxUploads == 0 {
+		return out, nil
+	}
+
+	if in.Delimiter == "" {
+		rows, err := selectMultipartUploadListBatch(ctx, bucket.ID, in.Prefix, in.KeyMarker, in.UploadIDMarker, maxUploads+1)
+		if err != nil {
+			return storage.ListMultipartUploadsOutput{}, err
+		}
+		if len(rows) > maxUploads {
+			out.IsTruncated = true
+			rows = rows[:maxUploads]
+		}
+		out.Uploads = make([]storage.MultipartUpload, 0, len(rows))
+		for _, row := range rows {
+			up, convErr := row.toStorageUpload(bucket.Name)
+			if convErr != nil {
+				return storage.ListMultipartUploadsOutput{}, convErr
+			}
+			out.Uploads = append(out.Uploads, up)
+		}
+		if out.IsTruncated && len(out.Uploads) > 0 {
+			last := out.Uploads[len(out.Uploads)-1]
+			out.NextKeyMarker = last.Key
+			out.NextUploadIDMarker = last.UploadID
+		}
+		return out, nil
+	}
+
+	batchLimit := min(max(maxUploads*2, 256), maxListLimit)
+	var (
+		slotCount      int
+		activeCP       string
+		lastKey        string
+		lastUploadID   string
+		lastWasPrefix  bool
+		keyMarker      = in.KeyMarker
+		uploadIDMarker = in.UploadIDMarker
+	)
+
+	for {
+		rows, err := selectMultipartUploadListBatch(ctx, bucket.ID, in.Prefix, keyMarker, uploadIDMarker, batchLimit)
+		if err != nil {
+			return storage.ListMultipartUploadsOutput{}, err
+		}
+		if len(rows) == 0 {
+			break
+		}
+
+		for _, row := range rows {
+			rest := strings.TrimPrefix(row.Key, in.Prefix)
+			if idx := strings.Index(rest, in.Delimiter); idx >= 0 {
+				cp := in.Prefix + rest[:idx+len(in.Delimiter)]
+				if cp == activeCP {
+					lastKey = row.Key
+					lastUploadID = row.UploadID
+					lastWasPrefix = true
+					continue
+				}
+				if slotCount >= maxUploads {
+					out.IsTruncated = true
+					out.NextKeyMarker = lastKey
+					if !lastWasPrefix {
+						out.NextUploadIDMarker = lastUploadID
+					}
+					return out, nil
+				}
+				activeCP = cp
+				out.CommonPrefixes = append(out.CommonPrefixes, storage.CommonPrefix{Prefix: cp})
+				slotCount++
+				lastKey = row.Key
+				lastUploadID = row.UploadID
+				lastWasPrefix = true
+			} else {
+				activeCP = ""
+				if slotCount >= maxUploads {
+					out.IsTruncated = true
+					out.NextKeyMarker = lastKey
+					if !lastWasPrefix {
+						out.NextUploadIDMarker = lastUploadID
+					}
+					return out, nil
+				}
+				up, convErr := row.toStorageUpload(bucket.Name)
+				if convErr != nil {
+					return storage.ListMultipartUploadsOutput{}, convErr
+				}
+				out.Uploads = append(out.Uploads, up)
+				slotCount++
+				lastKey = row.Key
+				lastUploadID = row.UploadID
+				lastWasPrefix = false
+			}
+		}
+
+		if len(rows) < batchLimit {
+			break
+		}
+		lastRow := rows[len(rows)-1]
+		keyMarker = lastRow.Key
+		uploadIDMarker = lastRow.UploadID
+	}
+
+	return out, nil
+}
+
+// ListParts returns uploaded parts for an active multipart upload ordered by part_number ASC.
+func (b *Backend) ListParts(ctx context.Context, in storage.ListPartsInput) (storage.ListPartsOutput, error) {
+	if err := validateCASKey(in.Key); err != nil {
+		return storage.ListPartsOutput{}, err
+	}
+
+	bucket, err := selectCASBucketByName(ctx, in.Bucket)
+	if err != nil {
+		return storage.ListPartsOutput{}, err
+	}
+
+	upload, err := selectMultipartUploadRequired(ctx, bucket.ID, in.Key, in.UploadID, bucket.Name)
+	if err != nil {
+		return storage.ListPartsOutput{}, err
+	}
+
+	maxParts, err := resolveListLimit(in.MaxParts)
+	if err != nil {
+		return storage.ListPartsOutput{}, err
+	}
+
+	out := storage.ListPartsOutput{
+		Bucket:           in.Bucket,
+		Key:              in.Key,
+		UploadID:         in.UploadID,
+		PartNumberMarker: in.PartNumberMarker,
+		MaxParts:         maxParts,
+	}
+	if maxParts == 0 {
+		return out, nil
+	}
+
+	rows, err := db.Select[multipartPartRow](ctx, `
+		SELECT id, multipart_upload_id, part_number, size, etag, blob_id, blob_offset, created_at, updated_at
+		FROM multipart_parts
+		WHERE multipart_upload_id = ? AND part_number > ?
+		ORDER BY part_number ASC
+		LIMIT ?
+	`, upload.ID, in.PartNumberMarker, maxParts+1)
+	if err != nil {
+		return storage.ListPartsOutput{}, err
+	}
+
+	if len(rows) > maxParts {
+		out.IsTruncated = true
+		rows = rows[:maxParts]
+	}
+
+	out.Parts = make([]storage.MultipartPart, 0, len(rows))
+	for _, r := range rows {
+		out.Parts = append(out.Parts, r.toStoragePart())
+	}
+	if out.IsTruncated && len(out.Parts) > 0 {
+		out.NextPartNumberMarker = out.Parts[len(out.Parts)-1].PartNumber
+	}
+	return out, nil
+}
+
+// --- Staging, Disk Promotion, and Eager Unlink Helpers ---
+
+type stagedBlob struct {
+	tmpPath    string
+	sha256Hex  string
+	md5Hex     string
+	storageKey string
+	shardDir   string
+	blobPath   string
+	size       int64
+	untrack    func()
+	removed    bool
+}
+
+func (s *stagedBlob) cleanup() {
+	if !s.removed && s.tmpPath != "" {
+		_ = os.Remove(s.tmpPath)
+		s.removed = true
+	}
+	if s.untrack != nil {
+		s.untrack()
+	}
+}
+
+func (b *Backend) stagePayload(body io.Reader, declaredLen int64, res *quota.Reservation) (stagedBlob, error) {
+	if body == nil {
+		body = bytes.NewReader(nil)
+	}
+	if err := os.MkdirAll(b.dirs.CASStagingDir(), layout.DirMode); err != nil {
+		return stagedBlob{}, fmt.Errorf("ensure cas staging dir: %w", err)
+	}
+
+	tmpPath := filepath.Join(b.dirs.CASStagingDir(), "put-"+uuid.NewString()+".tmp")
+	untrack := b.staging.Track(tmpPath)
+
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, layout.FileMode) //nolint:gosec // G304: generated UUID staging path inside CASStagingDir
+	if err != nil {
+		untrack()
+		return stagedBlob{}, fmt.Errorf("create staging file: %w", err)
+	}
+
+	removeOnErr := func() {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		untrack()
+	}
+
+	shaH := sha256.New()
+	md5H := md5.New() // #nosec G401 -- S3 ETag specification requires MD5
+	mw := io.MultiWriter(f, shaH, md5H)
+
+	written, err := io.Copy(mw, res.BoundedReader(body))
+	if err != nil {
+		removeOnErr()
+		return stagedBlob{}, err
+	}
+	if declaredLen >= 0 && written != declaredLen {
+		removeOnErr()
+		return stagedBlob{}, fmt.Errorf("%w: content length mismatch (declared %d, got %d)", storage.ErrInvalidArgument, declaredLen, written)
+	}
+
+	if !b.devMode {
+		if err := f.Sync(); err != nil {
+			removeOnErr()
+			return stagedBlob{}, fmt.Errorf("sync staging file: %w", err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		untrack()
+		return stagedBlob{}, fmt.Errorf("close staging file: %w", err)
+	}
+
+	sha256Hex := hex.EncodeToString(shaH.Sum(nil))
+	md5Hex := hex.EncodeToString(md5H.Sum(nil))
+	prefix := sha256Hex[:2]
+	shardDir := filepath.Join(b.dirs.CASBlobsDir(), prefix)
+
+	return stagedBlob{
+		tmpPath:    tmpPath,
+		sha256Hex:  sha256Hex,
+		md5Hex:     md5Hex,
+		storageKey: prefix + "/" + sha256Hex,
+		shardDir:   shardDir,
+		blobPath:   filepath.Join(shardDir, sha256Hex),
+		size:       written,
+		untrack:    untrack,
+	}, nil
+}
+
+func (b *Backend) ensureBlobOnDiskLocked(ctx context.Context, staged *stagedBlob) (bool, error) {
+	type existingBlobStatus struct {
+		CorruptedAt *time.Time `db:"corrupted_at"`
+		Size        int64      `db:"size"`
+	}
+
+	existing, err := db.SelectOne[existingBlobStatus](ctx, "SELECT corrupted_at, size FROM blobs WHERE sha256 = ?", staged.sha256Hex)
+	needWrite := false
+	switch {
+	case db.IsNotFound(err):
+		needWrite = true
+	case err != nil:
+		return false, err
+	case existing.CorruptedAt != nil || existing.Size != staged.size:
+		needWrite = true
+	default:
+		info, statErr := os.Stat(staged.blobPath)
+		if statErr != nil || info.Size() != staged.size {
+			needWrite = true
+		}
+	}
+
+	if !needWrite {
+		_ = os.Remove(staged.tmpPath)
+		staged.removed = true
+		return false, nil
+	}
+
+	if err := os.MkdirAll(staged.shardDir, layout.DirMode); err != nil {
+		return false, fmt.Errorf("create blob shard dir %s: %w", staged.shardDir, err)
+	}
+	// Clear read-only mode if healing an existing corrupted blob file before rename.
+	if err := os.Chmod(staged.blobPath, layout.FileMode); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("clear read-only mode on %s: %w", staged.blobPath, err)
+	}
+	if err := os.Rename(staged.tmpPath, staged.blobPath); err != nil {
+		return false, fmt.Errorf("promote staging blob %s: %w", staged.sha256Hex, err)
+	}
+	staged.removed = true
+
+	if err := os.Chmod(staged.blobPath, blobFileMode); err != nil {
+		return true, fmt.Errorf("chmod blob %s: %w", staged.sha256Hex, err)
+	}
+	if !b.devMode {
+		if err := layout.SyncDir(staged.shardDir); err != nil {
+			return true, fmt.Errorf("sync blob shard dir %s: %w", staged.shardDir, err)
+		}
+	}
+	return true, nil
+}
+
+func (b *Backend) cleanupUncommittedBlobLocked(ctx context.Context, sha256Hex, blobPath string) {
+	exists, err := db.SelectOne[int](ctx, "SELECT EXISTS(SELECT 1 FROM blobs WHERE sha256 = ?)", sha256Hex)
+	if err != nil || exists != 0 {
+		return
+	}
+	_ = layout.RemoveReadOnly(blobPath)
+}
+
+func (b *Backend) eagerUnlinkBlobs(ctx context.Context, refs []blobRef) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(refs))
+	for _, ref := range refs {
+		if ref.ID == 0 {
+			continue
+		}
+		if _, ok := seen[ref.ID]; ok {
+			continue
+		}
+		seen[ref.ID] = struct{}{}
+
+		if err := b.eagerUnlinkSingleBlob(ctx, ref); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *Backend) eagerUnlinkSingleBlob(ctx context.Context, ref blobRef) error {
+	unlock := b.digestLock.Lock(ref.SHA256)
+	defer unlock()
+
+	deleted, err := sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) (bool, error) {
+		inUse, err := db.SelectOne[int](txCtx, `
+			SELECT (
+				EXISTS(SELECT 1 FROM object_segments WHERE blob_id = ?) OR
+				EXISTS(SELECT 1 FROM multipart_part_segments WHERE blob_id = ?) OR
+				EXISTS(SELECT 1 FROM multipart_parts WHERE blob_id = ?)
+			)
+		`, ref.ID, ref.ID, ref.ID)
+		if err != nil {
+			return false, err
+		}
+		if inUse != 0 {
+			return false, nil
+		}
+
+		res, err := db.Exec(txCtx, "DELETE FROM blobs WHERE id = ?", ref.ID)
+		if err != nil {
+			return false, err
+		}
+		affected, _ := res.RowsAffected()
+		return affected > 0, nil
+	})
+	if err != nil {
+		return err
+	}
+	if !deleted {
+		return nil
+	}
+
+	blobPath, err := b.blobPathFromStorageKey(ref.StorageKey)
+	if err != nil {
+		return err
+	}
+	if err := layout.RemoveReadOnly(blobPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove unreferenced blob %s: %w", ref.SHA256, err)
+	}
+	return nil
+}
+
+// --- Quota Snapshot & SQLite Queries ---
+
+func (b *Backend) quotaSnapshotFn(bucketID int64) func(context.Context) (quota.Snapshot, error) {
+	return func(ctx context.Context) (quota.Snapshot, error) {
+		bucket, err := selectCASBucketByID(ctx, bucketID)
+		if err != nil {
+			return quota.Snapshot{}, err
+		}
+		globalDisk, err := db.SelectOne[int64](ctx, `
+			SELECT
+				COALESCE((SELECT SUM(stored_size) FROM blobs), 0) +
+				COALESCE((SELECT SUM(o.size) FROM objects o JOIN buckets b ON b.id = o.bucket_id WHERE b.storage_type = 'filetree'), 0) +
+				COALESCE((SELECT SUM(u.staged_bytes) FROM multipart_uploads u JOIN buckets b ON b.id = u.bucket_id WHERE b.storage_type = 'filetree'), 0)
+		`)
+		if err != nil {
+			return quota.Snapshot{}, err
+		}
+		return quota.Snapshot{
+			BucketMaxBytes:   bucket.MaxBytes,
+			BucketMaxObjects: bucket.MaxObjects,
+			CommittedBytes:   bucket.LogicalBytes,
+			CommittedObjects: bucket.ObjectCount,
+			GlobalDiskUsed:   globalDisk,
+		}, nil
+	}
+}
+
+func validateCASKey(key string) error {
+	if key == "" || !utf8.ValidString(key) {
+		return storage.ErrInvalidKey
+	}
+	return nil
+}
+
+func resolveListLimit(raw *int) (int, error) {
+	if raw == nil {
+		return maxListLimit, nil
+	}
+	if *raw < 0 {
+		return 0, fmt.Errorf("%w: list limit must be non-negative", storage.ErrInvalidArgument)
+	}
+	if *raw > maxListLimit {
+		return maxListLimit, nil
+	}
+	return *raw, nil
+}
+
+func encodeUserMetadata(meta map[string]string) (string, error) {
+	if len(meta) == 0 {
+		return "{}", nil
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return "", fmt.Errorf("encode user metadata: %w", err)
+	}
+	return string(raw), nil
+}
+
+func decodeUserMetadata(raw string) (map[string]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return map[string]string{}, nil
+	}
+	var out map[string]string
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return nil, fmt.Errorf("decode user metadata: %w", err)
+	}
+	if out == nil {
+		out = map[string]string{}
+	}
+	return out, nil
+}
+
+type bucketRow struct {
+	ID              int64     `db:"id"`
+	Name            string    `db:"name"`
+	StorageType     string    `db:"storage_type"`
+	OwnerID         *int64    `db:"owner_id"`
+	AnonymousAccess string    `db:"anonymous_access"`
+	CORSRules       *string   `db:"cors_rules"`
+	MaxBytes        int64     `db:"max_bytes"`
+	MaxObjects      int64     `db:"max_objects"`
+	LogicalBytes    int64     `db:"logical_bytes"`
+	ObjectCount     int64     `db:"object_count"`
+	DirtyScan       bool      `db:"dirty_scan"`
+	CreatedAt       time.Time `db:"created_at"`
+	UpdatedAt       time.Time `db:"updated_at"`
+}
+
+func (r bucketRow) toStorageBucket() storage.Bucket {
+	var cors string
+	if r.CORSRules != nil {
+		cors = *r.CORSRules
+	}
+	return storage.Bucket{
+		ID:              r.ID,
+		Name:            r.Name,
+		StorageType:     storage.StorageType(r.StorageType),
+		OwnerID:         r.OwnerID,
+		AnonymousAccess: storage.AnonymousAccess(r.AnonymousAccess),
+		CORSRules:       cors,
+		MaxBytes:        r.MaxBytes,
+		MaxObjects:      r.MaxObjects,
+		LogicalBytes:    r.LogicalBytes,
+		ObjectCount:     r.ObjectCount,
+		DirtyScan:       r.DirtyScan,
+		CreatedAt:       r.CreatedAt,
+		UpdatedAt:       r.UpdatedAt,
+	}
+}
+
+type objectRow struct {
+	ID             int64      `db:"id"`
+	BucketID       int64      `db:"bucket_id"`
+	Key            string     `db:"key"`
+	VersionID      string     `db:"version_id"`
+	IsLatest       bool       `db:"is_latest"`
+	Size           int64      `db:"size"`
+	ETag           string     `db:"etag"`
+	SHA256         *string    `db:"sha256"`
+	ContentType    string     `db:"content_type"`
+	UserMetadata   string     `db:"user_metadata"`
+	FileMtimeNs    *int64     `db:"file_mtime_ns"`
+	CorruptedAt    *time.Time `db:"corrupted_at"`
+	LastVerifiedAt *time.Time `db:"last_verified_at"`
+	CreatedAt      time.Time  `db:"created_at"`
+	UpdatedAt      time.Time  `db:"updated_at"`
+}
+
+func (r objectRow) toStorageObject() (storage.Object, error) {
+	meta, err := decodeUserMetadata(r.UserMetadata)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	return storage.Object{
+		ID:             r.ID,
+		BucketID:       r.BucketID,
+		Key:            r.Key,
+		VersionID:      r.VersionID,
+		IsLatest:       r.IsLatest,
+		Size:           r.Size,
+		ETag:           r.ETag,
+		SHA256:         r.SHA256,
+		ContentType:    r.ContentType,
+		UserMetadata:   meta,
+		FileMtimeNs:    r.FileMtimeNs,
+		CorruptedAt:    r.CorruptedAt,
+		LastVerifiedAt: r.LastVerifiedAt,
+		CreatedAt:      r.CreatedAt,
+		UpdatedAt:      r.UpdatedAt,
+	}, nil
+}
+
+type multipartUploadRow struct {
+	ID           int64     `db:"id"`
+	UploadID     string    `db:"upload_id"`
+	BucketID     int64     `db:"bucket_id"`
+	Key          string    `db:"key"`
+	ContentType  string    `db:"content_type"`
+	UserMetadata string    `db:"user_metadata"`
+	StagedBytes  int64     `db:"staged_bytes"`
+	ExpiresAt    time.Time `db:"expires_at"`
+	CreatedAt    time.Time `db:"created_at"`
+	UpdatedAt    time.Time `db:"updated_at"`
+}
+
+func (r multipartUploadRow) toStorageUpload(bucketName string) (storage.MultipartUpload, error) {
+	meta, err := decodeUserMetadata(r.UserMetadata)
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
+	return storage.MultipartUpload{
+		ID:           r.ID,
+		UploadID:     r.UploadID,
+		BucketID:     r.BucketID,
+		Bucket:       bucketName,
+		Key:          r.Key,
+		ContentType:  r.ContentType,
+		UserMetadata: meta,
+		StagedBytes:  r.StagedBytes,
+		ExpiresAt:    r.ExpiresAt,
+		CreatedAt:    r.CreatedAt,
+		UpdatedAt:    r.UpdatedAt,
+	}, nil
+}
+
+type multipartPartRow struct {
+	ID                int64     `db:"id"`
+	MultipartUploadID int64     `db:"multipart_upload_id"`
+	PartNumber        int       `db:"part_number"`
+	Size              int64     `db:"size"`
+	ETag              string    `db:"etag"`
+	BlobID            *int64    `db:"blob_id"`
+	BlobOffset        int64     `db:"blob_offset"`
+	CreatedAt         time.Time `db:"created_at"`
+	UpdatedAt         time.Time `db:"updated_at"`
+}
+
+func (r multipartPartRow) toStoragePart() storage.MultipartPart {
+	return storage.MultipartPart{
+		ID:                r.ID,
+		MultipartUploadID: r.MultipartUploadID,
+		PartNumber:        r.PartNumber,
+		Size:              r.Size,
+		ETag:              r.ETag,
+		BlobID:            r.BlobID,
+		BlobOffset:        r.BlobOffset,
+		CreatedAt:         r.CreatedAt,
+		UpdatedAt:         r.UpdatedAt,
+	}
+}
+
+type partSegmentRow struct {
+	ID              int64 `db:"id"`
+	MultipartPartID int64 `db:"multipart_part_id"`
+	Seq             int   `db:"seq"`
+	BlobOffset      int64 `db:"blob_offset"`
+	Size            int64 `db:"size"`
+	BlobID          int64 `db:"blob_id"`
+}
+
+type blobRef struct {
+	ID         int64  `db:"id"`
+	SHA256     string `db:"sha256"`
+	StorageKey string `db:"storage_key"`
+}
+
+func selectBucketByID(ctx context.Context, id int64) (storage.Bucket, error) {
+	row, err := db.SelectOne[bucketRow](ctx, `
+		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules, max_bytes, max_objects, logical_bytes, object_count, dirty_scan, created_at, updated_at
+		FROM buckets
+		WHERE id = ?
+	`, id)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return storage.Bucket{}, storage.ErrNoSuchBucket
+		}
+		return storage.Bucket{}, err
+	}
+	return row.toStorageBucket(), nil
+}
+
+func selectCASBucketByID(ctx context.Context, id int64) (storage.Bucket, error) {
+	bucket, err := selectBucketByID(ctx, id)
+	if err != nil {
+		return storage.Bucket{}, err
+	}
+	if bucket.StorageType != storage.StorageCAS {
+		return storage.Bucket{}, fmt.Errorf("%w: bucket %q is %q, expected cas", storage.ErrConflict, bucket.Name, bucket.StorageType)
+	}
+	return bucket, nil
+}
+
+func selectCASBucketByName(ctx context.Context, name string) (storage.Bucket, error) {
+	row, err := db.SelectOne[bucketRow](ctx, `
+		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules, max_bytes, max_objects, logical_bytes, object_count, dirty_scan, created_at, updated_at
+		FROM buckets
+		WHERE name = ?
+	`, name)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return storage.Bucket{}, storage.ErrNoSuchBucket
+		}
+		return storage.Bucket{}, err
+	}
+	bucket := row.toStorageBucket()
+	if bucket.StorageType != storage.StorageCAS {
+		return storage.Bucket{}, fmt.Errorf("%w: bucket %q is %q, expected cas", storage.ErrConflict, bucket.Name, bucket.StorageType)
+	}
+	return bucket, nil
+}
+
+func selectLatestObjectOptional(ctx context.Context, bucketID int64, key string) (*storage.Object, error) {
+	row, err := db.SelectOne[objectRow](ctx, `
+		SELECT id, bucket_id, key, version_id, is_latest, size, etag, sha256, content_type, user_metadata, file_mtime_ns, corrupted_at, last_verified_at, created_at, updated_at
+		FROM objects
+		WHERE bucket_id = ? AND key = ? AND version_id = 'null'
+	`, bucketID, key)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	obj, err := row.toStorageObject()
+	if err != nil {
+		return nil, err
+	}
+	return &obj, nil
+}
+
+func selectLatestObjectRequired(ctx context.Context, bucketID int64, key string) (storage.Object, error) {
+	obj, err := selectLatestObjectOptional(ctx, bucketID, key)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if obj == nil {
+		return storage.Object{}, storage.ErrNoSuchKey
+	}
+	return *obj, nil
+}
+
+func selectObjectByID(ctx context.Context, id int64) (storage.Object, error) {
+	row, err := db.SelectOne[objectRow](ctx, `
+		SELECT id, bucket_id, key, version_id, is_latest, size, etag, sha256, content_type, user_metadata, file_mtime_ns, corrupted_at, last_verified_at, created_at, updated_at
+		FROM objects
+		WHERE id = ?
+	`, id)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return storage.Object{}, storage.ErrNoSuchKey
+		}
+		return storage.Object{}, err
+	}
+	return row.toStorageObject()
+}
+
+func selectObjectSegmentsWithBlobs(ctx context.Context, objectID int64) ([]segmentWithBlob, error) {
+	type joinedSegmentRow struct {
+		ID          int64      `db:"id"`
+		ObjectID    int64      `db:"object_id"`
+		Seq         int        `db:"seq"`
+		ByteOffset  int64      `db:"byte_offset"`
+		BlobOffset  int64      `db:"blob_offset"`
+		Size        int64      `db:"size"`
+		BlobID      int64      `db:"blob_id"`
+		SHA256      string     `db:"sha256"`
+		BlobSize    int64      `db:"blob_size"`
+		StoredSize  int64      `db:"stored_size"`
+		Encoding    string     `db:"encoding"`
+		StorageKey  string     `db:"storage_key"`
+		CorruptedAt *time.Time `db:"corrupted_at"`
+	}
+
+	rows, err := db.Select[joinedSegmentRow](ctx, `
+		SELECT
+			os.id, os.object_id, os.seq, os.byte_offset, os.blob_offset, os.size, os.blob_id,
+			b.sha256, b.size AS blob_size, b.stored_size, b.encoding, b.storage_key, b.corrupted_at
+		FROM object_segments os
+		JOIN blobs b ON b.id = os.blob_id
+		WHERE os.object_id = ?
+		ORDER BY os.seq ASC
+	`, objectID)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]segmentWithBlob, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, segmentWithBlob{
+			ObjectSegment: storage.ObjectSegment{
+				ID:         r.ID,
+				ObjectID:   r.ObjectID,
+				Seq:        r.Seq,
+				ByteOffset: r.ByteOffset,
+				BlobOffset: r.BlobOffset,
+				Size:       r.Size,
+				BlobID:     r.BlobID,
+			},
+			Blob: storage.Blob{
+				ID:          r.BlobID,
+				SHA256:      r.SHA256,
+				Size:        r.BlobSize,
+				StoredSize:  r.StoredSize,
+				Encoding:    r.Encoding,
+				StorageKey:  r.StorageKey,
+				CorruptedAt: r.CorruptedAt,
+			},
+		})
+	}
+	return out, nil
+}
+
+func selectObjectListBatch(ctx context.Context, bucketID int64, prefix, cursor string, limit int) ([]objectRow, error) {
+	where := "bucket_id = ? AND is_latest = 1"
+	args := []any{bucketID}
+	if cursor != "" {
+		where += " AND key > ? COLLATE BINARY"
+		args = append(args, cursor)
+	}
+	if prefix != "" {
+		where += " AND key >= ? COLLATE BINARY AND SUBSTR(key, 1, ?) = ?"
+		args = append(args, prefix, utf8.RuneCountInString(prefix), prefix)
+	}
+	args = append(args, limit)
+
+	query := fmt.Sprintf(`
+		SELECT id, bucket_id, key, version_id, is_latest, size, etag, sha256, content_type, user_metadata, file_mtime_ns, corrupted_at, last_verified_at, created_at, updated_at
+		FROM objects
+		WHERE %s
+		ORDER BY key COLLATE BINARY ASC
+		LIMIT ?
+	`, where)
+	return db.Select[objectRow](ctx, query, args...)
+}
+
+func selectMultipartUploadListBatch(ctx context.Context, bucketID int64, prefix, keyMarker, uploadIDMarker string, limit int) ([]multipartUploadRow, error) {
+	where := "bucket_id = ?"
+	args := []any{bucketID}
+
+	if keyMarker != "" && uploadIDMarker != "" {
+		where += " AND ((key > ? COLLATE BINARY) OR (key = ? COLLATE BINARY AND upload_id > ? COLLATE BINARY))"
+		args = append(args, keyMarker, keyMarker, uploadIDMarker)
+	} else if keyMarker != "" {
+		where += " AND key > ? COLLATE BINARY"
+		args = append(args, keyMarker)
+	}
+
+	if prefix != "" {
+		where += " AND key >= ? COLLATE BINARY AND SUBSTR(key, 1, ?) = ?"
+		args = append(args, prefix, utf8.RuneCountInString(prefix), prefix)
+	}
+	args = append(args, limit)
+
+	query := fmt.Sprintf(`
+		SELECT id, upload_id, bucket_id, key, content_type, user_metadata, staged_bytes, expires_at, created_at, updated_at
+		FROM multipart_uploads
+		WHERE %s
+		ORDER BY key COLLATE BINARY ASC, upload_id COLLATE BINARY ASC
+		LIMIT ?
+	`, where)
+	return db.Select[multipartUploadRow](ctx, query, args...)
+}
+
+func selectMultipartUploadByID(ctx context.Context, id int64, bucketName string) (storage.MultipartUpload, error) {
+	row, err := db.SelectOne[multipartUploadRow](ctx, `
+		SELECT id, upload_id, bucket_id, key, content_type, user_metadata, staged_bytes, expires_at, created_at, updated_at
+		FROM multipart_uploads
+		WHERE id = ?
+	`, id)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return storage.MultipartUpload{}, storage.ErrNoSuchUpload
+		}
+		return storage.MultipartUpload{}, err
+	}
+	return row.toStorageUpload(bucketName)
+}
+
+func selectMultipartUploadRequired(ctx context.Context, bucketID int64, key, uploadID, bucketName string) (storage.MultipartUpload, error) {
+	row, err := db.SelectOne[multipartUploadRow](ctx, `
+		SELECT id, upload_id, bucket_id, key, content_type, user_metadata, staged_bytes, expires_at, created_at, updated_at
+		FROM multipart_uploads
+		WHERE upload_id = ? AND bucket_id = ? AND key = ?
+	`, uploadID, bucketID, key)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return storage.MultipartUpload{}, storage.ErrNoSuchUpload
+		}
+		return storage.MultipartUpload{}, err
+	}
+	return row.toStorageUpload(bucketName)
+}
+
+func selectMultipartPartOptional(ctx context.Context, multipartUploadID int64, partNumber int) (*storage.MultipartPart, error) {
+	row, err := db.SelectOne[multipartPartRow](ctx, `
+		SELECT id, multipart_upload_id, part_number, size, etag, blob_id, blob_offset, created_at, updated_at
+		FROM multipart_parts
+		WHERE multipart_upload_id = ? AND part_number = ?
+	`, multipartUploadID, partNumber)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	part := row.toStoragePart()
+	return &part, nil
+}
+
+func selectMultipartPartByID(ctx context.Context, id int64) (storage.MultipartPart, error) {
+	row, err := db.SelectOne[multipartPartRow](ctx, `
+		SELECT id, multipart_upload_id, part_number, size, etag, blob_id, blob_offset, created_at, updated_at
+		FROM multipart_parts
+		WHERE id = ?
+	`, id)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	return row.toStoragePart(), nil
+}
+
+func selectAllMultipartParts(ctx context.Context, multipartUploadID int64) ([]storage.MultipartPart, error) {
+	rows, err := db.Select[multipartPartRow](ctx, `
+		SELECT id, multipart_upload_id, part_number, size, etag, blob_id, blob_offset, created_at, updated_at
+		FROM multipart_parts
+		WHERE multipart_upload_id = ?
+		ORDER BY part_number ASC
+	`, multipartUploadID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]storage.MultipartPart, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.toStoragePart())
+	}
+	return out, nil
+}
+
+func selectAllMultipartPartSegments(ctx context.Context, multipartUploadID int64) (map[int64][]partSegmentRow, error) {
+	rows, err := db.Select[partSegmentRow](ctx, `
+		SELECT mps.id, mps.multipart_part_id, mps.seq, mps.blob_offset, mps.size, mps.blob_id
+		FROM multipart_part_segments mps
+		JOIN multipart_parts mp ON mp.id = mps.multipart_part_id
+		WHERE mp.multipart_upload_id = ?
+		ORDER BY mps.multipart_part_id ASC, mps.seq ASC
+	`, multipartUploadID)
+	if err != nil {
+		return nil, err
+	}
+	grouped := make(map[int64][]partSegmentRow)
+	for _, r := range rows {
+		grouped[r.MultipartPartID] = append(grouped[r.MultipartPartID], r)
+	}
+	return grouped, nil
+}
+
+func upsertBlobRow(ctx context.Context, sha256Hex string, size int64, storageKey string, now time.Time) (int64, error) {
+	if _, err := db.Exec(ctx, `
+		INSERT INTO blobs (sha256, size, stored_size, encoding, storage_key, corrupted_at, created_at, updated_at)
+		VALUES (?, ?, ?, 'raw', ?, NULL, ?, ?)
+		ON CONFLICT(sha256) DO UPDATE SET
+			size = excluded.size,
+			stored_size = excluded.stored_size,
+			encoding = excluded.encoding,
+			storage_key = excluded.storage_key,
+			corrupted_at = NULL,
+			updated_at = excluded.updated_at
+	`, sha256Hex, size, size, storageKey, now, now); err != nil {
+		return 0, err
+	}
+	return db.SelectOne[int64](ctx, "SELECT id FROM blobs WHERE sha256 = ?", sha256Hex)
+}
+
+func selectObjectBlobRefs(ctx context.Context, objectID int64) ([]blobRef, error) {
+	return db.Select[blobRef](ctx, `
+		SELECT DISTINCT b.id, b.sha256, b.storage_key
+		FROM object_segments os
+		JOIN blobs b ON b.id = os.blob_id
+		WHERE os.object_id = ?
+	`, objectID)
+}
+
+func selectPartBlobRefs(ctx context.Context, partID int64, directBlobID *int64) ([]blobRef, error) {
+	refs, err := db.Select[blobRef](ctx, `
+		SELECT DISTINCT b.id, b.sha256, b.storage_key
+		FROM multipart_part_segments mps
+		JOIN blobs b ON b.id = mps.blob_id
+		WHERE mps.multipart_part_id = ?
+	`, partID)
+	if err != nil {
+		return nil, err
+	}
+	if directBlobID != nil {
+		directRef, err := db.SelectOne[blobRef](ctx, "SELECT id, sha256, storage_key FROM blobs WHERE id = ?", *directBlobID)
+		if err != nil && !db.IsNotFound(err) {
+			return nil, err
+		}
+		if err == nil {
+			refs = append(refs, directRef)
+		}
+	}
+	return refs, nil
+}
+
+func selectAllUploadBlobRefs(ctx context.Context, multipartUploadID int64) ([]blobRef, error) {
+	return db.Select[blobRef](ctx, `
+		SELECT DISTINCT b.id, b.sha256, b.storage_key
+		FROM blobs b
+		WHERE b.id IN (
+			SELECT mp.blob_id FROM multipart_parts mp WHERE mp.multipart_upload_id = ? AND mp.blob_id IS NOT NULL
+			UNION
+			SELECT mps.blob_id
+			FROM multipart_part_segments mps
+			JOIN multipart_parts mp ON mp.id = mps.multipart_part_id
+			WHERE mp.multipart_upload_id = ?
+		)
+	`, multipartUploadID, multipartUploadID)
+}
+
+func selectUploadBlobRefsForUnusedParts(ctx context.Context, multipartUploadID int64, requestedPartIDs map[int64]struct{}, droppedZeroBlobIDs []int64) ([]blobRef, error) {
+	parts, err := selectAllMultipartParts(ctx, multipartUploadID)
+	if err != nil {
+		return nil, err
+	}
+	unusedPartIDs := make([]int64, 0, len(parts))
+	for _, p := range parts {
+		if _, used := requestedPartIDs[p.ID]; !used {
+			unusedPartIDs = append(unusedPartIDs, p.ID)
+		}
+	}
+
+	var refs []blobRef
+	if len(unusedPartIDs) > 0 {
+		for _, p := range parts {
+			if _, used := requestedPartIDs[p.ID]; used {
+				continue
+			}
+			partRefs, err := selectPartBlobRefs(ctx, p.ID, p.BlobID)
+			if err != nil {
+				return nil, err
+			}
+			refs = append(refs, partRefs...)
+		}
+	}
+
+	if len(droppedZeroBlobIDs) > 0 {
+		extra, err := db.Select[blobRef](ctx, "SELECT id, sha256, storage_key FROM blobs WHERE id IN (?)", db.In(droppedZeroBlobIDs))
+		if err != nil {
+			return nil, err
+		}
+		refs = append(refs, extra...)
+	}
+
+	return refs, nil
+}
+
+func filterBlobRefsExcludingSHA(refs []blobRef, sha256Hex string) []blobRef {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]blobRef, 0, len(refs))
+	for _, r := range refs {
+		if r.SHA256 == sha256Hex {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func filterBlobRefsExcludingIDs(refs []blobRef, keepIDs map[int64]struct{}) []blobRef {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]blobRef, 0, len(refs))
+	for _, r := range refs {
+		if _, keep := keepIDs[r.ID]; keep {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func insertObjectSegmentsBatched(ctx context.Context, rows []db.Values) error {
+	for start := 0; start < len(rows); start += segmentInsertBatch {
+		end := min(start+segmentInsertBatch, len(rows))
+		if err := db.Table("object_segments").Insert(ctx, rows[start:end]...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func insertMultipartPartSegmentsBatched(ctx context.Context, rows []db.Values) error {
+	for start := 0; start < len(rows); start += segmentInsertBatch {
+		end := min(start+segmentInsertBatch, len(rows))
+		if err := db.Table("multipart_part_segments").Insert(ctx, rows[start:end]...); err != nil {
+			return err
+		}
+	}
+	return nil
+}

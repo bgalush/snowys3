@@ -1,0 +1,150 @@
+package storage
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+)
+
+var (
+	ErrNoSuchBucket        = errors.New("the specified bucket does not exist")
+	ErrBucketAlreadyExists = errors.New("the requested bucket name is not available")
+	ErrBucketNotEmpty      = errors.New("the bucket you tried to delete is not empty")
+	ErrInvalidBucketName   = errors.New("the specified bucket is not valid")
+	ErrInvalidStorageType  = errors.New("the specified storage type is not valid")
+	ErrNoSuchKey           = errors.New("the specified key does not exist")
+	ErrInvalidKey          = errors.New("the specified key is not valid")
+	ErrMetadataTooLarge    = errors.New("user-defined metadata exceeds maximum allowed size")
+	ErrInvalidRange        = errors.New("the requested range is not satisfiable")
+	ErrPreconditionFailed  = errors.New("at least one pre-condition you specified did not hold")
+	ErrNotModified         = errors.New("not modified")
+	ErrNoSuchUpload        = errors.New("the specified upload does not exist")
+	ErrInvalidPart         = errors.New("one or more of the specified parts could not be found or did not match")
+	ErrInvalidPartOrder    = errors.New("the list of parts was not in ascending order")
+	ErrEntityTooSmall      = errors.New("your proposed upload is smaller than the minimum allowed object size")
+	ErrQuotaExceeded       = errors.New("storage quota exceeded")
+	ErrInsufficientStorage = errors.New("insufficient storage space available")
+	ErrConflict            = errors.New("operation conflicts with current resource state")
+	ErrCorruptedObject     = errors.New("stored object integrity check failed or payload missing")
+	ErrInvalidArgument     = errors.New("invalid argument")
+)
+
+type errorMapping struct {
+	sentinel   error
+	httpStatus int
+	code       string
+}
+
+var errorMappings = []errorMapping{
+	{sentinel: ErrNoSuchBucket, httpStatus: http.StatusNotFound, code: "NoSuchBucket"},
+	{sentinel: ErrBucketAlreadyExists, httpStatus: http.StatusConflict, code: "BucketAlreadyExists"},
+	{sentinel: ErrBucketNotEmpty, httpStatus: http.StatusConflict, code: "BucketNotEmpty"},
+	{sentinel: ErrInvalidBucketName, httpStatus: http.StatusBadRequest, code: "InvalidBucketName"},
+	{sentinel: ErrInvalidStorageType, httpStatus: http.StatusBadRequest, code: "InvalidArgument"},
+	{sentinel: ErrNoSuchKey, httpStatus: http.StatusNotFound, code: "NoSuchKey"},
+	{sentinel: ErrInvalidKey, httpStatus: http.StatusBadRequest, code: "InvalidKey"},
+	{sentinel: ErrMetadataTooLarge, httpStatus: http.StatusBadRequest, code: "MetadataTooLarge"},
+	{sentinel: ErrInvalidRange, httpStatus: http.StatusRequestedRangeNotSatisfiable, code: "InvalidRange"},
+	{sentinel: ErrPreconditionFailed, httpStatus: http.StatusPreconditionFailed, code: "PreconditionFailed"},
+	{sentinel: ErrNotModified, httpStatus: http.StatusNotModified, code: "NotModified"},
+	{sentinel: ErrNoSuchUpload, httpStatus: http.StatusNotFound, code: "NoSuchUpload"},
+	{sentinel: ErrInvalidPart, httpStatus: http.StatusBadRequest, code: "InvalidPart"},
+	{sentinel: ErrInvalidPartOrder, httpStatus: http.StatusBadRequest, code: "InvalidPartOrder"},
+	{sentinel: ErrEntityTooSmall, httpStatus: http.StatusBadRequest, code: "EntityTooSmall"},
+	{sentinel: ErrQuotaExceeded, httpStatus: http.StatusForbidden, code: "QuotaExceeded"},
+	{sentinel: ErrInsufficientStorage, httpStatus: http.StatusInsufficientStorage, code: "InsufficientStorage"},
+	{sentinel: ErrConflict, httpStatus: http.StatusConflict, code: "Conflict"},
+	{sentinel: ErrCorruptedObject, httpStatus: http.StatusInternalServerError, code: "InternalError"},
+	{sentinel: ErrInvalidArgument, httpStatus: http.StatusBadRequest, code: "InvalidArgument"},
+}
+
+// S3Error carries an S3 protocol HTTP status, error code, message, and optional underlying sentinel.
+type S3Error struct {
+	HTTPStatus int
+	Code       string
+	Message    string
+	Err        error
+}
+
+// NewS3Error wraps a storage sentinel error with an explicit message and canonical S3 metadata.
+func NewS3Error(sentinel error, message string) *S3Error {
+	status := http.StatusInternalServerError
+	code := "InternalError"
+	for _, m := range errorMappings {
+		if errors.Is(sentinel, m.sentinel) {
+			status = m.httpStatus
+			code = m.code
+			break
+		}
+	}
+	if message == "" && sentinel != nil {
+		message = sentinel.Error()
+	}
+	return &S3Error{
+		HTTPStatus: status,
+		Code:       code,
+		Message:    message,
+		Err:        sentinel,
+	}
+}
+
+func (e *S3Error) Error() string {
+	if e == nil {
+		return ""
+	}
+	switch {
+	case e.Code != "" && e.Message != "":
+		return fmt.Sprintf("%s: %s", e.Code, e.Message)
+	case e.Message != "":
+		return e.Message
+	case e.Code != "" && e.Err != nil:
+		return fmt.Sprintf("%s: %v", e.Code, e.Err)
+	case e.Err != nil:
+		return e.Err.Error()
+	case e.Code != "":
+		return e.Code
+	default:
+		return "InternalError"
+	}
+}
+
+func (e *S3Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// StatusCode returns the HTTP status code associated with err.
+func StatusCode(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	var s3Err *S3Error
+	if errors.As(err, &s3Err) && s3Err.HTTPStatus != 0 {
+		return s3Err.HTTPStatus
+	}
+	for _, m := range errorMappings {
+		if errors.Is(err, m.sentinel) {
+			return m.httpStatus
+		}
+	}
+	return http.StatusInternalServerError
+}
+
+// ErrorCode returns the S3 XML error code associated with err.
+func ErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	var s3Err *S3Error
+	if errors.As(err, &s3Err) && s3Err.Code != "" {
+		return s3Err.Code
+	}
+	for _, m := range errorMappings {
+		if errors.Is(err, m.sentinel) {
+			return m.code
+		}
+	}
+	return "InternalError"
+}

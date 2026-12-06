@@ -1,0 +1,381 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+
+	"go.laravel.com/db"
+
+	"github.com/bgalush/snowys3/internal/naming"
+)
+
+// Store routes bucket, object, and multipart storage operations across cas, filetree,
+// and memory backends, delegating intra-kind zero-copy operations where supported and
+// streaming cross-kind (and filetree->filetree) copies.
+type Store struct {
+	cas      Backend
+	filetree Backend
+	memory   Backend
+}
+
+var (
+	_ Backend   = (*Store)(nil)
+	_ BlobStore = (*Store)(nil)
+)
+
+// NewStore constructs a top-level storage router across the three backend kinds.
+func NewStore(casBackend, filetreeBackend, memoryBackend Backend) *Store {
+	return &Store{
+		cas:      casBackend,
+		filetree: filetreeBackend,
+		memory:   memoryBackend,
+	}
+}
+
+// Kind returns the empty StorageType because Store routes across all bucket kinds.
+func (s *Store) Kind() StorageType {
+	return ""
+}
+
+// BackendFor returns the configured Backend for kind or ErrInvalidStorageType.
+func (s *Store) BackendFor(kind StorageType) (Backend, error) {
+	switch kind {
+	case StorageCAS:
+		if s.cas == nil {
+			return nil, fmt.Errorf("%w: cas backend not configured", ErrInvalidStorageType)
+		}
+		return s.cas, nil
+	case StorageFiletree:
+		if s.filetree == nil {
+			return nil, fmt.Errorf("%w: filetree backend not configured", ErrInvalidStorageType)
+		}
+		return s.filetree, nil
+	case StorageMemory:
+		if s.memory == nil {
+			return nil, fmt.Errorf("%w: memory backend not configured", ErrInvalidStorageType)
+		}
+		return s.memory, nil
+	default:
+		return nil, fmt.Errorf("%w: %q", ErrInvalidStorageType, kind)
+	}
+}
+
+// OpenRange delegates lock-free CAS blob range reads to the configured cas BlobStore.
+func (s *Store) OpenRange(ctx context.Context, blob Blob, offset, length int64) (io.ReadCloser, error) {
+	if bs, ok := s.cas.(BlobStore); ok {
+		return bs.OpenRange(ctx, blob, offset, length)
+	}
+	return nil, fmt.Errorf("%w: cas blob store not configured", ErrInvalidStorageType)
+}
+
+func (s *Store) resolveBucketBackend(ctx context.Context, bucketName string) (Backend, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if bucketName == "" {
+		return nil, ErrInvalidBucketName
+	}
+
+	// Standalone memory-only configuration (no SQLite-backed backends configured).
+	if s.cas == nil && s.filetree == nil {
+		if s.memory == nil {
+			return nil, ErrNoSuchBucket
+		}
+		if _, err := s.memory.GetBucket(ctx, bucketName); err != nil {
+			return nil, err
+		}
+		return s.memory, nil
+	}
+
+	rawType, err := db.SelectOne[string](ctx, "SELECT storage_type FROM buckets WHERE name = ?", bucketName)
+	if err != nil {
+		if db.IsNotFound(err) {
+			if s.memory != nil {
+				if _, memErr := s.memory.GetBucket(ctx, bucketName); memErr == nil {
+					return s.memory, nil
+				}
+			}
+			return nil, ErrNoSuchBucket
+		}
+		return nil, err
+	}
+
+	kind, err := ParseStorageType(rawType)
+	if err != nil {
+		return nil, err
+	}
+	return s.BackendFor(kind)
+}
+
+// CreateBucket validates bucket name and storage type and delegates creation to the target backend.
+func (s *Store) CreateBucket(ctx context.Context, in CreateBucketInput) (Bucket, error) {
+	if !naming.ValidBucketName(in.Name) {
+		return Bucket{}, ErrInvalidBucketName
+	}
+	if !in.StorageType.Valid() {
+		return Bucket{}, fmt.Errorf("%w: %q", ErrInvalidStorageType, in.StorageType)
+	}
+	b, err := s.BackendFor(in.StorageType)
+	if err != nil {
+		return Bucket{}, err
+	}
+	return b.CreateBucket(ctx, in)
+}
+
+// GetBucket resolves the bucket's storage backend and returns its metadata.
+func (s *Store) GetBucket(ctx context.Context, name string) (Bucket, error) {
+	b, err := s.resolveBucketBackend(ctx, name)
+	if err != nil {
+		return Bucket{}, err
+	}
+	return b.GetBucket(ctx, name)
+}
+
+// DeleteBucket resolves the bucket's storage backend and deletes the empty bucket.
+func (s *Store) DeleteBucket(ctx context.Context, name string) error {
+	b, err := s.resolveBucketBackend(ctx, name)
+	if err != nil {
+		return err
+	}
+	return b.DeleteBucket(ctx, name)
+}
+
+// PutObject routes object creation/overwrite to the bucket's backend.
+func (s *Store) PutObject(ctx context.Context, in PutObjectInput) (Object, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return Object{}, err
+	}
+	return b.PutObject(ctx, in)
+}
+
+// GetObject routes object reads to the bucket's backend.
+func (s *Store) GetObject(ctx context.Context, in GetObjectInput) (GetObjectOutput, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return GetObjectOutput{}, err
+	}
+	return b.GetObject(ctx, in)
+}
+
+// HeadObject routes object metadata lookups to the bucket's backend.
+func (s *Store) HeadObject(ctx context.Context, in HeadObjectInput) (Object, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return Object{}, err
+	}
+	return b.HeadObject(ctx, in)
+}
+
+// DeleteObject routes object deletion to the bucket's backend.
+func (s *Store) DeleteObject(ctx context.Context, in DeleteObjectInput) error {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return err
+	}
+	return b.DeleteObject(ctx, in)
+}
+
+// ListObjectsV2 routes object listing to the bucket's backend.
+func (s *Store) ListObjectsV2(ctx context.Context, in ListObjectsInput) (ListObjectsOutput, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return ListObjectsOutput{}, err
+	}
+	return b.ListObjectsV2(ctx, in)
+}
+
+// CopyObject dispatches intra-cas and intra-memory copies zero-copy, and streams cross-kind
+// and filetree->filetree copies from source GetObject into destination PutObject.
+func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, error) {
+	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
+		return Object{}, fmt.Errorf("%w: versioned copy is not supported in v1", ErrInvalidArgument)
+	}
+
+	srcB, err := s.resolveBucketBackend(ctx, in.SourceBucket)
+	if err != nil {
+		return Object{}, err
+	}
+	dstB, err := s.resolveBucketBackend(ctx, in.DestBucket)
+	if err != nil {
+		return Object{}, err
+	}
+
+	if srcB.Kind() == dstB.Kind() && (srcB.Kind() == StorageCAS || srcB.Kind() == StorageMemory) {
+		return srcB.CopyObject(ctx, in)
+	}
+	if srcB.Kind() == StorageFiletree && dstB.Kind() == StorageFiletree && in.SourceBucket == in.DestBucket && in.SourceKey == in.DestKey {
+		return srcB.CopyObject(ctx, in)
+	}
+
+	if in.ReplaceMetadata {
+		if _, err := NormalizeAndValidateUserMetadata(in.UserMetadata); err != nil {
+			return Object{}, err
+		}
+	}
+
+	getOut, err := srcB.GetObject(ctx, GetObjectInput{
+		Bucket:        in.SourceBucket,
+		Key:           in.SourceKey,
+		Preconditions: in.SourcePreconditions,
+	})
+	if err != nil {
+		if errors.Is(err, ErrNotModified) {
+			return Object{}, ErrPreconditionFailed
+		}
+		return Object{}, err
+	}
+	if getOut.Body != nil {
+		defer func() { _ = getOut.Body.Close() }()
+	}
+
+	contentType := getOut.Object.ContentType
+	userMeta := getOut.Object.UserMetadata
+	if in.ReplaceMetadata {
+		contentType = in.ContentType
+		userMeta = in.UserMetadata
+	}
+
+	return dstB.PutObject(ctx, PutObjectInput{
+		Bucket:        in.DestBucket,
+		Key:           in.DestKey,
+		ContentLength: getOut.Object.Size,
+		Body:          getOut.Body,
+		ContentType:   contentType,
+		UserMetadata:  userMeta,
+		Preconditions: in.DestPreconditions,
+	})
+}
+
+// RenameObject enforces same-bucket rename semantics and delegates to the bucket's backend.
+func (s *Store) RenameObject(ctx context.Context, in RenameObjectInput) (Object, error) {
+	bucketName := in.Bucket
+	if bucketName == "" {
+		bucketName = in.SourceBucket
+	}
+	if in.Bucket != "" && in.SourceBucket != "" && in.Bucket != in.SourceBucket {
+		return Object{}, fmt.Errorf("%w: rename requires same source and destination bucket", ErrInvalidArgument)
+	}
+	if in.SourceVersionID != "" {
+		return Object{}, fmt.Errorf("%w: versionId is not supported on rename", ErrInvalidArgument)
+	}
+
+	b, err := s.resolveBucketBackend(ctx, bucketName)
+	if err != nil {
+		return Object{}, err
+	}
+	return b.RenameObject(ctx, in)
+}
+
+// CreateMultipartUpload routes multipart upload creation to the bucket's backend.
+func (s *Store) CreateMultipartUpload(ctx context.Context, in CreateMultipartUploadInput) (MultipartUpload, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return MultipartUpload{}, err
+	}
+	return b.CreateMultipartUpload(ctx, in)
+}
+
+// UploadPart routes part uploads to the bucket's backend.
+func (s *Store) UploadPart(ctx context.Context, in UploadPartInput) (MultipartPart, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return MultipartPart{}, err
+	}
+	return b.UploadPart(ctx, in)
+}
+
+// UploadPartCopy dispatches intra-cas and intra-memory part copies zero-copy, and streams
+// cross-kind and filetree->filetree part copies from source GetObject into destination UploadPart.
+func (s *Store) UploadPartCopy(ctx context.Context, in UploadPartCopyInput) (MultipartPart, error) {
+	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
+		return MultipartPart{}, fmt.Errorf("%w: versioned copy is not supported in v1", ErrInvalidArgument)
+	}
+	if in.PartNumber < 1 || in.PartNumber > MaxMultipartPartNumber {
+		return MultipartPart{}, fmt.Errorf("%w: part number %d must be between 1 and %d", ErrInvalidPart, in.PartNumber, MaxMultipartPartNumber)
+	}
+	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix > 0 || in.CopySourceRange.End < 0) {
+		return MultipartPart{}, ErrInvalidRange
+	}
+
+	srcB, err := s.resolveBucketBackend(ctx, in.SourceBucket)
+	if err != nil {
+		return MultipartPart{}, err
+	}
+	dstB, err := s.resolveBucketBackend(ctx, in.DestBucket)
+	if err != nil {
+		return MultipartPart{}, err
+	}
+
+	if srcB.Kind() == dstB.Kind() && (srcB.Kind() == StorageCAS || srcB.Kind() == StorageMemory) {
+		return srcB.UploadPartCopy(ctx, in)
+	}
+
+	getOut, err := srcB.GetObject(ctx, GetObjectInput{
+		Bucket:        in.SourceBucket,
+		Key:           in.SourceKey,
+		Range:         in.CopySourceRange,
+		Preconditions: in.SourcePreconditions,
+	})
+	if err != nil {
+		if errors.Is(err, ErrNotModified) {
+			return MultipartPart{}, ErrPreconditionFailed
+		}
+		return MultipartPart{}, err
+	}
+	if getOut.Body != nil {
+		defer func() { _ = getOut.Body.Close() }()
+	}
+
+	contentLen := getOut.Object.Size
+	if getOut.ContentRange != nil {
+		contentLen = getOut.ContentRange.Length
+	}
+
+	return dstB.UploadPart(ctx, UploadPartInput{
+		Bucket:        in.DestBucket,
+		Key:           in.DestKey,
+		UploadID:      in.UploadID,
+		PartNumber:    in.PartNumber,
+		ContentLength: contentLen,
+		Body:          getOut.Body,
+	})
+}
+
+// CompleteMultipartUpload routes multipart completion to the bucket's backend.
+func (s *Store) CompleteMultipartUpload(ctx context.Context, in CompleteMultipartUploadInput) (Object, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return Object{}, err
+	}
+	return b.CompleteMultipartUpload(ctx, in)
+}
+
+// AbortMultipartUpload routes multipart abort to the bucket's backend.
+func (s *Store) AbortMultipartUpload(ctx context.Context, in AbortMultipartUploadInput) error {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return err
+	}
+	return b.AbortMultipartUpload(ctx, in)
+}
+
+// ListMultipartUploads routes active multipart upload listing to the bucket's backend.
+func (s *Store) ListMultipartUploads(ctx context.Context, in ListMultipartUploadsInput) (ListMultipartUploadsOutput, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return ListMultipartUploadsOutput{}, err
+	}
+	return b.ListMultipartUploads(ctx, in)
+}
+
+// ListParts routes multipart part listing to the bucket's backend.
+func (s *Store) ListParts(ctx context.Context, in ListPartsInput) (ListPartsOutput, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return ListPartsOutput{}, err
+	}
+	return b.ListParts(ctx, in)
+}

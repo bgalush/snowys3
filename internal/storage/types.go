@@ -1,0 +1,488 @@
+package storage
+
+import (
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type StorageType string
+
+const (
+	StorageCAS      StorageType = "cas"
+	StorageFiletree StorageType = "filetree"
+	StorageMemory   StorageType = "memory"
+)
+
+// Valid reports whether t is a recognized storage backend type.
+func (t StorageType) Valid() bool {
+	switch t {
+	case StorageCAS, StorageFiletree, StorageMemory:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseStorageType validates and returns a StorageType or ErrInvalidStorageType.
+func ParseStorageType(raw string) (StorageType, error) {
+	t := StorageType(strings.ToLower(strings.TrimSpace(raw)))
+	if !t.Valid() {
+		return "", fmt.Errorf("%w: %q", ErrInvalidStorageType, raw)
+	}
+	return t, nil
+}
+
+type AnonymousAccess string
+
+const (
+	AccessPrivate  AnonymousAccess = "private"
+	AccessDownload AnonymousAccess = "download"
+	AccessPublic   AnonymousAccess = "public"
+)
+
+// Valid reports whether a is a recognized anonymous access level.
+func (a AnonymousAccess) Valid() bool {
+	switch a {
+	case AccessPrivate, AccessDownload, AccessPublic:
+		return true
+	default:
+		return false
+	}
+}
+
+type Bucket struct {
+	ID              int64
+	Name            string
+	StorageType     StorageType
+	OwnerID         *int64
+	AnonymousAccess AnonymousAccess
+	CORSRules       string
+	MaxBytes        int64
+	MaxObjects      int64
+	LogicalBytes    int64
+	ObjectCount     int64
+	DirtyScan       bool
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+type Object struct {
+	ID             int64
+	BucketID       int64
+	Key            string
+	VersionID      string // "null" in v1
+	IsLatest       bool   // true in v1
+	Size           int64
+	ETag           string // unquoted lowercase hex or "<md5>-<N>"
+	SHA256         *string
+	ContentType    string
+	UserMetadata   map[string]string
+	FileMtimeNs    *int64
+	CorruptedAt    *time.Time
+	LastVerifiedAt *time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+type Blob struct {
+	ID          int64
+	SHA256      string
+	Size        int64
+	StoredSize  int64
+	Encoding    string // "raw" in v1
+	StorageKey  string
+	CorruptedAt *time.Time
+}
+
+type ObjectSegment struct {
+	ID         int64
+	ObjectID   int64
+	Seq        int
+	ByteOffset int64
+	BlobOffset int64
+	Size       int64
+	BlobID     int64
+}
+
+type Preconditions struct {
+	IfMatch           string
+	IfNoneMatch       string
+	IfModifiedSince   *time.Time
+	IfUnmodifiedSince *time.Time
+}
+
+// ByteRange represents a single HTTP/S3 byte range request.
+// For closed ranges (start-end): Start >= 0, End >= Start, Suffix == 0.
+// For open-ended ranges (start-): Start >= 0, End == -1, Suffix == 0.
+// For suffix ranges (-N): Suffix > 0.
+type ByteRange struct {
+	Start  int64
+	End    int64
+	Suffix int64
+}
+
+// ResolvedRange represents a validated, inclusive [Start, End] byte range against Total bytes.
+type ResolvedRange struct {
+	Start  int64
+	End    int64
+	Length int64
+	Total  int64
+}
+
+// ContentRangeHeader formats the HTTP Content-Range header value.
+func (r ResolvedRange) ContentRangeHeader() string {
+	return fmt.Sprintf("bytes %d-%d/%d", r.Start, r.End, r.Total)
+}
+
+// Resolve validates and resolves ByteRange against objectSize, returning ErrInvalidRange on 0-byte
+// objects or malformed/unsatisfiable ranges.
+func (r ByteRange) Resolve(objectSize int64) (ResolvedRange, error) {
+	if objectSize <= 0 {
+		return ResolvedRange{}, ErrInvalidRange
+	}
+	if r.Suffix < 0 {
+		return ResolvedRange{}, ErrInvalidRange
+	}
+	if r.Suffix > 0 {
+		start := objectSize - r.Suffix
+		if start < 0 {
+			start = 0
+		}
+		end := objectSize - 1
+		return ResolvedRange{
+			Start:  start,
+			End:    end,
+			Length: end - start + 1,
+			Total:  objectSize,
+		}, nil
+	}
+	if r.Start < 0 || r.Start >= objectSize {
+		return ResolvedRange{}, ErrInvalidRange
+	}
+	if r.End == -1 {
+		end := objectSize - 1
+		return ResolvedRange{
+			Start:  r.Start,
+			End:    end,
+			Length: end - r.Start + 1,
+			Total:  objectSize,
+		}, nil
+	}
+	if r.End < -1 || r.End < r.Start {
+		return ResolvedRange{}, ErrInvalidRange
+	}
+	end := r.End
+	if end >= objectSize {
+		end = objectSize - 1
+	}
+	return ResolvedRange{
+		Start:  r.Start,
+		End:    end,
+		Length: end - r.Start + 1,
+		Total:  objectSize,
+	}, nil
+}
+
+// ParseByteRange parses a range string ("bytes=start-end", "bytes=start-", "bytes=-N", or the
+// bare range spec without the "bytes=" prefix) and resolves it against objectSize.
+func ParseByteRange(spec string, objectSize int64) (ResolvedRange, error) {
+	s := strings.TrimSpace(spec)
+	if len(s) >= 6 && strings.EqualFold(s[:6], "bytes=") {
+		s = s[6:]
+	}
+	br, err := parseRangeSpec(s)
+	if err != nil {
+		return ResolvedRange{}, err
+	}
+	return br.Resolve(objectSize)
+}
+
+// ParseHTTPRange parses an HTTP Range header ("bytes=start-end", "bytes=start-", or "bytes=-N").
+func ParseHTTPRange(header string) (ByteRange, error) {
+	s := strings.TrimSpace(header)
+	if len(s) < 6 || !strings.EqualFold(s[:6], "bytes=") {
+		return ByteRange{}, ErrInvalidRange
+	}
+	return parseRangeSpec(s[6:])
+}
+
+// ParseCopySourceRange parses an S3 x-amz-copy-source-range header ("bytes=start-end").
+func ParseCopySourceRange(header string) (ByteRange, error) {
+	s := strings.TrimSpace(header)
+	if len(s) < 6 || !strings.EqualFold(s[:6], "bytes=") {
+		return ByteRange{}, ErrInvalidRange
+	}
+	br, err := parseRangeSpec(s[6:])
+	if err != nil {
+		return ByteRange{}, err
+	}
+	if br.Suffix > 0 || br.End < 0 {
+		return ByteRange{}, ErrInvalidRange
+	}
+	return br, nil
+}
+
+func parseRangeSpec(spec string) (ByteRange, error) {
+	s := strings.TrimSpace(spec)
+	if s == "" || strings.Contains(s, ",") {
+		return ByteRange{}, ErrInvalidRange
+	}
+	dash := strings.IndexByte(s, '-')
+	if dash < 0 || strings.IndexByte(s[dash+1:], '-') >= 0 {
+		return ByteRange{}, ErrInvalidRange
+	}
+	startStr := strings.TrimSpace(s[:dash])
+	endStr := strings.TrimSpace(s[dash+1:])
+
+	if startStr == "" && endStr == "" {
+		return ByteRange{}, ErrInvalidRange
+	}
+	if startStr == "" {
+		n, err := parseNonNegDigits(endStr)
+		if err != nil || n <= 0 {
+			return ByteRange{}, ErrInvalidRange
+		}
+		return ByteRange{Suffix: n, End: -1}, nil
+	}
+	start, err := parseNonNegDigits(startStr)
+	if err != nil {
+		return ByteRange{}, ErrInvalidRange
+	}
+	if endStr == "" {
+		return ByteRange{Start: start, End: -1}, nil
+	}
+	end, err := parseNonNegDigits(endStr)
+	if err != nil || end < start {
+		return ByteRange{}, ErrInvalidRange
+	}
+	return ByteRange{Start: start, End: end}, nil
+}
+
+func parseNonNegDigits(s string) (int64, error) {
+	if s == "" {
+		return 0, ErrInvalidRange
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, ErrInvalidRange
+		}
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v < 0 {
+		return 0, ErrInvalidRange
+	}
+	return v, nil
+}
+
+type CreateBucketInput struct {
+	Name            string
+	StorageType     StorageType
+	OwnerID         *int64
+	AnonymousAccess AnonymousAccess
+	CORSRules       string
+	MaxBytes        int64
+	MaxObjects      int64
+}
+
+type PutObjectInput struct {
+	Bucket        string
+	Key           string
+	ContentLength int64 // >= 0 if known, < 0 if unknown/chunked
+	Body          io.Reader
+	ContentType   string
+	UserMetadata  map[string]string
+	Preconditions Preconditions
+}
+
+type GetObjectInput struct {
+	Bucket        string
+	Key           string
+	Range         *ByteRange
+	Preconditions Preconditions
+}
+
+type GetObjectOutput struct {
+	Object       Object
+	Body         io.ReadCloser
+	ContentRange *ResolvedRange
+	StatusCode   int // 200 or 206
+}
+
+type HeadObjectInput struct {
+	Bucket        string
+	Key           string
+	Preconditions Preconditions
+}
+
+type DeleteObjectInput struct {
+	Bucket string
+	Key    string
+}
+
+type ListObjectsInput struct {
+	Bucket            string
+	Prefix            string
+	Delimiter         string
+	ContinuationToken string
+	StartAfter        string
+	MaxKeys           *int
+}
+
+type CommonPrefix struct {
+	Prefix string
+}
+
+type ListObjectsOutput struct {
+	Name                  string
+	Prefix                string
+	Delimiter             string
+	ContinuationToken     string
+	NextContinuationToken string
+	StartAfter            string
+	MaxKeys               int
+	KeyCount              int
+	IsTruncated           bool
+	Contents              []Object
+	CommonPrefixes        []CommonPrefix
+}
+
+type CopyObjectInput struct {
+	SourceBucket        string
+	SourceKey           string
+	SourceVersionID     string
+	DestBucket          string
+	DestKey             string
+	ContentType         string
+	UserMetadata        map[string]string
+	ReplaceMetadata     bool
+	SourcePreconditions Preconditions
+	DestPreconditions   Preconditions
+}
+
+type RenameObjectInput struct {
+	Bucket              string
+	SourceBucket        string
+	SourceKey           string
+	SourceVersionID     string
+	DestKey             string
+	SourcePreconditions Preconditions
+	DestPreconditions   Preconditions
+}
+
+type CreateMultipartUploadInput struct {
+	Bucket       string
+	Key          string
+	ContentType  string
+	UserMetadata map[string]string
+}
+
+type MultipartUpload struct {
+	ID           int64
+	UploadID     string
+	BucketID     int64
+	Bucket       string
+	Key          string
+	ContentType  string
+	UserMetadata map[string]string
+	StagedBytes  int64
+	ExpiresAt    time.Time
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+type UploadPartInput struct {
+	Bucket        string
+	Key           string
+	UploadID      string
+	PartNumber    int
+	ContentLength int64 // >= 0 if known, < 0 if unknown/chunked
+	Body          io.Reader
+}
+
+type UploadPartCopyInput struct {
+	SourceBucket        string
+	SourceKey           string
+	SourceVersionID     string
+	DestBucket          string
+	DestKey             string
+	UploadID            string
+	PartNumber          int
+	CopySourceRange     *ByteRange
+	SourcePreconditions Preconditions
+}
+
+type MultipartPart struct {
+	ID                int64
+	MultipartUploadID int64
+	PartNumber        int
+	Size              int64
+	ETag              string
+	BlobID            *int64
+	BlobOffset        int64
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+}
+
+type CompletePart struct {
+	PartNumber int
+	ETag       string
+}
+
+type CompleteMultipartUploadInput struct {
+	Bucket                   string
+	Key                      string
+	UploadID                 string
+	Parts                    []CompletePart
+	DestinationPreconditions Preconditions
+}
+
+type AbortMultipartUploadInput struct {
+	Bucket   string
+	Key      string
+	UploadID string
+}
+
+type ListMultipartUploadsInput struct {
+	Bucket         string
+	Prefix         string
+	Delimiter      string
+	KeyMarker      string
+	UploadIDMarker string
+	MaxUploads     *int
+}
+
+type ListMultipartUploadsOutput struct {
+	Bucket             string
+	Prefix             string
+	Delimiter          string
+	KeyMarker          string
+	UploadIDMarker     string
+	NextKeyMarker      string
+	NextUploadIDMarker string
+	MaxUploads         int
+	IsTruncated        bool
+	Uploads            []MultipartUpload
+	CommonPrefixes     []CommonPrefix
+}
+
+type ListPartsInput struct {
+	Bucket           string
+	Key              string
+	UploadID         string
+	PartNumberMarker int
+	MaxParts         *int
+}
+
+type ListPartsOutput struct {
+	Bucket               string
+	Key                  string
+	UploadID             string
+	PartNumberMarker     int
+	NextPartNumberMarker int
+	MaxParts             int
+	IsTruncated          bool
+	Parts                []MultipartPart
+}
