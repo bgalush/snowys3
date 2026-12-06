@@ -471,7 +471,7 @@ func TestTLSValidationAndHTTPSServing(t *testing.T) {
 	resp, err := client.Get("https://" + ln.Addr().String() + "/snowy/healthz")
 	if err != nil {
 		cancel()
-		<-done
+		_ = <-done
 		t.Fatalf("HTTPS GET /snowy/healthz: %v", err)
 	}
 	_ = resp.Body.Close()

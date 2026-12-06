@@ -96,7 +96,7 @@ func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
 		t.Fatal("expected HasPersistentSecretKey = true")
 	}
 
-	// Also accept a 64-byte hex key cleanly.
+	// Also accept a 64-char hex key and hex:-prefixed key cleanly, while rejecting arbitrary passphrases.
 	appHex, err := bootstrap.New(bootstrap.Config{
 		DataDir:   filepath.Join(base, "data-hex"),
 		SecretKey: strings.Repeat("a", 64),
@@ -105,6 +105,22 @@ func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
 		t.Fatalf("bootstrap.New hex key: %v", err)
 	}
 	_ = appHex.Close()
+
+	appHexPrefixed, err := bootstrap.New(bootstrap.Config{
+		DataDir:   filepath.Join(base, "data-hex-prefixed"),
+		SecretKey: "hex:" + strings.Repeat("b", 64),
+	})
+	if err != nil {
+		t.Fatalf("bootstrap.New hex: key: %v", err)
+	}
+	_ = appHexPrefixed.Close()
+
+	if _, err := bootstrap.New(bootstrap.Config{
+		DataDir:   filepath.Join(base, "data-bad-passphrase"),
+		SecretKey: "this-is-a-long-non-hex-passphrase-that-should-be-rejected",
+	}); err == nil {
+		t.Fatal("expected error for arbitrary non-hex passphrase SecretKey")
+	}
 }
 
 func TestProductionTrustHostsAndTrustedProxies(t *testing.T) {

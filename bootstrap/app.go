@@ -2,8 +2,8 @@ package bootstrap
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -178,15 +178,25 @@ func resolveSecretKey(raw string) (string, bool, error) {
 		return trimmed, true, nil
 	}
 
-	if len(trimmed) < 32 {
-		return "", false, errors.New("invalid secret key: must be a base64-encoded 32-byte key or at least 32 bytes")
+	if hexPart, ok := strings.CutPrefix(trimmed, "hex:"); ok {
+		decoded, err := hex.DecodeString(hexPart)
+		if err != nil || len(decoded) != crypt.AES256CBC.KeySize() {
+			return "", false, errors.New("invalid secret key: hex: key must decode to 32 bytes (64 hex characters)")
+		}
+		return "base64:" + base64.StdEncoding.EncodeToString(decoded), true, nil
 	}
-	if len(trimmed) == 32 {
+
+	if len(trimmed) == crypt.AES256CBC.KeySize()*2 {
+		if decoded, err := hex.DecodeString(trimmed); err == nil && len(decoded) == crypt.AES256CBC.KeySize() {
+			return "base64:" + base64.StdEncoding.EncodeToString(decoded), true, nil
+		}
+	}
+
+	if len(trimmed) == crypt.AES256CBC.KeySize() {
 		return trimmed, true, nil
 	}
 
-	sum := sha256.Sum256([]byte(trimmed))
-	return "base64:" + base64.StdEncoding.EncodeToString(sum[:]), true, nil
+	return "", false, errors.New("invalid secret key: must be a base64:-encoded 32-byte key, 64-char hex key, or 32 raw bytes")
 }
 
 func resolveHostsAndURL(cfg Config) ([]string, string, error) {
