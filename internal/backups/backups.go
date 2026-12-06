@@ -340,9 +340,7 @@ func (m *Manager) writeVacuumSnapshot(ctx context.Context, absTmpPath string) er
 		return fmt.Errorf("clean stale temp snapshot: %w", err)
 	}
 
-	escaped := strings.ReplaceAll(absTmpPath, "'", "''")
-	query := fmt.Sprintf("VACUUM INTO '%s'", escaped) //nolint:gosec // G201: validated absolute path inside BackupDir with SQL single-quote escaping
-	if _, err := db.Exec(db.Outside(ctx), query); err != nil {
+	if _, err := db.Exec(db.Outside(ctx), "VACUUM INTO ?", absTmpPath); err != nil {
 		_ = os.Remove(absTmpPath)
 		return fmt.Errorf("vacuum into: %w", err)
 	}

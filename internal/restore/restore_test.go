@@ -726,3 +726,191 @@ func TestRestoreFullReconciliationAcrossMemoryCASAndFiletree(t *testing.T) {
 		t.Fatalf("ft-gone counters = (%d, %d), want (0, 0)", gotGone.LogicalBytes, gotGone.ObjectCount)
 	}
 }
+
+func TestRestoreSecurityContainmentAndQuotedPath(t *testing.T) {
+	t.Run("rejects tampered snapshot with traversal filetree bucket name", func(t *testing.T) {
+		dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("layout.Resolve: %v", err)
+		}
+		app, ctx, store := setupMigratedStore(t, dirs)
+		if _, err := store.CreateBucket(ctx, storage.CreateBucketInput{
+			Name:        "safe-ft",
+			StorageType: storage.StorageFiletree,
+		}); err != nil {
+			t.Fatalf("CreateBucket: %v", err)
+		}
+		mgr, err := backups.New(backups.Config{Dirs: dirs, DevMode: true})
+		if err != nil {
+			t.Fatalf("backups.New: %v", err)
+		}
+		snap, err := mgr.Create(ctx)
+		if err != nil {
+			t.Fatalf("mgr.Create: %v", err)
+		}
+		_ = app.Close()
+
+		snapPath := filepath.Join(dirs.BackupDir, snap.Name)
+		snapDB, err := sql.Open("sqlite", snapPath)
+		if err != nil {
+			t.Fatalf("sql.Open snapshot: %v", err)
+		}
+		if _, err := snapDB.Exec("UPDATE buckets SET name = '../escape' WHERE name = 'safe-ft'"); err != nil {
+			_ = snapDB.Close()
+			t.Fatalf("tamper bucket name: %v", err)
+		}
+		_ = snapDB.Close()
+
+		_, err = restore.Run(context.Background(), restore.Options{
+			SnapshotFile: snapPath,
+			Dirs:         dirs,
+		})
+		if err == nil || !strings.Contains(err.Error(), "invalid filetree bucket name") {
+			t.Fatalf("restore.Run err = %v, want invalid filetree bucket name error", err)
+		}
+	})
+
+	t.Run("rejects tampered snapshot with traversal filetree upload_id", func(t *testing.T) {
+		dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("layout.Resolve: %v", err)
+		}
+		app, ctx, store := setupMigratedStore(t, dirs)
+		if _, err := store.CreateBucket(ctx, storage.CreateBucketInput{
+			Name:        "ft-up",
+			StorageType: storage.StorageFiletree,
+		}); err != nil {
+			t.Fatalf("CreateBucket: %v", err)
+		}
+		up, err := store.CreateMultipartUpload(ctx, storage.CreateMultipartUploadInput{
+			Bucket: "ft-up",
+			Key:    "part.bin",
+		})
+		if err != nil {
+			t.Fatalf("CreateMultipartUpload: %v", err)
+		}
+		mgr, err := backups.New(backups.Config{Dirs: dirs, DevMode: true})
+		if err != nil {
+			t.Fatalf("backups.New: %v", err)
+		}
+		snap, err := mgr.Create(ctx)
+		if err != nil {
+			t.Fatalf("mgr.Create: %v", err)
+		}
+		_ = app.Close()
+
+		snapPath := filepath.Join(dirs.BackupDir, snap.Name)
+		snapDB, err := sql.Open("sqlite", snapPath)
+		if err != nil {
+			t.Fatalf("sql.Open snapshot: %v", err)
+		}
+		if _, err := snapDB.Exec("UPDATE multipart_uploads SET upload_id = '../../escape' WHERE upload_id = ?", up.UploadID); err != nil {
+			_ = snapDB.Close()
+			t.Fatalf("tamper upload_id: %v", err)
+		}
+		_ = snapDB.Close()
+
+		_, err = restore.Run(context.Background(), restore.Options{
+			SnapshotFile: snapPath,
+			Dirs:         dirs,
+		})
+		if err == nil || !strings.Contains(err.Error(), "invalid multipart upload_id") {
+			t.Fatalf("restore.Run err = %v, want invalid multipart upload_id error", err)
+		}
+	})
+
+	t.Run("prunes CAS blob replaced by symlink outside cas blobs dir", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("layout.Resolve: %v", err)
+		}
+		app, ctx, store := setupMigratedStore(t, dirs)
+		if _, err := store.CreateBucket(ctx, storage.CreateBucketInput{
+			Name:        "cas-sym",
+			StorageType: storage.StorageCAS,
+		}); err != nil {
+			t.Fatalf("CreateBucket: %v", err)
+		}
+		payload := []byte("symlink-escaped-blob-payload")
+		if _, err := store.PutObject(ctx, storage.PutObjectInput{
+			Bucket:        "cas-sym",
+			Key:           "sym.bin",
+			ContentLength: int64(len(payload)),
+			Body:          bytes.NewReader(payload),
+		}); err != nil {
+			t.Fatalf("PutObject: %v", err)
+		}
+		mgr, err := backups.New(backups.Config{Dirs: dirs, DevMode: true})
+		if err != nil {
+			t.Fatalf("backups.New: %v", err)
+		}
+		snap, err := mgr.Create(ctx)
+		if err != nil {
+			t.Fatalf("mgr.Create: %v", err)
+		}
+		_ = app.Close()
+
+		// Replace the real CAS blob with a symlink pointing outside CASBlobsDir.
+		outsideFile := filepath.Join(t.TempDir(), "outside-secret.txt")
+		if err := os.WriteFile(outsideFile, payload, 0o600); err != nil {
+			t.Fatalf("write outside file: %v", err)
+		}
+		sha := sha256Hex(payload)
+		blobPath := filepath.Join(dirs.CASBlobsDir(), sha[:2], sha)
+		if err := layout.RemoveReadOnly(blobPath); err != nil {
+			t.Fatalf("remove blob: %v", err)
+		}
+		if err := os.Symlink(outsideFile, blobPath); err != nil {
+			t.Fatalf("symlink blob: %v", err)
+		}
+
+		summary, err := restore.Run(context.Background(), restore.Options{
+			SnapshotFile: filepath.Join(dirs.BackupDir, snap.Name),
+			Dirs:         dirs,
+		})
+		if err != nil {
+			t.Fatalf("restore.Run: %v", err)
+		}
+		if summary.PrunedBlobs != 1 || summary.PrunedObjects != 1 {
+			t.Fatalf("expected symlink CAS blob and object to be pruned, got summary=%+v", summary)
+		}
+	})
+
+	t.Run("pre-restore backup succeeds with single quote in db dir path", func(t *testing.T) {
+		base := filepath.Join(t.TempDir(), "restore'quoted'dir")
+		dirs, err := layout.Resolve(layout.Options{DataDir: base})
+		if err != nil {
+			t.Fatalf("layout.Resolve: %v", err)
+		}
+		app, ctx, store := setupMigratedStore(t, dirs)
+		if _, err := store.CreateBucket(ctx, storage.CreateBucketInput{
+			Name:        "quoted-bkt",
+			StorageType: storage.StorageCAS,
+		}); err != nil {
+			t.Fatalf("CreateBucket: %v", err)
+		}
+		mgr, err := backups.New(backups.Config{Dirs: dirs, DevMode: true})
+		if err != nil {
+			t.Fatalf("backups.New: %v", err)
+		}
+		snap, err := mgr.Create(ctx)
+		if err != nil {
+			t.Fatalf("mgr.Create: %v", err)
+		}
+		_ = app.Close()
+
+		summary, err := restore.Run(context.Background(), restore.Options{
+			SnapshotFile: filepath.Join(dirs.BackupDir, snap.Name),
+			Dirs:         dirs,
+		})
+		if err != nil {
+			t.Fatalf("restore.Run in quoted dir: %v", err)
+		}
+		if summary.BackupPath == "" {
+			t.Fatalf("expected pre-restore backup path, got %+v", summary)
+		}
+	})
+}

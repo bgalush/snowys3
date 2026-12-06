@@ -3,6 +3,8 @@ package maintenance
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"math"
@@ -15,6 +17,7 @@ import (
 	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/storage/cas"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 )
 
@@ -432,5 +435,98 @@ func TestScrubberBudgetPacingAndCancellation(t *testing.T) {
 	}
 	if elapsed > 2*time.Second {
 		t.Fatalf("slow Scrubber.Run took %v to cancel, expected prompt cancellation", elapsed)
+	}
+}
+
+func TestCASScrubberDoesNotClobberConcurrentHealing(t *testing.T) {
+	env := newMaintenanceTestEnv(t)
+
+	if _, err := env.casB.CreateBucket(env.ctx, storage.CreateBucketInput{
+		Name:        "heal-race-cas",
+		StorageType: storage.StorageCAS,
+	}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	payload := []byte("cas-payload-healed-mid-scrub")
+	if _, err := env.casB.PutObject(env.ctx, storage.PutObjectInput{
+		Bucket:        "heal-race-cas",
+		Key:           "doc.bin",
+		ContentLength: int64(len(payload)),
+		Body:          bytes.NewReader(payload),
+	}); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+
+	sum := sha256.Sum256(payload)
+	shaHex := hex.EncodeToString(sum[:])
+
+	// Corrupt disk blob bytes and backdate blobs.updated_at so the concurrent healing upload
+	// cleanly advances updated_at even within fast tests.
+	blobPath := filepath.Join(env.dirs.CASBlobsDir(), shaHex[:2], shaHex)
+	if err := os.Chmod(blobPath, layout.FileMode); err != nil {
+		t.Fatalf("Chmod writable: %v", err)
+	}
+	corrupt := bytes.Clone(payload)
+	corrupt[0] ^= 0xff
+	if err := os.WriteFile(blobPath, corrupt, layout.FileMode); err != nil {
+		t.Fatalf("WriteFile corrupt: %v", err)
+	}
+	if err := os.Chmod(blobPath, 0o444); err != nil {
+		t.Fatalf("Chmod readonly: %v", err)
+	}
+
+	oldTS := time.Now().UTC().Add(-10 * time.Minute)
+	if _, err := db.Exec(env.ctx, "UPDATE blobs SET corrupted_at = ?, updated_at = ? WHERE sha256 = ?", oldTS, oldTS, shaHex); err != nil {
+		t.Fatalf("backdate blob row: %v", err)
+	}
+
+	cands, err := env.casB.ListBlobsForScrub(env.ctx, time.Now().UTC(), nil, 0, false, 10)
+	if err != nil || len(cands) != 1 {
+		t.Fatalf("ListBlobsForScrub = (%+v, %v), want 1 candidate", cands, err)
+	}
+
+	// Simulate a concurrent healing PutObject landing while the scrubber is mid-hash
+	// on the previously corrupted file.
+	healedDuringPace := false
+	res, err := env.casB.VerifyBlobForScrub(env.ctx, cands[0], func(ctx context.Context, _ int64) error {
+		if healedDuringPace {
+			return nil
+		}
+		healedDuringPace = true
+		_, putErr := env.casB.PutObject(ctx, storage.PutObjectInput{
+			Bucket:        "heal-race-cas",
+			Key:           "doc.bin",
+			ContentLength: int64(len(payload)),
+			Body:          bytes.NewReader(payload),
+		})
+		return putErr
+	})
+	if err != nil {
+		t.Fatalf("VerifyBlobForScrub: %v", err)
+	}
+	if !healedDuringPace {
+		t.Fatal("expected pace hook to trigger concurrent healing PutObject")
+	}
+	if res.Outcome != cas.ScrubOutcomeSkipped {
+		t.Fatalf("VerifyBlobForScrub outcome = %q (reason=%q), want skipped", res.Outcome, res.Reason)
+	}
+
+	// Verify the healed blob row stays healthy (corrupted_at IS NULL) and GetObject succeeds.
+	corruptedAt, err := db.SelectOne[*time.Time](env.ctx, "SELECT corrupted_at FROM blobs WHERE sha256 = ?", shaHex)
+	if err != nil || corruptedAt != nil {
+		t.Fatalf("expected healed blob corrupted_at=nil, got %v (err=%v)", corruptedAt, err)
+	}
+	out, err := env.casB.GetObject(env.ctx, storage.GetObjectInput{
+		Bucket: "heal-race-cas",
+		Key:    "doc.bin",
+	})
+	if err != nil {
+		t.Fatalf("GetObject after concurrent heal: %v", err)
+	}
+	defer func() { _ = out.Body.Close() }()
+	got, err := io.ReadAll(out.Body)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("GetObject body = (%q, %v), want %q", got, err, payload)
 	}
 }

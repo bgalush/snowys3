@@ -21,6 +21,7 @@ import (
 	"go.laravel.com/db"
 	"go.laravel.com/db/sqlite"
 
+	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/filetree"
 	"github.com/bgalush/snowys3/internal/storage/layout"
@@ -305,9 +306,7 @@ func vacuumLiveDBToBackup(ctx context.Context, dbPath, bakPath string) error {
 	}
 	defer func() { _ = conn.Close() }()
 
-	escaped := strings.ReplaceAll(absBak, "'", "''")
-	query := fmt.Sprintf("VACUUM INTO '%s'", escaped) //nolint:gosec // G201: validated absolute pre-restore path inside DBDir with single-quote escaping
-	if _, err := conn.ExecContext(ctx, query); err != nil {
+	if _, err := conn.ExecContext(ctx, "VACUUM INTO ?", absBak); err != nil {
 		return err
 	}
 	return conn.Close()
@@ -481,9 +480,21 @@ func reconcileCASBlobs(ctx context.Context, tx *sql.Tx, casBlobsDir string, summ
 		return err
 	}
 
+	var casRoot *os.Root
+	if trimmed := strings.TrimSpace(casBlobsDir); trimmed != "" {
+		root, openErr := os.OpenRoot(trimmed)
+		if openErr != nil && !errors.Is(openErr, os.ErrNotExist) {
+			return fmt.Errorf("open cas blobs root: %w", openErr)
+		}
+		casRoot = root
+	}
+	if casRoot != nil {
+		defer func() { _ = casRoot.Close() }()
+	}
+
 	var missingIDs []int64
 	for _, blob := range blobs {
-		if !casBlobFileExists(casBlobsDir, blob.StorageKey) {
+		if !casBlobFileExists(casRoot, blob.StorageKey) {
 			missingIDs = append(missingIDs, blob.ID)
 		}
 	}
@@ -533,20 +544,20 @@ func loadBlobs(ctx context.Context, tx *sql.Tx) ([]blobRecord, error) {
 	return out, nil
 }
 
-func casBlobFileExists(casBlobsDir, storageKey string) bool {
-	if strings.TrimSpace(casBlobsDir) == "" {
+func casBlobFileExists(casRoot *os.Root, storageKey string) bool {
+	if casRoot == nil {
 		return false
 	}
-	rel := filepath.FromSlash(strings.TrimSpace(storageKey))
-	if rel == "" || filepath.IsAbs(rel) {
+	trimmed := strings.TrimSpace(storageKey)
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.ContainsRune(trimmed, '\\') {
 		return false
 	}
-	cleanRel := filepath.Clean(rel)
-	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+	cleanRel := path.Clean(trimmed)
+	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
 		return false
 	}
-	info, err := os.Stat(filepath.Join(casBlobsDir, cleanRel))
-	return err == nil && info.Mode().IsRegular()
+	info, err := casRoot.Lstat(cleanRel)
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular()
 }
 
 func stageMissingBlobIDs(ctx context.Context, tx *sql.Tx, missingIDs []int64) error {
@@ -658,20 +669,37 @@ func loadAffectedCASMultipartUploads(ctx context.Context, tx *sql.Tx) ([]int64, 
 }
 
 func reconcileFiletreeBuckets(ctx context.Context, tx *sql.Tx, bucketsDir string, buckets []bucketRecord, now time.Time, summary *Summary) error {
+	var bucketsRoot *os.Root
+	if trimmed := strings.TrimSpace(bucketsDir); trimmed != "" {
+		root, err := os.OpenRoot(trimmed)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("open buckets root: %w", err)
+		}
+		bucketsRoot = root
+	}
+	if bucketsRoot != nil {
+		defer func() { _ = bucketsRoot.Close() }()
+	}
+
 	for _, b := range buckets {
 		if b.StorageType != storage.StorageFiletree {
 			continue
 		}
-		if err := reconcileOneFiletreeBucket(ctx, tx, bucketsDir, b, now, summary); err != nil {
+		if err := reconcileOneFiletreeBucket(ctx, tx, bucketsRoot, b, now, summary); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func reconcileOneFiletreeBucket(ctx context.Context, tx *sql.Tx, bucketsDir string, bucket bucketRecord, now time.Time, summary *Summary) error {
-	bucketPath := filepath.Join(bucketsDir, bucket.Name)
-	root, err := os.OpenRoot(bucketPath)
+func reconcileOneFiletreeBucket(ctx context.Context, tx *sql.Tx, bucketsRoot *os.Root, bucket bucketRecord, now time.Time, summary *Summary) error {
+	if !naming.ValidBucketName(bucket.Name) {
+		return fmt.Errorf("invalid filetree bucket name %q in snapshot", bucket.Name)
+	}
+	if bucketsRoot == nil {
+		return pruneMissingFiletreeBucket(ctx, tx, bucket, summary)
+	}
+	root, err := bucketsRoot.OpenRoot(bucket.Name)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return pruneMissingFiletreeBucket(ctx, tx, bucket, summary)
@@ -865,6 +893,10 @@ func reconcileFiletreeMultipartUploads(ctx context.Context, tx *sql.Tx, root *os
 }
 
 func reconcileOneFiletreeUpload(ctx context.Context, tx *sql.Tx, root *os.Root, bucketName string, up uploadRecord, now time.Time, summary *Summary) error {
+	if !isSafeUploadID(up.UploadID) {
+		return fmt.Errorf("invalid multipart upload_id %q in snapshot for bucket %q", up.UploadID, bucketName)
+	}
+
 	parts, err := loadUploadParts(ctx, tx, up.ID)
 	if err != nil {
 		return err
@@ -878,7 +910,7 @@ func reconcileOneFiletreeUpload(ctx context.Context, tx *sql.Tx, root *os.Root, 
 	for _, p := range parts {
 		partRel := path.Join(".snowy-staging", "mp-"+up.UploadID, fmt.Sprintf("%d.part", p.PartNumber))
 		info, statErr := root.Lstat(partRel)
-		if statErr != nil || !info.Mode().IsRegular() {
+		if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM multipart_parts WHERE id = ?", p.ID); err != nil {
 				return fmt.Errorf("prune missing filetree part %s/%s#%d: %w", bucketName, up.UploadID, p.PartNumber, err)
 			}
@@ -1073,6 +1105,16 @@ func syncFile(filePath string) error {
 	syncErr := f.Sync()
 	closeErr := f.Close()
 	return errors.Join(syncErr, closeErr)
+}
+
+func isSafeUploadID(uploadID string) bool {
+	if uploadID == "" || uploadID == "." || uploadID == ".." {
+		return false
+	}
+	if strings.ContainsAny(uploadID, "/\\\x00") || strings.Contains(uploadID, "..") {
+		return false
+	}
+	return true
 }
 
 func fileExists(filePath string) (bool, error) {

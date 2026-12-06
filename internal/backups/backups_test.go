@@ -414,3 +414,26 @@ func TestListOrderingOpenDeleteAndTraversalProtection(t *testing.T) {
 		t.Fatalf("Open after Delete err = %v, want ErrBackupNotFound", err)
 	}
 }
+
+func TestCreateBackupWithSingleQuoteInDirPath(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "dir'with'quote")
+	dirs, err := layout.Resolve(layout.Options{DataDir: base})
+	if err != nil {
+		t.Fatalf("layout.Resolve: %v", err)
+	}
+	_, ctx := openTestSQLiteDB(t, dirs.DBPath())
+
+	mgr, err := backups.New(backups.Config{
+		Dirs:    dirs,
+		DevMode: true,
+	})
+	if err != nil {
+		t.Fatalf("backups.New: %v", err)
+	}
+
+	info, err := mgr.Create(ctx)
+	if err != nil {
+		t.Fatalf("Create in quoted dir: %v", err)
+	}
+	verifySnapshotIntegrity(t, filepath.Join(dirs.BackupDir, info.Name))
+}

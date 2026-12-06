@@ -51,6 +51,7 @@ type ScrubBlobCandidate struct {
 	StorageKey     string     `db:"storage_key"`
 	CorruptedAt    *time.Time `db:"corrupted_at"`
 	LastVerifiedAt *time.Time `db:"last_verified_at"`
+	UpdatedAt      time.Time  `db:"updated_at"`
 }
 
 // ScrubBlobResult reports the verification outcome and bytes hashed for a CAS blob.
@@ -439,7 +440,7 @@ func (b *Backend) ListBlobsForScrub(
 		args []any
 	)
 	sb.WriteString(`
-		SELECT id, sha256, size, encoding, storage_key, corrupted_at, last_verified_at
+		SELECT id, sha256, size, encoding, storage_key, corrupted_at, last_verified_at, updated_at
 		FROM blobs
 		WHERE (last_verified_at IS NULL OR last_verified_at <= ?)
 	`)
@@ -480,6 +481,20 @@ func (b *Backend) VerifyBlobForScrub(
 		res.Outcome = ScrubOutcomeSkipped
 		res.Reason = "unsupported blob encoding"
 		return res, nil
+	}
+
+	if cand.UpdatedAt.IsZero() {
+		snap, found, snapErr := selectBlobScrubVersion(ctx, cand.ID, cand.SHA256)
+		if snapErr != nil {
+			return res, fmt.Errorf("load blob %d version before scrub: %w", cand.ID, snapErr)
+		}
+		if !found {
+			res.Outcome = ScrubOutcomeSkipped
+			res.Reason = "blob removed before scrub"
+			return res, nil
+		}
+		cand.UpdatedAt = snap.UpdatedAt
+		cand.CorruptedAt = snap.CorruptedAt
 	}
 
 	relSlash, err := normalizeStorageKeyRel(cand.StorageKey)
@@ -565,6 +580,26 @@ func (b *Backend) hashBlobUnderRoot(
 	return n, digestHex, false, false, nil
 }
 
+type blobScrubVersion struct {
+	CorruptedAt *time.Time `db:"corrupted_at"`
+	UpdatedAt   time.Time  `db:"updated_at"`
+}
+
+func selectBlobScrubVersion(ctx context.Context, id int64, sha string) (blobScrubVersion, bool, error) {
+	v, err := db.SelectOne[blobScrubVersion](ctx, `
+		SELECT corrupted_at, updated_at
+		FROM blobs
+		WHERE id = ? AND sha256 = ?
+	`, id, sha)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return blobScrubVersion{}, false, nil
+		}
+		return blobScrubVersion{}, false, err
+	}
+	return v, true, nil
+}
+
 func (b *Backend) recordBlobVerification(
 	ctx context.Context,
 	cand ScrubBlobCandidate,
@@ -573,41 +608,63 @@ func (b *Backend) recordBlobVerification(
 	reason string,
 ) (ScrubBlobResult, error) {
 	now := casNowUTC(ctx)
-	affected, err := sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) (int64, error) {
+	preUpdatedAt := cand.UpdatedAt.UTC()
+
+	type writeResult struct {
+		updated    bool
+		skipReason string
+		wasCorrupt bool
+	}
+
+	wr, err := sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) (writeResult, error) {
+		cur, found, loadErr := selectBlobScrubVersion(txCtx, cand.ID, cand.SHA256)
+		if loadErr != nil {
+			return writeResult{}, loadErr
+		}
+		if !found {
+			return writeResult{skipReason: "blob removed concurrently"}, nil
+		}
+		if !cur.UpdatedAt.UTC().Equal(preUpdatedAt) {
+			return writeResult{skipReason: "blob updated concurrently"}, nil
+		}
+		if cand.CorruptedAt != nil && cur.CorruptedAt == nil {
+			return writeResult{skipReason: "blob healed concurrently"}, nil
+		}
+
+		var execErr error
 		if outcome == ScrubOutcomeValid {
-			execRes, execErr := db.Exec(txCtx, `
+			_, execErr = db.Exec(txCtx, `
 				UPDATE blobs
 				SET last_verified_at = ?, corrupted_at = NULL, updated_at = ?
 				WHERE id = ? AND sha256 = ?
 			`, now, now, cand.ID, cand.SHA256)
-			if execErr != nil {
-				return 0, execErr
-			}
-			return execRes.RowsAffected()
+		} else {
+			_, execErr = db.Exec(txCtx, `
+				UPDATE blobs
+				SET corrupted_at = COALESCE(corrupted_at, ?), last_verified_at = ?, updated_at = ?
+				WHERE id = ? AND sha256 = ?
+			`, now, now, now, cand.ID, cand.SHA256)
 		}
-
-		execRes, execErr := db.Exec(txCtx, `
-			UPDATE blobs
-			SET corrupted_at = COALESCE(corrupted_at, ?), last_verified_at = ?, updated_at = ?
-			WHERE id = ? AND sha256 = ?
-		`, now, now, now, cand.ID, cand.SHA256)
 		if execErr != nil {
-			return 0, execErr
+			return writeResult{}, execErr
 		}
-		return execRes.RowsAffected()
+		return writeResult{
+			updated:    true,
+			wasCorrupt: cur.CorruptedAt != nil,
+		}, nil
 	})
 	if err != nil {
 		return res, fmt.Errorf("update blob %d verification state: %w", cand.ID, err)
 	}
-	if affected == 0 {
+	if !wr.updated {
 		res.Outcome = ScrubOutcomeSkipped
-		res.Reason = "blob removed concurrently"
+		res.Reason = wr.skipReason
 		return res, nil
 	}
 
 	res.Outcome = outcome
 	res.Reason = reason
-	if outcome == ScrubOutcomeValid && cand.CorruptedAt != nil {
+	if outcome == ScrubOutcomeValid && wr.wasCorrupt {
 		res.Healed = true
 	}
 	return res, nil
