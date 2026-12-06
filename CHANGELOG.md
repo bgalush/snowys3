@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.0.4](https://github.com/bgalush/snowys3/compare/v0.0.3...v0.0.4) (2026-12-06)
+
+
+### Features
+
+* **auth:** implement principals, RBAC, bootstrap, login, tokens, and S3 credentials ([#10](https://github.com/bgalush/snowys3/issues/10)) ([ed547f1](https://github.com/bgalush/snowys3/commit/ed547f127699c7970bea541bf864e6f0f5d4d4bcf7864d9077dd39619a2fc7b1))
+* **control-plane:** implement buckets, grants, Prometheus metrics, status, and OpenAPI 3.1 parity ([#12](https://github.com/bgalush/snowys3/issues/12)) ([e771974](https://github.com/bgalush/snowys3/commit/e7719741285058744779d8f0d0715904e64189ff16ce8ba4dee599752a900eb6))
+* **s3:** implement SigV4 engine, S3 XML/header/policy/CORS codecs, and security fuzzers ([#13](https://github.com/bgalush/snowys3/issues/13)) ([5a85620](https://github.com/bgalush/snowys3/commit/5a85620f237bc31e53d29047a8e9d7e8f62c91170bbd91edc1baae3cb6aa15c3))
+* **s3:** wire S3 HTTP data plane, aws-sdk-go-v2 integration suite, and Tigris CI conformance ratchet ([#14](https://github.com/bgalush/snowys3/issues/14)) ([2040a58](https://github.com/bgalush/snowys3/commit/2040a58a5f33606fd1db545949e5dd63e46e12241476dae09329a77fc310c0a8))
+
 ## [0.0.3](https://github.com/bgalush/snowys3/compare/v0.0.2...v0.0.3) (2026-12-06)
 
 
