@@ -21,6 +21,7 @@ import (
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/storage/memory"
 	"github.com/bgalush/snowys3/internal/storage/quota"
+	"github.com/bgalush/snowys3/internal/watch"
 )
 
 const defaultMultipartTTL = 7 * 24 * time.Hour
@@ -53,6 +54,8 @@ type Options struct {
 	Sweeper                   *maintenance.Sweeper
 	Scrubber                  *maintenance.Scrubber
 	Backups                   *backups.Manager
+	WatchSpec                 watch.Spec
+	Watcher                   *watch.Watcher
 	MetricsPublic             bool
 	Metrics                   *metrics.Registry
 	Logger                    *slog.Logger
@@ -83,6 +86,8 @@ type Services struct {
 	Sweeper                   *maintenance.Sweeper
 	Scrubber                  *maintenance.Scrubber
 	Backups                   *backups.Manager
+	WatchSpec                 watch.Spec
+	Watcher                   *watch.Watcher
 	MetricsPublic             bool
 	Metrics                   *metrics.Registry
 }
@@ -114,6 +119,7 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 		sweeper := initSweeper(opts, casB, ftB)
 		scrubber := initScrubber(opts, casB, ftB, reg)
 		backupMgr := initBackups(opts, dirs, qm)
+		watcher := initWatcher(opts, dirs, gate, store)
 
 		return Services{
 			DataDir:                   dirs.DataDir,
@@ -140,6 +146,8 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			Sweeper:                   sweeper,
 			Scrubber:                  scrubber,
 			Backups:                   backupMgr,
+			WatchSpec:                 opts.WatchSpec,
+			Watcher:                   watcher,
 			MetricsPublic:             opts.MetricsPublic,
 			Metrics:                   reg,
 		}
@@ -288,6 +296,45 @@ func initBackups(opts Options, dirs layout.Dirs, qm *quota.Manager) *backups.Man
 		return nil
 	}
 	return mgr
+}
+
+func initWatcher(opts Options, dirs layout.Dirs, gate *sqlitex.WriterGate, store *storage.Store) *watch.Watcher {
+	if opts.Watcher != nil {
+		return opts.Watcher
+	}
+	if !opts.WatchSpec.Enabled {
+		return nil
+	}
+	w, err := watch.New(watch.Config{
+		Spec:       opts.WatchSpec,
+		Dirs:       dirs,
+		Store:      store,
+		Reconciler: watch.NewFiletreeReconciler(dirs, gate),
+		Logger:     opts.Logger,
+	})
+	if err != nil {
+		return nil
+	}
+	return w
+}
+
+// NotifyBucketCreated notifies the live filetree watcher (if enabled) when a bucket is created.
+func (s *Services) NotifyBucketCreated(ctx context.Context, bucket storage.Bucket) error {
+	if s == nil || s.Watcher == nil {
+		return nil
+	}
+	return s.Watcher.OnBucketCreated(ctx, bucket)
+}
+
+// NotifyBucketDeleted prunes bucket Prometheus metrics and detaches any active filetree watcher.
+func (s *Services) NotifyBucketDeleted(name string) {
+	if s == nil {
+		return
+	}
+	s.PruneBucketMetrics(name)
+	if s.Watcher != nil {
+		s.Watcher.OnBucketDeleted(name)
+	}
 }
 
 // StorageSweeper returns the shared crash-orphan sweeper (implements maintenance.SweeperProvider).

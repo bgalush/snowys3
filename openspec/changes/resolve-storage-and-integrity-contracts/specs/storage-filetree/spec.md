@@ -17,7 +17,11 @@ Every `filetree` filesystem access MUST pass through `SafePath` (rejecting `..`,
 - **THEN** the system rejects the request before opening, reading, or modifying the target path
 
 ### Requirement: Online Durable Workflow Bucket Scan
-The Control Plane API and `snowy bucket scan <bucket> [--dry-run] [--prune]` SHALL execute online via `workflow.StartOnce` per bucket (`409` or existing run ID if already active), providing a `stat`-only diff preview (`--dry-run`) or a chunked-batch durable workflow that hashes new/changed files (defaulting `Content-Type` via extension/octet-stream), optionally prunes missing rows, and reconciles bucket quota counters.
+`POST /snowy/api/v1/buckets/{bucket}/scan` and `GET /snowy/api/v1/buckets/{bucket}/scan/{run_id}` (restricted to `admin` and bucket owner; `422` for non-`filetree`) SHALL run a synchronous `200 OK` `stat`-only `--dry-run` preview or start a chunked-batch `workflow.StartOnce` scan (`202 Accepted` with `run_id`, or `409 Conflict` with active `run_id`) that hashes changed files, optionally prunes missing rows, and reconciles quota counters.
+
+#### Scenario: Concurrent bucket scan returns 409 Conflict with active run_id
+- **WHEN** a scan workflow is already active for `filetree` bucket `photos` and an admin sends another `POST /snowy/api/v1/buckets/photos/scan`
+- **THEN** the server responds with `409 Conflict` containing the active `run_id` and `GET /snowy/api/v1/buckets/photos/scan/{run_id}` reports workflow status and progress
 
 #### Scenario: Online bucket scan indexes side-channel files without downtime
 - **WHEN** files are copied via rsync into an existing `filetree` bucket while `snowy serve` is active and an operator runs `snowy bucket scan <bucket>`

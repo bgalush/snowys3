@@ -60,7 +60,7 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** `snowy s3 ls` does not read `~/.aws/credentials` or query EC2 IMDS
 
 ### Requirement: Core Server Directory and Auth Configuration Catalog
-`snowy serve` MUST wire 1:1 `--<flag>` and `SNOWY_SERVER_<FLAG>` controls for `--listen` (`127.0.0.1:9000`), `--dev` (`false`), `--data-dir` (`./data`), `--db-dir` (`<data-dir>/db`), `--cas-dir` (`<data-dir>/cas`), `--buckets-dir` (`<data-dir>/buckets`), `--backup-dir` (`<data-dir>/backups`), `--default-bucket-type` (`cas`, or `memory` under `--dev`), `--worker-concurrency` (`4`), and `--watch` (unset).
+`snowy serve` MUST wire 1:1 `--<flag>` and `SNOWY_SERVER_<FLAG>` controls for `--listen` (`127.0.0.1:9000`), `--dev` (`false`), `--data-dir` (`./data`), `--db-dir` (`<data-dir>/db`), `--cas-dir` (`<data-dir>/cas`), `--buckets-dir` (`<data-dir>/buckets`), `--backup-dir` (`<data-dir>/backups`), `--default-bucket-type` (`cas`, or `memory` under `--dev`), `--worker-concurrency` (`4`), and `--watch` (`*` or comma-separated `filetree` bucket names, unset by default).
 
 #### Scenario: Server honors SNOWY_SERVER_DEV and split-volume environment overrides
 - **WHEN** `SNOWY_SERVER_DEV=true` and `SNOWY_SERVER_DB_DIR=/nvme/db` are set without CLI flags

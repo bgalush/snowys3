@@ -8,80 +8,31 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	laravel "go.laravel.com"
-	"go.laravel.com/auth"
-	"go.laravel.com/config"
 	"go.laravel.com/crypt"
 	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/queuetest"
-	"go.laravel.com/routing"
 	"go.laravel.com/workflow"
 	"go.laravel.com/workflowtest"
 
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/bootstrap"
 	"github.com/bgalush/snowys3/database/factories"
-	"github.com/bgalush/snowys3/handlers/bucketscan"
 	"github.com/bgalush/snowys3/internal/filetreescan"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
-	"github.com/bgalush/snowys3/middleware"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 	"github.com/bgalush/snowys3/workflows"
 )
 
 func buildScanTestOptions(dataDir string) laravel.Options {
-	opts := bootstrap.OptionsForTesting(dataDir)
-
-	// Register ScanBucketWorkflow only if workflows.All has not wired it yet.
-	hasScanWorkflow := false
-	for _, wf := range opts.Workflows {
-		if _, ok := wf.(workflows.ScanBucketWorkflow); ok {
-			hasScanWorkflow = true
-			break
-		}
-	}
-	if !hasScanWorkflow {
-		opts.Workflows = append(slices.Clone(opts.Workflows), workflows.ScanBucketWorkflow{})
-	}
-
-	// Mount scan routes locally only if routes/api.go has not wired them yet.
-	baseAPI := opts.Routes.API
-	opts.Routes.API = func(route *routing.Router, cfg *config.Config) {
-		if baseAPI != nil {
-			baseAPI(route, cfg)
-		}
-		var hasPostScan, hasGetScan bool
-		for _, rt := range route.Routes() {
-			if (rt.URI == "/snowy/api/v1/buckets/{bucket}/scan" || rt.URI == "/buckets/{bucket}/scan") &&
-				slices.Contains(rt.Methods, http.MethodPost) {
-				hasPostScan = true
-			}
-			if (rt.URI == "/snowy/api/v1/buckets/{bucket}/scan/{run_id}" || rt.URI == "/buckets/{bucket}/scan/{run_id}") &&
-				slices.Contains(rt.Methods, http.MethodGet) {
-				hasGetScan = true
-			}
-		}
-		if !hasPostScan || !hasGetScan {
-			route.Middleware(auth.Via(middleware.BearerUser)).Group(func(route *routing.Router) {
-				if !hasPostScan {
-					route.Post("/buckets/{bucket}/scan", bucketscan.Store)
-				}
-				if !hasGetScan {
-					route.Get("/buckets/{bucket}/scan/{run_id}", bucketscan.Show)
-				}
-			})
-		}
-	}
-
-	return opts
+	return bootstrap.OptionsForTesting(dataDir)
 }
 
 func newScanFeatureClient(t testing.TB, workflowStore, queueConn string) (*laraveltest.Client, layout.Dirs) {

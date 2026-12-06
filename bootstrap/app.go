@@ -37,6 +37,7 @@ import (
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/storage/memory"
 	"github.com/bgalush/snowys3/internal/storage/quota"
+	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/jobs"
 	"github.com/bgalush/snowys3/routes"
 	"github.com/bgalush/snowys3/services"
@@ -76,6 +77,8 @@ type Config struct {
 	ScrubberBudgetBytesPerSec float64
 	BackupInterval            time.Duration
 	BackupRetention           int
+	WatchSpec                 watch.Spec
+	WatchDebounce             time.Duration
 	MetricsPublic             bool
 	Metrics                   *metrics.Registry
 	Logger                    *slog.Logger
@@ -256,6 +259,17 @@ func New(cfg Config) (*laravel.App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init backups manager: %w", err)
 	}
+	watcher, err := watch.New(watch.Config{
+		Spec:       cfg.WatchSpec,
+		Dirs:       dirs,
+		Store:      store,
+		Reconciler: watch.NewFiletreeReconciler(dirs, gate),
+		Debounce:   cfg.WatchDebounce,
+		Logger:     cfg.Logger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init filetree watcher: %w", err)
+	}
 
 	defaultBucketType := cfg.DefaultBucketType
 	if defaultBucketType == "" {
@@ -299,6 +313,8 @@ func New(cfg Config) (*laravel.App, error) {
 		Sweeper:                   sweeper,
 		Scrubber:                  scrubber,
 		Backups:                   backupMgr,
+		WatchSpec:                 cfg.WatchSpec,
+		Watcher:                   watcher,
 		MetricsPublic:             cfg.MetricsPublic,
 		Metrics:                   metricsReg,
 		Logger:                    cfg.Logger,

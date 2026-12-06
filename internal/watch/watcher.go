@@ -622,7 +622,7 @@ func (w *Watcher) registerBucketState(bucket storage.Bucket) *bucketState {
 }
 
 func (w *Watcher) newBucketStateLocked(bucket storage.Bucket) *bucketState {
-	bsCtx, bsCancel := context.WithCancel(w.runCtx)
+	bsCtx, bsCancel := context.WithCancel(w.runCtx) //nolint:gosec // G118: cancel stored in bucketState.cancel and called by detachBucketLocked/beginStop
 	return &bucketState{
 		bucket:      bucket,
 		rootDir:     filepath.Join(w.bucketsDir, bucket.Name),

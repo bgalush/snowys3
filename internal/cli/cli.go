@@ -131,6 +131,7 @@ func newServeCmd() *cobra.Command {
 				ScrubberBudgetBytesPerSec: maintenance.BytesPerSecond(cfg.ScrubberBudget.Bytes, cfg.ScrubberBudget.Per),
 				BackupInterval:            cfg.BackupInterval,
 				BackupRetention:           cfg.BackupRetention,
+				Watch:                     cfg.Watch,
 			})
 			if err != nil {
 				return err

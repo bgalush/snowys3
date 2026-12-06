@@ -165,17 +165,25 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 		cfg.TrustedProxies == nil || len(cfg.TrustedProxies) != 0 {
 		t.Fatalf("precedence failed: %+v", cfg)
 	}
-	if len(cfg.UnimplementedOverrides) == 0 {
-		t.Fatal("expected UnimplementedOverrides to record explicitly configured Phase 1-3 options")
+	if len(cfg.UnimplementedOverrides) != 0 {
+		t.Fatalf("expected all server flags to be implemented, got UnimplementedOverrides=%v", cfg.UnimplementedOverrides)
 	}
 
-	// Verify --watch * also works as a value and empty --trusted-proxies="" yields empty slice.
+	// Verify --watch * and CSV --watch photos,media work and empty --trusted-proxies="" yields empty slice.
 	cfgWatchAll, err := parseServeFlags(t, []string{"--watch", "*", "--trusted-proxies="}, map[string]string{})
 	if err != nil {
 		t.Fatalf("watch all ResolveServeConfig: %v", err)
 	}
-	if cfgWatchAll.Watch != "*" || len(cfgWatchAll.TrustedProxies) != 0 {
+	if cfgWatchAll.Watch != "*" || len(cfgWatchAll.TrustedProxies) != 0 || len(cfgWatchAll.UnimplementedOverrides) != 0 {
 		t.Fatalf("unexpected watch-all / empty trusted-proxies config: %+v", cfgWatchAll)
+	}
+
+	cfgWatchCSV, err := parseServeFlags(t, []string{"--watch", "photos, media, photos"}, map[string]string{})
+	if err != nil {
+		t.Fatalf("watch CSV ResolveServeConfig: %v", err)
+	}
+	if cfgWatchCSV.Watch != "photos,media" || len(cfgWatchCSV.UnimplementedOverrides) != 0 {
+		t.Fatalf("unexpected watch CSV config: %+v", cfgWatchCSV)
 	}
 }
 
@@ -196,6 +204,10 @@ func TestServeConfigValidationFailures(t *testing.T) {
 		{"invalid trusted proxy", []string{"--trusted-proxies=not-a-cidr"}, nil},
 		{"invalid public url", []string{"--public-url=ftp://example.com"}, nil},
 		{"overlapping public url subdomain of s3 domain", []string{"--public-url=https://console.s3.example.test", "--s3-domain=s3.example.test"}, nil},
+		{"watch wildcard mixed with bucket", []string{"--watch=*,photos"}, nil},
+		{"watch empty csv segment", []string{"--watch=photos,,media"}, nil},
+		{"watch invalid bucket name", []string{"--watch=Bad_Bucket"}, nil},
+		{"watch invalid env spec", nil, map[string]string{"SNOWY_SERVER_WATCH": "*,photos"}},
 	}
 
 	for _, tc := range cases {
@@ -240,29 +252,30 @@ func TestCompletionCommand(t *testing.T) {
 	}
 }
 
-func TestServeRejectsExplicitUnimplementedOverrides(t *testing.T) {
+func TestServeRejectsInvalidWatchSpec(t *testing.T) {
 	var out, errOut bytes.Buffer
-	if code := cli.Execute([]string{"serve", "--watch", "photos"}, strings.NewReader(""), &out, &errOut); code == 0 {
-		t.Fatal("expected non-zero exit code for unimplemented --watch override")
+	if code := cli.Execute([]string{"serve", "--watch", "*,photos"}, strings.NewReader(""), &out, &errOut); code == 0 {
+		t.Fatal("expected non-zero exit code for invalid --watch spec")
 	}
-	if !strings.Contains(errOut.String(), "--watch") || !strings.Contains(errOut.String(), "not implemented yet") {
-		t.Fatalf("unexpected stderr for --watch: %q", errOut.String())
+	if !strings.Contains(errOut.String(), "invalid watch") {
+		t.Fatalf("unexpected stderr for invalid --watch: %q", errOut.String())
 	}
 
-	t.Setenv("SNOWY_SERVER_WATCH", "photos")
+	t.Setenv("SNOWY_SERVER_WATCH", "Bad_Bucket")
 	out.Reset()
 	errOut.Reset()
 	if code := cli.Execute([]string{"serve"}, strings.NewReader(""), &out, &errOut); code == 0 {
-		t.Fatal("expected non-zero exit code for unimplemented SNOWY_SERVER_WATCH override")
+		t.Fatal("expected non-zero exit code for invalid SNOWY_SERVER_WATCH spec")
 	}
-	if !strings.Contains(errOut.String(), "--watch") {
-		t.Fatalf("unexpected stderr for SNOWY_SERVER_WATCH: %q", errOut.String())
+	if !strings.Contains(errOut.String(), "invalid watch") {
+		t.Fatalf("unexpected stderr for invalid SNOWY_SERVER_WATCH: %q", errOut.String())
 	}
 }
 
-func TestServeActivatedStorageAndMaintenanceFlagsNotUnimplemented(t *testing.T) {
+func TestServeAllFlagsActivated(t *testing.T) {
 	cfg, err := parseServeFlags(t, []string{
 		"--default-bucket-type=filetree",
+		"--watch=photos,media",
 		"--memory-max-bytes=256MiB",
 		"--disk-max-bytes=2GiB",
 		"--disk-min-free-bytes=512MiB",
@@ -282,9 +295,10 @@ func TestServeActivatedStorageAndMaintenanceFlagsNotUnimplemented(t *testing.T) 
 		t.Fatalf("ResolveServeConfigFromFlags: %v", err)
 	}
 	if len(cfg.UnimplementedOverrides) != 0 {
-		t.Fatalf("activated storage/auth/metrics/maintenance flags unexpectedly flagged unimplemented: %v", cfg.UnimplementedOverrides)
+		t.Fatalf("activated server flags unexpectedly flagged unimplemented: %v", cfg.UnimplementedOverrides)
 	}
 	if cfg.DefaultBucketType != "filetree" ||
+		cfg.Watch != "photos,media" ||
 		cfg.MemoryMaxBytes != 256<<20 ||
 		cfg.DiskMaxBytes != 2<<30 ||
 		cfg.DiskMinFreeBytes != 512<<20 ||
@@ -300,7 +314,7 @@ func TestServeActivatedStorageAndMaintenanceFlagsNotUnimplemented(t *testing.T) 
 		cfg.BootstrapAdminPassword != "secret" ||
 		cfg.AllowMemberBucketCreate ||
 		!cfg.MetricsPublic {
-		t.Fatalf("unexpected parsed storage/auth/metrics/maintenance config: %+v", cfg)
+		t.Fatalf("unexpected parsed storage/auth/metrics/maintenance/watch config: %+v", cfg)
 	}
 
 	// Zero-value maintenance knobs (disable schedules, unlimited scrubber budget, keep all backups) parse cleanly.
@@ -318,15 +332,6 @@ func TestServeActivatedStorageAndMaintenanceFlagsNotUnimplemented(t *testing.T) 
 	}
 	if cfgZero.ScrubberInterval != 0 || cfgZero.ScrubberBudget.Bytes != 0 || cfgZero.BackupInterval != 0 || cfgZero.BackupRetention != 0 {
 		t.Fatalf("unexpected zero maintenance config: %+v", cfgZero)
-	}
-
-	// Verify --watch remains the sole deferred flag in UnimplementedOverrides until PR 3B.
-	cfgDeferred, err := parseServeFlags(t, []string{"--watch=photos"}, map[string]string{})
-	if err != nil {
-		t.Fatalf("ResolveServeConfigFromFlags(deferred): %v", err)
-	}
-	if !slices.Equal(cfgDeferred.UnimplementedOverrides, []string{"--watch"}) {
-		t.Errorf("UnimplementedOverrides = %v, want [--watch]", cfgDeferred.UnimplementedOverrides)
 	}
 }
 

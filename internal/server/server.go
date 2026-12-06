@@ -26,6 +26,7 @@ import (
 	"github.com/bgalush/snowys3/internal/s3"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/services"
 )
 
@@ -66,6 +67,8 @@ type Config struct {
 	ScrubberBudgetBytesPerSec float64
 	BackupInterval            time.Duration
 	BackupRetention           int
+	Watch                     string
+	WatchDebounce             time.Duration
 	ShutdownTimeout           time.Duration
 	ShutdownBackupTimeout     time.Duration
 	Logger                    *slog.Logger
@@ -115,6 +118,11 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 
+	watchSpec, err := watch.ParseSpec(cfg.Watch)
+	if err != nil {
+		return nil, err
+	}
+
 	dirs, err := layout.Resolve(layout.Options{
 		DataDir:    cfg.DataDir,
 		DBDir:      cfg.DBDir,
@@ -161,6 +169,8 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		ScrubberBudgetBytesPerSec: cfg.ScrubberBudgetBytesPerSec,
 		BackupInterval:            cfg.BackupInterval,
 		BackupRetention:           cfg.BackupRetention,
+		WatchSpec:                 watchSpec,
+		WatchDebounce:             cfg.WatchDebounce,
 		MetricsPublic:             cfg.MetricsPublic,
 		Logger:                    cfg.Logger,
 	})
@@ -187,6 +197,12 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 
 	if err := runStartupOrphanSweep(ctx, app, cfg.Logger); err != nil {
+		_ = app.Close()
+		_ = lock.Release()
+		return nil, err
+	}
+
+	if err := validateStartupWatchTargets(ctx, app, watchSpec); err != nil {
 		_ = app.Close()
 		_ = lock.Release()
 		return nil, err
@@ -530,6 +546,18 @@ func (s *Server) Serve(ctx context.Context) error {
 
 func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	bgCtx, cancelBG := context.WithCancel(context.Background())
+
+	var watcher *watch.Watcher
+	if svc := services.From(s.App.Context(bgCtx)); svc != nil && svc.Watcher != nil {
+		watcher = svc.Watcher
+		if err := watcher.Start(s.App.Context(bgCtx)); err != nil {
+			cancelBG()
+			_ = watcher.Close()
+			_ = s.Close()
+			return fmt.Errorf("start filetree watcher: %w", err)
+		}
+	}
+
 	var bgWG sync.WaitGroup
 	bgWG.Go(func() {
 		_ = bootstrap.RunWorker(bgCtx, s.App, s.cfg.WorkerConcurrency)
@@ -599,6 +627,9 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	reqWG.Wait()
 
 	cancelBG()
+	if watcher != nil {
+		_ = watcher.Close()
+	}
 	bgWG.Wait()
 
 	s.runShutdownBackup()
@@ -655,6 +686,21 @@ func runStartupOrphanSweep(ctx context.Context, app *laravel.App, logger *slog.L
 			logger = slog.Default()
 		}
 		logger.Warn("startup storage orphan sweep completed with errors", "error", err)
+	}
+	return nil
+}
+
+func validateStartupWatchTargets(ctx context.Context, app *laravel.App, spec watch.Spec) error {
+	if !spec.Enabled {
+		return nil
+	}
+	appCtx := app.Context(ctx)
+	svc := services.From(appCtx)
+	if svc == nil || svc.Store == nil {
+		return errors.New("watch target validation requires storage store")
+	}
+	if _, err := watch.ValidateTargets(appCtx, svc.Store, spec); err != nil {
+		return fmt.Errorf("validate watch targets: %w", err)
 	}
 	return nil
 }
