@@ -1,0 +1,103 @@
+# End-to-end testscript for `snowy s3` data-plane CLI:
+# - ~/.aws/credentials isolation
+# - ls (table/json/yaml, empty stderr, --recursive)
+# - cp (local->S3 trailing slash, stdin `-`, stdout `-`, --recursive)
+# - mv (same-bucket RenameObject, cross-bucket Copy+Delete)
+# - stat (table/json)
+# - presign (GET/PUT)
+# - rm (single, --recursive non-TTY -y guard, --recursive -y)
+
+# 1. Plant fake $HOME/.aws/credentials and verify `snowy s3` ignores it when credentials are unset.
+mkdir $HOME/.aws
+cp fake_aws_creds $HOME/.aws/credentials
+env AWS_SHARED_CREDENTIALS_FILE=$HOME/.aws/credentials
+! exec snowy s3 ls --addr=http://127.0.0.1:19874
+stderr 'snowy key create --save'
+
+# 2. Start an ephemeral SnowyS3 server and authenticate via Control Plane + `key create --save`.
+exec snowy serve --dev --listen=127.0.0.1:19874 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+exec sh -c 'for i in $(seq 1 80); do snowy status --addr=http://127.0.0.1:19874 >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1'
+
+exec snowy login --addr=http://127.0.0.1:19874 --username=admin --password=supersecretpass
+exec snowy key create s3-cli-key --grants=inherit --save
+exec snowy bucket create s3test
+exec snowy bucket create s3dest
+
+# 3. `snowy s3 ls` buckets and empty bucket behavior.
+exec snowy s3 ls
+stdout 'NAME'
+stdout 's3test'
+stdout 's3dest'
+
+exec snowy s3 ls s3://s3test
+! stdout .
+stderr 'No objects found\.'
+
+exec snowy s3 ls s3://s3test -o json
+stdout '^\[\]$'
+
+# 4. `snowy s3 cp` local file (trailing slash), stdin `-`, stdout `-`, and `--recursive`.
+exec snowy s3 cp local.txt s3://s3test/dir/
+stdin piped.txt
+exec snowy s3 cp - s3://s3test/from-stdin.txt
+
+exec snowy s3 cp s3://s3test/from-stdin.txt -
+stdout '^hello from stdin$'
+
+exec snowy s3 cp --recursive tree s3://s3test/tree
+exec snowy s3 ls --recursive s3://s3test/tree
+stdout 'tree/one.txt'
+stdout 'tree/sub/two.txt'
+
+# 5. `snowy s3 stat` in table and json formats.
+exec snowy s3 stat s3://s3test/from-stdin.txt
+stdout 'from-stdin\.txt'
+stdout '17 B'
+
+exec snowy s3 stat s3://s3test/from-stdin.txt -o json
+stdout '"size": 17'
+stdout '"key": "from-stdin\.txt"'
+
+# 6. `snowy s3 mv`: same-bucket RenameObject and cross-bucket Copy+Delete.
+exec snowy s3 mv s3://s3test/dir/local.txt s3://s3test/dir/renamed.txt
+! exec snowy s3 stat s3://s3test/dir/local.txt
+stderr 'NoSuchKey|NotFound|404'
+exec snowy s3 stat s3://s3test/dir/renamed.txt
+stdout 'renamed\.txt'
+
+exec snowy s3 mv s3://s3test/dir/renamed.txt s3://s3dest/moved.txt
+! exec snowy s3 stat s3://s3test/dir/renamed.txt
+exec snowy s3 cp s3://s3dest/moved.txt -
+stdout '^local file content$'
+
+# 7. `snowy s3 presign` GET and PUT.
+exec snowy s3 presign s3://s3dest/moved.txt --ttl=15m --method=GET
+stdout 'X-Amz-Signature='
+exec snowy s3 presign s3://s3dest/upload.txt --ttl=10m --method=PUT
+stdout 'X-Amz-Signature='
+
+# 8. `snowy s3 rm`: non-TTY `--recursive` requires `-y`, then recursive and single delete succeed.
+! exec snowy s3 rm --recursive s3://s3test/tree
+stderr '-y'
+
+exec snowy s3 rm --recursive -y s3://s3test/tree
+stdout 'tree/one.txt'
+stdout 'tree/sub/two.txt'
+
+exec snowy s3 rm s3://s3dest/moved.txt
+stdout 'deleted s3://s3dest/moved.txt'
+
+kill
+
+-- fake_aws_creds --
+[default]
+aws_access_key_id = FAKE_AWS_CRED_KEY
+aws_secret_access_key = FAKE_AWS_CRED_SECRET
+-- local.txt --
+local file content
+-- piped.txt --
+hello from stdin
+-- tree/one.txt --
+one
+-- tree/sub/two.txt --
+two

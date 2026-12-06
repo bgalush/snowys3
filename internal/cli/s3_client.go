@@ -1,0 +1,353 @@
+package cli
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/logging"
+	"github.com/spf13/pflag"
+)
+
+const (
+	defaultS3Region = "us-east-1"
+
+	errMissingS3Credentials = "missing S3 credentials; run `snowy key create --save` or set SNOWY_ACCESS_KEY_ID and SNOWY_SECRET_ACCESS_KEY"
+)
+
+// S3ClientConfig holds resolved connection, TLS, and credential settings for `snowy s3`.
+type S3ClientConfig struct {
+	Addr            string
+	AccessKeyID     string
+	SecretAccessKey string
+	SessionToken    string
+	CACert          string
+	Insecure        bool
+}
+
+// s3ProfileLoader resolves S3 connection and credential settings from a named (or active) profile.
+// Integration wires this to profiles.go; leaving it nil keeps `s3_client.go` decoupled.
+var s3ProfileLoader func(profileName string, lookup func(string) (string, bool)) (S3ClientConfig, error)
+
+// s3YAMLMarshaler marshals structured output to YAML for `snowy s3 ... -o yaml`.
+// Integration wires this to gopkg.in/yaml.v3; a built-in fallback is used when nil.
+var s3YAMLMarshaler func(v any) ([]byte, error)
+
+type s3FlagValues struct {
+	addr     string
+	profile  string
+	caCert   string
+	insecure bool
+	output   string
+}
+
+func (f *s3FlagValues) bind(fs *pflag.FlagSet) {
+	fs.StringVar(&f.addr, "addr", "", "SnowyS3 server URL (SNOWY_ADDR)")
+	fs.StringVar(&f.profile, "profile", "", "Profile name to use (SNOWY_PROFILE)")
+	fs.StringVar(&f.caCert, "ca-cert", "", "Path to custom CA certificate PEM file (SNOWY_CA_CERT)")
+	fs.BoolVar(&f.insecure, "insecure", false, "Skip TLS certificate verification (SNOWY_INSECURE)")
+	fs.StringVarP(&f.output, "output", "o", "", "Output format: table, json, or yaml (SNOWY_OUTPUT)")
+}
+
+// ResolveS3ClientConfig resolves `snowy s3` connection and credential settings in strict precedence:
+// CLI flags > environment variables > active/selected profile.
+// It never reads ~/.aws/* files or EC2 IMDS.
+func ResolveS3ClientConfig(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(string) (string, bool)) (S3ClientConfig, error) {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	if flags == nil {
+		flags = &s3FlagValues{}
+	}
+
+	profileName := resolveS3ProfileName(fs, flags, lookup)
+
+	var cfg S3ClientConfig
+	if s3ProfileLoader != nil {
+		loaded, err := s3ProfileLoader(profileName, lookup)
+		if err != nil {
+			return S3ClientConfig{}, err
+		}
+		cfg = loaded
+	}
+
+	if err := overlayS3Env(&cfg, lookup); err != nil {
+		return S3ClientConfig{}, err
+	}
+	overlayS3Flags(&cfg, fs, flags)
+
+	cfg.Addr = strings.TrimRight(strings.TrimSpace(cfg.Addr), "/")
+	if cfg.Addr == "" {
+		return S3ClientConfig{}, errors.New("missing SnowyS3 server address; pass --addr, set SNOWY_ADDR, or configure a profile with `snowy login`")
+	}
+	if err := validateS3Addr(cfg.Addr); err != nil {
+		return S3ClientConfig{}, err
+	}
+	if strings.TrimSpace(cfg.AccessKeyID) == "" || strings.TrimSpace(cfg.SecretAccessKey) == "" {
+		return S3ClientConfig{}, errors.New(errMissingS3Credentials)
+	}
+	return cfg, nil
+}
+
+func resolveS3ProfileName(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(string) (string, bool)) string {
+	if fs != nil && fs.Changed("profile") {
+		return strings.TrimSpace(flags.profile)
+	}
+	if v, ok := lookup("SNOWY_PROFILE"); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func overlayS3Env(cfg *S3ClientConfig, lookup func(string) (string, bool)) error {
+	if v, ok := lookup("SNOWY_ADDR"); ok && strings.TrimSpace(v) != "" {
+		cfg.Addr = strings.TrimSpace(v)
+	}
+	if v, ok := lookup("SNOWY_CA_CERT"); ok && strings.TrimSpace(v) != "" {
+		cfg.CACert = strings.TrimSpace(v)
+	}
+	if v, ok := lookup("SNOWY_INSECURE"); ok && strings.TrimSpace(v) != "" {
+		parsed, err := parseBoolValue("SNOWY_INSECURE", v)
+		if err != nil {
+			return err
+		}
+		cfg.Insecure = parsed
+	}
+
+	if v := lookupFirstNonEmpty(lookup, "SNOWY_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"); v != "" {
+		cfg.AccessKeyID = v
+	}
+	if v := lookupFirstNonEmpty(lookup, "SNOWY_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"); v != "" {
+		cfg.SecretAccessKey = v
+	}
+	if v := lookupFirstNonEmpty(lookup, "SNOWY_SESSION_TOKEN", "AWS_SESSION_TOKEN"); v != "" {
+		cfg.SessionToken = v
+	}
+	return nil
+}
+
+func overlayS3Flags(cfg *S3ClientConfig, fs *pflag.FlagSet, flags *s3FlagValues) {
+	if fs == nil {
+		return
+	}
+	if fs.Changed("addr") {
+		cfg.Addr = strings.TrimSpace(flags.addr)
+	}
+	if fs.Changed("ca-cert") {
+		cfg.CACert = strings.TrimSpace(flags.caCert)
+	}
+	if fs.Changed("insecure") {
+		cfg.Insecure = flags.insecure
+	}
+}
+
+func lookupFirstNonEmpty(lookup func(string) (string, bool), keys ...string) string {
+	for _, k := range keys {
+		if v, ok := lookup(k); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func validateS3Addr(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid server address %q: %w", raw, err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid server address %q: expected http:// or https:// URL", raw)
+	}
+	return nil
+}
+
+func resolveS3OutputFormat(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(string) (string, bool)) (string, error) {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	raw := "table"
+	if v, ok := lookup("SNOWY_OUTPUT"); ok && strings.TrimSpace(v) != "" {
+		raw = strings.TrimSpace(v)
+	}
+	if fs != nil && fs.Changed("output") && flags != nil {
+		raw = strings.TrimSpace(flags.output)
+	}
+	format := strings.ToLower(raw)
+	switch format {
+	case "table", "json", "yaml":
+		return format, nil
+	default:
+		return "", fmt.Errorf("invalid output format %q: expected table, json, or yaml", raw)
+	}
+}
+
+func buildS3HTTPClient(cfg S3ClientConfig) (*http.Client, error) {
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+	if cfg.CACert != "" {
+		pemBytes, err := os.ReadFile(filepath.Clean(cfg.CACert)) //nolint:gosec // G304: user-configured --ca-cert path
+		if err != nil {
+			return nil, fmt.Errorf("read CA certificate %s: %w", cfg.CACert, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("parse CA certificate %s: no valid PEM certificates found", cfg.CACert)
+		}
+		tlsCfg.RootCAs = pool
+	}
+	if cfg.Insecure {
+		tlsCfg.InsecureSkipVerify = true //nolint:gosec // G402: explicit --insecure / SNOWY_INSECURE opt-in
+	}
+
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	tr.TLSClientConfig = tlsCfg
+
+	return &http.Client{Transport: tr}, nil
+}
+
+// newS3Client constructs an aws-sdk-go-v2 S3 client configured for path-style SnowyS3 endpoints
+// with ~/.aws/config, ~/.aws/credentials, and EC2 IMDS explicitly disabled.
+func newS3Client(ctx context.Context, cfg S3ClientConfig) (*s3.Client, *http.Client, error) {
+	hc, err := buildS3HTTPClient(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	awsCfg, err := config.LoadDefaultConfig(
+		ctx,
+		config.WithRegion(defaultS3Region),
+		config.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, cfg.SessionToken),
+		),
+		config.WithHTTPClient(hc),
+		config.WithSharedConfigFiles([]string{}),
+		config.WithSharedCredentialsFiles([]string{}),
+		config.WithEC2IMDSClientEnableState(imds.ClientDisabled),
+		config.WithLogger(logging.Nop{}),
+	)
+	if err != nil {
+		hc.CloseIdleConnections()
+		return nil, nil, fmt.Errorf("configure S3 client: %w", err)
+	}
+
+	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(cfg.Addr)
+		o.UsePathStyle = true
+		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+	})
+	return client, hc, nil
+}
+
+// formatS3Error formats an AWS SDK v2 or HTTP transport error into a single clean sentence
+// without multi-line Smithy operation dumps.
+func formatS3Error(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "S3 request timed out."
+	}
+	if errors.Is(err, context.Canceled) {
+		return "S3 request canceled."
+	}
+
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		code := collapseWhitespace(apiErr.ErrorCode())
+		msg := collapseWhitespace(apiErr.ErrorMessage())
+		if code != "" && msg != "" {
+			return fmt.Sprintf("S3 error (%s): %s", code, ensureSentence(msg))
+		}
+		if code != "" {
+			return fmt.Sprintf("S3 error (%s).", code)
+		}
+	}
+
+	var respErr *awshttp.ResponseError
+	if errors.As(err, &respErr) {
+		status := respErr.HTTPStatusCode()
+		text := http.StatusText(status)
+		if text != "" {
+			return fmt.Sprintf("S3 request failed with HTTP %d %s.", status, text)
+		}
+		return fmt.Sprintf("S3 request failed with HTTP %d.", status)
+	}
+
+	var opErr *smithy.OperationError
+	if errors.As(err, &opErr) && opErr.Unwrap() != nil {
+		err = opErr.Unwrap()
+	}
+
+	clean := collapseWhitespace(err.Error())
+	if clean == "" {
+		return "S3 request failed."
+	}
+	return fmt.Sprintf("S3 request failed: %s", ensureSentence(clean))
+}
+
+func formatS3ErrorValue(err error) error {
+	if err == nil {
+		return nil
+	}
+	return errors.New(formatS3Error(err))
+}
+
+type s3XMLErrorBody struct {
+	Code    string `xml:"Code"`
+	Message string `xml:"Message"`
+}
+
+func formatRawS3HTTPError(status int, body []byte) error {
+	var xmlErr s3XMLErrorBody
+	if len(body) > 0 && xml.Unmarshal(body, &xmlErr) == nil {
+		code := collapseWhitespace(xmlErr.Code)
+		msg := collapseWhitespace(xmlErr.Message)
+		if code != "" && msg != "" {
+			return fmt.Errorf("S3 error (%s): %s", code, ensureSentence(msg))
+		}
+		if code != "" {
+			return fmt.Errorf("S3 error (%s).", code)
+		}
+	}
+	if text := http.StatusText(status); text != "" {
+		return fmt.Errorf("S3 request failed with HTTP %d %s.", status, text)
+	}
+	return fmt.Errorf("S3 request failed with HTTP %d.", status)
+}
+
+func collapseWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func ensureSentence(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	last := s[len(s)-1]
+	if last == '.' || last == '!' || last == '?' {
+		return s
+	}
+	return s + "."
+}
