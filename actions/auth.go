@@ -231,6 +231,9 @@ func clearLoginRateLimits(ctx context.Context, keys loginThrottleKeys) error {
 	return nil
 }
 
+// loginPasswordHash returns the stored bcrypt hash for eligible human accounts, or
+// ("", false) for missing, disabled, or service accounts so hash.Hasher.CheckLogin
+// performs its built-in full-cost dummy bcrypt work to equalize response timing.
 func loginPasswordHash(user *models.User) (string, bool) {
 	if user == nil || user.Kind != models.KindHuman || !user.IsEnabled() || user.Password == nil {
 		return "", false
@@ -238,6 +241,8 @@ func loginPasswordHash(user *models.User) (string, bool) {
 	return *user.Password, true
 }
 
+// checkLoginPassword delegates to go.laravel.com/hash.Hasher.CheckLogin, which runs
+// bcrypt.GenerateFromPassword at the configured cost whenever hashed is empty/non-bcrypt.
 func checkLoginPassword(hasher hash.Hasher, password, hashed string) bool {
 	if len(password) > hash.MaxBytes {
 		_ = hasher.CheckLogin("", "")

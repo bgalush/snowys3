@@ -84,28 +84,32 @@ func ViewTokensForUser(targetUserID int64) auth.Ability[User] {
 	}
 }
 
-// CreateTokenForUser allows admins or the owning user.
+// CreateTokenForUser allows admins for any user, or members for themselves; denies auditors.
 func CreateTokenForUser(targetUserID int64) auth.Ability[User] {
 	return func(_ context.Context, user *User) error {
 		switch user.Role {
 		case RoleAdmin:
 			return nil
-		case RoleMember, RoleAuditor:
+		case RoleMember:
 			return auth.Allow(user.ID == targetUserID)
+		case RoleAuditor:
+			return auth.Allow(false)
 		default:
 			return auth.Allow(false)
 		}
 	}
 }
 
-// ManageToken allows admins or the owning user to update or revoke tok.
+// ManageToken allows admins or owning members to update or revoke tok; denies auditors.
 func ManageToken(tok *APIToken) auth.Ability[User] {
 	return func(_ context.Context, user *User) error {
 		switch user.Role {
 		case RoleAdmin:
 			return nil
-		case RoleMember, RoleAuditor:
+		case RoleMember:
 			return auth.Allow(tok != nil && user.ID == tok.UserID)
+		case RoleAuditor:
+			return auth.Allow(false)
 		default:
 			return auth.Allow(false)
 		}

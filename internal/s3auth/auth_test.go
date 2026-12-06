@@ -454,6 +454,40 @@ func TestAuthorizeCapabilityMatrixAndFilterListBuckets(t *testing.T) {
 	if err := s3auth.CanDeleteBucket(ctx, adminInherit, &sharedBucket); err != nil {
 		t.Fatalf("admin delete bucket: %v", err)
 	}
+	// Prefix-scoped grants must NOT authorize bucket creation or deletion.
+	if err := s3auth.CanDeleteBucket(ctx, resticCred, &backupsBucket); !errors.Is(err, s3auth.ErrAccessDenied) {
+		t.Fatalf("prefix-scoped delete grant must not allow CanDeleteBucket: got %v, want ErrAccessDenied", err)
+	}
+	unscopedDeleteCred := s3auth.NewCredential(models.S3Credential{
+		UserID: admin.ID,
+		Grants: models.CredentialGrants{Rules: []models.CredentialGrant{
+			{Bucket: "backups", KeyPrefix: "", Actions: []models.GrantPermission{models.PermDelete}},
+		}},
+	}, admin, codec)
+	if err := s3auth.CanDeleteBucket(ctx, unscopedDeleteCred, &backupsBucket); err != nil {
+		t.Fatalf("unscoped bucket delete grant should allow CanDeleteBucket: %v", err)
+	}
+	prefixWildcardCred := s3auth.NewCredential(models.S3Credential{
+		UserID: admin.ID,
+		Grants: models.CredentialGrants{Rules: []models.CredentialGrant{
+			{Bucket: "*", KeyPrefix: "tmp/", Actions: []models.GrantPermission{models.PermWrite, models.PermManage, models.PermDelete}},
+		}},
+	}, admin, codec)
+	if err := s3auth.CanCreateBucket(ctx, prefixWildcardCred, true); !errors.Is(err, s3auth.ErrAccessDenied) {
+		t.Fatalf("prefix-scoped wildcard grant must not allow CanCreateBucket: got %v, want ErrAccessDenied", err)
+	}
+	if err := s3auth.CanDeleteBucket(ctx, prefixWildcardCred, &backupsBucket); !errors.Is(err, s3auth.ErrAccessDenied) {
+		t.Fatalf("prefix-scoped wildcard grant must not allow CanDeleteBucket: got %v, want ErrAccessDenied", err)
+	}
+	unscopedWildcardCred := s3auth.NewCredential(models.S3Credential{
+		UserID: admin.ID,
+		Grants: models.CredentialGrants{Rules: []models.CredentialGrant{
+			{Bucket: "*", KeyPrefix: "", Actions: []models.GrantPermission{models.PermWrite}},
+		}},
+	}, admin, codec)
+	if err := s3auth.CanCreateBucket(ctx, unscopedWildcardCred, true); err != nil {
+		t.Fatalf("unscoped wildcard write grant should allow CanCreateBucket: %v", err)
+	}
 
 	// FilterListBuckets checks.
 	allBuckets := []storage.Bucket{ownedBucket, sharedBucket, publicBucket, backupsBucket}
@@ -557,6 +591,21 @@ func TestCredentialGrantsAndPolicies(t *testing.T) {
 	}
 	if ok, _ := auth.Allows(ctx, member, models.ViewUser(other)); ok {
 		t.Fatal("member should not satisfy ViewUser(other)")
+	}
+	if ok, _ := auth.Allows(ctx, auditor, models.ViewTokensForUser(auditor.ID)); !ok {
+		t.Fatal("auditor should satisfy ViewTokensForUser(self)")
+	}
+	if ok, _ := auth.Allows(ctx, auditor, models.CreateTokenForUser(auditor.ID)); ok {
+		t.Fatal("auditor should not satisfy CreateTokenForUser")
+	}
+	if ok, _ := auth.Allows(ctx, auditor, models.ManageToken(&models.APIToken{UserID: auditor.ID})); ok {
+		t.Fatal("auditor should not satisfy ManageToken")
+	}
+	if ok, _ := auth.Allows(ctx, member, models.CreateTokenForUser(member.ID)); !ok {
+		t.Fatal("member should satisfy CreateTokenForUser(self)")
+	}
+	if ok, _ := auth.Allows(ctx, member, models.ManageToken(&models.APIToken{UserID: member.ID})); !ok {
+		t.Fatal("member should satisfy ManageToken(self)")
 	}
 	if ok, _ := auth.Allows(ctx, auditor, models.CreateKeyForUser(auditor.ID)); ok {
 		t.Fatal("auditor should not satisfy CreateKeyForUser")

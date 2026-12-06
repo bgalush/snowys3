@@ -243,3 +243,48 @@ func TestTokensCRUDSelfAdminAndMemberRBAC(t *testing.T) {
 	client.WithToken(t1.Token).GetJSON("/snowy/api/v1/whoami").AssertUnauthorized()
 	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/auth/tokens/" + t1.TokenInfo.TokenID).AssertNotFound()
 }
+
+func TestAuditorTokensReadOnlyAndLogout(t *testing.T) {
+	client := tests.New(t)
+	client.FreezeSecond()
+
+	admin := client.Create(factories.Admin, func(u *models.User) {
+		u.Username = "ops-admin"
+	})
+	alice := client.Create(factories.User, func(u *models.User) {
+		u.Username = "alice"
+	})
+	auditor := client.Create(factories.Auditor, func(u *models.User) {
+		u.Username = "sec-auditor"
+	})
+
+	// Admin mints a time-limited token for the auditor.
+	exp := client.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	audTok := client.ActingAs(&admin).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
+		"name":       "audit-session",
+		"user":       auditor.Username,
+		"expires_at": exp,
+	}).AssertCreated().JSON[actions.CreateTokenResult]()
+
+	// Auditor can list its own tokens, but not another user's tokens.
+	client.WithToken(audTok.Token).GetJSON("/snowy/api/v1/auth/tokens").
+		AssertOK().
+		AssertJSONCount("", 1).
+		AssertJSONPath("0.token_id", audTok.TokenInfo.TokenID)
+	client.WithToken(audTok.Token).GetJSON("/snowy/api/v1/auth/tokens?user=" + alice.Username).
+		AssertForbidden()
+
+	// Auditor cannot mint new tokens, mutate/remove expiry on its own token, or delete tokens via /auth/tokens.
+	client.WithToken(audTok.Token).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
+		"name": "self-minted-permanent",
+	}).AssertForbidden()
+	client.WithToken(audTok.Token).PatchJSON("/snowy/api/v1/auth/tokens/"+audTok.TokenInfo.TokenID, map[string]any{
+		"expires_at": nil,
+	}).AssertForbidden()
+	client.WithToken(audTok.Token).DeleteJSON("/snowy/api/v1/auth/tokens/" + audTok.TokenInfo.TokenID).
+		AssertForbidden()
+
+	// Auditor can still revoke its presenting session token via POST /snowy/api/v1/logout.
+	client.WithToken(audTok.Token).PostJSON("/snowy/api/v1/logout", nil).AssertNoContent()
+	client.WithToken(audTok.Token).GetJSON("/snowy/api/v1/whoami").AssertUnauthorized()
+}

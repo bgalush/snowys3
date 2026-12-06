@@ -256,7 +256,7 @@ func CanCreateBucket(_ context.Context, cred *Credential, allowMemberBucketCreat
 		return nil
 	}
 	for _, rule := range cred.Model.Grants.Rules {
-		if rule.Bucket != "*" {
+		if rule.Bucket != "*" || rule.KeyPrefix != "" {
 			continue
 		}
 		if slices.Contains(rule.Actions, models.PermManage) || slices.Contains(rule.Actions, models.PermWrite) {
@@ -288,7 +288,7 @@ func CanDeleteBucket(_ context.Context, cred *Credential, bucket *storage.Bucket
 		return nil
 	}
 	for _, rule := range cred.Model.Grants.Rules {
-		if rule.Bucket != "*" && rule.Bucket != bucket.Name {
+		if (rule.Bucket != "*" && rule.Bucket != bucket.Name) || rule.KeyPrefix != "" {
 			continue
 		}
 		if slices.Contains(rule.Actions, models.PermManage) || slices.Contains(rule.Actions, models.PermDelete) {
