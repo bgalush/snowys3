@@ -1,0 +1,446 @@
+package actions
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"go.laravel.com/date"
+	"go.laravel.com/db"
+	"go.laravel.com/hash"
+	"go.laravel.com/model"
+	"go.laravel.com/rate"
+	"go.laravel.com/validation"
+	"go.laravel.com/web"
+
+	"github.com/bgalush/snowys3/internal/sqlitex"
+	"github.com/bgalush/snowys3/models"
+	"github.com/bgalush/snowys3/services"
+)
+
+const (
+	// BearerTokenPrefix is the required prefix for Control-Plane API bearer tokens.
+	BearerTokenPrefix = "snowy_tok_"
+
+	bearerTokenIDLen     = 24
+	bearerTokenSecretLen = 44
+	lastUsedDebounce     = 60 * time.Second
+
+	base62Alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	upperAlnum     = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+)
+
+var (
+	loginUserIPLimit = rate.PerMinute(5)
+	loginUserLimit   = rate.PerMinute(10)
+	loginIPLimit     = rate.PerMinute(20)
+)
+
+// LoginInput carries credentials and optional token metadata for AttemptLogin.
+type LoginInput struct {
+	Username  string
+	Password  string
+	TokenName string
+	ExpiresAt *time.Time
+}
+
+// LoginResult is returned on successful authentication by AttemptLogin.
+type LoginResult struct {
+	User      models.User     `json:"user"`
+	Token     string          `json:"token"`
+	TokenInfo models.APIToken `json:"token_info"`
+}
+
+// ParseBearerToken splits a snowy_tok_<id>_<secret> token into its public id and secret.
+func ParseBearerToken(raw string) (tokenID, secret string, ok bool) {
+	rest, hasPrefix := strings.CutPrefix(raw, BearerTokenPrefix)
+	if !hasPrefix {
+		return "", "", false
+	}
+	tokenID, secret, ok = strings.Cut(rest, "_")
+	if !ok || tokenID == "" || secret == "" {
+		return "", "", false
+	}
+	return tokenID, secret, true
+}
+
+// AuthenticateBearerToken validates a raw Bearer token and returns its enabled owner.
+// It debounces api_tokens.last_used_at updates to at most once every 60 seconds.
+func AuthenticateBearerToken(ctx context.Context, raw string) (*models.User, error) {
+	tokenID, _, ok := ParseBearerToken(raw)
+	if !ok {
+		return nil, nil
+	}
+
+	tok, err := model.Query[models.APIToken]().
+		WhereEq("token_id", tokenID).
+		First(ctx)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("authenticate bearer token: lookup token: %w", err)
+	}
+
+	digest := sha256Hex(raw)
+	if subtle.ConstantTimeCompare([]byte(digest), []byte(tok.TokenHash)) != 1 {
+		return nil, nil
+	}
+
+	now := date.Now(ctx)
+	if tok.ExpiresAt != nil && !tok.ExpiresAt.After(now) {
+		return nil, nil
+	}
+
+	user, err := model.Find[models.User](ctx, tok.UserID)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("authenticate bearer token: lookup user: %w", err)
+	}
+	if !user.IsEnabled() {
+		return nil, nil
+	}
+
+	if tok.LastUsedAt == nil || now.Sub(*tok.LastUsedAt) >= lastUsedDebounce {
+		if err := touchTokenLastUsed(ctx, tok.ID, now); err != nil {
+			return nil, fmt.Errorf("authenticate bearer token: update last_used_at: %w", err)
+		}
+	}
+
+	return &user, nil
+}
+
+func touchTokenLastUsed(ctx context.Context, tokenRowID int64, now time.Time) error {
+	return writerGate(ctx).Write(ctx, func(txCtx context.Context) error {
+		_, err := db.Table("api_tokens").
+			Where("id", "=", tokenRowID).
+			Update(txCtx, db.Values{"last_used_at": now})
+		return err
+	})
+}
+
+// AttemptLogin authenticates a human user with dual-key rate limiting and constant-time
+// bcrypt verification, returning a newly minted API bearer token on success.
+func AttemptLogin(ctx context.Context, clientIP string, in LoginInput) (LoginResult, error) {
+	if in.ExpiresAt != nil && !in.ExpiresAt.After(date.Now(ctx)) {
+		return LoginResult{}, invalidField("expires_at", "The expires_at field must be a date after now.")
+	}
+
+	keys := newLoginThrottleKeys(in.Username, clientIP)
+	if err := checkLoginRateLimits(ctx, keys); err != nil {
+		return LoginResult{}, err
+	}
+
+	foundUser, err := findUserByUsernameOptional(ctx, in.Username)
+	if err != nil {
+		return LoginResult{}, fmt.Errorf("login: lookup user: %w", err)
+	}
+
+	hasher := hash.From(ctx)
+	hashed, eligible := loginPasswordHash(foundUser)
+	passwordOK := checkLoginPassword(hasher, in.Password, hashed)
+	if !passwordOK || !eligible {
+		if hitErr := hitLoginRateLimits(ctx, keys); hitErr != nil {
+			return LoginResult{}, hitErr
+		}
+		return LoginResult{}, unauthorizedErr("Invalid credentials.")
+	}
+
+	if err := clearLoginRateLimits(ctx, keys); err != nil {
+		return LoginResult{}, err
+	}
+
+	if in.TokenName != "" {
+		exists, err := model.Query[models.APIToken]().
+			WhereEq("user_id", foundUser.ID).
+			WhereEq("name", in.TokenName).
+			Exists(ctx)
+		if err != nil {
+			return LoginResult{}, fmt.Errorf("login: check token name: %w", err)
+		}
+		if exists {
+			return LoginResult{}, invalidField("token_name", "The token name has already been taken.")
+		}
+	}
+
+	rehashed, err := maybeRehashPassword(hasher, in.Password, hashed)
+	if err != nil {
+		return LoginResult{}, fmt.Errorf("login: rehash password: %w", err)
+	}
+
+	return persistLoginToken(ctx, foundUser, in.TokenName, in.ExpiresAt, rehashed)
+}
+
+type loginThrottleKeys struct {
+	userIP string
+	user   string
+	ip     string
+}
+
+func newLoginThrottleKeys(username, clientIP string) loginThrottleKeys {
+	lowerUser := strings.ToLower(strings.TrimSpace(username))
+	return loginThrottleKeys{
+		userIP: "login:user_ip:" + lowerUser + "|" + clientIP,
+		user:   "login:user:" + lowerUser,
+		ip:     "login:ip:" + clientIP,
+	}
+}
+
+func checkLoginRateLimits(ctx context.Context, keys loginThrottleKeys) error {
+	if _, err := rate.Check(ctx, keys.userIP, loginUserIPLimit); err != nil {
+		return err
+	}
+	if _, err := rate.Check(ctx, keys.user, loginUserLimit); err != nil {
+		return err
+	}
+	if _, err := rate.Check(ctx, keys.ip, loginIPLimit); err != nil {
+		return err
+	}
+	return nil
+}
+
+func hitLoginRateLimits(ctx context.Context, keys loginThrottleKeys) error {
+	if err := rate.Hit(ctx, keys.userIP, loginUserIPLimit); err != nil {
+		return fmt.Errorf("login: hit user_ip rate limit: %w", err)
+	}
+	if err := rate.Hit(ctx, keys.user, loginUserLimit); err != nil {
+		return fmt.Errorf("login: hit user rate limit: %w", err)
+	}
+	if err := rate.Hit(ctx, keys.ip, loginIPLimit); err != nil {
+		return fmt.Errorf("login: hit ip rate limit: %w", err)
+	}
+	return nil
+}
+
+func clearLoginRateLimits(ctx context.Context, keys loginThrottleKeys) error {
+	if err := rate.Clear(ctx, keys.userIP); err != nil {
+		return fmt.Errorf("login: clear user_ip rate limit: %w", err)
+	}
+	if err := rate.Clear(ctx, keys.user); err != nil {
+		return fmt.Errorf("login: clear user rate limit: %w", err)
+	}
+	return nil
+}
+
+// loginPasswordHash returns the stored bcrypt hash for eligible human accounts, or
+// ("", false) for missing, disabled, or service accounts so hash.Hasher.CheckLogin
+// performs its built-in full-cost dummy bcrypt work to equalize response timing.
+func loginPasswordHash(user *models.User) (string, bool) {
+	if user == nil || user.Kind != models.KindHuman || !user.IsEnabled() || user.Password == nil {
+		return "", false
+	}
+	return *user.Password, true
+}
+
+// checkLoginPassword delegates to go.laravel.com/hash.Hasher.CheckLogin, which runs
+// bcrypt.GenerateFromPassword at the configured cost whenever hashed is empty/non-bcrypt.
+func checkLoginPassword(hasher hash.Hasher, password, hashed string) bool {
+	if len(password) > hash.MaxBytes {
+		_ = hasher.CheckLogin("", "")
+		return false
+	}
+	return hasher.CheckLogin(password, hashed)
+}
+
+func maybeRehashPassword(hasher hash.Hasher, password, hashed string) (*string, error) {
+	if !hasher.NeedsRehash(hashed) {
+		return nil, nil
+	}
+	newHash, err := hasher.Make(password)
+	if err != nil {
+		return nil, err
+	}
+	return &newHash, nil
+}
+
+func persistLoginToken(ctx context.Context, user *models.User, tokenName string, expiresAt *time.Time, rehashed *string) (LoginResult, error) {
+	tokenID, rawToken, tokenHash, err := generateBearerToken()
+	if err != nil {
+		return LoginResult{}, fmt.Errorf("login: generate token: %w", err)
+	}
+
+	if tokenName == "" {
+		tokenName = "login-" + strings.ToLower(tokenID[:8])
+	}
+
+	tok, err := sqlitex.WriteValue(ctx, writerGate(ctx), func(txCtx context.Context) (models.APIToken, error) {
+		if rehashed != nil {
+			if _, uErr := db.Table("users").
+				Where("id", "=", user.ID).
+				Update(txCtx, db.Values{
+					"password":   *rehashed,
+					"updated_at": date.Now(txCtx),
+				}); uErr != nil {
+				return models.APIToken{}, uErr
+			}
+		}
+
+		row := models.APIToken{
+			UserID:    user.ID,
+			TokenID:   tokenID,
+			Name:      tokenName,
+			TokenHash: tokenHash,
+			ExpiresAt: expiresAt,
+		}
+		if err := model.Create(txCtx, &row); err != nil {
+			return models.APIToken{}, mapUniqueViolation(err, "token_name", "The token name has already been taken.")
+		}
+		return row, nil
+	})
+	if err != nil {
+		return LoginResult{}, err
+	}
+
+	return LoginResult{
+		User:      *user,
+		Token:     rawToken,
+		TokenInfo: tok,
+	}, nil
+}
+
+// RevokePresentingBearerToken revokes only the presented snowy_tok_* bearer token.
+// Empty or non-bearer-token requests (such as ActingAs tests) are clean no-ops.
+func RevokePresentingBearerToken(ctx context.Context, rawToken string) error {
+	if rawToken == "" {
+		return nil
+	}
+	tokenID, _, ok := ParseBearerToken(rawToken)
+	if !ok {
+		return nil
+	}
+
+	currentUser := models.CurrentUser(ctx)
+	return writerGate(ctx).Write(ctx, func(txCtx context.Context) error {
+		q := db.Table("api_tokens").Where("token_id", "=", tokenID)
+		if currentUser != nil {
+			q = q.Where("user_id", "=", currentUser.ID)
+		}
+		_, err := q.Delete(txCtx)
+		return err
+	})
+}
+
+func writerGate(ctx context.Context) *sqlitex.WriterGate {
+	if svc := services.From(ctx); svc != nil {
+		return svc.WriterGate
+	}
+	return nil
+}
+
+func findUserByUsernameOptional(ctx context.Context, username string) (*models.User, error) {
+	user, err := model.Query[models.User]().
+		WhereEq("username", username).
+		First(ctx)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &user, nil
+}
+
+func findUserByUsername(ctx context.Context, username string) (models.User, error) {
+	user, err := model.Query[models.User]().
+		WhereEq("username", username).
+		First(ctx)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return models.User{}, notFoundErr("User not found.")
+		}
+		return models.User{}, err
+	}
+	return user, nil
+}
+
+func generateBearerToken() (tokenID, rawToken, tokenHash string, err error) {
+	tokenID, err = randomAlphabetString(bearerTokenIDLen, base62Alphabet)
+	if err != nil {
+		return "", "", "", err
+	}
+	secret, err := randomAlphabetString(bearerTokenSecretLen, base62Alphabet)
+	if err != nil {
+		return "", "", "", err
+	}
+	rawToken = BearerTokenPrefix + tokenID + "_" + secret
+	tokenHash = sha256Hex(rawToken)
+	return tokenID, rawToken, tokenHash, nil
+}
+
+func randomAlphabetString(length int, alphabet string) (string, error) {
+	if length <= 0 {
+		return "", nil
+	}
+	n := len(alphabet)
+	maxByte := 256 - (256 % n)
+	out := make([]byte, length)
+	buf := make([]byte, length*2)
+
+	i := 0
+	for i < length {
+		if _, err := rand.Read(buf); err != nil {
+			return "", err
+		}
+		for _, b := range buf {
+			if int(b) >= maxByte {
+				continue
+			}
+			out[i] = alphabet[int(b)%n]
+			i++
+			if i == length {
+				break
+			}
+		}
+	}
+	return string(out), nil
+}
+
+func sha256Hex(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func invalidField(field, message string) error {
+	return &web.InputError{
+		Fields: validation.Errors{{Field: field, Messages: []string{message}}},
+	}
+}
+
+func conflictErr(message string) error {
+	return web.Errorf(http.StatusConflict, "%s", message)
+}
+
+func unauthorizedErr(message string) error {
+	return web.Errorf(http.StatusUnauthorized, "%s", message)
+}
+
+func notFoundErr(message string) error {
+	return web.Errorf(http.StatusNotFound, "%s", message)
+}
+
+func mapUniqueViolation(err error, field, message string) error {
+	if db.FailureOf(err) == db.UniqueViolation {
+		return invalidField(field, message)
+	}
+	return err
+}
+
+func hashPasswordOutsideGate(ctx context.Context, password string) (string, error) {
+	hashed, err := hash.Make(ctx, password)
+	if err != nil {
+		if errors.Is(err, hash.ErrTooLong) {
+			return "", invalidField("password", err.Error())
+		}
+		return "", err
+	}
+	return hashed, nil
+}

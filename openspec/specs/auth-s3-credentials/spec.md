@@ -7,7 +7,7 @@ Defines user-owned S3 SigV4 credentials, STS/encryption-ready secret seams, stru
 ## Requirements
 
 ### Requirement: User-Owned S3 Credentials with STS and Encryption Seams
-Every S3 credential SHALL belong to a `users` principal (`user_id`), store its secret with an explicit format prefix (`plain:<secret>` in v1 for post-1.0 encryption compatibility), support optional `expires_at` and `default_bucket_type`, and verify `X-Amz-Security-Token` (header, presigned query parameter, or POST form field) in constant time when `session_token` is populated, rejecting any `X-Amz-Security-Token` sent with long-term keys.
+Every S3 credential SHALL belong to a `users` principal (`user_id`), store its secret using `encv1:<payload>` (AES-256-GCM when `--secret-key` is persistent) or `plain:<secret>` (`--dev`/unkeyed, failing closed if `encv1:` is decoded without a persistent key), support `expires_at` and `default_bucket_type`, and verify `X-Amz-Security-Token` in constant time when `session_token` is set, rejecting it on long-term keys.
 
 #### Scenario: Expired S3 credential rejected
 - **WHEN** an S3 request authenticates via SigV4 or presigned URL using a credential whose `expires_at` is in the past
@@ -16,6 +16,17 @@ Every S3 credential SHALL belong to a `users` principal (`user_id`), store its s
 #### Scenario: Temporary session credential verifies X-Amz-Security-Token
 - **WHEN** a credential row has a non-null `session_token` and an S3 client signs a header or presigned URL request
 - **THEN** SigV4 verification succeeds only when `X-Amz-Security-Token` matches `session_token` in constant time
+
+### Requirement: Fail-Closed Encrypted S3 Secret Storage
+When `--secret-key` is persistent, S3 credential secrets SHALL be encrypted at rest with AES-256-GCM (`encv1:`) using an HKDF-SHA256 subkey and row-bound AAD `(user_id, access_key_id)`; without a persistent `--secret-key`, new secrets use `plain:` and decoding `encv1:` MUST fail closed.
+
+#### Scenario: Persistent secret key encrypts S3 secrets with encv1 and fails closed if missing
+- **WHEN** the server runs with a persistent `--secret-key` and creates an S3 credential, and is later restarted without `--secret-key`
+- **THEN** the stored `secret_access_key` uses `encv1:` bound to `(user_id, access_key_id)` and decoding that `encv1:` credential without a persistent `--secret-key` fails closed rather than attempting decryption with an ephemeral key
+
+#### Scenario: Unkeyed or dev mode stores plain-prefixed S3 secrets
+- **WHEN** the server runs in `--dev` mode or without a persistent `--secret-key` and creates an S3 credential
+- **THEN** the stored `secret_access_key` uses the `plain:<secret>` format prefix and remains readable by the SigV4 decoder
 
 ### Requirement: Structured Capability Grants Bounded by Owner Access
 An S3 credential SHALL either `inherit` its owning principal's S3 permissions or specify one or more capability grants `{ bucket: "*" | <bucket_name>, key_prefix: <optional>, actions: subset of [read, write, delete, list, manage] }`. Effective access MUST always equal `owner_s3_access ∩ credential_grants`—a credential MUST NEVER widen its owner's permissions.

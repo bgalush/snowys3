@@ -421,8 +421,8 @@ func (r *serveFlagResolver) resolveCoreFlags(flags *serveFlagValues) {
 
 	cfg.Watch, _ = r.stringVal("watch", "SNOWY_SERVER_WATCH", flags.watch, "", false, true)
 	cfg.SecretKey, _ = r.stringVal("secret-key", "SNOWY_SERVER_SECRET_KEY", flags.secretKey, "", true, false)
-	cfg.BootstrapAdminUsername, _ = r.stringVal("bootstrap-admin-username", "SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME", flags.bootstrapAdminUsername, "", false, true)
-	cfg.BootstrapAdminPassword, _ = r.stringVal("bootstrap-admin-password", "SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD", flags.bootstrapAdminPassword, "", true, true)
+	cfg.BootstrapAdminUsername, _ = r.stringVal("bootstrap-admin-username", "SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME", flags.bootstrapAdminUsername, "", false, false)
+	cfg.BootstrapAdminPassword, _ = r.stringVal("bootstrap-admin-password", "SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD", flags.bootstrapAdminPassword, "", true, false)
 	if r.err != nil {
 		return
 	}
@@ -434,7 +434,7 @@ func (r *serveFlagResolver) resolveCoreFlags(flags *serveFlagValues) {
 		r.err = fmt.Errorf("invalid bootstrap-admin-username %q: must match ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$", cfg.BootstrapAdminUsername)
 		return
 	}
-	cfg.AllowMemberBucketCreate = r.boolVal("allow-member-bucket-create", "SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE", flags.allowMemberBucketCreate, true, true)
+	cfg.AllowMemberBucketCreate = r.boolVal("allow-member-bucket-create", "SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE", flags.allowMemberBucketCreate, true, false)
 }
 
 func (r *serveFlagResolver) resolveStorageAndMaintenanceFlags(flags *serveFlagValues) {

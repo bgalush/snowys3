@@ -231,9 +231,15 @@ func New(cfg Config) (*laravel.App, error) {
 		return nil, fmt.Errorf("invalid default bucket type %q", cfg.DefaultBucketType)
 	}
 
+	var svcSecretKey string
+	if persistentKey {
+		svcSecretKey = secretKey
+	}
+
 	svcOpts := services.Options{
 		Dirs:                    dirs,
 		HasPersistentSecretKey:  persistentKey,
+		SecretKey:               svcSecretKey,
 		Dev:                     cfg.Dev,
 		WriterGate:              gate,
 		Quota:                   qm,
