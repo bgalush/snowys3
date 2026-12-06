@@ -913,4 +913,75 @@ func TestRestoreSecurityContainmentAndQuotedPath(t *testing.T) {
 			t.Fatalf("expected pre-restore backup path, got %+v", summary)
 		}
 	})
+
+	t.Run("planted restore.tmp symlink does not truncate outside target file", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("layout.Resolve: %v", err)
+		}
+		app, ctx, store := setupMigratedStore(t, dirs)
+		if _, err := store.CreateBucket(ctx, storage.CreateBucketInput{
+			Name:        "symlink-guard-bkt",
+			StorageType: storage.StorageCAS,
+		}); err != nil {
+			t.Fatalf("CreateBucket: %v", err)
+		}
+		mgr, err := backups.New(backups.Config{Dirs: dirs, DevMode: true})
+		if err != nil {
+			t.Fatalf("backups.New: %v", err)
+		}
+		snap, err := mgr.Create(ctx)
+		if err != nil {
+			t.Fatalf("mgr.Create: %v", err)
+		}
+		_ = app.Close()
+
+		sentinelPath := filepath.Join(t.TempDir(), "sentinel.txt")
+		const sentinelContent = "do-not-truncate-sentinel"
+		if err := os.WriteFile(sentinelPath, []byte(sentinelContent), 0o600); err != nil {
+			t.Fatalf("write sentinel: %v", err)
+		}
+		plantedLink := filepath.Join(dirs.DBDir, "snowy.sqlite.restore.tmp")
+		if err := os.Symlink(sentinelPath, plantedLink); err != nil {
+			t.Fatalf("symlink restore.tmp: %v", err)
+		}
+
+		// Also corrupt live snowy.sqlite to exercise the raw-copy fallback into dbRoot with O_EXCL.
+		if err := os.WriteFile(dirs.DBPath(), []byte("corrupted-live-db"), layout.FileMode); err != nil {
+			t.Fatalf("corrupt live db: %v", err)
+		}
+
+		summary, err := restore.Run(context.Background(), restore.Options{
+			SnapshotFile: filepath.Join(dirs.BackupDir, snap.Name),
+			Dirs:         dirs,
+		})
+		if err != nil {
+			t.Fatalf("restore.Run with planted symlink: %v", err)
+		}
+		if summary.BackupPath == "" {
+			t.Fatalf("expected fallback pre-restore backup path, got %+v", summary)
+		}
+
+		gotSentinel, err := os.ReadFile(sentinelPath)
+		if err != nil {
+			t.Fatalf("read sentinel: %v", err)
+		}
+		if string(gotSentinel) != sentinelContent {
+			t.Fatalf("sentinel file modified through symlink: got %q, want %q", string(gotSentinel), sentinelContent)
+		}
+
+		// Ensure no restore.*.tmp staging files leaked inside DBDir.
+		entries, err := os.ReadDir(dirs.DBDir)
+		if err != nil {
+			t.Fatalf("ReadDir(DBDir): %v", err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "snowy.sqlite.restore.") && e.Name() != "snowy.sqlite.restore.tmp" {
+				t.Errorf("unexpected leftover restore temp file %q in DBDir", e.Name())
+			}
+		}
+	})
 }

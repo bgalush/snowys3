@@ -3,6 +3,7 @@ package restore
 import (
 	"context"
 	"crypto/md5" // #nosec G501 -- S3 ETag specification requires MD5
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -30,6 +31,7 @@ import (
 const (
 	backupTimestampLayout = "20060102T150405Z"
 	maxBackupCollisions   = 10000
+	maxTempNameAttempts   = 16
 	maxContentTypeLen     = 255
 )
 
@@ -123,30 +125,38 @@ func Run(ctx context.Context, opts Options) (Summary, error) {
 		defer func() { _ = lock.Release() }()
 	}
 
+	dbRoot, err := os.OpenRoot(opts.Dirs.DBDir)
+	if err != nil {
+		return Summary{}, fmt.Errorf("open db root: %w", err)
+	}
+	defer func() { _ = dbRoot.Close() }()
+
 	dbPath := opts.Dirs.DBPath()
-	tmpPath := dbPath + ".restore.tmp"
-	if err := copyPrivateFile(opts.SnapshotFile, tmpPath); err != nil {
+	dbName := filepath.Base(dbPath)
+	tmpName, err := stageSnapshotIntoRoot(opts.SnapshotFile, dbRoot, opts.Dirs.DBDir, dbName)
+	if err != nil {
 		return Summary{}, fmt.Errorf("stage snapshot: %w", err)
 	}
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
-			_ = os.Remove(tmpPath)
+			_ = dbRoot.Remove(tmpName)
 		}
 	}()
 
+	tmpPath := filepath.Join(opts.Dirs.DBDir, tmpName)
 	if err := validateStagedSnapshot(ctx, tmpPath); err != nil {
 		return Summary{}, err
 	}
 
 	var summary Summary
-	bakPath, err := backupExistingDB(ctx, dbPath)
+	bakPath, err := backupExistingDB(ctx, dbRoot, opts.Dirs.DBDir, dbName)
 	if err != nil {
 		return Summary{}, err
 	}
 	summary.BackupPath = bakPath
 
-	if err := installSnapshot(tmpPath, dbPath, opts.Dirs.DBDir); err != nil {
+	if err := installSnapshot(dbRoot, tmpName, dbName, opts.Dirs.DBDir); err != nil {
 		return Summary{}, err
 	}
 	cleanupTmp = false
@@ -255,28 +265,30 @@ func verifyRequiredTables(ctx context.Context, conn *sql.DB) error {
 	return nil
 }
 
-func backupExistingDB(ctx context.Context, dbPath string) (string, error) {
-	info, err := os.Lstat(dbPath)
+func backupExistingDB(ctx context.Context, dbRoot *os.Root, dbDir, dbName string) (string, error) {
+	info, err := dbRoot.Lstat(dbName)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", nil
 		}
-		return "", fmt.Errorf("stat existing database %s: %w", dbPath, err)
+		return "", fmt.Errorf("stat existing database %s: %w", dbName, err)
 	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("existing database path %s is not a regular file", dbPath)
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("existing database path %s is not a regular file", dbName)
 	}
 
-	bakPath, err := choosePreRestoreBackupPath(dbPath, time.Now().UTC())
+	bakName, err := choosePreRestoreBackupName(dbRoot, dbName, time.Now().UTC())
 	if err != nil {
 		return "", err
 	}
+	dbPath := filepath.Join(dbDir, dbName)
+	bakPath := filepath.Join(dbDir, bakName)
 
 	// Prefer a standalone VACUUM INTO copy so any uncheckpointed WAL frames are captured;
-	// if the live database is corrupted, fall back to a raw byte copy so restore still proceeds.
+	// if the live database is corrupted, fall back to a raw byte copy confined to dbRoot.
 	if err := vacuumLiveDBToBackup(ctx, dbPath, bakPath); err != nil {
-		_ = os.Remove(bakPath)
-		if copyErr := copyPrivateFile(dbPath, bakPath); copyErr != nil {
+		_ = dbRoot.Remove(bakName)
+		if copyErr := copyPrivateFileIntoRoot(dbPath, dbRoot, dbDir, bakName); copyErr != nil {
 			return "", fmt.Errorf("backup existing database to %s: %w", bakPath, copyErr)
 		}
 		return bakPath, nil
@@ -285,7 +297,7 @@ func backupExistingDB(ctx context.Context, dbPath string) (string, error) {
 	if err := layout.TightenFileIfExists(bakPath); err != nil {
 		return "", fmt.Errorf("tighten pre-restore backup permissions: %w", err)
 	}
-	if err := syncFile(bakPath); err != nil {
+	if err := syncRootFile(dbRoot, bakName); err != nil {
 		return "", fmt.Errorf("sync pre-restore backup: %w", err)
 	}
 	return bakPath, nil
@@ -312,18 +324,18 @@ func vacuumLiveDBToBackup(ctx context.Context, dbPath, bakPath string) error {
 	return conn.Close()
 }
 
-func choosePreRestoreBackupPath(dbPath string, now time.Time) (string, error) {
+func choosePreRestoreBackupName(dbRoot *os.Root, dbName string, now time.Time) (string, error) {
 	ts := now.UTC().Format(backupTimestampLayout)
-	base := fmt.Sprintf("%s.pre-restore.%s.bak", dbPath, ts)
-	if exists, err := fileExists(base); err != nil {
+	base := fmt.Sprintf("%s.pre-restore.%s.bak", dbName, ts)
+	if exists, err := rootEntryExists(dbRoot, base); err != nil {
 		return "", err
 	} else if !exists {
 		return base, nil
 	}
 
 	for i := 1; i <= maxBackupCollisions; i++ {
-		candidate := fmt.Sprintf("%s.pre-restore.%s-%d.bak", dbPath, ts, i)
-		exists, err := fileExists(candidate)
+		candidate := fmt.Sprintf("%s.pre-restore.%s-%d.bak", dbName, ts, i)
+		exists, err := rootEntryExists(dbRoot, candidate)
 		if err != nil {
 			return "", err
 		}
@@ -334,23 +346,23 @@ func choosePreRestoreBackupPath(dbPath string, now time.Time) (string, error) {
 	return "", fmt.Errorf("exhausted pre-restore backup suffixes for timestamp %s", ts)
 }
 
-func installSnapshot(tmpPath, dbPath, dbDir string) error {
-	for _, sidecar := range []string{dbPath + "-wal", dbPath + "-shm"} {
-		if err := os.Remove(sidecar); err != nil && !errors.Is(err, os.ErrNotExist) {
+func installSnapshot(dbRoot *os.Root, tmpName, dbName, dbDir string) error {
+	for _, sidecar := range []string{dbName + "-wal", dbName + "-shm"} {
+		if err := dbRoot.Remove(sidecar); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove stale sqlite sidecar %s: %w", sidecar, err)
 		}
 	}
 
-	if err := layout.TightenFileIfExists(tmpPath); err != nil {
+	if err := layout.TightenFileIfExists(filepath.Join(dbDir, tmpName)); err != nil {
 		return fmt.Errorf("tighten staged snapshot permissions: %w", err)
 	}
-	if err := syncFile(tmpPath); err != nil {
+	if err := syncRootFile(dbRoot, tmpName); err != nil {
 		return fmt.Errorf("sync staged snapshot: %w", err)
 	}
-	if err := os.Rename(tmpPath, dbPath); err != nil {
+	if err := dbRoot.Rename(tmpName, dbName); err != nil {
 		return fmt.Errorf("install restored snapshot: %w", err)
 	}
-	if err := syncFile(dbPath); err != nil {
+	if err := syncRootFile(dbRoot, dbName); err != nil {
 		return fmt.Errorf("sync restored database: %w", err)
 	}
 	if err := layout.SyncDir(dbDir); err != nil {
@@ -1075,30 +1087,68 @@ func sqliteLiveBackupDSN(dbPath string) string {
 	return u.String()
 }
 
-func copyPrivateFile(srcPath, dstPath string) error {
-	src, err := os.Open(filepath.Clean(srcPath)) //nolint:gosec // G304: operator-specified snapshot or DB path
+func stageSnapshotIntoRoot(srcPath string, dbRoot *os.Root, dbDir, dbName string) (string, error) {
+	src, err := os.Open(filepath.Clean(srcPath)) //nolint:gosec // G304: operator-specified snapshot path
+	if err != nil {
+		return "", fmt.Errorf("open source %s: %w", srcPath, err)
+	}
+	defer func() { _ = src.Close() }()
+
+	dst, tmpName, err := createExclusiveTempInRoot(dbRoot, dbName)
+	if err != nil {
+		return "", err
+	}
+	if err := writeAndClosePrivateRootFile(src, dst, dbRoot, dbDir, tmpName); err != nil {
+		return "", err
+	}
+	return tmpName, nil
+}
+
+func createExclusiveTempInRoot(dbRoot *os.Root, dbName string) (*os.File, string, error) {
+	var raw [16]byte
+	for range maxTempNameAttempts {
+		if _, err := rand.Read(raw[:]); err != nil {
+			return nil, "", fmt.Errorf("generate staging filename entropy: %w", err)
+		}
+		tmpName := fmt.Sprintf("%s.restore.%s.tmp", dbName, hex.EncodeToString(raw[:]))
+		f, err := dbRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, layout.FileMode)
+		if err == nil {
+			return f, tmpName, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", fmt.Errorf("create staging file %s: %w", tmpName, err)
+		}
+	}
+	return nil, "", errors.New("exhausted unique restore staging filenames")
+}
+
+func copyPrivateFileIntoRoot(srcPath string, dbRoot *os.Root, dbDir, dstName string) error {
+	src, err := os.Open(filepath.Clean(srcPath)) //nolint:gosec // G304: live database path inside DBDir
 	if err != nil {
 		return fmt.Errorf("open source %s: %w", srcPath, err)
 	}
 	defer func() { _ = src.Close() }()
 
-	dst, err := os.OpenFile(filepath.Clean(dstPath), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, layout.FileMode) //nolint:gosec // G304: path inside DBDir
+	dst, err := dbRoot.OpenFile(dstName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, layout.FileMode)
 	if err != nil {
-		return fmt.Errorf("create destination %s: %w", dstPath, err)
+		return fmt.Errorf("create destination %s: %w", dstName, err)
 	}
+	return writeAndClosePrivateRootFile(src, dst, dbRoot, dbDir, dstName)
+}
 
+func writeAndClosePrivateRootFile(src io.Reader, dst *os.File, dbRoot *os.Root, dbDir, dstName string) error {
 	_, copyErr := io.Copy(dst, src)
 	syncErr := dst.Sync()
 	closeErr := dst.Close()
 	if err := errors.Join(copyErr, syncErr, closeErr); err != nil {
-		_ = os.Remove(dstPath)
+		_ = dbRoot.Remove(dstName)
 		return err
 	}
-	return layout.TightenFileIfExists(dstPath)
+	return layout.TightenFileIfExists(filepath.Join(dbDir, dstName))
 }
 
-func syncFile(filePath string) error {
-	f, err := os.Open(filepath.Clean(filePath)) //nolint:gosec // G304: path inside DBDir
+func syncRootFile(dbRoot *os.Root, name string) error {
+	f, err := dbRoot.Open(name)
 	if err != nil {
 		return err
 	}
@@ -1117,8 +1167,8 @@ func isSafeUploadID(uploadID string) bool {
 	return true
 }
 
-func fileExists(filePath string) (bool, error) {
-	_, err := os.Lstat(filePath)
+func rootEntryExists(dbRoot *os.Root, name string) (bool, error) {
+	_, err := dbRoot.Lstat(name)
 	if err == nil {
 		return true, nil
 	}
