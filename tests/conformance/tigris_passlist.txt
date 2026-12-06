@@ -1,0 +1,35 @@
+# SnowyS3 monotonic Tigris S3 API compatibility pass-list ratchet.
+#
+# Upstream suite: https://github.com/tigrisdata-community/s3-api-compat-tests
+# Target server:  snowy serve --dev with SNOWY_SERVER_DEFAULT_BUCKET_TYPE=cas
+#
+# Rules:
+# - Every operation listed below MUST report status == "pass" in PR CI.
+# - Do NOT remove passing operations to hide regressions; add newly passing
+#   operations in alphabetical order to ratchet compatibility monotonically.
+# - Out-of-scope v1 operations (versioning, ACL grants, lifecycle, encryption,
+#   object lock, bucket tagging, STS federation) remain excluded from this list.
+
+AbortMultipartUpload
+CompleteMultipartUpload
+CopyObject
+CreateBucket
+CreateMultipartUpload
+DeleteBucket
+DeleteBucketCors
+DeleteObject
+DeleteObjects
+GetBucketCors
+GetBucketLocation
+GetObject
+HeadBucket
+HeadObject
+ListBuckets
+ListMultipartUploads
+ListObjects
+ListObjectsV2
+ListParts
+PutBucketCors
+PutObject
+UploadPart
+UploadPartCopy
