@@ -724,3 +724,193 @@ func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
+
+func TestHashCandidateOnceRetriesAtomicRenameWithIdenticalSizeAndMtime(t *testing.T) {
+	h := newScanHarness(t)
+
+	bkt, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{
+		Name:        "inode-swap-ft",
+		StorageType: storage.StorageFiletree,
+	})
+	if err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	fixedTime := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	v1 := []byte("alpha-1111")
+	v2 := []byte("bravo-2222") // identical length (10 bytes)
+
+	target := writeDiskFile(t, h.dirs, bkt.Name, "swap.txt", v1)
+	if err := os.Chtimes(target, fixedTime, fixedTime); err != nil {
+		t.Fatalf("chtimes v1: %v", err)
+	}
+
+	root, err := openBucketRoot(h.dirs.BucketsDir, bkt.Name)
+	if err != nil {
+		t.Fatalf("openBucketRoot: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	// Simulate an atomic rename replacement with identical size and identical mtime mid-hash.
+	staging := filepath.Join(h.dirs.BucketsDir, bkt.Name, ".snowy-swap.tmp")
+	_, status, written, retry, err := hashCandidateOnceHooked(h.ctx, root, "swap.txt", func() {
+		if wErr := os.WriteFile(staging, v2, 0o600); wErr != nil {
+			t.Errorf("write staging: %v", wErr)
+			return
+		}
+		if cErr := os.Chtimes(staging, fixedTime, fixedTime); cErr != nil {
+			t.Errorf("chtimes staging: %v", cErr)
+			return
+		}
+		if rErr := os.Rename(staging, target); rErr != nil {
+			t.Errorf("rename staging -> target: %v", rErr)
+		}
+	})
+	if err != nil {
+		t.Fatalf("hashCandidateOnceHooked error: %v", err)
+	}
+	if !retry || status != FileActionSkipped || written != int64(len(v1)) {
+		t.Fatalf("expected retry=true status=skipped on same-size/mtime inode swap, got status=%q written=%d retry=%v", status, written, retry)
+	}
+
+	// Next attempt hashes the new inode cleanly.
+	cand, status, written, retry, err := hashCandidateOnce(h.ctx, root, "swap.txt")
+	if err != nil {
+		t.Fatalf("second hashCandidateOnce error: %v", err)
+	}
+	if retry || status != FileActionAdded || written != int64(len(v2)) || cand.MD5Hex != md5Hex(v2) {
+		t.Fatalf("expected clean hash of v2, got cand=%+v status=%q written=%d retry=%v", cand, status, written, retry)
+	}
+}
+
+func TestIntermediateSymlinkPrunedAndSkipped(t *testing.T) {
+	h := newScanHarness(t)
+
+	bkt, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{
+		Name:        "mid-symlink-ft",
+		StorageType: storage.StorageFiletree,
+	})
+	if err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	if _, err := h.fb.PutObject(h.ctx, storage.PutObjectInput{
+		Bucket:        bkt.Name,
+		Key:           "nested/dir/file.txt",
+		Body:          strings.NewReader("tracked-data"),
+		ContentLength: 12,
+	}); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+
+	// Replace intermediate directory "nested/dir" with a symlink pointing to an outside dir
+	// that contains an identically named "file.txt".
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "file.txt"), []byte("escaped-secret"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	dirPath := filepath.Join(h.dirs.BucketsDir, bkt.Name, "nested", "dir")
+	if err := os.RemoveAll(dirPath); err != nil {
+		t.Fatalf("remove nested/dir: %v", err)
+	}
+	if err := os.Symlink(outsideDir, dirPath); err != nil {
+		t.Fatalf("symlink nested/dir: %v", err)
+	}
+
+	// IndexSingleFile MUST skip paths traversing an intermediate symlink.
+	idxRes, err := IndexSingleFile(h.ctx, h.dirs, h.gate, bkt.ID, bkt.Name, "nested/dir/file.txt")
+	if err != nil {
+		t.Fatalf("IndexSingleFile through symlink dir: %v", err)
+	}
+	if idxRes.Action != FileActionSkipped || idxRes.BytesRead != 0 {
+		t.Fatalf("expected FileActionSkipped with 0 bytes read, got %+v", idxRes)
+	}
+
+	// PruneMissing MUST treat keys under a symlinked intermediate directory as missing and prune them.
+	pruned, err := PruneMissing(h.ctx, h.dirs, h.gate, bkt.ID, bkt.Name)
+	if err != nil {
+		t.Fatalf("PruneMissing: %v", err)
+	}
+	if pruned != 1 {
+		t.Fatalf("PruneMissing = %d, want 1", pruned)
+	}
+	if _, err := h.fb.HeadObject(h.ctx, storage.HeadObjectInput{Bucket: bkt.Name, Key: "nested/dir/file.txt"}); !errors.Is(err, storage.ErrNoSuchKey) {
+		t.Fatalf("expected nested/dir/file.txt pruned from SQLite, got err=%v", err)
+	}
+}
+
+func TestListCandidateKeysPageExactASCIIOrderAndBoundaries(t *testing.T) {
+	h := newScanHarness(t)
+
+	bkt, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{
+		Name:        "paged-order-ft",
+		StorageType: storage.StorageFiletree,
+	})
+	if err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	// Include names that stress ASCII ordering around '/' (0x2F): '-' (0x2D) < '.' (0x2E) < '/' (0x2F) < '0' (0x30).
+	files := []string{
+		"a-1",
+		"a.txt",
+		"a/1.txt",
+		"a/b-1",
+		"a/b.txt",
+		"a/b/c.txt",
+		"a/b0",
+		"a0",
+		"z/deep/leaf.bin",
+	}
+	for _, k := range files {
+		writeDiskFile(t, h.dirs, bkt.Name, k, []byte("x"))
+	}
+	// Plant excluded entries (.snowy* and symlinked dir/file).
+	writeDiskFile(t, h.dirs, bkt.Name, ".snowy-staging/tmp", []byte("skip"))
+	writeDiskFile(t, h.dirs, bkt.Name, "a/.snowy-hidden/tmp", []byte("skip"))
+	if err := os.Symlink(t.TempDir(), filepath.Join(h.dirs.BucketsDir, bkt.Name, "a", "symdir")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	want, err := ListCandidateKeys(h.ctx, h.dirs, bkt.Name)
+	if err != nil {
+		t.Fatalf("ListCandidateKeys: %v", err)
+	}
+	if !slices.Equal(want, files) {
+		t.Fatalf("ListCandidateKeys = %v, want %v", want, files)
+	}
+
+	// Test page sizes 1, 2, 3 (exact divisor of 9), 4, and 9 (exact full count).
+	for _, pageSize := range []int{1, 2, 3, 4, 9, 20} {
+		var collected []string
+		cursor := ""
+		pages := 0
+		for {
+			page, hasMore, pageErr := ListCandidateKeysPage(h.ctx, h.dirs, bkt.Name, cursor, pageSize)
+			if pageErr != nil {
+				t.Fatalf("pageSize=%d page %d: %v", pageSize, pages, pageErr)
+			}
+			pages++
+			if len(page) > pageSize {
+				t.Fatalf("pageSize=%d returned %d keys", pageSize, len(page))
+			}
+			if len(page) == 0 && hasMore {
+				t.Fatalf("pageSize=%d returned empty page with hasMore=true", pageSize)
+			}
+			collected = append(collected, page...)
+			if len(page) > 0 {
+				cursor = page[len(page)-1]
+			}
+			if !hasMore {
+				break
+			}
+		}
+		if !slices.Equal(collected, want) {
+			t.Fatalf("pageSize=%d collected %v, want %v", pageSize, collected, want)
+		}
+		wantPages := (len(want) + pageSize - 1) / pageSize
+		if pages != wantPages {
+			t.Fatalf("pageSize=%d took %d pages, want %d (no extra empty trailing page)", pageSize, pages, wantPages)
+		}
+	}
+}

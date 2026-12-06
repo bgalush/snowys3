@@ -1,6 +1,7 @@
 package filetreescan
 
 import (
+	"cmp"
 	"context"
 	"crypto/md5" // #nosec G501 -- S3 ETag specification requires MD5
 	"crypto/sha256"
@@ -14,6 +15,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"go.laravel.com/date"
@@ -224,6 +226,152 @@ func ListCandidateKeys(ctx context.Context, dirs layout.Dirs, bucketName string)
 	return keys, nil
 }
 
+var errPageLimitReached = errors.New("scan page limit reached")
+
+// ListCandidateKeysPage enumerates up to limit valid, non-symlink, non-.snowy regular
+// files in buckets/{bucketName} strictly after afterKey in exact ASCII key order,
+// pruning subtrees <= afterKey without opening them. hasMore reports whether at least
+// one additional key exists after the returned page.
+func ListCandidateKeysPage(
+	ctx context.Context,
+	dirs layout.Dirs,
+	bucketName, afterKey string,
+	limit int,
+) ([]string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if limit <= 0 {
+		return []string{}, false, nil
+	}
+
+	root, err := openBucketRoot(dirs.BucketsDir, bucketName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []string{}, false, nil
+		}
+		return nil, false, err
+	}
+	defer func() { _ = root.Close() }()
+
+	keys := make([]string, 0, min(limit, DefaultBatchSize))
+	err = walkKeysPageDir(ctx, root, "", afterKey, limit, &keys)
+	if err != nil {
+		if errors.Is(err, errPageLimitReached) {
+			return keys[:limit], true, nil
+		}
+		return nil, false, fmt.Errorf("list candidate keys page for bucket %q: %w", bucketName, err)
+	}
+	return keys, false, nil
+}
+
+type sortedPageEntry struct {
+	name    string
+	sortKey string
+	isDir   bool
+}
+
+func walkKeysPageDir(
+	ctx context.Context,
+	root *os.Root,
+	dirRel, afterKey string,
+	limit int,
+	keys *[]string,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	openPath := "."
+	dirPrefix := ""
+	if dirRel != "" {
+		openPath = dirRel
+		dirPrefix = dirRel + "/"
+	}
+
+	entries, err := readRootDirEntries(root, openPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+
+	sorted := sortDirEntriesForKeyOrder(root, dirPrefix, entries)
+	for _, entry := range sorted {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel := dirPrefix + entry.name
+		if entry.isDir {
+			subPrefix := rel + "/"
+			if !shouldDescendDir(subPrefix, afterKey) {
+				continue
+			}
+			if err := walkKeysPageDir(ctx, root, rel, afterKey, limit, keys); err != nil {
+				return err
+			}
+			continue
+		}
+
+		safeKey, keyErr := filetree.SafePath(rel)
+		if keyErr != nil || (afterKey != "" && safeKey <= afterKey) {
+			continue
+		}
+		*keys = append(*keys, safeKey)
+		if len(*keys) > limit {
+			return errPageLimitReached
+		}
+	}
+	return nil
+}
+
+func sortDirEntriesForKeyOrder(root *os.Root, dirPrefix string, entries []os.DirEntry) []sortedPageEntry {
+	out := make([]sortedPageEntry, 0, len(entries))
+	for _, d := range entries {
+		name := d.Name()
+		if strings.HasPrefix(name, ".snowy") {
+			continue
+		}
+		rel := dirPrefix + name
+		info, err := root.Lstat(rel)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if info.IsDir() {
+			out = append(out, sortedPageEntry{name: name, sortKey: name + "/", isDir: true})
+			continue
+		}
+		if info.Mode().IsRegular() {
+			out = append(out, sortedPageEntry{name: name, sortKey: name, isDir: false})
+		}
+	}
+	slices.SortFunc(out, func(a, b sortedPageEntry) int {
+		return cmp.Compare(a.sortKey, b.sortKey)
+	})
+	return out
+}
+
+func shouldDescendDir(subPrefix, afterKey string) bool {
+	if afterKey == "" {
+		return true
+	}
+	return strings.HasPrefix(afterKey, subPrefix) || subPrefix > afterKey
+}
+
+func readRootDirEntries(root *os.Root, dirRel string) ([]os.DirEntry, error) {
+	f, err := root.Open(dirRel)
+	if err != nil {
+		return nil, err
+	}
+	entries, readErr := f.ReadDir(-1)
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	return entries, closeErr
+}
+
 // ProcessBatch inspects keys on disk, hashes any new, modified, or previously
 // corrupted files OUTSIDE WriterGate, and commits SQLite object upserts plus
 // incremental bucket counter deltas inside WriterGate without enforcing bucket
@@ -393,14 +541,14 @@ func IndexSingleFile(
 	}
 	defer func() { _ = root.Close() }()
 
-	linfo, err := root.Lstat(safeKey)
+	linfo, isSym, err := lstatNoSymlinkPath(root, safeKey)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return SingleFileResult{Action: FileActionMissing}, nil
 		}
 		return SingleFileResult{}, fmt.Errorf("lstat %s/%s: %w", bucketName, safeKey, err)
 	}
-	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+	if isSym || !linfo.Mode().IsRegular() {
 		return SingleFileResult{Action: FileActionSkipped}, nil
 	}
 
@@ -571,28 +719,33 @@ func ScanBucket(
 	bucketName string,
 	prune bool,
 ) (ScanResult, error) {
-	keys, err := ListCandidateKeys(ctx, dirs, bucketName)
-	if err != nil {
-		return ScanResult{}, err
-	}
-
 	res := ScanResult{
-		Bucket:         bucketName,
-		Prune:          prune,
-		TotalDiskFiles: int64(len(keys)),
+		Bucket: bucketName,
+		Prune:  prune,
 	}
 
-	for start := 0; start < len(keys); start += DefaultBatchSize {
-		end := min(start+DefaultBatchSize, len(keys))
-		batch, err := ProcessBatch(ctx, dirs, gate, bucketID, bucketName, keys[start:end])
+	var cursor string
+	for {
+		keys, hasMore, err := ListCandidateKeysPage(ctx, dirs, bucketName, cursor, DefaultBatchSize)
 		if err != nil {
 			return ScanResult{}, err
 		}
-		res.Added += batch.Added
-		res.Modified += batch.Modified
-		res.Unchanged += batch.Unchanged
-		res.Skipped += batch.Skipped
-		res.BytesRead += batch.BytesRead
+		if len(keys) > 0 {
+			res.TotalDiskFiles += int64(len(keys))
+			batch, err := ProcessBatch(ctx, dirs, gate, bucketID, bucketName, keys)
+			if err != nil {
+				return ScanResult{}, err
+			}
+			res.Added += batch.Added
+			res.Modified += batch.Modified
+			res.Unchanged += batch.Unchanged
+			res.Skipped += batch.Skipped
+			res.BytesRead += batch.BytesRead
+			cursor = keys[len(keys)-1]
+		}
+		if !hasMore {
+			break
+		}
 	}
 
 	if prune {
@@ -728,7 +881,7 @@ func hashChangedCandidates(
 		if err := ctx.Err(); err != nil {
 			return nil, unchanged, skipped, bytesRead, err
 		}
-		linfo, err := root.Lstat(key)
+		linfo, isSym, err := lstatNoSymlinkPath(root, key)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				skipped++
@@ -736,7 +889,7 @@ func hashChangedCandidates(
 			}
 			return nil, unchanged, skipped, bytesRead, fmt.Errorf("lstat %q: %w", key, err)
 		}
-		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		if isSym || !linfo.Mode().IsRegular() {
 			skipped++
 			continue
 		}
@@ -783,6 +936,21 @@ func hashCandidateUnderRoot(ctx context.Context, root *os.Root, key string) (has
 }
 
 func hashCandidateOnce(ctx context.Context, root *os.Root, key string) (hashedCandidate, FileAction, int64, bool, error) {
+	return hashCandidateOnceHooked(ctx, root, key, nil)
+}
+
+func hashCandidateOnceHooked(ctx context.Context, root *os.Root, key string, afterHash func()) (hashedCandidate, FileAction, int64, bool, error) {
+	prePathInfo, isSym, err := lstatNoSymlinkPath(root, key)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return hashedCandidate{}, FileActionMissing, 0, false, nil
+		}
+		return hashedCandidate{}, FileActionSkipped, 0, false, fmt.Errorf("pre-lstat %q: %w", key, err)
+	}
+	if isSym || !prePathInfo.Mode().IsRegular() {
+		return hashedCandidate{}, FileActionSkipped, 0, false, nil
+	}
+
 	f, err := root.Open(key)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -799,12 +967,18 @@ func hashCandidateOnce(ctx context.Context, root *os.Root, key string) (hashedCa
 	if !preInfo.Mode().IsRegular() {
 		return hashedCandidate{}, FileActionSkipped, 0, false, nil
 	}
+	if !os.SameFile(prePathInfo, preInfo) {
+		return hashedCandidate{}, FileActionSkipped, 0, true, nil
+	}
 	preSize := preInfo.Size()
 	preMtime := preInfo.ModTime().UTC().UnixNano()
 
 	written, md5Hex, sha256Hex, err := hashReader(ctx, f)
 	if err != nil {
 		return hashedCandidate{}, FileActionSkipped, written, false, err
+	}
+	if afterHash != nil {
+		afterHash()
 	}
 
 	postInfo, err := f.Stat()
@@ -817,18 +991,19 @@ func hashCandidateOnce(ctx context.Context, root *os.Root, key string) (hashedCa
 		return hashedCandidate{}, FileActionSkipped, written, true, nil
 	}
 
-	// Re-check the directory entry by path so an unlinked open FD cannot be committed as a ghost row.
-	pathInfo, err := root.Lstat(key)
+	// Re-check every path component and verify inode identity (os.SameFile) so an unlinked FD,
+	// symlink swap, or atomic rename replacement with identical size/mtime cannot commit stale data.
+	pathInfo, isSym, err := lstatNoSymlinkPath(root, key)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return hashedCandidate{}, FileActionMissing, written, false, nil
 		}
 		return hashedCandidate{}, FileActionSkipped, written, false, fmt.Errorf("post-lstat %q: %w", key, err)
 	}
-	if pathInfo.Mode()&os.ModeSymlink != 0 || !pathInfo.Mode().IsRegular() {
+	if isSym || !pathInfo.Mode().IsRegular() {
 		return hashedCandidate{}, FileActionSkipped, written, false, nil
 	}
-	if pathInfo.Size() != written || pathInfo.ModTime().UTC().UnixNano() != postMtime {
+	if !os.SameFile(preInfo, pathInfo) || pathInfo.Size() != written || pathInfo.ModTime().UTC().UnixNano() != postMtime {
 		return hashedCandidate{}, FileActionSkipped, written, true, nil
 	}
 
@@ -1017,17 +1192,47 @@ func isTrackedObjectMissingOnDisk(root *os.Root, rawKey string) (bool, error) {
 	if err != nil {
 		return true, nil
 	}
-	info, err := root.Lstat(key)
+	info, isSym, err := lstatNoSymlinkPath(root, key)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return true, nil
 		}
 		return false, fmt.Errorf("lstat tracked key %q during prune: %w", key, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+	if isSym || !info.Mode().IsRegular() {
 		return true, nil
 	}
 	return false, nil
+}
+
+// lstatNoSymlinkPath calls root.Lstat on every prefix component of safeKey so a
+// symlink in an intermediate directory is detected just like a leaf symlink.
+func lstatNoSymlinkPath(root *os.Root, safeKey string) (os.FileInfo, bool, error) {
+	parts := strings.Split(safeKey, "/")
+	cur := ""
+	var leaf os.FileInfo
+	for i, part := range parts {
+		if i == 0 {
+			cur = part
+		} else {
+			cur += "/" + part
+		}
+		info, err := root.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				return nil, false, os.ErrNotExist
+			}
+			return nil, false, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return info, true, nil
+		}
+		if i < len(parts)-1 && !info.IsDir() {
+			return nil, false, os.ErrNotExist
+		}
+		leaf = info
+	}
+	return leaf, false, nil
 }
 
 func deleteMissingCandidates(

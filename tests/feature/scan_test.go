@@ -384,10 +384,10 @@ func TestBucketScanChunkedBatchesAndFailureVisibility(t *testing.T) {
 		BatchSize:  2,
 	})
 	run.AssertCompleted().
-		AssertStepRan("list-candidates").
-		AssertStepRan("batch-0").
-		AssertStepRan("batch-1").
-		AssertStepRan("batch-2").
+		AssertStepRan("resolve-bucket").
+		AssertStepRan("scan-page-0").
+		AssertStepRan("scan-page-1").
+		AssertStepRan("scan-page-2").
 		AssertStepRan("prune-missing").
 		AssertStepRan("reconcile-counters")
 
@@ -460,6 +460,42 @@ func TestBucketScanRunIsolatedAcrossBucketDeleteAndRecreate(t *testing.T) {
 	// Neither Bob nor Admin may read Alice's historical scan run under the recreated bucket.
 	client.ActingAs(&bob).GetJSON("/snowy/api/v1/buckets/reused-ft/scan/" + oldRun.RunID).AssertNotFound()
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/reused-ft/scan/" + oldRun.RunID).AssertNotFound()
+}
+
+func TestBucketScanStartOnceNotBlockedAfterDeleteAndRecreateWhilePending(t *testing.T) {
+	client, _ := newScanFeatureClient(t, "memory", "sync")
+	queuetest.New(client) // Keep scan workflow runs pending.
+
+	alice := client.Create(factories.User, func(u *models.User) { u.Username = "pending-alice" })
+	bob := client.Create(factories.User, func(u *models.User) { u.Username = "pending-bob" })
+
+	client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets", map[string]any{
+		"name":         "recycled-ft",
+		"storage_type": "filetree",
+	}).AssertCreated()
+
+	// Start a scan on Alice's empty bucket (stays pending while queue is held).
+	aliceRun := client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets/recycled-ft/scan", nil).
+		AssertStatus(http.StatusAccepted).
+		JSON[actions.ScanRunResponse]()
+	if aliceRun.RunID == "" || aliceRun.Status != workflow.Pending {
+		t.Fatalf("expected pending scan run for Alice, got %+v", aliceRun)
+	}
+
+	// Delete Alice's empty bucket and recreate the same bucket name for Bob (new bucket_id).
+	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/recycled-ft").AssertNoContent()
+	client.ActingAs(&bob).PostJSON("/snowy/api/v1/buckets", map[string]any{
+		"name":         "recycled-ft",
+		"storage_type": "filetree",
+	}).AssertCreated()
+
+	// Bob MUST be able to start a fresh scan (202 Accepted, new run_id) rather than 409 on Alice's stale run.
+	bobRun := client.ActingAs(&bob).PostJSON("/snowy/api/v1/buckets/recycled-ft/scan", nil).
+		AssertStatus(http.StatusAccepted).
+		JSON[actions.ScanRunResponse]()
+	if bobRun.RunID == "" || bobRun.RunID == aliceRun.RunID {
+		t.Fatalf("expected distinct scan run_id for recreated bucket, got %q (alice=%q)", bobRun.RunID, aliceRun.RunID)
+	}
 }
 
 func TestBucketScanOverQuotaOutOfBandIndexedReadableAndDeletable(t *testing.T) {

@@ -119,7 +119,7 @@ func StartBucketScan(ctx context.Context, bucketName string, prune bool) (ScanRu
 		Attribute("bucket", bkt.Name).
 		Attribute("bucket_id", strconv.FormatInt(bkt.ID, 10)).
 		Attribute("prune", strconv.FormatBool(prune)).
-		StartOnce(ctx, workflows.ScanBucketStartKey(bkt.Name), workflows.ScanBucketWorkflow{
+		StartOnce(ctx, workflows.ScanBucketStartKey(bkt.ID, bkt.Name), workflows.ScanBucketWorkflow{
 			BucketID:   bkt.ID,
 			BucketName: bkt.Name,
 			Prune:      prune,

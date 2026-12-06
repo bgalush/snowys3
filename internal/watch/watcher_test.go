@@ -690,9 +690,150 @@ func TestWatcherIgnoresStagingAndSymlinks(t *testing.T) {
 		if ev.op == "catchup" {
 			continue
 		}
-		if ev.key != "sentinel.txt" {
-			t.Fatalf("unexpected watcher event for ignored path: %+v", ev)
+		if ev.key == "sentinel.txt" {
+			continue
 		}
+		// Symlink creations may trigger a safe no-follow PrunePath (so replacing an indexed path with
+		// a symlink prunes stale metadata), but MUST never trigger SyncFile or expose outside files.
+		if ev.op == "prune" && (ev.key == "link.txt" || ev.key == "link-dir") {
+			continue
+		}
+		t.Fatalf("unexpected watcher event for ignored path: %+v", ev)
+	}
+}
+
+func TestWatcherPrunesIndexedPathsReplacedBySymlinks(t *testing.T) {
+	env := newWatchTestEnv(t)
+	env.createBucket(t, "photos", storage.StorageFiletree)
+
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("WriteFile outside: %v", err)
+	}
+
+	subDir := filepath.Join(env.bucketDir("photos"), "album")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll album: %v", err)
+	}
+	indexedFile := filepath.Join(env.bucketDir("photos"), "pic.txt")
+	if err := os.WriteFile(indexedFile, []byte("v1"), 0o600); err != nil {
+		t.Fatalf("WriteFile pic.txt: %v", err)
+	}
+
+	spec, _ := ParseSpec("photos")
+	rec := newRecordingReconciler()
+	w, err := New(Config{
+		Spec:       spec,
+		Dirs:       env.dirs,
+		Store:      env.store,
+		Reconciler: rec,
+		Debounce:   50 * time.Millisecond,
+		Logger:     quietLogger(),
+	})
+	if err != nil {
+		t.Fatalf("watch.New: %v", err)
+	}
+	if err := w.Start(env.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	// 1. Atomically replace pic.txt with a symlink via rename (no Remove event on pic.txt).
+	tmpLink := filepath.Join(t.TempDir(), "swap-link")
+	if err := os.Symlink(outsideFile, tmpLink); err != nil {
+		t.Fatalf("Symlink tmpLink: %v", err)
+	}
+	if err := os.Rename(tmpLink, indexedFile); err != nil {
+		t.Fatalf("Rename tmpLink -> pic.txt: %v", err)
+	}
+	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("prune", "photos", "pic.txt") >= 1
+	}, "prune of pic.txt replaced by symlink")
+	if got := rec.count("sync", "photos", "pic.txt"); got != 0 {
+		t.Fatalf("pic.txt replaced by symlink triggered %d syncs, want 0", got)
+	}
+
+	// 2. Replace watched subdirectory "album" with a symlink to outsideDir -> prunes "album" and never watches outsideDir.
+	if err := os.RemoveAll(subDir); err != nil {
+		t.Fatalf("RemoveAll album: %v", err)
+	}
+	if err := os.Symlink(outsideDir, subDir); err != nil {
+		t.Fatalf("Symlink album: %v", err)
+	}
+	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("prune", "photos", "album") >= 1
+	}, "prune of album replaced by symlink")
+
+	// Writing inside outsideDir after replacement must NOT trigger any sync events.
+	if err := os.WriteFile(filepath.Join(outsideDir, "escaped.txt"), []byte("nope"), 0o600); err != nil {
+		t.Fatalf("WriteFile outside escaped: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := rec.count("sync", "photos", "album/escaped.txt"); got != 0 {
+		t.Fatalf("symlinked dir leaked sync for album/escaped.txt (%d)", got)
+	}
+}
+
+func TestWatcherRecoversBucketRootRemovalAndRecreation(t *testing.T) {
+	env := newWatchTestEnv(t)
+	env.createBucket(t, "photos", storage.StorageFiletree)
+
+	spec, _ := ParseSpec("photos")
+	rec := newRecordingReconciler()
+	w, err := New(Config{
+		Spec:       spec,
+		Dirs:       env.dirs,
+		Store:      env.store,
+		Reconciler: rec,
+		Debounce:   50 * time.Millisecond,
+		Logger:     quietLogger(),
+	})
+	if err != nil {
+		t.Fatalf("watch.New: %v", err)
+	}
+	if err := w.Start(env.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	// Creating/removing an untracked sibling directory in bucketsDir must be completely ignored.
+	untracked := filepath.Join(env.dirs.BucketsDir, "untracked-dir")
+	if err := os.MkdirAll(untracked, 0o700); err != nil {
+		t.Fatalf("MkdirAll untracked: %v", err)
+	}
+	if err := os.RemoveAll(untracked); err != nil {
+		t.Fatalf("RemoveAll untracked: %v", err)
+	}
+
+	// Remove the watched bucket root directory on disk -> triggers bucket recovery (MarkDirtyAndCatchUp).
+	bucketRoot := env.bucketDir("photos")
+	if err := os.RemoveAll(bucketRoot); err != nil {
+		t.Fatalf("RemoveAll bucketRoot: %v", err)
+	}
+	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("overflow", "photos", "") >= 1
+	}, "bucket recovery after bucket root removal")
+
+	// Recreate the bucket root directory -> watcher reattaches watch to new inode and catches up.
+	beforeRecreate := rec.count("overflow", "photos", "")
+	if err := os.MkdirAll(bucketRoot, 0o700); err != nil {
+		t.Fatalf("MkdirAll recreated bucketRoot: %v", err)
+	}
+	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("overflow", "photos", "") > beforeRecreate
+	}, "bucket recovery after bucket root recreation")
+
+	// Subsequent file writes inside the recreated bucket root are watched and synced live.
+	if err := os.WriteFile(filepath.Join(bucketRoot, "reborn.txt"), []byte("live-again"), 0o600); err != nil {
+		t.Fatalf("WriteFile reborn.txt: %v", err)
+	}
+	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "photos", "reborn.txt") >= 1
+	}, "live sync of reborn.txt inside recreated bucket root")
+
+	if got := rec.count("overflow", "untracked-dir", ""); got != 0 {
+		t.Fatalf("untracked-dir triggered %d recoveries, want 0", got)
 	}
 }
 
@@ -842,6 +983,51 @@ func TestWatcherOverflowRecovery(t *testing.T) {
 	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "photos", "post-overflow.txt") >= 1
 	}, "sync after overflow recovery")
+
+	// Regression check: if a watched subdirectory inode is replaced while its cached watchedDirs entry
+	// remains stale (as happens when overflow drops Remove/Rename), overflow recovery clears stale
+	// watches before rebuilding so events in the new directory inode are observed.
+	subDir := filepath.Join(env.bucketDir("photos"), "replaced-sub")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll replaced-sub: %v", err)
+	}
+	// Wait until watcher has registered subDir in watchedDirs.
+	deadline := time.Now().Add(3 * time.Second)
+	for !w.isDirWatched("photos", subDir) && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !w.isDirWatched("photos", subDir) {
+		t.Fatalf("expected %s to be watched", subDir)
+	}
+	// Replace subDir inode and simulate missed Remove by re-seeding the stale watchedDirs entry
+	// right before overflow recovery runs.
+	movedOut := filepath.Join(t.TempDir(), "old-sub")
+	if err := os.Rename(subDir, movedOut); err != nil {
+		t.Fatalf("Rename replaced-sub out: %v", err)
+	}
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll new replaced-sub: %v", err)
+	}
+	// Force stale watchedDirs entry without live watch on new inode, then trigger overflow recovery.
+	w.mu.Lock()
+	if bs, ok := w.buckets["photos"]; ok {
+		_ = w.fsw.Remove(subDir)
+		bs.watchedDirs[subDir] = struct{}{}
+	}
+	w.mu.Unlock()
+
+	beforeOverflow := rec.count("overflow", "photos", "")
+	w.fsw.Errors <- fsnotify.ErrEventOverflow
+	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("overflow", "photos", "") > beforeOverflow
+	}, "second overflow recovery rebuilding replaced-sub watch")
+
+	if err := os.WriteFile(filepath.Join(subDir, "fresh.txt"), []byte("fresh"), 0o600); err != nil {
+		t.Fatalf("WriteFile replaced-sub/fresh.txt: %v", err)
+	}
+	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "photos", "replaced-sub/fresh.txt") >= 1
+	}, "sync of replaced-sub/fresh.txt after overflow watch rebuild")
 }
 
 func TestWatcherCleanShutdownNoGoroutineLeaks(t *testing.T) {
