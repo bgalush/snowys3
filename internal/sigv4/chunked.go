@@ -340,7 +340,7 @@ func (r *ChunkReader) readNextChunkHeader() (bool, error) {
 		return true, nil
 	}
 
-	if r.decodedContentLength >= 0 && r.totalDecoded+size > r.decodedContentLength {
+	if r.decodedContentLength >= 0 && size > r.decodedContentLength-r.totalDecoded {
 		return false, fmt.Errorf("%w: decoded chunk bytes exceed x-amz-decoded-content-length", ErrInvalidArgument)
 	}
 

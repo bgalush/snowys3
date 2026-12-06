@@ -154,7 +154,8 @@ func VerifyPresigned(ctx context.Context, r *http.Request, resolver CredentialRe
 	)
 	stringToSign := BuildStringToSign(Algorithm, sig.AmzDateRaw, sig.Scope, sha256Hex([]byte(canonicalRequest)))
 
-	if hdrTok := strings.TrimSpace(r.Header.Get("X-Amz-Security-Token")); hdrTok != "" && hdrTok != sig.SecurityToken {
+	hdrTok, err := singleOptionalHeader(r.Header, "X-Amz-Security-Token")
+	if err != nil || (hdrTok != "" && hdrTok != sig.SecurityToken) {
 		return nil, ErrInvalidToken
 	}
 

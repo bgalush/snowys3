@@ -399,14 +399,26 @@ func parsePostConditionInto(raw json.RawMessage, out *parsedPostPolicy) error {
 	}
 }
 
+func parseStrictJSONString(raw json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' {
+		return "", errors.New("not a JSON string")
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return "", err
+	}
+	return s, nil
+}
+
 func parseObjectCondition(raw []byte, out *parsedPostPolicy) error {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &m); err != nil || len(m) != 1 {
 		return fmt.Errorf("%w: object policy condition must contain exactly one key/value pair", ErrInvalidPolicyDocument)
 	}
 	for k, vRaw := range m {
-		var val string
-		if err := json.Unmarshal(vRaw, &val); err != nil {
+		val, err := parseStrictJSONString(vRaw)
+		if err != nil {
 			return fmt.Errorf("%w: object policy condition value must be a string", ErrInvalidPolicyDocument)
 		}
 		field := strings.ToLower(strings.TrimSpace(k))
@@ -427,8 +439,8 @@ func parseArrayCondition(raw []byte, out *parsedPostPolicy) error {
 	if err := json.Unmarshal(raw, &elems); err != nil || len(elems) != 3 {
 		return fmt.Errorf("%w: array policy condition must have 3 elements", ErrInvalidPolicyDocument)
 	}
-	var op string
-	if err := json.Unmarshal(elems[0], &op); err != nil {
+	op, err := parseStrictJSONString(elems[0])
+	if err != nil {
 		return fmt.Errorf("%w: array policy condition operator must be a string", ErrInvalidPolicyDocument)
 	}
 
@@ -443,11 +455,12 @@ func parseArrayCondition(raw []byte, out *parsedPostPolicy) error {
 }
 
 func parseStringArrayCondition(op string, rawField, rawVal json.RawMessage, out *parsedPostPolicy) error {
-	var fieldExpr, val string
-	if err := json.Unmarshal(rawField, &fieldExpr); err != nil {
+	fieldExpr, err := parseStrictJSONString(rawField)
+	if err != nil {
 		return fmt.Errorf("%w: policy condition field must be a string", ErrInvalidPolicyDocument)
 	}
-	if err := json.Unmarshal(rawVal, &val); err != nil {
+	val, err := parseStrictJSONString(rawVal)
+	if err != nil {
 		return fmt.Errorf("%w: policy condition value must be a string", ErrInvalidPolicyDocument)
 	}
 	if !strings.HasPrefix(fieldExpr, "$") || len(fieldExpr) < 2 {

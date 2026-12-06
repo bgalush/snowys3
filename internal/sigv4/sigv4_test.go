@@ -1468,4 +1468,61 @@ func TestPostPolicyVerificationAndSecurity(t *testing.T) {
 			t.Fatalf("uncovered extra field: got %v, want ErrAccessDenied", err)
 		}
 	})
+
+	t.Run("null values in policy conditions rejected", func(t *testing.T) {
+		for _, raw := range []string{
+			`{"expiration":"2026-12-06T16:00:00Z","conditions":[{"key":null}]}`,
+			`{"expiration":"2026-12-06T16:00:00Z","conditions":[["starts-with","$key",null]]}`,
+			`{"expiration":"2026-12-06T16:00:00Z","conditions":[["eq","$key",null]]}`,
+			`{"expiration":"2026-12-06T16:00:00Z","conditions":[["eq",null,"abc"]]}`,
+			`{"expiration":"2026-12-06T16:00:00Z","conditions":[[null,"$key","abc"]]}`,
+		} {
+			if _, err := parsePostPolicyJSON([]byte(raw)); !errors.Is(err, ErrInvalidPolicyDocument) {
+				t.Fatalf("parsePostPolicyJSON(%s) = %v, want ErrInvalidPolicyDocument", raw, err)
+			}
+		}
+	})
+}
+
+func TestVerifyPresignedDuplicateSecurityTokenHeaderRejected(t *testing.T) {
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	sessTok := "sts-presign-dup-token"
+	cred := newTestCredential(t, "AKIASTSPRESIGN", "secret-presign-key-1234567890", &sessTok, false)
+	resolver := staticResolver(cred)
+
+	req := makePresignedRequest(
+		t,
+		http.MethodGet,
+		"s3.example.test",
+		"/bucket/obj.txt",
+		"",
+		"AKIASTSPRESIGN",
+		"secret-presign-key-1234567890",
+		"us-east-1",
+		now,
+		300,
+		sessTok,
+	)
+
+	// Matching single header succeeds.
+	okReq := req.Clone(context.Background())
+	okReq.Header.Set("X-Amz-Security-Token", sessTok)
+	if _, err := VerifyPresigned(context.Background(), okReq, resolver, VerifyOptions{Now: now}); err != nil {
+		t.Fatalf("VerifyPresigned with matching single X-Amz-Security-Token: %v", err)
+	}
+
+	// Duplicate X-Amz-Security-Token headers (even when first matches) must fail with ErrInvalidToken.
+	dupMismatch := req.Clone(context.Background())
+	dupMismatch.Header.Add("X-Amz-Security-Token", sessTok)
+	dupMismatch.Header.Add("X-Amz-Security-Token", "bogus-second-token")
+	if _, err := VerifyPresigned(context.Background(), dupMismatch, resolver, VerifyOptions{Now: now}); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("VerifyPresigned duplicate mismatched token headers = %v, want ErrInvalidToken", err)
+	}
+
+	dupIdentical := req.Clone(context.Background())
+	dupIdentical.Header.Add("X-Amz-Security-Token", sessTok)
+	dupIdentical.Header.Add("X-Amz-Security-Token", sessTok)
+	if _, err := VerifyPresigned(context.Background(), dupIdentical, resolver, VerifyOptions{Now: now}); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("VerifyPresigned duplicate identical token headers = %v, want ErrInvalidToken", err)
+	}
 }
