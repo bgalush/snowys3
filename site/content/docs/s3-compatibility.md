@@ -50,8 +50,8 @@ To prevent accidental destructive fallthrough (such as `DELETE /{bucket}?lifecyc
 
 SnowyS3 verifies S3 protocol correctness continuously with three layers of automated testing:
 
-1. **Tigris S3 API Compatibility Suite (Every PR):** GitHub Actions boots an ephemeral `snowy serve --dev` (`SNOWY_SERVER_DEFAULT_BUCKET_TYPE=cas`) and runs the pure-Go Tigris S3 compatibility suite against a committed pass-list ratchet so passing tests can never regress.
-2. **Ceph `s3-tests` Suite (Scheduled & Manual):** A dedicated GitHub Actions workflow runs pinned Ceph `s3-tests` (`boto3`/`pytest`) against both `cas` and `filetree` backends using a committed v1 exclusion manifest (`tests/conformance/ceph_s3_tests_exclusions.txt`) for documented non-goals, failing on any unexcluded regression.
+1. **Tigris S3 API Compatibility Suite (Every PR — `.github/workflows/ci.yml`):** GitHub Actions runs `tests/conformance/run_tigris.sh` against an ephemeral `snowy serve --dev` (`SNOWY_SERVER_DEFAULT_BUCKET_TYPE=cas`) and enforces the committed monotonic pass-list ratchet (`tests/conformance/tigris_passlist.txt`) so passing operations can never regress.
+2. **Ceph `s3-tests` Suite (Weekly Sunday 04:00 UTC & Manual `workflow_dispatch` — `.github/workflows/s3-tests.yml`):** Runs `tests/conformance/run_ceph_s3tests.sh` with pinned `ceph/s3-tests` (`s3tests_boto3/functional`, commit `5b3987116eca0b4b8fa57d6b10f3db57bab196b6`) across both `cas` and `filetree` storage backends using the committed v1 exclusion manifest (`tests/conformance/ceph_s3_tests_exclusions.txt`) for documented non-goals, failing on any unexcluded regression.
 3. **Go Native Fuzzing:** Committed fuzz targets (`FuzzSafePath`, SigV4, `aws-chunked`, `POST` policy, `Range`, copy/rename-source, S3 XML, trusted-proxy) replay corpus seeds in `go test -race ./...` and run continuously in `.github/workflows/fuzz.yml`.
 
 ---

@@ -15,7 +15,7 @@ profiles:
   prod:
     addr: https://s3.example.com
     token: snowy_tok_...
-    access_key_id: AKIA...
+    access_key_id: SNOWY...
     secret_access_key: ...
     ca_cert: /etc/ssl/certs/homelab-ca.pem
   dev:
@@ -129,7 +129,7 @@ All remote commands resolve settings in strict order:
 | `snowy s3 ls [s3://bucket[/prefix]] [-r/--recursive]` | List buckets (no arg), or list objects/common prefixes (`-r` lists recursively without `/` delimiter). |
 | `snowy s3 cp <src> <dst> [-r/--recursive]` | Copy local ↔ S3, S3 ↔ S3, or stream stdin/stdout using `-`. |
 | `snowy s3 mv <src> <dst> [-r/--recursive]` | Move objects: uses atomic `RenameObject` for same-bucket S3→S3 moves (zero payload copy), falls back to `CopyObject` + `DeleteObject` across buckets, and streams + deletes source for local ↔ S3 moves. |
-| `snowy s3 stat s3://<bucket>/<key>` | Display object metadata (`HeadObject`: size, ETag, Content-Type, Last-Modified, checksums). |
+| `snowy s3 stat s3://<bucket>/<key>` | Display object metadata (`HeadObject`: size, ETag, Content-Type, Last-Modified, user metadata). |
 | `snowy s3 rm s3://<bucket>[/<key>] [-r/--recursive] [-y/--yes]` | Delete a single object or recursively delete all objects under a prefix. |
 | `snowy s3 presign s3://<bucket>/<key> [--ttl 15m] [--method GET\|PUT]` | Generate a SigV4 presigned URL (default `15m`, `GET`). |
 
@@ -165,4 +165,4 @@ source <(snowy completion zsh)
 snowy completion fish | source
 ```
 
-`snowy` supports dynamic tab completion for profile names, bucket names, and `s3://bucket/prefix` keys with a built-in `1s` timeout so unreachable servers never stall your shell prompt.
+`snowy s3` supports dynamic tab completion for `s3://` bucket names and `s3://bucket/prefix` keys with a built-in `1s` timeout so unreachable servers never stall your shell prompt.
