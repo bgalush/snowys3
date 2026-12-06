@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/bgalush/snowys3/internal/s3auth"
+	"github.com/bgalush/snowys3/internal/sigv4"
 	"github.com/bgalush/snowys3/internal/storage"
 )
 
@@ -110,9 +111,25 @@ type errorMapping struct {
 }
 
 // errorMappings defines canonical S3 HTTP status + XML <Code> mappings for
-// s3auth, storage, and s3 protocol sentinels (and is structured so sigv4
-// sentinel mappings can be appended cleanly).
+// sigv4, s3auth, storage, and s3 protocol sentinels.
 var errorMappings = []errorMapping{
+	// sigv4 sentinel mappings
+	{sentinel: sigv4.ErrInvalidAccessKeyID, status: http.StatusForbidden, code: "InvalidAccessKeyId", message: "The AWS Access Key Id you provided does not exist in our records."},
+	{sentinel: sigv4.ErrExpiredToken, status: http.StatusForbidden, code: "ExpiredToken", message: "The provided token has expired."},
+	{sentinel: sigv4.ErrInvalidToken, status: http.StatusForbidden, code: "InvalidToken", message: "The provided token is malformed or otherwise invalid."},
+	{sentinel: sigv4.ErrSignatureDoesNotMatch, status: http.StatusForbidden, code: "SignatureDoesNotMatch", message: "The request signature we calculated does not match the signature you provided."},
+	{sentinel: sigv4.ErrRequestTimeTooSkewed, status: http.StatusForbidden, code: "RequestTimeTooSkewed", message: "The difference between the request time and the current time is too large."},
+	{sentinel: sigv4.ErrAccessDenied, status: http.StatusForbidden, code: "AccessDenied", message: "Access Denied"},
+	{sentinel: sigv4.ErrAuthorizationHeaderMalformed, status: http.StatusBadRequest, code: "AuthorizationHeaderMalformed", message: "The authorization header is malformed."},
+	{sentinel: sigv4.ErrInvalidPolicyDocument, status: http.StatusBadRequest, code: "InvalidPolicyDocument", message: "Invalid according to Policy."},
+	{sentinel: sigv4.ErrEntityTooLarge, status: http.StatusBadRequest, code: "EntityTooLarge", message: "Your proposed upload exceeds the maximum allowed object size."},
+	{sentinel: sigv4.ErrEntityTooSmall, status: http.StatusBadRequest, code: "EntityTooSmall", message: "Your proposed upload is smaller than the minimum allowed object size."},
+	{sentinel: sigv4.ErrBadDigest, status: http.StatusBadRequest, code: "BadDigest", message: "The Content-MD5 or checksum you specified did not match what we received."},
+	{sentinel: sigv4.ErrInvalidDigest, status: http.StatusBadRequest, code: "InvalidDigest", message: "The Content-MD5 or checksum you specified is not valid."},
+	{sentinel: sigv4.ErrIncompleteBody, status: http.StatusBadRequest, code: "IncompleteBody", message: "You did not provide the number of bytes specified by the Content-Length HTTP header."},
+	{sentinel: sigv4.ErrMissingContentLength, status: http.StatusLengthRequired, code: "MissingContentLength", message: "You must provide the Content-Length HTTP header."},
+	{sentinel: sigv4.ErrInvalidArgument, status: http.StatusBadRequest, code: "InvalidArgument", message: "Invalid Argument"},
+
 	// s3auth sentinel mappings
 	{sentinel: s3auth.ErrInvalidAccessKeyID, status: http.StatusForbidden, code: "InvalidAccessKeyId", message: "The AWS Access Key Id you provided does not exist in our records."},
 	{sentinel: s3auth.ErrExpiredToken, status: http.StatusForbidden, code: "ExpiredToken", message: "The provided token has expired."},
@@ -162,8 +179,8 @@ var errorMappings = []errorMapping{
 	{sentinel: ErrCORSForbidden, status: http.StatusForbidden, code: "AccessForbidden", message: "CORSResponse: This CORS request is not allowed."},
 }
 
-// MapError maps storage.Err*, s3auth.Err*, s3.Err*, *APIError, *storage.S3Error,
-// and unknown errors into a canonical client-safe *APIError.
+// MapError maps sigv4.Err*, storage.Err*, s3auth.Err*, s3.Err*, *APIError,
+// *storage.S3Error, and unknown errors into a canonical client-safe *APIError.
 // Unknown or internal errors map to 500 InternalError without leaking raw internal details.
 func MapError(err error) *APIError {
 	if err == nil {

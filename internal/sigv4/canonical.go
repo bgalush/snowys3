@@ -726,7 +726,7 @@ func isLowerHex64(s string) bool {
 	}
 	for i := range len(s) {
 		ch := s[i]
-		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
 			return false
 		}
 	}
