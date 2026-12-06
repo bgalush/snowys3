@@ -190,16 +190,11 @@ func (sm *memStateMachine) PutObject(t *rapid.T) {
 		expectErr = storage.ErrPreconditionFailed
 	case sm.memoryMaxByte > 0 && sm.backend.globalMemUsed+newSize > sm.memoryMaxByte:
 		expectErr = storage.ErrQuotaExceeded
-	case mb.maxBytes > 0 && unknownLen && mb.logicalBytes()+newSize > mb.maxBytes:
-		// Unknown-length BoundedReader enforces CommittedBytes + n <= MaxBytes without subtracting oldSize.
-		expectErr = storage.ErrQuotaExceeded
-	case mb.maxBytes > 0 && !unknownLen && mb.logicalBytes()+newSize > mb.maxBytes:
-		// Reserve checks CommittedBytes + ContentLength <= MaxBytes.
+	case mb.maxBytes > 0 && mb.logicalBytes()-oldSize+newSize > mb.maxBytes:
 		expectErr = storage.ErrQuotaExceeded
 	case !exists && mb.maxObjects > 0 && int64(len(mb.objects))+1 > mb.maxObjects:
 		expectErr = storage.ErrQuotaExceeded
 	}
-	_ = oldSize
 
 	obj, err := sm.backend.PutObject(sm.ctx, storage.PutObjectInput{
 		Bucket:        bktName,
@@ -386,8 +381,7 @@ func (sm *memStateMachine) UploadPart(t *rapid.T) {
 	switch {
 	case sm.memoryMaxByte > 0 && sm.backend.globalMemUsed+newSize > sm.memoryMaxByte:
 		expectErr = storage.ErrQuotaExceeded
-	case mb.maxBytes > 0 && mb.logicalBytes()+newSize > mb.maxBytes:
-		// Reserve checks CommittedBytes + ContentLength <= MaxBytes.
+	case mb.maxBytes > 0 && mb.logicalBytes()-oldSize+newSize > mb.maxBytes:
 		expectErr = storage.ErrQuotaExceeded
 	}
 

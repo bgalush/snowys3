@@ -215,15 +215,10 @@ func (fb *FiletreeBackend) CreateBucket(ctx context.Context, in storage.CreateBu
 		return storage.Bucket{}, err
 	}
 
-	bucketDir := fb.bucketDir(in.Name)
-	if err := os.MkdirAll(bucketDir, layout.DirMode); err != nil {
-		fb.rollbackCreateBucketRow(ctx, bucket.ID)
-		return storage.Bucket{}, fmt.Errorf("create bucket dir: %w", err)
-	}
-	root, err := os.OpenRoot(bucketDir)
+	root, err := fb.createAndOpenBucketRoot(in.Name)
 	if err != nil {
 		fb.rollbackCreateBucketRow(ctx, bucket.ID)
-		return storage.Bucket{}, fmt.Errorf("open bucket root: %w", err)
+		return storage.Bucket{}, err
 	}
 	defer func() { _ = root.Close() }()
 
@@ -287,8 +282,7 @@ func (fb *FiletreeBackend) DeleteBucket(ctx context.Context, name string) error 
 		return err
 	}
 
-	bucketDir := fb.bucketDir(b.Name)
-	root, openErr := os.OpenRoot(bucketDir)
+	root, openErr := fb.openBucketRoot(b.Name)
 	if openErr == nil {
 		remErr := root.RemoveAll(stagingDirName)
 		closeErr := root.Close()
@@ -298,11 +292,11 @@ func (fb *FiletreeBackend) DeleteBucket(ctx context.Context, name string) error 
 		if closeErr != nil {
 			return closeErr
 		}
-	} else if !errors.Is(openErr, os.ErrNotExist) {
+	} else if !errors.Is(openErr, os.ErrNotExist) && !errors.Is(openErr, storage.ErrConflict) {
 		return fmt.Errorf("open bucket root for delete: %w", openErr)
 	}
 
-	if err := os.Remove(bucketDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(fb.bucketDir(b.Name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove bucket dir: %w", err)
 	}
 	return nil
@@ -585,12 +579,12 @@ func (fb *FiletreeBackend) GetObject(ctx context.Context, in storage.GetObjectIn
 		resolvedRange = &rr
 	}
 
-	root, err := os.OpenRoot(fb.bucketDir(b.Name))
+	root, err := fb.openBucketRoot(b.Name)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return storage.GetObjectOutput{}, storage.ErrCorruptedObject
 		}
-		return storage.GetObjectOutput{}, fmt.Errorf("open bucket root: %w", err)
+		return storage.GetObjectOutput{}, err
 	}
 	f, openErr := root.Open(key)
 	_ = root.Close()
@@ -662,12 +656,12 @@ func (fb *FiletreeBackend) HeadObject(ctx context.Context, in storage.HeadObject
 		return storage.Object{}, storage.ErrCorruptedObject
 	}
 
-	root, err := os.OpenRoot(fb.bucketDir(b.Name))
+	root, err := fb.openBucketRoot(b.Name)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return storage.Object{}, storage.ErrCorruptedObject
 		}
-		return storage.Object{}, fmt.Errorf("open bucket root: %w", err)
+		return storage.Object{}, err
 	}
 	info, statErr := root.Stat(key)
 	_ = root.Close()
@@ -1486,12 +1480,10 @@ func (fb *FiletreeBackend) stageAndCommitPart(
 	tmpRel := path.Join(mpDirRel, fmt.Sprintf("%d.%s.tmp", partNumber, uuid.NewString()))
 	writtenSize, _, md5Hex, err := fb.writeStagedFile(root, tmpRel, src)
 	if err != nil {
-		_ = root.Remove(mpDirRel)
 		return storage.MultipartPart{}, err
 	}
 	if expectedLen >= 0 && writtenSize != expectedLen {
 		_ = root.Remove(tmpRel)
-		_ = root.Remove(mpDirRel)
 		return storage.MultipartPart{}, fmt.Errorf("%w: part size mismatch (got %d, want %d)", storage.ErrInvalidArgument, writtenSize, expectedLen)
 	}
 
@@ -1597,7 +1589,6 @@ func (fb *FiletreeBackend) stageAndCommitPart(
 			} else {
 				_ = root.Remove(partRel)
 			}
-			_ = root.Remove(mpDirRel)
 		}
 		return storage.MultipartPart{}, err
 	}
@@ -1652,6 +1643,22 @@ func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in stora
 	if existingObj == nil && b.MaxObjects > 0 && b.ObjectCount >= b.MaxObjects {
 		return storage.Object{}, storage.ErrQuotaExceeded
 	}
+
+	existingBytes := upload.StagedBytes
+	if existingObj != nil {
+		existingBytes += existingObj.Size
+	}
+	res, err := fb.quota.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      b.ID,
+		StorageType:   storage.StorageFiletree,
+		ContentLength: totalSize,
+		ExistingBytes: existingBytes,
+		IsNewObject:   existingObj == nil,
+	}, fb.snapshotFn(b.ID))
+	if err != nil {
+		return storage.Object{}, err
+	}
+	defer res.Release()
 
 	root, err := fb.openBucketRoot(b.Name)
 	if err != nil {
@@ -1712,10 +1719,13 @@ func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in stora
 		return storage.Object{}, err
 	}
 
-	committed, err := sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (storage.Object, error) {
-		return commitFiletreeCompleteMultipartTx(
-			txCtx, b.ID, key, in.UploadID, upload.ContentType, metaJSON, totalSize, finalETag, sha256Hex, mtimeNs,
+	var committed storage.Object
+	err = fb.quota.WriteGateCommitWithInFlight(ctx, fb.gate, res, b.ID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
+		var txErr error
+		committed, txErr = commitFiletreeCompleteMultipartTx(
+			txCtx, b.ID, key, in.UploadID, upload.ContentType, metaJSON, totalSize, finalETag, sha256Hex, mtimeNs, otherInFlightBucketBytes,
 		)
+		return txErr
 	})
 	if err != nil {
 		fb.rollbackMovedObject(ctx, root, b.ID, key, backupRel)
@@ -1804,6 +1814,7 @@ func commitFiletreeCompleteMultipartTx(
 	totalSize int64,
 	finalETag, sha256Hex string,
 	mtimeNs int64,
+	otherInFlightBucketBytes int64,
 ) (storage.Object, error) {
 	curBucket, bErr := selectBucketByID(txCtx, bucketID)
 	if bErr != nil {
@@ -1818,8 +1829,16 @@ func commitFiletreeCompleteMultipartTx(
 		return storage.Object{}, oErr
 	}
 
-	now := nowUTC(txCtx)
 	var oldObjSize int64
+	if curObj != nil {
+		oldObjSize = curObj.Size
+	}
+	newLogical := max(curBucket.LogicalBytes-curUpload.StagedBytes-oldObjSize+totalSize, 0)
+	if curBucket.MaxBytes > 0 && newLogical+otherInFlightBucketBytes > curBucket.MaxBytes {
+		return storage.Object{}, storage.ErrQuotaExceeded
+	}
+
+	now := nowUTC(txCtx)
 	var countDelta int64
 	if curObj != nil {
 		oldObjSize = curObj.Size
@@ -1904,7 +1923,7 @@ func (fb *FiletreeBackend) AbortMultipartUpload(ctx context.Context, in storage.
 		return err
 	}
 
-	root, openErr := os.OpenRoot(fb.bucketDir(b.Name))
+	root, openErr := fb.openBucketRoot(b.Name)
 	if openErr == nil {
 		_ = root.RemoveAll(path.Join(stagingDirName, "mp-"+in.UploadID))
 		_ = root.Close()
@@ -2065,11 +2084,54 @@ func (fb *FiletreeBackend) bucketDir(bucketName string) string {
 	return filepath.Join(fb.dirs.BucketsDir, bucketName)
 }
 
+func (fb *FiletreeBackend) createAndOpenBucketRoot(bucketName string) (*os.Root, error) {
+	if err := os.MkdirAll(fb.dirs.BucketsDir, layout.DirMode); err != nil {
+		return nil, fmt.Errorf("create buckets dir: %w", err)
+	}
+	parentRoot, err := os.OpenRoot(fb.dirs.BucketsDir)
+	if err != nil {
+		return nil, fmt.Errorf("open buckets dir: %w", err)
+	}
+	defer func() { _ = parentRoot.Close() }()
+
+	info, lstatErr := parentRoot.Lstat(bucketName)
+	switch {
+	case lstatErr == nil:
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return nil, fmt.Errorf("%w: bucket path %q is not a regular directory", storage.ErrConflict, bucketName)
+		}
+	case errors.Is(lstatErr, os.ErrNotExist):
+		if err := parentRoot.Mkdir(bucketName, layout.DirMode); err != nil {
+			return nil, fmt.Errorf("create bucket dir: %w", mapFSError(err))
+		}
+	default:
+		return nil, fmt.Errorf("stat bucket dir: %w", mapFSError(lstatErr))
+	}
+
+	root, err := parentRoot.OpenRoot(bucketName)
+	if err != nil {
+		return nil, fmt.Errorf("open bucket root %q: %w", bucketName, mapFSError(err))
+	}
+	return root, nil
+}
+
 func (fb *FiletreeBackend) openBucketRoot(bucketName string) (*os.Root, error) {
-	bucketDir := fb.bucketDir(bucketName)
-	root, err := os.OpenRoot(bucketDir)
+	parentRoot, err := os.OpenRoot(fb.dirs.BucketsDir)
+	if err != nil {
+		return nil, fmt.Errorf("open buckets dir: %w", err)
+	}
+	defer func() { _ = parentRoot.Close() }()
+
+	info, err := parentRoot.Lstat(bucketName)
 	if err != nil {
 		return nil, fmt.Errorf("open bucket root %q: %w", bucketName, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("%w: bucket root %q is not a regular directory", storage.ErrConflict, bucketName)
+	}
+	root, err := parentRoot.OpenRoot(bucketName)
+	if err != nil {
+		return nil, fmt.Errorf("open bucket root %q: %w", bucketName, mapFSError(err))
 	}
 	return root, nil
 }

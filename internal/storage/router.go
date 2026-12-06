@@ -266,6 +266,8 @@ func (s *Store) RenameObject(ctx context.Context, in RenameObjectInput) (Object,
 	if err != nil {
 		return Object{}, err
 	}
+	in.Bucket = bucketName
+	in.SourceBucket = bucketName
 	return b.RenameObject(ctx, in)
 }
 

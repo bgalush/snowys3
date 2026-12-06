@@ -754,9 +754,17 @@ func TestStoreRenameAndOpenRange(t *testing.T) {
 		if _, err := h.store.HeadObject(h.ctx, storage.HeadObjectInput{Bucket: bk.name, Key: "old/key.txt"}); !errors.Is(err, storage.ErrNoSuchKey) {
 			t.Fatalf("HeadObject(old key %s) err = %v, want ErrNoSuchKey", bk.name, err)
 		}
-		out, err := h.store.GetObject(h.ctx, storage.GetObjectInput{Bucket: bk.name, Key: "new/key.txt"})
+		// SourceBucket-only rename fallback must work identically across all 3 backends (cas, filetree, memory).
+		if _, err := h.store.RenameObject(h.ctx, storage.RenameObjectInput{
+			SourceBucket: bk.name,
+			SourceKey:    "new/key.txt",
+			DestKey:      "final/key.txt",
+		}); err != nil {
+			t.Fatalf("SourceBucket-only RenameObject(%s): %v", bk.name, err)
+		}
+		out, err := h.store.GetObject(h.ctx, storage.GetObjectInput{Bucket: bk.name, Key: "final/key.txt"})
 		if err != nil {
-			t.Fatalf("GetObject(new key %s): %v", bk.name, err)
+			t.Fatalf("GetObject(final key %s): %v", bk.name, err)
 		}
 		if got := readAllAndClose(t, out.Body); !bytes.Equal(got, payload) {
 			t.Fatalf("renamed payload(%s) = %q, want %q", bk.name, got, payload)

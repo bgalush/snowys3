@@ -117,28 +117,44 @@ func (r *rangeReadCloser) Close() error {
 }
 
 type multiSegmentReader struct {
-	ctx    context.Context
-	store  *Backend
-	slices []segmentSlice
-	idx    int
-	cur    io.ReadCloser
-	closed bool
+	ctx        context.Context
+	store      *Backend
+	slices     []segmentSlice
+	pinnedSHAs []string
+	idx        int
+	cur        io.ReadCloser
+	closed     bool
 }
 
 func newMultiSegmentReader(ctx context.Context, store *Backend, slices []segmentSlice) (io.ReadCloser, error) {
 	if len(slices) == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	first, err := store.OpenRange(ctx, slices[0].blob, slices[0].blobOffset, slices[0].length)
+	pinned, err := store.pinAndVerifySlices(ctx, slices)
 	if err != nil {
 		return nil, err
 	}
+	first, err := store.OpenRange(ctx, slices[0].blob, slices[0].blobOffset, slices[0].length)
+	if err != nil {
+		store.unpinBlobs(ctx, pinned)
+		return nil, err
+	}
 	return &multiSegmentReader{
-		ctx:    ctx,
-		store:  store,
-		slices: slices,
-		cur:    first,
+		ctx:        ctx,
+		store:      store,
+		slices:     slices,
+		pinnedSHAs: pinned,
+		cur:        first,
 	}, nil
+}
+
+func (r *multiSegmentReader) releasePins() {
+	if len(r.pinnedSHAs) == 0 {
+		return
+	}
+	pins := r.pinnedSHAs
+	r.pinnedSHAs = nil
+	r.store.unpinBlobs(r.ctx, pins)
 }
 
 func (r *multiSegmentReader) Read(p []byte) (int, error) {
@@ -152,6 +168,7 @@ func (r *multiSegmentReader) Read(p []byte) (int, error) {
 	for {
 		if r.cur == nil {
 			if r.idx >= len(r.slices) {
+				r.releasePins()
 				return 0, io.EOF
 			}
 			s := r.slices[r.idx]
@@ -167,6 +184,9 @@ func (r *multiSegmentReader) Read(p []byte) (int, error) {
 			closeErr := r.cur.Close()
 			r.cur = nil
 			r.idx++
+			if r.idx >= len(r.slices) {
+				r.releasePins()
+			}
 			if closeErr != nil {
 				return n, closeErr
 			}
@@ -184,12 +204,13 @@ func (r *multiSegmentReader) Close() error {
 		return nil
 	}
 	r.closed = true
+	var err error
 	if r.cur != nil {
-		err := r.cur.Close()
+		err = r.cur.Close()
 		r.cur = nil
-		return err
 	}
-	return nil
+	r.releasePins()
+	return err
 }
 
 func sliceSegmentsForRange(segments []segmentWithBlob, rangeStart, rangeLen int64) []segmentSlice {

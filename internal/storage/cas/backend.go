@@ -53,6 +53,7 @@ type Backend struct {
 	multipartTTL time.Duration
 	digestLock   digestLocker
 	staging      *StagingRegistry
+	pins         *blobPinRegistry
 }
 
 // CasBackend aliases Backend for callers referencing the component name directly.
@@ -98,6 +99,7 @@ func New(cfg Config) (*Backend, error) {
 		devMode:      cfg.DevMode,
 		multipartTTL: ttl,
 		staging:      NewStagingRegistry(time.Now().UTC()),
+		pins:         newBlobPinRegistry(),
 	}, nil
 }
 
@@ -1587,6 +1589,12 @@ func commitUploadPartCopyTx(
 }
 
 func (b *Backend) computeSegmentSlicesMD5(ctx context.Context, slices []segmentSlice) (string, error) {
+	pinned, err := b.pinAndVerifySlices(ctx, slices)
+	if err != nil {
+		return "", err
+	}
+	defer b.unpinBlobs(ctx, pinned)
+
 	h := md5.New() // #nosec G401 -- S3 UploadPartCopy ETag requires MD5 of copied payload
 	for _, sl := range slices {
 		if sl.length == 0 {
@@ -2302,9 +2310,55 @@ func (b *Backend) eagerUnlinkBlobs(ctx context.Context, refs []blobRef) error {
 	return nil
 }
 
+func (b *Backend) pinAndVerifySlices(ctx context.Context, slices []segmentSlice) ([]string, error) {
+	shas := make([]string, 0, len(slices))
+	for _, sl := range slices {
+		shas = append(shas, sl.blob.SHA256)
+	}
+	pinned, ok := b.pins.Pin(shas)
+	if !ok {
+		return nil, fmt.Errorf("%w: source blob unlinked concurrently", storage.ErrCorruptedObject)
+	}
+
+	verified := make(map[string]struct{}, len(pinned))
+	for _, sl := range slices {
+		if _, done := verified[sl.blob.SHA256]; done {
+			continue
+		}
+		blobPath, err := b.blobPathFromStorageKey(sl.blob.StorageKey)
+		if err != nil {
+			b.unpinBlobs(ctx, pinned)
+			return nil, err
+		}
+		if _, err := os.Stat(blobPath); err != nil {
+			b.unpinBlobs(ctx, pinned)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("%w: missing blob %s", storage.ErrCorruptedObject, sl.blob.SHA256)
+			}
+			return nil, fmt.Errorf("stat blob %s: %w", sl.blob.SHA256, err)
+		}
+		verified[sl.blob.SHA256] = struct{}{}
+	}
+	return pinned, nil
+}
+
+func (b *Backend) unpinBlobs(ctx context.Context, uniqueSHAs []string) {
+	toUnlink := b.pins.Unpin(uniqueSHAs)
+	if len(toUnlink) > 0 {
+		_ = b.eagerUnlinkBlobs(context.WithoutCancel(ctx), toUnlink)
+	}
+}
+
 func (b *Backend) eagerUnlinkSingleBlob(ctx context.Context, ref blobRef) error {
 	unlock := b.digestLock.Lock(ref.SHA256)
 	defer unlock()
+
+	var beganUnlink bool
+	defer func() {
+		if beganUnlink {
+			b.pins.FinishUnlink(ref.SHA256)
+		}
+	}()
 
 	deleted, err := sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) (bool, error) {
 		inUse, err := db.SelectOne[int](txCtx, `
@@ -2320,6 +2374,10 @@ func (b *Backend) eagerUnlinkSingleBlob(ctx context.Context, ref blobRef) error 
 		if inUse != 0 {
 			return false, nil
 		}
+		if !b.pins.TryBeginUnlink(ref) {
+			return false, nil
+		}
+		beganUnlink = true
 
 		res, err := db.Exec(txCtx, "DELETE FROM blobs WHERE id = ?", ref.ID)
 		if err != nil {

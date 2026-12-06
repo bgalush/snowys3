@@ -1732,3 +1732,114 @@ func TestCASUploadPartCopyPayloadMD5AndOverwriteAtCeiling(t *testing.T) {
 		t.Fatalf("overwrite 101B at 100B ceiling err = %v, want ErrQuotaExceeded", err)
 	}
 }
+
+func TestCASMultiSegmentReaderPinnedAcrossConcurrentDelete(t *testing.T) {
+	env := newTestEnv(t, true, nil)
+	mustCreateBucket(t, env, "pin-b", 0, 0)
+
+	up, err := env.backend.CreateMultipartUpload(env.ctx, storage.CreateMultipartUploadInput{
+		Bucket: "pin-b",
+		Key:    "multi.bin",
+	})
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload: %v", err)
+	}
+	part1Data := bytes.Repeat([]byte("A"), storage.MinMultipartPartSize)
+	part2Data := bytes.Repeat([]byte("B"), 16*1024)
+
+	p1, err := env.backend.UploadPart(env.ctx, storage.UploadPartInput{
+		Bucket:        "pin-b",
+		Key:           "multi.bin",
+		UploadID:      up.UploadID,
+		PartNumber:    1,
+		ContentLength: int64(len(part1Data)),
+		Body:          bytes.NewReader(part1Data),
+	})
+	if err != nil {
+		t.Fatalf("UploadPart 1: %v", err)
+	}
+	p2, err := env.backend.UploadPart(env.ctx, storage.UploadPartInput{
+		Bucket:        "pin-b",
+		Key:           "multi.bin",
+		UploadID:      up.UploadID,
+		PartNumber:    2,
+		ContentLength: int64(len(part2Data)),
+		Body:          bytes.NewReader(part2Data),
+	})
+	if err != nil {
+		t.Fatalf("UploadPart 2: %v", err)
+	}
+	if _, err := env.backend.CompleteMultipartUpload(env.ctx, storage.CompleteMultipartUploadInput{
+		Bucket:   "pin-b",
+		Key:      "multi.bin",
+		UploadID: up.UploadID,
+		Parts: []storage.CompletePart{
+			{PartNumber: 1, ETag: p1.ETag},
+			{PartNumber: 2, ETag: p2.ETag},
+		},
+	}); err != nil {
+		t.Fatalf("CompleteMultipartUpload: %v", err)
+	}
+
+	got, err := env.backend.GetObject(env.ctx, storage.GetObjectInput{
+		Bucket: "pin-b",
+		Key:    "multi.bin",
+	})
+	if err != nil {
+		t.Fatalf("GetObject: %v", err)
+	}
+	defer func() { _ = got.Body.Close() }()
+
+	// Read only the first 1 KiB (segment 0 is open; segment 1 has NOT been opened yet).
+	head := make([]byte, 1024)
+	if _, err := io.ReadFull(got.Body, head); err != nil {
+		t.Fatalf("ReadFull head: %v", err)
+	}
+
+	// Delete the object while the multi-segment reader is mid-stream.
+	if err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{
+		Bucket: "pin-b",
+		Key:    "multi.bin",
+	}); err != nil {
+		t.Fatalf("DeleteObject mid-stream: %v", err)
+	}
+
+	// Finish reading BOTH segments through the already-opened reader; must succeed seamlessly.
+	rest, err := io.ReadAll(got.Body)
+	if err != nil {
+		t.Fatalf("ReadAll rest after concurrent delete: %v", err)
+	}
+	if err := got.Body.Close(); err != nil {
+		t.Fatalf("Close reader: %v", err)
+	}
+
+	want := append(append([]byte(nil), part1Data...), part2Data...)
+	full := append(head, rest...)
+	if !bytes.Equal(full, want) {
+		t.Fatalf("streamed bytes mismatch: got %d bytes, want %d bytes", len(full), len(want))
+	}
+
+	// Once the pinned reader finishes and closes, deferred eager unlink must remove all blobs.
+	blobCount, err := db.SelectOne[int](env.ctx, "SELECT COUNT(*) FROM blobs")
+	if err != nil {
+		t.Fatalf("count blobs: %v", err)
+	}
+	if blobCount != 0 {
+		t.Fatalf("blobs table count after reader close = %d, want 0", blobCount)
+	}
+	var diskFiles int
+	if err := filepath.WalkDir(env.dirs.CASBlobsDir(), func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			diskFiles++
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkDir(CASBlobsDir): %v", err)
+	}
+	if diskFiles != 0 {
+		t.Fatalf("disk blob count after reader close = %d, want 0", diskFiles)
+	}
+}

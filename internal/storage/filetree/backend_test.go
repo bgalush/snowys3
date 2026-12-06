@@ -977,3 +977,172 @@ func TestQuotaAndListMultipartUploads(t *testing.T) {
 		t.Fatalf("ListMultipartUploads p2 = %+v, err=%v", u2, err)
 	}
 }
+
+func TestFiletreeSymlinkBucketRootRejected(t *testing.T) {
+	h := newTestHarness(t, true)
+	outsideDir := t.TempDir()
+	sentinel := filepath.Join(outsideDir, "sentinel.txt")
+	if err := os.WriteFile(sentinel, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("WriteFile sentinel: %v", err)
+	}
+	if err := os.MkdirAll(h.dirs.BucketsDir, layout.DirMode); err != nil {
+		t.Fatalf("MkdirAll buckets: %v", err)
+	}
+
+	// 1. Pre-existing symlink at buckets/<name> must be rejected by CreateBucket.
+	symCreate := filepath.Join(h.dirs.BucketsDir, "sym-create")
+	if err := os.Symlink(outsideDir, symCreate); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{
+		Name:        "sym-create",
+		StorageType: storage.StorageFiletree,
+	}); !errors.Is(err, storage.ErrConflict) {
+		t.Fatalf("CreateBucket on symlink err = %v, want ErrConflict", err)
+	}
+	if _, err := h.fb.GetBucket(h.ctx, "sym-create"); !errors.Is(err, storage.ErrNoSuchBucket) {
+		t.Fatalf("rolled-back bucket lookup err = %v, want ErrNoSuchBucket", err)
+	}
+
+	// 2. Replacing an existing bucket directory with a symlink must be rejected on operations.
+	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "sym-swap", StorageType: storage.StorageFiletree}); err != nil {
+		t.Fatalf("CreateBucket sym-swap: %v", err)
+	}
+	if _, err := putBytes(t, h.fb, h.ctx, "sym-swap", "sentinel.txt", []byte("orig"), storage.Preconditions{}); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	swapPath := filepath.Join(h.dirs.BucketsDir, "sym-swap")
+	if err := os.RemoveAll(swapPath); err != nil {
+		t.Fatalf("RemoveAll swapPath: %v", err)
+	}
+	if err := os.Symlink(outsideDir, swapPath); err != nil {
+		t.Fatalf("Symlink swapPath: %v", err)
+	}
+
+	if _, err := h.fb.GetObject(h.ctx, storage.GetObjectInput{Bucket: "sym-swap", Key: "sentinel.txt"}); !errors.Is(err, storage.ErrConflict) {
+		t.Fatalf("GetObject via symlinked bucket root err = %v, want ErrConflict", err)
+	}
+	if _, err := h.fb.HeadObject(h.ctx, storage.HeadObjectInput{Bucket: "sym-swap", Key: "sentinel.txt"}); !errors.Is(err, storage.ErrConflict) {
+		t.Fatalf("HeadObject via symlinked bucket root err = %v, want ErrConflict", err)
+	}
+	if _, err := putBytes(t, h.fb, h.ctx, "sym-swap", "escape.txt", []byte("bad"), storage.Preconditions{}); !errors.Is(err, storage.ErrConflict) {
+		t.Fatalf("PutObject via symlinked bucket root err = %v, want ErrConflict", err)
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "escape.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlinked bucket root wrote outside target dir!")
+	}
+}
+
+func TestFiletreeMultipartCompletionQuotaAndFailedPartPreservation(t *testing.T) {
+	// DiskMaxBytes fits part 1 (5 MiB) + part 2 (64B), but NOT an additional 5 MiB + 64B concatenated temp file.
+	diskCap := int64(storage.MinMultipartPartSize) + 1024
+	h := newTestHarness(t, true, quota.Config{DiskMaxBytes: diskCap})
+	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "mp-cap", StorageType: storage.StorageFiletree}); err != nil {
+		t.Fatalf("CreateBucket mp-cap: %v", err)
+	}
+
+	up, err := h.fb.CreateMultipartUpload(h.ctx, storage.CreateMultipartUploadInput{
+		Bucket: "mp-cap",
+		Key:    "big.bin",
+	})
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload: %v", err)
+	}
+
+	part1 := bytes.Repeat([]byte("1"), storage.MinMultipartPartSize)
+	p1, err := h.fb.UploadPart(h.ctx, storage.UploadPartInput{
+		Bucket:        "mp-cap",
+		Key:           "big.bin",
+		UploadID:      up.UploadID,
+		PartNumber:    1,
+		ContentLength: int64(len(part1)),
+		Body:          bytes.NewReader(part1),
+	})
+	if err != nil {
+		t.Fatalf("UploadPart 1: %v", err)
+	}
+
+	// A failed part 2 (short body mismatch) must preserve previously committed part 1.
+	if _, err := h.fb.UploadPart(h.ctx, storage.UploadPartInput{
+		Bucket:        "mp-cap",
+		Key:           "big.bin",
+		UploadID:      up.UploadID,
+		PartNumber:    2,
+		ContentLength: 64,
+		Body:          bytes.NewReader([]byte("too-short")),
+	}); !errors.Is(err, storage.ErrInvalidArgument) {
+		t.Fatalf("UploadPart 2 short body err = %v, want ErrInvalidArgument", err)
+	}
+
+	part2 := bytes.Repeat([]byte("2"), 64)
+	p2, err := h.fb.UploadPart(h.ctx, storage.UploadPartInput{
+		Bucket:        "mp-cap",
+		Key:           "big.bin",
+		UploadID:      up.UploadID,
+		PartNumber:    2,
+		ContentLength: int64(len(part2)),
+		Body:          bytes.NewReader(part2),
+	})
+	if err != nil {
+		t.Fatalf("UploadPart 2 valid: %v", err)
+	}
+
+	// Completing requires temporary concatenation of 5 MiB + 64B, exceeding DiskMaxBytes.
+	if _, err := h.fb.CompleteMultipartUpload(h.ctx, storage.CompleteMultipartUploadInput{
+		Bucket:   "mp-cap",
+		Key:      "big.bin",
+		UploadID: up.UploadID,
+		Parts: []storage.CompletePart{
+			{PartNumber: 1, ETag: p1.ETag},
+			{PartNumber: 2, ETag: p2.ETag},
+		},
+	}); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("CompleteMultipartUpload over DiskMaxBytes err = %v, want ErrQuotaExceeded", err)
+	}
+
+	// Verify part 1 and part 2 are still intact on disk so aborting cleans up cleanly.
+	if err := h.fb.AbortMultipartUpload(h.ctx, storage.AbortMultipartUploadInput{
+		Bucket:   "mp-cap",
+		Key:      "big.bin",
+		UploadID: up.UploadID,
+	}); err != nil {
+		t.Fatalf("AbortMultipartUpload: %v", err)
+	}
+	assertStagingClean(t, filepath.Join(h.dirs.BucketsDir, "mp-cap"))
+
+	// Now verify that when DiskMaxBytes allows temp concatenation, failed part 2 does NOT break completion.
+	h2 := newTestHarness(t, true, quota.Config{DiskMaxBytes: 3 * int64(storage.MinMultipartPartSize)})
+	if _, err := h2.fb.CreateBucket(h2.ctx, storage.CreateBucketInput{Name: "mp-ok", StorageType: storage.StorageFiletree}); err != nil {
+		t.Fatalf("CreateBucket mp-ok: %v", err)
+	}
+	up2, err := h2.fb.CreateMultipartUpload(h2.ctx, storage.CreateMultipartUploadInput{Bucket: "mp-ok", Key: "ok.bin"})
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload h2: %v", err)
+	}
+	p1Ok, err := h2.fb.UploadPart(h2.ctx, storage.UploadPartInput{
+		Bucket: "mp-ok", Key: "ok.bin", UploadID: up2.UploadID, PartNumber: 1,
+		ContentLength: int64(len(part1)), Body: bytes.NewReader(part1),
+	})
+	if err != nil {
+		t.Fatalf("UploadPart 1 h2: %v", err)
+	}
+	if _, err := h2.fb.UploadPart(h2.ctx, storage.UploadPartInput{
+		Bucket: "mp-ok", Key: "ok.bin", UploadID: up2.UploadID, PartNumber: 2,
+		ContentLength: 64, Body: bytes.NewReader([]byte("short")),
+	}); !errors.Is(err, storage.ErrInvalidArgument) {
+		t.Fatalf("UploadPart 2 fail h2 err = %v, want ErrInvalidArgument", err)
+	}
+	p2Ok, err := h2.fb.UploadPart(h2.ctx, storage.UploadPartInput{
+		Bucket: "mp-ok", Key: "ok.bin", UploadID: up2.UploadID, PartNumber: 2,
+		ContentLength: int64(len(part2)), Body: bytes.NewReader(part2),
+	})
+	if err != nil {
+		t.Fatalf("UploadPart 2 retry h2: %v", err)
+	}
+	if _, err := h2.fb.CompleteMultipartUpload(h2.ctx, storage.CompleteMultipartUploadInput{
+		Bucket: "mp-ok", Key: "ok.bin", UploadID: up2.UploadID,
+		Parts: []storage.CompletePart{{PartNumber: 1, ETag: p1Ok.ETag}, {PartNumber: 2, ETag: p2Ok.ETag}},
+	}); err != nil {
+		t.Fatalf("CompleteMultipartUpload h2 after failed part retry: %v", err)
+	}
+}

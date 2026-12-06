@@ -804,7 +804,11 @@ func (b *Backend) RenameObject(ctx context.Context, in storage.RenameObjectInput
 	if err := ctx.Err(); err != nil {
 		return storage.Object{}, err
 	}
-	if in.SourceBucket != "" && in.SourceBucket != in.Bucket {
+	bucketName := in.Bucket
+	if bucketName == "" {
+		bucketName = in.SourceBucket
+	}
+	if in.SourceBucket != "" && in.SourceBucket != bucketName {
 		return storage.Object{}, fmt.Errorf("%w: rename is only supported within the same bucket", storage.ErrInvalidArgument)
 	}
 	if in.SourceVersionID != "" {
@@ -817,7 +821,7 @@ func (b *Backend) RenameObject(ctx context.Context, in storage.RenameObjectInput
 		return storage.Object{}, err
 	}
 
-	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
+	if _, err := b.ensureBucket(ctx, bucketName); err != nil {
 		return storage.Object{}, err
 	}
 
@@ -826,7 +830,7 @@ func (b *Backend) RenameObject(ctx context.Context, in storage.RenameObjectInput
 		b.mu.Lock()
 		defer b.mu.Unlock()
 
-		mb, exists := b.buckets[in.Bucket]
+		mb, exists := b.buckets[bucketName]
 		if !exists || mb.deleting {
 			return storage.ErrNoSuchBucket
 		}
