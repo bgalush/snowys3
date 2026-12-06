@@ -366,10 +366,15 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 		}
 	}
 
+	var existingBytes int64
+	if existingObj != nil {
+		existingBytes = existingObj.Size
+	}
 	res, err := fb.quota.Reserve(ctx, quota.ReserveRequest{
 		BucketID:      b.ID,
 		StorageType:   storage.StorageFiletree,
 		ContentLength: contentLength,
+		ExistingBytes: existingBytes,
 		IsNewObject:   existingObj == nil,
 	}, fb.snapshotFn(b.ID))
 	if err != nil {
@@ -449,7 +454,7 @@ func (fb *FiletreeBackend) commitStagedObjectWithRoot(
 	}
 
 	var committed storage.Object
-	err = fb.quota.WriteGateCommit(ctx, fb.gate, res, func(txCtx context.Context) error {
+	err = fb.quota.WriteGateCommitWithInFlight(ctx, fb.gate, res, bucketID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
 		curBucket, bErr := selectBucketByID(txCtx, bucketID)
 		if bErr != nil {
 			return bErr
@@ -468,6 +473,11 @@ func (fb *FiletreeBackend) commitStagedObjectWithRoot(
 		var countDelta int64
 		if existing != nil {
 			oldSize = existing.Size
+		}
+		if curBucket.MaxBytes > 0 && curBucket.LogicalBytes+otherInFlightBucketBytes-oldSize+writtenSize > curBucket.MaxBytes {
+			return storage.ErrQuotaExceeded
+		}
+		if existing != nil {
 			if _, err := db.Exec(txCtx, `
 				UPDATE objects
 				SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
@@ -963,10 +973,15 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 		return storage.Object{}, err
 	}
 
+	var dstExistingBytes int64
+	if dstExisting != nil {
+		dstExistingBytes = dstExisting.Size
+	}
 	res, err := fb.quota.Reserve(ctx, quota.ReserveRequest{
 		BucketID:      dstBucket.ID,
 		StorageType:   storage.StorageFiletree,
 		ContentLength: srcObj.Size,
+		ExistingBytes: dstExistingBytes,
 		IsNewObject:   dstExisting == nil,
 	}, fb.snapshotFn(dstBucket.ID))
 	if err != nil {
@@ -1283,10 +1298,18 @@ func (fb *FiletreeBackend) UploadPart(ctx context.Context, in storage.UploadPart
 		}
 	}
 
+	var existingPartBytes int64
+	if existingPart, pErr := selectPartOptional(ctx, upload.ID, in.PartNumber); pErr != nil {
+		return storage.MultipartPart{}, pErr
+	} else if existingPart != nil {
+		existingPartBytes = existingPart.Size
+	}
+
 	res, err := fb.quota.Reserve(ctx, quota.ReserveRequest{
 		BucketID:      b.ID,
 		StorageType:   storage.StorageFiletree,
 		ContentLength: contentLength,
+		ExistingBytes: existingPartBytes,
 		IsNewObject:   false,
 	}, fb.snapshotFn(b.ID))
 	if err != nil {
@@ -1395,10 +1418,18 @@ func (fb *FiletreeBackend) UploadPartCopy(ctx context.Context, in storage.Upload
 		}
 	}
 
+	var existingCopyPartBytes int64
+	if existingPart, pErr := selectPartOptional(ctx, upload.ID, in.PartNumber); pErr != nil {
+		return storage.MultipartPart{}, pErr
+	} else if existingPart != nil {
+		existingCopyPartBytes = existingPart.Size
+	}
+
 	res, err := fb.quota.Reserve(ctx, quota.ReserveRequest{
 		BucketID:      dstBucket.ID,
 		StorageType:   storage.StorageFiletree,
 		ContentLength: copyLen,
+		ExistingBytes: existingCopyPartBytes,
 		IsNewObject:   false,
 	}, fb.snapshotFn(dstBucket.ID))
 	if err != nil {
@@ -1473,7 +1504,11 @@ func (fb *FiletreeBackend) stageAndCommitPart(
 	}
 
 	var part storage.MultipartPart
-	err = fb.quota.WriteGateCommit(ctx, fb.gate, res, func(txCtx context.Context) error {
+	err = fb.quota.WriteGateCommitWithInFlight(ctx, fb.gate, res, bucketID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
+		curBucket, bErr := selectBucketByID(txCtx, bucketID)
+		if bErr != nil {
+			return bErr
+		}
 		if _, uErr := selectUpload(txCtx, bucketID, key, uploadID); uErr != nil {
 			return uErr
 		}
@@ -1487,6 +1522,11 @@ func (fb *FiletreeBackend) stageAndCommitPart(
 		var oldPartSize int64
 		if existingPart != nil {
 			oldPartSize = existingPart.Size
+		}
+		if curBucket.MaxBytes > 0 && curBucket.LogicalBytes+otherInFlightBucketBytes-oldPartSize+writtenSize > curBucket.MaxBytes {
+			return storage.ErrQuotaExceeded
+		}
+		if existingPart != nil {
 			if _, err := db.Exec(txCtx, `
 				UPDATE multipart_parts
 				SET size = ?, etag = ?, blob_id = NULL, blob_offset = 0, updated_at = ?

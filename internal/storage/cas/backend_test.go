@@ -1296,12 +1296,12 @@ func TestQuotaAndDiskFloorIntegration(t *testing.T) {
 		t.Fatalf("PutObject k1: %v", err)
 	}
 
-	// Unknown-length stream exceeding remaining max_bytes (30B left) aborts mid-stream cleanly.
+	// Unknown-length overwrite exceeding max_bytes (20B existing -> 60B new > 50B ceiling) aborts mid-stream cleanly.
 	if _, err := env.backend.PutObject(env.ctx, storage.PutObjectInput{
 		Bucket:        "q-bucket",
 		Key:           "k1",
 		ContentLength: -1,
-		Body:          bytes.NewReader(bytes.Repeat([]byte("2"), 40)),
+		Body:          bytes.NewReader(bytes.Repeat([]byte("2"), 60)),
 	}); !errors.Is(err, storage.ErrQuotaExceeded) {
 		t.Fatalf("unknown-length quota overrun err = %v, want ErrQuotaExceeded", err)
 	}
@@ -1598,5 +1598,137 @@ func TestGetObjectPreconditionPrecedenceOverRange(t *testing.T) {
 		Preconditions: storage.Preconditions{IfNoneMatch: `"` + nonEmptyObj.ETag + `"`},
 	}); !errors.Is(err, storage.ErrNotModified) {
 		t.Fatalf("non-empty GetObject If-None-Match + invalid Range err = %v, want ErrNotModified", err)
+	}
+}
+
+func TestCASUploadPartCopyPayloadMD5AndOverwriteAtCeiling(t *testing.T) {
+	env := newTestEnv(t, true, nil)
+	mustCreateBucket(t, env, "src-b", 0, 0)
+	mustCreateBucket(t, env, "dst-b", 0, 0)
+
+	// 1. Ranged UploadPartCopy returns exact MD5 of copied slice bytes.
+	srcBytes := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
+	if _, err := env.backend.PutObject(env.ctx, storage.PutObjectInput{
+		Bucket:        "src-b",
+		Key:           "plain.bin",
+		ContentLength: int64(len(srcBytes)),
+		Body:          bytes.NewReader(srcBytes),
+	}); err != nil {
+		t.Fatalf("PutObject plain: %v", err)
+	}
+
+	up, err := env.backend.CreateMultipartUpload(env.ctx, storage.CreateMultipartUploadInput{
+		Bucket: "dst-b",
+		Key:    "copied.bin",
+	})
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload: %v", err)
+	}
+	rangePart, err := env.backend.UploadPartCopy(env.ctx, storage.UploadPartCopyInput{
+		SourceBucket:    "src-b",
+		SourceKey:       "plain.bin",
+		DestBucket:      "dst-b",
+		DestKey:         "copied.bin",
+		UploadID:        up.UploadID,
+		PartNumber:      1,
+		CopySourceRange: &storage.ByteRange{Start: 4, End: 19},
+	})
+	if err != nil {
+		t.Fatalf("UploadPartCopy range: %v", err)
+	}
+	wantRangeSum := md5.Sum(srcBytes[4:20]) // #nosec G401 -- verify S3 part ETag MD5
+	wantRangeETag := hex.EncodeToString(wantRangeSum[:])
+	if rangePart.ETag != wantRangeETag {
+		t.Fatalf("CAS UploadPartCopy range ETag = %q, want payload MD5 %q", rangePart.ETag, wantRangeETag)
+	}
+
+	// 2. Full UploadPartCopy of a multipart source object returns exact MD5 of concatenated source bytes.
+	mpSrcUp, err := env.backend.CreateMultipartUpload(env.ctx, storage.CreateMultipartUploadInput{
+		Bucket: "src-b",
+		Key:    "mp-src.bin",
+	})
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload mp-src: %v", err)
+	}
+	part1Bytes := bytes.Repeat([]byte("P"), storage.MinMultipartPartSize)
+	part2Bytes := []byte("tail-bytes-for-multipart-source")
+	p1, err := env.backend.UploadPart(env.ctx, storage.UploadPartInput{
+		Bucket:        "src-b",
+		Key:           "mp-src.bin",
+		UploadID:      mpSrcUp.UploadID,
+		PartNumber:    1,
+		ContentLength: int64(len(part1Bytes)),
+		Body:          bytes.NewReader(part1Bytes),
+	})
+	if err != nil {
+		t.Fatalf("UploadPart p1: %v", err)
+	}
+	p2, err := env.backend.UploadPart(env.ctx, storage.UploadPartInput{
+		Bucket:        "src-b",
+		Key:           "mp-src.bin",
+		UploadID:      mpSrcUp.UploadID,
+		PartNumber:    2,
+		ContentLength: int64(len(part2Bytes)),
+		Body:          bytes.NewReader(part2Bytes),
+	})
+	if err != nil {
+		t.Fatalf("UploadPart p2: %v", err)
+	}
+	if _, err := env.backend.CompleteMultipartUpload(env.ctx, storage.CompleteMultipartUploadInput{
+		Bucket:   "src-b",
+		Key:      "mp-src.bin",
+		UploadID: mpSrcUp.UploadID,
+		Parts: []storage.CompletePart{
+			{PartNumber: 1, ETag: p1.ETag},
+			{PartNumber: 2, ETag: p2.ETag},
+		},
+	}); err != nil {
+		t.Fatalf("CompleteMultipartUpload mp-src: %v", err)
+	}
+
+	mpFullPart, err := env.backend.UploadPartCopy(env.ctx, storage.UploadPartCopyInput{
+		SourceBucket: "src-b",
+		SourceKey:    "mp-src.bin",
+		DestBucket:   "dst-b",
+		DestKey:      "copied.bin",
+		UploadID:     up.UploadID,
+		PartNumber:   2,
+	})
+	if err != nil {
+		t.Fatalf("UploadPartCopy multipart source: %v", err)
+	}
+	h := md5.New() // #nosec G401 -- verify S3 part ETag MD5
+	_, _ = h.Write(part1Bytes)
+	_, _ = h.Write(part2Bytes)
+	wantFullETag := hex.EncodeToString(h.Sum(nil))
+	if mpFullPart.ETag != wantFullETag {
+		t.Fatalf("CAS UploadPartCopy multipart-source ETag = %q, want payload MD5 %q", mpFullPart.ETag, wantFullETag)
+	}
+
+	// 3. Overwrite at exact bucket max_bytes ceiling (100 -> 100 and 100 -> 50) succeeds; 100 -> 101 fails.
+	mustCreateBucket(t, env, "tight-b", 100, 0)
+	if _, err := env.backend.PutObject(env.ctx, storage.PutObjectInput{
+		Bucket:        "tight-b",
+		Key:           "k.bin",
+		ContentLength: 100,
+		Body:          bytes.NewReader(bytes.Repeat([]byte("x"), 100)),
+	}); err != nil {
+		t.Fatalf("PutObject 100B: %v", err)
+	}
+	if _, err := env.backend.PutObject(env.ctx, storage.PutObjectInput{
+		Bucket:        "tight-b",
+		Key:           "k.bin",
+		ContentLength: 100,
+		Body:          bytes.NewReader(bytes.Repeat([]byte("y"), 100)),
+	}); err != nil {
+		t.Fatalf("overwrite 100B at 100B ceiling: %v", err)
+	}
+	if _, err := env.backend.PutObject(env.ctx, storage.PutObjectInput{
+		Bucket:        "tight-b",
+		Key:           "k.bin",
+		ContentLength: 101,
+		Body:          bytes.NewReader(bytes.Repeat([]byte("z"), 101)),
+	}); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("overwrite 101B at 100B ceiling err = %v, want ErrQuotaExceeded", err)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"crypto/md5" // #nosec G501 -- S3 ETag specification requires MD5
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -343,9 +342,11 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	bucketID := mb.bucket.ID
 	existingObj, objExists := mb.objects[in.Key]
 	var existingMeta *storage.Object
+	var existingBytes int64
 	if objExists {
 		cp := existingObj.obj
 		existingMeta = &cp
+		existingBytes = existingObj.obj.Size
 	}
 	precondErr := storage.EvaluatePreconditions(existingMeta, in.Preconditions, true)
 	b.mu.Unlock()
@@ -358,6 +359,7 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 		BucketID:      bucketID,
 		StorageType:   storage.StorageMemory,
 		ContentLength: in.ContentLength,
+		ExistingBytes: existingBytes,
 		IsNewObject:   !objExists,
 	}, b.snapshotFn(in.Bucket))
 	if err != nil {
@@ -372,6 +374,9 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	data, err := io.ReadAll(res.BoundedReader(body))
 	if err != nil {
 		return storage.Object{}, err
+	}
+	if in.ContentLength >= 0 && int64(len(data)) != in.ContentLength {
+		return storage.Object{}, fmt.Errorf("%w: content length mismatch (got %d, want %d)", storage.ErrInvalidArgument, len(data), in.ContentLength)
 	}
 	if len(data) == 0 {
 		data = nil
@@ -951,12 +956,17 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 		return storage.MultipartPart{}, storage.ErrNoSuchUpload
 	}
 	bucketID := mb.bucket.ID
+	var existingPartBytes int64
+	if oldPart, ok := up.parts[in.PartNumber]; ok {
+		existingPartBytes = oldPart.part.Size
+	}
 	b.mu.Unlock()
 
 	res, err := b.qm.Reserve(ctx, quota.ReserveRequest{
 		BucketID:      bucketID,
 		StorageType:   storage.StorageMemory,
 		ContentLength: in.ContentLength,
+		ExistingBytes: existingPartBytes,
 		IsNewObject:   false,
 	}, b.snapshotFn(in.Bucket))
 	if err != nil {
@@ -971,6 +981,9 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 	data, err := io.ReadAll(res.BoundedReader(body))
 	if err != nil {
 		return storage.MultipartPart{}, err
+	}
+	if in.ContentLength >= 0 && int64(len(data)) != in.ContentLength {
+		return storage.MultipartPart{}, fmt.Errorf("%w: part size mismatch (got %d, want %d)", storage.ErrInvalidArgument, len(data), in.ContentLength)
 	}
 	if len(data) == 0 {
 		data = nil
@@ -1131,7 +1144,7 @@ func (b *Backend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyI
 			b.releaseSegmentsLocked(oldPart.segments)
 		}
 
-		etag := computeCopyPartETag(srcBucket.bucket.ID, srcObj.obj.ETag, in.CopySourceRange != nil, rangeStart, rangeLen, partSegs)
+		etag := computeCopyPartETag(srcObj.obj.ETag, in.CopySourceRange != nil, partSegs)
 
 		now := time.Now().UTC()
 		b.nextPartID++
@@ -1527,8 +1540,9 @@ func (b *Backend) ensureBucket(ctx context.Context, name string) (*memBucket, er
 
 	b.mu.Lock()
 	if mb, exists := b.buckets[name]; exists {
+		deleting := mb.deleting
 		b.mu.Unlock()
-		if mb.deleting {
+		if deleting {
 			return nil, storage.ErrNoSuchBucket
 		}
 		return mb, nil
@@ -1685,25 +1699,15 @@ func sliceSegments(segs []memSegment, rangeStart, rangeLen int64) []memSegment {
 	return out
 }
 
-func computeCopyPartETag(srcBucketID int64, srcETag string, hasRange bool, rangeStart, rangeLen int64, segs []memSegment) string {
+func computeCopyPartETag(srcETag string, hasRange bool, segs []memSegment) string {
 	if !hasRange && !strings.Contains(srcETag, "-") {
 		return storage.NormalizeETag(srcETag)
 	}
-	h := md5.New() // #nosec G401 -- deterministic 32-hex-char metadata ETag for sub-range/multi-segment copy parts
-	var buf [8]byte
-	binary.BigEndian.PutUint64(buf[:], uint64(srcBucketID)) // #nosec G115 -- deterministic digest encoding of ID
-	_, _ = h.Write(buf[:])
-	_, _ = h.Write([]byte(srcETag))
-	binary.BigEndian.PutUint64(buf[:], uint64(rangeStart)) // #nosec G115 -- deterministic digest encoding of non-negative offset
-	_, _ = h.Write(buf[:])
-	binary.BigEndian.PutUint64(buf[:], uint64(rangeLen)) // #nosec G115 -- deterministic digest encoding of non-negative length
-	_, _ = h.Write(buf[:])
+	h := md5.New() // #nosec G401 -- S3 UploadPartCopy ETag requires MD5 of copied payload
 	for _, seg := range segs {
-		_, _ = h.Write([]byte(seg.blob.sha256))
-		binary.BigEndian.PutUint64(buf[:], uint64(seg.blobOffset)) // #nosec G115 -- non-negative offset
-		_, _ = h.Write(buf[:])
-		binary.BigEndian.PutUint64(buf[:], uint64(seg.size)) // #nosec G115 -- non-negative size
-		_, _ = h.Write(buf[:])
+		if seg.size > 0 {
+			_, _ = h.Write(seg.blob.data[seg.blobOffset : seg.blobOffset+seg.size])
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

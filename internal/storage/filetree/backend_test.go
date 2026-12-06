@@ -935,7 +935,16 @@ func TestQuotaAndListMultipartUploads(t *testing.T) {
 	if _, err := putBytes(t, h.fb, h.ctx, "qbucket", "k2.bin", []byte("x"), storage.Preconditions{}); !errors.Is(err, storage.ErrQuotaExceeded) {
 		t.Fatalf("new key at max_objects err = %v, want ErrQuotaExceeded", err)
 	}
-	// Overwrite existing key succeeds at max_objects = 1.
+	// Overwrite existing key succeeds at max_objects = 1 and at exact max_bytes = 100 ceiling.
+	if _, err := putBytes(t, h.fb, h.ctx, "qbucket", "k1.bin", bytes.Repeat([]byte("c"), 100), storage.Preconditions{}); err != nil {
+		t.Fatalf("overwrite to exact 100B ceiling err = %v", err)
+	}
+	if _, err := putBytes(t, h.fb, h.ctx, "qbucket", "k1.bin", bytes.Repeat([]byte("d"), 100), storage.Preconditions{}); err != nil {
+		t.Fatalf("overwrite 100B at 100B ceiling err = %v", err)
+	}
+	if _, err := putBytes(t, h.fb, h.ctx, "qbucket", "k1.bin", bytes.Repeat([]byte("e"), 101), storage.Preconditions{}); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("overwrite 101B at 100B ceiling err = %v, want ErrQuotaExceeded", err)
+	}
 	if _, err := putBytes(t, h.fb, h.ctx, "qbucket", "k1.bin", bytes.Repeat([]byte("b"), 40), storage.Preconditions{}); err != nil {
 		t.Fatalf("overwrite at max_objects err = %v", err)
 	}

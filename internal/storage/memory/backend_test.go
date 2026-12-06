@@ -1067,3 +1067,130 @@ func TestConcurrentCreateDeleteBucketSQLiteRace(t *testing.T) {
 		t.Fatalf("PutObject after churn: %v", err)
 	}
 }
+
+func TestMemoryContentLengthMismatchAndUploadPartCopyETagAndOverwriteAtCeiling(t *testing.T) {
+	b, ctx, _, _ := setupSQLiteMemoryBackend(t, quota.Config{MemoryMaxBytes: 1 << 20})
+
+	if _, err := b.CreateBucket(ctx, storage.CreateBucketInput{Name: "mem-edge", MaxBytes: 100}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	// 1. Short-body PutObject rejected with ErrInvalidArgument.
+	if _, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "mem-edge",
+		Key:           "short.txt",
+		ContentLength: 10,
+		Body:          bytes.NewReader([]byte("short")),
+	}); !errors.Is(err, storage.ErrInvalidArgument) {
+		t.Fatalf("PutObject short body err = %v, want ErrInvalidArgument", err)
+	}
+
+	// 2. Short-body UploadPart rejected with ErrInvalidArgument.
+	up, err := b.CreateMultipartUpload(ctx, storage.CreateMultipartUploadInput{Bucket: "mem-edge", Key: "mp.bin"})
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload: %v", err)
+	}
+	if _, err := b.UploadPart(ctx, storage.UploadPartInput{
+		Bucket:        "mem-edge",
+		Key:           "mp.bin",
+		UploadID:      up.UploadID,
+		PartNumber:    1,
+		ContentLength: 10,
+		Body:          bytes.NewReader([]byte("short")),
+	}); !errors.Is(err, storage.ErrInvalidArgument) {
+		t.Fatalf("UploadPart short body err = %v, want ErrInvalidArgument", err)
+	}
+	if err := b.AbortMultipartUpload(ctx, storage.AbortMultipartUploadInput{Bucket: "mem-edge", Key: "mp.bin", UploadID: up.UploadID}); err != nil {
+		t.Fatalf("AbortMultipartUpload: %v", err)
+	}
+
+	// 3. Overwrite at exact bucket max_bytes ceiling (100 -> 100 and 100 -> 50) succeeds, 100 -> 101 fails.
+	payload100 := bytes.Repeat([]byte("a"), 100)
+	if _, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "mem-edge",
+		Key:           "full.bin",
+		ContentLength: 100,
+		Body:          bytes.NewReader(payload100),
+	}); err != nil {
+		t.Fatalf("PutObject 100B: %v", err)
+	}
+	payload100b := bytes.Repeat([]byte("b"), 100)
+	if _, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "mem-edge",
+		Key:           "full.bin",
+		ContentLength: 100,
+		Body:          bytes.NewReader(payload100b),
+	}); err != nil {
+		t.Fatalf("overwrite 100B at 100B ceiling: %v", err)
+	}
+	if _, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "mem-edge",
+		Key:           "full.bin",
+		ContentLength: 101,
+		Body:          bytes.NewReader(bytes.Repeat([]byte("c"), 101)),
+	}); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("overwrite 101B at 100B ceiling err = %v, want ErrQuotaExceeded", err)
+	}
+	if _, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "mem-edge",
+		Key:           "full.bin",
+		ContentLength: 50,
+		Body:          bytes.NewReader(bytes.Repeat([]byte("d"), 50)),
+	}); err != nil {
+		t.Fatalf("overwrite 50B at 100B ceiling: %v", err)
+	}
+
+	// 4. UploadPartCopy ranged copy returns exact MD5 of copied slice bytes.
+	if _, err := b.CreateBucket(ctx, storage.CreateBucketInput{Name: "mem-copy"}); err != nil {
+		t.Fatalf("CreateBucket mem-copy: %v", err)
+	}
+	srcBytes := []byte("0123456789abcdefghij")
+	if _, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "mem-copy",
+		Key:           "src.bin",
+		ContentLength: int64(len(srcBytes)),
+		Body:          bytes.NewReader(srcBytes),
+	}); err != nil {
+		t.Fatalf("PutObject src: %v", err)
+	}
+	upCopy, err := b.CreateMultipartUpload(ctx, storage.CreateMultipartUploadInput{Bucket: "mem-copy", Key: "dst.bin"})
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload dst: %v", err)
+	}
+	part, err := b.UploadPartCopy(ctx, storage.UploadPartCopyInput{
+		SourceBucket:    "mem-copy",
+		SourceKey:       "src.bin",
+		DestBucket:      "mem-copy",
+		DestKey:         "dst.bin",
+		UploadID:        upCopy.UploadID,
+		PartNumber:      1,
+		CopySourceRange: &storage.ByteRange{Start: 5, End: 14},
+	})
+	if err != nil {
+		t.Fatalf("UploadPartCopy range: %v", err)
+	}
+	wantSum := md5.Sum(srcBytes[5:15]) // #nosec G401 -- verify S3 part ETag MD5
+	wantETag := hex.EncodeToString(wantSum[:])
+	if part.ETag != wantETag {
+		t.Fatalf("UploadPartCopy range ETag = %q, want payload MD5 %q", part.ETag, wantETag)
+	}
+
+	// 5. Concurrent ensureBucket reads racing with DeleteBucket must stay race-free under -race.
+	if _, err := b.CreateBucket(ctx, storage.CreateBucketInput{Name: "race-bkt"}); err != nil {
+		t.Fatalf("CreateBucket race-bkt: %v", err)
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range 8 {
+		wg.Go(func() {
+			<-start
+			if i == 0 {
+				_ = b.DeleteBucket(ctx, "race-bkt")
+			} else {
+				_, _ = b.GetBucket(ctx, "race-bkt")
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+}

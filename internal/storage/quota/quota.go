@@ -28,6 +28,7 @@ type ReserveRequest struct {
 	BucketID      int64
 	StorageType   storage.StorageType
 	ContentLength int64 // >= 0 if known, < 0 if unknown/chunked
+	ExistingBytes int64 // logical size of existing object/part being replaced (>= 0)
 	IsNewObject   bool  // true for new key PutObject/CopyObject, false for overwrite / UploadPart
 }
 
@@ -79,19 +80,21 @@ func (m *Manager) InFlightBytes() (cas, buckets, mem int64) {
 
 // Reservation represents an active quota reservation that must be committed or released.
 type Reservation struct {
-	ctx             context.Context
-	manager         *Manager
-	bucketID        int64
-	storageType     storage.StorageType
-	knownLength     bool
-	declaredLength  int64
-	reservedBytes   int64
-	reservedObjects int64
-	consumedBytes   int64
-	snapshot        Snapshot
-	snapFn          func(context.Context) (Snapshot, error)
-	lastSnapSeq     uint64
-	released        bool
+	ctx                 context.Context
+	manager             *Manager
+	bucketID            int64
+	storageType         storage.StorageType
+	knownLength         bool
+	declaredLength      int64
+	existingBytes       int64
+	reservedBytes       int64
+	bucketReservedBytes int64
+	reservedObjects     int64
+	consumedBytes       int64
+	snapshot            Snapshot
+	snapFn              func(context.Context) (Snapshot, error)
+	lastSnapSeq         uint64
+	released            bool
 }
 
 // Reserve atomically reads committed usage via snapFn under Manager.mu, enforces disk free-space
@@ -116,6 +119,8 @@ func (m *Manager) Reserve(ctx context.Context, req ReserveRequest, snapFn func(c
 	}
 
 	knownBytes := max(req.ContentLength, 0)
+	existingBytes := max(req.ExistingBytes, 0)
+	netBucketBytes := max(knownBytes-existingBytes, 0)
 
 	// 1. Disk Free-Space Floor (persistent kinds cas & filetree when DiskMinFreeBytes > 0).
 	if m.cfg.DiskMinFreeBytes > 0 && req.StorageType != storage.StorageMemory {
@@ -124,7 +129,7 @@ func (m *Manager) Reserve(ctx context.Context, req ReserveRequest, snapFn func(c
 		}
 	}
 
-	// 2. Global Cap.
+	// 2. Global Cap (physical bytes coexist during staging before old payload is released).
 	if req.StorageType == storage.StorageMemory {
 		if m.cfg.MemoryMaxBytes > 0 && knownBytes > m.cfg.MemoryMaxBytes-snap.GlobalMemUsed-m.inFlightMemBytes {
 			return nil, storage.ErrQuotaExceeded
@@ -135,8 +140,8 @@ func (m *Manager) Reserve(ctx context.Context, req ReserveRequest, snapFn func(c
 		}
 	}
 
-	// 3. Per-Bucket max_bytes.
-	if snap.BucketMaxBytes > 0 && knownBytes > snap.BucketMaxBytes-snap.CommittedBytes-m.inFlightBucketBytes[req.BucketID] {
+	// 3. Per-Bucket max_bytes (logical net increase over replaced object/part).
+	if snap.BucketMaxBytes > 0 && netBucketBytes > snap.BucketMaxBytes-snap.CommittedBytes-m.inFlightBucketBytes[req.BucketID] {
 		return nil, storage.ErrQuotaExceeded
 	}
 
@@ -160,25 +165,27 @@ func (m *Manager) Reserve(ctx context.Context, req ReserveRequest, snapFn func(c
 	case storage.StorageFiletree:
 		m.inFlightBucketsBytes += knownBytes
 	}
-	if knownBytes > 0 {
-		m.inFlightBucketBytes[req.BucketID] += knownBytes
+	if netBucketBytes > 0 {
+		m.inFlightBucketBytes[req.BucketID] += netBucketBytes
 	}
 	if reservedObjects > 0 {
 		m.inFlightBucketObjects[req.BucketID] += reservedObjects
 	}
 
 	return &Reservation{
-		ctx:             ctx,
-		manager:         m,
-		bucketID:        req.BucketID,
-		storageType:     req.StorageType,
-		knownLength:     req.ContentLength >= 0,
-		declaredLength:  req.ContentLength,
-		reservedBytes:   knownBytes,
-		reservedObjects: reservedObjects,
-		snapshot:        snap,
-		snapFn:          snapFn,
-		lastSnapSeq:     m.commitSeq,
+		ctx:                 ctx,
+		manager:             m,
+		bucketID:            req.BucketID,
+		storageType:         req.StorageType,
+		knownLength:         req.ContentLength >= 0,
+		declaredLength:      req.ContentLength,
+		existingBytes:       existingBytes,
+		reservedBytes:       knownBytes,
+		bucketReservedBytes: netBucketBytes,
+		reservedObjects:     reservedObjects,
+		snapshot:            snap,
+		snapFn:              snapFn,
+		lastSnapSeq:         m.commitSeq,
 	}, nil
 }
 
@@ -243,7 +250,7 @@ func (m *Manager) WriteGateCommitWithInFlight(
 
 	otherInFlight := m.inFlightBucketBytes[bucketID]
 	if res != nil && !res.released && res.bucketID == bucketID {
-		otherInFlight -= res.reservedBytes
+		otherInFlight -= res.bucketReservedBytes
 		if otherInFlight < 0 {
 			otherInFlight = 0
 		}
@@ -366,7 +373,10 @@ func (r *Reservation) Consume(n int64) error {
 		}
 	}
 
-	if r.snapshot.BucketMaxBytes > 0 && n > r.snapshot.BucketMaxBytes-r.snapshot.CommittedBytes-m.inFlightBucketBytes[r.bucketID] {
+	newBucketNeeded := max(r.consumedBytes+n-r.existingBytes, 0)
+	bucketDelta := newBucketNeeded - r.bucketReservedBytes
+	if bucketDelta > 0 && r.snapshot.BucketMaxBytes > 0 &&
+		bucketDelta > r.snapshot.BucketMaxBytes-r.snapshot.CommittedBytes-m.inFlightBucketBytes[r.bucketID] {
 		return storage.ErrQuotaExceeded
 	}
 
@@ -378,7 +388,10 @@ func (r *Reservation) Consume(n int64) error {
 	case storage.StorageFiletree:
 		m.inFlightBucketsBytes += n
 	}
-	m.inFlightBucketBytes[r.bucketID] += n
+	if bucketDelta > 0 {
+		m.inFlightBucketBytes[r.bucketID] += bucketDelta
+		r.bucketReservedBytes += bucketDelta
+	}
 	r.reservedBytes += n
 	r.consumedBytes += n
 	return nil
@@ -430,8 +443,8 @@ func (r *Reservation) releaseLocked() {
 		m.inFlightBucketsBytes -= r.reservedBytes
 	}
 
-	if r.reservedBytes != 0 {
-		m.inFlightBucketBytes[r.bucketID] -= r.reservedBytes
+	if r.bucketReservedBytes != 0 {
+		m.inFlightBucketBytes[r.bucketID] -= r.bucketReservedBytes
 		if m.inFlightBucketBytes[r.bucketID] <= 0 {
 			delete(m.inFlightBucketBytes, r.bucketID)
 		}

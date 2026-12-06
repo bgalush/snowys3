@@ -248,10 +248,15 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 		return storage.Object{}, err
 	}
 
+	var existingBytes int64
+	if existingObj != nil {
+		existingBytes = existingObj.Size
+	}
 	res, err := b.quota.Reserve(ctx, quota.ReserveRequest{
 		BucketID:      bucket.ID,
 		StorageType:   storage.StorageCAS,
 		ContentLength: in.ContentLength,
+		ExistingBytes: existingBytes,
 		IsNewObject:   existingObj == nil,
 	}, b.quotaSnapshotFn(bucket.ID))
 	if err != nil {
@@ -1054,14 +1059,22 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 	if err != nil {
 		return storage.MultipartPart{}, err
 	}
-	if _, err := selectMultipartUploadRequired(ctx, bucket.ID, in.Key, in.UploadID, bucket.Name); err != nil {
+	upload, err := selectMultipartUploadRequired(ctx, bucket.ID, in.Key, in.UploadID, bucket.Name)
+	if err != nil {
 		return storage.MultipartPart{}, err
+	}
+	var existingPartBytes int64
+	if existingPart, pErr := selectMultipartPartOptional(ctx, upload.ID, in.PartNumber); pErr != nil {
+		return storage.MultipartPart{}, pErr
+	} else if existingPart != nil {
+		existingPartBytes = existingPart.Size
 	}
 
 	res, err := b.quota.Reserve(ctx, quota.ReserveRequest{
 		BucketID:      bucket.ID,
 		StorageType:   storage.StorageCAS,
 		ContentLength: in.ContentLength,
+		ExistingBytes: existingPartBytes,
 		IsNewObject:   false,
 	}, b.quotaSnapshotFn(bucket.ID))
 	if err != nil {
@@ -1217,7 +1230,9 @@ func (b *Backend) commitUploadPartUnderDigestLock(
 }
 
 // UploadPartCopy performs zero-copy segment slicing from a `cas` source object into a `cas`
-// multipart upload part without reading blob payload bytes.
+// multipart upload part without copying payload bytes on disk. When slicing a range or
+// copying from a multipart source, the exact payload MD5 ETag is computed outside the SQLite
+// write transaction via lock-free OpenRange reads.
 func (b *Backend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyInput) (storage.MultipartPart, error) {
 	if err := validateCASKey(in.SourceKey); err != nil {
 		return storage.MultipartPart{}, err
@@ -1240,206 +1255,262 @@ func (b *Backend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyI
 		oldBlobs []blobRef
 	}
 
-	dstBucketInit, err := selectCASBucketByName(ctx, in.DestBucket)
-	if err != nil {
-		return storage.MultipartPart{}, err
-	}
+	const maxCopyAttempts = 3
+	errCopySourceChanged := errors.New("copy source object changed concurrently")
 
 	var res copyPartResult
-	err = b.quota.WriteGateCommitWithInFlight(ctx, b.gate, nil, dstBucketInit.ID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
-		srcBucket, err := selectCASBucketByName(txCtx, in.SourceBucket)
+	for attempt := range maxCopyAttempts {
+		srcBucketInit, err := selectCASBucketByName(ctx, in.SourceBucket)
 		if err != nil {
-			return err
+			return storage.MultipartPart{}, err
 		}
-		dstBucket, err := selectCASBucketByName(txCtx, in.DestBucket)
+		dstBucketInit, err := selectCASBucketByName(ctx, in.DestBucket)
 		if err != nil {
-			return err
+			return storage.MultipartPart{}, err
+		}
+		if _, err := selectMultipartUploadRequired(ctx, dstBucketInit.ID, in.DestKey, in.UploadID, dstBucketInit.Name); err != nil {
+			return storage.MultipartPart{}, err
 		}
 
-		upload, err := selectMultipartUploadRequired(txCtx, dstBucket.ID, in.DestKey, in.UploadID, dstBucket.Name)
+		snapSrcObj, err := selectLatestObjectRequired(ctx, srcBucketInit.ID, in.SourceKey)
 		if err != nil {
-			return err
+			return storage.MultipartPart{}, err
+		}
+		if snapSrcObj.CorruptedAt != nil {
+			return storage.MultipartPart{}, fmt.Errorf("%w: source object %q is flagged corrupted", storage.ErrCorruptedObject, in.SourceKey)
+		}
+		if err := storage.EvaluatePreconditions(&snapSrcObj, in.SourcePreconditions, true); err != nil {
+			return storage.MultipartPart{}, err
 		}
 
-		srcObj, err := selectLatestObjectRequired(txCtx, srcBucket.ID, in.SourceKey)
-		if err != nil {
-			return err
-		}
-		if srcObj.CorruptedAt != nil {
-			return fmt.Errorf("%w: source object %q is flagged corrupted", storage.ErrCorruptedObject, in.SourceKey)
-		}
-		if err := storage.EvaluatePreconditions(&srcObj, in.SourcePreconditions, true); err != nil {
-			return err
-		}
-
-		var rangeStart, rangeLen int64
+		var snapRangeStart, snapRangeLen int64
 		if in.CopySourceRange != nil {
-			resolved, err := in.CopySourceRange.Resolve(srcObj.Size)
+			resolved, err := in.CopySourceRange.Resolve(snapSrcObj.Size)
 			if err != nil {
-				return err
+				return storage.MultipartPart{}, err
 			}
-			rangeStart = resolved.Start
-			rangeLen = resolved.Length
+			snapRangeStart = resolved.Start
+			snapRangeLen = resolved.Length
 		} else {
-			rangeStart = 0
-			rangeLen = srcObj.Size
+			snapRangeStart = 0
+			snapRangeLen = snapSrcObj.Size
 		}
 
-		srcSegs, err := selectObjectSegmentsWithBlobs(txCtx, srcObj.ID)
-		if err != nil {
-			return err
-		}
-
-		type slicedPartSeg struct {
-			blobID     int64
-			blobOffset int64
-			size       int64
-		}
-
-		var newSegs []slicedPartSeg
-		if rangeLen == 0 {
-			var emptyBlobID int64
-			if len(srcSegs) > 0 {
-				if srcSegs[0].Blob.CorruptedAt != nil {
-					return fmt.Errorf("%w: source blob %s is flagged corrupted", storage.ErrCorruptedObject, srcSegs[0].Blob.SHA256)
-				}
-				emptyBlobID = srcSegs[0].BlobID
-			} else {
-				return fmt.Errorf("%w: source object %q has no segments", storage.ErrCorruptedObject, in.SourceKey)
+		var computedPartETag string
+		switch {
+		case snapRangeLen == 0:
+			computedPartETag = storage.EmptyMD5
+		case !strings.Contains(snapSrcObj.ETag, "-") && in.CopySourceRange == nil:
+			computedPartETag = storage.NormalizeETag(snapSrcObj.ETag)
+		default:
+			snapSegs, err := selectObjectSegmentsWithBlobs(ctx, snapSrcObj.ID)
+			if err != nil {
+				return storage.MultipartPart{}, err
 			}
-			newSegs = []slicedPartSeg{{
-				blobID:     emptyBlobID,
-				blobOffset: 0,
-				size:       0,
-			}}
-		} else {
-			slices := sliceSegmentsForRange(srcSegs, rangeStart, rangeLen)
-			newSegs = make([]slicedPartSeg, 0, len(slices))
+			slices := sliceSegmentsForRange(snapSegs, snapRangeStart, snapRangeLen)
 			for _, sl := range slices {
 				if sl.blob.CorruptedAt != nil {
-					return fmt.Errorf("%w: source blob %s is flagged corrupted", storage.ErrCorruptedObject, sl.blob.SHA256)
+					return storage.MultipartPart{}, fmt.Errorf("%w: source blob %s is flagged corrupted", storage.ErrCorruptedObject, sl.blob.SHA256)
 				}
-				newSegs = append(newSegs, slicedPartSeg{
-					blobID:     sl.blob.ID,
-					blobOffset: sl.blobOffset,
-					size:       sl.length,
+			}
+			partMD5, err := b.computeSegmentSlicesMD5(ctx, slices)
+			if err != nil {
+				if attempt+1 < maxCopyAttempts && errors.Is(err, storage.ErrCorruptedObject) {
+					curObj, checkErr := selectLatestObjectOptional(ctx, srcBucketInit.ID, in.SourceKey)
+					if checkErr == nil && (curObj == nil || curObj.ID != snapSrcObj.ID) {
+						continue
+					}
+				}
+				return storage.MultipartPart{}, err
+			}
+			computedPartETag = partMD5
+		}
+
+		commitErr := b.quota.WriteGateCommitWithInFlight(ctx, b.gate, nil, dstBucketInit.ID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
+			srcBucket, err := selectCASBucketByName(txCtx, in.SourceBucket)
+			if err != nil {
+				return err
+			}
+			dstBucket, err := selectCASBucketByName(txCtx, in.DestBucket)
+			if err != nil {
+				return err
+			}
+
+			upload, err := selectMultipartUploadRequired(txCtx, dstBucket.ID, in.DestKey, in.UploadID, dstBucket.Name)
+			if err != nil {
+				return err
+			}
+
+			srcObj, err := selectLatestObjectRequired(txCtx, srcBucket.ID, in.SourceKey)
+			if err != nil {
+				return err
+			}
+			if srcObj.ID != snapSrcObj.ID || srcObj.ETag != snapSrcObj.ETag || srcObj.Size != snapSrcObj.Size {
+				return errCopySourceChanged
+			}
+			if srcObj.CorruptedAt != nil {
+				return fmt.Errorf("%w: source object %q is flagged corrupted", storage.ErrCorruptedObject, in.SourceKey)
+			}
+			if err := storage.EvaluatePreconditions(&srcObj, in.SourcePreconditions, true); err != nil {
+				return err
+			}
+
+			rangeStart := snapRangeStart
+			rangeLen := snapRangeLen
+
+			srcSegs, err := selectObjectSegmentsWithBlobs(txCtx, srcObj.ID)
+			if err != nil {
+				return err
+			}
+
+			type slicedPartSeg struct {
+				blobID     int64
+				blobOffset int64
+				size       int64
+			}
+
+			var newSegs []slicedPartSeg
+			if rangeLen == 0 {
+				var emptyBlobID int64
+				if len(srcSegs) > 0 {
+					if srcSegs[0].Blob.CorruptedAt != nil {
+						return fmt.Errorf("%w: source blob %s is flagged corrupted", storage.ErrCorruptedObject, srcSegs[0].Blob.SHA256)
+					}
+					emptyBlobID = srcSegs[0].BlobID
+				} else {
+					return fmt.Errorf("%w: source object %q has no segments", storage.ErrCorruptedObject, in.SourceKey)
+				}
+				newSegs = []slicedPartSeg{{
+					blobID:     emptyBlobID,
+					blobOffset: 0,
+					size:       0,
+				}}
+			} else {
+				slices := sliceSegmentsForRange(srcSegs, rangeStart, rangeLen)
+				newSegs = make([]slicedPartSeg, 0, len(slices))
+				for _, sl := range slices {
+					if sl.blob.CorruptedAt != nil {
+						return fmt.Errorf("%w: source blob %s is flagged corrupted", storage.ErrCorruptedObject, sl.blob.SHA256)
+					}
+					newSegs = append(newSegs, slicedPartSeg{
+						blobID:     sl.blob.ID,
+						blobOffset: sl.blobOffset,
+						size:       sl.length,
+					})
+				}
+			}
+
+			keepIDs := make(map[int64]struct{}, len(newSegs))
+			for _, s := range newSegs {
+				keepIDs[s.blobID] = struct{}{}
+			}
+
+			existingPart, err := selectMultipartPartOptional(txCtx, upload.ID, in.PartNumber)
+			if err != nil {
+				return err
+			}
+			var oldPartSize int64
+			var oldBlobs []blobRef
+			if existingPart != nil {
+				oldPartSize = existingPart.Size
+				refs, err := selectPartBlobRefs(txCtx, existingPart.ID, existingPart.BlobID)
+				if err != nil {
+					return err
+				}
+				oldBlobs = filterBlobRefsExcludingIDs(refs, keepIDs)
+			}
+
+			if dstBucket.MaxBytes > 0 && dstBucket.LogicalBytes+otherInFlightBucketBytes-oldPartSize+rangeLen > dstBucket.MaxBytes {
+				return storage.ErrQuotaExceeded
+			}
+
+			partETag := computedPartETag
+
+			var partBlobID *int64
+			var partBlobOffset int64
+			if len(newSegs) == 1 {
+				id := newSegs[0].blobID
+				partBlobID = &id
+				partBlobOffset = newSegs[0].blobOffset
+			}
+
+			now := date.Now(txCtx).UTC()
+			var partID int64
+			if existingPart != nil {
+				if _, err := db.Exec(txCtx, `
+					UPDATE multipart_parts
+					SET size = ?, etag = ?, blob_id = ?, blob_offset = ?, updated_at = ?
+					WHERE id = ?
+				`, rangeLen, partETag, partBlobID, partBlobOffset, now, existingPart.ID); err != nil {
+					return err
+				}
+				if _, err := db.Exec(txCtx, "DELETE FROM multipart_part_segments WHERE multipart_part_id = ?", existingPart.ID); err != nil {
+					return err
+				}
+				partID = existingPart.ID
+			} else {
+				partID, err = db.Table("multipart_parts").InsertGetID(txCtx, db.Values{
+					"multipart_upload_id": upload.ID,
+					"part_number":         in.PartNumber,
+					"size":                rangeLen,
+					"etag":                partETag,
+					"blob_id":             partBlobID,
+					"blob_offset":         partBlobOffset,
+					"created_at":          now,
+					"updated_at":          now,
+				})
+				if err != nil {
+					return err
+				}
+			}
+
+			segRows := make([]db.Values, 0, len(newSegs))
+			for seq, s := range newSegs {
+				segRows = append(segRows, db.Values{
+					"multipart_part_id": partID,
+					"seq":               seq,
+					"blob_offset":       s.blobOffset,
+					"size":              s.size,
+					"blob_id":           s.blobID,
 				})
 			}
-		}
-
-		keepIDs := make(map[int64]struct{}, len(newSegs))
-		for _, s := range newSegs {
-			keepIDs[s.blobID] = struct{}{}
-		}
-
-		existingPart, err := selectMultipartPartOptional(txCtx, upload.ID, in.PartNumber)
-		if err != nil {
-			return err
-		}
-		var oldPartSize int64
-		var oldBlobs []blobRef
-		if existingPart != nil {
-			oldPartSize = existingPart.Size
-			refs, err := selectPartBlobRefs(txCtx, existingPart.ID, existingPart.BlobID)
-			if err != nil {
+			if err := insertMultipartPartSegmentsBatched(txCtx, segRows); err != nil {
 				return err
 			}
-			oldBlobs = filterBlobRefsExcludingIDs(refs, keepIDs)
-		}
 
-		if dstBucket.MaxBytes > 0 && dstBucket.LogicalBytes+otherInFlightBucketBytes-oldPartSize+rangeLen > dstBucket.MaxBytes {
-			return storage.ErrQuotaExceeded
-		}
-
-		var partETag string
-		if !strings.Contains(srcObj.ETag, "-") && in.CopySourceRange == nil {
-			partETag = storage.NormalizeETag(srcObj.ETag)
-		} else {
-			h := md5.New() // #nosec G401 -- deterministic S3 copy-part ETag digest
-			_, _ = fmt.Fprintf(h, "%d:%s:%d:%d", srcBucket.ID, srcObj.ETag, rangeStart, rangeLen)
-			for _, s := range newSegs {
-				_, _ = fmt.Fprintf(h, ";%d:%d:%d", s.blobID, s.blobOffset, s.size)
-			}
-			partETag = hex.EncodeToString(h.Sum(nil))
-		}
-
-		var partBlobID *int64
-		var partBlobOffset int64
-		if len(newSegs) == 1 {
-			id := newSegs[0].blobID
-			partBlobID = &id
-			partBlobOffset = newSegs[0].blobOffset
-		}
-
-		now := date.Now(txCtx).UTC()
-		var partID int64
-		if existingPart != nil {
+			deltaBytes := rangeLen - oldPartSize
 			if _, err := db.Exec(txCtx, `
-				UPDATE multipart_parts
-				SET size = ?, etag = ?, blob_id = ?, blob_offset = ?, updated_at = ?
+				UPDATE multipart_uploads
+				SET staged_bytes = staged_bytes + ?, updated_at = ?
 				WHERE id = ?
-			`, rangeLen, partETag, partBlobID, partBlobOffset, now, existingPart.ID); err != nil {
+			`, deltaBytes, now, upload.ID); err != nil {
 				return err
 			}
-			if _, err := db.Exec(txCtx, "DELETE FROM multipart_part_segments WHERE multipart_part_id = ?", existingPart.ID); err != nil {
+			if _, err := db.Exec(txCtx, `
+				UPDATE buckets
+				SET logical_bytes = logical_bytes + ?, updated_at = ?
+				WHERE id = ?
+			`, deltaBytes, now, dstBucket.ID); err != nil {
 				return err
 			}
-			partID = existingPart.ID
-		} else {
-			partID, err = db.Table("multipart_parts").InsertGetID(txCtx, db.Values{
-				"multipart_upload_id": upload.ID,
-				"part_number":         in.PartNumber,
-				"size":                rangeLen,
-				"etag":                partETag,
-				"blob_id":             partBlobID,
-				"blob_offset":         partBlobOffset,
-				"created_at":          now,
-				"updated_at":          now,
-			})
+
+			outPart, err := selectMultipartPartByID(txCtx, partID)
 			if err != nil {
 				return err
 			}
+			res = copyPartResult{part: outPart, oldBlobs: oldBlobs}
+			return nil
+		})
+		if errors.Is(commitErr, errCopySourceChanged) {
+			if attempt+1 < maxCopyAttempts {
+				continue
+			}
+			return storage.MultipartPart{}, storage.ErrConflict
 		}
-
-		segRows := make([]db.Values, 0, len(newSegs))
-		for seq, s := range newSegs {
-			segRows = append(segRows, db.Values{
-				"multipart_part_id": partID,
-				"seq":               seq,
-				"blob_offset":       s.blobOffset,
-				"size":              s.size,
-				"blob_id":           s.blobID,
-			})
+		if commitErr != nil {
+			return storage.MultipartPart{}, commitErr
 		}
-		if err := insertMultipartPartSegmentsBatched(txCtx, segRows); err != nil {
-			return err
-		}
-
-		deltaBytes := rangeLen - oldPartSize
-		if _, err := db.Exec(txCtx, `
-			UPDATE multipart_uploads
-			SET staged_bytes = staged_bytes + ?, updated_at = ?
-			WHERE id = ?
-		`, deltaBytes, now, upload.ID); err != nil {
-			return err
-		}
-		if _, err := db.Exec(txCtx, `
-			UPDATE buckets
-			SET logical_bytes = logical_bytes + ?, updated_at = ?
-			WHERE id = ?
-		`, deltaBytes, now, dstBucket.ID); err != nil {
-			return err
-		}
-
-		outPart, err := selectMultipartPartByID(txCtx, partID)
-		if err != nil {
-			return err
-		}
-		res = copyPartResult{part: outPart, oldBlobs: oldBlobs}
-		return nil
-	})
-	if err != nil {
-		return storage.MultipartPart{}, err
+		break
 	}
 
 	if len(res.oldBlobs) > 0 {
@@ -1448,6 +1519,28 @@ func (b *Backend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyI
 		}
 	}
 	return res.part, nil
+}
+
+func (b *Backend) computeSegmentSlicesMD5(ctx context.Context, slices []segmentSlice) (string, error) {
+	h := md5.New() // #nosec G401 -- S3 UploadPartCopy ETag requires MD5 of copied payload
+	for _, sl := range slices {
+		if sl.length == 0 {
+			continue
+		}
+		rc, err := b.OpenRange(ctx, sl.blob, sl.blobOffset, sl.length)
+		if err != nil {
+			return "", err
+		}
+		_, copyErr := io.Copy(h, rc)
+		closeErr := rc.Close()
+		if copyErr != nil {
+			return "", copyErr
+		}
+		if closeErr != nil {
+			return "", closeErr
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // CompleteMultipartUpload validates part ordering/ETags/sizes, flattens part segments into

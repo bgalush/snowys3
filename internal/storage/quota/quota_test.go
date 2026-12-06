@@ -534,3 +534,78 @@ func TestDiskMaxBytesMemoryMaxBytesAndReleaseIdempotency(t *testing.T) {
 		t.Fatalf("InFlightBytes = (%d, %d, %d), want (100, 0, 0)", c, b, m)
 	}
 }
+
+func TestOverwriteAtBucketByteCeiling(t *testing.T) {
+	ctx := context.Background()
+	mgr := quota.NewManager(quota.Config{
+		MemoryMaxBytes: 300,
+	})
+
+	snapAtCeiling := func(context.Context) (quota.Snapshot, error) {
+		return quota.Snapshot{
+			BucketMaxBytes: 100,
+			CommittedBytes: 100,
+			GlobalMemUsed:  100,
+		}, nil
+	}
+
+	// Known-length same-size overwrite (100 -> 100) in a full 100-byte bucket must be allowed.
+	resSame, err := mgr.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      1,
+		StorageType:   storage.StorageMemory,
+		ContentLength: 100,
+		ExistingBytes: 100,
+		IsNewObject:   false,
+	}, snapAtCeiling)
+	if err != nil {
+		t.Fatalf("Reserve same-size overwrite at ceiling err = %v, want nil", err)
+	}
+	// Physical memory still tracks the incoming 100 bytes while staging.
+	if _, _, mem := mgr.InFlightBytes(); mem != 100 {
+		t.Fatalf("inFlightMemBytes = %d, want 100", mem)
+	}
+	resSame.Release()
+
+	// Known-length smaller overwrite (100 -> 50) in a full 100-byte bucket must be allowed.
+	resSmaller, err := mgr.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      1,
+		StorageType:   storage.StorageMemory,
+		ContentLength: 50,
+		ExistingBytes: 100,
+		IsNewObject:   false,
+	}, snapAtCeiling)
+	if err != nil {
+		t.Fatalf("Reserve smaller overwrite at ceiling err = %v, want nil", err)
+	}
+	resSmaller.Release()
+
+	// Known-length larger overwrite (100 -> 101) in a full 100-byte bucket must fail immediately.
+	if _, err := mgr.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      1,
+		StorageType:   storage.StorageMemory,
+		ContentLength: 101,
+		ExistingBytes: 100,
+		IsNewObject:   false,
+	}, snapAtCeiling); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("Reserve larger overwrite at ceiling err = %v, want ErrQuotaExceeded", err)
+	}
+
+	// Unknown-length overwrite (100 -> 100) succeeds, but streaming 101 bytes aborts with ErrQuotaExceeded.
+	resChunked, err := mgr.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      1,
+		StorageType:   storage.StorageMemory,
+		ContentLength: -1,
+		ExistingBytes: 100,
+		IsNewObject:   false,
+	}, snapAtCeiling)
+	if err != nil {
+		t.Fatalf("Reserve chunked overwrite err = %v", err)
+	}
+	defer resChunked.Release()
+	if err := resChunked.Consume(100); err != nil {
+		t.Fatalf("Consume 100 on chunked overwrite err = %v, want nil", err)
+	}
+	if err := resChunked.Consume(1); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("Consume 101st byte on chunked overwrite err = %v, want ErrQuotaExceeded", err)
+	}
+}

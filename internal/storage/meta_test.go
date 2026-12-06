@@ -231,8 +231,8 @@ func TestEvaluatePreconditions(t *testing.T) {
 		t.Fatalf("nil obj time preconditions err = %v, want nil", err)
 	}
 
-	// If-Match matching variants.
-	for _, hdr := range []string{"*", `"abc123"`, `W/"abc123"`, `"other", "abc123"`} {
+	// If-Match strong matching variants (weak validators are rejected below per RFC 9110).
+	for _, hdr := range []string{"*", `"abc123"`, `"other", "abc123"`} {
 		if err := storage.EvaluatePreconditions(obj, storage.Preconditions{IfMatch: hdr}, false); err != nil {
 			t.Errorf("IfMatch=%q err = %v, want nil", hdr, err)
 		}
@@ -297,5 +297,30 @@ func TestEvaluatePreconditions(t *testing.T) {
 		IfModifiedSince: &earlier,
 	}, false); !errors.Is(err, storage.ErrNotModified) {
 		t.Fatalf("IfNoneMatch matching should override IfModifiedSince, got err = %v", err)
+	}
+
+	// RFC 9110 strong vs weak comparison:
+	// Weak validators (W/"...") MUST NOT satisfy If-Match, but MAY satisfy If-None-Match.
+	if err := storage.EvaluatePreconditions(obj, storage.Preconditions{IfMatch: `W/"abc123"`}, false); !errors.Is(err, storage.ErrPreconditionFailed) {
+		t.Fatalf("If-Match with weak validator err = %v, want ErrPreconditionFailed", err)
+	}
+	if err := storage.EvaluatePreconditions(obj, storage.Preconditions{IfMatch: `W/"abc123", "other"`}, true); !errors.Is(err, storage.ErrPreconditionFailed) {
+		t.Fatalf("If-Match list with only weak matching validator err = %v, want ErrPreconditionFailed", err)
+	}
+	if err := storage.EvaluatePreconditions(obj, storage.Preconditions{IfMatch: `W/"abc123", "abc123"`}, false); err != nil {
+		t.Fatalf("If-Match list containing strong matching validator err = %v, want nil", err)
+	}
+	if err := storage.EvaluatePreconditions(obj, storage.Preconditions{IfNoneMatch: `W/"abc123"`}, false); !errors.Is(err, storage.ErrNotModified) {
+		t.Fatalf("read If-None-Match with weak validator err = %v, want ErrNotModified", err)
+	}
+	if err := storage.EvaluatePreconditions(obj, storage.Preconditions{IfNoneMatch: `W/"abc123"`}, true); !errors.Is(err, storage.ErrPreconditionFailed) {
+		t.Fatalf("write If-None-Match with weak validator err = %v, want ErrPreconditionFailed", err)
+	}
+	weakObj := &storage.Object{ETag: `W/"abc123"`, UpdatedAt: obj.UpdatedAt}
+	if err := storage.EvaluatePreconditions(weakObj, storage.Preconditions{IfMatch: `"abc123"`}, false); !errors.Is(err, storage.ErrPreconditionFailed) {
+		t.Fatalf("If-Match against weak stored ETag err = %v, want ErrPreconditionFailed", err)
+	}
+	if err := storage.EvaluatePreconditions(weakObj, storage.Preconditions{IfMatch: `*`}, false); err != nil {
+		t.Fatalf("If-Match * against weak stored ETag err = %v, want nil", err)
 	}
 }

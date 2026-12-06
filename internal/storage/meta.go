@@ -96,7 +96,7 @@ func EvaluatePreconditions(obj *Object, cond Preconditions, isWrite bool) error 
 	}
 
 	if cond.IfMatch != "" {
-		if obj == nil || !etagMatches(cond.IfMatch, obj.ETag) {
+		if obj == nil || !etagMatchesStrong(cond.IfMatch, obj.ETag) {
 			return ErrPreconditionFailed
 		}
 	} else if cond.IfUnmodifiedSince != nil && obj != nil {
@@ -107,7 +107,7 @@ func EvaluatePreconditions(obj *Object, cond Preconditions, isWrite bool) error 
 	}
 
 	if cond.IfNoneMatch != "" {
-		if obj != nil && etagMatches(cond.IfNoneMatch, obj.ETag) {
+		if obj != nil && etagMatchesWeak(cond.IfNoneMatch, obj.ETag) {
 			if isWrite {
 				return ErrPreconditionFailed
 			}
@@ -126,7 +126,35 @@ func EvaluatePreconditions(obj *Object, cond Preconditions, isWrite bool) error 
 	return nil
 }
 
-func etagMatches(headerVal, objETag string) bool {
+func isWeakETag(raw string) bool {
+	return strings.HasPrefix(strings.TrimSpace(raw), "W/")
+}
+
+// etagMatchesStrong implements RFC 9110 Section 8.8.3.2 strong comparison for If-Match:
+// weak validators (W/"...") never match, while "*" matches any existing representation.
+func etagMatchesStrong(headerVal, objETag string) bool {
+	objWeak := isWeakETag(objETag)
+	objNorm := NormalizeETag(objETag)
+	for part := range strings.SplitSeq(headerVal, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if p == "*" {
+			return true
+		}
+		if objWeak || isWeakETag(p) {
+			continue
+		}
+		if objNorm != "" && NormalizeETag(p) == objNorm {
+			return true
+		}
+	}
+	return false
+}
+
+// etagMatchesWeak implements RFC 9110 Section 8.8.3.2 weak comparison for If-None-Match.
+func etagMatchesWeak(headerVal, objETag string) bool {
 	objNorm := NormalizeETag(objETag)
 	for part := range strings.SplitSeq(headerVal, ",") {
 		p := strings.TrimSpace(part)
