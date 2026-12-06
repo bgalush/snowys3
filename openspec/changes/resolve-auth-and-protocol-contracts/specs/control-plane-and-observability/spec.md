@@ -38,8 +38,12 @@ Effective external base URL and client IP resolution MUST follow across `/snowy*
 ## ADDED Requirements
 
 ### Requirement: Control-Plane REST Resource Endpoints and Error Envelope
-`/snowy/api/v1/*` SHALL expose documented OpenAPI 3.1 endpoints for `bootstrap`, `login`, `logout`, `whoami`, `status`, `auth/tokens`, `users`, `keys`, `buckets` (including `scan` and `grants`), and `backups`, using the uniform JSON error envelope (`{"message": "...", "errors": {...}}`) and validating bidirectional route-to-spec parity.
+`/snowy/api/v1/*` SHALL expose documented OpenAPI 3.1 endpoints for `bootstrap`, `login`, `logout`, `whoami`, `status`, `auth/tokens`, `users`, `keys`, `buckets` (including `scan`, `grants`, and `DELETE ?force=true`), and `backups`, using the uniform JSON error envelope (`{"message": "...", "errors": {...}}`) and validating bidirectional route-to-spec parity.
 
 #### Scenario: Bidirectional OpenAPI coverage matches all registered Control-Plane routes
 - **WHEN** automated feature tests compare registered `/snowy/api/v1/*` routes against `/snowy/api/v1/openapi.json`
 - **THEN** every registered route and HTTP method has a matching OpenAPI operation and schema with zero phantom paths
+
+#### Scenario: Force-deleting a non-empty bucket via Control Plane
+- **WHEN** an `admin` or bucket owner sends `DELETE /snowy/api/v1/buckets/{bucket}?force=true` on a bucket containing objects and active multipart uploads
+- **THEN** the server aborts active multipart uploads, deletes all objects, removes the bucket returning `204 No Content`, and prunes bucket Prometheus metrics (while non-force `DELETE` continues returning `409 Conflict`)

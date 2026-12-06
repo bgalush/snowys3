@@ -192,11 +192,45 @@ func Update(r *web.Request) *web.Response {
 	return web.JSON(bucket)
 }
 
-// Destroy handles DELETE /snowy/api/v1/buckets/{bucket}.
+// Destroy handles DELETE /snowy/api/v1/buckets/{bucket} (with optional ?force=true).
 func Destroy(r *web.Request) *web.Response {
-	if err := actions.DeleteBucket(r, r.PathValue("bucket")); err != nil {
+	force, err := parseDestroyForceParam(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	if err := actions.DeleteBucketWithOptions(r, r.PathValue("bucket"), actions.DeleteBucketOptions{
+		Force: force,
+	}); err != nil {
 		return web.Fail(err)
 	}
 
 	return web.NoContent()
+}
+
+func parseDestroyForceParam(r *web.Request) (bool, error) {
+	vals, ok := r.URL.Query()["force"]
+	if !ok {
+		return false, nil
+	}
+	if len(vals) != 1 {
+		return false, invalidForceQueryError()
+	}
+	switch vals[0] {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, invalidForceQueryError()
+	}
+}
+
+func invalidForceQueryError() error {
+	return &web.InputError{
+		Fields: validation.Errors{{
+			Field:    "force",
+			Messages: []string{"The force query parameter must be true or false."},
+		}},
+	}
 }

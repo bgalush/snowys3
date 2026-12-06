@@ -3,12 +3,12 @@
 ## 1. CLI Entrypoint, Config Catalog & Shell Completion
 
 - [x] 1.1 Refactor `cmd/snowy/main.go` into `internal/cli` with `Execute(args, in, out, errOut) int`, implement full `SNOWY_SERVER_*` / `*_FILE` / `SNOWY_SERVER_DEV` config parsing and split-volume flags for `serve` and `restore`, and implement `snowy completion bash|zsh|fish`; verify unit precedence tests, `packaging/generate-completions.sh`, and initial `tests/cli/` `testscript` harness pass.
-- [ ] 1.2 Implement `profiles.yaml` (`0700`/`0600`), `SNOWY_SESSION_TOKEN`/`AWS_SESSION_TOKEN`, `--ca-cert`/`--insecure`, deterministic `table` + `snake_case` `-o json|yaml` formatters, and confirmation prompts (`-y` vs `--force`); verify with `tests/cli/` `.txtar` scripts isolating `HOME` and `XDG_CONFIG_HOME`.
+- [x] 1.2 Implement `profiles.yaml` (`0700`/`0600`), `SNOWY_SESSION_TOKEN`/`AWS_SESSION_TOKEN`, `--ca-cert`/`--insecure`, deterministic `table` + `snake_case` `-o json|yaml` formatters, and confirmation prompts (`-y` vs `--force`); verify with `tests/cli/` `.txtar` scripts isolating `HOME` and `XDG_CONFIG_HOME`.
 
 ## 2. Control-Plane CLI, `snowy s3` & Offline `restore`
 
-- [ ] 2.1 Implement remote Control-Plane client commands (`init`, `login`, `logout`, `whoami`, `status`, `user`, `bucket` + `scan`/`grant`/`ungrant`/`grants`, `key`, `token`, `backup`, `profile`) and offline `snowy restore` split-dir command; verify with `tests/cli/` `.txtar` tests against an in-process test server.
-- [ ] 2.2 Implement `snowy s3` (`ls`, `cp` including `-` streaming, `mv` via `RenameObject`, `stat`, `rm`, `presign`, dynamic tab completion) with `~/.aws/*` and IMDS disabled; verify with unit error-formatting tests and `tests/cli/` `.txtar` scripts.
+- [x] 2.1 Implement remote Control-Plane client commands (`init`, `login`, `logout`, `whoami`, `status`, `user`, `bucket` + `scan`/`grant`/`ungrant`/`grants`, `key`, `token`, `backup`, `profile`) and offline `snowy restore` split-dir command; verify with `tests/cli/` `.txtar` tests against an in-process test server.
+- [x] 2.2 Implement `snowy s3` (`ls`, `cp` including `-` streaming, `mv` via `RenameObject`, `stat`, `rm`, `presign`, dynamic tab completion) with `~/.aws/*` and IMDS disabled; verify with unit error-formatting tests and `tests/cli/` `.txtar` scripts.
 
 ## 3. Fuzz Targets & Public S3 Conformance CI Gates
 

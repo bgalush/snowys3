@@ -17,4 +17,4 @@
 
 ## 4. Control-Plane OpenAPI Lockstep & Metrics
 
-- [ ] 4.1 Complete all `/snowy/api/v1/*` endpoints, update `internal/openapi/openapi.json` schemas, and implement `/snowy/metrics` (`401`/`403` for `member`, `200` for `auditor`/`admin`, `--metrics-public`, bounded labels, deleted-bucket cleanup); verify bidirectional OpenAPI coverage and metrics RBAC in `tests/feature/`.
+- [x] 4.1 Complete all `/snowy/api/v1/*` endpoints, update `internal/openapi/openapi.json` schemas, and implement `/snowy/metrics` (`401`/`403` for `member`, `200` for `auditor`/`admin`, `--metrics-public`, bounded labels, deleted-bucket cleanup); verify bidirectional OpenAPI coverage and metrics RBAC in `tests/feature/`.

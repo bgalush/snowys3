@@ -1301,7 +1301,7 @@
       },
       "delete": {
         "operationId": "deleteBucket",
-        "summary": "Delete an empty storage bucket",
+        "summary": "Delete a storage bucket (optionally force-deleting objects and active multipart uploads)",
         "security": [
           { "bearerAuth": [] }
         ],
@@ -1312,6 +1312,13 @@
             "required": true,
             "description": "Bucket name",
             "schema": { "type": "string" }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "description": "When true, aborts active multipart uploads and deletes all objects before deleting the bucket",
+            "schema": { "type": "boolean", "default": false }
           }
         ],
         "responses": {
@@ -1344,6 +1351,14 @@
           },
           "409": {
             "description": "Bucket is not empty",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (invalid force query parameter)",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ErrorResponse" }

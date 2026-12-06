@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -55,7 +54,9 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 		newServeCmd(),
 		newRestoreCmd(),
 		newCompletionCmd(),
+		newS3Cmd(),
 	)
+	root.AddCommand(newClientCommands()...)
 	return root
 }
 
@@ -177,8 +178,9 @@ func newRestoreCmd() *cobra.Command {
 				return fmt.Errorf("snapshot path %s is a directory", cfg.SnapshotFile)
 			}
 
-			if !cfg.Yes {
-				return errors.New("restore requires confirmation; pass -y/--yes in non-interactive mode")
+			prompt := fmt.Sprintf("Restore database %s from snapshot %s?", cfg.Dirs.DBPath(), cfg.SnapshotFile)
+			if err := ConfirmDestructive(cmd, cfg.Yes, prompt); err != nil {
+				return err
 			}
 
 			if err := cfg.Dirs.EnsureDBDir(); err != nil {

@@ -221,16 +221,33 @@ func TestServeConfigValidationFailures(t *testing.T) {
 
 func TestHostCommandsDoNotAdvertiseClientFlags(t *testing.T) {
 	root := cli.NewRootCmd(strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+
+	forbidden := []string{"addr", "token", "profile", "ca-cert", "insecure", "output"}
+	for _, flagName := range forbidden {
+		if f := root.PersistentFlags().Lookup(flagName); f != nil {
+			t.Errorf("root command must not bind client persistent flag --%s", flagName)
+		}
+	}
+
 	for _, cmdName := range []string{"serve", "restore"} {
 		cmd := findSubcommand(t, root, cmdName)
-		for _, forbidden := range []string{"addr", "token", "profile"} {
-			if f := cmd.Flags().Lookup(forbidden); f != nil {
-				t.Errorf("host command %q must not advertise client flag --%s", cmdName, forbidden)
+		for _, flagName := range forbidden {
+			if f := cmd.Flags().Lookup(flagName); f != nil {
+				t.Errorf("host command %q must not advertise client flag --%s", cmdName, flagName)
 			}
-			if f := cmd.InheritedFlags().Lookup(forbidden); f != nil {
-				t.Errorf("host command %q must not inherit client flag --%s", cmdName, forbidden)
+			if f := cmd.InheritedFlags().Lookup(flagName); f != nil {
+				t.Errorf("host command %q must not inherit client flag --%s", cmdName, flagName)
 			}
 		}
+	}
+
+	// Verify full Control-Plane and S3 command tree is wired onto root.
+	for _, expected := range []string{
+		"version", "serve", "restore", "completion",
+		"init", "login", "logout", "whoami", "status",
+		"user", "bucket", "key", "token", "backup", "profile", "s3",
+	} {
+		_ = findSubcommand(t, root, expected)
 	}
 }
 

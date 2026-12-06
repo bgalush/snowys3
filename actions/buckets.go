@@ -245,9 +245,21 @@ func UpdateBucket(ctx context.Context, name string, in UpdateBucketInput) (Bucke
 	return bucketToView(updated, ownerName), nil
 }
 
+// DeleteBucketOptions configures optional destructive behavior for DeleteBucketWithOptions.
+type DeleteBucketOptions struct {
+	Force bool
+}
+
 // DeleteBucket deletes an empty bucket (returning 409 Conflict when non-empty)
 // and notifies any configured BucketMetricsPruner on success.
 func DeleteBucket(ctx context.Context, name string) error {
+	return DeleteBucketWithOptions(ctx, name, DeleteBucketOptions{})
+}
+
+// DeleteBucketWithOptions deletes a bucket. When opts.Force is true, all active
+// multipart uploads are aborted and all objects are deleted in cursor-paginated
+// batches via storage.Store before deleting the bucket and pruning metrics/watches.
+func DeleteBucketWithOptions(ctx context.Context, name string, opts DeleteBucketOptions) error {
 	if models.CurrentUser(ctx) == nil {
 		return auth.ErrUnauthenticated
 	}
@@ -264,11 +276,92 @@ func DeleteBucket(ctx context.Context, name string) error {
 		return err
 	}
 
+	if opts.Force {
+		if _, err := svc.Store.ReapExpiredMultipartUploads(ctx); err != nil {
+			return mapBucketStorageError(err)
+		}
+		if err := abortAllBucketMultipartUploads(ctx, svc.Store, bkt.Name); err != nil {
+			return mapBucketStorageError(err)
+		}
+		if err := deleteAllBucketObjects(ctx, svc.Store, bkt.Name); err != nil {
+			return mapBucketStorageError(err)
+		}
+	}
+
 	if err := svc.Store.DeleteBucket(ctx, bkt.Name); err != nil {
 		return mapBucketStorageError(err)
 	}
 	notifyBucketDeleted(svc, bkt.Name)
 	return nil
+}
+
+func abortAllBucketMultipartUploads(ctx context.Context, store *storage.Store, bucketName string) error {
+	maxUploads := 1000
+	var keyMarker, uploadIDMarker string
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := store.ListMultipartUploads(ctx, storage.ListMultipartUploadsInput{
+			Bucket:         bucketName,
+			KeyMarker:      keyMarker,
+			UploadIDMarker: uploadIDMarker,
+			MaxUploads:     &maxUploads,
+		})
+		if err != nil {
+			return err
+		}
+		for _, u := range page.Uploads {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := store.AbortMultipartUpload(ctx, storage.AbortMultipartUploadInput{
+				Bucket:   bucketName,
+				Key:      u.Key,
+				UploadID: u.UploadID,
+			}); err != nil && !errors.Is(err, storage.ErrNoSuchUpload) {
+				return err
+			}
+		}
+		if !page.IsTruncated || len(page.Uploads) == 0 {
+			return nil
+		}
+		keyMarker = page.NextKeyMarker
+		uploadIDMarker = page.NextUploadIDMarker
+	}
+}
+
+func deleteAllBucketObjects(ctx context.Context, store *storage.Store, bucketName string) error {
+	maxKeys := 1000
+	var token string
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := store.ListObjectsV2(ctx, storage.ListObjectsInput{
+			Bucket:            bucketName,
+			ContinuationToken: token,
+			MaxKeys:           &maxKeys,
+		})
+		if err != nil {
+			return err
+		}
+		for _, obj := range page.Contents {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := store.DeleteObject(ctx, storage.DeleteObjectInput{
+				Bucket: bucketName,
+				Key:    obj.Key,
+			}); err != nil && !errors.Is(err, storage.ErrNoSuchKey) {
+				return err
+			}
+		}
+		if !page.IsTruncated || len(page.Contents) == 0 {
+			return nil
+		}
+		token = page.NextContinuationToken
+	}
 }
 
 func filterVisibleBuckets(ctx context.Context, user *models.User, all []storage.Bucket) ([]storage.Bucket, error) {
