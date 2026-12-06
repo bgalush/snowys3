@@ -1,0 +1,4 @@
+go test fuzz v1
+[]byte("5\r\nhello\r\n0\r\nx-amz-checksum-crc32c:mnG7TA==\r\n\r\n")
+byte(2)
+int64(5)

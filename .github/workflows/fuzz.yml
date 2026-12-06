@@ -21,12 +21,32 @@ jobs:
           cache: true
 
       - name: Run fuzz targets
+        shell: bash
         run: |
-          packages=$(go list ./...)
-          for pkg in $packages; do
-            targets=$(go test -list='^Fuzz' "$pkg" | grep '^Fuzz' || true)
-            for target in $targets; do
-              echo "Fuzzing $pkg $target..."
+          set -euo pipefail
+          found=0
+          packages_out=$(go list ./...)
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
+            list_out=$(go test -list='^Fuzz' "$pkg")
+            targets_out=$(printf '%s\n' "$list_out" | grep '^Fuzz' || true)
+            while IFS= read -r target; do
+              [ -n "$target" ] || continue
+              found=$((found + 1))
+              echo "Fuzzing ${pkg} ${target}..."
               go test "$pkg" -run="^$" -fuzz="^${target}$" -fuzztime=30s
-            done
-          done
+            done <<< "$targets_out"
+          done <<< "$packages_out"
+          if [ "$found" -eq 0 ]; then
+            echo "Error: no Fuzz* targets discovered"
+            exit 1
+          fi
+          echo "Completed ${found} fuzz targets cleanly."
+
+      - name: Upload fuzz crasher artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashers-${{ github.run_id }}
+          path: "**/testdata/fuzz/**"
+          if-no-files-found: ignore

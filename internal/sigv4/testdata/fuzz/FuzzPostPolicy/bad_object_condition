@@ -1,0 +1,6 @@
+go test fuzz v1
+[]byte("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"..\"\r\n\r\n\r\n--b--\r\n")
+string("multipart/form-data; boundary=b")
+string("{\"expiration\":\"2026-12-06T13:00:00Z\",\"conditions\":[{\"a\":\"1\",\"b\":\"2\"}]}")
+string("..")
+string("//evil.example/redirect")

@@ -1,0 +1,8 @@
+go test fuzz v1
+string("src-bucket/a.bin")
+string("a.bin")
+string("data")
+string("bytes=0-1")
+string("X-Amz-Sdk-Checksum-Algorithm")
+string("SHA256")
+string("x-amz-checksum-sha256")

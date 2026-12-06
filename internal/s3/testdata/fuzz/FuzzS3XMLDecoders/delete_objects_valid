@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet><Object><Key>dir/a&amp;b.txt</Key></Object></Delete>")

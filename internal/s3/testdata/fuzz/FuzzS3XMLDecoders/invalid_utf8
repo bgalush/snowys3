@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("\xff\xfe<Delete><Object><Key>a</Key></Object></Delete>")
