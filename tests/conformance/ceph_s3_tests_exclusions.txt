@@ -1,0 +1,167 @@
+# SnowyS3 v0.1.0 Ceph s3-tests exclusion manifest.
+#
+# Upstream suite: https://github.com/ceph/s3-tests (s3tests/functional)
+# Pinned commit:  5b3987116eca0b4b8fa57d6b10f3db57bab196b6
+# Target server:  snowy serve --dev (tested across both cas and filetree backends)
+#
+# Format:
+# - One pytest `-k` token/pattern per line.
+# - Blank lines and `#` comments are ignored by tests/conformance/run_ceph_s3tests.sh.
+# - Every non-comment line is combined into `not (<p1> or <p2> or ...)` and passed to
+#   `python -m pytest s3tests/functional -m "not fails_on_aws" -k "<expr>"`.
+#
+# Ratchet rules:
+# - Do NOT add new exclusions to mask regressions in supported S3 operations
+#   (buckets, objects, ranges, preconditions, multipart, copy, delete-objects,
+#   listing v1/v2, CORS, presigned URLs, SigV4 POST, Content-MD5/SHA256).
+# - Remove exclusion patterns as SnowyS3 implements additional S3 subresources
+#   in future releases.
+
+# -----------------------------------------------------------------------------
+# 1. Object Versioning (PutBucketVersioning, ?versions, ?versionId=)
+# SnowyS3 v0.1.0 is unversioned: GetBucketVersioning returns empty XML and
+# PutBucketVersioning / ?versions return 501 NotImplemented.
+# -----------------------------------------------------------------------------
+versioning
+version_id
+list_versions
+delete_marker
+
+# -----------------------------------------------------------------------------
+# 2. Legacy Multi-Grantee ACLs & Canned Public/Grant ACLs
+# SnowyS3 enforces BucketOwnerEnforced (private canned ACL only); cross-account
+# ACL grants, public-read/write canned ACLs, and x-amz-grant-* headers are
+# rejected by design.
+# -----------------------------------------------------------------------------
+acl
+grant
+canned
+
+# -----------------------------------------------------------------------------
+# 3. Full IAM Bucket Policies, STS & IAM Management APIs
+# PutBucketPolicy in v0.1.0 strictly maps anonymous read-only policies
+# (AccessDownload / AccessPublic); Deny, Condition, NotPrincipal/NotAction,
+# user ARNs, write policies, key-prefix policies, IAM, and STS are out of scope.
+# -----------------------------------------------------------------------------
+bucket_policy
+test_iam
+test_sts
+web_identity
+assume_role
+policy_status
+public_access_block
+access_point
+iam_account
+account_
+
+# -----------------------------------------------------------------------------
+# 4. Object & Bucket Tagging (?tagging)
+# Not in the v0.1.0 closed subresource allowlist (returns 501 NotImplemented).
+# -----------------------------------------------------------------------------
+tagging
+tag_set
+bucket_tag
+object_tag
+
+# -----------------------------------------------------------------------------
+# 5. Lifecycle Rules (?lifecycle)
+# Not in the v0.1.0 closed subresource allowlist (returns 501 NotImplemented).
+# -----------------------------------------------------------------------------
+lifecycle
+lifecycle_expiration
+transition
+
+# -----------------------------------------------------------------------------
+# 6. Object Lock, Legal Hold & Retention (?object-lock, ?retention, ?legal-hold)
+# WORM retention / Object Lock is out of scope for v0.1.0 (501 NotImplemented).
+# -----------------------------------------------------------------------------
+object_lock
+legal_hold
+retention
+bypass_governance
+
+# -----------------------------------------------------------------------------
+# 7. Server-Side Encryption (SSE-S3, SSE-C, SSE-KMS, ?encryption)
+# Server-side encryption is out of scope for v0.1.0 (501 NotImplemented).
+# -----------------------------------------------------------------------------
+sse_
+ssec
+sse_c
+sse_kms
+sse_s3
+encryption
+kms
+customer_key
+
+# -----------------------------------------------------------------------------
+# 8. Static Website Hosting (?website)
+# Not in the v0.1.0 closed subresource allowlist (returns 501 NotImplemented).
+# -----------------------------------------------------------------------------
+website
+
+# -----------------------------------------------------------------------------
+# 9. Logging (?logging), Notifications (?notification) & Replication (?replication)
+# Not in the v0.1.0 closed subresource allowlist (returns 501 NotImplemented).
+# -----------------------------------------------------------------------------
+logging
+notification
+replication
+pubsub
+topic
+
+# -----------------------------------------------------------------------------
+# 10. Glacier/Restore, Storage Classes, Tiering & Analytics Subresources
+# Storage class transitions, Glacier restore, inventory, analytics, metrics,
+# accelerate, requestPayment, and Put/DeleteBucketOwnershipControls are out of
+# scope for v0.1.0 (501 NotImplemented).
+# -----------------------------------------------------------------------------
+restore
+glacier
+storage_class
+archive_zone
+tiering
+storage_tier
+inventory
+analytics
+metrics
+accelerate
+request_payment
+ownership
+intelligent_tiering
+
+# -----------------------------------------------------------------------------
+# 11. S3 Select, BitTorrent, Append, Object Attributes & Directory Buckets
+# Not in the v0.1.0 closed subresource allowlist (returns 501 NotImplemented).
+# -----------------------------------------------------------------------------
+s3select
+select_object
+torrent
+append
+object_attributes
+directory_bucket
+
+# -----------------------------------------------------------------------------
+# 12. Legacy SigV2 Authentication & Virtual-Hosted Subdomain DNS Tests
+# SnowyS3 requires AWS Signature Version 4 (no SigV2), and CI runs path-style
+# against 127.0.0.1 without wildcard DNS records.
+# -----------------------------------------------------------------------------
+sigv2
+s3v2
+subdomain
+virtual_host
+dns_name
+
+# -----------------------------------------------------------------------------
+# 13. Ceph RGW-Specific Extensions & Vendor-Only Tests
+# Tests targeting Ceph RADOS Gateway internals (Swift, tenants, Lua, multi-site,
+# resharding, RGW rate limits, deduplication).
+# -----------------------------------------------------------------------------
+rgw
+swift
+tenant
+test_lua
+lua_
+ratelimit
+multisite
+reshard
+dedup

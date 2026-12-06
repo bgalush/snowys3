@@ -3,30 +3,128 @@ title: Getting Started
 weight: 1
 ---
 
-## Quick Start
+SnowyS3 packages both the S3 server daemon (`snowy serve`) and the remote management & S3 client CLI (`snowy`) into a single static binary with zero external runtime dependencies.
 
-Start an ephemeral development server on `http://127.0.0.1:9000`:
+## Installation
+
+### Prebuilt Binaries & Packages
+
+Download the latest release archive or Linux package (`.deb` / `.rpm`) from [GitHub Releases](https://github.com/bgalush/snowys3/releases) for Linux, macOS, or Windows (`amd64` and `arm64`).
+
+Linux packages install:
+- `/usr/bin/snowy`
+- `/usr/lib/systemd/system/snowy.service`
+- `/etc/snowy/snowy.env`
+- Bash, Zsh, and Fish shell completions
+
+### Container Image (OCI / Docker)
+
+Multi-architecture (`linux/amd64`, `linux/arm64`) distroless images are published to GitHub Container Registry (`ghcr.io/bgalush/snowys3`):
+
+```sh
+# Persistent startup with a mounted data volume
+docker run --rm -p 9000:9000 -v snowy-data:/data ghcr.io/bgalush/snowys3:latest
+```
+
+To run the container in ephemeral `--dev` mode, clear the image's default `SNOWY_SERVER_DATA_DIR=/data` so SnowyS3 allocates a temporary directory:
+
+```sh
+docker run --rm -p 9000:9000 -e SNOWY_SERVER_DATA_DIR= \
+  ghcr.io/bgalush/snowys3:latest serve --dev
+```
+
+### Build from Source
+
+Requires Go 1.27+:
+
+```sh
+CGO_ENABLED=0 go build -o target/snowy ./cmd/snowy
+```
+
+## Quickstart (`--dev` Mode)
+
+Start an ephemeral local server on `http://127.0.0.1:9000`:
 
 ```sh
 snowy serve --dev
 ```
 
-- **Control Plane & Status:** `http://127.0.0.1:9000/snowy`
+In `--dev` mode:
+- A temporary data directory is created automatically and removed on exit (unless `--data-dir` / `SNOWY_SERVER_DATA_DIR` is explicitly set).
+- Default bucket type is `memory` (override with `--default-bucket-type cas` or `filetree`).
+- An ephemeral dev `admin` account is seeded and printed to `stderr` on startup.
+
+Endpoints served on the single HTTP port (`127.0.0.1:9000` by default):
+- **Status Landing Page:** `http://127.0.0.1:9000/snowy`
+- **Control-Plane REST API:** `http://127.0.0.1:9000/snowy/api/v1/*`
 - **OpenAPI 3.1 Spec:** `http://127.0.0.1:9000/snowy/api/v1/openapi.json`
 - **Health & Readiness Probes:** `/snowy/healthz` and `/snowy/readyz`
+- **Prometheus Metrics:** `/snowy/metrics` (Bearer-protected by default)
+- **S3 Data Plane:** `/` (path-style and optional virtual-hosted-style)
 
-## Container Image
+## First-Boot Production Setup
 
-Multi-architecture (`linux/amd64`, `linux/arm64`) distroless images are published to GitHub Container Registry.
+Outside `--dev` mode, SnowyS3 **never** creates a silent default password. On an empty database, choose one of two bootstrap paths:
 
-Persistent startup with a mounted data volume:
+### Option A: One-Time Setup Token (`snowy init`)
 
-```sh
-docker run --rm -p 9000:9000 -v snowy-data:/data ghcr.io/bgalush/snowys3:latest
-```
-
-Ephemeral development mode (clearing `SNOWY_SERVER_DATA_DIR` so `--dev` uses a temporary directory):
+Start the server:
 
 ```sh
-docker run --rm -p 9000:9000 -e SNOWY_SERVER_DATA_DIR= ghcr.io/bgalush/snowys3:latest serve --dev
+snowy serve --data-dir /var/lib/snowy
 ```
+
+SnowyS3 logs a single-use setup token to `stderr`. Redeem it once with `snowy init` to create the initial `human` `admin` account and save your session token to `~/.config/snowy/profiles.yaml`:
+
+```sh
+snowy init \
+  --addr http://127.0.0.1:9000 \
+  --setup-token <setup-token-from-stderr> \
+  --username admin
+```
+
+`snowy init` prompts for the admin password interactively (or accepts `--password` for automation), invalidates the setup token immediately, and sets the active CLI profile (`default` unless `--profile <name>` is passed).
+
+### Option B: Declarative First-Boot Environment Variables
+
+For headless/automated deployments (Docker, Kubernetes, systemd), supply both variables before first boot (file-based secrets via `*_FILE` are supported for the password):
+
+```sh
+export SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME=admin
+export SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE=/run/secrets/snowy_admin_pw
+snowy serve --data-dir /var/lib/snowy
+```
+
+Once at least one user exists in SQLite, both declarative bootstrap and `POST /snowy/api/v1/bootstrap` are permanently disabled (`409 Conflict`).
+
+## End-to-End Walkthrough
+
+After starting SnowyS3, authenticate, create a bucket, mint an S3 access key, and transfer objects:
+
+```sh
+# 1. Log in and store a Control-Plane Bearer token in profiles.yaml
+snowy login --addr http://127.0.0.1:9000 --username admin
+
+# 2. Verify identity and server status
+snowy whoami
+snowy status
+
+# 3. Create a CAS-backed bucket with a 10 GiB logical quota
+snowy bucket create artifacts --type cas --max-bytes 10GiB
+
+# 4. Create an S3 SigV4 key and save it into the active CLI profile
+snowy key create local-dev --save
+
+# 5. Upload, list, inspect, and download objects with snowy s3
+echo "hello snowy" | snowy s3 cp - s3://artifacts/hello.txt
+snowy s3 ls s3://artifacts/
+snowy s3 stat s3://artifacts/hello.txt
+snowy s3 cp s3://artifacts/hello.txt -
+
+# 6. Generate a 15-minute presigned GET URL
+snowy s3 presign s3://artifacts/hello.txt --ttl 15m
+```
+
+{{< callout type="info" >}}
+`snowy s3` never reads `~/.aws/credentials`, `~/.aws/config`, or EC2 IMDS. It uses only explicit flags, `SNOWY_*` / `AWS_*` environment variables, or your SnowyS3 profile (`profiles.yaml`).
+{{< /callout >}}

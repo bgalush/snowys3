@@ -1,0 +1,158 @@
+---
+title: Authentication, Users & RBAC
+weight: 3
+---
+
+SnowyS3 uses a unified principal model for both the Control-Plane REST API (`/snowy/api/v1/*`) and the S3 Data Plane (`/`).
+
+## Principals & Naming
+
+Every account in SnowyS3 is stored in `users` with a `kind` discriminator:
+
+- **`human`**: Interactive operator or user account with a password (`snowy login` supported).
+- **`service`**: Non-interactive account for CI pipelines, backup jobs, or agents (`password = NULL`; interactive password login is always rejected).
+
+### Resource Slug Naming
+
+Usernames, S3 key names, API token names, and CLI profile names are addressed by natural keys (no synthetic resource GUIDs) and must match:
+
+```text
+^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$
+```
+
+Invalid names are rejected with `422 Unprocessable Entity`.
+
+### Disabling Principals & Lockout Protection
+
+- Disabling a principal (`snowy user update <user> --disabled=true`) immediately invalidates all of their Control-Plane Bearer tokens and S3 SigV4 credentials.
+- **Last-human-admin protection:** Once initialized, SnowyS3 enforces atomically that at least one enabled `human` `admin` remains active—even if `service` admins exist. Attempts to demote, disable, or delete the last enabled `human` `admin` fail with `409 Conflict`.
+
+---
+
+## Control-Plane Roles
+
+Every principal holds one of three fixed Control-Plane roles:
+
+| Role | Control Plane (`/snowy/api/v1/*`) | `/snowy/metrics` | S3 Data Plane (`/`) |
+| :--- | :--- | :--- | :--- |
+| **`admin`** | Full control over users, buckets, quotas, grants, keys, tokens, scans, and backups. | Allowed | Implicit full S3 access on all buckets. |
+| **`member`** | Manages own tokens, S3 keys, owned buckets (creating buckets when `--allow-member-bucket-create=true`), and grants on owned buckets. | `403 Forbidden` | Full access on owned buckets + granted permissions via `bucket_grants`. |
+| **`auditor`** | Read-only visibility into users, buckets, and quotas with all secret material omitted. | Allowed | No implicit S3 object access (only explicit `bucket_grants`). |
+
+### Member Quota Bounds
+
+When `--allow-member-bucket-create` is enabled (default `true`), `member` principals can create buckets and become their `owner_id`, inheriting `--default-bucket-max-bytes` and `--default-bucket-max-objects`. A `member` owner may **lower** a non-zero quota on their own bucket, but only an `admin` may raise a quota or set it to `0` (unlimited) (`403 Forbidden` otherwise).
+
+---
+
+## Control-Plane Bearer Tokens
+
+Control-Plane endpoints authenticate via `Authorization: Bearer snowy_tok_<id>_<secret>`:
+
+- Raw token secrets are returned **once** on creation (`snowy login`, `snowy init`, `snowy token create`) and stored exclusively as SHA-256 hashes in SQLite.
+- Tokens support optional expiration (`--expires 30d` or RFC 3339) and constant-time verification.
+- `POST /snowy/api/v1/login` enforces constant-time password verification (returning `401` identically for unknown, disabled, or `service` accounts) with dual-key `(username+ip, username, ip)` rate limiting (`429 Too Many Requests`).
+- `snowy logout` (`POST /snowy/api/v1/logout`) revokes only the presenting Bearer token.
+
+```sh
+# Mint a 30-day Control-Plane token for a service account (admin)
+snowy token create ci-deploy --user ci-bot --expires 30d
+```
+
+---
+
+## S3 SigV4 Credentials
+
+Every S3 access key belongs to a principal (`user_id`):
+
+- **Secret encryption at rest:** When `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `*_FILE`) is set, S3 `secret_access_key` values are encrypted with AES-256-GCM (`encv1:`) using an HKDF-SHA256 subkey and row-bound AAD `(user_id, access_key_id)`. Without a persistent `--secret-key` (or in `--dev` mode), secrets are stored with a `plain:` prefix. Decoding `encv1:` without the persistent `--secret-key` fails closed.
+- **Expiration:** Keys support optional `expires_at`; expired keys return `403 ExpiredToken` and are reaped in the background.
+- **Session tokens:** Temporary credentials with `session_token` verify `X-Amz-Security-Token` in constant time; long-term keys reject unexpected `X-Amz-Security-Token` headers.
+- **Default bucket type:** Keys can optionally override `default_bucket_type` (`cas`, `filetree`, or `memory`) for S3 `CreateBucket`.
+
+---
+
+## Bucket Collaboration (`bucket_grants`) & Key Scoping
+
+### Cross-Principal Bucket Grants
+
+Bucket owners (`owner_id`) and `admin` principals can grant other `human` or `service` principals access to a bucket using a subset of five capabilities: `read`, `write`, `delete`, `list`, `manage`.
+
+```sh
+# Allow service account ci-runner to read, write, and list objects in artifacts
+snowy bucket grant artifacts ci-runner --permissions read,write,list
+```
+
+- Only `admin` and `owner_id` may add, update, or revoke `bucket_grants` or delete the bucket.
+- Collaborators holding `manage` can perform S3 bucket-level management (`PutBucketPolicy`, `PutBucketCors`, `ListBucketMultipartUploads`, `AbortMultipartUpload`) without delegating new `bucket_grants`.
+
+### Capability-Scoped S3 Keys
+
+An S3 key either inherits its owner's S3 permissions (`--grants inherit`, the default) or restricts access to specific buckets, optional key prefixes, and actions. Effective access is always the intersection:
+
+```text
+effective_s3_access = owner_s3_access ∩ credential_grants
+```
+
+A key can **never** widen its owner's permissions.
+
+#### Example: Append-Only Restic Backup Key
+
+Allow uploading/reading anywhere in `backups`, but restrict `delete` to `locks/`:
+
+```sh
+snowy key create restic-laptop \
+  --grants '[{"bucket":"backups","key_prefix":"","actions":["read","write","list"]},{"bucket":"backups","key_prefix":"locks/","actions":["delete"]}]'
+```
+
+You can also use the shorthand syntax for single-rule keys:
+
+```sh
+snowy key create team-a-ro --grants 'shared/team-a/:read,list'
+```
+
+### Operation-to-Capability Matrix
+
+| S3 Operation | Required Capability |
+| :--- | :--- |
+| `GetObject`, `HeadObject` | `read` on key |
+| `PutObject`, `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `POST` upload | `write` on key (allows create and overwrite without `delete`) |
+| `DeleteObject`, `DeleteObjects` | `delete` per key (`DeleteObjects` returns partial-failure XML) |
+| `CopyObject`, `UploadPartCopy` | `read` on source key **and** `write` on destination key |
+| `RenameObject` | `delete` on source key **and** `write` on destination key |
+| `ListObjects`, `ListObjectsV2`, `HeadBucket`, `GetBucketLocation` | `list` matching requested `prefix` |
+| `ListBuckets` (`GET /`) | Returns `200 OK` filtered to buckets where the key has any effective action |
+| `PutBucketPolicy`, `PutBucketCors`, `ListBucketMultipartUploads`, `AbortMultipartUpload` | `manage` on bucket |
+
+---
+
+## Anonymous Bucket Access, CORS & Presigned URLs
+
+### Anonymous Access Modes
+
+Each bucket has an `anonymous_access` setting configured via `snowy bucket create|update --access <mode>` or the S3 `BucketPolicy` adapter:
+
+- **`private`** *(default)*: All unsigned requests receive `403 AccessDenied` (`404 NoSuchBucket` for missing buckets).
+- **`download`**: Allows unsigned `GetObject` and `HeadObject`.
+- **`public`**: Allows `download` plus unsigned `ListObjects`, `ListObjectsV2`, `HeadBucket`, and `GetBucketLocation`.
+
+{{< callout type="info" >}}
+Malformed or invalid SigV4 signatures **never** fall back to anonymous access—they always fail with `403 SignatureDoesNotMatch` or `403 InvalidAccessKeyId`, even on `public` buckets.
+{{< /callout >}}
+
+### BucketPolicy Adapter & `BucketOwnerEnforced`
+
+- `PutBucketPolicy` accepts only `Principal: "*"` read/list policies that map cleanly to `download` (`s3:GetObject`) or `public` (`s3:GetObject` + `s3:ListBucket` + optional `s3:GetBucketLocation`). Unsupported statements (`PutObject`, `Deny`, `Condition`, specific ARNs, or key prefixes) are rejected with `400 MalformedPolicy` without silent downgrades.
+- `GetBucketOwnershipControls` returns `BucketOwnerEnforced`. `PutBucketAcl` and `PutObjectAcl` reject non-`private` ACLs with `400 AccessControlListNotSupported`.
+
+### CORS Preflight
+
+Unauthenticated `OPTIONS` preflight requests carrying `Origin` and `Access-Control-Request-Method` are evaluated directly against the target bucket's CORS rules without requiring SigV4 authentication (returning `403 Forbidden` if missing, unconfigured, or disallowed).
+
+### Presigned URLs
+
+Any principal with an S3 key can generate SigV4 presigned `GET` or `PUT` URLs using standard S3 SDKs or `snowy s3 presign`:
+
+```sh
+snowy s3 presign s3://artifacts/release.tar.gz --ttl 1h --method GET
+```

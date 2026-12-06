@@ -1,0 +1,70 @@
+name: Ceph s3-tests Conformance
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: "Storage backend(s) to test"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - cas
+          - filetree
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ceph-s3-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ceph-s3-tests:
+    name: Ceph s3-tests (${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: ${{ github.event_name == 'workflow_dispatch' && inputs.backend != 'all' && fromJSON(format('["{0}"]', inputs.backend)) || fromJSON('["cas", "filetree"]') }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build static snowy binary
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p target
+          go build -ldflags="-s -w" -o target/snowy ./cmd/snowy
+          ./target/snowy version
+
+      - name: Run pinned Ceph s3-tests suite
+        env:
+          STORAGE_BACKEND: ${{ matrix.backend }}
+          SNOWY_BIN: ./target/snowy
+          EXCLUSIONS_FILE: tests/conformance/ceph_s3_tests_exclusions.txt
+          # Pinned to final archived master commit of ceph/s3-tests.
+          CEPH_S3TESTS_REF: 5b3987116eca0b4b8fa57d6b10f3db57bab196b6
+          JUNIT_OUT: target/ceph-s3tests-${{ matrix.backend }}.xml
+        run: ./tests/conformance/run_ceph_s3tests.sh
+
+      - name: Upload Ceph s3-tests JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ceph-s3tests-${{ matrix.backend }}-${{ github.run_id }}
+          path: target/ceph-s3tests-${{ matrix.backend }}.xml
+          if-no-files-found: ignore

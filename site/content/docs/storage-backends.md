@@ -1,0 +1,133 @@
+---
+title: Storage Backends
+weight: 4
+---
+
+SnowyS3 lets you mix three storage backends on the same server, chosen per bucket at creation time (`--type cas|filetree|memory`).
+
+## Backend Comparison
+
+| Backend | Persistence | On-Disk Layout | Deduplication | Zero-Copy Multipart & Copy | External Disk Access (`scan` / `--watch`) | Best For |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`cas`** *(default)* | Persistent | `cas/blobs/{aa}/{sha256}` (`0444`) | Cross-bucket SHA-256 | Yes (Part-Manifest) | No (managed exclusively by SnowyS3) | General object storage, backups, AI/ML weights, high-concurrency `Range` GETs |
+| **`filetree`** | Persistent | `buckets/{bucket}/{key}` | None (plain files) | No (streamed) | Yes (`snowy bucket scan`, `--watch`) | Homelab/NAS shares, Samba/NFS/rsync coexistence, direct browsing |
+| **`memory`** | Ephemeral RAM | In-process RAM blobs | Cross-bucket SHA-256 | Yes (Part-Manifest) | No | CI/testing, `--dev` mode, ephemeral scratch caches |
+
+---
+
+## `cas` (Content-Addressed Storage)
+
+`cas` is the default production backend, engineered for deduplication and lock-free high-concurrency HTTP `Range` GET workloads (such as Xet `xet-core` xorb reads).
+
+### How It Works
+
+- **Immutable Blobs:** Every single-part `PutObject` and `UploadPart` streams its payload into `cas/staging/put-{uuid}.tmp`, computes `SHA-256` (and `MD5` when needed for `ETag`), `fsync`s the file and directory (outside `--dev`), and commits it as an immutable `0444` blob at `cas/blobs/{aa}/{sha256}`.
+- **Cross-Bucket Deduplication:** Identical payloads uploaded to different `cas` buckets share one physical blob on disk while maintaining independent `objects`, `object_segments`, and logical bucket quota accounting.
+- **Zero-Copy Part-Manifest:** `CompleteMultipartUpload` commits ordered `object_segments` rows referencing each part's immutable blob without re-reading, concatenating, or re-hashing part bytes. Intra-store `CopyObject` and `UploadPartCopy` (CAS-to-CAS or memory-to-memory) clone segment slices zero-copy.
+- **Lock-Free Range Reads:** `GetObject` and HTTP `Range` GETs resolve segments via a read-only SQLite query and stream directly from `BlobStore.OpenRange` with zero SQLite writes—including ranges spanning multipart segment boundaries.
+- **Zero-Byte Objects:** 0-byte objects reference the canonical empty SHA-256 blob (`e3b0c442...855`), returning `200 OK` on `GetObject` and `416 InvalidRange` on any `Range` request.
+- **Reference-Counted Eager Unlink:** When deleting, overwriting, or aborting leaves a blob with zero references in `object_segments` and active multipart parts, SnowyS3 eagerly removes the `blobs` row and unlinks the file under per-digest synchronization.
+- **Self-Healing Corrupted Blobs:** If a blob is flagged `corrupted_at` by the bit-rot scrubber and a client re-uploads valid bytes with the same SHA-256 digest, `CasBackend` atomically replaces the corrupted file on disk and clears `corrupted_at`.
+
+---
+
+## `filetree` (Pure POSIX Directory Layout)
+
+`filetree` stores S3 objects as plain POSIX files at `buckets/{bucket}/{key}` with no hardlinks into CAS and no per-object sidecar files.
+
+### Layout & Safety Guarantees
+
+- **Same-Filesystem Staging:** In-flight uploads stage inside `buckets/{bucket}/.snowy-staging/` (`put-{uuid}.tmp` and `mp-{upload_id}/{part}.part`) so individual buckets can be bind-mounted on separate volumes without cross-device `EXDEV` rename errors. `.snowy-staging` is hidden from S3 listings.
+- **Path Containment (`SafePath` + `os.Root`):** Every S3 key passes through `SafePath` (rejecting `..`, null bytes, `.snowy` path segments, and invalid separators with `400 InvalidKey`) and executes through a kernel-enforced `os.Root` handle anchored at `buckets/{bucket}` to block symlink-swap TOCTOU escapes.
+- **File vs. Directory Collisions:** Attempting to create key `a/b` when regular file `a` exists (or vice versa) fails with `409 Conflict` without disturbing existing data.
+- **Conditional Writes & Atomic Rename:** `If-Match`, `If-None-Match`, and `RenameObject` hold a per-`(bucket, key)` lock across `os.Rename` and SQLite commit.
+- **Opt-In Discovery:** On default `snowy serve` startup, untracked directories or files copied directly onto disk are **not** automatically exposed until explicitly imported via `snowy bucket scan` or `--watch`.
+
+### Online Bucket Scan (`snowy bucket scan`)
+
+Import files added, modified, or removed outside S3 (via rsync, SMB, NFS, or local tools) without stopping the server:
+
+```sh
+# 1. Preview differences (synchronous stat-only check, no DB writes)
+snowy bucket scan photos --dry-run
+
+# 2. Index new/modified files (durable chunked workflow; polls until complete)
+snowy bucket scan photos
+
+# 3. Also prune SQLite rows for files deleted on disk
+snowy bucket scan photos --prune -y
+
+# 4. Start asynchronously and return run_id immediately
+snowy bucket scan photos --no-wait
+```
+
+- **API endpoints:** `POST /snowy/api/v1/buckets/{bucket}/scan` (`200 OK` for `dry_run: true`, `202 Accepted` with `run_id` for durable execution, `409 Conflict` including the active `run_id` if already running) and `GET /snowy/api/v1/buckets/{bucket}/scan/{run_id}`.
+- **RBAC:** Allowed for `admin` and the bucket's `owner_id` (`403 Forbidden` for `auditor` and collaborators; `422 Unprocessable Entity` for `cas` or `memory` buckets).
+- **Over-Quota Behavior:** If out-of-band files push a `filetree` bucket above its `max_bytes` or `max_objects` quota, they are still indexed so S3 clients can read or delete them, while new S3 writes fail with `403 QuotaExceeded` until usage drops back within limits.
+
+### Live Filesystem Watcher (`--watch`)
+
+Automatically index side-channel writes and prune deletes in near real time:
+
+```sh
+# Watch all filetree buckets (and auto-attach newly created filetree buckets)
+snowy serve --data-dir /var/lib/snowy --watch '*'
+
+# Watch specific filetree buckets only
+snowy serve --data-dir /var/lib/snowy --watch photos,media
+```
+
+Behavior:
+- Fails fast before binding the listener if any explicitly named bucket does not exist or is not a `filetree` bucket.
+- Runs an initial catch-up scan on all in-scope buckets at startup.
+- Recursively watches subdirectories via `fsnotify`, skipping symlinks and `.snowy*` paths, debouncing events (~500 ms per path), skipping re-hashing when `size` and `mtime` match SQLite, and automatically running a catch-up scan if the OS watch event queue overflows.
+
+---
+
+## `memory` (In-RAM Ephemeral Storage)
+
+`memory` buckets use the same content-addressed Part-Manifest engine as `cas`, storing blobs in process memory under `--memory-max-bytes` (default `512MiB`).
+
+- Ideal for `--dev` mode, CI pipelines, and ephemeral scratch workloads.
+- Object payloads are lost when the server stops; on `snowy restore`, `memory` bucket definitions are preserved with `logical_bytes` and `object_count` reset to `0`.
+
+---
+
+## Split-Volume Directory Layout
+
+By default, all persistent state lives under `--data-dir`:
+
+```text
+<data-dir>/
+├── db/
+│   ├── snowy.sqlite       # SQLite metadata (WAL mode)
+│   └── snowy.lock         # Exclusive process advisory lock
+├── cas/
+│   ├── blobs/{aa}/{sha256}
+│   └── staging/
+├── buckets/
+│   └── <bucket>/
+│       ├── .snowy-staging/
+│       └── <key>
+└── backups/
+    └── snowy-YYYYMMDDTHHMMSSZ.sqlite
+```
+
+For homelab or production nodes with tiered storage (e.g., NVMe for SQLite and HDD/NAS for bulk data), override any directory independently:
+
+```sh
+snowy serve \
+  --db-dir /mnt/nvme/snowy-db \
+  --cas-dir /mnt/hdd/snowy-cas \
+  --buckets-dir /mnt/hdd/snowy-buckets \
+  --backup-dir /mnt/backup/snowy-backups
+```
+
+---
+
+## Quotas, Reservations & Durability
+
+- **Per-Bucket Quotas:** Optional `max_bytes` (logical bytes including active staged multipart parts, unaffected by cross-bucket CAS dedup) and `max_objects` (committed objects only). In-flight reservations are acquired before streaming so concurrent uploads cannot race past `max_bytes`; streaming uploads without an upfront length abort mid-stream with `403 QuotaExceeded` if they exceed remaining allowance. Overwrites and `RenameObject` succeed even at the `max_objects` ceiling.
+- **Global Safety Floors:** `--memory-max-bytes` caps RAM buckets, `--disk-max-bytes` optionally caps persistent storage, and `--disk-min-free-bytes` (default `1GiB`) checks both `DBDir` and the target storage/backup volume so writes return `507 InsufficientStorage` before `ENOSPC` can starve SQLite WAL operations.
+- **Multipart Upload Bounds & TTL:** Multipart uploads validate part numbers `1..10000`, reject non-final parts smaller than `5 MiB` at `CompleteMultipartUpload` (`400 EntityTooSmall`), and are automatically reaped after `--multipart-ttl` (default `168h`).
+- **Write Durability:** Outside `--dev` mode, every persistent file write `fsync`s both the file and its parent directory before committing metadata in SQLite.
