@@ -1,0 +1,535 @@
+package actions
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"go.laravel.com/auth"
+	"go.laravel.com/model"
+
+	"github.com/bgalush/snowys3/internal/naming"
+	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/models"
+	"github.com/bgalush/snowys3/services"
+)
+
+const maxCORSRulesBytes = 64 * 1024
+
+// BucketMetricsPruner can be implemented by *services.Services so DeleteBucket
+// prunes Prometheus bucket time series without coupling actions to internal/metrics.
+type BucketMetricsPruner interface {
+	PruneBucketMetrics(name string)
+}
+
+// Bucket is the Control-Plane JSON representation of a storage bucket.
+type Bucket struct {
+	Name            string                  `json:"name"`
+	StorageType     storage.StorageType     `json:"storage_type"`
+	OwnerID         *int64                  `json:"owner_id"`
+	Owner           *string                 `json:"owner"`
+	AnonymousAccess storage.AnonymousAccess `json:"anonymous_access"`
+	CORSRules       *string                 `json:"cors_rules"`
+	MaxBytes        int64                   `json:"max_bytes"`
+	MaxObjects      int64                   `json:"max_objects"`
+	LogicalBytes    int64                   `json:"logical_bytes"`
+	ObjectCount     int64                   `json:"object_count"`
+	DirtyScan       bool                    `json:"dirty_scan"`
+	CreatedAt       time.Time               `json:"created_at"`
+	UpdatedAt       time.Time               `json:"updated_at"`
+}
+
+// CreateBucketInput carries fields for POST /buckets.
+type CreateBucketInput struct {
+	Name            string
+	StorageType     *storage.StorageType
+	AnonymousAccess *storage.AnonymousAccess
+	CORSRules       *string
+	SetMaxBytes     bool
+	MaxBytes        int64
+	SetMaxObjects   bool
+	MaxObjects      int64
+	Owner           string
+}
+
+// UpdateBucketInput carries mutable fields for PATCH /buckets/{bucket}.
+type UpdateBucketInput struct {
+	SetStorageType     bool
+	SetAnonymousAccess bool
+	AnonymousAccess    storage.AnonymousAccess
+	SetCORSRules       bool
+	CORSRules          *string
+	SetMaxBytes        bool
+	MaxBytes           int64
+	SetMaxObjects      bool
+	MaxObjects         int64
+	SetOwner           bool
+	Owner              *string
+}
+
+// ValidateCORSRulesJSON validates that raw is a JSON array of rule objects within 64 KiB.
+func ValidateCORSRulesJSON(raw string) error {
+	if len(raw) > maxCORSRulesBytes {
+		return errors.New("cors_rules exceeds maximum size of 64 KiB")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if !json.Valid([]byte(trimmed)) {
+		return errors.New("cors_rules must be valid JSON")
+	}
+	var rules []map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &rules); err != nil {
+		return errors.New("cors_rules must be a JSON array of rule objects")
+	}
+	return nil
+}
+
+// ListBuckets returns buckets visible to the caller ordered by name ASC.
+// Admins and auditors see all buckets; members see owned and granted buckets.
+func ListBuckets(ctx context.Context) ([]Bucket, error) {
+	if err := auth.Authorize(ctx, models.ViewAnyBucket()); err != nil {
+		return nil, err
+	}
+
+	currentUser := models.CurrentUser(ctx)
+	if currentUser == nil {
+		return nil, auth.ErrUnauthenticated
+	}
+
+	svc, err := requireStorageServices(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	all, err := svc.Store.ListBuckets(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list buckets: %w", err)
+	}
+
+	visible, err := filterVisibleBuckets(ctx, currentUser, all)
+	if err != nil {
+		return nil, err
+	}
+
+	ownerNames, err := loadBucketOwnerUsernames(ctx, visible)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]Bucket, 0, len(visible))
+	for _, b := range visible {
+		var ownerName *string
+		if b.OwnerID != nil {
+			if name, ok := ownerNames[*b.OwnerID]; ok {
+				ownerName = new(name)
+			}
+		}
+		out = append(out, bucketToView(b, ownerName))
+	}
+	return out, nil
+}
+
+// GetBucket returns a single bucket visible to the caller.
+func GetBucket(ctx context.Context, name string) (Bucket, error) {
+	if models.CurrentUser(ctx) == nil {
+		return Bucket{}, auth.ErrUnauthenticated
+	}
+
+	bkt, err := findBucketByName(ctx, name)
+	if err != nil {
+		return Bucket{}, err
+	}
+	if err := auth.Authorize(ctx, models.ViewBucket(&bkt)); err != nil {
+		return Bucket{}, err
+	}
+
+	ownerName, err := resolveOwnerUsername(ctx, bkt.OwnerID)
+	if err != nil {
+		return Bucket{}, err
+	}
+	return bucketToView(bkt, ownerName), nil
+}
+
+// CreateBucket creates a new bucket honoring AllowMemberBucketCreate, server
+// default storage type, default bucket quotas, and owner assignment rules.
+func CreateBucket(ctx context.Context, in CreateBucketInput) (Bucket, error) {
+	svc, err := requireStorageServices(ctx)
+	if err != nil {
+		return Bucket{}, err
+	}
+	if err := auth.Authorize(ctx, models.CreateBucket(svc.AllowMemberBucketCreate)); err != nil {
+		return Bucket{}, err
+	}
+	if err := auth.Authorize(ctx, models.AssignBucketOwner(in.Owner)); err != nil {
+		return Bucket{}, err
+	}
+
+	createIn, err := buildCreateBucketInput(ctx, svc, in)
+	if err != nil {
+		return Bucket{}, err
+	}
+
+	ownerUser, err := resolveBucketOwnerForCreate(ctx, in.Owner)
+	if err != nil {
+		return Bucket{}, err
+	}
+	createIn.OwnerID = new(ownerUser.ID)
+
+	created, err := svc.Store.CreateBucket(ctx, createIn)
+	if err != nil {
+		return Bucket{}, mapBucketStorageError(err)
+	}
+	return bucketToView(created, new(ownerUser.Username)), nil
+}
+
+// UpdateBucket applies mutable metadata and quota updates to a bucket,
+// enforcing storage_type immutability, member quota-lowering-only ceilings,
+// admin-only owner reassignment, and memory.Backend RAM sync via Store.UpdateBucket.
+func UpdateBucket(ctx context.Context, name string, in UpdateBucketInput) (Bucket, error) {
+	if models.CurrentUser(ctx) == nil {
+		return Bucket{}, auth.ErrUnauthenticated
+	}
+	svc, err := requireStorageServices(ctx)
+	if err != nil {
+		return Bucket{}, err
+	}
+
+	current, err := findBucketByName(ctx, name)
+	if err != nil {
+		return Bucket{}, err
+	}
+	if err := auth.Authorize(ctx, models.UpdateBucket(&current)); err != nil {
+		return Bucket{}, err
+	}
+	if in.SetOwner {
+		if err := auth.Authorize(ctx, models.TransferBucketOwner()); err != nil {
+			return Bucket{}, err
+		}
+	}
+	if in.SetStorageType {
+		return Bucket{}, invalidField("storage_type", "The storage_type field cannot be changed after creation.")
+	}
+
+	updateIn, changed, err := buildUpdateBucketInput(ctx, current, in)
+	if err != nil {
+		return Bucket{}, err
+	}
+	if !changed {
+		ownerName, oErr := resolveOwnerUsername(ctx, current.OwnerID)
+		if oErr != nil {
+			return Bucket{}, oErr
+		}
+		return bucketToView(current, ownerName), nil
+	}
+
+	updated, err := svc.Store.UpdateBucket(ctx, updateIn)
+	if err != nil {
+		return Bucket{}, mapBucketStorageError(err)
+	}
+
+	ownerName, err := resolveOwnerUsername(ctx, updated.OwnerID)
+	if err != nil {
+		return Bucket{}, err
+	}
+	return bucketToView(updated, ownerName), nil
+}
+
+// DeleteBucket deletes an empty bucket (returning 409 Conflict when non-empty)
+// and notifies any configured BucketMetricsPruner on success.
+func DeleteBucket(ctx context.Context, name string) error {
+	if models.CurrentUser(ctx) == nil {
+		return auth.ErrUnauthenticated
+	}
+	svc, err := requireStorageServices(ctx)
+	if err != nil {
+		return err
+	}
+
+	bkt, err := findBucketByName(ctx, name)
+	if err != nil {
+		return err
+	}
+	if err := auth.Authorize(ctx, models.DeleteBucket(&bkt)); err != nil {
+		return err
+	}
+
+	if err := svc.Store.DeleteBucket(ctx, bkt.Name); err != nil {
+		return mapBucketStorageError(err)
+	}
+	notifyBucketDeleted(svc, bkt.Name)
+	return nil
+}
+
+func filterVisibleBuckets(ctx context.Context, user *models.User, all []storage.Bucket) ([]storage.Bucket, error) {
+	switch user.Role {
+	case models.RoleAdmin, models.RoleAuditor:
+		return all, nil
+	case models.RoleMember:
+		grants, err := model.Query[models.BucketGrant]().
+			WhereEq("user_id", user.ID).
+			Get(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list buckets: load user grants: %w", err)
+		}
+		grantedIDs := make(map[int64]bool, len(grants))
+		for _, g := range grants {
+			grantedIDs[g.BucketID] = true
+		}
+
+		visible := make([]storage.Bucket, 0, len(all))
+		for _, b := range all {
+			if (b.OwnerID != nil && *b.OwnerID == user.ID) || grantedIDs[b.ID] {
+				visible = append(visible, b)
+			}
+		}
+		return visible, nil
+	default:
+		return []storage.Bucket{}, nil
+	}
+}
+
+func buildCreateBucketInput(ctx context.Context, svc *services.Services, in CreateBucketInput) (storage.CreateBucketInput, error) {
+	if !naming.ValidBucketName(in.Name) {
+		return storage.CreateBucketInput{}, invalidField("name", "The bucket name is invalid or reserved.")
+	}
+
+	storageType := svc.DefaultBucketType
+	if !storageType.Valid() {
+		storageType = storage.StorageCAS
+	}
+	if in.StorageType != nil && *in.StorageType != "" {
+		if !in.StorageType.Valid() {
+			return storage.CreateBucketInput{}, invalidField("storage_type", "The selected storage_type is invalid.")
+		}
+		storageType = *in.StorageType
+	}
+
+	anonAccess := storage.AccessPrivate
+	if in.AnonymousAccess != nil && *in.AnonymousAccess != "" {
+		if !in.AnonymousAccess.Valid() {
+			return storage.CreateBucketInput{}, invalidField("anonymous_access", "The selected anonymous_access is invalid.")
+		}
+		anonAccess = *in.AnonymousAccess
+	}
+
+	var corsRules string
+	if in.CORSRules != nil && *in.CORSRules != "" {
+		if err := ValidateCORSRulesJSON(*in.CORSRules); err != nil {
+			return storage.CreateBucketInput{}, invalidField("cors_rules", err.Error())
+		}
+		corsRules = *in.CORSRules
+	}
+
+	maxBytes, err := resolveBucketQuotaValue(ctx, "max_bytes", svc.DefaultBucketMaxBytes, in.SetMaxBytes, in.MaxBytes)
+	if err != nil {
+		return storage.CreateBucketInput{}, err
+	}
+	maxObjects, err := resolveBucketQuotaValue(ctx, "max_objects", svc.DefaultBucketMaxObjects, in.SetMaxObjects, in.MaxObjects)
+	if err != nil {
+		return storage.CreateBucketInput{}, err
+	}
+
+	return storage.CreateBucketInput{
+		Name:            in.Name,
+		StorageType:     storageType,
+		AnonymousAccess: anonAccess,
+		CORSRules:       corsRules,
+		MaxBytes:        maxBytes,
+		MaxObjects:      maxObjects,
+	}, nil
+}
+
+func buildUpdateBucketInput(ctx context.Context, current storage.Bucket, in UpdateBucketInput) (storage.UpdateBucketInput, bool, error) {
+	out := storage.UpdateBucketInput{Name: current.Name}
+	changed := false
+
+	if in.SetAnonymousAccess {
+		if !in.AnonymousAccess.Valid() {
+			return storage.UpdateBucketInput{}, false, invalidField("anonymous_access", "The selected anonymous_access is invalid.")
+		}
+		out.AnonymousAccess = new(in.AnonymousAccess)
+		changed = true
+	}
+
+	if in.SetCORSRules {
+		if in.CORSRules == nil || *in.CORSRules == "" {
+			out.CORSRules = new("")
+		} else {
+			if err := ValidateCORSRulesJSON(*in.CORSRules); err != nil {
+				return storage.UpdateBucketInput{}, false, invalidField("cors_rules", err.Error())
+			}
+			out.CORSRules = new(*in.CORSRules)
+		}
+		changed = true
+	}
+
+	if in.SetMaxBytes {
+		val, err := resolveBucketQuotaValue(ctx, "max_bytes", current.MaxBytes, true, in.MaxBytes)
+		if err != nil {
+			return storage.UpdateBucketInput{}, false, err
+		}
+		out.MaxBytes = new(val)
+		changed = true
+	}
+
+	if in.SetMaxObjects {
+		val, err := resolveBucketQuotaValue(ctx, "max_objects", current.MaxObjects, true, in.MaxObjects)
+		if err != nil {
+			return storage.UpdateBucketInput{}, false, err
+		}
+		out.MaxObjects = new(val)
+		changed = true
+	}
+
+	if in.SetOwner {
+		out.SetOwnerID = true
+		if in.Owner != nil && *in.Owner != "" {
+			target, err := findUserByUsername(ctx, *in.Owner)
+			if err != nil {
+				return storage.UpdateBucketInput{}, false, err
+			}
+			out.OwnerID = new(target.ID)
+		}
+		changed = true
+	}
+
+	return out, changed, nil
+}
+
+func resolveBucketQuotaValue(ctx context.Context, field string, currentLimit int64, set bool, requested int64) (int64, error) {
+	if !set {
+		return currentLimit, nil
+	}
+	if requested < 0 {
+		return 0, invalidField(field, fmt.Sprintf("The %s field must be at least 0.", field))
+	}
+	if err := auth.Authorize(ctx, models.ModifyBucketQuota(currentLimit, requested)); err != nil {
+		return 0, err
+	}
+	return requested, nil
+}
+
+func resolveBucketOwnerForCreate(ctx context.Context, targetUsername string) (models.User, error) {
+	currentUser := models.CurrentUser(ctx)
+	if currentUser == nil {
+		return models.User{}, auth.ErrUnauthenticated
+	}
+	if targetUsername == "" || targetUsername == currentUser.Username {
+		return *currentUser, nil
+	}
+	return findUserByUsername(ctx, targetUsername)
+}
+
+func requireStorageServices(ctx context.Context) (*services.Services, error) {
+	svc := services.From(ctx)
+	if svc == nil || svc.Store == nil {
+		return nil, errors.New("storage store is not configured")
+	}
+	return svc, nil
+}
+
+func findBucketByName(ctx context.Context, name string) (storage.Bucket, error) {
+	svc, err := requireStorageServices(ctx)
+	if err != nil {
+		return storage.Bucket{}, err
+	}
+	bkt, err := svc.Store.GetBucket(ctx, name)
+	if err != nil {
+		if errors.Is(err, storage.ErrNoSuchBucket) || errors.Is(err, storage.ErrInvalidBucketName) {
+			return storage.Bucket{}, notFoundErr("Bucket not found.")
+		}
+		return storage.Bucket{}, fmt.Errorf("lookup bucket %q: %w", name, err)
+	}
+	return bkt, nil
+}
+
+func mapBucketStorageError(err error) error {
+	switch {
+	case errors.Is(err, storage.ErrBucketAlreadyExists):
+		return conflictErr("Bucket already exists.")
+	case errors.Is(err, storage.ErrBucketNotEmpty):
+		return conflictErr("Bucket is not empty.")
+	case errors.Is(err, storage.ErrNoSuchBucket):
+		return notFoundErr("Bucket not found.")
+	case errors.Is(err, storage.ErrInvalidBucketName):
+		return invalidField("name", "The bucket name is invalid or reserved.")
+	case errors.Is(err, storage.ErrInvalidStorageType):
+		return invalidField("storage_type", "The selected storage_type is invalid.")
+	default:
+		return err
+	}
+}
+
+func loadBucketOwnerUsernames(ctx context.Context, buckets []storage.Bucket) (map[int64]string, error) {
+	ids := make([]int64, 0, len(buckets))
+	seen := make(map[int64]bool, len(buckets))
+	for _, b := range buckets {
+		if b.OwnerID != nil && !seen[*b.OwnerID] {
+			seen[*b.OwnerID] = true
+			ids = append(ids, *b.OwnerID)
+		}
+	}
+	return loadUsernamesByIDs(ctx, ids)
+}
+
+func loadUsernamesByIDs(ctx context.Context, ids []int64) (map[int64]string, error) {
+	out := make(map[int64]string, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+
+	users, err := model.Query[models.User]().
+		WhereIn("id", ids).
+		Get(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("lookup usernames: %w", err)
+	}
+	for _, u := range users {
+		out[u.ID] = u.Username
+	}
+	return out, nil
+}
+
+func resolveOwnerUsername(ctx context.Context, ownerID *int64) (*string, error) {
+	if ownerID == nil {
+		return nil, nil
+	}
+	names, err := loadUsernamesByIDs(ctx, []int64{*ownerID})
+	if err != nil {
+		return nil, err
+	}
+	if name, ok := names[*ownerID]; ok {
+		return new(name), nil
+	}
+	return nil, nil
+}
+
+func bucketToView(b storage.Bucket, ownerName *string) Bucket {
+	var corsPtr *string
+	if b.CORSRules != "" {
+		corsPtr = new(b.CORSRules)
+	}
+	return Bucket{
+		Name:            b.Name,
+		StorageType:     b.StorageType,
+		OwnerID:         b.OwnerID,
+		Owner:           ownerName,
+		AnonymousAccess: b.AnonymousAccess,
+		CORSRules:       corsPtr,
+		MaxBytes:        b.MaxBytes,
+		MaxObjects:      b.MaxObjects,
+		LogicalBytes:    b.LogicalBytes,
+		ObjectCount:     b.ObjectCount,
+		DirtyScan:       b.DirtyScan,
+		CreatedAt:       b.CreatedAt,
+		UpdatedAt:       b.UpdatedAt,
+	}
+}
+
+func notifyBucketDeleted(svc any, bucketName string) {
+	if pruner, ok := svc.(BucketMetricsPruner); ok {
+		pruner.PruneBucketMetrics(bucketName)
+	}
+}
