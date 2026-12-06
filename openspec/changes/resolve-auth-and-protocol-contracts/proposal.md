@@ -19,7 +19,7 @@ The initial repository assessment identified cross-spec contradictions and missi
 - `auth-principals-and-rbac`: Clarify `auditor` S3 eligibility, `last-human-admin` `409 Conflict` atomicity, `member` quota-lowering, `manage` grant scope, Bearer token format/lifecycle, and `bootstrap`/`login` contracts.
 - `auth-s3-credentials`: Clarify `ExpiredToken` vs `InvalidAccessKeyId`, presigned/POST `X-Amz-Security-Token`, full S3 operation-to-capability matrix, `BucketOwnerEnforced` ACL endpoints, `PutBucketPolicy` rejection, and CORS preflight.
 - `s3-protocol`: Freeze closed subresource/query allowlist, raw path preservation, `/snowy` S3 error handling, virtual-hosted port/dotted/root dispatch, `RenameObject` preconditions, and streaming `POST` bounds.
-- `control-plane-and-observability`: Clarify `Accept: text/html` browser `GET /` detection, `/snowy/api/*` route/error contracts, `/snowy/metrics` `403` & label bounds, TLS pair validation, and dual-plane proxy resolution.
+- `control-plane-and-observability`: Clarify `Accept: text/html` browser `GET /` detection, `/snowy/api/v1/*` route/error contracts, `/snowy/metrics` `403` & label bounds, TLS pair validation, and dual-plane proxy resolution.
 
 ## Impact
 

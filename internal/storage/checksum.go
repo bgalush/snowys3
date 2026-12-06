@@ -150,6 +150,8 @@ func newExtraHash(alg ChecksumAlgorithm) hash.Hash {
 	case ChecksumSHA1:
 		return sha1.New() // #nosec G401 -- S3 Additional Checksums specification requires SHA-1
 	case ChecksumCRC64NVME:
+		// Go's hash/crc64.update already applies crc = ^crc on entry and return ^crc on exit
+		// (0xffffffffffffffff init and xorout), matching S3's CRC-64/NVME specification.
 		return crc64.New(crc64NVMETable)
 	case ChecksumSHA256, ChecksumNone:
 		return nil

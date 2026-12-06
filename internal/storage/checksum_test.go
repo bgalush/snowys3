@@ -202,3 +202,43 @@ func TestChecksumValidatorDeferredTrailer(t *testing.T) {
 		t.Fatalf("ResolveTrailer error = %v, want %v", err, sentinel)
 	}
 }
+
+func TestChecksumValidatorCRC64NVMEEmptyAndIncremental(t *testing.T) {
+	// Empty payload: CRC-64/NVME of 0 bytes is 0x0000000000000000 -> "AAAAAAAAAAA=".
+	gotEmpty, err := runChecksumValidator(t, storage.ChecksumSpec{
+		Algorithm: storage.ChecksumCRC64NVME,
+		Expected:  "AAAAAAAAAAA=",
+	}, nil)
+	if err != nil {
+		t.Fatalf("empty CRC64NVME Verify: %v", err)
+	}
+	if gotEmpty.Algorithm != storage.ChecksumCRC64NVME || gotEmpty.Value != "AAAAAAAAAAA=" {
+		t.Fatalf("empty CRC64NVME = %+v, want {CRC64NVME AAAAAAAAAAA=}", gotEmpty)
+	}
+
+	// Incremental multi-chunk Write() calls must match single-shot "123456789" ("rosUhgp5mIg=").
+	v, err := storage.NewChecksumValidator(storage.ChecksumSpec{
+		Algorithm: storage.ChecksumCRC64NVME,
+		Expected:  "rosUhgp5mIg=",
+	})
+	if err != nil {
+		t.Fatalf("NewChecksumValidator: %v", err)
+	}
+
+	md5Hash := md5.New() // #nosec G401 -- S3 Content-MD5 test verification
+	sha256Hash := sha256.New()
+	mw := io.MultiWriter(md5Hash, sha256Hash, v.Writer())
+	for _, chunk := range [][]byte{[]byte("12"), {}, []byte("345"), []byte("6789")} {
+		if _, err := mw.Write(chunk); err != nil {
+			t.Fatalf("Write chunk %q: %v", chunk, err)
+		}
+	}
+
+	gotInc, err := v.Verify(md5Hash.Sum(nil), sha256Hash.Sum(nil))
+	if err != nil {
+		t.Fatalf("incremental CRC64NVME Verify: %v", err)
+	}
+	if gotInc.Algorithm != storage.ChecksumCRC64NVME || gotInc.Value != "rosUhgp5mIg=" {
+		t.Fatalf("incremental CRC64NVME = %+v, want {CRC64NVME rosUhgp5mIg=}", gotInc)
+	}
+}
