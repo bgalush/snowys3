@@ -170,3 +170,33 @@ func etagMatchesWeak(headerVal, objETag string) bool {
 	}
 	return false
 }
+
+// PrefixUpperBound returns the smallest byte string strictly greater than every string starting
+// with prefix (for SQLite COLLATE BINARY index range scans), or ok=false if all bytes are 0xff.
+func PrefixUpperBound(prefix string) (string, bool) {
+	b := []byte(prefix)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0xff {
+			b[i]++
+			return string(b[:i+1]), true
+		}
+	}
+	return "", false
+}
+
+// ValidateUpdateBucketInput validates mutable fields on UpdateBucketInput.
+func ValidateUpdateBucketInput(in UpdateBucketInput) error {
+	if in.Name == "" {
+		return ErrInvalidBucketName
+	}
+	if in.AnonymousAccess != nil && !in.AnonymousAccess.Valid() {
+		return fmt.Errorf("%w: invalid anonymous access %q", ErrInvalidArgument, *in.AnonymousAccess)
+	}
+	if in.MaxBytes != nil && *in.MaxBytes < 0 {
+		return fmt.Errorf("%w: max_bytes must be non-negative", ErrInvalidArgument)
+	}
+	if in.MaxObjects != nil && *in.MaxObjects < 0 {
+		return fmt.Errorf("%w: max_objects must be non-negative", ErrInvalidArgument)
+	}
+	return nil
+}

@@ -13,7 +13,8 @@ import (
 func New(t testing.TB, with ...laraveltest.Option) *laraveltest.Client {
 	t.Helper()
 
-	dbPath := filepath.ToSlash(filepath.Join(t.TempDir(), "test.sqlite"))
+	dataDir := t.TempDir()
+	dbPath := filepath.ToSlash(filepath.Join(dataDir, "db", "test.sqlite"))
 	defaults := []laraveltest.Option{
 		laraveltest.Env(map[string]string{
 			"APP_ENV":           "testing",
@@ -31,5 +32,5 @@ func New(t testing.TB, with ...laraveltest.Option) *laraveltest.Client {
 		laraveltest.RefreshDatabase,
 	}
 
-	return laraveltest.New(t, bootstrap.Options(), append(defaults, with...)...)
+	return laraveltest.New(t, bootstrap.OptionsForTesting(dataDir), append(defaults, with...)...)
 }

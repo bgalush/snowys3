@@ -17,37 +17,58 @@ import (
 	"testing"
 	"time"
 
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/console"
+	"go.laravel.com/crypt"
 	"go.laravel.com/db"
+	"go.laravel.com/db/sqlite"
 
-	"github.com/bgalush/snowys3/bootstrap"
+	"github.com/bgalush/snowys3/database/migrations"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/storage/quota"
-	"github.com/bgalush/snowys3/services"
 )
 
-func setupSQLiteMemoryBackend(t *testing.T, qCfg quota.Config) (*Backend, context.Context, *sqlitex.WriterGate, services.Services) {
+func setupSQLiteMemoryBackend(t *testing.T, qCfg quota.Config) (*Backend, context.Context, *sqlitex.WriterGate, layout.Dirs) {
 	t.Helper()
 
 	dataDir := t.TempDir()
-	app, err := bootstrap.New(bootstrap.Config{DataDir: dataDir, Dev: true})
+	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
 	if err != nil {
-		t.Fatalf("bootstrap.New: %v", err)
+		t.Fatalf("layout.Resolve: %v", err)
+	}
+	if err := dirs.Ensure(); err != nil {
+		t.Fatalf("dirs.Ensure: %v", err)
+	}
+
+	lcfg := config.Default()
+	lcfg.App.Env = config.Local
+	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
+	lcfg.App.BasePath = dirs.DataDir
+	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
+	lcfg.Cache.Store = "memory"
+
+	app, err := laravel.New(laravel.Options{
+		Env:        config.NewEnv(nil),
+		Config:     lcfg,
+		Drivers:    []db.Driver{sqlite.Driver},
+		Migrations: migrations.All,
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
 	}
 	t.Cleanup(func() { _ = app.Close() })
 
 	ctx := app.Context(context.Background())
-	if err := bootstrap.Migrate(ctx, app); err != nil {
-		t.Fatalf("bootstrap.Migrate: %v", err)
+	if err := app.Call(ctx, console.New(nil, io.Discard, io.Discard), "migrate", "--force"); err != nil {
+		t.Fatalf("migrate: %v", err)
 	}
 
-	svc := services.From(ctx)
-	if svc == nil || svc.WriterGate == nil {
-		t.Fatal("expected services.WriterGate from bootstrap")
-	}
-
+	gate := sqlitex.NewWriterGate()
 	qm := quota.NewManager(qCfg)
-	return New(svc.WriterGate, qm), ctx, svc.WriterGate, *svc
+	return New(gate, qm), ctx, gate, dirs
 }
 
 func readAllClose(t *testing.T, rc io.ReadCloser) []byte {
@@ -148,7 +169,7 @@ func TestHardMemoryMaxBytesWithoutEviction(t *testing.T) {
 }
 
 func TestZeroDiskAndZeroSQLiteObjectWritesAndRestartHydration(t *testing.T) {
-	b, ctx, gate, svc := setupSQLiteMemoryBackend(t, quota.Config{})
+	b, ctx, gate, dirs := setupSQLiteMemoryBackend(t, quota.Config{})
 
 	bkt, err := b.CreateBucket(ctx, storage.CreateBucketInput{
 		Name:        "ephemeral-bucket",
@@ -233,7 +254,7 @@ func TestZeroDiskAndZeroSQLiteObjectWritesAndRestartHydration(t *testing.T) {
 	if sc.LogicalBytes != 0 || sc.ObjectCount != 0 {
 		t.Fatalf("sqlite bucket counters mutated: %+v, want zeros", sc)
 	}
-	for _, dir := range []string{svc.Dirs.CASDir, svc.Dirs.BucketsDir} {
+	for _, dir := range []string{dirs.CASDir, dirs.BucketsDir} {
 		if n := mustCountDirFiles(t, dir); n != 0 {
 			t.Fatalf("expected 0 files under %s, found %d", dir, n)
 		}

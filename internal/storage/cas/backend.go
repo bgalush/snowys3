@@ -187,6 +187,62 @@ func (b *Backend) GetBucket(ctx context.Context, name string) (storage.Bucket, e
 	return selectCASBucketByName(ctx, name)
 }
 
+// ListBuckets returns all `cas` buckets ordered by name ASC.
+func (b *Backend) ListBuckets(ctx context.Context) ([]storage.Bucket, error) {
+	rows, err := db.Select[bucketRow](ctx, `
+		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules, max_bytes, max_objects, logical_bytes, object_count, dirty_scan, created_at, updated_at
+		FROM buckets
+		WHERE storage_type = ?
+		ORDER BY name COLLATE BINARY ASC
+	`, string(storage.StorageCAS))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]storage.Bucket, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.toStorageBucket())
+	}
+	return out, nil
+}
+
+// UpdateBucket applies mutable bucket metadata and quota updates to a `cas` bucket.
+func (b *Backend) UpdateBucket(ctx context.Context, in storage.UpdateBucketInput) (storage.Bucket, error) {
+	if err := storage.ValidateUpdateBucketInput(in); err != nil {
+		return storage.Bucket{}, err
+	}
+	return sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) (storage.Bucket, error) {
+		cur, err := selectCASBucketByName(txCtx, in.Name)
+		if err != nil {
+			return storage.Bucket{}, err
+		}
+		vals := db.Values{"updated_at": date.Now(txCtx).UTC()}
+		if in.AnonymousAccess != nil {
+			vals["anonymous_access"] = string(*in.AnonymousAccess)
+		}
+		if in.CORSRules != nil {
+			if *in.CORSRules == "" {
+				vals["cors_rules"] = nil
+			} else {
+				cors := *in.CORSRules
+				vals["cors_rules"] = &cors
+			}
+		}
+		if in.MaxBytes != nil {
+			vals["max_bytes"] = *in.MaxBytes
+		}
+		if in.MaxObjects != nil {
+			vals["max_objects"] = *in.MaxObjects
+		}
+		if in.SetOwnerID {
+			vals["owner_id"] = in.OwnerID
+		}
+		if _, err := db.Table("buckets").WhereEq("id", cur.ID).Update(txCtx, vals); err != nil {
+			return storage.Bucket{}, err
+		}
+		return selectBucketByID(txCtx, cur.ID)
+	})
+}
+
 // DeleteBucket deletes an empty `cas` bucket, rejecting non-empty buckets with ErrBucketNotEmpty.
 func (b *Backend) DeleteBucket(ctx context.Context, name string) error {
 	return b.gate.Write(ctx, func(txCtx context.Context) error {
@@ -225,6 +281,10 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	}
 	if in.ContentLength > 0 && in.Body == nil {
 		return storage.Object{}, fmt.Errorf("%w: nil body with positive content length", storage.ErrInvalidArgument)
+	}
+	validator, err := storage.NewChecksumValidator(in.Checksum)
+	if err != nil {
+		return storage.Object{}, err
 	}
 
 	contentType := storage.NormalizeContentType(in.ContentType)
@@ -266,7 +326,7 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	}
 	defer res.Release()
 
-	staged, err := b.stagePayload(in.Body, in.ContentLength, res)
+	staged, err := b.stagePayload(in.Body, in.ContentLength, res, validator)
 	if err != nil {
 		return storage.Object{}, err
 	}
@@ -276,6 +336,7 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	if err != nil {
 		return storage.Object{}, err
 	}
+	obj.Checksum = staged.checksum
 
 	if len(oldBlobs) > 0 {
 		if unlinkErr := b.eagerUnlinkBlobs(context.WithoutCancel(ctx), oldBlobs); unlinkErr != nil {
@@ -569,7 +630,7 @@ func (b *Backend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput
 		now := date.Now(txCtx).UTC()
 		if _, err := db.Exec(txCtx, `
 			UPDATE buckets
-			SET logical_bytes = logical_bytes - ?, object_count = object_count - 1, updated_at = ?
+			SET logical_bytes = MAX(0, logical_bytes - ?), object_count = MAX(0, object_count - 1), updated_at = ?
 			WHERE id = ?
 		`, obj.Size, now, bucket.ID); err != nil {
 			return nil, err
@@ -1066,6 +1127,10 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 	if in.ContentLength > 0 && in.Body == nil {
 		return storage.MultipartPart{}, fmt.Errorf("%w: nil body with positive content length", storage.ErrInvalidArgument)
 	}
+	validator, err := storage.NewChecksumValidator(in.Checksum)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
 
 	bucket, err := selectCASBucketByName(ctx, in.Bucket)
 	if err != nil {
@@ -1094,7 +1159,7 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 	}
 	defer res.Release()
 
-	staged, err := b.stagePayload(in.Body, in.ContentLength, res)
+	staged, err := b.stagePayload(in.Body, in.ContentLength, res, validator)
 	if err != nil {
 		return storage.MultipartPart{}, err
 	}
@@ -1104,6 +1169,7 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 	if err != nil {
 		return storage.MultipartPart{}, err
 	}
+	part.Checksum = staged.checksum
 
 	if len(oldBlobs) > 0 {
 		if unlinkErr := b.eagerUnlinkBlobs(context.WithoutCancel(ctx), oldBlobs); unlinkErr != nil {
@@ -1920,7 +1986,7 @@ func (b *Backend) AbortMultipartUpload(ctx context.Context, in storage.AbortMult
 			return nil, err
 		}
 
-		upload, err := selectMultipartUploadRequired(txCtx, bucket.ID, in.Key, in.UploadID, bucket.Name)
+		upload, err := selectMultipartUploadForAbort(txCtx, bucket.ID, in.Key, in.UploadID, bucket.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -1953,6 +2019,42 @@ func (b *Backend) AbortMultipartUpload(ctx context.Context, in storage.AbortMult
 		return b.eagerUnlinkBlobs(context.WithoutCancel(ctx), partBlobs)
 	}
 	return nil
+}
+
+// ReapExpiredMultipartUploads aborts expired `cas` multipart uploads, releasing staged quota
+// and eagerly unlinking unreferenced part blobs.
+func (b *Backend) ReapExpiredMultipartUploads(ctx context.Context) (int, error) {
+	type expiredUpload struct {
+		BucketName string `db:"bucket_name"`
+		Key        string `db:"key"`
+		UploadID   string `db:"upload_id"`
+	}
+	now := date.Now(ctx).UTC()
+	rows, err := db.Select[expiredUpload](ctx, `
+		SELECT b.name AS bucket_name, u.key, u.upload_id
+		FROM multipart_uploads u
+		JOIN buckets b ON b.id = u.bucket_id
+		WHERE b.storage_type = ? AND u.expires_at <= ?
+		ORDER BY u.expires_at ASC
+	`, string(storage.StorageCAS), now)
+	if err != nil {
+		return 0, err
+	}
+	reaped := 0
+	for _, r := range rows {
+		if err := b.AbortMultipartUpload(ctx, storage.AbortMultipartUploadInput{
+			Bucket:   r.BucketName,
+			Key:      r.Key,
+			UploadID: r.UploadID,
+		}); err != nil {
+			if errors.Is(err, storage.ErrNoSuchUpload) || errors.Is(err, storage.ErrNoSuchBucket) {
+				continue
+			}
+			return reaped, err
+		}
+		reaped++
+	}
+	return reaped, nil
 }
 
 // ListMultipartUploads lists active multipart uploads ordered by (key COLLATE BINARY, upload_id)
@@ -2150,6 +2252,7 @@ type stagedBlob struct {
 	shardDir   string
 	blobPath   string
 	size       int64
+	checksum   storage.ChecksumValues
 	untrack    func()
 	removed    bool
 }
@@ -2164,7 +2267,7 @@ func (s *stagedBlob) cleanup() {
 	}
 }
 
-func (b *Backend) stagePayload(body io.Reader, declaredLen int64, res *quota.Reservation) (stagedBlob, error) {
+func (b *Backend) stagePayload(body io.Reader, declaredLen int64, res *quota.Reservation, validator *storage.ChecksumValidator) (stagedBlob, error) {
 	if body == nil {
 		body = bytes.NewReader(nil)
 	}
@@ -2189,7 +2292,11 @@ func (b *Backend) stagePayload(body io.Reader, declaredLen int64, res *quota.Res
 
 	shaH := sha256.New()
 	md5H := md5.New() // #nosec G401 -- S3 ETag specification requires MD5
-	mw := io.MultiWriter(f, shaH, md5H)
+	writers := []io.Writer{f, shaH, md5H}
+	if w := validator.Writer(); w != nil {
+		writers = append(writers, w)
+	}
+	mw := io.MultiWriter(writers...)
 
 	written, err := io.Copy(mw, res.BoundedReader(body))
 	if err != nil {
@@ -2199,6 +2306,14 @@ func (b *Backend) stagePayload(body io.Reader, declaredLen int64, res *quota.Res
 	if declaredLen >= 0 && written != declaredLen {
 		removeOnErr()
 		return stagedBlob{}, fmt.Errorf("%w: content length mismatch (declared %d, got %d)", storage.ErrInvalidArgument, declaredLen, written)
+	}
+
+	shaSum := shaH.Sum(nil)
+	md5Sum := md5H.Sum(nil)
+	checksumVals, err := validator.Verify(md5Sum, shaSum)
+	if err != nil {
+		removeOnErr()
+		return stagedBlob{}, err
 	}
 
 	if !b.devMode {
@@ -2213,8 +2328,8 @@ func (b *Backend) stagePayload(body io.Reader, declaredLen int64, res *quota.Res
 		return stagedBlob{}, fmt.Errorf("close staging file: %w", err)
 	}
 
-	sha256Hex := hex.EncodeToString(shaH.Sum(nil))
-	md5Hex := hex.EncodeToString(md5H.Sum(nil))
+	sha256Hex := hex.EncodeToString(shaSum)
+	md5Hex := hex.EncodeToString(md5Sum)
 	prefix := sha256Hex[:2]
 	shardDir := filepath.Join(b.dirs.CASBlobsDir(), prefix)
 
@@ -2226,6 +2341,7 @@ func (b *Backend) stagePayload(body io.Reader, declaredLen int64, res *quota.Res
 		shardDir:   shardDir,
 		blobPath:   filepath.Join(shardDir, sha256Hex),
 		size:       written,
+		checksum:   checksumVals,
 		untrack:    untrack,
 	}, nil
 }
@@ -2784,8 +2900,12 @@ func selectObjectListBatch(ctx context.Context, bucketID int64, prefix, cursor s
 		args = append(args, cursor)
 	}
 	if prefix != "" {
-		where += " AND key >= ? COLLATE BINARY AND SUBSTR(key, 1, ?) = ?"
-		args = append(args, prefix, utf8.RuneCountInString(prefix), prefix)
+		where += " AND key >= ? COLLATE BINARY"
+		args = append(args, prefix)
+		if upper, ok := storage.PrefixUpperBound(prefix); ok {
+			where += " AND key < ? COLLATE BINARY"
+			args = append(args, upper)
+		}
 	}
 	args = append(args, limit)
 
@@ -2800,8 +2920,8 @@ func selectObjectListBatch(ctx context.Context, bucketID int64, prefix, cursor s
 }
 
 func selectMultipartUploadListBatch(ctx context.Context, bucketID int64, prefix, keyMarker, uploadIDMarker string, limit int) ([]multipartUploadRow, error) {
-	where := "bucket_id = ?"
-	args := []any{bucketID}
+	where := "bucket_id = ? AND expires_at > ?"
+	args := []any{bucketID, date.Now(ctx).UTC()}
 
 	if keyMarker != "" && uploadIDMarker != "" {
 		where += " AND ((key > ? COLLATE BINARY) OR (key = ? COLLATE BINARY AND upload_id > ? COLLATE BINARY))"
@@ -2812,8 +2932,12 @@ func selectMultipartUploadListBatch(ctx context.Context, bucketID int64, prefix,
 	}
 
 	if prefix != "" {
-		where += " AND key >= ? COLLATE BINARY AND SUBSTR(key, 1, ?) = ?"
-		args = append(args, prefix, utf8.RuneCountInString(prefix), prefix)
+		where += " AND key >= ? COLLATE BINARY"
+		args = append(args, prefix)
+		if upper, ok := storage.PrefixUpperBound(prefix); ok {
+			where += " AND key < ? COLLATE BINARY"
+			args = append(args, upper)
+		}
 	}
 	args = append(args, limit)
 
@@ -2842,7 +2966,7 @@ func selectMultipartUploadByID(ctx context.Context, id int64, bucketName string)
 	return row.toStorageUpload(bucketName)
 }
 
-func selectMultipartUploadRequired(ctx context.Context, bucketID int64, key, uploadID, bucketName string) (storage.MultipartUpload, error) {
+func selectMultipartUploadForAbort(ctx context.Context, bucketID int64, key, uploadID, bucketName string) (storage.MultipartUpload, error) {
 	row, err := db.SelectOne[multipartUploadRow](ctx, `
 		SELECT id, upload_id, bucket_id, key, content_type, user_metadata, staged_bytes, expires_at, created_at, updated_at
 		FROM multipart_uploads
@@ -2855,6 +2979,17 @@ func selectMultipartUploadRequired(ctx context.Context, bucketID int64, key, upl
 		return storage.MultipartUpload{}, err
 	}
 	return row.toStorageUpload(bucketName)
+}
+
+func selectMultipartUploadRequired(ctx context.Context, bucketID int64, key, uploadID, bucketName string) (storage.MultipartUpload, error) {
+	up, err := selectMultipartUploadForAbort(ctx, bucketID, key, uploadID, bucketName)
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
+	if !up.ExpiresAt.IsZero() && !date.Now(ctx).UTC().Before(up.ExpiresAt) {
+		return storage.MultipartUpload{}, storage.ErrNoSuchUpload
+	}
+	return up, nil
 }
 
 func selectMultipartPartOptional(ctx context.Context, multipartUploadID int64, partNumber int) (*storage.MultipartPart, error) {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/bgalush/snowys3/internal/build"
 	"github.com/bgalush/snowys3/internal/server"
+	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 )
 
@@ -97,22 +98,30 @@ func newServeCmd() *cobra.Command {
 			defer stop()
 
 			srv, err := server.New(ctx, server.Config{
-				DataDir:           dataDir,
-				DBDir:             cfg.DBDir,
-				CASDir:            cfg.CASDir,
-				BucketsDir:        cfg.BucketsDir,
-				BackupDir:         cfg.BackupDir,
-				ListenAddr:        cfg.ListenAddr,
-				PublicURL:         cfg.PublicURL,
-				S3Domain:          cfg.S3Domain,
-				SecretKey:         cfg.SecretKey,
-				AllowedHosts:      cfg.AllowedHosts,
-				TrustedProxies:    cfg.TrustedProxies,
-				TLSCert:           cfg.TLSCert,
-				TLSKey:            cfg.TLSKey,
-				MetricsPublic:     cfg.MetricsPublic,
-				Dev:               cfg.Dev,
-				WorkerConcurrency: cfg.WorkerConcurrency,
+				DataDir:                 dataDir,
+				DBDir:                   cfg.DBDir,
+				CASDir:                  cfg.CASDir,
+				BucketsDir:              cfg.BucketsDir,
+				BackupDir:               cfg.BackupDir,
+				ListenAddr:              cfg.ListenAddr,
+				PublicURL:               cfg.PublicURL,
+				S3Domain:                cfg.S3Domain,
+				SecretKey:               cfg.SecretKey,
+				AllowedHosts:            cfg.AllowedHosts,
+				TrustedProxies:          cfg.TrustedProxies,
+				TLSCert:                 cfg.TLSCert,
+				TLSKey:                  cfg.TLSKey,
+				MetricsPublic:           cfg.MetricsPublic,
+				Dev:                     cfg.Dev,
+				WorkerConcurrency:       cfg.WorkerConcurrency,
+				DefaultBucketType:       storage.StorageType(cfg.DefaultBucketType),
+				AllowMemberBucketCreate: cfg.AllowMemberBucketCreate,
+				MemoryMaxBytes:          cfg.MemoryMaxBytes,
+				DiskMaxBytes:            cfg.DiskMaxBytes,
+				DiskMinFreeBytes:        cfg.DiskMinFreeBytes,
+				DefaultBucketMaxBytes:   cfg.DefaultBucketMaxBytes,
+				DefaultBucketMaxObjects: cfg.DefaultBucketMaxObjects,
+				MultipartTTL:            cfg.MultipartTTL,
 			})
 			if err != nil {
 				return err

@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Unified /snowy Landing Page, Probes, and REST Namespace
-All non-S3 endpoints MUST live under `/snowy` on non-virtual-hosted requests so `snowy` remains the sole reserved top-level path: `GET /snowy` serves the static HTML status page, `GET /` redirects to `/snowy` ONLY when unauthenticated (`Authorization == ""`, `RawQuery == ""`) and `Accept` prefers `text/html` (else S3 `ListBuckets`), `/snowy/healthz` and `/snowy/readyz` serve probes, and `/snowy/api/*` serves the Bearer JSON API.
+All non-S3 endpoints MUST live under `/snowy` on non-virtual-hosted requests so `snowy` remains the sole reserved top-level path: `GET /snowy` serves the static HTML status page, `GET /` redirects to `/snowy` ONLY when unauthenticated (`Authorization == ""`, `RawQuery == ""`) and `Accept` prefers `text/html` (else S3 `ListBuckets`), `/snowy/healthz` and `/snowy/readyz` serve probes, and `/snowy/api/v1/*` serves the Bearer JSON API.
 
 #### Scenario: Kubernetes readiness probe under /snowy
 - **WHEN** an unauthenticated probe client requests `GET /snowy/healthz` and `GET /snowy/readyz`
@@ -38,8 +38,8 @@ Effective external base URL and client IP resolution MUST follow across `/snowy*
 ## ADDED Requirements
 
 ### Requirement: Control-Plane REST Resource Endpoints and Error Envelope
-`/snowy/api/*` SHALL expose documented OpenAPI 3.1 endpoints for `bootstrap`, `login`, `logout`, `whoami`, `status`, `auth/tokens`, `users`, `keys`, `buckets` (including `scan` and `grants`), and `backups`, using the uniform JSON error envelope (`{"message": "...", "errors": {...}}`) and validating bidirectional route-to-spec parity.
+`/snowy/api/v1/*` SHALL expose documented OpenAPI 3.1 endpoints for `bootstrap`, `login`, `logout`, `whoami`, `status`, `auth/tokens`, `users`, `keys`, `buckets` (including `scan` and `grants`), and `backups`, using the uniform JSON error envelope (`{"message": "...", "errors": {...}}`) and validating bidirectional route-to-spec parity.
 
 #### Scenario: Bidirectional OpenAPI coverage matches all registered Control-Plane routes
-- **WHEN** automated feature tests compare registered `/snowy/api/*` routes against `/snowy/openapi.json`
+- **WHEN** automated feature tests compare registered `/snowy/api/v1/*` routes against `/snowy/api/v1/openapi.json`
 - **THEN** every registered route and HTTP method has a matching OpenAPI operation and schema with zero phantom paths

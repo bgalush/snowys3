@@ -5,11 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/naming"
 )
+
+// MultipartReaper is optionally implemented by storage backends to abort expired multipart uploads.
+type MultipartReaper interface {
+	ReapExpiredMultipartUploads(ctx context.Context) (int, error)
+}
 
 // Store routes bucket, object, and multipart storage operations across cas, filetree,
 // and memory backends, delegating intra-kind zero-copy operations where supported and
@@ -131,6 +137,109 @@ func (s *Store) GetBucket(ctx context.Context, name string) (Bucket, error) {
 		return Bucket{}, err
 	}
 	return b.GetBucket(ctx, name)
+}
+
+// ListBuckets returns all buckets across configured backends ordered by name ASC,
+// overlaying live RAM counters for memory buckets.
+func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.cas == nil && s.filetree == nil {
+		if s.memory == nil {
+			return nil, nil
+		}
+		return s.memory.ListBuckets(ctx)
+	}
+
+	type bucketRow struct {
+		ID              int64     `db:"id"`
+		Name            string    `db:"name"`
+		StorageType     string    `db:"storage_type"`
+		OwnerID         *int64    `db:"owner_id"`
+		AnonymousAccess string    `db:"anonymous_access"`
+		CORSRules       *string   `db:"cors_rules"`
+		MaxBytes        int64     `db:"max_bytes"`
+		MaxObjects      int64     `db:"max_objects"`
+		LogicalBytes    int64     `db:"logical_bytes"`
+		ObjectCount     int64     `db:"object_count"`
+		DirtyScan       bool      `db:"dirty_scan"`
+		CreatedAt       time.Time `db:"created_at"`
+		UpdatedAt       time.Time `db:"updated_at"`
+	}
+
+	rows, err := db.Select[bucketRow](ctx, `
+		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
+		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
+		       created_at, updated_at
+		FROM buckets
+		ORDER BY name COLLATE BINARY ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]Bucket, 0, len(rows))
+	for _, r := range rows {
+		var cors string
+		if r.CORSRules != nil {
+			cors = *r.CORSRules
+		}
+		bkt := Bucket{
+			ID:              r.ID,
+			Name:            r.Name,
+			StorageType:     StorageType(r.StorageType),
+			OwnerID:         r.OwnerID,
+			AnonymousAccess: AnonymousAccess(r.AnonymousAccess),
+			CORSRules:       cors,
+			MaxBytes:        r.MaxBytes,
+			MaxObjects:      r.MaxObjects,
+			LogicalBytes:    r.LogicalBytes,
+			ObjectCount:     r.ObjectCount,
+			DirtyScan:       r.DirtyScan,
+			CreatedAt:       r.CreatedAt,
+			UpdatedAt:       r.UpdatedAt,
+		}
+		if bkt.StorageType == StorageMemory && s.memory != nil {
+			if live, liveErr := s.memory.GetBucket(ctx, bkt.Name); liveErr == nil {
+				bkt = live
+			}
+		}
+		out = append(out, bkt)
+	}
+	return out, nil
+}
+
+// UpdateBucket resolves the bucket's storage backend and applies mutable bucket metadata updates.
+func (s *Store) UpdateBucket(ctx context.Context, in UpdateBucketInput) (Bucket, error) {
+	if err := ValidateUpdateBucketInput(in); err != nil {
+		return Bucket{}, err
+	}
+	b, err := s.resolveBucketBackend(ctx, in.Name)
+	if err != nil {
+		return Bucket{}, err
+	}
+	return b.UpdateBucket(ctx, in)
+}
+
+// ReapExpiredMultipartUploads aborts expired multipart uploads across all configured backends.
+func (s *Store) ReapExpiredMultipartUploads(ctx context.Context) (int, error) {
+	total := 0
+	for _, b := range []Backend{s.cas, s.filetree, s.memory} {
+		if b == nil {
+			continue
+		}
+		reaper, ok := b.(MultipartReaper)
+		if !ok {
+			continue
+		}
+		n, err := reaper.ReapExpiredMultipartUploads(ctx)
+		total += n
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
 }
 
 // DeleteBucket resolves the bucket's storage backend and deletes the empty bucket.

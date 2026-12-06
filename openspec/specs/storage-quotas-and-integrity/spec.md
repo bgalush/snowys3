@@ -43,7 +43,7 @@ Every `PutObject` and `UploadPart` SHALL compute `SHA-256` (and `MD5` when neede
 - **THEN** the system deletes the staged temp file, commits no SQLite row, and returns HTTP `400 BadRequest` (`BadDigest`)
 
 ### Requirement: Throttled Background Bit-Rot Scrubber
-A scheduled background job SHALL verify stored objects ordered by oldest `last_verified_at` within an I/O budget—flagging any `cas` blob whose `SHA-256` mismatches or is missing, and any `filetree` object whose `size` and `mtime` match SQLite while its `SHA-256` mismatches. Corrupted objects MUST return `500 InternalError` rather than `200 OK` and surface in `/snowy`, `/snowy/api/status`, and `/snowy/metrics`.
+A scheduled background job SHALL verify stored objects ordered by oldest `last_verified_at` within an I/O budget—flagging any `cas` blob whose `SHA-256` mismatches or is missing, and any `filetree` object whose `size` and `mtime` match SQLite while its `SHA-256` mismatches. Corrupted objects MUST return `500 InternalError` rather than `200 OK` and surface in `/snowy`, `/snowy/api/v1/status`, and `/snowy/metrics`.
 
 #### Scenario: Scrubber detects silent bit-rot in a CAS blob
 - **WHEN** storage media corrupts bytes in `cas/blobs/ab/<sha256>` and the background scrubber checks that blob

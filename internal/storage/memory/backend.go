@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -17,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"go.laravel.com/date"
 	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/naming"
@@ -30,8 +32,9 @@ const defaultMultipartTTL = 7 * 24 * time.Hour
 // Backend implements storage.Backend purely in RAM, optionally persisting only bucket
 // definitions to SQLite when constructed with a non-nil WriterGate.
 type Backend struct {
-	gate *sqlitex.WriterGate
-	qm   *quota.Manager
+	gate         *sqlitex.WriterGate
+	qm           *quota.Manager
+	multipartTTL time.Duration
 
 	mu            sync.Mutex
 	nextBucketID  int64
@@ -97,14 +100,23 @@ type bucketRow struct {
 // New constructs a MemoryBackend. If gate is nil, buckets are kept solely in RAM;
 // if qm is nil, a default unlimited quota.Manager is used.
 func New(gate *sqlitex.WriterGate, qm *quota.Manager) *Backend {
+	return NewWithTTL(gate, qm, defaultMultipartTTL)
+}
+
+// NewWithTTL constructs a MemoryBackend with an explicit multipart upload TTL.
+func NewWithTTL(gate *sqlitex.WriterGate, qm *quota.Manager, multipartTTL time.Duration) *Backend {
 	if qm == nil {
 		qm = quota.NewManager(quota.Config{})
 	}
+	if multipartTTL <= 0 {
+		multipartTTL = defaultMultipartTTL
+	}
 	return &Backend{
-		gate:    gate,
-		qm:      qm,
-		buckets: make(map[string]*memBucket),
-		blobs:   make(map[string]*memBlob),
+		gate:         gate,
+		qm:           qm,
+		multipartTTL: multipartTTL,
+		buckets:      make(map[string]*memBucket),
+		blobs:        make(map[string]*memBlob),
 	}
 }
 
@@ -265,6 +277,143 @@ func (b *Backend) GetBucket(ctx context.Context, name string) (storage.Bucket, e
 	return cloneBucket(mb.bucket), nil
 }
 
+// ListBuckets returns all `memory` buckets ordered by name ASC with live RAM counters.
+func (b *Backend) ListBuckets(ctx context.Context) ([]storage.Bucket, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if b.gate != nil {
+		rows, err := db.Select[bucketRow](ctx, `
+			SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
+			       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
+			       created_at, updated_at
+			FROM buckets
+			WHERE storage_type = ?
+			ORDER BY name COLLATE BINARY ASC
+		`, string(storage.StorageMemory))
+		if err != nil {
+			return nil, err
+		}
+		out := make([]storage.Bucket, 0, len(rows))
+		for _, r := range rows {
+			bkt, err := b.GetBucket(ctx, r.Name)
+			if err != nil {
+				if errors.Is(err, storage.ErrNoSuchBucket) {
+					continue
+				}
+				return nil, err
+			}
+			out = append(out, bkt)
+		}
+		return out, nil
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	out := make([]storage.Bucket, 0, len(b.buckets))
+	for _, mb := range b.buckets {
+		if mb.deleting {
+			continue
+		}
+		out = append(out, cloneBucket(mb.bucket))
+	}
+	slices.SortFunc(out, func(a, c storage.Bucket) int {
+		return strings.Compare(a.Name, c.Name)
+	})
+	return out, nil
+}
+
+// UpdateBucket applies mutable bucket metadata and quota updates to SQLite (if attached) and RAM.
+func (b *Backend) UpdateBucket(ctx context.Context, in storage.UpdateBucketInput) (storage.Bucket, error) {
+	if err := ctx.Err(); err != nil {
+		return storage.Bucket{}, err
+	}
+	if err := storage.ValidateUpdateBucketInput(in); err != nil {
+		return storage.Bucket{}, err
+	}
+	if _, err := b.ensureBucket(ctx, in.Name); err != nil {
+		return storage.Bucket{}, err
+	}
+
+	now := nowUTC(ctx)
+	if b.gate != nil {
+		if err := b.persistBucketUpdate(ctx, in, now); err != nil {
+			return storage.Bucket{}, err
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[in.Name]
+	if !exists || mb.deleting {
+		return storage.Bucket{}, storage.ErrNoSuchBucket
+	}
+	applyBucketUpdateLocked(mb, in, now)
+	return cloneBucket(mb.bucket), nil
+}
+
+func (b *Backend) persistBucketUpdate(ctx context.Context, in storage.UpdateBucketInput, now time.Time) error {
+	return b.gate.Write(ctx, func(txCtx context.Context) error {
+		n, err := db.Table("buckets").
+			WhereEq("name", in.Name).
+			WhereEq("storage_type", string(storage.StorageMemory)).
+			Update(txCtx, buildBucketUpdateValues(in, now))
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return storage.ErrNoSuchBucket
+		}
+		return nil
+	})
+}
+
+func buildBucketUpdateValues(in storage.UpdateBucketInput, now time.Time) db.Values {
+	vals := db.Values{"updated_at": now}
+	if in.AnonymousAccess != nil {
+		vals["anonymous_access"] = string(*in.AnonymousAccess)
+	}
+	if in.CORSRules != nil {
+		if *in.CORSRules == "" {
+			vals["cors_rules"] = nil
+		} else {
+			cors := *in.CORSRules
+			vals["cors_rules"] = &cors
+		}
+	}
+	if in.MaxBytes != nil {
+		vals["max_bytes"] = *in.MaxBytes
+	}
+	if in.MaxObjects != nil {
+		vals["max_objects"] = *in.MaxObjects
+	}
+	if in.SetOwnerID {
+		vals["owner_id"] = in.OwnerID
+	}
+	return vals
+}
+
+func applyBucketUpdateLocked(mb *memBucket, in storage.UpdateBucketInput, now time.Time) {
+	if in.AnonymousAccess != nil {
+		mb.bucket.AnonymousAccess = *in.AnonymousAccess
+	}
+	if in.CORSRules != nil {
+		mb.bucket.CORSRules = *in.CORSRules
+	}
+	if in.MaxBytes != nil {
+		mb.bucket.MaxBytes = *in.MaxBytes
+	}
+	if in.MaxObjects != nil {
+		mb.bucket.MaxObjects = *in.MaxObjects
+	}
+	if in.SetOwnerID {
+		mb.bucket.OwnerID = cloneInt64Ptr(in.OwnerID)
+	}
+	mb.bucket.UpdatedAt = now
+}
+
 // DeleteBucket rejects non-empty buckets with ErrBucketNotEmpty and deletes empty buckets.
 func (b *Backend) DeleteBucket(ctx context.Context, name string) error {
 	if err := ctx.Err(); err != nil {
@@ -321,6 +470,10 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	}
 	if in.ContentLength > 0 && in.Body == nil {
 		return storage.Object{}, fmt.Errorf("%w: nil body with positive content length", storage.ErrInvalidArgument)
+	}
+	validator, err := storage.NewChecksumValidator(in.Checksum)
+	if err != nil {
+		return storage.Object{}, err
 	}
 
 	contentType := storage.NormalizeContentType(in.ContentType)
@@ -386,6 +539,10 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	shaHex := hex.EncodeToString(sum256[:])
 	sumMD5 := md5.Sum(data) // #nosec G401 -- S3 ETag requires MD5
 	etag := hex.EncodeToString(sumMD5[:])
+	checksumVals, err := verifyMemoryChecksum(validator, data, sumMD5[:], sum256[:])
+	if err != nil {
+		return storage.Object{}, err
+	}
 	newSize := int64(len(data))
 
 	var committed storage.Object
@@ -459,6 +616,7 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	if err != nil {
 		return storage.Object{}, err
 	}
+	committed.Checksum = checksumVals
 	return committed, nil
 }
 
@@ -908,7 +1066,7 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 		return storage.MultipartUpload{}, storage.ErrNoSuchBucket
 	}
 
-	now := time.Now().UTC()
+	now := nowUTC(ctx)
 	b.nextUploadID++
 	up := &memUpload{
 		upload: storage.MultipartUpload{
@@ -919,7 +1077,7 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 			Key:          in.Key,
 			ContentType:  contentType,
 			UserMetadata: cloneMap(userMeta),
-			ExpiresAt:    now.Add(defaultMultipartTTL),
+			ExpiresAt:    now.Add(b.multipartTTL),
 			CreatedAt:    now,
 			UpdatedAt:    now,
 		},
@@ -943,6 +1101,10 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 	if in.ContentLength > 0 && in.Body == nil {
 		return storage.MultipartPart{}, fmt.Errorf("%w: nil body with positive content length", storage.ErrInvalidArgument)
 	}
+	validator, err := storage.NewChecksumValidator(in.Checksum)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
 
 	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
 		return storage.MultipartPart{}, err
@@ -954,10 +1116,10 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 		b.mu.Unlock()
 		return storage.MultipartPart{}, storage.ErrNoSuchBucket
 	}
-	up, upExists := mb.uploads[in.UploadID]
-	if !upExists || up.upload.Key != in.Key {
+	up, upErr := lookupActiveUploadLocked(mb, in.UploadID, in.Key, nowUTC(ctx))
+	if upErr != nil {
 		b.mu.Unlock()
-		return storage.MultipartPart{}, storage.ErrNoSuchUpload
+		return storage.MultipartPart{}, upErr
 	}
 	bucketID := mb.bucket.ID
 	var existingPartBytes int64
@@ -997,6 +1159,10 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 	shaHex := hex.EncodeToString(sum256[:])
 	sumMD5 := md5.Sum(data) // #nosec G401 -- S3 part ETag requires MD5
 	etag := hex.EncodeToString(sumMD5[:])
+	checksumVals, err := verifyMemoryChecksum(validator, data, sumMD5[:], sum256[:])
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
 	newSize := int64(len(data))
 
 	var committed storage.MultipartPart
@@ -1008,9 +1174,9 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 		if !ok || bkt.deleting {
 			return storage.ErrNoSuchBucket
 		}
-		curUp, upOK := bkt.uploads[in.UploadID]
-		if !upOK || curUp.upload.Key != in.Key {
-			return storage.ErrNoSuchUpload
+		curUp, upErr := lookupActiveUploadLocked(bkt, in.UploadID, in.Key, nowUTC(ctx))
+		if upErr != nil {
+			return upErr
 		}
 
 		oldPart, hadPart := curUp.parts[in.PartNumber]
@@ -1051,6 +1217,7 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 	if err != nil {
 		return storage.MultipartPart{}, err
 	}
+	committed.Checksum = checksumVals
 	return committed, nil
 }
 
@@ -1098,9 +1265,9 @@ func (b *Backend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyI
 			return storage.ErrNoSuchBucket
 		}
 
-		up, upOK := dstBucket.uploads[in.UploadID]
-		if !upOK || up.upload.Key != in.DestKey {
-			return storage.ErrNoSuchUpload
+		up, upErr := lookupActiveUploadLocked(dstBucket, in.UploadID, in.DestKey, nowUTC(ctx))
+		if upErr != nil {
+			return upErr
 		}
 
 		srcObj, srcExists := srcBucket.objects[in.SourceKey]
@@ -1199,9 +1366,9 @@ func (b *Backend) CompleteMultipartUpload(ctx context.Context, in storage.Comple
 		if !exists || mb.deleting {
 			return storage.ErrNoSuchBucket
 		}
-		up, upOK := mb.uploads[in.UploadID]
-		if !upOK || up.upload.Key != in.Key {
-			return storage.ErrNoSuchUpload
+		up, upErr := lookupActiveUploadLocked(mb, in.UploadID, in.Key, nowUTC(ctx))
+		if upErr != nil {
+			return upErr
 		}
 
 		if len(in.Parts) == 0 {
@@ -1350,8 +1517,58 @@ func (b *Backend) AbortMultipartUpload(ctx context.Context, in storage.AbortMult
 		b.releaseSegmentsLocked(mp.segments)
 	}
 	mb.bucket.LogicalBytes -= up.upload.StagedBytes
+	if mb.bucket.LogicalBytes < 0 {
+		mb.bucket.LogicalBytes = 0
+	}
 	delete(mb.uploads, in.UploadID)
 	return nil
+}
+
+// ReapExpiredMultipartUploads aborts expired in-memory multipart uploads and releases their RAM blobs.
+func (b *Backend) ReapExpiredMultipartUploads(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	now := nowUTC(ctx)
+	type expiredTarget struct {
+		bucket   string
+		key      string
+		uploadID string
+	}
+
+	b.mu.Lock()
+	var expired []expiredTarget
+	for _, mb := range b.buckets {
+		if mb.deleting {
+			continue
+		}
+		for _, up := range mb.uploads {
+			if !up.upload.ExpiresAt.IsZero() && !now.Before(up.upload.ExpiresAt) {
+				expired = append(expired, expiredTarget{
+					bucket:   mb.bucket.Name,
+					key:      up.upload.Key,
+					uploadID: up.upload.UploadID,
+				})
+			}
+		}
+	}
+	b.mu.Unlock()
+
+	reaped := 0
+	for _, target := range expired {
+		if err := b.AbortMultipartUpload(ctx, storage.AbortMultipartUploadInput{
+			Bucket:   target.bucket,
+			Key:      target.key,
+			UploadID: target.uploadID,
+		}); err != nil {
+			if errors.Is(err, storage.ErrNoSuchUpload) || errors.Is(err, storage.ErrNoSuchBucket) {
+				continue
+			}
+			return reaped, err
+		}
+		reaped++
+	}
+	return reaped, nil
 }
 
 // ListMultipartUploads lists active multipart uploads ordered by (key, upload_id) with delimiter grouping.
@@ -1392,9 +1609,13 @@ func (b *Backend) ListMultipartUploads(ctx context.Context, in storage.ListMulti
 		return storage.ListMultipartUploadsOutput{}, storage.ErrNoSuchBucket
 	}
 
+	now := nowUTC(ctx)
 	items := make([]storage.MultipartUpload, 0, len(mb.uploads))
 	for _, up := range mb.uploads {
 		u := up.upload
+		if !u.ExpiresAt.IsZero() && !now.Before(u.ExpiresAt) {
+			continue
+		}
 		if !strings.HasPrefix(u.Key, in.Prefix) {
 			continue
 		}
@@ -1502,9 +1723,9 @@ func (b *Backend) ListParts(ctx context.Context, in storage.ListPartsInput) (sto
 	if !exists || mb.deleting {
 		return storage.ListPartsOutput{}, storage.ErrNoSuchBucket
 	}
-	up, upOK := mb.uploads[in.UploadID]
-	if !upOK || up.upload.Key != in.Key {
-		return storage.ListPartsOutput{}, storage.ErrNoSuchUpload
+	up, upErr := lookupActiveUploadLocked(mb, in.UploadID, in.Key, nowUTC(ctx))
+	if upErr != nil {
+		return storage.ListPartsOutput{}, upErr
 	}
 
 	out := storage.ListPartsOutput{
@@ -1817,4 +2038,31 @@ func (r *memReader) Close() error {
 	r.closed = true
 	r.segs = nil
 	return nil
+}
+
+func nowUTC(ctx context.Context) (t time.Time) {
+	defer func() {
+		if recover() != nil {
+			t = time.Now().UTC()
+		}
+	}()
+	return date.Now(ctx).UTC()
+}
+
+func lookupActiveUploadLocked(mb *memBucket, uploadID, key string, now time.Time) (*memUpload, error) {
+	up, ok := mb.uploads[uploadID]
+	if !ok || up.upload.Key != key {
+		return nil, storage.ErrNoSuchUpload
+	}
+	if !up.upload.ExpiresAt.IsZero() && !now.Before(up.upload.ExpiresAt) {
+		return nil, storage.ErrNoSuchUpload
+	}
+	return up, nil
+}
+
+func verifyMemoryChecksum(validator *storage.ChecksumValidator, data, md5Sum, sha256Sum []byte) (storage.ChecksumValues, error) {
+	if w := validator.Writer(); w != nil {
+		_, _ = w.Write(data)
+	}
+	return validator.Verify(md5Sum, sha256Sum)
 }

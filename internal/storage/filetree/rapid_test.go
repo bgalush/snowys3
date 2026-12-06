@@ -20,7 +20,6 @@ import (
 	"go.laravel.com/db"
 	"pgregory.net/rapid"
 
-	"github.com/bgalush/snowys3/bootstrap"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
@@ -723,22 +722,7 @@ func readAllRapid(t *rapid.T, rc io.ReadCloser) []byte {
 }
 
 func TestFiletreeBackendStateMachine(t *testing.T) {
-	dataDir := t.TempDir()
-	app, err := bootstrap.New(bootstrap.Config{DataDir: dataDir, Dev: true})
-	if err != nil {
-		t.Fatalf("bootstrap.New: %v", err)
-	}
-	t.Cleanup(func() { _ = app.Close() })
-
-	ctx := app.Context(context.Background())
-	if err := bootstrap.Migrate(ctx, app); err != nil {
-		t.Fatalf("bootstrap.Migrate: %v", err)
-	}
-
-	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
-	if err != nil {
-		t.Fatalf("layout.Resolve: %v", err)
-	}
+	ctx, dirs := openMigratedTestApp(t, t.TempDir())
 	gate := sqlitex.NewWriterGate()
 	qm := quota.NewManager(quota.Config{
 		DBDir:      dirs.DBDir,

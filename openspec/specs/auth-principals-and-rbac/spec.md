@@ -35,7 +35,7 @@ The system MUST guarantee at least one enabled `human` principal with `role = 'a
 Every principal SHALL hold one Control-Plane role: `admin` (full server, user, bucket, quota, backup, credential control, and implicit full S3 access), `member` (manages own credentials and authorized buckets), or `auditor` (read-only Control-Plane metadata and metrics visibility with zero secret visibility and zero implicit S3 object access).
 
 #### Scenario: Auditor inspects server metadata without seeing secrets or objects
-- **WHEN** an `auditor` queries `/snowy/api/buckets`, `/snowy/api/users`, and `/snowy/metrics`
+- **WHEN** an `auditor` queries `/snowy/api/v1/buckets`, `/snowy/api/v1/users`, and `/snowy/metrics`
 - **THEN** the Control Plane returns bucket, quota, user, and Prometheus metadata with all secret material omitted, and denies S3 object access unless explicitly granted via `bucket_grants`
 
 ### Requirement: Member Bucket Creation and Admin-Only Quota Ceilings
@@ -53,10 +53,10 @@ Bucket owners and `admin` principals SHALL be able to grant other `human` or `se
 - **THEN** `ci-runner` can use its own S3 credentials to list, upload, and download objects in `artifacts` without sharing Alice's credentials
 
 ### Requirement: Hashed Control-Plane Bearer Tokens
-Control-Plane API routes (`/snowy/api/*`) SHALL authenticate via `Authorization: Bearer snowy_tok_<id>_<secret>` tokens whose raw secret is returned once at creation and stored exclusively as a SHA-256 digest in SQLite (with optional `expires_at` and constant-time verification). `snowy login` SHALL exchange rate-limited `human` username+password credentials for a Bearer token.
+Control-Plane API routes (`/snowy/api/v1/*`) SHALL authenticate via `Authorization: Bearer snowy_tok_<id>_<secret>` tokens whose raw secret is returned once at creation and stored exclusively as a SHA-256 digest in SQLite (with optional `expires_at` and constant-time verification). `snowy login` SHALL exchange rate-limited `human` username+password credentials for a Bearer token.
 
 #### Scenario: Compromised database snapshot does not expose Control-Plane Bearer tokens
-- **WHEN** a Bearer token is created via `POST /snowy/api/auth/tokens` or minted for a `service` principal
+- **WHEN** a Bearer token is created via `POST /snowy/api/v1/auth/tokens` or minted for a `service` principal
 - **THEN** only the public `<id>` prefix and SHA-256 hash are stored in SQLite, and expired tokens are rejected automatically
 
 ### Requirement: Safe First-Boot Admin Bootstrap
@@ -64,10 +64,10 @@ Control-Plane API routes (`/snowy/api/*`) SHALL authenticate via `Authorization:
 
 #### Scenario: First production boot without env vars requires one-time setup token
 - **WHEN** `snowy serve` starts on an empty database without `--dev` and without `SNOWY_SERVER_BOOTSTRAP_ADMIN_*`
-- **THEN** the server logs a single-use setup token that `snowy init` / `POST /snowy/api/bootstrap` redeems once inside a serialized transaction to create the initial `human` `admin`, invalidating the setup token and returning an initial Bearer token
+- **THEN** the server logs a single-use setup token that `snowy init` / `POST /snowy/api/v1/bootstrap` redeems once inside a serialized transaction to create the initial `human` `admin`, invalidating the setup token and returning an initial Bearer token
 
 #### Scenario: Bootstrap rejected once initialized
-- **WHEN** a client sends `POST /snowy/api/bootstrap` after at least one user already exists
+- **WHEN** a client sends `POST /snowy/api/v1/bootstrap` after at least one user already exists
 - **THEN** the server rejects the request with `409 Conflict`
 
 ### Requirement: Atomic Last-Human-Admin Conflict and Member Quota Bounds
@@ -78,15 +78,15 @@ Role demotion, disablement, or deletion of a principal MUST execute the last-ena
 - **THEN** at most one succeeds and the second fails with `409 Conflict`
 
 ### Requirement: Bearer Token Lifecycle and Constant-Time Login Throttling
-Bearer tokens SHALL use `snowy_tok_<id>_<secret>` with underscore-free non-sequential `<id>` and debounced `last_used_at` updates on reads. `POST /snowy/api/login` MUST enforce constant-time password checks returning `401 Unauthorized` across unknown, disabled, and `service` accounts with dual-key `(username+ip, username, ip)` `429` throttling, while `POST /snowy/api/logout` revokes the presenting token and `PATCH /snowy/api/auth/tokens/{token}` updates mutable metadata (`name`, `expires_at`).
+Bearer tokens SHALL use `snowy_tok_<id>_<secret>` with underscore-free non-sequential `<id>` and debounced `last_used_at` updates on reads. `POST /snowy/api/v1/login` MUST enforce constant-time password checks returning `401` across unknown, disabled, and `service` accounts with dual-key `(username+ip, username, ip)` `429` throttling; `POST /snowy/api/v1/logout` revokes the presenting token and `PATCH /snowy/api/v1/auth/tokens/{token}` updates `name`/`expires_at`.
 
 #### Scenario: Logout revokes only the presenting Bearer token
-- **WHEN** a user holding two active Bearer tokens calls `POST /snowy/api/logout` using token A
+- **WHEN** a user holding two active Bearer tokens calls `POST /snowy/api/v1/logout` using token A
 - **THEN** token A immediately fails authentication with `401 Unauthorized` while token B remains valid
 
 ### Requirement: Bucket Grant Delegation Boundary
 Only `admin` principals and a bucket's owner (`owner_id`) SHALL create, modify, or revoke `bucket_grants` rows on that bucket. A collaborator holding the `manage` grant permission MAY perform S3 bucket-level management (`PutBucketPolicy`, `PutBucketCors`, `ListBucketMultipartUploads`, `AbortMultipartUpload`) without delegating new `bucket_grants` or deleting the bucket unless they own it or hold `admin`.
 
 #### Scenario: Collaborator with manage permission cannot grant third parties
-- **WHEN** collaborator Bob holds `manage` via `bucket_grants` on Alice's bucket and calls `PUT /snowy/api/buckets/alice-bucket/grants/carol`
+- **WHEN** collaborator Bob holds `manage` via `bucket_grants` on Alice's bucket and calls `PUT /snowy/api/v1/buckets/alice-bucket/grants/carol`
 - **THEN** the Control Plane rejects the request with `403 Forbidden`

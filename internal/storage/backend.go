@@ -16,6 +16,8 @@ type Backend interface {
 
 	CreateBucket(ctx context.Context, in CreateBucketInput) (Bucket, error)
 	GetBucket(ctx context.Context, name string) (Bucket, error)
+	ListBuckets(ctx context.Context) ([]Bucket, error)
+	UpdateBucket(ctx context.Context, in UpdateBucketInput) (Bucket, error)
 	DeleteBucket(ctx context.Context, name string) error
 
 	PutObject(ctx context.Context, in PutObjectInput) (Object, error)

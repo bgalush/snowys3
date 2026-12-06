@@ -35,7 +35,25 @@
         }
       }
     },
-    "/snowy/api/status": {
+    "/snowy/api/v1/openapi.json": {
+      "get": {
+        "operationId": "getOpenAPISpec",
+        "summary": "OpenAPI 3.1 specification document",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 JSON document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/snowy/api/v1/status": {
       "get": {
         "operationId": "getStatus",
         "summary": "Server status and version metadata",

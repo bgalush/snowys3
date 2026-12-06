@@ -12,7 +12,7 @@ snowy serve --dev
 ```
 
 - **Control Plane & Status:** `http://127.0.0.1:9000/snowy`
-- **OpenAPI 3.1 Spec:** `http://127.0.0.1:9000/snowy/openapi.json`
+- **OpenAPI 3.1 Spec:** `http://127.0.0.1:9000/snowy/api/v1/openapi.json`
 - **Health & Readiness Probes:** `/snowy/healthz` and `/snowy/readyz`
 
 ## Container Image
