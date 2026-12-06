@@ -249,14 +249,14 @@ func TestServeRejectsExplicitUnimplementedOverrides(t *testing.T) {
 		t.Fatalf("unexpected stderr for --watch: %q", errOut.String())
 	}
 
-	t.Setenv("SNOWY_SERVER_METRICS_PUBLIC", "true")
+	t.Setenv("SNOWY_SERVER_SCRUBBER_INTERVAL", "12h")
 	out.Reset()
 	errOut.Reset()
 	if code := cli.Execute([]string{"serve"}, strings.NewReader(""), &out, &errOut); code == 0 {
-		t.Fatal("expected non-zero exit code for unimplemented SNOWY_SERVER_METRICS_PUBLIC override")
+		t.Fatal("expected non-zero exit code for unimplemented SNOWY_SERVER_SCRUBBER_INTERVAL override")
 	}
-	if !strings.Contains(errOut.String(), "--metrics-public") {
-		t.Fatalf("unexpected stderr for SNOWY_SERVER_METRICS_PUBLIC: %q", errOut.String())
+	if !strings.Contains(errOut.String(), "--scrubber-interval") {
+		t.Fatalf("unexpected stderr for SNOWY_SERVER_SCRUBBER_INTERVAL: %q", errOut.String())
 	}
 }
 
@@ -272,12 +272,13 @@ func TestServeActivatedPhase2StorageFlagsNotUnimplemented(t *testing.T) {
 		"--bootstrap-admin-username=admin",
 		"--bootstrap-admin-password=secret",
 		"--allow-member-bucket-create=false",
+		"--metrics-public=true",
 	}, map[string]string{})
 	if err != nil {
 		t.Fatalf("ResolveServeConfigFromFlags: %v", err)
 	}
 	if len(cfg.UnimplementedOverrides) != 0 {
-		t.Fatalf("activated storage/auth flags unexpectedly flagged unimplemented: %v", cfg.UnimplementedOverrides)
+		t.Fatalf("activated storage/auth/metrics flags unexpectedly flagged unimplemented: %v", cfg.UnimplementedOverrides)
 	}
 	if cfg.DefaultBucketType != "filetree" ||
 		cfg.MemoryMaxBytes != 256<<20 ||
@@ -288,13 +289,13 @@ func TestServeActivatedPhase2StorageFlagsNotUnimplemented(t *testing.T) {
 		cfg.MultipartTTL != 48*time.Hour ||
 		cfg.BootstrapAdminUsername != "admin" ||
 		cfg.BootstrapAdminPassword != "secret" ||
-		cfg.AllowMemberBucketCreate {
-		t.Fatalf("unexpected parsed storage/auth config: %+v", cfg)
+		cfg.AllowMemberBucketCreate ||
+		!cfg.MetricsPublic {
+		t.Fatalf("unexpected parsed storage/auth/metrics config: %+v", cfg)
 	}
 
-	// Verify remaining deferred Phase 2A-3/3 flags stay gated in UnimplementedOverrides.
+	// Verify remaining deferred Phase 3 flags stay gated in UnimplementedOverrides.
 	cfgDeferred, err := parseServeFlags(t, []string{
-		"--metrics-public=true",
 		"--watch=photos",
 		"--scrubber-interval=12h",
 		"--scrubber-budget=50MiB/min",
@@ -305,7 +306,6 @@ func TestServeActivatedPhase2StorageFlagsNotUnimplemented(t *testing.T) {
 		t.Fatalf("ResolveServeConfigFromFlags(deferred): %v", err)
 	}
 	for _, want := range []string{
-		"--metrics-public",
 		"--watch",
 		"--scrubber-interval",
 		"--scrubber-budget",

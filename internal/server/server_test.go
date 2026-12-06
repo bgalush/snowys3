@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"encoding/xml"
 	"errors"
@@ -1051,4 +1052,176 @@ func TestServerStartupBootstrapProductionSetupToken(t *testing.T) {
 		t.Fatalf("expected lock to be released on startup bootstrap failure: %v", err)
 	}
 	_ = lock.Release()
+}
+
+func TestServerMetricsEndpointRBACTrustHostsBypassAndBucketPruning(t *testing.T) {
+	srv, err := server.New(context.Background(), server.Config{
+		DataDir:                t.TempDir(),
+		PublicURL:              "https://storage.example.test",
+		Dev:                    false,
+		MetricsPublic:          false,
+		BootstrapAdminUsername: "ops-admin",
+		BootstrapAdminPassword: "super-secret-password",
+		WorkerConcurrency:      1,
+		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Hit probe and S3 planes so HTTP plane metrics are populated.
+	probeRec := doServerReq(srv, http.MethodGet, "http://10.244.0.15:9000/snowy/healthz", "", nil)
+	if probeRec.Code != http.StatusOK {
+		t.Fatalf("GET /snowy/healthz = %d, want 200", probeRec.Code)
+	}
+	s3Rec := doServerReq(srv, http.MethodGet, "http://127.0.0.1:9000/", "", nil)
+	if s3Rec.Code != http.StatusForbidden {
+		t.Fatalf("unsigned GET / = %d, want 403", s3Rec.Code)
+	}
+
+	// SigV4 GET /snowy/metrics still rejects reserved bucket name 'snowy' as 400 InvalidBucketName XML.
+	sigRec := httptest.NewRecorder()
+	sigReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/snowy/metrics", nil)
+	sigReq.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=abc/20261206/us-east-1/s3/aws4_request")
+	srv.Handler.ServeHTTP(sigRec, sigReq)
+	if sigRec.Code != http.StatusBadRequest || !strings.Contains(sigRec.Body.String(), "<Code>InvalidBucketName</Code>") {
+		t.Fatalf("SigV4 GET /snowy/metrics = %d %q, want 400 InvalidBucketName", sigRec.Code, sigRec.Body.String())
+	}
+
+	adminToken := loginServerAdmin(t, srv, "ops-admin", "super-secret-password")
+	auditorToken := createServerUserAndToken(t, srv, adminToken, "sec-auditor", "auditor")
+	memberToken := createServerUserAndToken(t, srv, adminToken, "dev-member", "member")
+
+	// /snowy/metrics bypasses TrustHosts (pod-IP Host) and enforces 401/403/200 RBAC.
+	unauthRec := doServerReq(srv, http.MethodGet, "http://10.244.0.15:9000/snowy/metrics", "", nil)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated pod-IP GET /snowy/metrics = %d, want 401", unauthRec.Code)
+	}
+	memberRec := doServerReq(srv, http.MethodGet, "http://10.244.0.15:9000/snowy/metrics", memberToken, nil)
+	if memberRec.Code != http.StatusForbidden {
+		t.Fatalf("member pod-IP GET /snowy/metrics = %d, want 403", memberRec.Code)
+	}
+
+	// Create a bucket via Control Plane, verify scrape exposes it, then delete it and verify pruning.
+	createRec := doServerReq(srv, http.MethodPost, "http://127.0.0.1:9000/snowy/api/v1/buckets", adminToken, map[string]any{
+		"name":         "metrics-prune-test",
+		"storage_type": "memory",
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /snowy/api/v1/buckets = %d %s, want 201", createRec.Code, createRec.Body.String())
+	}
+
+	auditorRec := doServerReq(srv, http.MethodGet, "http://10.244.0.15:9000/snowy/metrics", auditorToken, nil)
+	if auditorRec.Code != http.StatusOK {
+		t.Fatalf("auditor pod-IP GET /snowy/metrics = %d %s, want 200", auditorRec.Code, auditorRec.Body.String())
+	}
+	scrape1 := auditorRec.Body.String()
+	for _, want := range []string{
+		"go_goroutines ",
+		`snowy_bucket_logical_bytes{bucket="metrics-prune-test",storage_type="memory"} 0`,
+		`snowy_http_requests_total{method="GET",plane="probe",status_class="2xx"} 1`,
+		`snowy_http_requests_total{method="GET",plane="s3",status_class="4xx"} `,
+		`snowy_http_requests_total{method="POST",plane="control",status_class="2xx"} `,
+		`snowy_http_requests_total{method="GET",plane="metrics",status_class="4xx"} 2`,
+	} {
+		if !strings.Contains(scrape1, want) {
+			t.Errorf("metrics scrape missing %q\n%s", want, scrape1)
+		}
+	}
+
+	delRec := doServerReq(srv, http.MethodDelete, "http://127.0.0.1:9000/snowy/api/v1/buckets/metrics-prune-test", adminToken, nil)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /snowy/api/v1/buckets/metrics-prune-test = %d %s, want 204", delRec.Code, delRec.Body.String())
+	}
+
+	// Verify immediate pruning on srv.Metrics before any new RefreshBuckets call.
+	var directBuf bytes.Buffer
+	if err := srv.Metrics.WritePrometheus(&directBuf); err != nil {
+		t.Fatalf("WritePrometheus: %v", err)
+	}
+	if strings.Contains(directBuf.String(), "metrics-prune-test") {
+		t.Fatalf("deleted bucket series still present in srv.Metrics immediately after DELETE:\n%s", directBuf.String())
+	}
+
+	// Verify MetricsPublic: true serves unauthenticated pod-IP scrapes with 200 OK.
+	pubSrv, err := server.New(context.Background(), server.Config{
+		DataDir:           t.TempDir(),
+		PublicURL:         "https://storage.example.test",
+		Dev:               false,
+		MetricsPublic:     true,
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New(MetricsPublic): %v", err)
+	}
+	t.Cleanup(func() { _ = pubSrv.Close() })
+
+	pubRec := doServerReq(pubSrv, http.MethodGet, "http://10.244.0.15:9000/snowy/metrics", "", nil)
+	if pubRec.Code != http.StatusOK || !strings.Contains(pubRec.Body.String(), "go_goroutines ") {
+		t.Fatalf("public pod-IP GET /snowy/metrics = %d, want 200 Prometheus output", pubRec.Code)
+	}
+}
+
+func doServerReq(srv *server.Server, method, target, bearerToken string, body any) *httptest.ResponseRecorder {
+	var reader io.Reader
+	if body != nil {
+		raw, _ := json.Marshal(body)
+		reader = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, target, reader)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func loginServerAdmin(t *testing.T, srv *server.Server, username, password string) string {
+	t.Helper()
+	rec := doServerReq(srv, http.MethodPost, "http://127.0.0.1:9000/snowy/api/v1/login", "", map[string]any{
+		"username": username,
+		"password": password,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /snowy/api/v1/login = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Token == "" {
+		t.Fatalf("decode login token: %v (body=%s)", err, rec.Body.String())
+	}
+	return out.Token
+}
+
+func createServerUserAndToken(t *testing.T, srv *server.Server, adminToken, username, role string) string {
+	t.Helper()
+	userRec := doServerReq(srv, http.MethodPost, "http://127.0.0.1:9000/snowy/api/v1/users", adminToken, map[string]any{
+		"username": username,
+		"kind":     "service",
+		"role":     role,
+	})
+	if userRec.Code != http.StatusCreated {
+		t.Fatalf("POST /snowy/api/v1/users(%s) = %d %s, want 201", username, userRec.Code, userRec.Body.String())
+	}
+	tokRec := doServerReq(srv, http.MethodPost, "http://127.0.0.1:9000/snowy/api/v1/auth/tokens", adminToken, map[string]any{
+		"name": username + "-tok",
+		"user": username,
+	})
+	if tokRec.Code != http.StatusCreated {
+		t.Fatalf("POST /snowy/api/v1/auth/tokens(%s) = %d %s, want 201", username, tokRec.Code, tokRec.Body.String())
+	}
+	var out struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(tokRec.Body.Bytes(), &out); err != nil || out.Token == "" {
+		t.Fatalf("decode api token for %s: %v (body=%s)", username, err, tokRec.Body.String())
+	}
+	return out.Token
 }

@@ -1,0 +1,141 @@
+package metrics
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+
+	"github.com/bgalush/snowys3/actions"
+	imetrics "github.com/bgalush/snowys3/internal/metrics"
+	"github.com/bgalush/snowys3/models"
+	"github.com/bgalush/snowys3/services"
+)
+
+type errorEnvelope struct {
+	Message string `json:"message"`
+}
+
+// Handler returns an http.Handler serving Prometheus 0.0.4 metrics for GET/HEAD /snowy/metrics.
+//
+// Callers must attach the embedded *laravel.App context to r via
+// r.WithContext(app.Context(r.Context())) so Bearer authentication, bucket listing,
+// and SQLite integrity summary queries can resolve services and the database.
+//
+// When metricsPublic is false, unauthenticated callers receive 401 Unauthorized,
+// member tokens receive 403 Forbidden, and auditor/admin tokens receive 200 OK.
+func Handler(metricsPublic bool, reg *imetrics.Registry) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeJSONError(w, r, http.StatusMethodNotAllowed, "Method Not Allowed.")
+			return
+		}
+
+		ctx := r.Context()
+		activeReg := resolveRegistry(ctx, reg)
+
+		if !metricsPublic {
+			if ok := authorizeMetricsScrape(w, r, activeReg); !ok {
+				return
+			}
+		}
+
+		if svc := services.From(ctx); svc != nil && svc.Store != nil {
+			if err := activeReg.RefreshBuckets(ctx, svc.Store); err != nil {
+				writeJSONError(w, r, http.StatusInternalServerError, "Internal Server Error.")
+				return
+			}
+		}
+		if _, err := activeReg.RefreshIntegrity(ctx); err != nil {
+			writeJSONError(w, r, http.StatusInternalServerError, "Internal Server Error.")
+			return
+		}
+
+		var buf bytes.Buffer
+		if err := activeReg.WritePrometheus(&buf); err != nil {
+			writeJSONError(w, r, http.StatusInternalServerError, "Internal Server Error.")
+			return
+		}
+
+		w.Header().Set("Content-Type", imetrics.ContentType)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(buf.Bytes())
+		}
+	})
+}
+
+func resolveRegistry(ctx context.Context, reg *imetrics.Registry) *imetrics.Registry {
+	if reg != nil {
+		return reg
+	}
+	if svc := services.From(ctx); svc != nil {
+		if provider, ok := any(svc).(imetrics.Provider); ok {
+			if provided := provider.MetricsRegistry(); provided != nil {
+				return provided
+			}
+		}
+	}
+	return imetrics.NewRegistry()
+}
+
+func authorizeMetricsScrape(w http.ResponseWriter, r *http.Request, reg *imetrics.Registry) bool {
+	rawToken := extractBearerToken(r.Header.Get("Authorization"))
+	if rawToken == "" {
+		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeUnauthenticated)
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeJSONError(w, r, http.StatusUnauthorized, "Unauthenticated.")
+		return false
+	}
+
+	user, err := actions.AuthenticateBearerToken(r.Context(), rawToken)
+	if err != nil {
+		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeError)
+		writeJSONError(w, r, http.StatusInternalServerError, "Internal Server Error.")
+		return false
+	}
+	if user == nil {
+		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeInvalid)
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeJSONError(w, r, http.StatusUnauthorized, "Unauthenticated.")
+		return false
+	}
+
+	switch user.Role {
+	case models.RoleAdmin, models.RoleAuditor:
+		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeSuccess)
+		return true
+	case models.RoleMember:
+		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "This action is unauthorized.")
+		return false
+	default:
+		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeForbidden)
+		writeJSONError(w, r, http.StatusForbidden, "This action is unauthorized.")
+		return false
+	}
+}
+
+func extractBearerToken(header string) string {
+	trimmed := strings.TrimSpace(header)
+	if len(trimmed) < len("Bearer ") || !strings.EqualFold(trimmed[:len("Bearer ")], "Bearer ") {
+		return ""
+	}
+	return strings.TrimSpace(trimmed[len("Bearer "):])
+}
+
+func writeJSONError(w http.ResponseWriter, r *http.Request, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
+	payload, err := json.Marshal(errorEnvelope{Message: message})
+	if err != nil {
+		return
+	}
+	_, _ = w.Write(payload)
+}

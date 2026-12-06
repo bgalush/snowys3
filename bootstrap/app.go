@@ -27,6 +27,7 @@ import (
 
 	"github.com/bgalush/snowys3/commands"
 	"github.com/bgalush/snowys3/database/migrations"
+	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/cas"
@@ -70,6 +71,7 @@ type Config struct {
 	DefaultBucketMaxObjects int64
 	MultipartTTL            time.Duration
 	MetricsPublic           bool
+	Metrics                 *metrics.Registry
 	Logger                  *slog.Logger
 }
 
@@ -256,6 +258,7 @@ func New(cfg Config) (*laravel.App, error) {
 		DefaultBucketMaxObjects: cfg.DefaultBucketMaxObjects,
 		MultipartTTL:            cfg.MultipartTTL,
 		MetricsPublic:           cfg.MetricsPublic,
+		Metrics:                 cfg.Metrics,
 	}
 
 	opts := buildOptions(allowedHosts, proxies, svcOpts)

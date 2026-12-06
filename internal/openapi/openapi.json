@@ -35,6 +35,43 @@
         }
       }
     },
+    "/snowy/metrics": {
+      "get": {
+        "operationId": "getMetrics",
+        "summary": "Prometheus exposition metrics (requires auditor/admin Bearer token unless --metrics-public is enabled)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "responses": {
+          "200": {
+            "description": "Prometheus text exposition format 0.0.4",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated (when --metrics-public is false)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (member token when --metrics-public is false)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/snowy/api/v1/openapi.json": {
       "get": {
         "operationId": "getOpenAPISpec",
@@ -56,20 +93,14 @@
     "/snowy/api/v1/status": {
       "get": {
         "operationId": "getStatus",
-        "summary": "Server status and version metadata",
+        "summary": "Server status, version metadata, and storage integrity/scrubber health summary",
         "responses": {
           "200": {
-            "description": "Current server status",
+            "description": "Current server status and integrity summary",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": ["status", "version", "laravel_version"],
-                  "properties": {
-                    "status": { "type": "string" },
-                    "version": { "type": "string" },
-                    "laravel_version": { "type": "string" }
-                  }
+                  "$ref": "#/components/schemas/StatusResponse"
                 }
               }
             }
@@ -1043,6 +1074,468 @@
           }
         }
       }
+    },
+    "/snowy/api/v1/buckets": {
+      "get": {
+        "operationId": "listBuckets",
+        "summary": "List storage buckets visible to the authenticated principal",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "responses": {
+          "200": {
+            "description": "List of buckets ordered by name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/Bucket" }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createBucket",
+        "summary": "Create a storage bucket",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateBucketRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Bucket created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Bucket" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (e.g. member bucket creation disabled, quota raise, or non-admin owner assignment)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Specified owner principal not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "409": {
+            "description": "Bucket already exists",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/snowy/api/v1/buckets/{bucket}": {
+      "get": {
+        "operationId": "getBucket",
+        "summary": "Get a storage bucket by name",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Bucket name",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bucket details",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Bucket" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "updateBucket",
+        "summary": "Update bucket metadata, quotas, or ownership (storage_type is immutable)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Bucket name",
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateBucketRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated bucket details",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Bucket" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (e.g. member raising quota or setting 0 unlimited, or non-admin owner transfer)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket or target owner principal not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (including attempting to modify immutable storage_type)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteBucket",
+        "summary": "Delete an empty storage bucket",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Bucket name",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Bucket deleted"
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "409": {
+            "description": "Bucket is not empty",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/snowy/api/v1/buckets/{bucket}/grants": {
+      "get": {
+        "operationId": "listBucketGrants",
+        "summary": "List cross-principal collaboration grants on a bucket",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Bucket name",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List of bucket grants ordered by username",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/BucketGrant" }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/snowy/api/v1/buckets/{bucket}/grants/{user}": {
+      "put": {
+        "operationId": "upsertBucketGrant",
+        "summary": "Create or replace a principal's collaboration grant on a bucket (owner or admin only)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Bucket name",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "description": "Target principal username slug",
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertBucketGrantRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Bucket grant created or updated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BucketGrant" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (only admins and bucket owner may delegate grants)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket or target principal not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteBucketGrant",
+        "summary": "Revoke a principal's collaboration grant on a bucket (owner or admin only)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Bucket name",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "description": "Target principal username slug",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Bucket grant revoked"
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (only admins and bucket owner may revoke grants)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket, target principal, or bucket grant not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1083,6 +1576,40 @@
       "StorageType": {
         "type": "string",
         "enum": ["cas", "filetree", "memory"]
+      },
+      "AnonymousAccess": {
+        "type": "string",
+        "enum": ["private", "download", "public"]
+      },
+      "ScrubberSummary": {
+        "type": "object",
+        "required": ["state", "last_run_at", "last_verified_at"],
+        "properties": {
+          "state": { "type": "string", "enum": ["idle", "healthy", "degraded"] },
+          "last_run_at": { "type": ["string", "null"], "format": "date-time" },
+          "last_verified_at": { "type": ["string", "null"], "format": "date-time" }
+        }
+      },
+      "StatusResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "version",
+          "laravel_version",
+          "buckets_count",
+          "corrupted_objects",
+          "corrupted_blobs",
+          "scrubber"
+        ],
+        "properties": {
+          "status": { "type": "string", "enum": ["ok", "degraded"] },
+          "version": { "type": "string" },
+          "laravel_version": { "type": "string" },
+          "buckets_count": { "type": "integer", "format": "int64" },
+          "corrupted_objects": { "type": "integer", "format": "int64" },
+          "corrupted_blobs": { "type": "integer", "format": "int64" },
+          "scrubber": { "$ref": "#/components/schemas/ScrubberSummary" }
+        }
       },
       "CredentialGrant": {
         "type": "object",
@@ -1260,6 +1787,107 @@
             ]
           },
           "expires_at": { "type": ["string", "null"], "format": "date-time" }
+        }
+      },
+      "Bucket": {
+        "type": "object",
+        "required": [
+          "name",
+          "storage_type",
+          "owner_id",
+          "owner",
+          "anonymous_access",
+          "cors_rules",
+          "max_bytes",
+          "max_objects",
+          "logical_bytes",
+          "object_count",
+          "dirty_scan",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "name": { "type": "string" },
+          "storage_type": { "$ref": "#/components/schemas/StorageType" },
+          "owner_id": { "type": ["integer", "null"], "format": "int64" },
+          "owner": { "type": ["string", "null"] },
+          "anonymous_access": { "$ref": "#/components/schemas/AnonymousAccess" },
+          "cors_rules": { "type": ["string", "null"] },
+          "max_bytes": { "type": "integer", "format": "int64" },
+          "max_objects": { "type": "integer", "format": "int64" },
+          "logical_bytes": { "type": "integer", "format": "int64" },
+          "object_count": { "type": "integer", "format": "int64" },
+          "dirty_scan": { "type": "boolean" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "CreateBucketRequest": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string" },
+          "storage_type": {
+            "oneOf": [
+              { "$ref": "#/components/schemas/StorageType" },
+              { "type": "null" }
+            ]
+          },
+          "anonymous_access": {
+            "oneOf": [
+              { "$ref": "#/components/schemas/AnonymousAccess" },
+              { "type": "null" }
+            ]
+          },
+          "cors_rules": { "type": ["string", "null"] },
+          "max_bytes": { "type": "integer", "format": "int64", "minimum": 0 },
+          "max_objects": { "type": "integer", "format": "int64", "minimum": 0 },
+          "owner": { "type": "string" }
+        }
+      },
+      "UpdateBucketRequest": {
+        "type": "object",
+        "properties": {
+          "anonymous_access": { "$ref": "#/components/schemas/AnonymousAccess" },
+          "cors_rules": { "type": ["string", "null"] },
+          "max_bytes": { "type": "integer", "format": "int64", "minimum": 0 },
+          "max_objects": { "type": "integer", "format": "int64", "minimum": 0 },
+          "owner": { "type": ["string", "null"] }
+        }
+      },
+      "BucketGrant": {
+        "type": "object",
+        "required": [
+          "bucket",
+          "user_id",
+          "username",
+          "permissions",
+          "created_by_id",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "bucket": { "type": "string" },
+          "user_id": { "type": "integer", "format": "int64" },
+          "username": { "type": "string" },
+          "permissions": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/GrantPermission" }
+          },
+          "created_by_id": { "type": ["integer", "null"], "format": "int64" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "UpsertBucketGrantRequest": {
+        "type": "object",
+        "required": ["permissions"],
+        "properties": {
+          "permissions": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/components/schemas/GrantPermission" }
+          }
         }
       }
     }

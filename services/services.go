@@ -9,6 +9,7 @@ import (
 	"go.laravel.com/config"
 
 	"github.com/bgalush/snowys3/internal/build"
+	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
@@ -43,6 +44,7 @@ type Options struct {
 	DefaultBucketMaxObjects int64
 	MultipartTTL            time.Duration
 	MetricsPublic           bool
+	Metrics                 *metrics.Registry
 }
 
 type Services struct {
@@ -64,6 +66,7 @@ type Services struct {
 	DefaultBucketMaxObjects int64
 	MultipartTTL            time.Duration
 	MetricsPublic           bool
+	Metrics                 *metrics.Registry
 }
 
 func New(env *config.Env, app *laravel.App) Services {
@@ -86,6 +89,10 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 		qm := initQuotaManager(opts, dirs)
 		casB, ftB, memB, store := initStorage(opts, dirs, gate, qm, ttl)
 		codec := initSecretCodec(opts)
+		reg := opts.Metrics
+		if reg == nil {
+			reg = metrics.NewRegistry()
+		}
 
 		return Services{
 			DataDir:                 dirs.DataDir,
@@ -106,6 +113,7 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			DefaultBucketMaxObjects: opts.DefaultBucketMaxObjects,
 			MultipartTTL:            ttl,
 			MetricsPublic:           opts.MetricsPublic,
+			Metrics:                 reg,
 		}
 	}
 }
@@ -202,6 +210,22 @@ func initSecretCodec(opts Options) *s3auth.SecretCodec {
 		panic(fmt.Errorf("services: initialize S3 secret codec: %w", err))
 	}
 	return codec
+}
+
+// MetricsRegistry returns the shared Prometheus metrics registry (implements metrics.Provider).
+func (s *Services) MetricsRegistry() *metrics.Registry {
+	if s == nil {
+		return nil
+	}
+	return s.Metrics
+}
+
+// PruneBucketMetrics deletes bucket-labeled Prometheus time series after bucket deletion
+// (implements actions.BucketMetricsPruner).
+func (s *Services) PruneBucketMetrics(name string) {
+	if s != nil && s.Metrics != nil {
+		s.Metrics.PruneBucket(name)
+	}
 }
 
 func From(ctx context.Context) *Services {

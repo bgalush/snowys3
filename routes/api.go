@@ -3,24 +3,25 @@ package routes
 import (
 	"encoding/json"
 
-	laravel "go.laravel.com"
 	"go.laravel.com/auth"
 	"go.laravel.com/config"
 	"go.laravel.com/routing"
 	"go.laravel.com/web"
 
 	"github.com/bgalush/snowys3/handlers/bootstrap"
+	"github.com/bgalush/snowys3/handlers/bucketgrants"
+	"github.com/bgalush/snowys3/handlers/buckets"
 	"github.com/bgalush/snowys3/handlers/keys"
 	"github.com/bgalush/snowys3/handlers/sessions"
+	"github.com/bgalush/snowys3/handlers/status"
 	"github.com/bgalush/snowys3/handlers/tokens"
 	"github.com/bgalush/snowys3/handlers/users"
 	"github.com/bgalush/snowys3/internal/openapi"
 	"github.com/bgalush/snowys3/middleware"
-	"github.com/bgalush/snowys3/services"
 )
 
 func API(route *routing.Router, _ *config.Config) {
-	route.Get("/status", status)
+	route.Get("/status", status.Show)
 	route.Get("/openapi.json", openAPISpec)
 
 	route.Post("/bootstrap", bootstrap.Store)
@@ -46,16 +47,16 @@ func API(route *routing.Router, _ *config.Config) {
 		route.Get("/keys/{key}", keys.Show)
 		route.Patch("/keys/{key}", keys.Update)
 		route.Delete("/keys/{key}", keys.Destroy)
-	})
-}
 
-func status(r *web.Request) *web.Response {
-	svc := services.From(r)
+		route.Get("/buckets", buckets.Index)
+		route.Post("/buckets", buckets.Store)
+		route.Get("/buckets/{bucket}", buckets.Show)
+		route.Patch("/buckets/{bucket}", buckets.Update)
+		route.Delete("/buckets/{bucket}", buckets.Destroy)
 
-	return web.JSON(map[string]any{
-		"status":          "ok",
-		"version":         svc.Version,
-		"laravel_version": laravel.Version,
+		route.Get("/buckets/{bucket}/grants", bucketgrants.Index)
+		route.Put("/buckets/{bucket}/grants/{user}", bucketgrants.Upsert)
+		route.Delete("/buckets/{bucket}/grants/{user}", bucketgrants.Destroy)
 	})
 }
 
