@@ -1,0 +1,392 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/bgalush/snowys3/internal/naming"
+)
+
+type apiUser struct {
+	ID          int64   `json:"id" yaml:"id"`
+	Username    string  `json:"username" yaml:"username"`
+	Kind        string  `json:"kind" yaml:"kind"`
+	Role        string  `json:"role" yaml:"role"`
+	DisabledAt  *string `json:"disabled_at" yaml:"disabled_at"`
+	CreatedByID *int64  `json:"created_by_id" yaml:"created_by_id"`
+	CreatedAt   string  `json:"created_at" yaml:"created_at"`
+	UpdatedAt   string  `json:"updated_at" yaml:"updated_at"`
+}
+
+type apiToken struct {
+	UserID     int64   `json:"user_id" yaml:"user_id"`
+	TokenID    string  `json:"token_id" yaml:"token_id"`
+	Name       string  `json:"name" yaml:"name"`
+	LastUsedAt *string `json:"last_used_at" yaml:"last_used_at"`
+	ExpiresAt  *string `json:"expires_at" yaml:"expires_at"`
+	CreatedAt  string  `json:"created_at" yaml:"created_at"`
+	UpdatedAt  string  `json:"updated_at" yaml:"updated_at"`
+}
+
+type authSessionResponse struct {
+	User      apiUser  `json:"user" yaml:"user"`
+	Token     string   `json:"token" yaml:"token"`
+	TokenInfo apiToken `json:"token_info" yaml:"token_info"`
+}
+
+type apiScrubberSummary struct {
+	State          string  `json:"state" yaml:"state"`
+	LastRunAt      *string `json:"last_run_at" yaml:"last_run_at"`
+	LastVerifiedAt *string `json:"last_verified_at" yaml:"last_verified_at"`
+}
+
+type apiStatusResponse struct {
+	Status           string             `json:"status" yaml:"status"`
+	Version          string             `json:"version" yaml:"version"`
+	LaravelVersion   string             `json:"laravel_version" yaml:"laravel_version"`
+	BucketsCount     int64              `json:"buckets_count" yaml:"buckets_count"`
+	CorruptedObjects int64              `json:"corrupted_objects" yaml:"corrupted_objects"`
+	CorruptedBlobs   int64              `json:"corrupted_blobs" yaml:"corrupted_blobs"`
+	Scrubber         apiScrubberSummary `json:"scrubber" yaml:"scrubber"`
+}
+
+// newClientCommands returns the full Control-Plane and profile management command tree
+// for registration on the root Cobra command.
+func newClientCommands() []*cobra.Command {
+	return []*cobra.Command{
+		newInitCmd(),
+		newLoginCmd(),
+		newLogoutCmd(),
+		newWhoamiCmd(),
+		newStatusCmd(),
+		newUserCmd(),
+		newBucketCmd(),
+		newKeyCmd(),
+		newTokenCmd(),
+		newBackupCmd(),
+		newProfileCmd(),
+	}
+}
+
+func newInitCmd() *cobra.Command {
+	var cFlags clientFlagValues
+	var setupToken, username, password string
+	var noSave bool
+
+	cmd := &cobra.Command{
+		Use:   "init",
+		Short: "Bootstrap a fresh SnowyS3 server with the initial admin account",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, os.LookupEnv, true)
+			if err != nil {
+				return err
+			}
+			profileName := cfg.ProfileName
+			if profileName == "" {
+				profileName = "default"
+			}
+			if !naming.ValidResourceSlug(profileName) {
+				return fmt.Errorf("invalid profile name %q", profileName)
+			}
+
+			if strings.TrimSpace(setupToken) == "" {
+				setupToken, err = promptSecret(cmd, "Setup token")
+				if err != nil {
+					return errors.New("--setup-token is required in non-interactive mode")
+				}
+			}
+			if strings.TrimSpace(username) == "" {
+				username, err = promptLine(cmd, "Admin username")
+				if err != nil {
+					return errors.New("--username is required in non-interactive mode")
+				}
+			}
+			if password == "" {
+				password, err = promptSecret(cmd, "Admin password")
+				if err != nil {
+					return errors.New("--password is required in non-interactive mode")
+				}
+			}
+
+			client, err := NewControlPlaneClient(cfg)
+			if err != nil {
+				return err
+			}
+
+			payload := map[string]string{
+				"setup_token": strings.TrimSpace(setupToken),
+				"username":    strings.TrimSpace(username),
+				"password":    password,
+			}
+			var resp authSessionResponse
+			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/bootstrap", payload, &resp); err != nil {
+				return err
+			}
+
+			savedProfile := ""
+			if !noSave {
+				if err := saveSessionProfile(os.LookupEnv, profileName, cfg, resp.Token); err != nil {
+					return err
+				}
+				savedProfile = profileName
+			}
+
+			return renderAuthSession(cmd, cfg.Output, resp, cfg.Addr, savedProfile)
+		},
+	}
+
+	cFlags.bind(cmd.Flags())
+	cmd.Flags().StringVar(&setupToken, "setup-token", "", "One-time server bootstrap setup token")
+	cmd.Flags().StringVar(&username, "username", "", "Initial admin username")
+	cmd.Flags().StringVar(&password, "password", "", "Initial admin password")
+	cmd.Flags().BoolVar(&noSave, "no-save", false, "Do not save session token to profiles.yaml")
+	return cmd
+}
+
+func newLoginCmd() *cobra.Command {
+	var cFlags clientFlagValues
+	var username, password, tokenName, expires string
+	var noSave bool
+
+	cmd := &cobra.Command{
+		Use:   "login",
+		Short: "Authenticate with SnowyS3 and store a Control-Plane Bearer token",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, os.LookupEnv, true)
+			if err != nil {
+				return err
+			}
+			profileName := cfg.ProfileName
+			if profileName == "" {
+				profileName = "default"
+			}
+			if !naming.ValidResourceSlug(profileName) {
+				return fmt.Errorf("invalid profile name %q", profileName)
+			}
+
+			if strings.TrimSpace(username) == "" {
+				username, err = promptLine(cmd, "Username")
+				if err != nil {
+					return errors.New("--username is required in non-interactive mode")
+				}
+			}
+			if password == "" {
+				password, err = promptSecret(cmd, "Password")
+				if err != nil {
+					return errors.New("--password is required in non-interactive mode")
+				}
+			}
+
+			expAt, err := parseExpiresFlag(expires)
+			if err != nil {
+				return err
+			}
+
+			client, err := NewControlPlaneClient(cfg)
+			if err != nil {
+				return err
+			}
+
+			payload := map[string]any{
+				"username": strings.TrimSpace(username),
+				"password": password,
+			}
+			if strings.TrimSpace(tokenName) != "" {
+				payload["token_name"] = strings.TrimSpace(tokenName)
+			}
+			if expAt != nil {
+				payload["expires_at"] = *expAt
+			}
+
+			var resp authSessionResponse
+			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/login", payload, &resp); err != nil {
+				return err
+			}
+
+			savedProfile := ""
+			if !noSave {
+				if err := saveSessionProfile(os.LookupEnv, profileName, cfg, resp.Token); err != nil {
+					return err
+				}
+				savedProfile = profileName
+			}
+
+			return renderAuthSession(cmd, cfg.Output, resp, cfg.Addr, savedProfile)
+		},
+	}
+
+	cFlags.bind(cmd.Flags())
+	cmd.Flags().StringVar(&username, "username", "", "Account username")
+	cmd.Flags().StringVar(&password, "password", "", "Account password")
+	cmd.Flags().StringVar(&tokenName, "token-name", "", "Optional label for the minted API token")
+	cmd.Flags().StringVar(&expires, "expires", "", "Optional token expiration (RFC3339 or duration like 24h, 7d)")
+	cmd.Flags().BoolVar(&noSave, "no-save", false, "Do not save session token to profiles.yaml")
+	return cmd
+}
+
+func newLogoutCmd() *cobra.Command {
+	var cFlags clientFlagValues
+
+	cmd := &cobra.Command{
+		Use:   "logout",
+		Short: "Revoke the active Control-Plane Bearer token and clear it from profiles.yaml",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, os.LookupEnv, false)
+			if err != nil {
+				return err
+			}
+			if err := requireAuthToken(cfg); err != nil {
+				return err
+			}
+			client, err := NewControlPlaneClient(cfg)
+			if err != nil {
+				return err
+			}
+			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/logout", nil, nil); err != nil {
+				return err
+			}
+
+			if cfg.ProfileName != "" {
+				if err := clearMatchingProfileToken(os.LookupEnv, cfg.ProfileName, cfg.Token); err != nil {
+					return err
+				}
+			}
+
+			if cfg.Output != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"status": "logged_out"})
+			}
+			_, err = fmt.Fprintln(cmd.OutOrStdout(), "Logged out.")
+			return err
+		},
+	}
+
+	cFlags.bind(cmd.Flags())
+	return cmd
+}
+
+func newWhoamiCmd() *cobra.Command {
+	var cFlags clientFlagValues
+
+	cmd := &cobra.Command{
+		Use:   "whoami",
+		Short: "Show the currently authenticated SnowyS3 principal",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, os.LookupEnv, false)
+			if err != nil {
+				return err
+			}
+			if err := requireAuthToken(cfg); err != nil {
+				return err
+			}
+			client, err := NewControlPlaneClient(cfg)
+			if err != nil {
+				return err
+			}
+			var user apiUser
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, "/snowy/api/v1/whoami", nil, &user); err != nil {
+				return err
+			}
+			return renderUserDetail(cmd, cfg.Output, user)
+		},
+	}
+
+	cFlags.bind(cmd.Flags())
+	return cmd
+}
+
+func newStatusCmd() *cobra.Command {
+	var cFlags clientFlagValues
+
+	cmd := &cobra.Command{
+		Use:   "status",
+		Short: "Show SnowyS3 server status, version, and storage integrity summary",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, os.LookupEnv, false)
+			if err != nil {
+				return err
+			}
+			client, err := NewControlPlaneClient(cfg)
+			if err != nil {
+				return err
+			}
+			var status apiStatusResponse
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, "/snowy/api/v1/status", nil, &status); err != nil {
+				return err
+			}
+			if cfg.Output != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, status)
+			}
+			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+				{"STATUS", status.Status},
+				{"VERSION", status.Version},
+				{"BUCKETS", strconv.FormatInt(status.BucketsCount, 10)},
+				{"CORRUPTED_OBJECTS", strconv.FormatInt(status.CorruptedObjects, 10)},
+				{"CORRUPTED_BLOBS", strconv.FormatInt(status.CorruptedBlobs, 10)},
+				{"SCRUBBER_STATE", status.Scrubber.State},
+				{"SCRUBBER_LAST_RUN", FormatOptionalTimestamp(status.Scrubber.LastRunAt)},
+				{"SCRUBBER_LAST_VERIFIED", FormatOptionalTimestamp(status.Scrubber.LastVerifiedAt)},
+			})
+		},
+	}
+
+	cFlags.bind(cmd.Flags())
+	return cmd
+}
+
+func saveSessionProfile(lookup envLookup, profileName string, cfg ClientConfig, token string) error {
+	pf, err := LoadProfiles(lookup)
+	if err != nil {
+		return err
+	}
+	prof := pf.Profiles[profileName]
+	prof.Addr = cfg.Addr
+	prof.Token = token
+	prof.CACert = cfg.CACert
+	prof.Insecure = cfg.Insecure
+	pf.Profiles[profileName] = prof
+	pf.ActiveProfile = profileName
+	return SaveProfiles(lookup, pf)
+}
+
+func clearMatchingProfileToken(lookup envLookup, profileName, token string) error {
+	pf, err := LoadProfiles(lookup)
+	if err != nil {
+		return err
+	}
+	prof, ok := pf.Profiles[profileName]
+	if !ok || prof.Token != token {
+		return nil
+	}
+	prof.Token = ""
+	pf.Profiles[profileName] = prof
+	return SaveProfiles(lookup, pf)
+}
+
+func renderAuthSession(cmd *cobra.Command, format OutputFormat, resp authSessionResponse, addr, savedProfile string) error {
+	if format != OutputTable {
+		return WriteStructured(cmd.OutOrStdout(), format, resp)
+	}
+	profileDisplay := "(not saved)"
+	if savedProfile != "" {
+		profileDisplay = savedProfile
+	}
+	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+		{"USER", resp.User.Username},
+		{"ROLE", resp.User.Role},
+		{"TOKEN_ID", resp.TokenInfo.TokenID},
+		{"EXPIRES", FormatOptionalTimestamp(resp.TokenInfo.ExpiresAt)},
+		{"PROFILE", profileDisplay},
+		{"ADDR", addr},
+	})
+}

@@ -1,0 +1,121 @@
+# End-to-end Control-Plane CLI workflow against a live SnowyS3 server
+# with isolated HOME and XDG_CONFIG_HOME (configured by tests/cli/cli_test.go).
+
+[!exec:sh] skip 'requires POSIX sh for background server readiness wait'
+
+# 1. Start a real SnowyS3 server in the background with declarative admin bootstrap.
+exec snowy serve --data-dir=$WORK/server --listen=127.0.0.1:19876 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+
+# Wait for /snowy/api/v1/status to respond.
+exec sh -c 'for i in $(seq 1 80); do snowy status --addr=http://127.0.0.1:19876 >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1'
+
+# 2. Check unauthenticated status in table and JSON formats.
+exec snowy status --addr=http://127.0.0.1:19876
+stdout 'STATUS\s+ok'
+
+exec snowy status --addr=http://127.0.0.1:19876 -o json
+stdout '"status": "ok"'
+
+# 3. Login stores active profile in $XDG_CONFIG_HOME/snowy/profiles.yaml.
+exec snowy login --addr=http://127.0.0.1:19876 --username=admin --password=supersecretpass
+stdout 'USER\s+admin'
+stdout 'PROFILE\s+default'
+exists $XDG_CONFIG_HOME/snowy/profiles.yaml
+
+# 4. Profile commands and whoami work using the saved active profile.
+exec snowy profile list
+stdout 'default'
+
+exec snowy whoami
+stdout 'NAME\s+admin'
+stdout 'ROLE\s+admin'
+
+# 5. Empty bucket list writes to stderr in table mode and [] to stdout in json/yaml modes.
+exec snowy bucket list
+! stdout .
+stderr 'No buckets found\.'
+
+exec snowy bucket list -o json
+stdout '^\[\]$'
+
+exec snowy bucket list -o yaml
+stdout '^\[\]$'
+
+# 6. User lifecycle + non-TTY -y confirmation guard.
+exec snowy user create alice --kind=human --role=member --password=alicepassword123
+stdout 'NAME\s+alice'
+
+exec snowy user list
+stdout 'NAME\s+KIND\s+ROLE\s+STATUS\s+CREATED'
+stdout 'alice\s+human\s+member\s+active'
+
+exec snowy user update alice --role=auditor
+stdout 'ROLE\s+auditor'
+
+! exec snowy user delete alice
+stderr '-y'
+
+# 7. Bucket lifecycle, grants, and force-delete flag wiring.
+exec snowy bucket create docs --type=cas --access=private
+stdout 'NAME\s+docs'
+
+exec snowy bucket list
+stdout 'NAME\s+TYPE\s+ACCESS\s+OBJECTS\s+SIZE\s+OWNER\s+CREATED'
+stdout 'docs\s+cas\s+private\s+0\s+0 B'
+
+exec snowy bucket update docs --access=download
+stdout 'ACCESS\s+download'
+
+exec snowy bucket grant docs alice --permissions=read,list
+stdout 'PERMISSIONS\s+read,list'
+
+exec snowy bucket grants docs
+stdout 'alice\s+read,list'
+
+exec snowy bucket ungrant docs alice
+stdout 'Revoked grant for alice on docs\.'
+
+# 8. S3 key creation with --save persists access_key_id into active profile.
+exec snowy key create cli-key --save
+stdout 'ACCESS_KEY\s+SNOWY'
+stdout 'SECRET_ACCESS_KEY\s+'
+
+exec snowy key list
+stdout 'ACCESS_KEY\s+NAME\s+GRANTS\s+EXPIRES\s+CREATED'
+stdout 'cli-key'
+
+exec snowy profile get default
+stdout 'ACCESS_KEY_ID\s+SNOWY'
+
+# 9. API token lifecycle.
+exec snowy token create deploy-token
+stdout 'TOKEN_ID\s+'
+stdout 'TOKEN\s+snowy_tok_'
+
+exec snowy token list
+stdout 'TOKEN_ID\s+NAME\s+EXPIRES\s+LAST_USED\s+CREATED'
+stdout 'deploy-token'
+
+# 10. Online backup create and list.
+exec snowy backup create
+stdout 'NAME\s+snowy-.*\.sqlite'
+
+exec snowy backup list
+stdout 'NAME\s+SIZE\s+CREATED'
+stdout 'snowy-.*\.sqlite'
+
+# 11. Non-TTY delete guard, bucket delete, user delete, and logout.
+! exec snowy bucket delete docs
+stderr '-y'
+
+exec snowy bucket delete docs -y
+stdout 'Deleted bucket docs\.'
+
+exec snowy user delete alice -y
+stdout 'Deleted user alice\.'
+
+exec snowy logout
+stdout 'Logged out\.'
+
+! exec snowy whoami
+stderr 'authentication token is required'
