@@ -9,6 +9,7 @@ import (
 	"go.laravel.com/routing"
 	"go.laravel.com/web"
 
+	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/services"
 )
 
@@ -21,7 +22,24 @@ func Web(route *routing.Router, _ *config.Config) {
 }
 
 func landing(r *web.Request) *web.Response {
-	svc := services.From(r)
+	var version string
+	if svc := services.From(r); svc != nil {
+		version = svc.Version
+	}
+
+	statusLine := ""
+	if summary, err := metrics.QueryIntegritySummary(r); err == nil {
+		if summary.CorruptedObjects > 0 || summary.CorruptedBlobs > 0 {
+			statusLine = fmt.Sprintf(
+				"\n    <p role=\"alert\"><strong>Status: Degraded</strong> — Integrity check detected %d corrupted object(s) and %d corrupted blob(s).</p>",
+				summary.CorruptedObjects,
+				summary.CorruptedBlobs,
+			)
+		} else {
+			statusLine = "\n    <p>Status: OK</p>"
+		}
+	}
+
 	page := fmt.Sprintf(`<!doctype html>
 <html lang="en">
 <head>
@@ -32,11 +50,11 @@ func landing(r *web.Request) *web.Response {
 <body>
   <main>
     <h1>SnowyS3</h1>
-    <p>Single-node S3-compatible object storage server.</p>
+    <p>Single-node S3-compatible object storage server.</p>%s
     <p>Version: <code>%s</code> | <a href="/snowy/api/v1/openapi.json">OpenAPI 3.1 Spec</a></p>
   </main>
 </body>
-</html>`, html.EscapeString(svc.Version))
+</html>`, statusLine, html.EscapeString(version))
 
 	return web.HTML(page)
 }
