@@ -1,0 +1,5 @@
+go test fuzz v1
+string("/bucket/a//b")
+string("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=60&x-amz-expires=600&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261206%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261206T120000Z&X-Amz-SignedHeaders=host&X-Amz-Signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+string("s3.local")
+string("")

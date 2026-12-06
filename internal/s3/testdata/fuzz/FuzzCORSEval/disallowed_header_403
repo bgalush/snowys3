@@ -1,0 +1,5 @@
+go test fuzz v1
+string("[{\"AllowedOrigins\":[\"*\"],\"AllowedMethods\":[\"PUT\"],\"AllowedHeaders\":[\"Content-Type\"]}]")
+string("https://app.example.com")
+string("PUT")
+string("X-Disallowed")

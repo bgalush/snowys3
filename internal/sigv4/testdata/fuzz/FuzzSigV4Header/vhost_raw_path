@@ -1,0 +1,7 @@
+go test fuzz v1
+string("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261206/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+string("/data//a/../b%24c?list-type=2&prefix=a+b")
+string("bucket.s3.example.test:9000")
+string("20261206T120000Z")
+string("UNSIGNED-PAYLOAD")
+string("")

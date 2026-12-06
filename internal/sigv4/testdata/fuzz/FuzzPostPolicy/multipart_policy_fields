@@ -1,0 +1,6 @@
+go test fuzz v1
+[]byte("--bnd\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nuser/${filename}\r\n--bnd\r\nContent-Disposition: form-data; name=\"X-Amz-Algorithm\"\r\n\r\nAWS4-HMAC-SHA256\r\n--bnd\r\nContent-Disposition: form-data; name=\"X-Amz-Credential\"\r\n\r\nAKIAIOSFODNN7EXAMPLE/20261206/us-east-1/s3/aws4_request\r\n--bnd\r\nContent-Disposition: form-data; name=\"X-Amz-Date\"\r\n\r\n20261206T120000Z\r\n--bnd\r\nContent-Disposition: form-data; name=\"policy\"\r\n\r\neyJleHBpcmF0aW9uIjoiMjAyNi0xMi0wNlQxMzowMDowMFoiLCJjb25kaXRpb25zIjpbeyJidWNrZXQiOiJ1cGxvYWRzIn1dfQ==\r\n--bnd\r\nContent-Disposition: form-data; name=\"X-Amz-Signature\"\r\n\r\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n--bnd\r\nContent-Disposition: form-data; name=\"file\"; filename=\"photo.jpg\"\r\n\r\npayload\r\n--bnd--\r\n")
+string("multipart/form-data; boundary=bnd")
+string("{\"expiration\":\"2026-12-06T13:00:00Z\",\"conditions\":[{\"bucket\":\"uploads\"},[\"starts-with\",\"$key\",\"user/\"],[\"content-length-range\",1,1024]]}")
+string("photo.jpg")
+string("https://app.example.test/done")

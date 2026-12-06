@@ -1,0 +1,11 @@
+go test fuzz v1
+string("198.51.100.50:5555")
+string("s3.local:9000")
+string("10.0.0.1")
+string("")
+string("spoof.example.com")
+string("")
+string("https")
+string("")
+string("")
+uint8(0)

@@ -1,0 +1,8 @@
+go test fuzz v1
+string("/src-bucket/dir/file%201.txt")
+string("staging.parquet")
+string("data")
+string("bytes=0-10")
+string("X-Amz-Meta-Author")
+string("alice")
+string("")

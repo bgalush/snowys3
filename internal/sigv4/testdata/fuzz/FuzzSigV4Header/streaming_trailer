@@ -1,0 +1,7 @@
+go test fuzz v1
+string("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261206/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+string("/bucket/stream.bin")
+string("s3.local")
+string("20261206T120000Z")
+string("STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER")
+string("")

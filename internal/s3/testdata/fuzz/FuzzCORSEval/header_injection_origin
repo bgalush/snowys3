@@ -1,0 +1,5 @@
+go test fuzz v1
+string("[{\"AllowedOrigins\":[\"*\"],\"AllowedMethods\":[\"GET\"]}]")
+string("https://evil.com\r\nInject: 1")
+string("GET")
+string("X-Test")

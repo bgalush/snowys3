@@ -1,0 +1,6 @@
+go test fuzz v1
+[]byte("")
+string("text/plain")
+string("{\"expiration\":\"2026-12-06T13:00:00Z\",\"conditions\":[[\"content-length-range\",100,10]]}")
+string("bad\x00name.txt")
+string("https://example.com/ok\r\nX-Injected: 1")

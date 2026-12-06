@@ -1,0 +1,11 @@
+go test fuzz v1
+string("127.0.0.1:8080")
+string("bad host\r\n")
+string("garbage, 203.0.113.1")
+string("")
+string("bad\r\nhost")
+string("")
+string("javascript")
+string("")
+string("ftp://invalid")
+uint8(0)
