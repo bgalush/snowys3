@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Runs the pinned Ceph `s3-tests` (s3tests_boto3/functional) conformance suite
+# against an ephemeral `snowy serve --dev` instance configured with either the
+# `cas` or `filetree` default bucket backend, enforcing the committed v0.1.0
+# exclusion manifest as a ratchet (any unexcluded test failure fails the run).
+#
+# Usage:
+#   STORAGE_BACKEND=cas ./tests/conformance/run_ceph_s3tests.sh
+#   STORAGE_BACKEND=filetree ./tests/conformance/run_ceph_s3tests.sh
+#   ./tests/conformance/run_ceph_s3tests.sh --bootstrap-only
+#   ./tests/conformance/run_ceph_s3tests.sh --print-exclusions [exclusions.txt]
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+STORAGE_BACKEND="${STORAGE_BACKEND:-cas}"
+SNOWY_BIN="${SNOWY_BIN:-${REPO_ROOT}/target/snowy}"
+EXCLUSIONS_FILE="${EXCLUSIONS_FILE:-${SCRIPT_DIR}/ceph_s3_tests_exclusions.txt}"
+CEPH_S3TESTS_REPO="${CEPH_S3TESTS_REPO:-https://github.com/ceph/s3-tests.git}"
+# Pinned 40-char commit SHA of upstream ceph/s3-tests (final archived master commit).
+CEPH_S3TESTS_REF="${CEPH_S3TESTS_REF:-5b3987116eca0b4b8fa57d6b10f3db57bab196b6}"
+CEPH_S3TESTS_DIR="${CEPH_S3TESTS_DIR:-}"
+SNOWY_LISTEN_ADDR="${SNOWY_LISTEN_ADDR:-127.0.0.1:19001}"
+JUNIT_OUT="${JUNIT_OUT:-}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+
+build_exclusion_expr() {
+	local exclusions_path="$1"
+
+	"$PYTHON_BIN" - "$exclusions_path" <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+token_re = re.compile(r"^[A-Za-z0-9_.:/\-]+$")
+patterns = []
+seen = set()
+
+with open(path, "r", encoding="utf-8") as fh:
+    for lineno, raw_line in enumerate(fh, start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not token_re.match(line):
+            print(
+                f"ERROR: invalid exclusion pattern on line {lineno} of {path}: {line!r}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if line in seen:
+            print(
+                f"ERROR: duplicate exclusion pattern on line {lineno} of {path}: {line!r}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        seen.add(line)
+        patterns.append(line)
+
+if not patterns:
+    print(f"ERROR: exclusion manifest {path} contains no patterns", file=sys.stderr)
+    sys.exit(2)
+
+print("not (" + " or ".join(patterns) + ")")
+PY
+}
+
+BOOTSTRAP_ONLY=0
+case "${1:-}" in
+	--print-exclusions)
+		build_exclusion_expr "${2:-${EXCLUSIONS_FILE}}"
+		exit 0
+		;;
+	--bootstrap-only)
+		BOOTSTRAP_ONLY=1
+		;;
+	"")
+		;;
+	*)
+		echo "Usage: $0 [--bootstrap-only | --print-exclusions [exclusions.txt]]" >&2
+		exit 2
+		;;
+esac
+
+case "$STORAGE_BACKEND" in
+	cas|filetree)
+		;;
+	*)
+		echo "ERROR: STORAGE_BACKEND must be 'cas' or 'filetree', got: ${STORAGE_BACKEND}" >&2
+		exit 2
+		;;
+esac
+
+required_cmds=(curl jq "$PYTHON_BIN")
+if [[ "$BOOTSTRAP_ONLY" -eq 0 && -z "$CEPH_S3TESTS_DIR" ]]; then
+	required_cmds+=(git)
+fi
+for cmd in "${required_cmds[@]}"; do
+	if ! command -v "$cmd" >/dev/null 2>&1; then
+		echo "ERROR: required command not found in PATH: $cmd" >&2
+		exit 1
+	fi
+done
+
+if [[ ! -x "$SNOWY_BIN" ]]; then
+	echo "ERROR: snowy binary not executable at $SNOWY_BIN (build with: CGO_ENABLED=0 go build -o target/snowy ./cmd/snowy)" >&2
+	exit 1
+fi
+
+if [[ ! -f "$EXCLUSIONS_FILE" ]]; then
+	echo "ERROR: exclusion manifest not found: $EXCLUSIONS_FILE" >&2
+	exit 1
+fi
+
+EXCLUSION_EXPR="$(build_exclusion_expr "$EXCLUSIONS_FILE")"
+
+SNOWY_HOST="${SNOWY_LISTEN_ADDR%:*}"
+SNOWY_PORT="${SNOWY_LISTEN_ADDR##*:}"
+if [[ -z "$SNOWY_HOST" || -z "$SNOWY_PORT" || "$SNOWY_HOST" == "$SNOWY_LISTEN_ADDR" ]]; then
+	echo "ERROR: SNOWY_LISTEN_ADDR must be host:port, got: ${SNOWY_LISTEN_ADDR}" >&2
+	exit 2
+fi
+
+WORK_DIR="$(mktemp -d)"
+ISOLATED_HOME="${WORK_DIR}/home"
+ISOLATED_XDG="${WORK_DIR}/config"
+mkdir -p "$ISOLATED_HOME" "$ISOLATED_XDG"
+
+SERVER_LOG="${WORK_DIR}/snowy-serve.log"
+S3TEST_CONF="${WORK_DIR}/s3tests.conf"
+JUNIT_FILE="${WORK_DIR}/ceph-s3tests-${STORAGE_BACKEND}.xml"
+SNOWY_PID=""
+
+cleanup() {
+	local exit_code=$?
+	if [[ -n "$SNOWY_PID" ]] && kill -0 "$SNOWY_PID" 2>/dev/null; then
+		kill -TERM "$SNOWY_PID" 2>/dev/null || true
+		wait "$SNOWY_PID" 2>/dev/null || true
+	fi
+	if [[ -n "$JUNIT_OUT" && -f "$JUNIT_FILE" ]]; then
+		mkdir -p "$(dirname "$JUNIT_OUT")"
+		cp "$JUNIT_FILE" "$JUNIT_OUT"
+	fi
+	if [[ $exit_code -ne 0 && -f "$SERVER_LOG" ]]; then
+		echo "--- snowy serve stderr/stdout (tail) ---" >&2
+		tail -n 100 "$SERVER_LOG" >&2 || true
+	fi
+	rm -rf "$WORK_DIR"
+	exit "$exit_code"
+}
+trap cleanup EXIT
+
+snowy_cli() {
+	HOME="$ISOLATED_HOME" \
+	XDG_CONFIG_HOME="$ISOLATED_XDG" \
+		"$SNOWY_BIN" "$@"
+}
+
+ADMIN_USER="ceph-main"
+ADMIN_PASS="ceph-main-pass-12345"
+ALT_USER="ceph-alt"
+ALT_PASS="ceph-alt-pass-12345"
+
+echo "Starting snowy serve --dev on http://${SNOWY_LISTEN_ADDR} with SNOWY_SERVER_DEFAULT_BUCKET_TYPE=${STORAGE_BACKEND}..."
+HOME="$ISOLATED_HOME" \
+XDG_CONFIG_HOME="$ISOLATED_XDG" \
+SNOWY_SERVER_LISTEN="$SNOWY_LISTEN_ADDR" \
+SNOWY_SERVER_DEFAULT_BUCKET_TYPE="$STORAGE_BACKEND" \
+SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE="true" \
+SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME="$ADMIN_USER" \
+SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD="$ADMIN_PASS" \
+	"$SNOWY_BIN" serve --dev >"$SERVER_LOG" 2>&1 &
+SNOWY_PID=$!
+
+BASE_URL="http://${SNOWY_LISTEN_ADDR}"
+ready=0
+for _ in $(seq 1 120); do
+	if ! kill -0 "$SNOWY_PID" 2>/dev/null; then
+		echo "ERROR: snowy serve exited prematurely before becoming ready" >&2
+		exit 1
+	fi
+	if curl -fsS "${BASE_URL}/snowy/readyz" >/dev/null 2>&1; then
+		ready=1
+		break
+	fi
+	sleep 0.25
+done
+if [[ "$ready" -ne 1 ]]; then
+	echo "ERROR: snowy serve did not become ready at ${BASE_URL}/snowy/readyz" >&2
+	exit 1
+fi
+
+echo "Bootstrapping main and alt users and minting S3 credentials via snowy CLI..."
+LOGIN_JSON="$(snowy_cli login \
+	--addr "$BASE_URL" \
+	--username "$ADMIN_USER" \
+	--password "$ADMIN_PASS" \
+	--no-save \
+	-o json)"
+ADMIN_TOKEN="$(printf '%s' "$LOGIN_JSON" | jq -er '.token')"
+MAIN_USER_ID="$(printf '%s' "$LOGIN_JSON" | jq -er '.user.id | tostring')"
+
+# Verify SNOWY_SERVER_DEFAULT_BUCKET_TYPE genuinely overrode --dev's memory default.
+PROBE_BUCKET="ceph-${STORAGE_BACKEND}-probe"
+PROBE_JSON="$(snowy_cli bucket create "$PROBE_BUCKET" \
+	--addr "$BASE_URL" \
+	--token "$ADMIN_TOKEN" \
+	-o json)"
+PROBE_TYPE="$(printf '%s' "$PROBE_JSON" | jq -er '.storage_type')"
+if [[ "$PROBE_TYPE" != "$STORAGE_BACKEND" ]]; then
+	echo "ERROR: default bucket type resolved to ${PROBE_TYPE:?}, expected ${STORAGE_BACKEND}" >&2
+	exit 1
+fi
+snowy_cli bucket delete "$PROBE_BUCKET" \
+	--addr "$BASE_URL" \
+	--token "$ADMIN_TOKEN" \
+	--yes >/dev/null
+
+ALT_USER_JSON="$(snowy_cli user create "$ALT_USER" \
+	--addr "$BASE_URL" \
+	--token "$ADMIN_TOKEN" \
+	--kind human \
+	--role member \
+	--password "$ALT_PASS" \
+	-o json)"
+ALT_USER_ID="$(printf '%s' "$ALT_USER_JSON" | jq -er '.id | tostring')"
+
+MAIN_KEY_JSON="$(snowy_cli key create "ceph-s3tests-main" \
+	--addr "$BASE_URL" \
+	--token "$ADMIN_TOKEN" \
+	--grants inherit \
+	--default-bucket-type "$STORAGE_BACKEND" \
+	-o json)"
+MAIN_ACCESS_KEY="$(printf '%s' "$MAIN_KEY_JSON" | jq -er '.credential.access_key_id')"
+MAIN_SECRET_KEY="$(printf '%s' "$MAIN_KEY_JSON" | jq -er '.secret_access_key')"
+
+ALT_KEY_JSON="$(snowy_cli key create "ceph-s3tests-alt" \
+	--addr "$BASE_URL" \
+	--token "$ADMIN_TOKEN" \
+	--user "$ALT_USER" \
+	--grants inherit \
+	--default-bucket-type "$STORAGE_BACKEND" \
+	-o json)"
+ALT_ACCESS_KEY="$(printf '%s' "$ALT_KEY_JSON" | jq -er '.credential.access_key_id')"
+ALT_SECRET_KEY="$(printf '%s' "$ALT_KEY_JSON" | jq -er '.secret_access_key')"
+
+cat >"$S3TEST_CONF" <<EOF
+[DEFAULT]
+host = ${SNOWY_HOST}
+port = ${SNOWY_PORT}
+is_secure = no
+
+[fixtures]
+bucket prefix = s3tests-{random}-
+
+[s3 main]
+user_id = ${MAIN_USER_ID}
+display_name = ${ADMIN_USER}
+email = main@snowys3.local
+access_key = ${MAIN_ACCESS_KEY}
+secret_key = ${MAIN_SECRET_KEY}
+
+[s3 alt]
+user_id = ${ALT_USER_ID}
+display_name = ${ALT_USER}
+email = alt@snowys3.local
+access_key = ${ALT_ACCESS_KEY}
+secret_key = ${ALT_SECRET_KEY}
+EOF
+
+# Validate generated INI syntax and required sections/keys.
+"$PYTHON_BIN" - "$S3TEST_CONF" <<'PY'
+import configparser
+import sys
+
+cfg = configparser.ConfigParser()
+read_ok = cfg.read(sys.argv[1], encoding="utf-8")
+if not read_ok:
+    raise SystemExit("ERROR: failed to read generated s3tests.conf")
+
+for section, keys in (
+    ("DEFAULT", ("host", "port", "is_secure")),
+    ("fixtures", ("bucket prefix",)),
+    ("s3 main", ("user_id", "display_name", "access_key", "secret_key")),
+    ("s3 alt", ("user_id", "display_name", "access_key", "secret_key")),
+):
+    if section != "DEFAULT" and not cfg.has_section(section):
+        raise SystemExit(f"ERROR: missing section [{section}] in s3tests.conf")
+    for key in keys:
+        val = cfg.get(section, key, fallback="").strip()
+        if not val:
+            raise SystemExit(f"ERROR: empty key {key!r} in section [{section}]")
+PY
+
+if [[ "$BOOTSTRAP_ONLY" -eq 1 ]]; then
+	echo "PASS: bootstrap, ${STORAGE_BACKEND} default-bucket probe, s3tests.conf generation, and exclusion parsing succeeded."
+	exit 0
+fi
+
+SUITE_DIR="$CEPH_S3TESTS_DIR"
+if [[ -z "$SUITE_DIR" ]]; then
+	SUITE_DIR="${WORK_DIR}/s3-tests"
+	echo "Fetching Ceph s3-tests (${CEPH_S3TESTS_REPO} @ ${CEPH_S3TESTS_REF})..."
+	git init -q "$SUITE_DIR"
+	git -C "$SUITE_DIR" remote add origin "$CEPH_S3TESTS_REPO"
+	git -C "$SUITE_DIR" fetch --depth 1 origin "$CEPH_S3TESTS_REF"
+	git -C "$SUITE_DIR" checkout -q FETCH_HEAD
+	echo "Checked out Ceph s3-tests commit: $(git -C "$SUITE_DIR" rev-parse HEAD)"
+fi
+
+VENV_DIR="${WORK_DIR}/venv"
+echo "Preparing isolated Python virtualenv for Ceph s3-tests..."
+"$PYTHON_BIN" -m venv "$VENV_DIR"
+"${VENV_DIR}/bin/pip" install --quiet --upgrade pip
+"${VENV_DIR}/bin/pip" install --quiet -r "${SUITE_DIR}/requirements.txt" pytest
+
+echo "Running Ceph s3-tests (backend=${STORAGE_BACKEND}) against ${BASE_URL}..."
+(
+	cd "$SUITE_DIR"
+	env \
+		-u AWS_ACCESS_KEY_ID \
+		-u AWS_SECRET_ACCESS_KEY \
+		-u AWS_SESSION_TOKEN \
+		-u AWS_ENDPOINT_URL \
+		-u AWS_ENDPOINT_URL_S3 \
+		-u AWS_PROFILE \
+		-u AWS_CONFIG_FILE \
+		-u AWS_SHARED_CREDENTIALS_FILE \
+		S3TEST_CONF="$S3TEST_CONF" \
+		"${VENV_DIR}/bin/pytest" \
+			s3tests_boto3/functional \
+			-m "not fails_on_aws" \
+			-k "$EXCLUSION_EXPR" \
+			--junitxml="$JUNIT_FILE" \
+			-v
+)
