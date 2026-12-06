@@ -13,7 +13,7 @@ import (
 func TestOpenAPISpecEndpointAndRouteCoverage(t *testing.T) {
 	client := tests.New(t)
 
-	client.GetJSON("/snowy/openapi.json").
+	client.GetJSON("/snowy/api/v1/openapi.json").
 		AssertOK().
 		AssertJSONPath("openapi", "3.1.0")
 
@@ -32,7 +32,7 @@ func TestOpenAPISpecEndpointAndRouteCoverage(t *testing.T) {
 	defer func() { _ = app.Close() }()
 
 	for _, rt := range app.Routes() {
-		if !strings.HasPrefix(rt.URI, "/snowy/api/") || strings.HasSuffix(rt.URI, "/{fallback...}") {
+		if !strings.HasPrefix(rt.URI, "/snowy/api/v1/") || strings.HasSuffix(rt.URI, "/{fallback...}") {
 			continue
 		}
 		methods, ok := doc.Paths[rt.URI]
@@ -56,5 +56,5 @@ func TestOpenAPILinkedFromLandingPage(t *testing.T) {
 
 	client.Get("/snowy").
 		AssertOK().
-		AssertSee("/snowy/openapi.json")
+		AssertSee("/snowy/api/v1/openapi.json")
 }

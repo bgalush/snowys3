@@ -83,6 +83,7 @@ type Object struct {
 	FileMtimeNs    *int64
 	CorruptedAt    *time.Time
 	LastVerifiedAt *time.Time
+	Checksum       ChecksumValues
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
 }
@@ -287,6 +288,16 @@ type CreateBucketInput struct {
 	MaxObjects      int64
 }
 
+type UpdateBucketInput struct {
+	Name            string
+	AnonymousAccess *AnonymousAccess
+	CORSRules       *string
+	MaxBytes        *int64
+	MaxObjects      *int64
+	SetOwnerID      bool
+	OwnerID         *int64
+}
+
 type PutObjectInput struct {
 	Bucket        string
 	Key           string
@@ -295,6 +306,7 @@ type PutObjectInput struct {
 	ContentType   string
 	UserMetadata  map[string]string
 	Preconditions Preconditions
+	Checksum      ChecksumSpec
 }
 
 type GetObjectInput struct {
@@ -400,6 +412,7 @@ type UploadPartInput struct {
 	PartNumber    int
 	ContentLength int64 // >= 0 if known, < 0 if unknown/chunked
 	Body          io.Reader
+	Checksum      ChecksumSpec
 }
 
 type UploadPartCopyInput struct {
@@ -422,6 +435,7 @@ type MultipartPart struct {
 	ETag              string
 	BlobID            *int64
 	BlobOffset        int64
+	Checksum          ChecksumValues
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
 }

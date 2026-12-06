@@ -271,8 +271,8 @@ func (r *serveFlagResolver) int64Val(flagName, envName string, flagVal, def int6
 	return val
 }
 
-func (r *serveFlagResolver) byteSizeVal(flagName, envName, flagVal, def string, positiveOnly bool) int64 {
-	raw, _ := r.stringVal(flagName, envName, flagVal, def, false, true)
+func (r *serveFlagResolver) byteSizeVal(flagName, envName, flagVal, def string, positiveOnly, unimplemented bool) int64 {
+	raw, _ := r.stringVal(flagName, envName, flagVal, def, false, unimplemented)
 	if r.err != nil {
 		return 0
 	}
@@ -288,8 +288,8 @@ func (r *serveFlagResolver) byteSizeVal(flagName, envName, flagVal, def string, 
 	return v
 }
 
-func (r *serveFlagResolver) durationVal(flagName, envName, flagVal, def string, positiveOnly bool) time.Duration {
-	raw, _ := r.stringVal(flagName, envName, flagVal, def, false, true)
+func (r *serveFlagResolver) durationVal(flagName, envName, flagVal, def string, positiveOnly, unimplemented bool) time.Duration {
+	raw, _ := r.stringVal(flagName, envName, flagVal, def, false, unimplemented)
 	if r.err != nil {
 		return 0
 	}
@@ -401,7 +401,7 @@ func (r *serveFlagResolver) resolveCoreFlags(flags *serveFlagValues) {
 	if cfg.Dev {
 		defaultBucketFallback = "memory"
 	}
-	cfg.DefaultBucketType, _ = r.stringVal("default-bucket-type", "SNOWY_SERVER_DEFAULT_BUCKET_TYPE", flags.defaultBucketType, defaultBucketFallback, false, true)
+	cfg.DefaultBucketType, _ = r.stringVal("default-bucket-type", "SNOWY_SERVER_DEFAULT_BUCKET_TYPE", flags.defaultBucketType, defaultBucketFallback, false, false)
 	if r.err != nil {
 		return
 	}
@@ -442,19 +442,19 @@ func (r *serveFlagResolver) resolveStorageAndMaintenanceFlags(flags *serveFlagVa
 		return
 	}
 	cfg := r.cfg
-	cfg.MemoryMaxBytes = r.byteSizeVal("memory-max-bytes", "SNOWY_SERVER_MEMORY_MAX_BYTES", flags.memoryMaxBytes, DefaultMemoryMaxBytes, true)
-	cfg.DiskMaxBytes = r.byteSizeVal("disk-max-bytes", "SNOWY_SERVER_DISK_MAX_BYTES", flags.diskMaxBytes, DefaultDiskMaxBytes, false)
-	cfg.DiskMinFreeBytes = r.byteSizeVal("disk-min-free-bytes", "SNOWY_SERVER_DISK_MIN_FREE_BYTES", flags.diskMinFreeBytes, DefaultDiskMinFreeBytes, false)
-	cfg.DefaultBucketMaxBytes = r.byteSizeVal("default-bucket-max-bytes", "SNOWY_SERVER_DEFAULT_BUCKET_MAX_BYTES", flags.defaultBucketMaxBytes, DefaultBucketMaxBytes, false)
+	cfg.MemoryMaxBytes = r.byteSizeVal("memory-max-bytes", "SNOWY_SERVER_MEMORY_MAX_BYTES", flags.memoryMaxBytes, DefaultMemoryMaxBytes, true, false)
+	cfg.DiskMaxBytes = r.byteSizeVal("disk-max-bytes", "SNOWY_SERVER_DISK_MAX_BYTES", flags.diskMaxBytes, DefaultDiskMaxBytes, false, false)
+	cfg.DiskMinFreeBytes = r.byteSizeVal("disk-min-free-bytes", "SNOWY_SERVER_DISK_MIN_FREE_BYTES", flags.diskMinFreeBytes, DefaultDiskMinFreeBytes, false, false)
+	cfg.DefaultBucketMaxBytes = r.byteSizeVal("default-bucket-max-bytes", "SNOWY_SERVER_DEFAULT_BUCKET_MAX_BYTES", flags.defaultBucketMaxBytes, DefaultBucketMaxBytes, false, false)
 
-	cfg.DefaultBucketMaxObjects = r.int64Val("default-bucket-max-objects", "SNOWY_SERVER_DEFAULT_BUCKET_MAX_OBJECTS", flags.defaultBucketMaxObjects, DefaultBucketMaxObjects, true)
+	cfg.DefaultBucketMaxObjects = r.int64Val("default-bucket-max-objects", "SNOWY_SERVER_DEFAULT_BUCKET_MAX_OBJECTS", flags.defaultBucketMaxObjects, DefaultBucketMaxObjects, false)
 	if r.err == nil && cfg.DefaultBucketMaxObjects < 0 {
 		r.err = fmt.Errorf("default-bucket-max-objects must be >= 0, got %d", cfg.DefaultBucketMaxObjects)
 		return
 	}
 
-	cfg.MultipartTTL = r.durationVal("multipart-ttl", "SNOWY_SERVER_MULTIPART_TTL", flags.multipartTTL, DefaultMultipartTTL, true)
-	cfg.ScrubberInterval = r.durationVal("scrubber-interval", "SNOWY_SERVER_SCRUBBER_INTERVAL", flags.scrubberInterval, DefaultScrubberInterval, false)
+	cfg.MultipartTTL = r.durationVal("multipart-ttl", "SNOWY_SERVER_MULTIPART_TTL", flags.multipartTTL, DefaultMultipartTTL, true, false)
+	cfg.ScrubberInterval = r.durationVal("scrubber-interval", "SNOWY_SERVER_SCRUBBER_INTERVAL", flags.scrubberInterval, DefaultScrubberInterval, false, true)
 
 	rawScrubBudget, _ := r.stringVal("scrubber-budget", "SNOWY_SERVER_SCRUBBER_BUDGET", flags.scrubberBudget, DefaultScrubberBudget, false, true)
 	if r.err == nil {
@@ -465,7 +465,7 @@ func (r *serveFlagResolver) resolveStorageAndMaintenanceFlags(flags *serveFlagVa
 		}
 	}
 
-	cfg.BackupInterval = r.durationVal("backup-interval", "SNOWY_SERVER_BACKUP_INTERVAL", flags.backupInterval, DefaultBackupInterval, false)
+	cfg.BackupInterval = r.durationVal("backup-interval", "SNOWY_SERVER_BACKUP_INTERVAL", flags.backupInterval, DefaultBackupInterval, false, true)
 	cfg.BackupRetention = r.intVal("backup-retention", "SNOWY_SERVER_BACKUP_RETENTION", flags.backupRetention, DefaultBackupRetention, true)
 	if r.err == nil && cfg.BackupRetention < 0 {
 		r.err = fmt.Errorf("backup-retention must be >= 0, got %d", cfg.BackupRetention)

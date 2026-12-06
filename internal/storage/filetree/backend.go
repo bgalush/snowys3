@@ -247,6 +247,65 @@ func (fb *FiletreeBackend) GetBucket(ctx context.Context, name string) (storage.
 	return fb.getBucket(ctx, name)
 }
 
+func (fb *FiletreeBackend) ListBuckets(ctx context.Context) ([]storage.Bucket, error) {
+	rows, err := db.Select[bucketRow](ctx, `
+		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
+		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
+		       created_at, updated_at
+		FROM buckets
+		WHERE storage_type = ?
+		ORDER BY name COLLATE BINARY ASC
+	`, string(storage.StorageFiletree))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]storage.Bucket, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.toStorage())
+	}
+	return out, nil
+}
+
+func (fb *FiletreeBackend) UpdateBucket(ctx context.Context, in storage.UpdateBucketInput) (storage.Bucket, error) {
+	if err := storage.ValidateUpdateBucketInput(in); err != nil {
+		return storage.Bucket{}, err
+	}
+	return sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (storage.Bucket, error) {
+		cur, err := selectBucketByName(txCtx, in.Name)
+		if err != nil {
+			return storage.Bucket{}, err
+		}
+		if cur.StorageType != storage.StorageFiletree {
+			return storage.Bucket{}, fmt.Errorf("%w: bucket %q is %q, not filetree", storage.ErrConflict, in.Name, cur.StorageType)
+		}
+		vals := db.Values{"updated_at": nowUTC(txCtx)}
+		if in.AnonymousAccess != nil {
+			vals["anonymous_access"] = string(*in.AnonymousAccess)
+		}
+		if in.CORSRules != nil {
+			if *in.CORSRules == "" {
+				vals["cors_rules"] = nil
+			} else {
+				cors := *in.CORSRules
+				vals["cors_rules"] = &cors
+			}
+		}
+		if in.MaxBytes != nil {
+			vals["max_bytes"] = *in.MaxBytes
+		}
+		if in.MaxObjects != nil {
+			vals["max_objects"] = *in.MaxObjects
+		}
+		if in.SetOwnerID {
+			vals["owner_id"] = in.OwnerID
+		}
+		if _, err := db.Table("buckets").WhereEq("id", cur.ID).Update(txCtx, vals); err != nil {
+			return storage.Bucket{}, err
+		}
+		return selectBucketByID(txCtx, cur.ID)
+	})
+}
+
 func (fb *FiletreeBackend) DeleteBucket(ctx context.Context, name string) error {
 	b, err := fb.getBucket(ctx, name)
 	if err != nil {
@@ -309,6 +368,10 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 	}
 	if in.Body == nil && in.ContentLength > 0 {
 		return storage.Object{}, fmt.Errorf("%w: nil body with positive content length", storage.ErrInvalidArgument)
+	}
+	validator, err := storage.NewChecksumValidator(in.Checksum)
+	if err != nil {
+		return storage.Object{}, err
 	}
 	contentType := storage.NormalizeContentType(in.ContentType)
 	userMeta, err := storage.NormalizeAndValidateUserMetadata(in.UserMetadata)
@@ -377,7 +440,7 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 	defer res.Release()
 
 	tmpRel := path.Join(stagingDirName, "put-"+uuid.NewString()+".tmp")
-	writtenSize, sha256Hex, md5Hex, err := fb.writeStagedFile(root, tmpRel, res.BoundedReader(body))
+	writtenSize, sha256Hex, md5Hex, checksumVals, err := fb.writeStagedFile(root, tmpRel, res.BoundedReader(body), validator)
 	if err != nil {
 		return storage.Object{}, err
 	}
@@ -386,7 +449,12 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 		return storage.Object{}, fmt.Errorf("%w: content length mismatch (got %d, want %d)", storage.ErrInvalidArgument, writtenSize, contentLength)
 	}
 
-	return fb.commitStagedObjectWithRoot(ctx, root, b.ID, key, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, res)
+	obj, err := fb.commitStagedObjectWithRoot(ctx, root, b.ID, key, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, res)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	obj.Checksum = checksumVals
+	return obj, nil
 }
 
 func (fb *FiletreeBackend) commitStagedObjectWithRoot(
@@ -984,7 +1052,7 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 	defer res.Release()
 
 	tmpRel := path.Join(stagingDirName, "put-"+uuid.NewString()+".tmp")
-	writtenSize, sha256Hex, md5Hex, err := fb.writeStagedFile(dstRoot, tmpRel, res.BoundedReader(srcFile))
+	writtenSize, sha256Hex, md5Hex, _, err := fb.writeStagedFile(dstRoot, tmpRel, res.BoundedReader(srcFile), nil)
 	if err != nil {
 		return storage.Object{}, err
 	}
@@ -1288,6 +1356,10 @@ func (fb *FiletreeBackend) UploadPart(ctx context.Context, in storage.UploadPart
 	if in.Body == nil && in.ContentLength > 0 {
 		return storage.MultipartPart{}, fmt.Errorf("%w: nil body with positive content length", storage.ErrInvalidArgument)
 	}
+	validator, err := storage.NewChecksumValidator(in.Checksum)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
 
 	b, err := fb.getBucket(ctx, in.Bucket)
 	if err != nil {
@@ -1336,7 +1408,7 @@ func (fb *FiletreeBackend) UploadPart(ctx context.Context, in storage.UploadPart
 	}
 	defer func() { _ = root.Close() }()
 
-	return fb.stageAndCommitPart(ctx, root, b.ID, upload.ID, in.UploadID, key, in.PartNumber, contentLength, res.BoundedReader(body), res)
+	return fb.stageAndCommitPart(ctx, root, b.ID, upload.ID, in.UploadID, key, in.PartNumber, contentLength, res.BoundedReader(body), res, validator)
 }
 
 func (fb *FiletreeBackend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyInput) (storage.MultipartPart, error) {
@@ -1456,7 +1528,7 @@ func (fb *FiletreeBackend) UploadPartCopy(ctx context.Context, in storage.Upload
 	}
 	defer func() { _ = dstRoot.Close() }()
 
-	return fb.stageAndCommitPart(ctx, dstRoot, dstBucket.ID, upload.ID, in.UploadID, dstKey, in.PartNumber, copyLen, res.BoundedReader(io.LimitReader(srcFile, copyLen)), res)
+	return fb.stageAndCommitPart(ctx, dstRoot, dstBucket.ID, upload.ID, in.UploadID, dstKey, in.PartNumber, copyLen, res.BoundedReader(io.LimitReader(srcFile, copyLen)), res, nil)
 }
 
 func (fb *FiletreeBackend) stageAndCommitPart(
@@ -1468,6 +1540,7 @@ func (fb *FiletreeBackend) stageAndCommitPart(
 	expectedLen int64,
 	src io.Reader,
 	res *quota.Reservation,
+	validator *storage.ChecksumValidator,
 ) (storage.MultipartPart, error) {
 	if err := fb.ensureStaging(root); err != nil {
 		return storage.MultipartPart{}, err
@@ -1478,7 +1551,7 @@ func (fb *FiletreeBackend) stageAndCommitPart(
 	}
 
 	tmpRel := path.Join(mpDirRel, fmt.Sprintf("%d.%s.tmp", partNumber, uuid.NewString()))
-	writtenSize, _, md5Hex, err := fb.writeStagedFile(root, tmpRel, src)
+	writtenSize, _, md5Hex, checksumVals, err := fb.writeStagedFile(root, tmpRel, src, validator)
 	if err != nil {
 		return storage.MultipartPart{}, err
 	}
@@ -1596,6 +1669,7 @@ func (fb *FiletreeBackend) stageAndCommitPart(
 	if bakRel != "" {
 		_ = root.Remove(bakRel)
 	}
+	part.Checksum = checksumVals
 	return part, nil
 }
 
@@ -1900,7 +1974,7 @@ func (fb *FiletreeBackend) AbortMultipartUpload(ctx context.Context, in storage.
 	defer unlockUpload()
 
 	err = fb.gate.Write(ctx, func(txCtx context.Context) error {
-		upload, err := selectUpload(txCtx, b.ID, key, in.UploadID)
+		upload, err := selectUploadForAbort(txCtx, b.ID, key, in.UploadID)
 		if err != nil {
 			return err
 		}
@@ -1910,7 +1984,7 @@ func (fb *FiletreeBackend) AbortMultipartUpload(ctx context.Context, in storage.
 		if upload.StagedBytes != 0 {
 			if _, err := db.Exec(txCtx, `
 				UPDATE buckets
-				SET logical_bytes = logical_bytes - ?, updated_at = ?
+				SET logical_bytes = MAX(0, logical_bytes - ?), updated_at = ?
 				WHERE id = ?`,
 				upload.StagedBytes, nowUTC(txCtx), b.ID,
 			); err != nil {
@@ -1929,6 +2003,39 @@ func (fb *FiletreeBackend) AbortMultipartUpload(ctx context.Context, in storage.
 		_ = root.Close()
 	}
 	return nil
+}
+
+func (fb *FiletreeBackend) ReapExpiredMultipartUploads(ctx context.Context) (int, error) {
+	type expiredUpload struct {
+		BucketName string `db:"bucket_name"`
+		Key        string `db:"key"`
+		UploadID   string `db:"upload_id"`
+	}
+	rows, err := db.Select[expiredUpload](ctx, `
+		SELECT b.name AS bucket_name, u.key, u.upload_id
+		FROM multipart_uploads u
+		JOIN buckets b ON b.id = u.bucket_id
+		WHERE b.storage_type = ? AND u.expires_at <= ?
+		ORDER BY u.expires_at ASC
+	`, string(storage.StorageFiletree), nowUTC(ctx))
+	if err != nil {
+		return 0, err
+	}
+	reaped := 0
+	for _, r := range rows {
+		if err := fb.AbortMultipartUpload(ctx, storage.AbortMultipartUploadInput{
+			Bucket:   r.BucketName,
+			Key:      r.Key,
+			UploadID: r.UploadID,
+		}); err != nil {
+			if errors.Is(err, storage.ErrNoSuchUpload) || errors.Is(err, storage.ErrNoSuchBucket) {
+				continue
+			}
+			return reaped, err
+		}
+		reaped++
+	}
+	return reaped, nil
 }
 
 func (fb *FiletreeBackend) ListMultipartUploads(ctx context.Context, in storage.ListMultipartUploadsInput) (storage.ListMultipartUploadsOutput, error) {
@@ -2153,35 +2260,49 @@ func (fb *FiletreeBackend) ensureStaging(root *os.Root) error {
 	return nil
 }
 
-func (fb *FiletreeBackend) writeStagedFile(root *os.Root, relPath string, src io.Reader) (int64, string, string, error) {
+func (fb *FiletreeBackend) writeStagedFile(root *os.Root, relPath string, src io.Reader, validator *storage.ChecksumValidator) (int64, string, string, storage.ChecksumValues, error) {
 	f, err := root.OpenFile(relPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, layout.FileMode)
 	if err != nil {
-		return 0, "", "", mapFSError(err)
+		return 0, "", "", storage.ChecksumValues{}, mapFSError(err)
 	}
 
 	shaH := sha256.New()
 	md5H := md5.New() // #nosec G401 -- S3 ETag specification requires MD5
-	mw := io.MultiWriter(f, shaH, md5H)
+	writers := []io.Writer{f, shaH, md5H}
+	if w := validator.Writer(); w != nil {
+		writers = append(writers, w)
+	}
+	mw := io.MultiWriter(writers...)
 
 	written, copyErr := io.Copy(mw, src)
 	if copyErr != nil {
 		_ = f.Close()
 		_ = root.Remove(relPath)
-		return 0, "", "", copyErr
+		return 0, "", "", storage.ChecksumValues{}, copyErr
 	}
+
+	shaSum := shaH.Sum(nil)
+	md5Sum := md5H.Sum(nil)
+	checksumVals, verifyErr := validator.Verify(md5Sum, shaSum)
+	if verifyErr != nil {
+		_ = f.Close()
+		_ = root.Remove(relPath)
+		return 0, "", "", storage.ChecksumValues{}, verifyErr
+	}
+
 	if !fb.devMode {
 		if syncErr := f.Sync(); syncErr != nil {
 			_ = f.Close()
 			_ = root.Remove(relPath)
-			return 0, "", "", syncErr
+			return 0, "", "", storage.ChecksumValues{}, syncErr
 		}
 	}
 	if closeErr := f.Close(); closeErr != nil {
 		_ = root.Remove(relPath)
-		return 0, "", "", closeErr
+		return 0, "", "", storage.ChecksumValues{}, closeErr
 	}
 
-	return written, hex.EncodeToString(shaH.Sum(nil)), hex.EncodeToString(md5H.Sum(nil)), nil
+	return written, hex.EncodeToString(shaSum), hex.EncodeToString(md5Sum), checksumVals, nil
 }
 
 func (fb *FiletreeBackend) concatenateParts(root *os.Root, mpDirRel string, partNums []int, tmpRel string) (int64, string, error) {
@@ -2502,7 +2623,7 @@ func selectObjectPage(ctx context.Context, bucketID int64, prefix, afterKey stri
 	if prefix != "" {
 		sb.WriteString(" AND key >= ? COLLATE BINARY")
 		args = append(args, prefix)
-		if upper, ok := prefixUpperBound(prefix); ok {
+		if upper, ok := storage.PrefixUpperBound(prefix); ok {
 			sb.WriteString(" AND key < ? COLLATE BINARY")
 			args = append(args, upper)
 		}
@@ -2550,7 +2671,7 @@ func (r uploadRow) toStorage(bucketName string) (storage.MultipartUpload, error)
 	}, nil
 }
 
-func selectUpload(ctx context.Context, bucketID int64, key, uploadID string) (storage.MultipartUpload, error) {
+func selectUploadForAbort(ctx context.Context, bucketID int64, key, uploadID string) (storage.MultipartUpload, error) {
 	row, err := db.SelectOne[uploadRow](ctx, `
 		SELECT id, upload_id, bucket_id, key, content_type, user_metadata,
 		       staged_bytes, expires_at, created_at, updated_at
@@ -2565,6 +2686,17 @@ func selectUpload(ctx context.Context, bucketID int64, key, uploadID string) (st
 	return row.toStorage("")
 }
 
+func selectUpload(ctx context.Context, bucketID int64, key, uploadID string) (storage.MultipartUpload, error) {
+	up, err := selectUploadForAbort(ctx, bucketID, key, uploadID)
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
+	if !up.ExpiresAt.IsZero() && !nowUTC(ctx).Before(up.ExpiresAt) {
+		return storage.MultipartUpload{}, storage.ErrNoSuchUpload
+	}
+	return up, nil
+}
+
 func selectUploadPage(ctx context.Context, bucketID int64, prefix, keyMarker, uploadIDMarker string, limit int) ([]uploadRow, error) {
 	var args []any
 	var sb strings.Builder
@@ -2572,13 +2704,13 @@ func selectUploadPage(ctx context.Context, bucketID int64, prefix, keyMarker, up
 		SELECT id, upload_id, bucket_id, key, content_type, user_metadata,
 		       staged_bytes, expires_at, created_at, updated_at
 		FROM multipart_uploads
-		WHERE bucket_id = ?`)
-	args = append(args, bucketID)
+		WHERE bucket_id = ? AND expires_at > ?`)
+	args = append(args, bucketID, nowUTC(ctx))
 
 	if prefix != "" {
 		sb.WriteString(" AND key >= ? COLLATE BINARY")
 		args = append(args, prefix)
-		if upper, ok := prefixUpperBound(prefix); ok {
+		if upper, ok := storage.PrefixUpperBound(prefix); ok {
 			sb.WriteString(" AND key < ? COLLATE BINARY")
 			args = append(args, upper)
 		}
@@ -2661,17 +2793,6 @@ func selectAllParts(ctx context.Context, uploadRowID int64) ([]storage.Multipart
 		out[i] = r.toStorage()
 	}
 	return out, nil
-}
-
-func prefixUpperBound(p string) (string, bool) {
-	b := []byte(p)
-	for i := len(b) - 1; i >= 0; i-- {
-		if b[i] < 0xff {
-			b[i]++
-			return string(b[:i+1]), true
-		}
-	}
-	return "", false
 }
 
 func normalizeListLimit(raw *int) (int, error) {

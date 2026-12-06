@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -27,7 +28,12 @@ import (
 	"github.com/bgalush/snowys3/commands"
 	"github.com/bgalush/snowys3/database/migrations"
 	"github.com/bgalush/snowys3/internal/sqlitex"
+	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/storage/cas"
+	"github.com/bgalush/snowys3/internal/storage/filetree"
 	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/internal/storage/memory"
+	"github.com/bgalush/snowys3/internal/storage/quota"
 	"github.com/bgalush/snowys3/jobs"
 	"github.com/bgalush/snowys3/routes"
 	"github.com/bgalush/snowys3/services"
@@ -42,20 +48,29 @@ func DefaultTrustedProxies() []string {
 }
 
 type Config struct {
-	DataDir           string
-	DBDir             string
-	CASDir            string
-	BucketsDir        string
-	BackupDir         string
-	ListenAddr        string
-	PublicURL         string
-	S3Domain          string
-	SecretKey         string
-	AllowedHosts      []string
-	TrustedProxies    []string
-	Dev               bool
-	WorkerConcurrency int
-	Logger            *slog.Logger
+	DataDir                 string
+	DBDir                   string
+	CASDir                  string
+	BucketsDir              string
+	BackupDir               string
+	ListenAddr              string
+	PublicURL               string
+	S3Domain                string
+	SecretKey               string
+	AllowedHosts            []string
+	TrustedProxies          []string
+	Dev                     bool
+	WorkerConcurrency       int
+	DefaultBucketType       storage.StorageType
+	AllowMemberBucketCreate bool
+	MemoryMaxBytes          int64
+	DiskMaxBytes            int64
+	DiskMinFreeBytes        int64
+	DefaultBucketMaxBytes   int64
+	DefaultBucketMaxObjects int64
+	MultipartTTL            time.Duration
+	MetricsPublic           bool
+	Logger                  *slog.Logger
 }
 
 func Options() laravel.Options {
@@ -63,6 +78,22 @@ func Options() laravel.Options {
 		[]string{"localhost", "127.0.0.1", "::1"},
 		DefaultTrustedProxies(),
 		services.Options{},
+	)
+}
+
+// OptionsForTesting returns laravel.Options with storage directories isolated inside dataDir.
+func OptionsForTesting(dataDir string) laravel.Options {
+	dirs, _ := layout.Resolve(layout.Options{DataDir: dataDir})
+	_ = dirs.Ensure()
+	return buildOptions(
+		[]string{"localhost", "127.0.0.1", "::1"},
+		DefaultTrustedProxies(),
+		services.Options{
+			Dirs:                    dirs,
+			Dev:                     true,
+			DefaultBucketType:       storage.StorageCAS,
+			AllowMemberBucketCreate: true,
+		},
 	)
 }
 
@@ -83,7 +114,7 @@ func buildOptions(allowedHosts, trustedProxies []string, svcOpts services.Option
 			m.Replace(middleware.TrustHosts{Hosts: slices.Clone(allowedHosts)})
 		},
 		Routes: laravel.Routes{
-			APIPrefix: "/snowy/api",
+			APIPrefix: "/snowy/api/v1",
 			Web:       routes.Web,
 			API:       routes.API,
 		},
@@ -157,10 +188,68 @@ func New(cfg Config) (*laravel.App, error) {
 	lcfg.Cache.Store = "memory"
 	lcfg.Session.Driver = "memory"
 
+	gate := sqlitex.NewWriterGate()
+	qm := quota.NewManager(quota.Config{
+		MemoryMaxBytes:   cfg.MemoryMaxBytes,
+		DiskMaxBytes:     cfg.DiskMaxBytes,
+		DiskMinFreeBytes: cfg.DiskMinFreeBytes,
+		DBDir:            dirs.DBDir,
+		CASDir:           dirs.CASDir,
+		BucketsDir:       dirs.BucketsDir,
+	})
+	casBackend, err := cas.New(cas.Config{
+		Dirs:         dirs,
+		Gate:         gate,
+		Quota:        qm,
+		DevMode:      cfg.Dev,
+		MultipartTTL: cfg.MultipartTTL,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init cas backend: %w", err)
+	}
+	ftBackend, err := filetree.New(filetree.Config{
+		Dirs:         dirs,
+		Gate:         gate,
+		Quota:        qm,
+		DevMode:      cfg.Dev,
+		MultipartTTL: cfg.MultipartTTL,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init filetree backend: %w", err)
+	}
+	memBackend := memory.NewWithTTL(gate, qm, cfg.MultipartTTL)
+	store := storage.NewStore(casBackend, ftBackend, memBackend)
+
+	defaultBucketType := cfg.DefaultBucketType
+	if defaultBucketType == "" {
+		if cfg.Dev {
+			defaultBucketType = storage.StorageMemory
+		} else {
+			defaultBucketType = storage.StorageCAS
+		}
+	} else if !defaultBucketType.Valid() {
+		return nil, fmt.Errorf("invalid default bucket type %q", cfg.DefaultBucketType)
+	}
+
 	svcOpts := services.Options{
-		Dirs:                   dirs,
-		HasPersistentSecretKey: persistentKey,
-		WriterGate:             sqlitex.NewWriterGate(),
+		Dirs:                    dirs,
+		HasPersistentSecretKey:  persistentKey,
+		Dev:                     cfg.Dev,
+		WriterGate:              gate,
+		Quota:                   qm,
+		CAS:                     casBackend,
+		Filetree:                ftBackend,
+		Memory:                  memBackend,
+		Store:                   store,
+		DefaultBucketType:       defaultBucketType,
+		AllowMemberBucketCreate: cfg.AllowMemberBucketCreate,
+		MemoryMaxBytes:          cfg.MemoryMaxBytes,
+		DiskMaxBytes:            cfg.DiskMaxBytes,
+		DiskMinFreeBytes:        cfg.DiskMinFreeBytes,
+		DefaultBucketMaxBytes:   cfg.DefaultBucketMaxBytes,
+		DefaultBucketMaxObjects: cfg.DefaultBucketMaxObjects,
+		MultipartTTL:            cfg.MultipartTTL,
+		MetricsPublic:           cfg.MetricsPublic,
 	}
 
 	opts := buildOptions(allowedHosts, proxies, svcOpts)

@@ -26,6 +26,8 @@ var (
 	ErrInsufficientStorage = errors.New("insufficient storage space available")
 	ErrConflict            = errors.New("operation conflicts with current resource state")
 	ErrCorruptedObject     = errors.New("stored object integrity check failed or payload missing")
+	ErrBadDigest           = errors.New("the Content-MD5 or checksum you specified did not match what we received")
+	ErrInvalidDigest       = errors.New("the Content-MD5 or checksum you specified is not valid")
 	ErrInvalidArgument     = errors.New("invalid argument")
 )
 
@@ -55,6 +57,8 @@ var errorMappings = []errorMapping{
 	{sentinel: ErrInsufficientStorage, httpStatus: http.StatusInsufficientStorage, code: "InsufficientStorage"},
 	{sentinel: ErrConflict, httpStatus: http.StatusConflict, code: "Conflict"},
 	{sentinel: ErrCorruptedObject, httpStatus: http.StatusInternalServerError, code: "InternalError"},
+	{sentinel: ErrBadDigest, httpStatus: http.StatusBadRequest, code: "BadDigest"},
+	{sentinel: ErrInvalidDigest, httpStatus: http.StatusBadRequest, code: "InvalidDigest"},
 	{sentinel: ErrInvalidArgument, httpStatus: http.StatusBadRequest, code: "InvalidArgument"},
 }
 

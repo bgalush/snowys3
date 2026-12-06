@@ -8,7 +8,7 @@
 ## 2. Principals, RBAC, Bootstrap & Bearer Authentication
 
 - [ ] 2.1 Add migrations and models for `users` (`human`/`service`), `user_identities`, `api_tokens` (`snowy_tok_<id>_<secret>` SHA-256), `server_bootstrap`, and `bucket_grants`, enforcing `admin`/`member`/`auditor` policies and atomic `BEGIN IMMEDIATE` `last-human-admin` `409 Conflict` checks; verify with `tests/feature/` RBAC and `-race` concurrency tests.
-- [ ] 2.2 Implement `auth.Via` Bearer guard (with debounced `last_used_at`), `POST /snowy/api/bootstrap` (`409` on re-entry), dual-key throttled constant-time `POST /snowy/api/login` (`401`/`429`), `POST /snowy/api/logout`, and `/snowy/api/auth/tokens` CRUD (`PATCH`); verify with `tests/feature/` auth & timing/rate-limit tests.
+- [ ] 2.2 Implement `auth.Via` Bearer guard (with debounced `last_used_at`), `POST /snowy/api/v1/bootstrap` (`409` on re-entry), dual-key throttled constant-time `POST /snowy/api/v1/login` (`401`/`429`), `POST /snowy/api/v1/logout`, and `/snowy/api/v1/auth/tokens` CRUD (`PATCH`); verify with `tests/feature/` auth & timing/rate-limit tests.
 
 ## 3. S3 Credentials, SigV4, Capability Matrix & Protocol Routing
 
@@ -17,4 +17,4 @@
 
 ## 4. Control-Plane OpenAPI Lockstep & Metrics
 
-- [ ] 4.1 Complete all `/snowy/api/*` endpoints, update `internal/openapi/openapi.json` schemas, and implement `/snowy/metrics` (`401`/`403` for `member`, `200` for `auditor`/`admin`, `--metrics-public`, bounded labels, deleted-bucket cleanup); verify bidirectional OpenAPI coverage and metrics RBAC in `tests/feature/`.
+- [ ] 4.1 Complete all `/snowy/api/v1/*` endpoints, update `internal/openapi/openapi.json` schemas, and implement `/snowy/metrics` (`401`/`403` for `member`, `200` for `auditor`/`admin`, `--metrics-public`, bounded labels, deleted-bucket cleanup); verify bidirectional OpenAPI coverage and metrics RBAC in `tests/feature/`.

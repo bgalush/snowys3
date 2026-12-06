@@ -36,14 +36,14 @@ Incomplete multipart uploads SHALL count toward bucket `max_bytes` while active 
 - **THEN** the scheduled reaper aborts the upload, releases its bucket byte quota, and eagerly unlinks part blobs with zero remaining references
 
 ### Requirement: Write Durability and End-to-End Checksum Verification
-Every `PutObject` and `UploadPart` SHALL compute `SHA-256` (and `MD5` when needed for `ETag`) and verify `Content-MD5` plus S3 Additional Checksums (`CRC32`, `CRC32C`, `SHA1`, `SHA256`, including `aws-chunked` trailers). Outside `--dev` mode, disk writes MUST `fsync` both the file and parent directory before committing in SQLite.
+Every `PutObject` and `UploadPart` SHALL compute `SHA-256` (and `MD5` when needed for `ETag`) and verify `Content-MD5` plus S3 Additional Checksums (`CRC32`, `CRC32C`, `SHA1`, `SHA256`, `CRC64NVME`, including `aws-chunked` trailers). Outside `--dev` mode, disk writes MUST `fsync` both the file and parent directory before committing in SQLite.
 
 #### Scenario: Corrupted upload rejected via trailing checksum
 - **WHEN** a client streams an `aws-chunked` `PutObject` whose trailing `x-amz-checksum-crc32c` mismatches the payload
 - **THEN** the system deletes the staged temp file, commits no SQLite row, and returns HTTP `400 BadRequest` (`BadDigest`)
 
 ### Requirement: Throttled Background Bit-Rot Scrubber
-A scheduled background job SHALL verify stored objects ordered by oldest `last_verified_at` within an I/O budget—flagging any `cas` blob whose `SHA-256` mismatches or is missing, and any `filetree` object whose `size` and `mtime` match SQLite while its `SHA-256` mismatches. Corrupted objects MUST return `500 InternalError` rather than `200 OK` and surface in `/snowy`, `/snowy/api/status`, and `/snowy/metrics`.
+A scheduled background job SHALL verify stored objects ordered by oldest `last_verified_at` within an I/O budget—flagging any `cas` blob whose `SHA-256` mismatches or is missing, and any `filetree` object whose `size` and `mtime` match SQLite while its `SHA-256` mismatches. Corrupted objects MUST return `500 InternalError` rather than `200 OK` and surface in `/snowy`, `/snowy/api/v1/status`, and `/snowy/metrics`.
 
 #### Scenario: Scrubber detects silent bit-rot in a CAS blob
 - **WHEN** storage media corrupts bytes in `cas/blobs/ab/<sha256>` and the background scrubber checks that blob

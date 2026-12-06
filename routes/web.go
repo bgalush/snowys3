@@ -1,7 +1,6 @@
 package routes
 
 import (
-	"encoding/json"
 	"fmt"
 	"html"
 	"net/http"
@@ -10,13 +9,11 @@ import (
 	"go.laravel.com/routing"
 	"go.laravel.com/web"
 
-	"github.com/bgalush/snowys3/internal/openapi"
 	"github.com/bgalush/snowys3/services"
 )
 
 func Web(route *routing.Router, _ *config.Config) {
 	route.Get("/snowy", landing)
-	route.Get("/snowy/openapi.json", openAPISpec)
 
 	route.Fallback(func(*web.Request) *web.Response {
 		return web.Abort(http.StatusNotFound)
@@ -36,14 +33,10 @@ func landing(r *web.Request) *web.Response {
   <main>
     <h1>SnowyS3</h1>
     <p>Single-node S3-compatible object storage server.</p>
-    <p>Version: <code>%s</code> | <a href="/snowy/openapi.json">OpenAPI 3.1 Spec</a></p>
+    <p>Version: <code>%s</code> | <a href="/snowy/api/v1/openapi.json">OpenAPI 3.1 Spec</a></p>
   </main>
 </body>
 </html>`, html.EscapeString(svc.Version))
 
 	return web.HTML(page)
-}
-
-func openAPISpec(*web.Request) *web.Response {
-	return web.JSON(json.RawMessage(openapi.Spec))
 }

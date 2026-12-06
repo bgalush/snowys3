@@ -18,9 +18,14 @@ import (
 	"testing"
 	"time"
 
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/console"
+	"go.laravel.com/crypt"
 	"go.laravel.com/db"
+	"go.laravel.com/db/sqlite"
 
-	"github.com/bgalush/snowys3/bootstrap"
+	"github.com/bgalush/snowys3/database/migrations"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
@@ -35,25 +40,46 @@ type testHarness struct {
 	fb   *FiletreeBackend
 }
 
-func newTestHarness(t *testing.T, devMode bool, quotaCfg ...quota.Config) *testHarness {
+func openMigratedTestApp(t *testing.T, dataDir string) (context.Context, layout.Dirs) {
 	t.Helper()
-
-	dataDir := t.TempDir()
-	app, err := bootstrap.New(bootstrap.Config{DataDir: dataDir, Dev: true})
-	if err != nil {
-		t.Fatalf("bootstrap.New: %v", err)
-	}
-	t.Cleanup(func() { _ = app.Close() })
-
-	ctx := app.Context(context.Background())
-	if err := bootstrap.Migrate(ctx, app); err != nil {
-		t.Fatalf("bootstrap.Migrate: %v", err)
-	}
 
 	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
 	if err != nil {
 		t.Fatalf("layout.Resolve: %v", err)
 	}
+	if err := dirs.Ensure(); err != nil {
+		t.Fatalf("dirs.Ensure: %v", err)
+	}
+
+	lcfg := config.Default()
+	lcfg.App.Env = config.Local
+	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
+	lcfg.App.BasePath = dirs.DataDir
+	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
+	lcfg.Cache.Store = "memory"
+
+	app, err := laravel.New(laravel.Options{
+		Env:        config.NewEnv(nil),
+		Config:     lcfg,
+		Drivers:    []db.Driver{sqlite.Driver},
+		Migrations: migrations.All,
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	ctx := app.Context(context.Background())
+	if err := app.Call(ctx, console.New(nil, io.Discard, io.Discard), "migrate", "--force"); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	return ctx, dirs
+}
+
+func newTestHarness(t *testing.T, devMode bool, quotaCfg ...quota.Config) *testHarness {
+	t.Helper()
+
+	ctx, dirs := openMigratedTestApp(t, t.TempDir())
 	gate := sqlitex.NewWriterGate()
 
 	var qcfg quota.Config

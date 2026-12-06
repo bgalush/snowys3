@@ -3,12 +3,15 @@ package storage_test
 import (
 	"bytes"
 	"context"
+	"crypto/md5" // #nosec G501 -- S3 Content-MD5 verification in tests
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -871,5 +874,322 @@ func TestStoreFiletreeSelfCopyNearQuotaWithReplaceMetadata(t *testing.T) {
 	}
 	if bk.LogicalBytes != 80 || bk.ObjectCount != 1 {
 		t.Fatalf("bucket counters after self-copy = (%d, %d), want (80, 1)", bk.LogicalBytes, bk.ObjectCount)
+	}
+}
+
+func TestStoreChecksumsAcrossAllBackends(t *testing.T) {
+	h := newRouterHarness(t)
+
+	payload := []byte("123456789")
+	md5Sum := md5.Sum(payload) // #nosec G401 -- S3 Content-MD5 verification
+	goodMD5 := base64.StdEncoding.EncodeToString(md5Sum[:])
+	badMD5Sum := md5.Sum([]byte("corrupted")) // #nosec G401 -- S3 Content-MD5 verification
+	badMD5 := base64.StdEncoding.EncodeToString(badMD5Sum[:])
+
+	kinds := []struct {
+		bucket string
+		kind   storage.StorageType
+	}{
+		{"chk-cas", storage.StorageCAS},
+		{"chk-ft", storage.StorageFiletree},
+		{"chk-mem", storage.StorageMemory},
+	}
+
+	algVectors := []struct {
+		alg  storage.ChecksumAlgorithm
+		want string
+	}{
+		{storage.ChecksumCRC32, "y/Q5Jg=="},
+		{storage.ChecksumCRC32C, "4waSgw=="},
+		{storage.ChecksumSHA1, "98O8HYCOBHMq32eZZczDTKeuNEE="},
+		{storage.ChecksumSHA256, "FeKw08M4keuw8e9gnsQZQgwg4yDOlMZfvIwzEkSOsiU="},
+		{storage.ChecksumCRC64NVME, "rosUhgp5mIg="},
+	}
+
+	for _, bk := range kinds {
+		if _, err := h.store.CreateBucket(h.ctx, storage.CreateBucketInput{
+			Name:        bk.bucket,
+			StorageType: bk.kind,
+		}); err != nil {
+			t.Fatalf("CreateBucket(%s): %v", bk.bucket, err)
+		}
+
+		// 1. Valid PutObject across all 5 checksum algorithms + Content-MD5.
+		for _, v := range algVectors {
+			key := "put-" + strings.ToLower(string(v.alg)) + ".bin"
+			obj, err := h.store.PutObject(h.ctx, storage.PutObjectInput{
+				Bucket:        bk.bucket,
+				Key:           key,
+				ContentLength: int64(len(payload)),
+				Body:          bytes.NewReader(payload),
+				Checksum: storage.ChecksumSpec{
+					ContentMD5: goodMD5,
+					Algorithm:  v.alg,
+					Expected:   v.want,
+				},
+			})
+			if err != nil {
+				t.Fatalf("PutObject(%s, %s): %v", bk.bucket, v.alg, err)
+			}
+			if obj.Checksum.Algorithm != v.alg || obj.Checksum.Value != v.want {
+				t.Fatalf("PutObject(%s, %s) checksum = %+v, want {%s %s}", bk.bucket, v.alg, obj.Checksum, v.alg, v.want)
+			}
+		}
+
+		// 2. Content-MD5 mismatch leaves no object and does not advance counters.
+		before, err := h.store.GetBucket(h.ctx, bk.bucket)
+		if err != nil {
+			t.Fatalf("GetBucket(%s before bad md5): %v", bk.bucket, err)
+		}
+		if _, err := h.store.PutObject(h.ctx, storage.PutObjectInput{
+			Bucket:        bk.bucket,
+			Key:           "bad-md5.bin",
+			ContentLength: int64(len(payload)),
+			Body:          bytes.NewReader(payload),
+			Checksum:      storage.ChecksumSpec{ContentMD5: badMD5},
+		}); !errors.Is(err, storage.ErrBadDigest) {
+			t.Fatalf("PutObject(%s bad MD5) err = %v, want ErrBadDigest", bk.bucket, err)
+		}
+		if _, err := h.store.HeadObject(h.ctx, storage.HeadObjectInput{Bucket: bk.bucket, Key: "bad-md5.bin"}); !errors.Is(err, storage.ErrNoSuchKey) {
+			t.Fatalf("HeadObject(%s bad-md5.bin) err = %v, want ErrNoSuchKey", bk.bucket, err)
+		}
+		after, err := h.store.GetBucket(h.ctx, bk.bucket)
+		if err != nil {
+			t.Fatalf("GetBucket(%s after bad md5): %v", bk.bucket, err)
+		}
+		if after.LogicalBytes != before.LogicalBytes || after.ObjectCount != before.ObjectCount {
+			t.Fatalf("bucket %s counters drifted on bad MD5: before=(%d,%d) after=(%d,%d)", bk.bucket, before.LogicalBytes, before.ObjectCount, after.LogicalBytes, after.ObjectCount)
+		}
+
+		// 3. Invalid base64 Content-MD5 -> ErrInvalidDigest.
+		if _, err := h.store.PutObject(h.ctx, storage.PutObjectInput{
+			Bucket:        bk.bucket,
+			Key:           "invalid-md5.bin",
+			ContentLength: int64(len(payload)),
+			Body:          bytes.NewReader(payload),
+			Checksum:      storage.ChecksumSpec{ContentMD5: "!!!"},
+		}); !errors.Is(err, storage.ErrInvalidDigest) {
+			t.Fatalf("PutObject(%s invalid MD5) err = %v, want ErrInvalidDigest", bk.bucket, err)
+		}
+
+		// 4. Deferred trailer (aws-chunked) match & mismatch on PutObject and UploadPart.
+		trailerObj, err := h.store.PutObject(h.ctx, storage.PutObjectInput{
+			Bucket:        bk.bucket,
+			Key:           "trailer-ok.bin",
+			ContentLength: -1,
+			Body:          bytes.NewReader(payload),
+			Checksum: storage.ChecksumSpec{
+				Algorithm: storage.ChecksumCRC64NVME,
+				ResolveTrailer: func() (storage.ChecksumTrailer, error) {
+					return storage.ChecksumTrailer{
+						Algorithm: storage.ChecksumCRC64NVME,
+						Expected:  "rosUhgp5mIg=",
+					}, nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("PutObject(%s trailer ok): %v", bk.bucket, err)
+		}
+		if trailerObj.Checksum.Algorithm != storage.ChecksumCRC64NVME || trailerObj.Checksum.Value != "rosUhgp5mIg=" {
+			t.Fatalf("PutObject(%s trailer ok) checksum = %+v", bk.bucket, trailerObj.Checksum)
+		}
+
+		if _, err := h.store.PutObject(h.ctx, storage.PutObjectInput{
+			Bucket:        bk.bucket,
+			Key:           "trailer-bad.bin",
+			ContentLength: -1,
+			Body:          bytes.NewReader(payload),
+			Checksum: storage.ChecksumSpec{
+				Algorithm: storage.ChecksumCRC64NVME,
+				ResolveTrailer: func() (storage.ChecksumTrailer, error) {
+					return storage.ChecksumTrailer{
+						Algorithm: storage.ChecksumCRC64NVME,
+						Expected:  "AAAAAAAAAAA=",
+					}, nil
+				},
+			},
+		}); !errors.Is(err, storage.ErrBadDigest) {
+			t.Fatalf("PutObject(%s trailer bad) err = %v, want ErrBadDigest", bk.bucket, err)
+		}
+		if _, err := h.store.HeadObject(h.ctx, storage.HeadObjectInput{Bucket: bk.bucket, Key: "trailer-bad.bin"}); !errors.Is(err, storage.ErrNoSuchKey) {
+			t.Fatalf("HeadObject(%s trailer-bad.bin) err = %v, want ErrNoSuchKey", bk.bucket, err)
+		}
+
+		up, err := h.store.CreateMultipartUpload(h.ctx, storage.CreateMultipartUploadInput{
+			Bucket: bk.bucket,
+			Key:    "mp-checksum.bin",
+		})
+		if err != nil {
+			t.Fatalf("CreateMultipartUpload(%s): %v", bk.bucket, err)
+		}
+
+		part, err := h.store.UploadPart(h.ctx, storage.UploadPartInput{
+			Bucket:        bk.bucket,
+			Key:           "mp-checksum.bin",
+			UploadID:      up.UploadID,
+			PartNumber:    1,
+			ContentLength: int64(len(payload)),
+			Body:          bytes.NewReader(payload),
+			Checksum: storage.ChecksumSpec{
+				ContentMD5: goodMD5,
+				Algorithm:  storage.ChecksumCRC32C,
+				ResolveTrailer: func() (storage.ChecksumTrailer, error) {
+					return storage.ChecksumTrailer{
+						Algorithm: storage.ChecksumCRC32C,
+						Expected:  "4waSgw==",
+					}, nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("UploadPart(%s checksum ok): %v", bk.bucket, err)
+		}
+		if part.Checksum.Algorithm != storage.ChecksumCRC32C || part.Checksum.Value != "4waSgw==" {
+			t.Fatalf("UploadPart(%s) checksum = %+v", bk.bucket, part.Checksum)
+		}
+
+		if _, err := h.store.UploadPart(h.ctx, storage.UploadPartInput{
+			Bucket:        bk.bucket,
+			Key:           "mp-checksum.bin",
+			UploadID:      up.UploadID,
+			PartNumber:    2,
+			ContentLength: int64(len(payload)),
+			Body:          bytes.NewReader(payload),
+			Checksum: storage.ChecksumSpec{
+				Algorithm: storage.ChecksumCRC32C,
+				Expected:  "AAAAAA==",
+			},
+		}); !errors.Is(err, storage.ErrBadDigest) {
+			t.Fatalf("UploadPart(%s bad checksum) err = %v, want ErrBadDigest", bk.bucket, err)
+		}
+
+		parts, err := h.store.ListParts(h.ctx, storage.ListPartsInput{
+			Bucket:   bk.bucket,
+			Key:      "mp-checksum.bin",
+			UploadID: up.UploadID,
+		})
+		if err != nil {
+			t.Fatalf("ListParts(%s): %v", bk.bucket, err)
+		}
+		if len(parts.Parts) != 1 || parts.Parts[0].PartNumber != 1 {
+			t.Fatalf("ListParts(%s) = %+v, want only part 1", bk.bucket, parts.Parts)
+		}
+	}
+}
+
+func TestStoreListBucketsAndUpdateBucket(t *testing.T) {
+	h := newRouterHarness(t)
+
+	// Create buckets out of lexical order across all 3 kinds.
+	for _, bk := range []struct {
+		name string
+		kind storage.StorageType
+	}{
+		{"z-mem", storage.StorageMemory},
+		{"a-cas", storage.StorageCAS},
+		{"m-ft", storage.StorageFiletree},
+	} {
+		if _, err := h.store.CreateBucket(h.ctx, storage.CreateBucketInput{
+			Name:        bk.name,
+			StorageType: bk.kind,
+		}); err != nil {
+			t.Fatalf("CreateBucket(%s): %v", bk.name, err)
+		}
+	}
+
+	// Put an object in z-mem so RAM counters diverge from SQLite's 0 baseline.
+	if _, err := h.store.PutObject(h.ctx, storage.PutObjectInput{
+		Bucket:        "z-mem",
+		Key:           "live.txt",
+		ContentLength: 11,
+		Body:          strings.NewReader("hello-world"),
+	}); err != nil {
+		t.Fatalf("PutObject(z-mem): %v", err)
+	}
+
+	listed, err := h.store.ListBuckets(h.ctx)
+	if err != nil {
+		t.Fatalf("ListBuckets: %v", err)
+	}
+	gotNames := make([]string, len(listed))
+	for i, b := range listed {
+		gotNames[i] = b.Name
+	}
+	if !slices.Equal(gotNames, []string{"a-cas", "m-ft", "z-mem"}) {
+		t.Fatalf("ListBuckets order = %v, want [a-cas m-ft z-mem]", gotNames)
+	}
+	if listed[2].LogicalBytes != 11 || listed[2].ObjectCount != 1 {
+		t.Fatalf("z-mem live counters in ListBuckets = (%d, %d), want (11, 1)", listed[2].LogicalBytes, listed[2].ObjectCount)
+	}
+
+	// UpdateBucket across all 3 kinds and verify persistence + quota enforcement.
+	anonRead := storage.AccessDownload
+	corsJSON := `[{"AllowedOrigins":["*"],"AllowedMethods":["GET"]}]`
+	maxBytes := int64(20)
+	maxObjects := int64(5)
+
+	for _, name := range []string{"a-cas", "m-ft", "z-mem"} {
+		updated, err := h.store.UpdateBucket(h.ctx, storage.UpdateBucketInput{
+			Name:            name,
+			AnonymousAccess: &anonRead,
+			CORSRules:       &corsJSON,
+			MaxBytes:        &maxBytes,
+			MaxObjects:      &maxObjects,
+			SetOwnerID:      true,
+			OwnerID:         nil,
+		})
+		if err != nil {
+			t.Fatalf("UpdateBucket(%s): %v", name, err)
+		}
+		if updated.AnonymousAccess != anonRead || updated.CORSRules != corsJSON || updated.MaxBytes != maxBytes || updated.MaxObjects != maxObjects {
+			t.Fatalf("UpdateBucket(%s) returned %+v", name, updated)
+		}
+
+		fetched, err := h.store.GetBucket(h.ctx, name)
+		if err != nil {
+			t.Fatalf("GetBucket(%s): %v", name, err)
+		}
+		if fetched.AnonymousAccess != anonRead || fetched.CORSRules != corsJSON || fetched.MaxBytes != maxBytes || fetched.MaxObjects != maxObjects {
+			t.Fatalf("GetBucket(%s) after update = %+v", name, fetched)
+		}
+
+		// Verify SQLite row was also updated (including for memory buckets).
+		rowMax, err := db.SelectOne[int64](h.ctx, "SELECT max_bytes FROM buckets WHERE name = ?", name)
+		if err != nil || rowMax != maxBytes {
+			t.Fatalf("SQLite max_bytes for %s = (%d, %v), want %d", name, rowMax, err, maxBytes)
+		}
+
+		// Updated MaxBytes=20 must be enforced immediately on PutObject.
+		if _, err := h.store.PutObject(h.ctx, storage.PutObjectInput{
+			Bucket:        name,
+			Key:           "oversize.bin",
+			ContentLength: 25,
+			Body:          bytes.NewReader(bytes.Repeat([]byte("x"), 25)),
+		}); !errors.Is(err, storage.ErrQuotaExceeded) {
+			t.Fatalf("PutObject(%s exceeding updated MaxBytes) err = %v, want ErrQuotaExceeded", name, err)
+		}
+	}
+
+	// Validation & not-found errors.
+	neg := int64(-1)
+	if _, err := h.store.UpdateBucket(h.ctx, storage.UpdateBucketInput{
+		Name:     "a-cas",
+		MaxBytes: &neg,
+	}); !errors.Is(err, storage.ErrInvalidArgument) {
+		t.Fatalf("UpdateBucket(negative MaxBytes) err = %v, want ErrInvalidArgument", err)
+	}
+	badAnon := storage.AnonymousAccess("public-everything")
+	if _, err := h.store.UpdateBucket(h.ctx, storage.UpdateBucketInput{
+		Name:            "a-cas",
+		AnonymousAccess: &badAnon,
+	}); !errors.Is(err, storage.ErrInvalidArgument) {
+		t.Fatalf("UpdateBucket(invalid AnonymousAccess) err = %v, want ErrInvalidArgument", err)
+	}
+	if _, err := h.store.UpdateBucket(h.ctx, storage.UpdateBucketInput{
+		Name:            "does-not-exist",
+		AnonymousAccess: &anonRead,
+	}); !errors.Is(err, storage.ErrNoSuchBucket) {
+		t.Fatalf("UpdateBucket(missing) err = %v, want ErrNoSuchBucket", err)
 	}
 }

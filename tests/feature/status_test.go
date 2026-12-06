@@ -12,7 +12,7 @@ import (
 func TestStatusEndpoint(t *testing.T) {
 	client := tests.New(t)
 
-	client.GetJSON("/snowy/api/status").
+	client.GetJSON("/snowy/api/v1/status").
 		AssertOK().
 		AssertJSON(map[string]any{
 			"status":          "ok",

@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"encoding/xml"
 	"errors"
 	"io"
 	"log/slog"
@@ -23,8 +24,12 @@ import (
 	"testing"
 	"time"
 
+	"go.laravel.com/db"
+
 	"github.com/bgalush/snowys3/internal/server"
+	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/services"
 )
 
 func TestServerSinglePortRoutingAndEnvIsolation(t *testing.T) {
@@ -74,14 +79,14 @@ func TestServerSinglePortRoutingAndEnvIsolation(t *testing.T) {
 		t.Fatalf("GET /snowy/readyz status = %d, want 200", resp.StatusCode)
 	}
 
-	resp, err = http.Get(baseURL + "/snowy/api/status")
+	resp, err = http.Get(baseURL + "/snowy/api/v1/status")
 	if err != nil {
-		t.Fatalf("GET /snowy/api/status: %v", err)
+		t.Fatalf("GET /snowy/api/v1/status: %v", err)
 	}
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"status":"ok"`) {
-		t.Fatalf("GET /snowy/api/status = %d %s", resp.StatusCode, body)
+		t.Fatalf("GET /snowy/api/v1/status = %d %s", resp.StatusCode, body)
 	}
 
 	cancel()
@@ -192,7 +197,7 @@ func TestReservedSnowyS3ErrorsAndControlPlanePassThrough(t *testing.T) {
 		{"Unsigned ListObjects v1 x-id /snowy", http.MethodGet, "/snowy?x-id=ListObjects", "", "", http.StatusBadRequest, true, false},
 		{"Unsigned ListObjects v2 /snowy", http.MethodGet, "/snowy?list-type=2", "", "", http.StatusBadRequest, true, false},
 		{"Browser GET /snowy", http.MethodGet, "/snowy", "", "text/html", http.StatusOK, false, false},
-		{"API GET /snowy/api/status", http.MethodGet, "/snowy/api/status", "", "application/json", http.StatusOK, false, false},
+		{"API GET /snowy/api/v1/status", http.MethodGet, "/snowy/api/v1/status", "", "application/json", http.StatusOK, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
@@ -501,11 +506,11 @@ func TestProductionHostRejectionAndProbeBypass(t *testing.T) {
 
 	// Control plane rejects untrusted Host.
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "http://evil.example/snowy/api/status", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://evil.example/snowy/api/v1/status", nil)
 	req.RemoteAddr = "203.0.113.2:1234"
 	srv.Handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("untrusted Host /snowy/api/status = %d, want 400", rec.Code)
+		t.Fatalf("untrusted Host /snowy/api/v1/status = %d, want 400", rec.Code)
 	}
 
 	// Probes bypass TrustHosts so kubelet pod-IP scrapes succeed.
@@ -672,4 +677,147 @@ func generateSelfSignedCert(t *testing.T) (string, string, *x509.CertPool) {
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(certPEM)
 	return certPath, keyPath, pool
+}
+
+func TestServerS3HandlerReceivesAppContextAndServices(t *testing.T) {
+	var seen []string
+	srv, err := server.New(context.Background(), server.Config{
+		DataDir:           t.TempDir(),
+		S3Domain:          "s3.example.test",
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		S3Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			svc := services.From(r.Context())
+			if svc == nil || svc.Store == nil {
+				http.Error(w, "missing services.Store in S3 request context", http.StatusInternalServerError)
+				return
+			}
+			n, dbErr := db.SelectOne[int](r.Context(), "SELECT 1")
+			if dbErr != nil || n != 1 {
+				http.Error(w, "db query failed in S3 request context", http.StatusInternalServerError)
+				return
+			}
+			seen = append(seen, r.Host+r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+		}),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Path-style S3 request with uncleaned path segments.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/mybucket/a//b/../c.txt", nil)
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("path-style S3 status = %d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// Virtual-hosted S3 request.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "http://mybucket.s3.example.test/a//b.txt", nil)
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("virtual-hosted S3 status = %d body=%q", rec.Code, rec.Body.String())
+	}
+
+	if len(seen) != 2 || seen[0] != "127.0.0.1:9000/mybucket/a//b/../c.txt" || seen[1] != "mybucket.s3.example.test/a//b.txt" {
+		t.Fatalf("unexpected raw host/path seen by S3Handler: %v", seen)
+	}
+}
+
+func TestServerForwardsStorageAndQuotaConfig(t *testing.T) {
+	srv, err := server.New(context.Background(), server.Config{
+		DataDir:                 t.TempDir(),
+		WorkerConcurrency:       1,
+		DefaultBucketType:       storage.StorageFiletree,
+		AllowMemberBucketCreate: true,
+		MemoryMaxBytes:          64 << 20,
+		DiskMaxBytes:            512 << 20,
+		DiskMinFreeBytes:        16 << 20,
+		DefaultBucketMaxBytes:   10 << 20,
+		DefaultBucketMaxObjects: 250,
+		MultipartTTL:            48 * time.Hour,
+		Logger:                  slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ctx := srv.App.Context(context.Background())
+	svc := services.From(ctx)
+	if svc == nil || svc.Store == nil || svc.Quota == nil || svc.WriterGate == nil {
+		t.Fatalf("expected wired services/store/quota/gate, got %+v", svc)
+	}
+	if svc.DefaultBucketType != storage.StorageFiletree ||
+		!svc.AllowMemberBucketCreate ||
+		svc.DefaultBucketMaxBytes != 10<<20 ||
+		svc.DefaultBucketMaxObjects != 250 ||
+		svc.MultipartTTL != 48*time.Hour {
+		t.Fatalf("unexpected forwarded service config: %+v", svc)
+	}
+
+	// Smoke-check Store can create buckets across all 3 kinds through the wired server App.
+	for _, tc := range []struct {
+		name string
+		kind storage.StorageType
+	}{
+		{"wired-cas", storage.StorageCAS},
+		{"wired-ft", storage.StorageFiletree},
+		{"wired-mem", storage.StorageMemory},
+	} {
+		if _, err := svc.Store.CreateBucket(ctx, storage.CreateBucketInput{
+			Name:        tc.name,
+			StorageType: tc.kind,
+		}); err != nil {
+			t.Fatalf("CreateBucket(%s): %v", tc.name, err)
+		}
+	}
+}
+
+func TestServerS3ErrorXMLAndExpandedSubresources(t *testing.T) {
+	srv, err := server.New(context.Background(), server.Config{
+		DataDir:           t.TempDir(),
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	queries := []string{
+		"/snowy?uploadId=abc",
+		"/snowy?partNumber=1",
+		"/snowy?renameObject",
+		"/snowy?max-parts=10",
+		"/snowy?part-number-marker=2",
+		"/snowy?response-content-type=text/plain",
+		"/snowy?response-content-disposition=attachment",
+	}
+
+	for _, target := range queries {
+		t.Run(target, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000"+target, nil)
+			srv.Handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("GET %s status = %d, want 400", target, rec.Code)
+			}
+			var parsed struct {
+				XMLName xml.Name `xml:"Error"`
+				Code    string   `xml:"Code"`
+				Message string   `xml:"Message"`
+			}
+			if err := xml.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+				t.Fatalf("GET %s invalid XML %q: %v", target, rec.Body.String(), err)
+			}
+			if parsed.Code != "InvalidBucketName" {
+				t.Fatalf("GET %s Code = %q, want InvalidBucketName", target, parsed.Code)
+			}
+		})
+	}
 }

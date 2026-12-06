@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -19,31 +20,40 @@ import (
 	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/bootstrap"
+	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 )
 
 const defaultShutdownTimeout = 10 * time.Second
 
 type Config struct {
-	DataDir           string
-	DBDir             string
-	CASDir            string
-	BucketsDir        string
-	BackupDir         string
-	ListenAddr        string
-	PublicURL         string
-	S3Domain          string
-	SecretKey         string
-	AllowedHosts      []string
-	TrustedProxies    []string
-	TLSCert           string
-	TLSKey            string
-	MetricsPublic     bool
-	Dev               bool
-	WorkerConcurrency int
-	ShutdownTimeout   time.Duration
-	Logger            *slog.Logger
-	S3Handler         http.Handler
+	DataDir                 string
+	DBDir                   string
+	CASDir                  string
+	BucketsDir              string
+	BackupDir               string
+	ListenAddr              string
+	PublicURL               string
+	S3Domain                string
+	SecretKey               string
+	AllowedHosts            []string
+	TrustedProxies          []string
+	TLSCert                 string
+	TLSKey                  string
+	MetricsPublic           bool
+	Dev                     bool
+	WorkerConcurrency       int
+	DefaultBucketType       storage.StorageType
+	AllowMemberBucketCreate bool
+	MemoryMaxBytes          int64
+	DiskMaxBytes            int64
+	DiskMinFreeBytes        int64
+	DefaultBucketMaxBytes   int64
+	DefaultBucketMaxObjects int64
+	MultipartTTL            time.Duration
+	ShutdownTimeout         time.Duration
+	Logger                  *slog.Logger
+	S3Handler               http.Handler
 }
 
 type Server struct {
@@ -108,20 +118,29 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 
 	app, err := bootstrap.New(bootstrap.Config{
-		DataDir:           dirs.DataDir,
-		DBDir:             dirs.DBDir,
-		CASDir:            dirs.CASDir,
-		BucketsDir:        dirs.BucketsDir,
-		BackupDir:         dirs.BackupDir,
-		ListenAddr:        cfg.ListenAddr,
-		PublicURL:         cfg.PublicURL,
-		S3Domain:          s3Domain,
-		SecretKey:         cfg.SecretKey,
-		AllowedHosts:      cfg.AllowedHosts,
-		TrustedProxies:    trustedProxies,
-		Dev:               cfg.Dev,
-		WorkerConcurrency: cfg.WorkerConcurrency,
-		Logger:            cfg.Logger,
+		DataDir:                 dirs.DataDir,
+		DBDir:                   dirs.DBDir,
+		CASDir:                  dirs.CASDir,
+		BucketsDir:              dirs.BucketsDir,
+		BackupDir:               dirs.BackupDir,
+		ListenAddr:              cfg.ListenAddr,
+		PublicURL:               cfg.PublicURL,
+		S3Domain:                s3Domain,
+		SecretKey:               cfg.SecretKey,
+		AllowedHosts:            cfg.AllowedHosts,
+		TrustedProxies:          trustedProxies,
+		Dev:                     cfg.Dev,
+		WorkerConcurrency:       cfg.WorkerConcurrency,
+		DefaultBucketType:       cfg.DefaultBucketType,
+		AllowMemberBucketCreate: cfg.AllowMemberBucketCreate,
+		MemoryMaxBytes:          cfg.MemoryMaxBytes,
+		DiskMaxBytes:            cfg.DiskMaxBytes,
+		DiskMinFreeBytes:        cfg.DiskMinFreeBytes,
+		DefaultBucketMaxBytes:   cfg.DefaultBucketMaxBytes,
+		DefaultBucketMaxObjects: cfg.DefaultBucketMaxObjects,
+		MultipartTTL:            cfg.MultipartTTL,
+		MetricsPublic:           cfg.MetricsPublic,
+		Logger:                  cfg.Logger,
 	})
 	if err != nil {
 		_ = lock.Release()
@@ -195,7 +214,7 @@ func (s *Server) Close() error {
 // //, ., or .. are preserved without 301 redirects and SigV4 canonical URIs stay exact.
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 	if _, isVirtualHost := extractVirtualHostedBucket(r.Host, s.s3Domain); isVirtualHost {
-		s.s3Handler.ServeHTTP(w, r)
+		s.serveS3(w, r)
 		return
 	}
 
@@ -228,7 +247,11 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.s3Handler.ServeHTTP(w, r)
+	s.serveS3(w, r)
+}
+
+func (s *Server) serveS3(w http.ResponseWriter, r *http.Request) {
+	s.s3Handler.ServeHTTP(w, r.WithContext(s.App.Context(r.Context())))
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -265,13 +288,24 @@ func (s *Server) handleS3Default(w http.ResponseWriter, r *http.Request) {
 	writeS3Error(w, r, http.StatusNotImplemented, "NotImplemented", "S3 data plane is not implemented yet.")
 }
 
+type s3ErrorXML struct {
+	XMLName xml.Name `xml:"Error"`
+	Code    string   `xml:"Code"`
+	Message string   `xml:"Message"`
+}
+
 func writeS3Error(w http.ResponseWriter, r *http.Request, status int, code, message string) {
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(status)
 	if r.Method == http.MethodHead {
 		return
 	}
-	_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>%s</Message></Error>`, code, message)
+	payload, err := xml.Marshal(s3ErrorXML{Code: code, Message: message})
+	if err != nil {
+		return
+	}
+	_, _ = w.Write([]byte(xml.Header))
+	_, _ = w.Write(payload)
 }
 
 func isReservedSnowyS3Request(r *http.Request, rawPath string) bool {
@@ -301,11 +335,13 @@ func hasS3BucketQuery(r *http.Request) bool {
 	}
 	q := r.URL.Query()
 	for _, key := range []string{
-		"list-type", "uploads", "location", "versioning",
-		"policy", "cors", "delete", "ownershipControls", "acl",
-		"prefix", "delimiter", "marker", "max-keys", "max-uploads",
-		"key-marker", "upload-id-marker", "continuation-token",
+		"list-type", "uploads", "uploadId", "partNumber", "location", "versioning",
+		"policy", "cors", "delete", "ownershipControls", "acl", "renameObject",
+		"prefix", "delimiter", "marker", "max-keys", "max-uploads", "max-parts",
+		"key-marker", "upload-id-marker", "part-number-marker", "continuation-token",
 		"start-after", "encoding-type", "fetch-owner", "x-id",
+		"response-content-type", "response-content-language", "response-expires",
+		"response-cache-control", "response-content-disposition", "response-content-encoding",
 	} {
 		if q.Has(key) {
 			return true
