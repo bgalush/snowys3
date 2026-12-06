@@ -1593,6 +1593,103 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 	}
 }
 
+func TestServerServeListenerClosesListenerWhenWatcherStartFailsOrCanceled(t *testing.T) {
+	t.Run("watcher start error closes listener and releases lock", func(t *testing.T) {
+		dataDir := t.TempDir()
+
+		seedSrv, err := server.New(context.Background(), server.Config{
+			DataDir:           dataDir,
+			Dev:               true,
+			WorkerConcurrency: 1,
+			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("seed server.New: %v", err)
+		}
+		seedCtx := seedSrv.App.Context(context.Background())
+		if _, err := services.From(seedCtx).Store.CreateBucket(seedCtx, storage.CreateBucketInput{
+			Name:        "broken-ft",
+			StorageType: storage.StorageFiletree,
+		}); err != nil {
+			_ = seedSrv.Close()
+			t.Fatalf("CreateBucket: %v", err)
+		}
+		bucketPath := filepath.Join(seedSrv.Dirs.BucketsDir, "broken-ft")
+		if err := seedSrv.Close(); err != nil {
+			t.Fatalf("seedSrv.Close: %v", err)
+		}
+
+		// Replace bucket directory with a regular file so watcher.Start fails after server.New succeeds.
+		if err := os.RemoveAll(bucketPath); err != nil {
+			t.Fatalf("RemoveAll: %v", err)
+		}
+		if err := os.WriteFile(bucketPath, []byte("not-a-dir"), layout.FileMode); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		srv, err := server.New(context.Background(), server.Config{
+			DataDir:           dataDir,
+			Dev:               true,
+			Watch:             "broken-ft",
+			WorkerConcurrency: 1,
+			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			_ = srv.Close()
+			t.Fatalf("net.Listen: %v", err)
+		}
+
+		if err := srv.ServeListener(context.Background(), ln); err == nil {
+			t.Fatal("expected ServeListener error when watcher.Start fails")
+		}
+		// Listener must already be closed.
+		if _, acceptErr := ln.Accept(); !errors.Is(acceptErr, net.ErrClosed) {
+			t.Fatalf("expected closed listener after watcher.Start failure, Accept err = %v", acceptErr)
+		}
+		// Lock must be released.
+		lock, err := layout.AcquireLock(filepath.Join(dataDir, "db", "snowy.lock"))
+		if err != nil {
+			t.Fatalf("expected lock released after watcher.Start failure: %v", err)
+		}
+		_ = lock.Release()
+	})
+
+	t.Run("canceled context aborts watcher start cleanly and closes listener", func(t *testing.T) {
+		dataDir := t.TempDir()
+		srv, err := server.New(context.Background(), server.Config{
+			DataDir:           dataDir,
+			Dev:               true,
+			Watch:             "*",
+			WorkerConcurrency: 1,
+			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			_ = srv.Close()
+			t.Fatalf("net.Listen: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if err := srv.ServeListener(ctx, ln); err != nil {
+			t.Fatalf("ServeListener with canceled ctx = %v, want nil", err)
+		}
+		if _, acceptErr := ln.Accept(); !errors.Is(acceptErr, net.ErrClosed) {
+			t.Fatalf("expected closed listener after canceled watcher.Start, Accept err = %v", acceptErr)
+		}
+	})
+}
+
 func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

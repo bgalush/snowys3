@@ -399,9 +399,16 @@ func TestBucketScanChunkedBatchesAndFailureVisibility(t *testing.T) {
 		t.Fatalf("unexpected chunked progress: %+v", resp.Progress)
 	}
 
-	// Failed workflow run is visible via GET with status="failed" and non-empty error.
+	// Failed workflow run (with the real bucket_id) is visible via GET with status="failed" and non-empty error.
+	bucketDir := filepath.Join(dirs.BucketsDir, bkt.Name)
+	if err := os.RemoveAll(bucketDir); err != nil {
+		t.Fatalf("remove bucket dir: %v", err)
+	}
+	if err := os.WriteFile(bucketDir, []byte("not-a-directory"), layout.FileMode); err != nil {
+		t.Fatalf("replace bucket dir with file: %v", err)
+	}
 	failedRun := workflowtest.Start(client, workflows.ScanBucketWorkflow{
-		BucketID:   bkt.ID + 9999, // Identity mismatch triggers fatal failure.
+		BucketID:   bkt.ID,
 		BucketName: bkt.Name,
 	})
 	failedRun.AssertFailed()
@@ -412,6 +419,47 @@ func TestBucketScanChunkedBatchesAndFailureVisibility(t *testing.T) {
 	if failedResp.Status != workflow.Failed || failedResp.Error == "" || failedResp.Result != nil {
 		t.Fatalf("expected failed run payload with error, got %+v", failedResp)
 	}
+}
+
+func TestBucketScanRunIsolatedAcrossBucketDeleteAndRecreate(t *testing.T) {
+	client, dirs := newScanFeatureClient(t, "memory", "sync")
+
+	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "recreate-admin" })
+	alice := client.Create(factories.User, func(u *models.User) { u.Username = "recreate-alice" })
+	bob := client.Create(factories.User, func(u *models.User) { u.Username = "recreate-bob" })
+
+	client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets", map[string]any{
+		"name":         "reused-ft",
+		"storage_type": "filetree",
+	}).AssertCreated()
+
+	writeScanDiskFile(t, dirs, "reused-ft", "alice-secret.txt", []byte("alice-data"))
+	oldRun := client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets/reused-ft/scan", nil).
+		AssertStatus(http.StatusAccepted).
+		JSON[actions.ScanRunResponse]()
+
+	client.ActingAs(&alice).GetJSON("/snowy/api/v1/buckets/reused-ft/scan/"+oldRun.RunID).
+		AssertOK().
+		AssertJSONPath("result.added", 1)
+
+	// Delete object + bucket, then recreate the same bucket name for Bob (new bucket_id).
+	svc := services.From(client.Context())
+	if err := svc.Store.DeleteObject(client.Context(), storage.DeleteObjectInput{
+		Bucket: "reused-ft",
+		Key:    "alice-secret.txt",
+	}); err != nil {
+		t.Fatalf("DeleteObject: %v", err)
+	}
+	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/reused-ft").AssertNoContent()
+
+	client.ActingAs(&bob).PostJSON("/snowy/api/v1/buckets", map[string]any{
+		"name":         "reused-ft",
+		"storage_type": "filetree",
+	}).AssertCreated()
+
+	// Neither Bob nor Admin may read Alice's historical scan run under the recreated bucket.
+	client.ActingAs(&bob).GetJSON("/snowy/api/v1/buckets/reused-ft/scan/" + oldRun.RunID).AssertNotFound()
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/reused-ft/scan/" + oldRun.RunID).AssertNotFound()
 }
 
 func TestBucketScanOverQuotaOutOfBandIndexedReadableAndDeletable(t *testing.T) {

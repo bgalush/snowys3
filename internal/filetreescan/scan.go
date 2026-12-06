@@ -117,6 +117,7 @@ type hashedCandidate struct {
 	MD5Hex      string
 	SHA256Hex   string
 	ContentType string
+	PreExisting *trackedObjectRow
 }
 
 type missingCandidate struct {
@@ -281,6 +282,7 @@ func ProcessBatch(
 	res.Added += commitRes.Added
 	res.Modified += commitRes.Modified
 	res.Unchanged += commitRes.Unchanged
+	res.Skipped += commitRes.Skipped
 	return res, nil
 }
 
@@ -419,6 +421,7 @@ func IndexSingleFile(
 		return SingleFileResult{Action: status, BytesRead: bytesRead}, nil
 	}
 
+	candidate.PreExisting = existing
 	commitRes, err := commitHashedCandidates(ctx, gate, bucketID, []hashedCandidate{candidate})
 	if err != nil {
 		return SingleFileResult{}, err
@@ -429,6 +432,8 @@ func IndexSingleFile(
 		action = FileActionAdded
 	case commitRes.Modified > 0:
 		action = FileActionModified
+	case commitRes.Skipped > 0:
+		action = FileActionSkipped
 	}
 	return SingleFileResult{
 		Action:    action,
@@ -737,7 +742,8 @@ func hashChangedCandidates(
 		}
 
 		mtimeNs := linfo.ModTime().UTC().UnixNano()
-		if existing, ok := tracked[key]; ok && objectMatchesStat(existing, linfo.Size(), mtimeNs) {
+		existing, hasExisting := tracked[key]
+		if hasExisting && objectMatchesStat(existing, linfo.Size(), mtimeNs) {
 			unchanged++
 			continue
 		}
@@ -750,6 +756,10 @@ func hashChangedCandidates(
 		if status != FileActionAdded {
 			skipped++
 			continue
+		}
+		if hasExisting {
+			pre := existing
+			candidate.PreExisting = &pre
 		}
 		prepared = append(prepared, candidate)
 	}
@@ -804,6 +814,21 @@ func hashCandidateOnce(ctx context.Context, root *os.Root, key string) (hashedCa
 	postSize := postInfo.Size()
 	postMtime := postInfo.ModTime().UTC().UnixNano()
 	if written != preSize || written != postSize || preMtime != postMtime {
+		return hashedCandidate{}, FileActionSkipped, written, true, nil
+	}
+
+	// Re-check the directory entry by path so an unlinked open FD cannot be committed as a ghost row.
+	pathInfo, err := root.Lstat(key)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return hashedCandidate{}, FileActionMissing, written, false, nil
+		}
+		return hashedCandidate{}, FileActionSkipped, written, false, fmt.Errorf("post-lstat %q: %w", key, err)
+	}
+	if pathInfo.Mode()&os.ModeSymlink != 0 || !pathInfo.Mode().IsRegular() {
+		return hashedCandidate{}, FileActionSkipped, written, false, nil
+	}
+	if pathInfo.Size() != written || pathInfo.ModTime().UTC().UnixNano() != postMtime {
 		return hashedCandidate{}, FileActionSkipped, written, true, nil
 	}
 
@@ -865,6 +890,10 @@ func commitHashedCandidates(
 			if err != nil {
 				return BatchResult{}, err
 			}
+			if trackedRowChangedConcurrently(item.PreExisting, existing) {
+				res.Skipped++
+				continue
+			}
 			if existing != nil {
 				if objectMatchesStat(*existing, item.Size, item.MtimeNs) {
 					res.Unchanged++
@@ -911,6 +940,29 @@ func commitHashedCandidates(
 
 		return res, nil
 	})
+}
+
+func trackedRowChangedConcurrently(pre, cur *trackedObjectRow) bool {
+	if pre == nil {
+		return cur != nil
+	}
+	if cur == nil {
+		return true
+	}
+	if cur.ID != pre.ID || cur.Size != pre.Size || !sameInt64Ptr(cur.FileMtimeNs, pre.FileMtimeNs) {
+		return true
+	}
+	if pre.CorruptedAt != nil && cur.CorruptedAt == nil {
+		return true
+	}
+	return false
+}
+
+func sameInt64Ptr(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func findMissingTrackedObjects(ctx context.Context, root *os.Root, bucketID int64) ([]missingCandidate, error) {

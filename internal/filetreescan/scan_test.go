@@ -592,3 +592,135 @@ func TestEdgeCasesMissingBucketDirSymlinkRootEmptyFileAndDedup(t *testing.T) {
 		t.Fatalf("expected ErrConflict from ListCandidateKeys for symlink bucket root, got %v", err)
 	}
 }
+
+func TestCommitHashedCandidatesOptimisticGuardPreventsClobberAndResurrection(t *testing.T) {
+	h := newScanHarness(t)
+
+	bkt, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{
+		Name:        "race-guard-ft",
+		StorageType: storage.StorageFiletree,
+	})
+	if err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	// 1. Concurrent S3 overwrite during hashing: scanner holds stale preExisting snapshot.
+	v1 := []byte("version-one-bytes")
+	if _, err := h.fb.PutObject(h.ctx, storage.PutObjectInput{
+		Bucket:        bkt.Name,
+		Key:           "overwritten.txt",
+		ContentLength: int64(len(v1)),
+		Body:          bytes.NewReader(v1),
+	}); err != nil {
+		t.Fatalf("PutObject v1: %v", err)
+	}
+	preOverwritten, err := selectTrackedObjectOptional(h.ctx, bkt.ID, "overwritten.txt")
+	if err != nil || preOverwritten == nil {
+		t.Fatalf("select preOverwritten: (%v, %v)", preOverwritten, err)
+	}
+
+	// Concurrent S3 PutObject updates overwritten.txt to v2 while scanner is hashing stale bytes.
+	v2 := []byte("version-two-newer-payload!")
+	if _, err := h.fb.PutObject(h.ctx, storage.PutObjectInput{
+		Bucket:        bkt.Name,
+		Key:           "overwritten.txt",
+		ContentLength: int64(len(v2)),
+		Body:          bytes.NewReader(v2),
+	}); err != nil {
+		t.Fatalf("PutObject v2: %v", err)
+	}
+
+	// 2. Concurrent S3 delete during hashing: scanner holds preExisting row before DeleteObject.
+	delBody := []byte("deleted-mid-hash")
+	if _, err := h.fb.PutObject(h.ctx, storage.PutObjectInput{
+		Bucket:        bkt.Name,
+		Key:           "deleted.txt",
+		ContentLength: int64(len(delBody)),
+		Body:          bytes.NewReader(delBody),
+	}); err != nil {
+		t.Fatalf("PutObject deleted.txt: %v", err)
+	}
+	preDeleted, err := selectTrackedObjectOptional(h.ctx, bkt.ID, "deleted.txt")
+	if err != nil || preDeleted == nil {
+		t.Fatalf("select preDeleted: (%v, %v)", preDeleted, err)
+	}
+	if err := h.fb.DeleteObject(h.ctx, storage.DeleteObjectInput{
+		Bucket: bkt.Name,
+		Key:    "deleted.txt",
+	}); err != nil {
+		t.Fatalf("DeleteObject deleted.txt: %v", err)
+	}
+
+	// 3. Concurrent S3 create on a previously untracked key (PreExisting == nil, now exists in DB).
+	createdBody := []byte("created-by-s3-mid-hash")
+	if _, err := h.fb.PutObject(h.ctx, storage.PutObjectInput{
+		Bucket:        bkt.Name,
+		Key:           "raced-new.txt",
+		ContentLength: int64(len(createdBody)),
+		Body:          bytes.NewReader(createdBody),
+	}); err != nil {
+		t.Fatalf("PutObject raced-new.txt: %v", err)
+	}
+
+	staleMtime := time.Now().UTC().Add(-time.Hour).UnixNano()
+	commitRes, err := commitHashedCandidates(h.ctx, h.gate, bkt.ID, []hashedCandidate{
+		{
+			Key:         "overwritten.txt",
+			Size:        int64(len(v1)),
+			MtimeNs:     staleMtime,
+			MD5Hex:      md5Hex(v1),
+			SHA256Hex:   sha256Hex(v1),
+			ContentType: "text/plain",
+			PreExisting: preOverwritten,
+		},
+		{
+			Key:         "deleted.txt",
+			Size:        int64(len(delBody)),
+			MtimeNs:     staleMtime,
+			MD5Hex:      md5Hex(delBody),
+			SHA256Hex:   sha256Hex(delBody),
+			ContentType: "text/plain",
+			PreExisting: preDeleted,
+		},
+		{
+			Key:         "raced-new.txt",
+			Size:        4,
+			MtimeNs:     staleMtime,
+			MD5Hex:      md5Hex([]byte("old!")),
+			SHA256Hex:   sha256Hex([]byte("old!")),
+			ContentType: "text/plain",
+			PreExisting: nil,
+		},
+	})
+	if err != nil {
+		t.Fatalf("commitHashedCandidates: %v", err)
+	}
+	if commitRes.Skipped != 3 || commitRes.Added != 0 || commitRes.Modified != 0 {
+		t.Fatalf("expected all 3 raced candidates skipped, got %+v", commitRes)
+	}
+
+	// Verify overwritten.txt kept v2 metadata.
+	gotOverwritten, err := h.fb.HeadObject(h.ctx, storage.HeadObjectInput{Bucket: bkt.Name, Key: "overwritten.txt"})
+	if err != nil || gotOverwritten.Size != int64(len(v2)) || gotOverwritten.ETag != md5Hex(v2) {
+		t.Fatalf("overwritten.txt clobbered: obj=%+v err=%v", gotOverwritten, err)
+	}
+	// Verify deleted.txt was NOT resurrected as a ghost row.
+	if _, err := h.fb.HeadObject(h.ctx, storage.HeadObjectInput{Bucket: bkt.Name, Key: "deleted.txt"}); !errors.Is(err, storage.ErrNoSuchKey) {
+		t.Fatalf("deleted.txt unexpectedly resurrected, err=%v", err)
+	}
+	// Verify raced-new.txt kept S3 PutObject metadata.
+	gotNew, err := h.fb.HeadObject(h.ctx, storage.HeadObjectInput{Bucket: bkt.Name, Key: "raced-new.txt"})
+	if err != nil || gotNew.Size != int64(len(createdBody)) || gotNew.ETag != md5Hex(createdBody) {
+		t.Fatalf("raced-new.txt clobbered: obj=%+v err=%v", gotNew, err)
+	}
+}
+
+func md5Hex(b []byte) string {
+	sum := md5.Sum(b) // #nosec G401 -- S3 ETag test helper
+	return hex.EncodeToString(sum[:])
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}

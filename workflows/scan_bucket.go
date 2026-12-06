@@ -53,12 +53,18 @@ func (w ScanBucketWorkflow) Handle(run *workflow.Run) (filetreescan.ScanResult, 
 	}
 
 	run.SetAttribute("bucket", w.BucketName)
+	if w.BucketID > 0 {
+		run.SetAttribute("bucket_id", strconv.FormatInt(w.BucketID, 10))
+	}
 	run.SetAttribute("prune", strconv.FormatBool(w.Prune))
 	run.SetAttribute("phase", "listing")
 
 	listing, err := run.Step("list-candidates", w.listCandidates)
 	if err != nil {
 		return filetreescan.ScanResult{}, err
+	}
+	if listing.BucketID > 0 {
+		run.SetAttribute("bucket_id", strconv.FormatInt(listing.BucketID, 10))
 	}
 
 	totalKeys := len(listing.Keys)

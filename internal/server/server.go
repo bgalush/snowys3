@@ -550,11 +550,18 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	var watcher *watch.Watcher
 	if svc := services.From(s.App.Context(bgCtx)); svc != nil && svc.Watcher != nil {
 		watcher = svc.Watcher
-		if err := watcher.Start(s.App.Context(bgCtx)); err != nil {
+		stopCancel := context.AfterFunc(ctx, cancelBG)
+		startErr := watcher.Start(s.App.Context(bgCtx))
+		stopCancel()
+		if startErr != nil || ctx.Err() != nil {
 			cancelBG()
 			_ = watcher.Close()
+			_ = ln.Close()
 			_ = s.Close()
-			return fmt.Errorf("start filetree watcher: %w", err)
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("start filetree watcher: %w", startErr)
 		}
 	}
 

@@ -117,6 +117,7 @@ func StartBucketScan(ctx context.Context, bucketName string, prune bool) (ScanRu
 
 	started, err := workflow.
 		Attribute("bucket", bkt.Name).
+		Attribute("bucket_id", strconv.FormatInt(bkt.ID, 10)).
 		Attribute("prune", strconv.FormatBool(prune)).
 		StartOnce(ctx, workflows.ScanBucketStartKey(bkt.Name), workflows.ScanBucketWorkflow{
 			BucketID:   bkt.ID,
@@ -164,7 +165,10 @@ func GetBucketScan(ctx context.Context, bucketName, runID string) (ScanRunRespon
 	if err != nil {
 		return ScanRunResponse{}, fmt.Errorf("lookup bucket scan run %q: %w", runID, err)
 	}
-	if !found || info.Workflow != workflows.ScanBucketWorkflowName || info.Attributes["bucket"] != bkt.Name {
+	if !found ||
+		info.Workflow != workflows.ScanBucketWorkflowName ||
+		info.Attributes["bucket"] != bkt.Name ||
+		info.Attributes["bucket_id"] != strconv.FormatInt(bkt.ID, 10) {
 		return ScanRunResponse{}, notFoundErr("Bucket scan run not found.")
 	}
 
