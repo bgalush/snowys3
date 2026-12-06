@@ -136,12 +136,14 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 		t.Fatalf("unexpected ttl/metrics: %+v", cfg)
 	}
 
-	// 3. Verify strict precedence: flag > ENV > ENV_FILE > default, including explicit --dev with cas override.
+	// 3. Verify strict precedence: flag > ENV > ENV_FILE > default, including explicit --dev with cas override,
+	// space-separated --watch, --allowed-hosts, and empty SNOWY_SERVER_TRUSTED_PROXIES="".
 	cfg, err = parseServeFlags(t, []string{
 		"--listen=:8080",
 		"--allow-member-bucket-create=false",
 		"--secret-key=flag-secret",
-		"--watch",
+		"--watch", "photos",
+		"--allowed-hosts=nas.local,192.168.1.50",
 	}, map[string]string{
 		"SNOWY_SERVER_LISTEN":                     "127.0.0.1:9999",
 		"SNOWY_SERVER_DEV":                        "true",
@@ -149,6 +151,7 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 		"SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE": "true",
 		"SNOWY_SERVER_SECRET_KEY":                 "env-secret",
 		"SNOWY_SERVER_SECRET_KEY_FILE":            "/nonexistent/ignored-because-flag-wins",
+		"SNOWY_SERVER_TRUSTED_PROXIES":            "",
 	})
 	if err != nil {
 		t.Fatalf("precedence ResolveServeConfig: %v", err)
@@ -157,8 +160,22 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 		cfg.AllowMemberBucketCreate ||
 		cfg.SecretKey != "flag-secret" ||
 		cfg.DefaultBucketType != "cas" ||
-		cfg.Watch != "*" {
+		cfg.Watch != "photos" ||
+		!slices.Equal(cfg.AllowedHosts, []string{"nas.local", "192.168.1.50"}) ||
+		cfg.TrustedProxies == nil || len(cfg.TrustedProxies) != 0 {
 		t.Fatalf("precedence failed: %+v", cfg)
+	}
+	if len(cfg.UnimplementedOverrides) == 0 {
+		t.Fatal("expected UnimplementedOverrides to record explicitly configured Phase 1-3 options")
+	}
+
+	// Verify --watch * also works as a value and empty --trusted-proxies="" yields empty slice.
+	cfgWatchAll, err := parseServeFlags(t, []string{"--watch", "*", "--trusted-proxies="}, map[string]string{})
+	if err != nil {
+		t.Fatalf("watch all ResolveServeConfig: %v", err)
+	}
+	if cfgWatchAll.Watch != "*" || len(cfgWatchAll.TrustedProxies) != 0 {
+		t.Fatalf("unexpected watch-all / empty trusted-proxies config: %+v", cfgWatchAll)
 	}
 }
 
@@ -178,6 +195,7 @@ func TestServeConfigValidationFailures(t *testing.T) {
 		{"invalid bootstrap username slug", []string{"--bootstrap-admin-username=Admin_Bad", "--bootstrap-admin-password=secret"}, nil},
 		{"invalid trusted proxy", []string{"--trusted-proxies=not-a-cidr"}, nil},
 		{"invalid public url", []string{"--public-url=ftp://example.com"}, nil},
+		{"overlapping public url subdomain of s3 domain", []string{"--public-url=https://console.s3.example.test", "--s3-domain=s3.example.test"}, nil},
 	}
 
 	for _, tc := range cases {
@@ -219,6 +237,26 @@ func TestCompletionCommand(t *testing.T) {
 	var out, errOut bytes.Buffer
 	if code := cli.Execute([]string{"completion", "powershell"}, strings.NewReader(""), &out, &errOut); code == 0 {
 		t.Fatal("expected non-zero exit code for unsupported shell")
+	}
+}
+
+func TestServeRejectsExplicitUnimplementedOverrides(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := cli.Execute([]string{"serve", "--watch", "photos"}, strings.NewReader(""), &out, &errOut); code == 0 {
+		t.Fatal("expected non-zero exit code for unimplemented --watch override")
+	}
+	if !strings.Contains(errOut.String(), "--watch") || !strings.Contains(errOut.String(), "not implemented yet") {
+		t.Fatalf("unexpected stderr for --watch: %q", errOut.String())
+	}
+
+	t.Setenv("SNOWY_SERVER_METRICS_PUBLIC", "true")
+	out.Reset()
+	errOut.Reset()
+	if code := cli.Execute([]string{"serve"}, strings.NewReader(""), &out, &errOut); code == 0 {
+		t.Fatal("expected non-zero exit code for unimplemented SNOWY_SERVER_METRICS_PUBLIC override")
+	}
+	if !strings.Contains(errOut.String(), "--metrics-public") {
+		t.Fatalf("unexpected stderr for SNOWY_SERVER_METRICS_PUBLIC: %q", errOut.String())
 	}
 }
 

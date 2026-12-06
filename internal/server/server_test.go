@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -187,6 +188,9 @@ func TestReservedSnowyS3ErrorsAndControlPlanePassThrough(t *testing.T) {
 		{"SigV4 GET /snowy", http.MethodGet, "/snowy", "AWS4-HMAC-SHA256 Credential=abc/20261206/us-east-1/s3/aws4_request", "text/html", http.StatusBadRequest, true, false},
 		{"SigV4 GET /snowy/key", http.MethodGet, "/snowy/key", "AWS4-HMAC-SHA256 Credential=abc/20261206/us-east-1/s3/aws4_request", "", http.StatusBadRequest, true, false},
 		{"Presigned GET /snowy", http.MethodGet, "/snowy?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef", "", "text/html", http.StatusBadRequest, true, false},
+		{"Unsigned ListObjects v1 prefix /snowy", http.MethodGet, "/snowy?prefix=a", "", "", http.StatusBadRequest, true, false},
+		{"Unsigned ListObjects v1 x-id /snowy", http.MethodGet, "/snowy?x-id=ListObjects", "", "", http.StatusBadRequest, true, false},
+		{"Unsigned ListObjects v2 /snowy", http.MethodGet, "/snowy?list-type=2", "", "", http.StatusBadRequest, true, false},
 		{"Browser GET /snowy", http.MethodGet, "/snowy", "", "text/html", http.StatusOK, false, false},
 		{"API GET /snowy/api/status", http.MethodGet, "/snowy/api/status", "", "application/json", http.StatusOK, false, false},
 	} {
@@ -225,19 +229,33 @@ func TestRootRedirectOnlyForHTMLBrowsers(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = srv.Close() })
 
-	// HTML browser gets 302 -> /snowy.
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/", nil)
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	srv.Handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/snowy" {
-		t.Fatalf("browser GET / = %d Location=%q, want 302 /snowy", rec.Code, rec.Header().Get("Location"))
+	// HTML browser gets 302 -> /snowy (including text/html with wildcard fallback).
+	for _, accept := range []string{
+		"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+		"text/html, */*",
+		"text/html",
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/", nil)
+		req.Header.Set("Accept", accept)
+		srv.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/snowy" {
+			t.Fatalf("browser GET / (Accept=%q) = %d Location=%q, want 302 /snowy", accept, rec.Code, rec.Header().Get("Location"))
+		}
 	}
 
-	// Non-browser unsigned S3 clients get 403 AccessDenied XML.
-	for _, accept := range []string{"", "*/*", "application/xml", "text/html;q=0"} {
-		rec = httptest.NewRecorder()
-		req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/", nil)
+	// Non-browser unsigned S3 clients (or clients preferring XML/wildcard over HTML) get 403 AccessDenied XML.
+	for _, accept := range []string{
+		"",
+		"*/*",
+		"application/xml",
+		"text/html;q=0",
+		"application/xml;q=1, text/html;q=0.1",
+		"application/xml, text/html",
+		"*/*;q=1, text/html;q=0.2",
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/", nil)
 		if accept != "" {
 			req.Header.Set("Accept", accept)
 		}
@@ -248,8 +266,8 @@ func TestRootRedirectOnlyForHTMLBrowsers(t *testing.T) {
 	}
 
 	// Authenticated GET / does not redirect even with Accept: text/html.
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/", nil)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/", nil)
 	req.Header.Set("Accept", "text/html")
 	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=abc/20261206/us-east-1/s3/aws4_request")
 	srv.Handler.ServeHTTP(rec, req)
@@ -338,6 +356,13 @@ func TestProxyResolverPrecedenceAndSpoofingProtection(t *testing.T) {
 		t.Fatalf("trusted ClientIP = %q, want 198.51.100.7", got)
 	}
 
+	// Ambiguous/repeated forwarded headers appended by a proxy are ignored rather than picking attacker value.
+	req.Header.Set("X-Forwarded-Host", "evil.example, cdn.example.com")
+	req.Header.Set("X-Forwarded-Proto", "http, https")
+	if got := r.EffectiveBaseURL(req); got != "http://s3.internal:9000" {
+		t.Fatalf("ambiguous EffectiveBaseURL = %q, want http://s3.internal:9000", got)
+	}
+
 	// Explicit --public-url always takes precedence over trusted forwarded headers.
 	rPub, err := server.NewProxyResolver([]string{"127.0.0.1/8"}, "https://public.example.com/")
 	if err != nil {
@@ -346,6 +371,119 @@ func TestProxyResolverPrecedenceAndSpoofingProtection(t *testing.T) {
 	if got := rPub.EffectiveBaseURL(req); got != "https://public.example.com" {
 		t.Fatalf("publicURL EffectiveBaseURL = %q, want https://public.example.com", got)
 	}
+}
+
+func TestAmbiguousForwardedHostSanitizedForControlPlane(t *testing.T) {
+	srv, err := server.New(context.Background(), server.Config{
+		DataDir:           t.TempDir(),
+		PublicURL:         "https://storage.example.test",
+		WorkerConcurrency: 1,
+		Dev:               false,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Trusted proxy appends storage.example.test after attacker's evil.example:
+	// ambiguous X-Forwarded-Host is stripped so request keeps trusted Host 127.0.0.1:9000 instead of adopting evil.example.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/snowy", nil)
+	req.RemoteAddr = "127.0.0.1:50000"
+	req.Header.Set("X-Forwarded-Host", "evil.example, storage.example.test")
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sanitized ambiguous X-Forwarded-Host status = %d, want 200", rec.Code)
+	}
+}
+
+func TestRejectsOverlappingPublicURLSubdomainOfS3Domain(t *testing.T) {
+	if _, err := server.New(context.Background(), server.Config{
+		DataDir:   t.TempDir(),
+		PublicURL: "https://console.s3.example.test",
+		S3Domain:  "s3.example.test",
+	}); err == nil {
+		t.Fatal("expected error when PublicURL is a subdomain of S3Domain")
+	}
+}
+
+func TestShutdownTimeoutJoinsActiveRequestsBeforeReleasingLock(t *testing.T) {
+	started := make(chan struct{})
+	var lockStillHeldOnExit atomic.Bool
+	var handlerFinished atomic.Bool
+
+	dataDir := t.TempDir()
+	lockPath := filepath.Join(dataDir, "db", "snowy.lock")
+
+	slowS3 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		// Keep running briefly after cancellation to prove ServeListener waits before releasing lock.
+		time.Sleep(60 * time.Millisecond)
+		if _, err := layout.AcquireLock(lockPath); errors.Is(err, layout.ErrLocked) {
+			lockStillHeldOnExit.Store(true)
+		}
+		handlerFinished.Store(true)
+		w.WriteHeader(http.StatusRequestTimeout)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv, err := server.New(ctx, server.Config{
+		DataDir:           dataDir,
+		WorkerConcurrency: 1,
+		ShutdownTimeout:   40 * time.Millisecond,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		S3Handler:         slowS3,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = srv.Close()
+		t.Fatalf("net.Listen: %v", err)
+	}
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.ServeListener(ctx, ln)
+	}()
+
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		resp, reqErr := http.Get("http://" + ln.Addr().String() + "/bucket/slow-stream")
+		if reqErr == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	<-started
+	cancel()
+
+	// Shutdown times out (40ms), forces cancelReqs + Close, and waits for handler to finish before releasing lock.
+	if err := <-serveDone; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ServeListener err = %v, want context.DeadlineExceeded", err)
+	}
+	<-reqDone
+
+	if !handlerFinished.Load() {
+		t.Fatal("ServeListener returned before active HTTP handler finished")
+	}
+	if !lockStillHeldOnExit.Load() {
+		t.Fatal("snowy.lock was released while active HTTP handler was still running")
+	}
+
+	// Lock MUST now be released after ServeListener returned.
+	reacquired, err := layout.AcquireLock(lockPath)
+	if err != nil {
+		t.Fatalf("expected lock to be released after ServeListener returned: %v", err)
+	}
+	_ = reacquired.Release()
 }
 
 func TestProductionHostRejectionAndProbeBypass(t *testing.T) {

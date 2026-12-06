@@ -22,13 +22,18 @@ type FileLock struct {
 // AcquireLock acquires a non-blocking exclusive advisory lock on path.
 func AcquireLock(path string) (*FileLock, error) {
 	cleanPath := filepath.Clean(path)
-	if err := os.MkdirAll(filepath.Dir(cleanPath), DirMode); err != nil {
-		return nil, fmt.Errorf("create lock directory: %w", err)
+	if err := ensurePrivateDir(filepath.Dir(cleanPath)); err != nil {
+		return nil, err
 	}
 
 	f, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_RDWR, FileMode) //nolint:gosec // G304: lock path resolved from operator data/db dir
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %s: %w", cleanPath, err)
+	}
+
+	if err := tightenOpenFile(f, cleanPath); err != nil {
+		_ = f.Close()
+		return nil, err
 	}
 
 	fd, err := unixFD(f)

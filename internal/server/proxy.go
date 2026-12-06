@@ -121,7 +121,7 @@ func (r *ProxyResolver) ClientIP(req *http.Request) string {
 }
 
 // EffectiveBaseURL resolves the external base URL in strict priority:
-// (1) explicit --public-url, (2) trusted X-Forwarded-Proto/Host, (3) request Host + TLS state.
+// (1) explicit --public-url, (2) unambiguous trusted X-Forwarded-Proto/Host, (3) request Host + TLS state.
 func (r *ProxyResolver) EffectiveBaseURL(req *http.Request) string {
 	if r != nil && r.publicURL != "" {
 		return r.publicURL
@@ -134,10 +134,11 @@ func (r *ProxyResolver) EffectiveBaseURL(req *http.Request) string {
 
 	host := req.Host
 	if r != nil && r.TrustsPeer(req.RemoteAddr) {
-		if proto := firstCSVValue(req.Header.Get("X-Forwarded-Proto")); strings.EqualFold(proto, "http") || strings.EqualFold(proto, "https") {
+		if proto, ok := unambiguousForwardedValue(req.Header.Values("X-Forwarded-Proto")); ok &&
+			(strings.EqualFold(proto, "http") || strings.EqualFold(proto, "https")) {
 			scheme = strings.ToLower(proto)
 		}
-		if xfh := firstCSVValue(req.Header.Get("X-Forwarded-Host")); isValidHost(xfh) {
+		if xfh, ok := unambiguousForwardedValue(req.Header.Values("X-Forwarded-Host")); ok && isValidHost(xfh) {
 			host = xfh
 		}
 	}
@@ -149,9 +150,61 @@ func (r *ProxyResolver) EffectiveBaseURL(req *http.Request) string {
 	return scheme + "://" + host
 }
 
-func firstCSVValue(v string) string {
-	first, _, _ := strings.Cut(v, ",")
-	return strings.TrimSpace(first)
+// SanitizeForwardedRequest removes ambiguous multi-value X-Forwarded-Host/Proto headers
+// on requests from trusted proxies so downstream framework proxy logic cannot select a
+// client-injected first entry when a proxy appends rather than overwrites headers.
+func (r *ProxyResolver) SanitizeForwardedRequest(req *http.Request) *http.Request {
+	if r == nil || !r.TrustsPeer(req.RemoteAddr) {
+		return req
+	}
+
+	hostVals := req.Header.Values("X-Forwarded-Host")
+	protoVals := req.Header.Values("X-Forwarded-Proto")
+
+	dropHost := len(hostVals) > 0 && !isUnambiguousForwarded(hostVals)
+	dropProto := len(protoVals) > 0 && !isUnambiguousForwarded(protoVals)
+	if !dropHost && !dropProto {
+		return req
+	}
+
+	cloned := req.Clone(req.Context())
+	if dropHost {
+		cloned.Header.Del("X-Forwarded-Host")
+	}
+	if dropProto {
+		cloned.Header.Del("X-Forwarded-Proto")
+	}
+	return cloned
+}
+
+func isUnambiguousForwarded(values []string) bool {
+	_, ok := unambiguousForwardedValue(values)
+	return ok
+}
+
+// unambiguousForwardedValue returns the forwarded value only when every header instance
+// and comma-separated token agrees on a single non-empty value.
+func unambiguousForwardedValue(values []string) (string, bool) {
+	var single string
+	for _, hdr := range values {
+		for part := range strings.SplitSeq(hdr, ",") {
+			token := strings.TrimSpace(part)
+			if token == "" {
+				continue
+			}
+			if single == "" {
+				single = token
+				continue
+			}
+			if !strings.EqualFold(single, token) {
+				return "", false
+			}
+		}
+	}
+	if single == "" {
+		return "", false
+	}
+	return single, true
 }
 
 func parsePeerAddr(raw string) (netip.Addr, bool) {

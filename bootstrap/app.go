@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -111,6 +110,9 @@ func New(cfg Config) (*laravel.App, error) {
 	if err := dirs.Ensure(); err != nil {
 		return nil, err
 	}
+	if err := preparePrivateSQLiteFiles(dirs.DBPath()); err != nil {
+		return nil, err
+	}
 
 	secretKey, persistentKey, err := resolveSecretKey(cfg.SecretKey)
 	if err != nil {
@@ -125,9 +127,16 @@ func New(cfg Config) (*laravel.App, error) {
 		return nil, fmt.Errorf("invalid trusted proxies: %w", err)
 	}
 
-	allowedHosts, appURL, err := resolveHostsAndURL(cfg)
+	allowedHosts, appURL, wildcardWithoutExternalHost, err := resolveHostsAndURL(cfg)
 	if err != nil {
 		return nil, err
+	}
+	if !cfg.Dev && wildcardWithoutExternalHost {
+		logger := cfg.Logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.Warn("listening on wildcard address in production without --public-url or --allowed-hosts; non-loopback Control-Plane Host headers will be rejected with 400")
 	}
 
 	lcfg := config.Default()
@@ -199,7 +208,7 @@ func resolveSecretKey(raw string) (string, bool, error) {
 	return "", false, errors.New("invalid secret key: must be a base64:-encoded 32-byte key, 64-char hex key, or 32 raw bytes")
 }
 
-func resolveHostsAndURL(cfg Config) ([]string, string, error) {
+func resolveHostsAndURL(cfg Config) ([]string, string, bool, error) {
 	hosts := make([]string, 0, 6+len(cfg.AllowedHosts))
 	addHost := func(h string) {
 		h = strings.ToLower(strings.TrimSpace(h))
@@ -214,6 +223,7 @@ func resolveHostsAndURL(cfg Config) ([]string, string, error) {
 	addHost("127.0.0.1")
 	addHost("::1")
 
+	wildcardListen := false
 	appURL := "http://127.0.0.1:9000"
 	if cfg.ListenAddr != "" {
 		if host, port, err := net.SplitHostPort(cfg.ListenAddr); err == nil {
@@ -221,35 +231,57 @@ func resolveHostsAndURL(cfg Config) ([]string, string, error) {
 			if normHost != "" && normHost != "0.0.0.0" && normHost != "::" && normHost != "*" {
 				addHost(normHost)
 				appURL = "http://" + net.JoinHostPort(normHost, port)
-			} else if port != "" {
-				appURL = "http://localhost:" + port
+			} else {
+				wildcardListen = true
+				if port != "" {
+					appURL = "http://localhost:" + port
+				}
 			}
 		} else if !strings.Contains(cfg.ListenAddr, ":") {
 			addHost(cfg.ListenAddr)
 		}
 	}
 
+	s3Domain := strings.ToLower(strings.Trim(strings.TrimSpace(cfg.S3Domain), "."))
+	if s3Domain != "" {
+		addHost(s3Domain)
+	}
+
 	if cfg.PublicURL != "" {
 		parsed, err := url.Parse(strings.TrimSpace(cfg.PublicURL))
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
-			return nil, "", fmt.Errorf("invalid public URL %q: must be an http:// or https:// URL with a hostname", cfg.PublicURL)
+			return nil, "", false, fmt.Errorf("invalid public URL %q: must be an http:// or https:// URL with a hostname", cfg.PublicURL)
 		}
-		addHost(parsed.Hostname())
+		pubHost := strings.ToLower(parsed.Hostname())
+		if s3Domain != "" && strings.HasSuffix(pubHost, "."+s3Domain) {
+			return nil, "", false, fmt.Errorf("public-url host %q cannot be a subdomain of s3-domain %q (conflicts with virtual-hosted S3 bucket routing)", parsed.Hostname(), s3Domain)
+		}
+		addHost(pubHost)
 		appURL = strings.TrimRight(parsed.String(), "/")
-	}
-
-	if cfg.S3Domain != "" {
-		domain := strings.ToLower(strings.Trim(strings.TrimSpace(cfg.S3Domain), "."))
-		if domain != "" {
-			addHost(domain)
-		}
 	}
 
 	for _, h := range cfg.AllowedHosts {
 		addHost(h)
 	}
 
-	return hosts, appURL, nil
+	wildcardWithoutExternalHost := wildcardListen && cfg.PublicURL == "" && s3Domain == "" && len(cfg.AllowedHosts) == 0
+	return hosts, appURL, wildcardWithoutExternalHost, nil
+}
+
+func preparePrivateSQLiteFiles(dbPath string) error {
+	if err := layout.EnsurePrivateFile(dbPath); err != nil {
+		return err
+	}
+	return tightenSQLiteSidecars(dbPath)
+}
+
+func tightenSQLiteSidecars(dbPath string) error {
+	for _, path := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if err := layout.TightenFileIfExists(path); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func Migrate(ctx context.Context, app *laravel.App) error {
@@ -257,9 +289,8 @@ func Migrate(ctx context.Context, app *laravel.App) error {
 		return err
 	}
 
-	// Best-effort tighten SQLite file mode to 0600 on Unix after creation.
 	if svc := services.From(app.Context(ctx)); svc != nil && svc.Dirs.DBDir != "" {
-		_ = os.Chmod(svc.Dirs.DBPath(), layout.FileMode)
+		return tightenSQLiteSidecars(svc.Dirs.DBPath())
 	}
 	return nil
 }

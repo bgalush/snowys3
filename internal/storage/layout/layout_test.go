@@ -99,3 +99,68 @@ func TestAdvisoryFileLockMutualExclusion(t *testing.T) {
 		t.Fatalf("second.Release: %v", err)
 	}
 }
+
+func TestTightensPreexistingPermissiveDirectoriesAndFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mode bits do not apply on Windows")
+	}
+
+	base := t.TempDir()
+	dirs, err := layout.Resolve(layout.Options{DataDir: base})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+
+	// Pre-create db/ and backups/ with permissive 0755 permissions and db/snowy.sqlite with 0644.
+	for _, dir := range []string{dirs.DBDir, dirs.BackupDir, dirs.CASDir, dirs.BucketsDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("pre-create %s: %v", dir, err)
+		}
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatalf("chmod 0755 %s: %v", dir, err)
+		}
+	}
+	if err := os.WriteFile(dirs.DBPath(), nil, 0o644); err != nil {
+		t.Fatalf("pre-create sqlite: %v", err)
+	}
+	if err := os.Chmod(dirs.DBPath(), 0o644); err != nil {
+		t.Fatalf("chmod 0644 sqlite: %v", err)
+	}
+	if err := os.WriteFile(dirs.LockPath(), nil, 0o644); err != nil {
+		t.Fatalf("pre-create lock: %v", err)
+	}
+	if err := os.Chmod(dirs.LockPath(), 0o644); err != nil {
+		t.Fatalf("chmod 0644 lock: %v", err)
+	}
+
+	if err := dirs.Ensure(); err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	if err := layout.EnsurePrivateFile(dirs.DBPath()); err != nil {
+		t.Fatalf("EnsurePrivateFile: %v", err)
+	}
+	lock, err := layout.AcquireLock(dirs.LockPath())
+	if err != nil {
+		t.Fatalf("AcquireLock: %v", err)
+	}
+	t.Cleanup(func() { _ = lock.Release() })
+
+	for _, dir := range []string{dirs.DBDir, dirs.BackupDir, dirs.CASDir, dirs.BucketsDir} {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("stat %s: %v", dir, err)
+		}
+		if info.Mode().Perm() != layout.DirMode {
+			t.Fatalf("%s perm = %o, want %o", dir, info.Mode().Perm(), layout.DirMode)
+		}
+	}
+	for _, file := range []string{dirs.DBPath(), dirs.LockPath()} {
+		info, err := os.Stat(file)
+		if err != nil {
+			t.Fatalf("stat %s: %v", file, err)
+		}
+		if info.Mode().Perm() != layout.FileMode {
+			t.Fatalf("%s perm = %o, want %o", file, info.Mode().Perm(), layout.FileMode)
+		}
+	}
+}

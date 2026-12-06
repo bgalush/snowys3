@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -182,5 +183,50 @@ func TestProductionTrustHostsAndTrustedProxies(t *testing.T) {
 	app.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("trusted proxy with untrusted X-Forwarded-Host status = %d, want 400", rec.Code)
+	}
+}
+
+func TestAllowedHostsAndPublicURLS3DomainOverlap(t *testing.T) {
+	// Overlapping public-url subdomain under s3-domain is rejected.
+	if _, err := bootstrap.New(bootstrap.Config{
+		DataDir:   t.TempDir(),
+		PublicURL: "https://console.s3.example.test",
+		S3Domain:  "s3.example.test",
+	}); err == nil {
+		t.Fatal("expected error when PublicURL is a subdomain of S3Domain")
+	}
+
+	// Explicit AllowedHosts permits LAN hostnames on wildcard :9000 listener in production.
+	app, err := bootstrap.New(bootstrap.Config{
+		DataDir:      t.TempDir(),
+		ListenAddr:   ":9000",
+		PublicURL:    "https://s3.example.test",
+		S3Domain:     "s3.example.test",
+		AllowedHosts: []string{"nas.local", "192.168.1.50"},
+		Dev:          false,
+	})
+	if err != nil {
+		t.Fatalf("bootstrap.New with AllowedHosts and apex PublicURL: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	for _, host := range []string{"nas.local:9000", "192.168.1.50:9000", "s3.example.test"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/snowy", nil)
+		app.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("Host %q status = %d, want 200", host, rec.Code)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		dbFile := filepath.Join(app.Config().App.BasePath, "db", "snowy.sqlite")
+		info, err := os.Stat(dbFile)
+		if err != nil {
+			t.Fatalf("stat snowy.sqlite: %v", err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("snowy.sqlite perm = %o, want 0600", info.Mode().Perm())
+		}
 	}
 }

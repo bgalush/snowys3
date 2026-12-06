@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -78,6 +79,9 @@ func newServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if len(cfg.UnimplementedOverrides) > 0 {
+				return fmt.Errorf("configured server option(s) are not implemented yet: %s", strings.Join(cfg.UnimplementedOverrides, ", "))
+			}
 
 			dataDir := cfg.DataDir
 			if cfg.Dev && !cfg.DataDirExplicit {
@@ -102,6 +106,7 @@ func newServeCmd() *cobra.Command {
 				PublicURL:         cfg.PublicURL,
 				S3Domain:          cfg.S3Domain,
 				SecretKey:         cfg.SecretKey,
+				AllowedHosts:      cfg.AllowedHosts,
 				TrustedProxies:    cfg.TrustedProxies,
 				TLSCert:           cfg.TLSCert,
 				TLSKey:            cfg.TLSKey,

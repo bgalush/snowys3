@@ -81,7 +81,7 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** the server enforces `512MiB` memory cap, `1GiB` free-space floor, `168h` multipart TTL, `24h` scrubber/backup intervals, and `7` backup retention
 
 ### Requirement: Server HTTP, Proxy, Metrics, and TLS Knobs
-`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--s3-domain` (unset), `--public-url` (unset), `--trusted-proxies` (`127.0.0.1/8,::1/128`), `--metrics-public` (`false`), `--tls-cert` (unset), and `--tls-key` (unset).
+`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--s3-domain` (unset), `--public-url` (unset), `--allowed-hosts` (unset), `--trusted-proxies` (`127.0.0.1/8,::1/128`), `--metrics-public` (`false`), `--tls-cert` (unset), and `--tls-key` (unset).
 
 #### Scenario: Metrics public flag overrides default Bearer auth requirement
 - **WHEN** `SNOWY_SERVER_METRICS_PUBLIC=true` is set on `snowy serve`

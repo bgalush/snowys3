@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +21,8 @@ import (
 	"github.com/bgalush/snowys3/bootstrap"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 )
+
+const defaultShutdownTimeout = 10 * time.Second
 
 type Config struct {
 	DataDir           string
@@ -37,6 +41,7 @@ type Config struct {
 	MetricsPublic     bool
 	Dev               bool
 	WorkerConcurrency int
+	ShutdownTimeout   time.Duration
 	Logger            *slog.Logger
 	S3Handler         http.Handler
 }
@@ -77,6 +82,11 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 
+	s3Domain := strings.ToLower(strings.Trim(strings.TrimSpace(cfg.S3Domain), "."))
+	if err := ValidatePublicURLAndS3Domain(cfg.PublicURL, s3Domain); err != nil {
+		return nil, err
+	}
+
 	dirs, err := layout.Resolve(layout.Options{
 		DataDir:    cfg.DataDir,
 		DBDir:      cfg.DBDir,
@@ -105,7 +115,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		BackupDir:         dirs.BackupDir,
 		ListenAddr:        cfg.ListenAddr,
 		PublicURL:         cfg.PublicURL,
-		S3Domain:          cfg.S3Domain,
+		S3Domain:          s3Domain,
 		SecretKey:         cfg.SecretKey,
 		AllowedHosts:      cfg.AllowedHosts,
 		TrustedProxies:    trustedProxies,
@@ -124,8 +134,6 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("run migrations: %w", err)
 	}
 
-	s3Domain := strings.ToLower(strings.Trim(strings.TrimSpace(cfg.S3Domain), "."))
-
 	srv := &Server{
 		App:           app,
 		Dirs:          dirs,
@@ -143,6 +151,25 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	srv.Handler = http.HandlerFunc(srv.dispatch)
 
 	return srv, nil
+}
+
+// ValidatePublicURLAndS3Domain rejects configurations where publicURL is a subdomain
+// of s3Domain, which would route the advertised /snowy Control Plane into virtual-hosted S3.
+func ValidatePublicURLAndS3Domain(publicURL, s3Domain string) error {
+	s3Domain = strings.ToLower(strings.Trim(strings.TrimSpace(s3Domain), "."))
+	publicURL = strings.TrimSpace(publicURL)
+	if s3Domain == "" || publicURL == "" {
+		return nil
+	}
+	parsed, err := url.Parse(publicURL)
+	if err != nil || parsed.Hostname() == "" {
+		return nil
+	}
+	pubHost := strings.ToLower(parsed.Hostname())
+	if strings.HasSuffix(pubHost, "."+s3Domain) {
+		return fmt.Errorf("public-url host %q cannot be a subdomain of s3-domain %q (conflicts with virtual-hosted S3 bucket routing)", parsed.Hostname(), s3Domain)
+	}
+	return nil
 }
 
 func (s *Server) TLSEnabled() bool {
@@ -189,14 +216,14 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		s.App.ServeHTTP(w, r)
+		s.App.ServeHTTP(w, s.ProxyResolver.SanitizeForwardedRequest(r))
 		return
 	}
 
 	if rawPath == "/" && r.Method == http.MethodGet &&
 		r.Header.Get("Authorization") == "" &&
 		r.URL.RawQuery == "" &&
-		acceptsHTML(r.Header.Get("Accept")) {
+		prefersHTML(r.Header.Get("Accept")) {
 		http.Redirect(w, r, "/snowy", http.StatusFound)
 		return
 	}
@@ -260,15 +287,15 @@ func isReservedSnowyS3Request(r *http.Request, rawPath string) bool {
 	case http.MethodPut, http.MethodDelete, http.MethodPost:
 		return true
 	case http.MethodHead:
-		return !acceptsHTML(r.Header.Get("Accept"))
+		return !prefersHTML(r.Header.Get("Accept"))
 	case http.MethodGet:
-		return !acceptsHTML(r.Header.Get("Accept")) && hasS3BucketSubresource(r)
+		return hasS3BucketQuery(r)
 	default:
 		return false
 	}
 }
 
-func hasS3BucketSubresource(r *http.Request) bool {
+func hasS3BucketQuery(r *http.Request) bool {
 	if r.URL.RawQuery == "" {
 		return false
 	}
@@ -276,6 +303,9 @@ func hasS3BucketSubresource(r *http.Request) bool {
 	for _, key := range []string{
 		"list-type", "uploads", "location", "versioning",
 		"policy", "cors", "delete", "ownershipControls", "acl",
+		"prefix", "delimiter", "marker", "max-keys", "max-uploads",
+		"key-marker", "upload-id-marker", "continuation-token",
+		"start-after", "encoding-type", "fetch-owner", "x-id",
 	} {
 		if q.Has(key) {
 			return true
@@ -298,36 +328,81 @@ func hasSigV4Auth(r *http.Request) bool {
 	return false
 }
 
-func acceptsHTML(accept string) bool {
-	if accept == "" {
+// prefersHTML reports whether the Accept header explicitly prefers text/html or
+// application/xhtml+xml over competing non-HTML media types.
+func prefersHTML(accept string) bool {
+	if strings.TrimSpace(accept) == "" {
 		return false
 	}
+
+	var (
+		bestHTMLQ          float64
+		bestHTMLIdx        = math.MaxInt
+		bestOtherConcreteQ float64
+		bestOtherIdx       = math.MaxInt
+		bestWildcardQ      float64
+	)
+
+	idx := 0
 	for part := range strings.SplitSeq(accept, ",") {
+		idx++
 		mediaType, params, _ := strings.Cut(part, ";")
 		mediaType = strings.ToLower(strings.TrimSpace(mediaType))
-		if mediaType != "text/html" && mediaType != "application/xhtml+xml" {
+		if mediaType == "" {
 			continue
 		}
-		if qualityAllowed(params) {
-			return true
+
+		q, ok := parseQuality(params)
+		if !ok || q <= 0 {
+			continue
+		}
+
+		switch {
+		case mediaType == "text/html" || mediaType == "application/xhtml+xml":
+			if q > bestHTMLQ || (q == bestHTMLQ && idx < bestHTMLIdx) {
+				bestHTMLQ = q
+				bestHTMLIdx = idx
+			}
+		case strings.Contains(mediaType, "*"):
+			if q > bestWildcardQ {
+				bestWildcardQ = q
+			}
+		default:
+			if q > bestOtherConcreteQ || (q == bestOtherConcreteQ && idx < bestOtherIdx) {
+				bestOtherConcreteQ = q
+				bestOtherIdx = idx
+			}
 		}
 	}
-	return false
+
+	if bestHTMLQ <= 0 {
+		return false
+	}
+	if bestWildcardQ > bestHTMLQ {
+		return false
+	}
+	if bestOtherConcreteQ > bestHTMLQ {
+		return false
+	}
+	if bestOtherConcreteQ == bestHTMLQ && bestOtherIdx < bestHTMLIdx {
+		return false
+	}
+	return true
 }
 
-func qualityAllowed(params string) bool {
+func parseQuality(params string) (float64, bool) {
 	for param := range strings.SplitSeq(params, ";") {
 		k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
 		if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
 			continue
 		}
 		q, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-		if err != nil {
-			return false
+		if err != nil || math.IsNaN(q) || math.IsInf(q, 0) || q < 0 || q > 1 {
+			return 0, false
 		}
-		return q > 0
+		return q, true
 	}
-	return true
+	return 1.0, true
 }
 
 func extractVirtualHostedBucket(host, s3Domain string) (string, bool) {
@@ -387,11 +462,24 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 		_ = bootstrap.RunScheduler(bgCtx, s.App)
 	})
 
+	reqBaseCtx, cancelReqs := context.WithCancel(context.Background())
+	defer cancelReqs()
+
+	var reqWG sync.WaitGroup
+	trackedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqWG.Add(1)
+		defer reqWG.Done()
+		s.Handler.ServeHTTP(w, r)
+	})
+
 	httpServer := &http.Server{
-		Handler:           s.Handler,
+		Handler:           trackedHandler,
 		TLSConfig:         s.tlsConfig,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
+		BaseContext: func(net.Listener) context.Context {
+			return reqBaseCtx
+		},
 	}
 
 	serveErr := make(chan error, 1)
@@ -412,14 +500,27 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	select {
 	case err := <-serveErr:
 		runErr = err
+		cancelReqs()
 	case <-ctx.Done():
-		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+		timeout := s.cfg.ShutdownTimeout
+		if timeout <= 0 {
+			timeout = defaultShutdownTimeout
+		}
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), timeout)
 		runErr = httpServer.Shutdown(shutdownCtx)
 		cancelShutdown()
+		if runErr != nil {
+			cancelReqs()
+			_ = httpServer.Close()
+		}
 		if err := <-serveErr; err != nil && runErr == nil {
 			runErr = err
 		}
 	}
+
+	// Wait for every active HTTP handler to exit before stopping workers, closing SQLite,
+	// or releasing <DBDir>/snowy.lock.
+	reqWG.Wait()
 
 	cancelBG()
 	bgWG.Wait()

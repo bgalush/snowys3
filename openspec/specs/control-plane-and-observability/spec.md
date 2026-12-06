@@ -36,7 +36,7 @@ All non-S3 endpoints MUST live under `/snowy` on non-virtual-hosted requests so 
 - **THEN** the server responds with `403 Forbidden`
 
 ### Requirement: Trusted Reverse Proxy URL Resolution and Optional Static TLS
-Effective external base URL and client IP resolution MUST follow across both `/snowy*` and `/` S3 handlers: (1) `--public-url`, (2) `X-Forwarded-*` ONLY when peer IP matches `--trusted-proxies` (defaulting to `127.0.0.1/8,::1/128`), (3) request `Host` header (enforcing explicit `TrustHosts` rather than wildcard `*` in production). When either `--tls-cert` or `--tls-key` is provided, both MUST be set or startup MUST fail, serving HTTPS with TLS 1.2 minimum.
+Effective external base URL and client IP resolution MUST follow across `/snowy*` and `/` S3 handlers: (1) `--public-url`, (2) unambiguous `X-Forwarded-*` ONLY from `--trusted-proxies` (default `127.0.0.1/8,::1/128`), (3) `Host` (enforcing explicit `TrustHosts` from `--public-url`/`--allowed-hosts`, never `*` in production). `--tls-cert` and `--tls-key` MUST be paired or startup MUST fail, serving HTTPS with TLS 1.2+.
 
 #### Scenario: Untrusted remote peer cannot spoof X-Forwarded-Host
 - **WHEN** `--public-url` is unset and a non-loopback client outside `--trusted-proxies` sends `X-Forwarded-Host: evil.example`
