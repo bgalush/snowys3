@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.0.3](https://github.com/bgalush/snowys3/compare/v0.0.2...v0.0.3) (2026-12-06)
+
+
+### Features
+
+* **foundation:** sync specs, fix SQLite/HTTP boundaries, and wire CLI config catalog ([#6](https://github.com/bgalush/snowys3/issues/6)) ([daab4c4](https://github.com/bgalush/snowys3/commit/daab4c4535701bae1fff296c10ac7bb0946d0adc48ff7ad45364e5450d242c7b))
+* **storage:** implement storage migrations, quotas, memory/cas/filetree backends, and rapid/fuzz suites ([#8](https://github.com/bgalush/snowys3/issues/8)) ([64ff14e](https://github.com/bgalush/snowys3/commit/64ff14edfc295594ebece20d5dd4169389cb26550a9a11149e58d62b2d18bceb))
+
 ## [0.0.2](https://github.com/bgalush/snowys3/compare/v0.0.1...v0.0.2) (2026-12-05)
 
 
