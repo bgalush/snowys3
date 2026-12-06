@@ -1,0 +1,671 @@
+package s3
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5" // #nosec G501 -- S3 Content-MD5 verification requires MD5
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"go.laravel.com/model"
+
+	"github.com/bgalush/snowys3/internal/metrics"
+	"github.com/bgalush/snowys3/internal/sigv4"
+	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/models"
+	"github.com/bgalush/snowys3/services"
+)
+
+const defaultIdleTimeout = 60 * time.Second
+
+// Config configures the SnowyS3 S3 HTTP data-plane handler.
+type Config struct {
+	// S3Domain enables virtual-hosted-style addressing for <bucket>.<S3Domain>.
+	S3Domain string
+	// IdleTimeout bounds per-read/per-write progress on streaming uploads and downloads
+	// so stalled clients cannot pin storage locks or quota reservations indefinitely.
+	// Defaults to 60s when <= 0.
+	IdleTimeout time.Duration
+	// BaseURL optionally overrides external URL generation for Location XML elements.
+	BaseURL func(*http.Request) string
+	// Logger optionally receives internal error diagnostics.
+	Logger *slog.Logger
+	// Now optionally overrides the wall clock used during SigV4 verification.
+	Now func(context.Context) time.Time
+	// Resolver optionally overrides the SigV4 credential resolver.
+	Resolver sigv4.CredentialResolver
+}
+
+type handler struct {
+	cfg    Config
+	routes map[routeKey]routeEntry
+}
+
+// NewHandler constructs the S3 HTTP data-plane handler.
+// Requests MUST carry the embedded *laravel.App context (so services.From(ctx)
+// and db.From(ctx) resolve cleanly).
+func NewHandler(cfg Config) http.Handler {
+	cfg.S3Domain = normalizeS3Domain(cfg.S3Domain)
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = defaultIdleTimeout
+	}
+	h := &handler{cfg: cfg}
+	h.routes = buildRouteTable()
+	return h
+}
+
+type routeKey struct {
+	kind   targetKind
+	method string
+	sub    subresourceKind
+}
+
+type routeEntry struct {
+	op      string
+	handler func(*requestContext) error
+}
+
+func buildRouteTable() map[routeKey]routeEntry {
+	return map[routeKey]routeEntry{
+		// Service-level
+		{targetService, http.MethodGet, subNone}: {metrics.S3OpListBuckets, (*requestContext).handleListBuckets},
+
+		// Bucket-level
+		{targetBucket, http.MethodPut, subNone}:                 {metrics.S3OpCreateBucket, (*requestContext).handleCreateBucket},
+		{targetBucket, http.MethodHead, subNone}:                {metrics.S3OpHeadBucket, (*requestContext).handleHeadBucket},
+		{targetBucket, http.MethodDelete, subNone}:              {metrics.S3OpDeleteBucket, (*requestContext).handleDeleteBucket},
+		{targetBucket, http.MethodGet, subNone}:                 {metrics.S3OpListObjects, (*requestContext).handleListObjectsV1},
+		{targetBucket, http.MethodGet, subListType}:             {metrics.S3OpListObjectsV2, (*requestContext).handleListObjectsV2},
+		{targetBucket, http.MethodGet, subLocation}:             {metrics.S3OpGetBucketLocation, (*requestContext).handleGetBucketLocation},
+		{targetBucket, http.MethodGet, subVersioning}:           {metrics.S3OpGetBucketVersioning, (*requestContext).handleGetBucketVersioning},
+		{targetBucket, http.MethodPut, subVersioning}:           {metrics.S3OpUnknown, handleNotImplemented},
+		{targetBucket, http.MethodGet, subPolicy}:               {metrics.S3OpGetBucketPolicy, (*requestContext).handleGetBucketPolicy},
+		{targetBucket, http.MethodPut, subPolicy}:               {metrics.S3OpPutBucketPolicy, (*requestContext).handlePutBucketPolicy},
+		{targetBucket, http.MethodDelete, subPolicy}:            {metrics.S3OpDeleteBucketPolicy, (*requestContext).handleDeleteBucketPolicy},
+		{targetBucket, http.MethodGet, subCORS}:                 {metrics.S3OpGetBucketCORS, (*requestContext).handleGetBucketCORS},
+		{targetBucket, http.MethodPut, subCORS}:                 {metrics.S3OpPutBucketCORS, (*requestContext).handlePutBucketCORS},
+		{targetBucket, http.MethodDelete, subCORS}:              {metrics.S3OpDeleteBucketCORS, (*requestContext).handleDeleteBucketCORS},
+		{targetBucket, http.MethodGet, subOwnershipControls}:    {metrics.S3OpGetBucketOwnershipControls, (*requestContext).handleGetBucketOwnershipControls},
+		{targetBucket, http.MethodPut, subOwnershipControls}:    {metrics.S3OpUnknown, handleNotImplemented},
+		{targetBucket, http.MethodDelete, subOwnershipControls}: {metrics.S3OpUnknown, handleNotImplemented},
+		{targetBucket, http.MethodGet, subACL}:                  {metrics.S3OpUnknown, (*requestContext).handleGetBucketACL},
+		{targetBucket, http.MethodPut, subACL}:                  {metrics.S3OpUnknown, (*requestContext).handlePutBucketACL},
+		{targetBucket, http.MethodGet, subUploads}:              {metrics.S3OpListMultipartUploads, (*requestContext).handleListMultipartUploads},
+		{targetBucket, http.MethodPost, subDelete}:              {metrics.S3OpDeleteObjects, (*requestContext).handleDeleteObjects},
+		{targetBucket, http.MethodPost, subNone}:                {metrics.S3OpPostObject, (*requestContext).handlePostObject},
+
+		// Object-level
+		{targetObject, http.MethodGet, subNone}:         {metrics.S3OpGetObject, (*requestContext).handleGetObject},
+		{targetObject, http.MethodHead, subNone}:        {metrics.S3OpHeadObject, (*requestContext).handleHeadObject},
+		{targetObject, http.MethodDelete, subNone}:      {metrics.S3OpDeleteObject, (*requestContext).handleDeleteObject},
+		{targetObject, http.MethodPut, subRenameObject}: {metrics.S3OpRenameObject, (*requestContext).handleRenameObject},
+		{targetObject, http.MethodGet, subACL}:          {metrics.S3OpUnknown, (*requestContext).handleGetObjectACL},
+		{targetObject, http.MethodPut, subACL}:          {metrics.S3OpUnknown, (*requestContext).handlePutObjectACL},
+		{targetObject, http.MethodPost, subUploads}:     {metrics.S3OpCreateMultipartUpload, (*requestContext).handleCreateMultipartUpload},
+		{targetObject, http.MethodPost, subUploadID}:    {metrics.S3OpCompleteMultipartUpload, (*requestContext).handleCompleteMultipartUpload},
+		{targetObject, http.MethodDelete, subUploadID}:  {metrics.S3OpAbortMultipartUpload, (*requestContext).handleAbortMultipartUpload},
+		{targetObject, http.MethodGet, subUploadID}:     {metrics.S3OpListParts, (*requestContext).handleListParts},
+	}
+}
+
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	reqID := NewRequestID()
+	w.Header().Set("x-amz-request-id", reqID)
+
+	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+	svc := services.From(r.Context())
+	if svc == nil || svc.Store == nil {
+		WriteError(sw, r, NewError(http.StatusInternalServerError, "InternalError", "Storage services are not initialized."), reqID)
+		return
+	}
+
+	rc := &requestContext{
+		h:     h,
+		svc:   svc,
+		w:     sw,
+		r:     r,
+		reqID: reqID,
+		op:    metrics.S3OpUnknown,
+	}
+	defer rc.recordOperationMetric()
+
+	target, err := parseTarget(r, h.cfg.S3Domain)
+	if err != nil {
+		rc.writeError(err)
+		return
+	}
+	rc.target = target
+
+	if r.Method == http.MethodOptions {
+		rc.op = metrics.S3OpOptions
+		rc.handleOptionsPreflight()
+		return
+	}
+
+	verified, err := h.authenticateRequest(r.Context(), r, svc)
+	if err != nil {
+		rc.writeError(err)
+		return
+	}
+	if verified != nil {
+		defer verified.Close()
+		rc.verified = verified
+	}
+
+	sub, err := validateAndResolveSubresource(target.Query)
+	if err != nil {
+		rc.writeError(err)
+		return
+	}
+	rc.target.Subresource = sub
+
+	entry, err := h.resolveRoute(rc.target, r)
+	if err != nil {
+		rc.writeError(err)
+		return
+	}
+	rc.op = entry.op
+
+	if err := entry.handler(rc); err != nil {
+		rc.writeError(err)
+	}
+}
+
+func (h *handler) resolveRoute(target requestTarget, r *http.Request) (routeEntry, error) {
+	if target.Kind == targetObject && r.Method == http.MethodPut {
+		if target.Subresource == subNone {
+			if r.Header.Get("X-Amz-Copy-Source") != "" {
+				return routeEntry{op: metrics.S3OpCopyObject, handler: (*requestContext).handleCopyObject}, nil
+			}
+			return routeEntry{op: metrics.S3OpPutObject, handler: (*requestContext).handlePutObject}, nil
+		}
+		if target.Subresource == subPartNumberUploadID {
+			if r.Header.Get("X-Amz-Copy-Source") != "" {
+				return routeEntry{op: metrics.S3OpUploadPartCopy, handler: (*requestContext).handleUploadPartCopy}, nil
+			}
+			return routeEntry{op: metrics.S3OpUploadPart, handler: (*requestContext).handleUploadPart}, nil
+		}
+	}
+
+	if entry, ok := h.routes[routeKey{kind: target.Kind, method: r.Method, sub: target.Subresource}]; ok {
+		return entry, nil
+	}
+
+	if target.Subresource != subNone && !subresourceValidForTarget(target.Kind, target.Subresource) {
+		return routeEntry{}, WrapError(http.StatusNotImplemented, "NotImplemented", "The specified subresource is not implemented for this target.", ErrNotImplemented)
+	}
+	return routeEntry{}, WrapError(http.StatusMethodNotAllowed, "MethodNotAllowed", "The specified method is not allowed against this resource.", ErrMethodNotAllowed)
+}
+
+func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
+	switch kind {
+	case targetService:
+		return sub == subNone
+	case targetBucket:
+		switch sub {
+		case subNone, subListType, subUploads, subLocation, subVersioning,
+			subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
+			return true
+		case subUploadID, subPartNumberUploadID, subRenameObject:
+			return false
+		default:
+			return false
+		}
+	case targetObject:
+		switch sub {
+		case subNone, subUploads, subACL, subUploadID, subPartNumberUploadID, subRenameObject:
+			return true
+		case subListType, subLocation, subVersioning, subPolicy, subCORS, subDelete, subOwnershipControls:
+			return false
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func handleNotImplemented(_ *requestContext) error {
+	return ErrNotImplemented
+}
+
+type requestContext struct {
+	h                 *handler
+	svc               *services.Services
+	w                 *statusWriter
+	r                 *http.Request
+	target            requestTarget
+	verified          *sigv4.VerifiedRequest
+	reqID             string
+	op                string
+	errStatusOverride string
+	corsApplied       bool
+}
+
+func (rc *requestContext) ctx() context.Context {
+	return rc.r.Context()
+}
+
+func (rc *requestContext) recordOperationMetric() {
+	if rc.svc == nil || rc.svc.Metrics == nil {
+		return
+	}
+	statusLabel := rc.errStatusOverride
+	if statusLabel == "" {
+		statusLabel = metrics.S3StatusFromCode(rc.w.status)
+	}
+	rc.svc.Metrics.RecordS3Operation(rc.op, statusLabel)
+}
+
+func (rc *requestContext) handleOptionsPreflight() {
+	var rules []CORSRule
+	if rc.target.Bucket != "" {
+		bkt, err := rc.svc.Store.GetBucket(rc.ctx(), rc.target.Bucket)
+		if err != nil {
+			if !errors.Is(err, storage.ErrNoSuchBucket) && !errors.Is(err, storage.ErrInvalidBucketName) {
+				rc.writeError(err)
+				return
+			}
+		} else if parsed, parseErr := ParseCORSRulesJSON(bkt.CORSRules); parseErr == nil {
+			rules = parsed
+		}
+	}
+	WriteCORSPreflight(rc.w, rc.r, rules, rc.reqID)
+}
+
+func (rc *requestContext) loadBucket(name string) (storage.Bucket, error) {
+	bkt, err := rc.svc.Store.GetBucket(rc.ctx(), name)
+	if err != nil {
+		return storage.Bucket{}, err
+	}
+	if name == rc.target.Bucket {
+		rc.applyBucketCORS(&bkt)
+	}
+	return bkt, nil
+}
+
+func (rc *requestContext) applyBucketCORS(bkt *storage.Bucket) {
+	if rc.corsApplied || rc.r.Method == http.MethodOptions {
+		return
+	}
+	if strings.TrimSpace(rc.r.Header.Get("Origin")) == "" {
+		return
+	}
+	if bkt == nil && rc.target.Bucket != "" {
+		loaded, err := rc.svc.Store.GetBucket(rc.ctx(), rc.target.Bucket)
+		if err != nil {
+			return
+		}
+		bkt = &loaded
+	}
+	if bkt == nil || strings.TrimSpace(bkt.CORSRules) == "" {
+		return
+	}
+	rules, err := ParseCORSRulesJSON(bkt.CORSRules)
+	if err != nil || len(rules) == 0 {
+		return
+	}
+	if ApplyCORSHeaders(rc.w, rc.r, rules) {
+		rc.corsApplied = true
+	}
+}
+
+func (rc *requestContext) writeError(err error) {
+	if err == nil {
+		return
+	}
+	if isReadWriteTimeoutError(err) {
+		rc.w.Header().Set("Connection", "close")
+		err = WrapError(
+			http.StatusRequestTimeout,
+			"RequestTimeout",
+			"Your socket connection to the server was not read from or written to within the timeout period. Idle connections will be closed.",
+			err,
+		)
+	}
+	if errors.Is(err, storage.ErrQuotaExceeded) {
+		rc.errStatusOverride = metrics.S3StatusQuotaExceeded
+	}
+	rc.applyBucketCORS(nil)
+	apiErr := MapError(err)
+	if apiErr != nil && apiErr.Status >= http.StatusInternalServerError && rc.h.cfg.Logger != nil {
+		rc.h.cfg.Logger.Error("s3 request internal error",
+			"request_id", rc.reqID,
+			"operation", rc.op,
+			"method", rc.r.Method,
+			"error", err,
+		)
+	}
+	WriteMappedError(rc.w, rc.r, err, rc.target.resourcePath(), rc.reqID)
+}
+
+func isReadWriteTimeoutError(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func (rc *requestContext) writeXML(status int, doc any) error {
+	return WriteXML(rc.w, rc.r, status, doc)
+}
+
+func (rc *requestContext) objectLocationForKey(key string) string {
+	base := rc.resolveExternalBaseURL()
+	encodedKey := EncodeS3URL(key)
+	if rc.target.VirtualHosted {
+		return base + "/" + encodedKey
+	}
+	return base + "/" + EncodeS3URL(rc.target.Bucket) + "/" + encodedKey
+}
+
+func (rc *requestContext) resolveExternalBaseURL() string {
+	if rc.h.cfg.BaseURL != nil && !rc.target.VirtualHosted {
+		if base := strings.TrimRight(strings.TrimSpace(rc.h.cfg.BaseURL(rc.r)), "/"); base != "" {
+			return base
+		}
+	}
+	scheme := "http"
+	if rc.r.TLS != nil {
+		scheme = "https"
+	}
+	host := strings.TrimSpace(rc.r.Host)
+	if host == "" {
+		host = "localhost"
+	}
+	return scheme + "://" + host
+}
+
+func (rc *requestContext) resolveBucketOwnerXML(bkt *storage.Bucket) *Owner {
+	if bkt == nil || bkt.OwnerID == nil {
+		return &Owner{ID: "snowy", DisplayName: "snowy"}
+	}
+	idStr := strconv.FormatInt(*bkt.OwnerID, 10)
+	u, err := model.Find[models.User](rc.ctx(), *bkt.OwnerID)
+	if err != nil {
+		return &Owner{ID: idStr}
+	}
+	return &Owner{ID: idStr, DisplayName: u.Username}
+}
+
+func (rc *requestContext) resolvedUploadContentLength() int64 {
+	if rc.verified != nil {
+		switch rc.verified.PayloadMode {
+		case sigv4.PayloadStreamingSigned, sigv4.PayloadStreamingSignedTrailer, sigv4.PayloadStreamingUnsignedTrailer:
+			return rc.verified.DecodedContentLength
+		case sigv4.PayloadUnsigned, sigv4.PayloadHexSHA256:
+		}
+	}
+	return rc.r.ContentLength
+}
+
+func (rc *requestContext) wrapRequestBody() (io.ReadCloser, func() (storage.ChecksumTrailer, error), *idleTimeoutReader, error) {
+	idleR := newIdleTimeoutReader(rc.w, rc.r.Body, rc.h.cfg.IdleTimeout)
+	if rc.verified == nil {
+		return io.NopCloser(idleR), nil, idleR, nil
+	}
+	bodyReader, resolveTrailer, err := rc.verified.WrapBody(idleR)
+	if err != nil {
+		_ = idleR.Close()
+		return nil, nil, nil, err
+	}
+	return bodyReader, resolveTrailer, idleR, nil
+}
+
+// readAndVerifyBody reads a bounded request body through SigV4 payload verification
+// and verifies optional Content-MD5 (and optional S3 additional checksum headers when
+// verifyAdditionalChecksums is true).
+func (rc *requestContext) readAndVerifyBody(maxBytes int64, tooLargeErr error, verifyAdditionalChecksums bool) ([]byte, error) {
+	spec, err := parseBodyChecksumSpec(rc.r.Header, verifyAdditionalChecksums)
+	if err != nil {
+		return nil, err
+	}
+
+	bodyReader, resolveTrailer, idleR, err := rc.wrapRequestBody()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = bodyReader.Close()
+		_ = idleR.Close()
+	}()
+
+	if verifyAdditionalChecksums {
+		spec.ResolveTrailer = resolveTrailer
+	}
+
+	validator, err := storage.NewChecksumValidator(spec)
+	if err != nil {
+		return nil, err
+	}
+
+	data, err := io.ReadAll(io.LimitReader(bodyReader, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, tooLargeErr
+	}
+
+	if err := verifyBodyBytesChecksum(data, validator); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func parseBodyChecksumSpec(h http.Header, verifyAdditional bool) (storage.ChecksumSpec, error) {
+	if verifyAdditional {
+		return ParseChecksumHeaders(h)
+	}
+	contentMD5, err := singleOptionalHeader(h, "Content-MD5", storage.ErrInvalidDigest)
+	if err != nil {
+		return storage.ChecksumSpec{}, err
+	}
+	return storage.ChecksumSpec{ContentMD5: contentMD5}, nil
+}
+
+func verifyBodyBytesChecksum(data []byte, validator *storage.ChecksumValidator) error {
+	if validator == nil {
+		return nil
+	}
+	if extraW := validator.Writer(); extraW != nil {
+		_, _ = extraW.Write(data)
+	}
+	md5Sum := md5.Sum(data) // #nosec G401 -- S3 Content-MD5 verification requires MD5
+	sha256Sum := sha256.Sum256(data)
+	_, err := validator.Verify(md5Sum[:], sha256Sum[:])
+	return err
+}
+
+// validateBucketOwnerEnforcedACL enforces BucketOwnerEnforced semantics:
+// any non-"private" x-amz-acl value or any x-amz-grant-* header is rejected
+// with 400 AccessControlListNotSupported.
+func validateBucketOwnerEnforcedACL(h http.Header) error {
+	for _, raw := range headerValuesCI(h, "x-amz-acl") {
+		val := strings.TrimSpace(raw)
+		if val != "" && val != "private" {
+			return ErrAccessControlListNotSupported
+		}
+	}
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), "x-amz-grant-") {
+			return ErrAccessControlListNotSupported
+		}
+	}
+	return nil
+}
+
+// statusWriter wraps http.ResponseWriter to capture the HTTP status code while
+// exposing Unwrap() for http.ResponseController.
+type statusWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (sw *statusWriter) WriteHeader(code int) {
+	if !sw.wroteHeader {
+		sw.status = code
+		sw.wroteHeader = true
+	}
+	sw.ResponseWriter.WriteHeader(code)
+}
+
+func (sw *statusWriter) Write(p []byte) (int, error) {
+	if !sw.wroteHeader {
+		sw.wroteHeader = true
+	}
+	return sw.ResponseWriter.Write(p)
+}
+
+func (sw *statusWriter) Unwrap() http.ResponseWriter {
+	return sw.ResponseWriter
+}
+
+type idleTimeoutReader struct {
+	src         io.Reader
+	w           http.ResponseWriter
+	rc          *http.ResponseController
+	timeout     time.Duration
+	unsupported bool
+	failed      bool
+	closed      bool
+}
+
+func newIdleTimeoutReader(w http.ResponseWriter, body io.Reader, timeout time.Duration) *idleTimeoutReader {
+	if body == nil {
+		body = http.NoBody
+	}
+	return &idleTimeoutReader{
+		src:     body,
+		w:       w,
+		rc:      http.NewResponseController(w),
+		timeout: timeout,
+	}
+}
+
+func (r *idleTimeoutReader) Read(p []byte) (int, error) {
+	if !r.unsupported && r.timeout > 0 {
+		if err := r.rc.SetReadDeadline(time.Now().Add(r.timeout)); errors.Is(err, http.ErrNotSupported) {
+			r.unsupported = true
+		}
+	}
+	n, err := r.src.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.failed = true
+	}
+	return n, err
+}
+
+func (r *idleTimeoutReader) Close() error {
+	if !r.closed {
+		r.closed = true
+		if !r.unsupported && r.timeout > 0 {
+			if r.failed {
+				// Keep the stalled connection from blocking net/http's post-handler body drain.
+				r.w.Header().Set("Connection", "close")
+				_ = r.rc.SetReadDeadline(time.Unix(1, 0))
+			} else {
+				_ = r.rc.SetReadDeadline(time.Time{})
+			}
+		}
+	}
+	return nil
+}
+
+type idleTimeoutWriter struct {
+	dst         io.Writer
+	rc          *http.ResponseController
+	timeout     time.Duration
+	unsupported bool
+}
+
+func newIdleTimeoutWriter(w http.ResponseWriter, timeout time.Duration) *idleTimeoutWriter {
+	return &idleTimeoutWriter{
+		dst:     w,
+		rc:      http.NewResponseController(w),
+		timeout: timeout,
+	}
+}
+
+func (w *idleTimeoutWriter) Write(p []byte) (int, error) {
+	if !w.unsupported && w.timeout > 0 {
+		if err := w.rc.SetWriteDeadline(time.Now().Add(w.timeout)); errors.Is(err, http.ErrNotSupported) {
+			w.unsupported = true
+		}
+	}
+	return w.dst.Write(p)
+}
+
+func (w *idleTimeoutWriter) ClearDeadline() {
+	if !w.unsupported && w.timeout > 0 {
+		_ = w.rc.SetWriteDeadline(time.Time{})
+	}
+}
+
+// copyWithIdleTimeout streams src into w while refreshing the write deadline per chunk.
+func copyWithIdleTimeout(w http.ResponseWriter, src io.Reader, timeout time.Duration) error {
+	iw := newIdleTimeoutWriter(w, timeout)
+	defer iw.ClearDeadline()
+	_, err := io.Copy(iw, src)
+	return err
+}
+
+func parseOptionalNonNegIntParam(raw, paramName string) (*int, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	for i := range len(raw) {
+		if raw[i] < '0' || raw[i] > '9' {
+			return nil, invalidArgError(fmt.Sprintf("%s must be a non-negative integer.", paramName))
+		}
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return nil, invalidArgError(fmt.Sprintf("%s must be a non-negative integer.", paramName))
+	}
+	return &n, nil
+}
+
+func parseOptionalBoolParam(raw, paramName string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, invalidArgError(fmt.Sprintf("%s must be 'true' or 'false'.", paramName))
+	}
+}
+
+func emitComputedChecksumHeader(w http.ResponseWriter, cs storage.ChecksumValues) {
+	if !cs.Algorithm.Valid() || cs.Value == "" {
+		return
+	}
+	if hdr := ChecksumHeaderName(cs.Algorithm); hdr != "" {
+		w.Header().Set(hdr, cs.Value)
+	}
+}
+
+func drainOptionalCreateBucketBody(rc *requestContext) error {
+	if rc.r.Body == nil && rc.verified == nil {
+		return nil
+	}
+	data, err := rc.readAndVerifyBody(MaxConfigXMLBytes, ErrMalformedXML, false)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+	var cfg struct {
+		LocationConstraint string `xml:"LocationConstraint"`
+	}
+	return DecodeXML(bytes.NewReader(data), MaxConfigXMLBytes, "CreateBucketConfiguration", &cfg)
+}
