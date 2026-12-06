@@ -254,7 +254,7 @@ func readPreFileParts(mr *multipart.Reader) (map[string]string, *multipart.Part,
 			return nil, nil, fmt.Errorf("%w: unnamed multipart form field", ErrInvalidPolicyDocument)
 		}
 		if _, dup := fields[name]; dup {
-			return nil, nil, fmt.Errorf("%w: duplicate form field %q", ErrInvalidPolicyDocument, name)
+			return nil, nil, fmt.Errorf("%w: duplicate form field", ErrInvalidPolicyDocument)
 		}
 
 		rem := MaxPostPreFileBytes - totalBytes - len(name)
@@ -264,7 +264,7 @@ func readPreFileParts(mr *multipart.Reader) (map[string]string, *multipart.Part,
 
 		val, readErr := io.ReadAll(io.LimitReader(part, int64(rem)+1))
 		if readErr != nil {
-			return nil, nil, fmt.Errorf("%w: failed to read form field %q", ErrInvalidPolicyDocument, name)
+			return nil, nil, fmt.Errorf("%w: failed to read form field", ErrInvalidPolicyDocument)
 		}
 		if len(val) > rem {
 			return nil, nil, fmt.Errorf("%w: pre-file form fields exceed %d byte limit", ErrInvalidPolicyDocument, MaxPostPreFileBytes)
@@ -423,7 +423,7 @@ func parseObjectCondition(raw []byte, out *parsedPostPolicy) error {
 		}
 		field := strings.ToLower(strings.TrimSpace(k))
 		if field == "" || strings.HasPrefix(field, "$") {
-			return fmt.Errorf("%w: invalid object policy condition field %q", ErrInvalidPolicyDocument, k)
+			return fmt.Errorf("%w: invalid object policy condition field", ErrInvalidPolicyDocument)
 		}
 		out.conditions = append(out.conditions, postCondition{
 			op:    postCondEq,
@@ -450,7 +450,7 @@ func parseArrayCondition(raw []byte, out *parsedPostPolicy) error {
 	case "content-length-range":
 		return parseContentLengthRangeCondition(elems[1], elems[2], out)
 	default:
-		return fmt.Errorf("%w: unsupported policy condition operator %q", ErrInvalidPolicyDocument, op)
+		return fmt.Errorf("%w: unsupported policy condition operator", ErrInvalidPolicyDocument)
 	}
 }
 
@@ -562,7 +562,7 @@ func SanitizePostFilename(raw string) (string, error) {
 	normalized := strings.ReplaceAll(raw, "\\", "/")
 	base := path.Base(normalized)
 	if base == "" || base == "." || base == ".." || base == "/" {
-		return "", fmt.Errorf("%w: invalid filename %q", ErrInvalidArgument, raw)
+		return "", fmt.Errorf("%w: invalid filename", ErrInvalidArgument)
 	}
 	return base, nil
 }
@@ -614,10 +614,10 @@ func evaluatePostConditions(policy parsedPostPolicy, bucket, resolvedKey string,
 	for _, cond := range policy.conditions {
 		val, exists := evalFields[cond.field]
 		if !exists {
-			return fmt.Errorf("%w: policy condition failed: missing field %q", ErrAccessDenied, cond.field)
+			return fmt.Errorf("%w: policy condition failed: missing required field", ErrAccessDenied)
 		}
 		if !matchPostCondition(cond, val) {
-			return fmt.Errorf("%w: policy condition failed for field %q", ErrAccessDenied, cond.field)
+			return fmt.Errorf("%w: policy condition failed", ErrAccessDenied)
 		}
 		covered[cond.field] = true
 	}
@@ -627,7 +627,7 @@ func evaluatePostConditions(policy parsedPostPolicy, bucket, resolvedKey string,
 			continue
 		}
 		if !covered[fieldName] {
-			return fmt.Errorf("%w: extra input field %q not specified in policy", ErrAccessDenied, fieldName)
+			return fmt.Errorf("%w: extra input field not specified in policy", ErrAccessDenied)
 		}
 	}
 	return nil

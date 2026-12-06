@@ -1,0 +1,634 @@
+package s3
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/xml"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/bgalush/snowys3/internal/naming"
+	"github.com/bgalush/snowys3/internal/s3auth"
+	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/models"
+	"github.com/bgalush/snowys3/services"
+)
+
+func (rc *requestContext) handleListBuckets() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+
+	allBuckets, err := rc.svc.Store.ListBuckets(rc.ctx())
+	if err != nil {
+		return err
+	}
+	visible, err := s3auth.FilterListBuckets(rc.ctx(), cred, allBuckets)
+	if err != nil {
+		return err
+	}
+
+	owner := Owner{
+		ID:          strconv.FormatInt(cred.Owner.ID, 10),
+		DisplayName: cred.Owner.Username,
+	}
+	return rc.writeXML(http.StatusOK, BuildListAllMyBucketsResult(owner, visible))
+}
+
+func (rc *requestContext) handleCreateBucket() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	if err := validateBucketOwnerEnforcedACL(rc.r.Header); err != nil {
+		return err
+	}
+	if err := s3auth.CanCreateBucket(rc.ctx(), cred, rc.svc.AllowMemberBucketCreate); err != nil {
+		return err
+	}
+	if !naming.ValidBucketName(rc.target.Bucket) {
+		return storage.ErrInvalidBucketName
+	}
+
+	storageType, err := resolveCreateBucketType(rc.r.Header, cred, rc.svc)
+	if err != nil {
+		return err
+	}
+	if err := drainOptionalCreateBucketBody(rc); err != nil {
+		return err
+	}
+
+	ownerID := cred.Owner.ID
+	_, err = rc.svc.Store.CreateBucket(rc.ctx(), storage.CreateBucketInput{
+		Name:            rc.target.Bucket,
+		StorageType:     storageType,
+		OwnerID:         &ownerID,
+		AnonymousAccess: storage.AccessPrivate,
+		MaxBytes:        rc.svc.DefaultBucketMaxBytes,
+		MaxObjects:      rc.svc.DefaultBucketMaxObjects,
+	})
+	if err != nil {
+		return err
+	}
+
+	rc.w.Header().Set("Location", "/"+rc.target.Bucket)
+	rc.w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+// resolveCreateBucketType applies the canonical S3 CreateBucket storage kind precedence:
+// (1) X-Snowy-Storage-Type header, (2) credential default_bucket_type, (3) server default.
+func resolveCreateBucketType(h http.Header, cred *s3auth.Credential, svc *services.Services) (storage.StorageType, error) {
+	if raw := strings.TrimSpace(h.Get("X-Snowy-Storage-Type")); raw != "" {
+		st, err := storage.ParseStorageType(raw)
+		if err != nil {
+			return "", storage.ErrInvalidStorageType
+		}
+		return st, nil
+	}
+	if cred != nil && cred.Model.DefaultBucketType != nil && cred.Model.DefaultBucketType.Valid() {
+		return *cred.Model.DefaultBucketType, nil
+	}
+	if svc != nil && svc.DefaultBucketType.Valid() {
+		return svc.DefaultBucketType, nil
+	}
+	return storage.StorageCAS, nil
+}
+
+func (rc *requestContext) handleHeadBucket() error {
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := authorizeBucketReachability(rc.ctx(), rc.svc, rc.verified, &bkt); err != nil {
+		return err
+	}
+
+	rc.w.Header().Set("x-amz-bucket-region", "us-east-1")
+	rc.w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+func (rc *requestContext) handleDeleteBucket() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.CanDeleteBucket(rc.ctx(), cred, &bkt); err != nil {
+		return err
+	}
+	if err := rc.svc.Store.DeleteBucket(rc.ctx(), bkt.Name); err != nil {
+		return err
+	}
+
+	rc.svc.PruneBucketMetrics(bkt.Name)
+	rc.w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (rc *requestContext) handleGetBucketLocation() error {
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := authorizeBucketReachability(rc.ctx(), rc.svc, rc.verified, &bkt); err != nil {
+		return err
+	}
+	return rc.writeXML(http.StatusOK, BuildLocationConstraint(""))
+}
+
+func (rc *requestContext) handleGetBucketVersioning() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := authorizeAnyAction(rc.ctx(), cred, &bkt, "", false, models.PermManage, models.PermList, models.PermRead); err != nil {
+		return err
+	}
+	return rc.writeXML(http.StatusOK, BuildVersioningConfiguration(""))
+}
+
+func (rc *requestContext) handleGetBucketPolicy() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{Action: models.PermManage}); err != nil {
+		return err
+	}
+
+	doc, err := RenderBucketPolicy(bkt.Name, bkt.AnonymousAccess)
+	if err != nil {
+		return err
+	}
+
+	rc.w.Header().Set("Content-Type", "application/json")
+	rc.w.Header().Set("Content-Length", strconv.Itoa(len(doc)))
+	rc.w.WriteHeader(http.StatusOK)
+	_, _ = rc.w.Write(doc)
+	return nil
+}
+
+func (rc *requestContext) handlePutBucketPolicy() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{Action: models.PermManage}); err != nil {
+		return err
+	}
+
+	data, err := rc.readAndVerifyBody(MaxPolicyJSONBytes, ErrMalformedPolicy, true)
+	if err != nil {
+		return err
+	}
+	access, err := ParseBucketPolicy(bkt.Name, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+
+	if _, err := rc.svc.Store.UpdateBucket(rc.ctx(), storage.UpdateBucketInput{
+		Name:            bkt.Name,
+		AnonymousAccess: &access,
+	}); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (rc *requestContext) handleDeleteBucketPolicy() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{Action: models.PermManage}); err != nil {
+		return err
+	}
+
+	priv := storage.AccessPrivate
+	if _, err := rc.svc.Store.UpdateBucket(rc.ctx(), storage.UpdateBucketInput{
+		Name:            bkt.Name,
+		AnonymousAccess: &priv,
+	}); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (rc *requestContext) handleGetBucketCORS() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{Action: models.PermManage}); err != nil {
+		return err
+	}
+
+	rules, err := ParseCORSRulesJSON(bkt.CORSRules)
+	if err != nil {
+		return err
+	}
+	if len(rules) == 0 {
+		return ErrNoSuchCORSConfiguration
+	}
+	return rc.writeXML(http.StatusOK, BuildCORSConfiguration(rules))
+}
+
+func (rc *requestContext) handlePutBucketCORS() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{Action: models.PermManage}); err != nil {
+		return err
+	}
+
+	data, err := rc.readAndVerifyBody(MaxConfigXMLBytes, ErrMalformedXML, true)
+	if err != nil {
+		return err
+	}
+	rules, err := DecodeCORSConfiguration(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	encoded, err := MarshalCORSRulesJSON(rules)
+	if err != nil {
+		return err
+	}
+
+	if _, err := rc.svc.Store.UpdateBucket(rc.ctx(), storage.UpdateBucketInput{
+		Name:      bkt.Name,
+		CORSRules: &encoded,
+	}); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+func (rc *requestContext) handleDeleteBucketCORS() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{Action: models.PermManage}); err != nil {
+		return err
+	}
+
+	empty := ""
+	if _, err := rc.svc.Store.UpdateBucket(rc.ctx(), storage.UpdateBucketInput{
+		Name:      bkt.Name,
+		CORSRules: &empty,
+	}); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (rc *requestContext) handleGetBucketOwnershipControls() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := authorizeAnyAction(rc.ctx(), cred, &bkt, "", false, models.PermManage, models.PermList, models.PermRead); err != nil {
+		return err
+	}
+	return rc.writeXML(http.StatusOK, BuildBucketOwnerEnforcedControls())
+}
+
+type accessControlPolicyXML struct {
+	XMLName xml.Name             `xml:"AccessControlPolicy"`
+	XMLNS   string               `xml:"xmlns,attr"`
+	Owner   Owner                `xml:"Owner"`
+	Grants  accessControlListXML `xml:"AccessControlList"`
+}
+
+type accessControlListXML struct {
+	Grant []aclGrantXML `xml:"Grant"`
+}
+
+type aclGrantXML struct {
+	Grantee    aclGranteeXML `xml:"Grantee"`
+	Permission string        `xml:"Permission"`
+}
+
+type aclGranteeXML struct {
+	XMLNSXSI    string `xml:"xmlns:xsi,attr"`
+	XSIType     string `xml:"xsi:type,attr"`
+	ID          string `xml:"ID"`
+	DisplayName string `xml:"DisplayName,omitempty"`
+}
+
+func buildOwnerOnlyACL(owner *Owner) accessControlPolicyXML {
+	o := Owner{ID: "snowy", DisplayName: "snowy"}
+	if owner != nil {
+		o = *owner
+	}
+	return accessControlPolicyXML{
+		XMLNS: S3XMLNamespace,
+		Owner: o,
+		Grants: accessControlListXML{
+			Grant: []aclGrantXML{
+				{
+					Grantee: aclGranteeXML{
+						XMLNSXSI:    "http://www.w3.org/2001/XMLSchema-instance",
+						XSIType:     "CanonicalUser",
+						ID:          o.ID,
+						DisplayName: o.DisplayName,
+					},
+					Permission: "FULL_CONTROL",
+				},
+			},
+		},
+	}
+}
+
+func (rc *requestContext) handleGetBucketACL() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := authorizeAnyAction(rc.ctx(), cred, &bkt, "", false, models.PermManage, models.PermList, models.PermRead); err != nil {
+		return err
+	}
+	return rc.writeXML(http.StatusOK, buildOwnerOnlyACL(rc.resolveBucketOwnerXML(&bkt)))
+}
+
+func (rc *requestContext) handlePutBucketACL() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{Action: models.PermManage}); err != nil {
+		return err
+	}
+	if err := validatePutACLRequest(rc); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+func validatePutACLRequest(rc *requestContext) error {
+	if err := validateBucketOwnerEnforcedACL(rc.r.Header); err != nil {
+		return err
+	}
+	data, err := rc.readAndVerifyBody(MaxConfigXMLBytes, ErrAccessControlListNotSupported, false)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(data)) > 0 {
+		return ErrAccessControlListNotSupported
+	}
+	return nil
+}
+
+func (rc *requestContext) handleListObjectsV1() error {
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+
+	q := rc.target.Query
+	prefix := q.Get("prefix")
+	if err := authorizeWithAnonymous(rc.ctx(), rc.svc, rc.verified, &bkt, storage.AccessPublic, s3auth.AuthzRequest{
+		Action: models.PermList,
+		Key:    prefix,
+		IsList: true,
+	}); err != nil {
+		return err
+	}
+
+	encodingType, err := ValidateEncodingType(q.Get("encoding-type"))
+	if err != nil {
+		return err
+	}
+	maxKeys, err := parseOptionalNonNegIntParam(q.Get("max-keys"), "max-keys")
+	if err != nil {
+		return err
+	}
+
+	marker := q.Get("marker")
+	out, err := rc.svc.Store.ListObjectsV2(rc.ctx(), storage.ListObjectsInput{
+		Bucket:     bkt.Name,
+		Prefix:     prefix,
+		Delimiter:  q.Get("delimiter"),
+		StartAfter: marker,
+		MaxKeys:    maxKeys,
+	})
+	if err != nil {
+		return err
+	}
+
+	nextMarker := ""
+	if out.IsTruncated {
+		nextMarker = out.NextContinuationToken
+	}
+	owner := rc.resolveBucketOwnerXML(&bkt)
+	return rc.writeXML(http.StatusOK, BuildListBucketResultV1(out, marker, nextMarker, encodingType, owner))
+}
+
+func (rc *requestContext) handleListObjectsV2() error {
+	q := rc.target.Query
+	if q.Get("list-type") != "2" {
+		return invalidArgError("Unsupported list-type parameter; only list-type=2 is supported.")
+	}
+
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+
+	prefix := q.Get("prefix")
+	if err := authorizeWithAnonymous(rc.ctx(), rc.svc, rc.verified, &bkt, storage.AccessPublic, s3auth.AuthzRequest{
+		Action: models.PermList,
+		Key:    prefix,
+		IsList: true,
+	}); err != nil {
+		return err
+	}
+
+	encodingType, err := ValidateEncodingType(q.Get("encoding-type"))
+	if err != nil {
+		return err
+	}
+	maxKeys, err := parseOptionalNonNegIntParam(q.Get("max-keys"), "max-keys")
+	if err != nil {
+		return err
+	}
+	fetchOwner, err := parseOptionalBoolParam(q.Get("fetch-owner"), "fetch-owner")
+	if err != nil {
+		return err
+	}
+
+	rawToken := q.Get("continuation-token")
+	decodedCursor, err := decodeContinuationToken(rawToken)
+	if err != nil {
+		return err
+	}
+
+	out, err := rc.svc.Store.ListObjectsV2(rc.ctx(), storage.ListObjectsInput{
+		Bucket:            bkt.Name,
+		Prefix:            prefix,
+		Delimiter:         q.Get("delimiter"),
+		ContinuationToken: decodedCursor,
+		StartAfter:        q.Get("start-after"),
+		MaxKeys:           maxKeys,
+	})
+	if err != nil {
+		return err
+	}
+
+	out.ContinuationToken = rawToken
+	if out.IsTruncated && out.NextContinuationToken != "" {
+		out.NextContinuationToken = encodeContinuationToken(out.NextContinuationToken)
+	} else {
+		out.NextContinuationToken = ""
+	}
+
+	var owner *Owner
+	if fetchOwner {
+		owner = rc.resolveBucketOwnerXML(&bkt)
+	}
+	return rc.writeXML(http.StatusOK, BuildListBucketResultV2(out, encodingType, fetchOwner, owner))
+}
+
+func encodeContinuationToken(cursor string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(cursor))
+}
+
+func decodeContinuationToken(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return "", invalidArgError("The continuation token provided is incorrect.")
+	}
+	return string(b), nil
+}
+
+func (rc *requestContext) handleDeleteObjects() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+
+	data, err := rc.readAndVerifyBody(MaxBulkXMLBytes, ErrMalformedXML, true)
+	if err != nil {
+		return err
+	}
+	delReq, err := DecodeDeleteObjects(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+
+	var (
+		deleted []DeletedObject
+		errs    []DeleteError
+	)
+
+	for _, item := range delReq.Objects {
+		if delErr := rc.deleteSingleBatchItem(cred, &bkt, item); delErr != nil {
+			errs = append(errs, *delErr)
+			continue
+		}
+		if !delReq.Quiet {
+			deleted = append(deleted, DeletedObject{
+				Key:       item.Key,
+				VersionID: item.VersionID,
+			})
+		}
+	}
+
+	return rc.writeXML(http.StatusOK, BuildDeleteResult(deleted, errs))
+}
+
+func (rc *requestContext) deleteSingleBatchItem(cred *s3auth.Credential, bkt *storage.Bucket, item DeleteObjectIdentifier) *DeleteError {
+	if item.VersionID != "" && item.VersionID != "null" {
+		return &DeleteError{
+			Key:       item.Key,
+			VersionID: item.VersionID,
+			Code:      "InvalidArgument",
+			Message:   "VersionId is not supported on unversioned buckets.",
+		}
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, bkt, s3auth.AuthzRequest{
+		Action: models.PermDelete,
+		Key:    item.Key,
+	}); err != nil {
+		apiErr := MapError(err)
+		return &DeleteError{
+			Key:       item.Key,
+			VersionID: item.VersionID,
+			Code:      apiErr.Code,
+			Message:   apiErr.Message,
+		}
+	}
+	if err := rc.svc.Store.DeleteObject(rc.ctx(), storage.DeleteObjectInput{
+		Bucket: bkt.Name,
+		Key:    item.Key,
+	}); err != nil {
+		apiErr := MapError(err)
+		return &DeleteError{
+			Key:       item.Key,
+			VersionID: item.VersionID,
+			Code:      apiErr.Code,
+			Message:   apiErr.Message,
+		}
+	}
+	return nil
+}

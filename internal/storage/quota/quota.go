@@ -78,6 +78,16 @@ func (m *Manager) InFlightBytes() (cas, buckets, mem int64) {
 	return m.inFlightCASBytes, m.inFlightBucketsBytes, m.inFlightMemBytes
 }
 
+// InFlightBucketBytes returns current in-flight reserved bytes for bucketID.
+func (m *Manager) InFlightBucketBytes(bucketID int64) int64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.inFlightBucketBytes[bucketID]
+}
+
 // Reservation represents an active quota reservation that must be committed or released.
 type Reservation struct {
 	ctx                 context.Context

@@ -101,7 +101,7 @@ func parseAuthHeaderParams(rest string) (cred, signed, sig string, err error) {
 		k = strings.TrimSpace(k)
 		v = strings.TrimSpace(v)
 		if v == "" {
-			return "", "", "", fmt.Errorf("%w: empty value for %q in Authorization header", ErrAuthorizationHeaderMalformed, k)
+			return "", "", "", fmt.Errorf("%w: empty parameter value in Authorization header", ErrAuthorizationHeaderMalformed)
 		}
 
 		switch k {
@@ -121,7 +121,7 @@ func parseAuthHeaderParams(rest string) (cred, signed, sig string, err error) {
 			}
 			hasSig, sig = true, v
 		default:
-			return "", "", "", fmt.Errorf("%w: unexpected parameter %q", ErrAuthorizationHeaderMalformed, k)
+			return "", "", "", fmt.Errorf("%w: unexpected parameter in Authorization header", ErrAuthorizationHeaderMalformed)
 		}
 	}
 
@@ -374,11 +374,11 @@ func ParseDecodedContentLength(r *http.Request) (int64, error) {
 	}
 	raw := strings.TrimSpace(vals[0])
 	if !isStrictNonNegDigits(raw) {
-		return -1, fmt.Errorf("%w: invalid x-amz-decoded-content-length %q", ErrInvalidArgument, raw)
+		return -1, fmt.Errorf("%w: invalid x-amz-decoded-content-length", ErrInvalidArgument)
 	}
 	n, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || n < 0 {
-		return -1, fmt.Errorf("%w: invalid x-amz-decoded-content-length %q", ErrInvalidArgument, raw)
+		return -1, fmt.Errorf("%w: invalid x-amz-decoded-content-length", ErrInvalidArgument)
 	}
 	return n, nil
 }
@@ -434,10 +434,10 @@ func ParseTrailerHeader(h http.Header) ([]string, storage.ChecksumAlgorithm, err
 			}
 			alg, ok := TrailerNameToAlgorithm(name)
 			if !ok {
-				return nil, storage.ChecksumNone, fmt.Errorf("%w: unsupported trailer %q", ErrInvalidArgument, name)
+				return nil, storage.ChecksumNone, fmt.Errorf("%w: unsupported trailer in x-amz-trailer", ErrInvalidArgument)
 			}
 			if _, dup := seen[name]; dup {
-				return nil, storage.ChecksumNone, fmt.Errorf("%w: duplicate trailer %q", ErrInvalidArgument, name)
+				return nil, storage.ChecksumNone, fmt.Errorf("%w: duplicate trailer in x-amz-trailer", ErrInvalidArgument)
 			}
 			if checksumAlg != storage.ChecksumNone {
 				return nil, storage.ChecksumNone, fmt.Errorf("%w: multiple checksum trailers are not supported", ErrInvalidArgument)

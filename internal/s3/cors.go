@@ -438,7 +438,7 @@ func parseRequestedCORSHeaders(rawValues []string) ([]string, error) {
 				continue
 			}
 			if !isValidHeaderToken(name) {
-				return nil, fmt.Errorf("invalid header token %q", name)
+				return nil, errors.New("invalid header token")
 			}
 			lower := strings.ToLower(name)
 			if _, dup := seen[lower]; dup {

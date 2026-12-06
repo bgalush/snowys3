@@ -74,3 +74,36 @@ jobs:
         run: |
           go build -ldflags="-s -w" -o target/snowy ./cmd/snowy
           ./target/snowy version
+
+  s3-conformance:
+    name: S3 Compatibility Ratchet (Tigris)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build static binary
+        env:
+          CGO_ENABLED: "0"
+        run: go build -ldflags="-s -w" -o target/snowy ./cmd/snowy
+
+      - name: Run Tigris S3 compatibility suite and enforce pass-list ratchet
+        env:
+          SNOWY_BIN: ./target/snowy
+          PASSLIST_FILE: tests/conformance/tigris_passlist.txt
+          TIGRIS_SUITE_REF: 1f5a825b1c0d91c74cdb7bd31d50b38f47deabd3
+          RESULTS_OUT: target/tigris-results.json
+        run: ./tests/conformance/run_tigris.sh
+
+      - name: Upload Tigris compatibility report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tigris-conformance-${{ github.run_id }}
+          path: target/tigris-results.json
+          if-no-files-found: ignore

@@ -214,7 +214,7 @@ func parseUniqueAmzQueryParams(rawQuery string) (map[string]string, error) {
 			continue
 		}
 		if _, dup := seenLower[lowerK]; dup {
-			return nil, fmt.Errorf("%w: duplicate %s query parameter", ErrAuthorizationHeaderMalformed, decK)
+			return nil, fmt.Errorf("%w: duplicate X-Amz query parameter", ErrAuthorizationHeaderMalformed)
 		}
 		seenLower[lowerK] = struct{}{}
 		amzParams[decK] = decV
@@ -225,7 +225,7 @@ func parseUniqueAmzQueryParams(rawQuery string) (map[string]string, error) {
 
 func parsePresignExpires(raw string) (time.Duration, error) {
 	if !isStrictNonNegDigits(raw) {
-		return 0, fmt.Errorf("%w: invalid X-Amz-Expires %q", ErrAuthorizationHeaderMalformed, raw)
+		return 0, fmt.Errorf("%w: invalid X-Amz-Expires", ErrAuthorizationHeaderMalformed)
 	}
 	secs, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || secs < MinPresignExpiresSeconds || secs > MaxPresignExpiresSeconds {

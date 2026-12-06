@@ -507,7 +507,7 @@ func parseChecksumTrailerHeader(h http.Header) (storage.ChecksumAlgorithm, error
 			}
 			alg, ok := ChecksumAlgorithmFromHeader(name)
 			if !ok {
-				return storage.ChecksumNone, invalidArgError(fmt.Sprintf("Unsupported x-amz-trailer header %q.", name))
+				return storage.ChecksumNone, invalidArgError("Unsupported x-amz-trailer header.")
 			}
 			if found != storage.ChecksumNone {
 				return storage.ChecksumNone, invalidArgError("Only a single checksum header is supported in x-amz-trailer.")

@@ -1,0 +1,491 @@
+package s3
+
+import (
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/bgalush/snowys3/internal/s3auth"
+	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/models"
+)
+
+type responseHeaderOverrides struct {
+	ContentType        string
+	ContentLanguage    string
+	Expires            string
+	CacheControl       string
+	ContentDisposition string
+	ContentEncoding    string
+}
+
+func parseResponseHeaderOverrides(q url.Values, authenticated bool) (responseHeaderOverrides, error) {
+	var ov responseHeaderOverrides
+	params := []struct {
+		key string
+		dst *string
+	}{
+		{"response-content-type", &ov.ContentType},
+		{"response-content-language", &ov.ContentLanguage},
+		{"response-expires", &ov.Expires},
+		{"response-cache-control", &ov.CacheControl},
+		{"response-content-disposition", &ov.ContentDisposition},
+		{"response-content-encoding", &ov.ContentEncoding},
+	}
+
+	anySet := false
+	for _, p := range params {
+		if !q.Has(p.key) {
+			continue
+		}
+		anySet = true
+		val := strings.TrimSpace(q.Get(p.key))
+		if hasHeaderControlChar(val) {
+			return responseHeaderOverrides{}, invalidArgError("Response header override contains invalid characters.")
+		}
+		*p.dst = val
+	}
+
+	if anySet && !authenticated {
+		return responseHeaderOverrides{}, WrapError(
+			http.StatusBadRequest,
+			"InvalidRequest",
+			"Request specific response headers cannot be used for anonymous GET requests.",
+			ErrInvalidRequest,
+		)
+	}
+	return ov, nil
+}
+
+func parseOptionalHTTPRange(h http.Header) (*storage.ByteRange, error) {
+	raw := strings.TrimSpace(h.Get("Range"))
+	if raw == "" {
+		return nil, nil
+	}
+	br, err := ParseHTTPRange(raw)
+	if err != nil {
+		return nil, err
+	}
+	return &br, nil
+}
+
+func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange *storage.ResolvedRange, ov responseHeaderOverrides) int {
+	h := w.Header()
+
+	contentType := storage.NormalizeContentType(obj.ContentType)
+	if ov.ContentType != "" {
+		contentType = ov.ContentType
+	}
+	h.Set("Content-Type", contentType)
+	h.Set("ETag", QuoteETag(obj.ETag))
+	h.Set("Last-Modified", obj.UpdatedAt.UTC().Format(http.TimeFormat))
+	h.Set("Accept-Ranges", "bytes")
+
+	applyResponseHeaderOverrides(h, ov)
+	writeUserMetadataHeaders(h, obj.UserMetadata)
+
+	if resolvedRange != nil {
+		h.Set("Content-Range", resolvedRange.ContentRangeHeader())
+		h.Set("Content-Length", strconv.FormatInt(resolvedRange.Length, 10))
+		return http.StatusPartialContent
+	}
+	h.Set("Content-Length", strconv.FormatInt(obj.Size, 10))
+	return http.StatusOK
+}
+
+func applyResponseHeaderOverrides(h http.Header, ov responseHeaderOverrides) {
+	if ov.ContentLanguage != "" {
+		h.Set("Content-Language", ov.ContentLanguage)
+	}
+	if ov.Expires != "" {
+		h.Set("Expires", ov.Expires)
+	}
+	if ov.CacheControl != "" {
+		h.Set("Cache-Control", ov.CacheControl)
+	}
+	if ov.ContentDisposition != "" {
+		h.Set("Content-Disposition", ov.ContentDisposition)
+	}
+	if ov.ContentEncoding != "" {
+		h.Set("Content-Encoding", ov.ContentEncoding)
+	}
+}
+
+func writeUserMetadataHeaders(h http.Header, meta map[string]string) {
+	if len(meta) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(meta))
+	for k := range meta {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		h.Set("x-amz-meta-"+k, meta[k])
+	}
+}
+
+func (rc *requestContext) handlePutObject() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	if err := validateBucketOwnerEnforcedACL(rc.r.Header); err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{
+		Action: models.PermWrite,
+		Key:    rc.target.Key,
+	}); err != nil {
+		return err
+	}
+
+	cond, err := ParsePreconditions(rc.r.Header)
+	if err != nil {
+		return err
+	}
+	userMeta, err := ExtractUserMetadata(rc.r.Header)
+	if err != nil {
+		return err
+	}
+	checksumSpec, err := ParseChecksumHeaders(rc.r.Header)
+	if err != nil {
+		return err
+	}
+
+	bodyReader, resolveTrailer, idleR, err := rc.wrapRequestBody()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = bodyReader.Close()
+		_ = idleR.Close()
+	}()
+	checksumSpec.ResolveTrailer = resolveTrailer
+
+	obj, err := rc.svc.Store.PutObject(rc.ctx(), storage.PutObjectInput{
+		Bucket:        bkt.Name,
+		Key:           rc.target.Key,
+		ContentLength: rc.resolvedUploadContentLength(),
+		Body:          bodyReader,
+		ContentType:   rc.r.Header.Get("Content-Type"),
+		UserMetadata:  userMeta,
+		Preconditions: cond,
+		Checksum:      checksumSpec,
+	})
+	if err != nil {
+		return err
+	}
+
+	rc.w.Header().Set("ETag", QuoteETag(obj.ETag))
+	emitComputedChecksumHeader(rc.w, obj.Checksum)
+	rc.w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+func (rc *requestContext) handleGetObject() error {
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := authorizeWithAnonymous(rc.ctx(), rc.svc, rc.verified, &bkt, storage.AccessDownload, s3auth.AuthzRequest{
+		Action: models.PermRead,
+		Key:    rc.target.Key,
+	}); err != nil {
+		return err
+	}
+
+	ov, err := parseResponseHeaderOverrides(rc.target.Query, rc.verified != nil)
+	if err != nil {
+		return err
+	}
+	cond, err := ParsePreconditions(rc.r.Header)
+	if err != nil {
+		return err
+	}
+	byteRange, err := parseOptionalHTTPRange(rc.r.Header)
+	if err != nil {
+		return err
+	}
+
+	out, err := rc.svc.Store.GetObject(rc.ctx(), storage.GetObjectInput{
+		Bucket:        bkt.Name,
+		Key:           rc.target.Key,
+		Range:         byteRange,
+		Preconditions: cond,
+	})
+	if err != nil {
+		return err
+	}
+	if out.Body != nil {
+		defer func() { _ = out.Body.Close() }()
+	}
+
+	status := writeObjectHeaders(rc.w, out.Object, out.ContentRange, ov)
+	rc.w.WriteHeader(status)
+
+	if out.Body != nil {
+		if copyErr := copyWithIdleTimeout(rc.w, out.Body, rc.h.cfg.IdleTimeout); copyErr != nil && rc.h.cfg.Logger != nil {
+			rc.h.cfg.Logger.Warn("s3 get object stream interrupted",
+				"request_id", rc.reqID,
+				"bucket", bkt.Name,
+				"error", copyErr,
+			)
+		}
+	}
+	return nil
+}
+
+func (rc *requestContext) handleHeadObject() error {
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := authorizeWithAnonymous(rc.ctx(), rc.svc, rc.verified, &bkt, storage.AccessDownload, s3auth.AuthzRequest{
+		Action: models.PermRead,
+		Key:    rc.target.Key,
+	}); err != nil {
+		return err
+	}
+
+	ov, err := parseResponseHeaderOverrides(rc.target.Query, rc.verified != nil)
+	if err != nil {
+		return err
+	}
+	cond, err := ParsePreconditions(rc.r.Header)
+	if err != nil {
+		return err
+	}
+	byteRange, err := parseOptionalHTTPRange(rc.r.Header)
+	if err != nil {
+		return err
+	}
+
+	obj, err := rc.svc.Store.HeadObject(rc.ctx(), storage.HeadObjectInput{
+		Bucket:        bkt.Name,
+		Key:           rc.target.Key,
+		Preconditions: cond,
+	})
+	if err != nil {
+		return err
+	}
+
+	var resolvedRange *storage.ResolvedRange
+	if byteRange != nil {
+		rr, rangeErr := byteRange.Resolve(obj.Size)
+		if rangeErr != nil {
+			return rangeErr
+		}
+		resolvedRange = &rr
+	}
+
+	status := writeObjectHeaders(rc.w, obj, resolvedRange, ov)
+	rc.w.WriteHeader(status)
+	return nil
+}
+
+func (rc *requestContext) handleDeleteObject() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{
+		Action: models.PermDelete,
+		Key:    rc.target.Key,
+	}); err != nil {
+		return err
+	}
+
+	if err := rc.svc.Store.DeleteObject(rc.ctx(), storage.DeleteObjectInput{
+		Bucket: bkt.Name,
+		Key:    rc.target.Key,
+	}); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (rc *requestContext) handleCopyObject() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	if err := validateBucketOwnerEnforcedACL(rc.r.Header); err != nil {
+		return err
+	}
+
+	src, err := ParseCopySource(rc.r.Header.Get("X-Amz-Copy-Source"))
+	if err != nil {
+		return err
+	}
+	replaceMeta, err := ParseMetadataDirective(rc.r.Header.Get("X-Amz-Metadata-Directive"))
+	if err != nil {
+		return err
+	}
+	srcCond, err := ParseCopySourcePreconditions(rc.r.Header)
+	if err != nil {
+		return err
+	}
+	dstCond, err := ParsePreconditions(rc.r.Header)
+	if err != nil {
+		return err
+	}
+
+	dstBkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	srcBkt, err := rc.loadBucket(src.Bucket)
+	if err != nil {
+		return err
+	}
+
+	if err := s3auth.Authorize(rc.ctx(), cred, &srcBkt, s3auth.AuthzRequest{
+		Action: models.PermRead,
+		Key:    src.Key,
+	}); err != nil {
+		return err
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, &dstBkt, s3auth.AuthzRequest{
+		Action: models.PermWrite,
+		Key:    rc.target.Key,
+	}); err != nil {
+		return err
+	}
+
+	var userMeta map[string]string
+	if replaceMeta {
+		userMeta, err = ExtractUserMetadata(rc.r.Header)
+		if err != nil {
+			return err
+		}
+	}
+
+	obj, err := rc.svc.Store.CopyObject(rc.ctx(), storage.CopyObjectInput{
+		SourceBucket:        srcBkt.Name,
+		SourceKey:           src.Key,
+		SourceVersionID:     src.VersionID,
+		DestBucket:          dstBkt.Name,
+		DestKey:             rc.target.Key,
+		ContentType:         rc.r.Header.Get("Content-Type"),
+		UserMetadata:        userMeta,
+		ReplaceMetadata:     replaceMeta,
+		SourcePreconditions: srcCond,
+		DestPreconditions:   dstCond,
+	})
+	if err != nil {
+		return err
+	}
+
+	return rc.writeXML(http.StatusOK, BuildCopyObjectResult(obj))
+}
+
+func (rc *requestContext) handleRenameObject() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+
+	srcKey, err := ParseRenameSource(rc.r.Header.Get("X-Amz-Rename-Source"), bkt.Name)
+	if err != nil {
+		return err
+	}
+	srcCond, err := ParseRenameSourcePreconditions(rc.r.Header)
+	if err != nil {
+		return err
+	}
+	dstCond, err := ParsePreconditions(rc.r.Header)
+	if err != nil {
+		return err
+	}
+
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{
+		Action: models.PermDelete,
+		Key:    srcKey,
+	}); err != nil {
+		return err
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{
+		Action: models.PermWrite,
+		Key:    rc.target.Key,
+	}); err != nil {
+		return err
+	}
+
+	obj, err := rc.svc.Store.RenameObject(rc.ctx(), storage.RenameObjectInput{
+		Bucket:              bkt.Name,
+		SourceBucket:        bkt.Name,
+		SourceKey:           srcKey,
+		DestKey:             rc.target.Key,
+		SourcePreconditions: srcCond,
+		DestPreconditions:   dstCond,
+	})
+	if err != nil {
+		return err
+	}
+
+	rc.w.Header().Set("ETag", QuoteETag(obj.ETag))
+	rc.w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+func (rc *requestContext) handleGetObjectACL() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := authorizeAnyAction(rc.ctx(), cred, &bkt, rc.target.Key, false, models.PermRead, models.PermManage); err != nil {
+		return err
+	}
+	if _, err := rc.svc.Store.HeadObject(rc.ctx(), storage.HeadObjectInput{
+		Bucket: bkt.Name,
+		Key:    rc.target.Key,
+	}); err != nil {
+		return err
+	}
+	return rc.writeXML(http.StatusOK, buildOwnerOnlyACL(rc.resolveBucketOwnerXML(&bkt)))
+}
+
+func (rc *requestContext) handlePutObjectACL() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := authorizeAnyAction(rc.ctx(), cred, &bkt, rc.target.Key, false, models.PermManage, models.PermWrite); err != nil {
+		return err
+	}
+	if err := validatePutACLRequest(rc); err != nil {
+		return err
+	}
+	if _, err := rc.svc.Store.HeadObject(rc.ctx(), storage.HeadObjectInput{
+		Bucket: bkt.Name,
+		Key:    rc.target.Key,
+	}); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusOK)
+	return nil
+}

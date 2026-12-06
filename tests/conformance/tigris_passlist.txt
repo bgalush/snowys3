@@ -1,0 +1,67 @@
+# SnowyS3 monotonic Tigris S3 API compatibility pass-list ratchet.
+#
+# Upstream suite: https://github.com/tigrisdata-community/s3-api-compat-tests
+# Target server:  snowy serve --dev with SNOWY_SERVER_DEFAULT_BUCKET_TYPE=cas
+#
+# Rules:
+# - Every operation listed below MUST report status == "pass" in PR CI.
+# - Do NOT remove passing operations to hide regressions; add newly passing
+#   operations in alphabetical order to ratchet compatibility monotonically.
+# - Out-of-scope v1 operations (versioning, ACL grants, lifecycle, encryption,
+#   object lock, bucket tagging, STS federation) remain excluded from this list.
+
+AbortMultipartUpload
+CompleteMultipartUpload
+CompleteMultipartUpload_InvalidPartOrder
+CopyObject
+CopyObject_IfMatch
+CopyObject_MetadataDirective
+CopyObject_MultipartSource
+CreateBucket
+CreateMultipartUpload
+DeleteBucket
+DeleteBucketCors
+DeleteObject
+DeleteObjects
+DeleteObjects_Quiet
+GetBucketAcl
+GetBucketCors
+GetBucketLocation
+GetObject
+GetObjectAcl
+GetObject_IfMatch
+GetObject_IfModifiedSince
+GetObject_IfNoneMatch
+GetObject_IfUnmodifiedSince
+GetObject_NoSuchKey
+GetObject_Range
+HeadBucket
+HeadBucket_NoSuchBucket
+HeadObject
+ListBuckets
+ListMultipartUploads
+ListObjects
+ListObjectsV2
+ListObjectsV2_Delimiter
+ListObjectsV2_Pagination
+ListObjectsV2_StartAfter
+ListParts
+PresignDeleteObject
+PresignGetObject
+PresignHeadObject
+PresignPostObject
+PresignPutObject
+PresignUploadPart
+PutBucketAcl
+PutBucketCors
+PutObject
+PutObjectAcl
+PutObject_BadChecksumSHA256
+PutObject_ChecksumSHA256
+PutObject_IfMatch
+PutObject_IfNoneMatch
+PutObject_Metadata
+RenameObject
+RenameObject_IfNoneMatch
+UploadPart
+UploadPartCopy
