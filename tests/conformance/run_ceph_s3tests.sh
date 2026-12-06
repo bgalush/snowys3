@@ -25,6 +25,7 @@ CEPH_S3TESTS_DIR="${CEPH_S3TESTS_DIR:-}"
 SNOWY_LISTEN_ADDR="${SNOWY_LISTEN_ADDR:-127.0.0.1:19001}"
 JUNIT_OUT="${JUNIT_OUT:-}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
+PYTEST_VERSION="${PYTEST_VERSION:-8.3.5}"
 
 build_exclusion_expr() {
 	local exclusions_path="$1"
@@ -240,6 +241,8 @@ ADMIN_USER="ceph-main"
 ADMIN_PASS="ceph-main-pass-12345"
 ALT_USER="ceph-alt"
 ALT_PASS="ceph-alt-pass-12345"
+TENANT_USER="ceph-tenant"
+TENANT_PASS="ceph-tenant-pass-12345"
 
 echo "Starting snowy serve --dev on http://${SNOWY_LISTEN_ADDR} with SNOWY_SERVER_DEFAULT_BUCKET_TYPE=${STORAGE_BACKEND}..."
 HOME="$ISOLATED_HOME" \
@@ -270,7 +273,7 @@ if [[ "$ready" -ne 1 ]]; then
 	exit 1
 fi
 
-echo "Bootstrapping main and alt users and minting S3 credentials via snowy CLI..."
+echo "Bootstrapping main, alt, and tenant users and minting S3 credentials via snowy CLI..."
 LOGIN_JSON="$(snowy_cli login \
 	--addr "$BASE_URL" \
 	--username "$ADMIN_USER" \
@@ -305,6 +308,15 @@ ALT_USER_JSON="$(snowy_cli user create "$ALT_USER" \
 	-o json)"
 ALT_USER_ID="$(printf '%s' "$ALT_USER_JSON" | jq -er '.id | tostring')"
 
+TENANT_USER_JSON="$(snowy_cli user create "$TENANT_USER" \
+	--addr "$BASE_URL" \
+	--token "$ADMIN_TOKEN" \
+	--kind human \
+	--role member \
+	--password "$TENANT_PASS" \
+	-o json)"
+TENANT_USER_ID="$(printf '%s' "$TENANT_USER_JSON" | jq -er '.id | tostring')"
+
 MAIN_KEY_JSON="$(snowy_cli key create "ceph-s3tests-main" \
 	--addr "$BASE_URL" \
 	--token "$ADMIN_TOKEN" \
@@ -324,6 +336,16 @@ ALT_KEY_JSON="$(snowy_cli key create "ceph-s3tests-alt" \
 ALT_ACCESS_KEY="$(printf '%s' "$ALT_KEY_JSON" | jq -er '.credential.access_key_id')"
 ALT_SECRET_KEY="$(printf '%s' "$ALT_KEY_JSON" | jq -er '.secret_access_key')"
 
+TENANT_KEY_JSON="$(snowy_cli key create "ceph-s3tests-tenant" \
+	--addr "$BASE_URL" \
+	--token "$ADMIN_TOKEN" \
+	--user "$TENANT_USER" \
+	--grants inherit \
+	--default-bucket-type "$STORAGE_BACKEND" \
+	-o json)"
+TENANT_ACCESS_KEY="$(printf '%s' "$TENANT_KEY_JSON" | jq -er '.credential.access_key_id')"
+TENANT_SECRET_KEY="$(printf '%s' "$TENANT_KEY_JSON" | jq -er '.secret_access_key')"
+
 (
 	umask 077
 	cat >"$S3TEST_CONF" <<EOF
@@ -331,11 +353,15 @@ ALT_SECRET_KEY="$(printf '%s' "$ALT_KEY_JSON" | jq -er '.secret_access_key')"
 host = ${SNOWY_HOST}
 port = ${SNOWY_PORT}
 is_secure = no
+ssl_verify = False
 
 [fixtures]
 bucket prefix = s3tests-{random}-
+iam name prefix = s3tests-{random}-
+iam path prefix = /s3tests/
 
 [s3 main]
+api_name = default
 user_id = ${MAIN_USER_ID}
 display_name = ${ADMIN_USER}
 email = main@snowys3.local
@@ -348,11 +374,42 @@ display_name = ${ALT_USER}
 email = alt@snowys3.local
 access_key = ${ALT_ACCESS_KEY}
 secret_key = ${ALT_SECRET_KEY}
+
+[s3 tenant]
+user_id = ${TENANT_USER_ID}
+display_name = ${TENANT_USER}
+tenant = testx
+email = tenant@snowys3.local
+access_key = ${TENANT_ACCESS_KEY}
+secret_key = ${TENANT_SECRET_KEY}
+
+[iam]
+user_id = ${MAIN_USER_ID}
+display_name = ${ADMIN_USER}
+email = iam@snowys3.local
+access_key = ${MAIN_ACCESS_KEY}
+secret_key = ${MAIN_SECRET_KEY}
+
+[iam root]
+user_id = ${MAIN_USER_ID}
+display_name = ${ADMIN_USER}
+account_id = 000000000001
+email = iam-root@snowys3.local
+access_key = ${MAIN_ACCESS_KEY}
+secret_key = ${MAIN_SECRET_KEY}
+
+[iam alt root]
+user_id = ${ALT_USER_ID}
+display_name = ${ALT_USER}
+account_id = 000000000002
+email = iam-alt-root@snowys3.local
+access_key = ${ALT_ACCESS_KEY}
+secret_key = ${ALT_SECRET_KEY}
 EOF
 )
 chmod 600 "$S3TEST_CONF"
 
-# Validate generated INI syntax and required sections/keys.
+# Validate generated INI syntax and required sections/keys matching ceph/s3-tests configure().
 "$PYTHON_BIN" - "$S3TEST_CONF" <<'PY'
 import configparser
 import sys
@@ -363,10 +420,14 @@ if not read_ok:
     raise SystemExit("ERROR: failed to read generated s3tests.conf")
 
 for section, keys in (
-    ("DEFAULT", ("host", "port", "is_secure")),
-    ("fixtures", ("bucket prefix",)),
-    ("s3 main", ("user_id", "display_name", "access_key", "secret_key")),
-    ("s3 alt", ("user_id", "display_name", "access_key", "secret_key")),
+    ("DEFAULT", ("host", "port", "is_secure", "ssl_verify")),
+    ("fixtures", ("bucket prefix", "iam name prefix", "iam path prefix")),
+    ("s3 main", ("api_name", "user_id", "display_name", "email", "access_key", "secret_key")),
+    ("s3 alt", ("user_id", "display_name", "email", "access_key", "secret_key")),
+    ("s3 tenant", ("user_id", "display_name", "tenant", "email", "access_key", "secret_key")),
+    ("iam", ("user_id", "display_name", "email", "access_key", "secret_key")),
+    ("iam root", ("user_id", "display_name", "account_id", "email", "access_key", "secret_key")),
+    ("iam alt root", ("user_id", "display_name", "account_id", "email", "access_key", "secret_key")),
 ):
     if section != "DEFAULT" and not cfg.has_section(section):
         raise SystemExit(f"ERROR: missing section [{section}] in s3tests.conf")
@@ -404,8 +465,7 @@ fi
 VENV_DIR="${WORK_DIR}/venv"
 echo "Preparing isolated Python virtualenv for Ceph s3-tests..."
 "$PYTHON_BIN" -m venv "$VENV_DIR"
-"${VENV_DIR}/bin/pip" install --quiet --upgrade pip
-"${VENV_DIR}/bin/pip" install --quiet -r "${SUITE_DIR}/requirements.txt" pytest
+"${VENV_DIR}/bin/pip" install --quiet -r "${SUITE_DIR}/requirements.txt" "pytest==${PYTEST_VERSION}"
 
 echo "Running Ceph s3-tests (${TEST_TARGET}, backend=${STORAGE_BACKEND}) against ${BASE_URL}..."
 (
@@ -419,7 +479,10 @@ echo "Running Ceph s3-tests (${TEST_TARGET}, backend=${STORAGE_BACKEND}) against
 		-u AWS_PROFILE \
 		-u AWS_CONFIG_FILE \
 		-u AWS_SHARED_CREDENTIALS_FILE \
+		HOME="$ISOLATED_HOME" \
+		XDG_CONFIG_HOME="$ISOLATED_XDG" \
 		PYTHONPATH="$SUITE_DIR" \
+		S3_USE_SIGV4=1 \
 		S3TEST_CONF="$S3TEST_CONF" \
 		"${VENV_DIR}/bin/python" -m pytest \
 			"$TEST_TARGET" \

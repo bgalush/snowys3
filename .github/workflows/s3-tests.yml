@@ -47,6 +47,7 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
+          mkdir -p target
           go build -ldflags="-s -w" -o target/snowy ./cmd/snowy
           ./target/snowy version
 
