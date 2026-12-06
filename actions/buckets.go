@@ -80,8 +80,13 @@ func ValidateCORSRulesJSON(raw string) error {
 		return errors.New("cors_rules must be valid JSON")
 	}
 	var rules []map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &rules); err != nil {
+	if err := json.Unmarshal([]byte(trimmed), &rules); err != nil || rules == nil {
 		return errors.New("cors_rules must be a JSON array of rule objects")
+	}
+	for _, r := range rules {
+		if r == nil {
+			return errors.New("cors_rules must be a JSON array of rule objects")
+		}
 	}
 	return nil
 }

@@ -151,6 +151,11 @@ func TestValidateCORSRulesJSON(t *testing.T) {
 	if err := ValidateCORSRulesJSON(`{"AllowedOrigins":["*"]}`); err == nil {
 		t.Fatal("expected error for JSON object instead of array")
 	}
+	for _, bad := range []string{`null`, `[null]`, `[{"AllowedOrigins":["*"]}, null]`} {
+		if err := ValidateCORSRulesJSON(bad); err == nil {
+			t.Fatalf("expected error for %s", bad)
+		}
+	}
 	oversized := `[{"a":"` + strings.Repeat("x", maxCORSRulesBytes) + `"}]`
 	if err := ValidateCORSRulesJSON(oversized); err == nil {
 		t.Fatal("expected error for oversized CORS rules")
@@ -183,6 +188,7 @@ func TestNotifyBucketDeletedHook(t *testing.T) {
 		t.Fatalf("pruned = %v, want [deleted-bucket]", pruner.pruned)
 	}
 
-	// Non-implementing value is a clean no-op.
+	// Services with nil Metrics registry and non-implementing values are clean no-ops.
 	notifyBucketDeleted(&services.Services{}, "ignored-bucket")
+	notifyBucketDeleted(struct{}{}, "ignored-bucket")
 }
