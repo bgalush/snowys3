@@ -96,6 +96,7 @@ jobs:
         env:
           SNOWY_BIN: ./target/snowy
           PASSLIST_FILE: tests/conformance/tigris_passlist.txt
+          TIGRIS_SUITE_REF: 1f5a825b1c0d91c74cdb7bd31d50b38f47deabd3
           RESULTS_OUT: target/tigris-results.json
         run: ./tests/conformance/run_tigris.sh
 

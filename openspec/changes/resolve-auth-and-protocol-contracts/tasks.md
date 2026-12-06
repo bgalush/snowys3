@@ -7,13 +7,13 @@
 
 ## 2. Principals, RBAC, Bootstrap & Bearer Authentication
 
-- [ ] 2.1 Add migrations and models for `users` (`human`/`service`), `user_identities`, `api_tokens` (`snowy_tok_<id>_<secret>` SHA-256), `server_bootstrap`, and `bucket_grants`, enforcing `admin`/`member`/`auditor` policies and atomic `BEGIN IMMEDIATE` `last-human-admin` `409 Conflict` checks; verify with `tests/feature/` RBAC and `-race` concurrency tests.
-- [ ] 2.2 Implement `auth.Via` Bearer guard (with debounced `last_used_at`), `POST /snowy/api/v1/bootstrap` (`409` on re-entry), dual-key throttled constant-time `POST /snowy/api/v1/login` (`401`/`429`), `POST /snowy/api/v1/logout`, and `/snowy/api/v1/auth/tokens` CRUD (`PATCH`); verify with `tests/feature/` auth & timing/rate-limit tests.
+- [x] 2.1 Add migrations and models for `users` (`human`/`service`), `user_identities`, `api_tokens` (`snowy_tok_<id>_<secret>` SHA-256), `server_bootstrap`, and `bucket_grants`, enforcing `admin`/`member`/`auditor` policies and atomic `BEGIN IMMEDIATE` `last-human-admin` `409 Conflict` checks; verify with `tests/feature/` RBAC and `-race` concurrency tests.
+- [x] 2.2 Implement `auth.Via` Bearer guard (with debounced `last_used_at`), `POST /snowy/api/v1/bootstrap` (`409` on re-entry), dual-key throttled constant-time `POST /snowy/api/v1/login` (`401`/`429`), `POST /snowy/api/v1/logout`, and `/snowy/api/v1/auth/tokens` CRUD (`PATCH`); verify with `tests/feature/` auth & timing/rate-limit tests.
 
 ## 3. S3 Credentials, SigV4, Capability Matrix & Protocol Routing
 
-- [ ] 3.1 Implement `s3_credentials` (`plain:<secret>` + `DecodeSecret` `encv1:` seam, `expires_at`, `session_token`), SigV4 header/presigned/`aws-chunked`+trailers verification, and streaming `POST /{bucket}` policy validation; verify with unit tests, `FuzzParseSigV4*`/`FuzzAwsChunkedReader`/`FuzzParsePostPolicy` targets, and `tests/integration/` (`aws-sdk-go-v2`).
-- [ ] 3.2 Implement `owner_s3_access ∩ credential_grants` evaluation (`RenameObject`, `CopyObject`, `DeleteObjects`, `ListBuckets`, `ListObjectsV2` prefix boundaries), closed subresource allowlist (`?x-id`, ListObjects v1, `response-*`, `501`), virtual-hosted `--s3-domain` routing, `anonymous_access` + `PutBucketPolicy` (`400 MalformedPolicy`) + `BucketOwnerEnforced` + S3 `OPTIONS` CORS; verify with `tests/integration/` and Tigris S3 compatibility tests.
+- [x] 3.1 Implement `s3_credentials` (`plain:<secret>` + `DecodeSecret` `encv1:` seam, `expires_at`, `session_token`), SigV4 header/presigned/`aws-chunked`+trailers verification, and streaming `POST /{bucket}` policy validation; verify with unit tests, `FuzzParseSigV4*`/`FuzzAwsChunkedReader`/`FuzzParsePostPolicy` targets, and `tests/integration/` (`aws-sdk-go-v2`).
+- [x] 3.2 Implement `owner_s3_access ∩ credential_grants` evaluation (`RenameObject`, `CopyObject`, `DeleteObjects`, `ListBuckets`, `ListObjectsV2` prefix boundaries), closed subresource allowlist (`?x-id`, ListObjects v1, `response-*`, `501`), virtual-hosted `--s3-domain` routing, `anonymous_access` + `PutBucketPolicy` (`400 MalformedPolicy`) + `BucketOwnerEnforced` + S3 `OPTIONS` CORS; verify with `tests/integration/` and Tigris S3 compatibility tests.
 
 ## 4. Control-Plane OpenAPI Lockstep & Metrics
 

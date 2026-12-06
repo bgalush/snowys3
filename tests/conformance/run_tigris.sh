@@ -15,8 +15,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 SNOWY_BIN="${SNOWY_BIN:-${REPO_ROOT}/target/snowy}"
 PASSLIST_FILE="${PASSLIST_FILE:-${SCRIPT_DIR}/tigris_passlist.txt}"
 TIGRIS_SUITE_REPO="${TIGRIS_SUITE_REPO:-https://github.com/tigrisdata-community/s3-api-compat-tests.git}"
-# Override TIGRIS_SUITE_REF with a 40-char commit SHA to pin an exact upstream revision.
-TIGRIS_SUITE_REF="${TIGRIS_SUITE_REF:-main}"
+# Pinned 40-char commit SHA of upstream Tigris S3 API compatibility suite.
+TIGRIS_SUITE_REF="${TIGRIS_SUITE_REF:-1f5a825b1c0d91c74cdb7bd31d50b38f47deabd3}"
 TIGRIS_SUITE_DIR="${TIGRIS_SUITE_DIR:-}"
 SNOWY_LISTEN_ADDR="${SNOWY_LISTEN_ADDR:-127.0.0.1:19000}"
 RESULTS_OUT="${RESULTS_OUT:-}"

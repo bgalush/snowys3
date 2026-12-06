@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"crypto/tls"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +23,7 @@ import (
 	"github.com/bgalush/snowys3/bootstrap"
 	metricshandler "github.com/bgalush/snowys3/handlers/metrics"
 	imetrics "github.com/bgalush/snowys3/internal/metrics"
+	"github.com/bgalush/snowys3/internal/s3"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/services"
@@ -196,7 +196,11 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.S3Handler != nil {
 		srv.s3Handler = cfg.S3Handler
 	} else {
-		srv.s3Handler = http.HandlerFunc(srv.handleS3Default)
+		srv.s3Handler = s3.NewHandler(s3.Config{
+			S3Domain: s3Domain,
+			BaseURL:  proxyResolver.EffectiveBaseURL,
+			Logger:   cfg.Logger,
+		})
 	}
 	srv.Handler = http.HandlerFunc(srv.dispatch)
 
@@ -254,7 +258,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 	if rawPath == "/snowy" || strings.HasPrefix(rawPath, "/snowy/") {
 		if isReservedSnowyS3Request(r, rawPath) {
 			s.Metrics.RecordHTTP(imetrics.PlaneS3, w, r, func(w http.ResponseWriter, r *http.Request) {
-				writeS3Error(w, r, http.StatusBadRequest, "InvalidBucketName", "The bucket name 'snowy' is reserved.")
+				s3.WriteError(w, r, s3.NewError(http.StatusBadRequest, "InvalidBucketName", "The bucket name 'snowy' is reserved."), "")
 			})
 			return
 		}
@@ -324,37 +328,6 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead {
 		_, _ = w.Write([]byte("ok\n"))
 	}
-}
-
-func (s *Server) handleS3Default(w http.ResponseWriter, r *http.Request) {
-	_, isVirtualHost := extractVirtualHostedBucket(r.Host, s.s3Domain)
-	if !isVirtualHost && r.URL.Path == "/" && r.Method == http.MethodGet &&
-		r.Header.Get("Authorization") == "" && !hasSigV4Auth(r) {
-		writeS3Error(w, r, http.StatusForbidden, "AccessDenied", "Access Denied")
-		return
-	}
-
-	writeS3Error(w, r, http.StatusNotImplemented, "NotImplemented", "S3 data plane is not implemented yet.")
-}
-
-type s3ErrorXML struct {
-	XMLName xml.Name `xml:"Error"`
-	Code    string   `xml:"Code"`
-	Message string   `xml:"Message"`
-}
-
-func writeS3Error(w http.ResponseWriter, r *http.Request, status int, code, message string) {
-	w.Header().Set("Content-Type", "application/xml")
-	w.WriteHeader(status)
-	if r.Method == http.MethodHead {
-		return
-	}
-	payload, err := xml.Marshal(s3ErrorXML{Code: code, Message: message})
-	if err != nil {
-		return
-	}
-	_, _ = w.Write([]byte(xml.Header))
-	_, _ = w.Write(payload)
 }
 
 func isReservedSnowyS3Request(r *http.Request, rawPath string) bool {
