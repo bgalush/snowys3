@@ -27,6 +27,8 @@ import (
 
 	"github.com/bgalush/snowys3/commands"
 	"github.com/bgalush/snowys3/database/migrations"
+	"github.com/bgalush/snowys3/internal/backups"
+	"github.com/bgalush/snowys3/internal/maintenance"
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
@@ -49,30 +51,34 @@ func DefaultTrustedProxies() []string {
 }
 
 type Config struct {
-	DataDir                 string
-	DBDir                   string
-	CASDir                  string
-	BucketsDir              string
-	BackupDir               string
-	ListenAddr              string
-	PublicURL               string
-	S3Domain                string
-	SecretKey               string
-	AllowedHosts            []string
-	TrustedProxies          []string
-	Dev                     bool
-	WorkerConcurrency       int
-	DefaultBucketType       storage.StorageType
-	AllowMemberBucketCreate bool
-	MemoryMaxBytes          int64
-	DiskMaxBytes            int64
-	DiskMinFreeBytes        int64
-	DefaultBucketMaxBytes   int64
-	DefaultBucketMaxObjects int64
-	MultipartTTL            time.Duration
-	MetricsPublic           bool
-	Metrics                 *metrics.Registry
-	Logger                  *slog.Logger
+	DataDir                   string
+	DBDir                     string
+	CASDir                    string
+	BucketsDir                string
+	BackupDir                 string
+	ListenAddr                string
+	PublicURL                 string
+	S3Domain                  string
+	SecretKey                 string
+	AllowedHosts              []string
+	TrustedProxies            []string
+	Dev                       bool
+	WorkerConcurrency         int
+	DefaultBucketType         storage.StorageType
+	AllowMemberBucketCreate   bool
+	MemoryMaxBytes            int64
+	DiskMaxBytes              int64
+	DiskMinFreeBytes          int64
+	DefaultBucketMaxBytes     int64
+	DefaultBucketMaxObjects   int64
+	MultipartTTL              time.Duration
+	ScrubberInterval          time.Duration
+	ScrubberBudgetBytesPerSec float64
+	BackupInterval            time.Duration
+	BackupRetention           int
+	MetricsPublic             bool
+	Metrics                   *metrics.Registry
+	Logger                    *slog.Logger
 }
 
 func Options() laravel.Options {
@@ -95,6 +101,9 @@ func OptionsForTesting(dataDir string) laravel.Options {
 			Dev:                     true,
 			DefaultBucketType:       storage.StorageCAS,
 			AllowMemberBucketCreate: true,
+			ScrubberInterval:        24 * time.Hour,
+			BackupInterval:          24 * time.Hour,
+			BackupRetention:         7,
 		},
 	)
 }
@@ -221,6 +230,32 @@ func New(cfg Config) (*laravel.App, error) {
 	}
 	memBackend := memory.NewWithTTL(gate, qm, cfg.MultipartTTL)
 	store := storage.NewStore(casBackend, ftBackend, memBackend)
+	metricsReg := cfg.Metrics
+	if metricsReg == nil {
+		metricsReg = metrics.NewRegistry()
+	}
+	sweeper := maintenance.NewSweeper(maintenance.SweeperConfig{
+		CAS:      casBackend,
+		Filetree: ftBackend,
+		Logger:   cfg.Logger,
+	})
+	scrubber := maintenance.NewScrubber(maintenance.ScrubberConfig{
+		CAS:               casBackend,
+		Filetree:          ftBackend,
+		Metrics:           metricsReg,
+		BudgetBytesPerSec: cfg.ScrubberBudgetBytesPerSec,
+		Logger:            cfg.Logger,
+	})
+	backupMgr, err := backups.New(backups.Config{
+		Dirs:             dirs,
+		Quota:            qm,
+		DiskMinFreeBytes: cfg.DiskMinFreeBytes,
+		Retention:        cfg.BackupRetention,
+		DevMode:          cfg.Dev,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init backups manager: %w", err)
+	}
 
 	defaultBucketType := cfg.DefaultBucketType
 	if defaultBucketType == "" {
@@ -239,26 +274,34 @@ func New(cfg Config) (*laravel.App, error) {
 	}
 
 	svcOpts := services.Options{
-		Dirs:                    dirs,
-		HasPersistentSecretKey:  persistentKey,
-		SecretKey:               svcSecretKey,
-		Dev:                     cfg.Dev,
-		WriterGate:              gate,
-		Quota:                   qm,
-		CAS:                     casBackend,
-		Filetree:                ftBackend,
-		Memory:                  memBackend,
-		Store:                   store,
-		DefaultBucketType:       defaultBucketType,
-		AllowMemberBucketCreate: cfg.AllowMemberBucketCreate,
-		MemoryMaxBytes:          cfg.MemoryMaxBytes,
-		DiskMaxBytes:            cfg.DiskMaxBytes,
-		DiskMinFreeBytes:        cfg.DiskMinFreeBytes,
-		DefaultBucketMaxBytes:   cfg.DefaultBucketMaxBytes,
-		DefaultBucketMaxObjects: cfg.DefaultBucketMaxObjects,
-		MultipartTTL:            cfg.MultipartTTL,
-		MetricsPublic:           cfg.MetricsPublic,
-		Metrics:                 cfg.Metrics,
+		Dirs:                      dirs,
+		HasPersistentSecretKey:    persistentKey,
+		SecretKey:                 svcSecretKey,
+		Dev:                       cfg.Dev,
+		WriterGate:                gate,
+		Quota:                     qm,
+		CAS:                       casBackend,
+		Filetree:                  ftBackend,
+		Memory:                    memBackend,
+		Store:                     store,
+		DefaultBucketType:         defaultBucketType,
+		AllowMemberBucketCreate:   cfg.AllowMemberBucketCreate,
+		MemoryMaxBytes:            cfg.MemoryMaxBytes,
+		DiskMaxBytes:              cfg.DiskMaxBytes,
+		DiskMinFreeBytes:          cfg.DiskMinFreeBytes,
+		DefaultBucketMaxBytes:     cfg.DefaultBucketMaxBytes,
+		DefaultBucketMaxObjects:   cfg.DefaultBucketMaxObjects,
+		MultipartTTL:              cfg.MultipartTTL,
+		ScrubberInterval:          cfg.ScrubberInterval,
+		ScrubberBudgetBytesPerSec: cfg.ScrubberBudgetBytesPerSec,
+		BackupInterval:            cfg.BackupInterval,
+		BackupRetention:           cfg.BackupRetention,
+		Sweeper:                   sweeper,
+		Scrubber:                  scrubber,
+		Backups:                   backupMgr,
+		MetricsPublic:             cfg.MetricsPublic,
+		Metrics:                   metricsReg,
+		Logger:                    cfg.Logger,
 	}
 
 	opts := buildOptions(allowedHosts, proxies, svcOpts)

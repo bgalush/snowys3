@@ -11,21 +11,17 @@ import (
 	"time"
 
 	laravel "go.laravel.com"
-	"go.laravel.com/auth"
 	"go.laravel.com/config"
 	"go.laravel.com/crypt"
 	"go.laravel.com/laraveltest"
-	"go.laravel.com/routing"
 	"go.laravel.com/web"
 
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/bootstrap"
 	"github.com/bgalush/snowys3/database/factories"
-	backupshandler "github.com/bgalush/snowys3/handlers/backups"
 	"github.com/bgalush/snowys3/internal/backups"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/jobs"
-	"github.com/bgalush/snowys3/middleware"
 	"github.com/bgalush/snowys3/models"
 )
 
@@ -55,28 +51,6 @@ func newBackupsTestClient(t testing.TB, customizeCfg func(*backups.Config)) (*la
 	}
 
 	opts := bootstrap.OptionsForTesting(dataDir)
-	baseAPI := opts.Routes.API
-	opts.Routes.API = func(route *routing.Router, cfg *config.Config) {
-		if baseAPI != nil {
-			baseAPI(route, cfg)
-		}
-		hasBackups := false
-		for _, rt := range route.Routes() {
-			if rt.URI == "/snowy/api/v1/backups" {
-				hasBackups = true
-				break
-			}
-		}
-		if !hasBackups {
-			route.Middleware(auth.Via(middleware.BearerUser)).Group(func(route *routing.Router) {
-				route.Get("/backups", backupshandler.Index)
-				route.Post("/backups", backupshandler.Store)
-				route.Get("/backups/{backup}", backupshandler.Show)
-				route.Delete("/backups/{backup}", backupshandler.Destroy)
-			})
-		}
-	}
-
 	baseMW := opts.Middleware
 	opts.Middleware = func(m *laravel.Middleware, cfg *config.Config) {
 		if baseMW != nil {

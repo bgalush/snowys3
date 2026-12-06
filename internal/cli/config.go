@@ -454,9 +454,9 @@ func (r *serveFlagResolver) resolveStorageAndMaintenanceFlags(flags *serveFlagVa
 	}
 
 	cfg.MultipartTTL = r.durationVal("multipart-ttl", "SNOWY_SERVER_MULTIPART_TTL", flags.multipartTTL, DefaultMultipartTTL, true, false)
-	cfg.ScrubberInterval = r.durationVal("scrubber-interval", "SNOWY_SERVER_SCRUBBER_INTERVAL", flags.scrubberInterval, DefaultScrubberInterval, false, true)
+	cfg.ScrubberInterval = r.durationVal("scrubber-interval", "SNOWY_SERVER_SCRUBBER_INTERVAL", flags.scrubberInterval, DefaultScrubberInterval, false, false)
 
-	rawScrubBudget, _ := r.stringVal("scrubber-budget", "SNOWY_SERVER_SCRUBBER_BUDGET", flags.scrubberBudget, DefaultScrubberBudget, false, true)
+	rawScrubBudget, _ := r.stringVal("scrubber-budget", "SNOWY_SERVER_SCRUBBER_BUDGET", flags.scrubberBudget, DefaultScrubberBudget, false, false)
 	if r.err == nil {
 		var err error
 		if cfg.ScrubberBudget, err = ParseByteRate(rawScrubBudget); err != nil {
@@ -465,8 +465,8 @@ func (r *serveFlagResolver) resolveStorageAndMaintenanceFlags(flags *serveFlagVa
 		}
 	}
 
-	cfg.BackupInterval = r.durationVal("backup-interval", "SNOWY_SERVER_BACKUP_INTERVAL", flags.backupInterval, DefaultBackupInterval, false, true)
-	cfg.BackupRetention = r.intVal("backup-retention", "SNOWY_SERVER_BACKUP_RETENTION", flags.backupRetention, DefaultBackupRetention, true)
+	cfg.BackupInterval = r.durationVal("backup-interval", "SNOWY_SERVER_BACKUP_INTERVAL", flags.backupInterval, DefaultBackupInterval, false, false)
+	cfg.BackupRetention = r.intVal("backup-retention", "SNOWY_SERVER_BACKUP_RETENTION", flags.backupRetention, DefaultBackupRetention, false)
 	if r.err == nil && cfg.BackupRetention < 0 {
 		r.err = fmt.Errorf("backup-retention must be >= 0, got %d", cfg.BackupRetention)
 	}

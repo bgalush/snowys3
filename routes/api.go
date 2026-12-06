@@ -8,6 +8,7 @@ import (
 	"go.laravel.com/routing"
 	"go.laravel.com/web"
 
+	"github.com/bgalush/snowys3/handlers/backups"
 	"github.com/bgalush/snowys3/handlers/bootstrap"
 	"github.com/bgalush/snowys3/handlers/bucketgrants"
 	"github.com/bgalush/snowys3/handlers/buckets"
@@ -57,6 +58,11 @@ func API(route *routing.Router, _ *config.Config) {
 		route.Get("/buckets/{bucket}/grants", bucketgrants.Index)
 		route.Put("/buckets/{bucket}/grants/{user}", bucketgrants.Upsert)
 		route.Delete("/buckets/{bucket}/grants/{user}", bucketgrants.Destroy)
+
+		route.Get("/backups", backups.Index)
+		route.Post("/backups", backups.Store)
+		route.Get("/backups/{backup}", backups.Show)
+		route.Delete("/backups/{backup}", backups.Destroy)
 	})
 }
 

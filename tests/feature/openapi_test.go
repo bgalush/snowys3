@@ -110,6 +110,8 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 		"/snowy/api/v1/buckets/{bucket}":               {"get", "patch", "delete"},
 		"/snowy/api/v1/buckets/{bucket}/grants":        {"get"},
 		"/snowy/api/v1/buckets/{bucket}/grants/{user}": {"put", "delete"},
+		"/snowy/api/v1/backups":                        {"get", "post"},
+		"/snowy/api/v1/backups/{backup}":               {"get", "delete"},
 	}
 	for path, wantMethods := range expectedOps {
 		item, ok := paths[path].(map[string]any)
@@ -267,7 +269,8 @@ func validateOperationRequestBody(t *testing.T, path, method string, op map[stri
 	rawReqBody, hasReqBody := op["requestBody"]
 	needsBody := strings.HasPrefix(path, "/snowy/api/v1/") &&
 		(method == "post" || method == "put" || method == "patch") &&
-		path != "/snowy/api/v1/logout"
+		path != "/snowy/api/v1/logout" &&
+		path != "/snowy/api/v1/backups"
 	if needsBody && !hasReqBody {
 		t.Errorf("%s missing required requestBody schema", opLabel)
 		return
@@ -309,7 +312,8 @@ func validateOperationResponses(t *testing.T, path, opLabel string, responses ma
 			continue
 		}
 		if hasContent {
-			validateMediaSchemas(t, opLabel+" response "+status, content, isAPI)
+			requireJSON := isAPI && (path != "/snowy/api/v1/backups/{backup}" || status != "200")
+			validateMediaSchemas(t, opLabel+" response "+status, content, requireJSON)
 		}
 	}
 	if !has2xx {
