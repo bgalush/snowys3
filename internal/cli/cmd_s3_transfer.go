@@ -3,12 +3,13 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -180,27 +181,28 @@ func (tc *s3TransferContext) transferLocalDirToS3(srcDir string, dstURI S3URI) e
 		prefix += "/"
 	}
 
-	return filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, walkErr error) error {
+	return fs.WalkDir(srcRoot.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if d.IsDir() {
 			return nil
 		}
-		rel, err := filepath.Rel(cleanRoot, p)
-		if err != nil {
-			return err
+		if d.Type()&fs.ModeSymlink != 0 || !d.Type().IsRegular() {
+			return nil
 		}
+		osRel := filepath.FromSlash(rel)
+		displayPath := filepath.Join(cleanRoot, osRel)
 		target := S3URI{
 			Bucket: dstURI.Bucket,
-			Key:    prefix + filepath.ToSlash(rel),
+			Key:    prefix + rel,
 		}
-		if err := tc.uploadLocalRootFile(srcRoot, rel, p, target); err != nil {
+		if err := tc.uploadLocalRootFile(srcRoot, osRel, displayPath, target); err != nil {
 			return err
 		}
 		if tc.deleteSrc {
-			if err := srcRoot.Remove(rel); err != nil {
-				return fmt.Errorf("remove local source %s after upload: %w", p, err)
+			if err := srcRoot.Remove(osRel); err != nil {
+				return fmt.Errorf("remove local source %s after upload: %w", displayPath, err)
 			}
 		}
 		return nil
@@ -393,7 +395,10 @@ func (tc *s3TransferContext) transferS3ToLocal(src, dst string, recursive bool) 
 		return err
 	}
 
-	targetPath := resolveLocalTargetPath(dst, srcURI.Key)
+	targetPath, err := resolveLocalTargetPath(dst, srcURI.Key)
+	if err != nil {
+		return err
+	}
 	if err := tc.downloadToLocalFile(srcURI, targetPath); err != nil {
 		return err
 	}
@@ -408,13 +413,18 @@ func (tc *s3TransferContext) transferS3PrefixToLocalDir(srcURI S3URI, dstDir str
 	if err := os.MkdirAll(cleanDst, 0o750); err != nil {
 		return fmt.Errorf("create destination directory %s: %w", cleanDst, err)
 	}
-
-	input := &s3.ListObjectsV2Input{Bucket: aws.String(srcURI.Bucket)}
-	if srcURI.Key != "" {
-		input.Prefix = aws.String(srcURI.Key)
+	dstRoot, err := os.OpenRoot(cleanDst)
+	if err != nil {
+		return fmt.Errorf("open destination directory %s: %w", cleanDst, err)
 	}
+	defer func() { _ = dstRoot.Close() }()
 
 	basePrefix := normalizeDirPrefix(srcURI.Key)
+	input := &s3.ListObjectsV2Input{Bucket: aws.String(srcURI.Bucket)}
+	if basePrefix != "" {
+		input.Prefix = aws.String(basePrefix)
+	}
+
 	paginator := s3.NewListObjectsV2Paginator(tc.client, input)
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(tc.ctx)
@@ -430,12 +440,12 @@ func (tc *s3TransferContext) transferS3PrefixToLocalDir(srcURI S3URI, dstDir str
 			if rel == "" {
 				rel = path.Base(key)
 			}
-			localPath, err := safeLocalJoin(cleanDst, rel)
+			safeRel, err := safeLocalRelPath(rel)
 			if err != nil {
 				return err
 			}
 			objURI := S3URI{Bucket: srcURI.Bucket, Key: key}
-			if err := tc.downloadToLocalFile(objURI, localPath); err != nil {
+			if err := tc.downloadToRootFile(dstRoot, objURI, safeRel, filepath.Join(cleanDst, safeRel)); err != nil {
 				return err
 			}
 			if tc.deleteSrc {
@@ -446,6 +456,81 @@ func (tc *s3TransferContext) transferS3PrefixToLocalDir(srcURI S3URI, dstDir str
 		}
 	}
 	return nil
+}
+
+func (tc *s3TransferContext) downloadToRootFile(root *os.Root, src S3URI, relPath, displayPath string) error {
+	parentRel := filepath.Dir(relPath)
+	if parentRel != "." && parentRel != "" {
+		if err := root.MkdirAll(parentRel, 0o750); err != nil {
+			return fmt.Errorf("create destination subdirectory for %s: %w", displayPath, err)
+		}
+	}
+	if info, err := root.Lstat(relPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %s", displayPath)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("refusing to overwrite directory %s with object %s", displayPath, src.String())
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat destination %s: %w", displayPath, err)
+	}
+
+	resp, err := tc.client.GetObject(tc.ctx, &s3.GetObjectInput{
+		Bucket: aws.String(src.Bucket),
+		Key:    aws.String(src.Key),
+	})
+	if err != nil {
+		return formatS3ErrorValue(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	tmpFile, tmpRel, err := createRootTempFile(root, parentRel)
+	if err != nil {
+		return fmt.Errorf("create temp file for %s: %w", displayPath, err)
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = root.Remove(tmpRel)
+		}
+	}()
+
+	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write %s: %w", displayPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close %s: %w", displayPath, err)
+	}
+	if err := root.Rename(tmpRel, relPath); err != nil {
+		return fmt.Errorf("move downloaded file to %s: %w", displayPath, err)
+	}
+	cleanupTmp = false
+	return nil
+}
+
+func createRootTempFile(root *os.Root, parentRel string) (*os.File, string, error) {
+	var rnd [8]byte
+	for range 16 {
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return nil, "", err
+		}
+		name := ".snowy-dl-" + hex.EncodeToString(rnd[:]) + ".tmp"
+		rel := name
+		if parentRel != "." && parentRel != "" {
+			rel = filepath.Join(parentRel, name)
+		}
+		f, err := root.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return nil, "", err
+		}
+		return f, rel, nil
+	}
+	return nil, "", errors.New("exhausted temp file name retries")
 }
 
 func (tc *s3TransferContext) downloadToWriter(src S3URI, w io.Writer) error {
@@ -531,12 +616,12 @@ func (tc *s3TransferContext) transferS3ToS3(src, dst string, recursive bool) err
 }
 
 func (tc *s3TransferContext) transferS3PrefixToS3(srcURI, dstURI S3URI) error {
+	srcBase := normalizeDirPrefix(srcURI.Key)
 	input := &s3.ListObjectsV2Input{Bucket: aws.String(srcURI.Bucket)}
-	if srcURI.Key != "" {
-		input.Prefix = aws.String(srcURI.Key)
+	if srcBase != "" {
+		input.Prefix = aws.String(srcBase)
 	}
 
-	srcBase := normalizeDirPrefix(srcURI.Key)
 	dstPrefix := dstURI.Key
 	if dstPrefix != "" && !strings.HasSuffix(dstPrefix, "/") {
 		dstPrefix += "/"
@@ -606,7 +691,7 @@ func (tc *s3TransferContext) deleteS3Object(target S3URI) error {
 // renameS3Object invokes SnowyS3's atomic same-bucket RenameObject operation:
 // `PUT /{bucket}/{dstKey}?renameObject` with `x-amz-rename-source` signed with SigV4.
 func (tc *s3TransferContext) renameS3Object(bucket, srcKey, dstKey string) error {
-	encodedDstPath := "/" + url.PathEscape(bucket) + "/" + encodeS3Path(dstKey)
+	encodedDstPath := "/" + encodeS3Segment(bucket) + "/" + encodeS3Path(dstKey)
 	rawURL := tc.cfg.Addr + encodedDstPath + "?renameObject"
 
 	req, err := http.NewRequestWithContext(tc.ctx, http.MethodPut, rawURL, http.NoBody)
@@ -662,15 +747,35 @@ func resolveDstKeyForFile(dst S3URI, baseName string) S3URI {
 	return dst
 }
 
-func resolveLocalTargetPath(dst, srcKey string) string {
-	baseName := path.Base(srcKey)
+func resolveLocalTargetPath(dst, srcKey string) (string, error) {
 	if strings.HasSuffix(dst, "/") || strings.HasSuffix(dst, string(filepath.Separator)) {
-		return filepath.Join(dst, baseName)
+		baseName, err := validateLocalBaseName(srcKey)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(dst, baseName), nil
 	}
 	if info, err := os.Stat(dst); err == nil && info.IsDir() {
-		return filepath.Join(dst, baseName)
+		baseName, err := validateLocalBaseName(srcKey)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(dst, baseName), nil
 	}
-	return filepath.Clean(dst)
+	return filepath.Clean(dst), nil
+}
+
+func validateLocalBaseName(srcKey string) (string, error) {
+	if strings.HasSuffix(srcKey, "/") {
+		return "", fmt.Errorf("refusing to derive local filename from directory-like object key %q", srcKey)
+	}
+	baseName := path.Base(srcKey)
+	if baseName == "" || baseName == "." || baseName == ".." ||
+		strings.ContainsAny(baseName, "/\\\x00") ||
+		hasDrivePrefix(baseName) {
+		return "", fmt.Errorf("refusing to derive unsafe local filename %q from object key %q", baseName, srcKey)
+	}
+	return baseName, nil
 }
 
 func normalizeDirPrefix(prefix string) string {
@@ -680,28 +785,69 @@ func normalizeDirPrefix(prefix string) string {
 	return prefix + "/"
 }
 
-func safeLocalJoin(baseDir, relKey string) (string, error) {
-	absBase, err := filepath.Abs(baseDir)
-	if err != nil {
-		return "", err
-	}
-	cleanedRel := filepath.FromSlash(strings.TrimLeft(relKey, "/"))
-	target := filepath.Join(absBase, cleanedRel)
-	rel, err := filepath.Rel(absBase, target)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+func safeLocalRelPath(relKey string) (string, error) {
+	if strings.ContainsRune(relKey, 0) || strings.Contains(relKey, "\\") {
 		return "", fmt.Errorf("refusing to write object key %q outside destination directory", relKey)
 	}
-	return target, nil
+	trimmed := strings.TrimLeft(relKey, "/")
+	if trimmed == "" {
+		return "", fmt.Errorf("refusing to write object key %q outside destination directory", relKey)
+	}
+	parts := strings.Split(trimmed, "/")
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return "", fmt.Errorf("refusing to write object key %q outside destination directory", relKey)
+		}
+		if i == 0 && hasDrivePrefix(part) {
+			return "", fmt.Errorf("refusing to write object key %q outside destination directory", relKey)
+		}
+	}
+	rel := filepath.Join(parts...)
+	if !filepath.IsLocal(rel) || rel == "." {
+		return "", fmt.Errorf("refusing to write object key %q outside destination directory", relKey)
+	}
+	return rel, nil
+}
+
+func hasDrivePrefix(seg string) bool {
+	if filepath.VolumeName(seg) != "" {
+		return true
+	}
+	if len(seg) >= 2 && seg[1] == ':' {
+		c := seg[0]
+		return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+	}
+	return false
 }
 
 func encodeCopySource(bucket, key string) string {
-	return url.PathEscape(bucket) + "/" + encodeS3Path(key)
+	return encodeS3Segment(bucket) + "/" + encodeS3Path(key)
+}
+
+func encodeS3Segment(s string) string {
+	const upperHex = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := range len(s) {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(upperHex[c>>4])
+		b.WriteByte(upperHex[c&0x0F])
+	}
+	return b.String()
 }
 
 func encodeS3Path(key string) string {
 	parts := strings.Split(key, "/")
 	for i, part := range parts {
-		parts[i] = url.PathEscape(part)
+		parts[i] = encodeS3Segment(part)
 	}
 	return strings.Join(parts, "/")
 }

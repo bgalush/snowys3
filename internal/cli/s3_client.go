@@ -2,15 +2,12 @@ package cli
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -196,22 +193,9 @@ func resolveS3OutputFormat(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(s
 }
 
 func buildS3HTTPClient(cfg S3ClientConfig) (*http.Client, error) {
-	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-	}
-	if cfg.CACert != "" {
-		pemBytes, err := os.ReadFile(filepath.Clean(cfg.CACert)) //nolint:gosec // G304: user-configured --ca-cert path
-		if err != nil {
-			return nil, fmt.Errorf("read CA certificate %s: %w", cfg.CACert, err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pemBytes) {
-			return nil, fmt.Errorf("parse CA certificate %s: no valid PEM certificates found", cfg.CACert)
-		}
-		tlsCfg.RootCAs = pool
-	}
-	if cfg.Insecure {
-		tlsCfg.InsecureSkipVerify = true //nolint:gosec // G402: explicit --insecure / SNOWY_INSECURE opt-in
+	tlsCfg, err := buildClientTLSConfig(cfg.CACert, cfg.Insecure)
+	if err != nil {
+		return nil, err
 	}
 
 	var tr *http.Transport

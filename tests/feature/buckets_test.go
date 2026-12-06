@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"testing"
+	"time"
 
 	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
@@ -612,5 +613,56 @@ func TestBucketsForceDeleteAcrossBackendsAndRBAC(t *testing.T) {
 	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/force-mem?force=true").AssertNoContent()
 	client.AssertDatabaseMissing("buckets", db.Values{"name": "force-mem"})
 	client.AssertDatabaseCount("objects", 0)
+	client.AssertDatabaseCount("multipart_uploads", 0)
+}
+
+func TestBucketsForceDeleteWithExpiredMultipartUpload(t *testing.T) {
+	client := newBucketsTestClient(t)
+
+	alice := client.Create(factories.User, func(u *models.User) { u.Username = "expired-mp-alice" })
+	client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets", map[string]any{
+		"name":         "expired-mp-cas",
+		"storage_type": "cas",
+	}).AssertCreated()
+
+	store := services.From(client.Context()).Store
+	up, err := store.CreateMultipartUpload(client.Context(), storage.CreateMultipartUploadInput{
+		Bucket: "expired-mp-cas",
+		Key:    "stale-upload.bin",
+	})
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload: %v", err)
+	}
+	if _, err := store.UploadPart(client.Context(), storage.UploadPartInput{
+		Bucket:        "expired-mp-cas",
+		Key:           "stale-upload.bin",
+		UploadID:      up.UploadID,
+		PartNumber:    1,
+		ContentLength: 5,
+		Body:          bytes.NewReader([]byte("stale")),
+	}); err != nil {
+		t.Fatalf("UploadPart: %v", err)
+	}
+
+	// Travel past default 168h MultipartTTL so ListMultipartUploads hides the upload
+	// while the unreaped row still exists in multipart_uploads.
+	client.Travel(8 * 24 * time.Hour)
+
+	listed, err := store.ListMultipartUploads(client.Context(), storage.ListMultipartUploadsInput{
+		Bucket: "expired-mp-cas",
+	})
+	if err != nil {
+		t.Fatalf("ListMultipartUploads: %v", err)
+	}
+	if len(listed.Uploads) != 0 {
+		t.Fatalf("expected 0 active uploads after traveling past TTL, got %d", len(listed.Uploads))
+	}
+
+	// Non-force DELETE still returns 409 Conflict until reaped/forced.
+	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/expired-mp-cas").AssertConflict()
+
+	// Force DELETE reaps expired uploads and deletes the bucket cleanly (204).
+	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/expired-mp-cas?force=true").AssertNoContent()
+	client.AssertDatabaseMissing("buckets", db.Values{"name": "expired-mp-cas"})
 	client.AssertDatabaseCount("multipart_uploads", 0)
 }

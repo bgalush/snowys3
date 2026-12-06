@@ -277,6 +277,9 @@ func DeleteBucketWithOptions(ctx context.Context, name string, opts DeleteBucket
 	}
 
 	if opts.Force {
+		if _, err := svc.Store.ReapExpiredMultipartUploads(ctx); err != nil {
+			return mapBucketStorageError(err)
+		}
 		if err := abortAllBucketMultipartUploads(ctx, svc.Store, bkt.Name); err != nil {
 			return mapBucketStorageError(err)
 		}

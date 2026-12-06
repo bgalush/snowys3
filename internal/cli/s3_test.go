@@ -793,7 +793,6 @@ func TestS3CLIDynamicCompletionAndTimeout(t *testing.T) {
 
 func TestS3FlagsNotOnServeOrRestore(t *testing.T) {
 	root := NewRootCmd(strings.NewReader(""), io.Discard, io.Discard)
-	root.AddCommand(newS3Cmd())
 
 	for _, hostCmdName := range []string{"serve", "restore"} {
 		cmd, _, err := root.Find([]string{hostCmdName})
@@ -818,4 +817,181 @@ func TestS3FlagsNotOnServeOrRestore(t *testing.T) {
 		}
 	}
 	_ = fmt.Sprint(lsCmd.Use)
+}
+
+func TestS3PathSafetySymlinkEscapeAndLocalWalk(t *testing.T) {
+	for _, bad := range []string{
+		"",
+		"/",
+		".",
+		"..",
+		"a/..",
+		"../escape",
+		"a/./b",
+		"a//b",
+		`a\b`,
+		"a\x00b",
+		"C:foo",
+		"C:/foo",
+	} {
+		if got, err := safeLocalRelPath(bad); err == nil {
+			t.Errorf("safeLocalRelPath(%q) = %q, want error", bad, got)
+		}
+	}
+	for _, good := range []string{"file.txt", "nested/dir/file.txt"} {
+		if _, err := safeLocalRelPath(good); err != nil {
+			t.Errorf("safeLocalRelPath(%q) unexpected error: %v", good, err)
+		}
+	}
+
+	dstDir := t.TempDir()
+	for _, badKey := range []string{".", "..", "a/..", "a/.", "dir/", `a/foo\bar`, "a/x\x00y", "C:evil"} {
+		if got, err := resolveLocalTargetPath(dstDir+"/", badKey); err == nil {
+			t.Errorf("resolveLocalTargetPath(dir/, %q) = %q, want error", badKey, got)
+		}
+		if got, err := resolveLocalTargetPath(dstDir, badKey); err == nil {
+			t.Errorf("resolveLocalTargetPath(dir, %q) = %q, want error", badKey, got)
+		}
+	}
+	gotPath, err := resolveLocalTargetPath(dstDir, "sub/ok.txt")
+	if err != nil || gotPath != filepath.Join(dstDir, "ok.txt") {
+		t.Fatalf("resolveLocalTargetPath(dir, sub/ok.txt) = (%q, %v)", gotPath, err)
+	}
+
+	env := startS3TestServer(t)
+	env.setS3Env(t)
+	env.createBucket("safe-bkt")
+
+	// 1. Recursive upload skips symlinks inside srcDir cleanly.
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	srcDir := filepath.Join(t.TempDir(), "src")
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "real.txt"), []byte("real-data"), 0o600); err != nil {
+		t.Fatalf("write real.txt: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(srcDir, "sym.txt")); err != nil {
+		t.Fatalf("symlink sym.txt: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(srcDir, "symdir")); err != nil {
+		t.Fatalf("symlink symdir: %v", err)
+	}
+
+	if _, _, err := execS3Cmd(nil, "cp", "--recursive", srcDir, "s3://safe-bkt/up"); err != nil {
+		t.Fatalf("recursive upload with symlinks failed: %v", err)
+	}
+	out, _, err := execS3Cmd(nil, "ls", "--recursive", "s3://safe-bkt/up", "-o", "json")
+	if err != nil {
+		t.Fatalf("ls up: %v", err)
+	}
+	if !strings.Contains(out, `"up/real.txt"`) || strings.Contains(out, "sym.txt") || strings.Contains(out, "secret.txt") {
+		t.Fatalf("unexpected uploaded keys: %s", out)
+	}
+
+	// 2. Recursive download refuses to write through pre-existing symlinks in dstDir.
+	if _, _, err := execS3Cmd(strings.NewReader("pwn"), "cp", "-", "s3://safe-bkt/dl/escape/pwn.txt"); err != nil {
+		t.Fatalf("seed dl/escape/pwn.txt: %v", err)
+	}
+	dlDir := filepath.Join(t.TempDir(), "dl")
+	if err := os.MkdirAll(dlDir, 0o700); err != nil {
+		t.Fatalf("mkdir dlDir: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(dlDir, "escape")); err != nil {
+		t.Fatalf("symlink dlDir/escape: %v", err)
+	}
+	if _, _, err := execS3Cmd(nil, "cp", "--recursive", "s3://safe-bkt/dl", dlDir); err == nil {
+		t.Fatal("expected recursive download through symlinked subdir to fail")
+	}
+	if _, statErr := os.Stat(filepath.Join(outsideDir, "pwn.txt")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("symlink escape wrote outsideFile: statErr=%v", statErr)
+	}
+
+	// Also refuse to overwrite a direct file symlink inside dstDir.
+	if _, _, err := execS3Cmd(strings.NewReader("overwrite"), "cp", "-", "s3://safe-bkt/dl2/link.txt"); err != nil {
+		t.Fatalf("seed dl2/link.txt: %v", err)
+	}
+	dlDir2 := filepath.Join(t.TempDir(), "dl2")
+	if err := os.MkdirAll(dlDir2, 0o700); err != nil {
+		t.Fatalf("mkdir dlDir2: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(dlDir2, "link.txt")); err != nil {
+		t.Fatalf("symlink dlDir2/link.txt: %v", err)
+	}
+	if _, _, err := execS3Cmd(nil, "cp", "--recursive", "s3://safe-bkt/dl2", dlDir2); err == nil {
+		t.Fatal("expected recursive download over symlinked file to fail")
+	}
+	gotOutside, _ := os.ReadFile(outsideFile)
+	if string(gotOutside) != "secret" {
+		t.Fatalf("outsideFile modified through symlink: %q", string(gotOutside))
+	}
+}
+
+func TestS3RecursivePrefixBoundaryReservedRenameAndDevNullRm(t *testing.T) {
+	env := startS3TestServer(t)
+	env.setS3Env(t)
+	env.createBucket("boundary-bkt")
+
+	// Seed sibling prefixes "logs/a.txt" and "logs-archive/b.txt".
+	if _, _, err := execS3Cmd(strings.NewReader("log-a"), "cp", "-", "s3://boundary-bkt/logs/a.txt"); err != nil {
+		t.Fatalf("seed logs/a.txt: %v", err)
+	}
+	if _, _, err := execS3Cmd(strings.NewReader("archive-b"), "cp", "-", "s3://boundary-bkt/logs-archive/b.txt"); err != nil {
+		t.Fatalf("seed logs-archive/b.txt: %v", err)
+	}
+
+	// 1. Recursive download of s3://boundary-bkt/logs MUST NOT include logs-archive/b.txt.
+	dlDir := filepath.Join(t.TempDir(), "logs-dl")
+	if _, _, err := execS3Cmd(nil, "cp", "--recursive", "s3://boundary-bkt/logs", dlDir); err != nil {
+		t.Fatalf("cp --recursive logs: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dlDir, "a.txt")); err != nil || string(data) != "log-a" {
+		t.Fatalf("downloaded a.txt = (%q, %v), want log-a", string(data), err)
+	}
+	if _, err := os.Stat(filepath.Join(dlDir, "logs-archive")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("sibling prefix logs-archive leaked into logs download: err=%v", err)
+	}
+
+	// 2. Recursive S3->S3 mv of s3://boundary-bkt/logs MUST NOT move/delete logs-archive/b.txt.
+	if _, _, err := execS3Cmd(nil, "mv", "--recursive", "s3://boundary-bkt/logs", "s3://boundary-bkt/moved"); err != nil {
+		t.Fatalf("mv --recursive logs: %v", err)
+	}
+	if out, _, err := execS3Cmd(nil, "cp", "s3://boundary-bkt/moved/a.txt", "-"); err != nil || out != "log-a" {
+		t.Fatalf("moved/a.txt = (%q, %v), want log-a", out, err)
+	}
+	if out, _, err := execS3Cmd(nil, "cp", "s3://boundary-bkt/logs-archive/b.txt", "-"); err != nil || out != "archive-b" {
+		t.Fatalf("sibling logs-archive/b.txt must stay intact, got (%q, %v)", out, err)
+	}
+
+	// 3. Same-bucket `snowy s3 mv` (RenameObject SigV4) handles RFC 3986 reserved characters (:, +, @, spaces).
+	srcSpecial := "s3://boundary-bkt/dir/report:2026+01@v1 (draft).txt"
+	dstSpecial := "s3://boundary-bkt/dir/final:2026+02@v2 (ok).txt"
+	if _, _, err := execS3Cmd(strings.NewReader("special-body"), "cp", "-", srcSpecial); err != nil {
+		t.Fatalf("seed special key: %v", err)
+	}
+	if _, _, err := execS3Cmd(nil, "mv", srcSpecial, dstSpecial); err != nil {
+		t.Fatalf("mv special key failed: %v", err)
+	}
+	if _, _, err := execS3Cmd(nil, "stat", srcSpecial); err == nil {
+		t.Fatal("expected old special key to be removed after mv")
+	}
+	if out, _, err := execS3Cmd(nil, "cp", dstSpecial, "-"); err != nil || out != "special-body" {
+		t.Fatalf("renamed special key = (%q, %v), want special-body", out, err)
+	}
+
+	// 4. `snowy s3 rm --recursive` with /dev/null on stdin MUST NOT treat /dev/null as a TTY.
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	defer func() { _ = devNull.Close() }()
+
+	_, _, rmErr := execS3Cmd(devNull, "rm", "--recursive", "s3://boundary-bkt/moved")
+	if rmErr == nil || !strings.Contains(rmErr.Error(), "-y") {
+		t.Fatalf("rm --recursive </dev/null err = %v, want non-interactive error naming -y", rmErr)
+	}
 }

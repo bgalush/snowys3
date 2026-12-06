@@ -1,11 +1,9 @@
 package cli
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -385,7 +383,7 @@ func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := confirmS3RecursiveDelete(cmd, yes, uri); err != nil {
+			if err := ConfirmDestructive(cmd, yes, fmt.Sprintf("Delete all objects under %s?", uri.String())); err != nil {
 				return err
 			}
 			_, client, cleanup, err := rt.connect(cmd)
@@ -400,26 +398,6 @@ func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "Recursively delete all objects under prefix")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm recursive deletion without interactive prompt")
 	return cmd
-}
-
-func confirmS3RecursiveDelete(cmd *cobra.Command, yes bool, uri S3URI) error {
-	if yes {
-		return nil
-	}
-	if !isS3TerminalReader(cmd.InOrStdin()) {
-		return errors.New("recursive delete requires confirmation; pass -y/--yes in non-interactive mode")
-	}
-	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Delete all objects under %s? [y/N]: ", uri.String())
-	reader := bufio.NewReader(cmd.InOrStdin())
-	line, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return fmt.Errorf("read confirmation: %w", err)
-	}
-	answer := strings.ToLower(strings.TrimSpace(line))
-	if answer != "y" && answer != "yes" {
-		return errors.New("delete aborted")
-	}
-	return nil
 }
 
 func runS3RmRecursive(ctx context.Context, client *s3.Client, uri S3URI, out io.Writer) error {
@@ -575,22 +553,11 @@ func formatIECBytes(n int64) string {
 	return fmt.Sprintf("%.1f %s", val, units[idx])
 }
 
-func isS3TerminalReader(r io.Reader) bool {
-	f, ok := r.(*os.File)
-	if !ok {
-		return false
-	}
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return info.Mode()&os.ModeCharDevice != 0
-}
-
 func writeS3Structured(out io.Writer, format string, value any) error {
 	switch format {
 	case "json":
 		enc := json.NewEncoder(out)
+		enc.SetEscapeHTML(false)
 		enc.SetIndent("", "  ")
 		return enc.Encode(value)
 	case "yaml":
