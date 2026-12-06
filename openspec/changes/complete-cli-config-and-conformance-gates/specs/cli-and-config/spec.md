@@ -1,0 +1,86 @@
+# Spec Delta
+
+## MODIFIED Requirements
+
+### Requirement: Strict Host versus Client Command Boundary
+`snowy serve` and `snowy restore` SHALL be the sole commands that accept `--data-dir` (or split-volume `--db-dir`, `--cas-dir`, `--buckets-dir`, `--backup-dir` / `SNOWY_SERVER_*_DIR`) or access local SQLite and storage directories, and MUST NOT advertise `--addr`, `--token`, or `--profile`. Every other command SHALL act strictly as a remote HTTP/S3 client with no `--local` database bypass mode.
+
+#### Scenario: Client command runs without touching local server files
+- **WHEN** a user runs `snowy bucket list` or `snowy user list` in a directory containing server data
+- **THEN** the CLI communicates exclusively over HTTP with `SNOWY_ADDR` and never opens local SQLite files
+
+### Requirement: YAML-Free 1:1 Server Flag and Environment Configuration
+`snowy serve` SHALL NOT load a `server.yaml` file; every server flag `--<flag-name>` MUST map 1:1 to `SNOWY_SERVER_<FLAG_NAME>` (flag overrides env var, which overrides defaults), and secret-bearing server variables MUST also accept a `*_FILE` path variant for mounted secrets.
+
+#### Scenario: Secret loaded from mounted file via _FILE variable
+- **WHEN** `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE` or `SNOWY_SERVER_SECRET_KEY_FILE` points to a readable secret file and the CLI flag is omitted
+- **THEN** `snowy serve` reads and trims the secret from that file without requiring plaintext credentials in process env vars
+
+### Requirement: Distinct Client Profile and Environment Variables
+Remote client commands SHALL resolve target server and credentials in order: (1) CLI flags (`--addr`, `--token`, `--profile`, `--ca-cert`, `--insecure`), (2) client env vars (`SNOWY_ADDR`, `SNOWY_TOKEN`, `SNOWY_PROFILE`, `SNOWY_CA_CERT`, `SNOWY_INSECURE`, plus `SNOWY_*` or `AWS_*` `ACCESS_KEY_ID`/`SECRET_ACCESS_KEY`/`SESSION_TOKEN` for `snowy s3`), (3) active profile in `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`0700` dir, `0600` file, `ValidResourceSlug` profile names).
+
+#### Scenario: Server and client env vars coexist in one shell without collision
+- **WHEN** a shell exports both `SNOWY_SERVER_LISTEN=127.0.0.1:9000` and `SNOWY_ADDR=http://127.0.0.1:9000`
+- **THEN** `snowy serve` reads only `SNOWY_SERVER_*` and `snowy status` reads only `SNOWY_ADDR` / `SNOWY_TOKEN` / `SNOWY_PROFILE`
+
+### Requirement: Dedicated snowy s3 Data-Plane Command Group and Tab Completion
+The `snowy` CLI SHALL group S3 operations under `snowy s3`—`ls`, `cp` (local↔S3, `-` stream, S3→S3 `CopyObject`, `--recursive`), `mv` (`RenameObject`), `stat`, `rm` (`--recursive`), and `presign` (`--ttl`, `--method`)—using explicit `s3://<bucket>/<key>` URIs with no stateful active-bucket mode, dynamic tab completion (`1s` timeout, silent errors), and `snowy completion bash|zsh|fish`.
+
+#### Scenario: Uploading and presigning an object via snowy s3
+- **WHEN** an operator runs `snowy s3 cp ./guide.pdf s3://docs/guide.pdf` followed by `snowy s3 presign s3://docs/guide.pdf --ttl 15m`
+- **THEN** `snowy` streams `./guide.pdf` to `docs/guide.pdf` and prints a valid SigV4 presigned URL to stdout
+
+### Requirement: Deterministic Table Columns and Explicit Structured Output
+Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANSI stripped when `!isatty` or `NO_COLOR`), including when stdout is piped, switching to `json` or `yaml` only via `-o json|yaml` or `SNOWY_OUTPUT` (supported on `list`, `get`, and mutations). `list` tables MUST place primary identifier first (`NAME`/`ACCESS_KEY`), state/kind second, IEC bytes (omitted for non-byte resources) in the middle, and UTC `RFC3339` `CREATED` last.
+
+#### Scenario: Piped list stays grep-friendly while empty list keeps stdout clean
+- **WHEN** `snowy bucket list | grep backups` runs on a populated server and `snowy bucket list` runs on an empty server
+- **THEN** the piped output remains plain tab-aligned `table` lines (not auto-JSON), and an empty `table` list writes `No buckets found.` to stderr with empty stdout (`-o json` emits `[]` on stdout)
+
+### Requirement: Prompt versus Destructive Flag Separation
+`-y`/`--yes` SHALL answer stderr confirmation prompts (`user/bucket/key/token/backup/profile delete`, `bucket scan --prune`, `s3 rm --recursive`, `restore`; non-TTY without `-y` exits non-zero), whereas `--force` enables destructive overrides (`bucket delete --force`). `snowy s3` MUST format SDK errors as single sentences while disabling `~/.aws/*` and EC2 IMDS.
+
+#### Scenario: Non-TTY delete without -y fails immediately without hanging
+- **WHEN** a non-interactive script runs `snowy bucket delete logs` without `-y`
+- **THEN** `snowy` writes an error naming `-y` to stderr and exits non-zero without reading stdin
+
+#### Scenario: snowy s3 ignores local AWS credentials and IMDS
+- **WHEN** `~/.aws/credentials` exists with unrelated keys and `SNOWY_ACCESS_KEY_ID` is unset
+- **THEN** `snowy s3 ls` does not read `~/.aws/credentials` or query EC2 IMDS
+
+## ADDED Requirements
+
+### Requirement: Core Server Directory and Auth Configuration Catalog
+`snowy serve` MUST wire 1:1 `--<flag>` and `SNOWY_SERVER_<FLAG>` controls for `--listen` (`127.0.0.1:9000`), `--dev` (`false`), `--data-dir` (`./data`), `--db-dir` (`<data-dir>/db`), `--cas-dir` (`<data-dir>/cas`), `--buckets-dir` (`<data-dir>/buckets`), `--backup-dir` (`<data-dir>/backups`), `--default-bucket-type` (`cas`, or `memory` under `--dev`), `--worker-concurrency` (`4`), and `--watch` (unset).
+
+#### Scenario: Server honors SNOWY_SERVER_DEV and split-volume environment overrides
+- **WHEN** `SNOWY_SERVER_DEV=true` and `SNOWY_SERVER_DB_DIR=/nvme/db` are set without CLI flags
+- **THEN** `snowy serve` starts in dev mode while placing SQLite inside `/nvme/db`
+
+### Requirement: Auth Bootstrap and Secret Configuration Flags
+`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--secret-key` (`*_FILE`), `--bootstrap-admin-username` (unset), `--bootstrap-admin-password` (`*_FILE`, unset), and `--allow-member-bucket-create` (`true`).
+
+#### Scenario: Bootstrap admin password loaded via mounted secret file
+- **WHEN** `SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME=admin` and `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE` point to a secret file
+- **THEN** `snowy serve` seeds the initial admin using the trimmed secret file contents
+
+### Requirement: Storage Capacity and Maintenance Server Knobs
+`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--memory-max-bytes` (`512MiB`), `--disk-max-bytes` (`0`), `--disk-min-free-bytes` (`1GiB`), `--default-bucket-max-bytes` (`0`), `--default-bucket-max-objects` (`0`), `--multipart-ttl` (`168h`), `--scrubber-interval` (`24h`), `--scrubber-budget` (`100MiB/min`), `--backup-interval` (`24h`), and `--backup-retention` (`7`).
+
+#### Scenario: Storage floor and multipart TTL defaults apply when unconfigured
+- **WHEN** `snowy serve` starts without storage capacity or multipart TTL overrides
+- **THEN** the server enforces `512MiB` memory cap, `1GiB` free-space floor, `168h` multipart TTL, `24h` scrubber/backup intervals, and `7` backup retention
+
+### Requirement: Server HTTP, Proxy, Metrics, and TLS Knobs
+`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--s3-domain` (unset), `--public-url` (unset), `--allowed-hosts` (unset), `--trusted-proxies` (`127.0.0.1/8,::1/128`), `--metrics-public` (`false`), `--tls-cert` (unset), and `--tls-key` (unset).
+
+#### Scenario: Metrics public flag overrides default Bearer auth requirement
+- **WHEN** `SNOWY_SERVER_METRICS_PUBLIC=true` is set on `snowy serve`
+- **THEN** `/snowy/metrics` serves Prometheus metrics without requiring a Bearer token
+
+### Requirement: Offline Restore Flag Surface and Client Output Schemas
+`snowy restore <snapshot-file>` MUST accept `--data-dir`, `--db-dir`, `--cas-dir`, `--buckets-dir`, `--backup-dir` (1:1 with `SNOWY_SERVER_*_DIR`), and `-y`/`--yes`. `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`0700` dir, `0600` file) MUST store `active_profile` and `profiles.<slug>` (`addr`, `token`, `access_key_id`, `secret_access_key`, `session_token`, `ca_cert`, `insecure`). `-o json|yaml` MUST emit deterministic `snake_case` fields (`[]` when empty).
+
+#### Scenario: Profile creation writes restricted permissions and snake_case JSON
+- **WHEN** `snowy login` stores a profile and `snowy bucket list -o json` runs against an empty server
+- **THEN** `profiles.yaml` is created with `0600` permissions inside a `0700` directory and `snowy bucket list -o json` prints `[]` to stdout

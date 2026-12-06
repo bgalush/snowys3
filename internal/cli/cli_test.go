@@ -1,0 +1,289 @@
+package cli_test
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/bgalush/snowys3/internal/cli"
+)
+
+func TestParsers(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want int64
+	}{
+		{"0", 0},
+		{"1024", 1024},
+		{"512MiB", 512 << 20},
+		{"1GiB", 1 << 30},
+		{"2GB", 2_000_000_000},
+		{"64KiB", 64 << 10},
+	} {
+		got, err := cli.ParseByteSize(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("ParseByteSize(%q) = (%d, %v), want (%d, nil)", tc.in, got, err, tc.want)
+		}
+	}
+
+	for _, bad := range []string{"", "-1", "10XB", "abc", "9999999999PiB"} {
+		if _, err := cli.ParseByteSize(bad); err == nil {
+			t.Errorf("ParseByteSize(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	for _, tc := range []struct {
+		in   string
+		want time.Duration
+	}{
+		{"0", 0},
+		{"168h", 168 * time.Hour},
+		{"7d", 7 * 24 * time.Hour},
+		{"1d12h", 36 * time.Hour},
+		{"15m", 15 * time.Minute},
+	} {
+		got, err := cli.ParseDuration(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("ParseDuration(%q) = (%v, %v), want (%v, nil)", tc.in, got, err, tc.want)
+		}
+	}
+
+	for _, bad := range []string{"", "-5m", "d", "1d2d", "nope"} {
+		if _, err := cli.ParseDuration(bad); err == nil {
+			t.Errorf("ParseDuration(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	rate, err := cli.ParseByteRate("100MiB/min")
+	if err != nil || rate.Bytes != 100<<20 || rate.Per != time.Minute {
+		t.Fatalf("ParseByteRate(100MiB/min) = (%+v, %v)", rate, err)
+	}
+	rateZero, err := cli.ParseByteRate("0")
+	if err != nil || rateZero.Bytes != 0 || rateZero.Per != 0 {
+		t.Fatalf("ParseByteRate(0) = (%+v, %v)", rateZero, err)
+	}
+	if _, err := cli.ParseByteRate("100MiB"); err == nil {
+		t.Error("expected error for byte rate missing /unit")
+	}
+}
+
+func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
+	secretFile := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(secretFile, []byte("  super-secret-value-at-least-32-chars!! \n"), 0o600); err != nil {
+		t.Fatalf("write secret file: %v", err)
+	}
+	passFile := filepath.Join(t.TempDir(), "pass.txt")
+	if err := os.WriteFile(passFile, []byte("hunter2-secret\n"), 0o600); err != nil {
+		t.Fatalf("write pass file: %v", err)
+	}
+
+	// 1. Verify all documented defaults when no flags/env are set.
+	cfg, err := parseServeFlags(t, nil, map[string]string{})
+	if err != nil {
+		t.Fatalf("defaults ResolveServeConfig: %v", err)
+	}
+	if cfg.ListenAddr != "127.0.0.1:9000" ||
+		cfg.Dev ||
+		cfg.DataDir != "./data" ||
+		cfg.DefaultBucketType != "cas" ||
+		cfg.WorkerConcurrency != 4 ||
+		!cfg.AllowMemberBucketCreate ||
+		cfg.MemoryMaxBytes != 512<<20 ||
+		cfg.DiskMaxBytes != 0 ||
+		cfg.DiskMinFreeBytes != 1<<30 ||
+		cfg.DefaultBucketMaxBytes != 0 ||
+		cfg.DefaultBucketMaxObjects != 0 ||
+		cfg.MultipartTTL != 168*time.Hour ||
+		cfg.ScrubberInterval != 24*time.Hour ||
+		cfg.ScrubberBudget.Bytes != 100<<20 ||
+		cfg.ScrubberBudget.Per != time.Minute ||
+		cfg.BackupInterval != 24*time.Hour ||
+		cfg.BackupRetention != 7 ||
+		cfg.MetricsPublic ||
+		!slices.Equal(cfg.TrustedProxies, []string{"127.0.0.1/8", "::1/128"}) {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+
+	// 2. Verify SNOWY_SERVER_DEV=true switches default bucket type to memory and honors *_FILE & split dirs.
+	cfg, err = parseServeFlags(t, nil, map[string]string{
+		"SNOWY_SERVER_DEV":                           "true",
+		"SNOWY_SERVER_DB_DIR":                        "/nvme/db",
+		"SNOWY_SERVER_SECRET_KEY_FILE":               secretFile,
+		"SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME":      "admin",
+		"SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE": passFile,
+		"SNOWY_SERVER_MULTIPART_TTL":                 "7d",
+		"SNOWY_SERVER_METRICS_PUBLIC":                "true",
+	})
+	if err != nil {
+		t.Fatalf("env ResolveServeConfig: %v", err)
+	}
+	if !cfg.Dev || cfg.DefaultBucketType != "memory" || cfg.DBDir != "/nvme/db" {
+		t.Fatalf("unexpected dev/split env config: %+v", cfg)
+	}
+	if cfg.SecretKey != "super-secret-value-at-least-32-chars!!" {
+		t.Fatalf("SecretKey from _FILE = %q", cfg.SecretKey)
+	}
+	if cfg.BootstrapAdminPassword != "hunter2-secret" {
+		t.Fatalf("BootstrapAdminPassword from _FILE = %q", cfg.BootstrapAdminPassword)
+	}
+	if cfg.MultipartTTL != 7*24*time.Hour || !cfg.MetricsPublic {
+		t.Fatalf("unexpected ttl/metrics: %+v", cfg)
+	}
+
+	// 3. Verify strict precedence: flag > ENV > ENV_FILE > default, including explicit --dev with cas override,
+	// space-separated --watch, --allowed-hosts, and empty SNOWY_SERVER_TRUSTED_PROXIES="".
+	cfg, err = parseServeFlags(t, []string{
+		"--listen=:8080",
+		"--allow-member-bucket-create=false",
+		"--secret-key=flag-secret",
+		"--watch", "photos",
+		"--allowed-hosts=nas.local,192.168.1.50",
+	}, map[string]string{
+		"SNOWY_SERVER_LISTEN":                     "127.0.0.1:9999",
+		"SNOWY_SERVER_DEV":                        "true",
+		"SNOWY_SERVER_DEFAULT_BUCKET_TYPE":        "cas",
+		"SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE": "true",
+		"SNOWY_SERVER_SECRET_KEY":                 "env-secret",
+		"SNOWY_SERVER_SECRET_KEY_FILE":            "/nonexistent/ignored-because-flag-wins",
+		"SNOWY_SERVER_TRUSTED_PROXIES":            "",
+	})
+	if err != nil {
+		t.Fatalf("precedence ResolveServeConfig: %v", err)
+	}
+	if cfg.ListenAddr != ":8080" ||
+		cfg.AllowMemberBucketCreate ||
+		cfg.SecretKey != "flag-secret" ||
+		cfg.DefaultBucketType != "cas" ||
+		cfg.Watch != "photos" ||
+		!slices.Equal(cfg.AllowedHosts, []string{"nas.local", "192.168.1.50"}) ||
+		cfg.TrustedProxies == nil || len(cfg.TrustedProxies) != 0 {
+		t.Fatalf("precedence failed: %+v", cfg)
+	}
+	if len(cfg.UnimplementedOverrides) == 0 {
+		t.Fatal("expected UnimplementedOverrides to record explicitly configured Phase 1-3 options")
+	}
+
+	// Verify --watch * also works as a value and empty --trusted-proxies="" yields empty slice.
+	cfgWatchAll, err := parseServeFlags(t, []string{"--watch", "*", "--trusted-proxies="}, map[string]string{})
+	if err != nil {
+		t.Fatalf("watch all ResolveServeConfig: %v", err)
+	}
+	if cfgWatchAll.Watch != "*" || len(cfgWatchAll.TrustedProxies) != 0 {
+		t.Fatalf("unexpected watch-all / empty trusted-proxies config: %+v", cfgWatchAll)
+	}
+}
+
+func TestServeConfigValidationFailures(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{"invalid bucket type", []string{"--default-bucket-type=bogus"}, nil},
+		{"zero worker concurrency", []string{"--worker-concurrency=0"}, nil},
+		{"missing secret file", nil, map[string]string{"SNOWY_SERVER_SECRET_KEY_FILE": "/nonexistent/secret"}},
+		{"invalid memory size", []string{"--memory-max-bytes=0"}, nil},
+		{"invalid multipart ttl", []string{"--multipart-ttl=0"}, nil},
+		{"mismatched tls cert only", []string{"--tls-cert=/tmp/a.pem"}, nil},
+		{"mismatched bootstrap username only", []string{"--bootstrap-admin-username=admin"}, nil},
+		{"invalid bootstrap username slug", []string{"--bootstrap-admin-username=Admin_Bad", "--bootstrap-admin-password=secret"}, nil},
+		{"invalid trusted proxy", []string{"--trusted-proxies=not-a-cidr"}, nil},
+		{"invalid public url", []string{"--public-url=ftp://example.com"}, nil},
+		{"overlapping public url subdomain of s3 domain", []string{"--public-url=https://console.s3.example.test", "--s3-domain=s3.example.test"}, nil},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseServeFlags(t, tc.args, tc.env); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestHostCommandsDoNotAdvertiseClientFlags(t *testing.T) {
+	root := cli.NewRootCmd(strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+	for _, cmdName := range []string{"serve", "restore"} {
+		cmd := findSubcommand(t, root, cmdName)
+		for _, forbidden := range []string{"addr", "token", "profile"} {
+			if f := cmd.Flags().Lookup(forbidden); f != nil {
+				t.Errorf("host command %q must not advertise client flag --%s", cmdName, forbidden)
+			}
+			if f := cmd.InheritedFlags().Lookup(forbidden); f != nil {
+				t.Errorf("host command %q must not inherit client flag --%s", cmdName, forbidden)
+			}
+		}
+	}
+}
+
+func TestCompletionCommand(t *testing.T) {
+	for _, shell := range []string{"bash", "zsh", "fish"} {
+		var out, errOut bytes.Buffer
+		code := cli.Execute([]string{"completion", shell}, strings.NewReader(""), &out, &errOut)
+		if code != 0 {
+			t.Fatalf("completion %s exited %d (stderr=%q)", shell, code, errOut.String())
+		}
+		if out.Len() == 0 {
+			t.Fatalf("completion %s produced empty output", shell)
+		}
+	}
+
+	var out, errOut bytes.Buffer
+	if code := cli.Execute([]string{"completion", "powershell"}, strings.NewReader(""), &out, &errOut); code == 0 {
+		t.Fatal("expected non-zero exit code for unsupported shell")
+	}
+}
+
+func TestServeRejectsExplicitUnimplementedOverrides(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := cli.Execute([]string{"serve", "--watch", "photos"}, strings.NewReader(""), &out, &errOut); code == 0 {
+		t.Fatal("expected non-zero exit code for unimplemented --watch override")
+	}
+	if !strings.Contains(errOut.String(), "--watch") || !strings.Contains(errOut.String(), "not implemented yet") {
+		t.Fatalf("unexpected stderr for --watch: %q", errOut.String())
+	}
+
+	t.Setenv("SNOWY_SERVER_METRICS_PUBLIC", "true")
+	out.Reset()
+	errOut.Reset()
+	if code := cli.Execute([]string{"serve"}, strings.NewReader(""), &out, &errOut); code == 0 {
+		t.Fatal("expected non-zero exit code for unimplemented SNOWY_SERVER_METRICS_PUBLIC override")
+	}
+	if !strings.Contains(errOut.String(), "--metrics-public") {
+		t.Fatalf("unexpected stderr for SNOWY_SERVER_METRICS_PUBLIC: %q", errOut.String())
+	}
+}
+
+func parseServeFlags(t *testing.T, args []string, env map[string]string) (cli.ServeConfig, error) {
+	t.Helper()
+
+	root := cli.NewRootCmd(strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+	serveCmd := findSubcommand(t, root, "serve")
+	if err := serveCmd.Flags().Parse(args); err != nil {
+		return cli.ServeConfig{}, err
+	}
+
+	lookup := func(key string) (string, bool) {
+		v, ok := env[key]
+		return v, ok
+	}
+
+	return cli.ResolveServeConfigFromFlags(serveCmd.Flags(), lookup)
+}
+
+func findSubcommand(t *testing.T, root *cobra.Command, name string) *cobra.Command {
+	t.Helper()
+	for _, c := range root.Commands() {
+		if c.Name() == name {
+			return c
+		}
+	}
+	t.Fatalf("subcommand %q not found", name)
+	return nil
+}

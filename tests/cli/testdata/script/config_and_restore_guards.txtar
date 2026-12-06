@@ -1,0 +1,34 @@
+# Verify fail-fast server config validation and restore non-TTY confirmation guards.
+
+env SNOWY_SERVER_SECRET_KEY_FILE=$WORK/missing-secret.txt
+! exec snowy serve
+stderr 'SNOWY_SERVER_SECRET_KEY_FILE'
+
+env SNOWY_SERVER_SECRET_KEY_FILE=
+! exec snowy serve --tls-cert=$WORK/cert.pem
+stderr '--tls-cert and --tls-key'
+
+! exec snowy serve --public-url=https://console.s3.example.test --s3-domain=s3.example.test
+stderr 'subdomain of s3-domain'
+
+# Space-separated --watch parses cleanly and fails fast because watch is not implemented yet.
+! exec snowy serve --watch photos
+stderr '--watch'
+stderr 'not implemented yet'
+
+# Unimplemented env overrides fail fast instead of being silently ignored.
+env SNOWY_SERVER_DISK_MAX_BYTES=1GiB
+! exec snowy serve
+stderr '--disk-max-bytes'
+env SNOWY_SERVER_DISK_MAX_BYTES=
+
+# Non-TTY restore without -y fails immediately naming -y without hanging on stdin.
+! exec snowy restore snap.sqlite --data-dir=$WORK/data
+stderr '-y'
+
+# Missing snapshot file fails cleanly.
+! exec snowy restore missing.sqlite --data-dir=$WORK/data -y
+stderr 'missing.sqlite'
+
+-- snap.sqlite --
+placeholder
