@@ -230,14 +230,12 @@ func malformedXMLError(msg string) *APIError {
 
 // MarshalXML marshals v into a canonical UTF-8 XML payload prefixed with xml.Header.
 func MarshalXML(v any) ([]byte, error) {
-	payload, err := xml.Marshal(v)
-	if err != nil {
+	var buf bytes.Buffer
+	buf.WriteString(xml.Header)
+	if err := xml.NewEncoder(&buf).Encode(v); err != nil {
 		return nil, fmt.Errorf("marshal s3 xml: %w", err)
 	}
-	out := make([]byte, 0, len(xml.Header)+len(payload))
-	out = append(out, xml.Header...)
-	out = append(out, payload...)
-	return out, nil
+	return buf.Bytes(), nil
 }
 
 // WriteXML marshals v and writes it with Content-Type: application/xml (skipping body on HEAD).

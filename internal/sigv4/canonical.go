@@ -195,6 +195,7 @@ func (v *VerifiedRequest) WrapBody(body io.Reader) (io.ReadCloser, func() (stora
 			clear(v.signingKey)
 			v.signingKey = nil
 		}
+		defer clear(keyCopy)
 		cr, err := NewChunkReader(body, ChunkedConfig{
 			Mode:                 v.PayloadMode,
 			AmzDate:              v.AmzDateRaw,
@@ -205,7 +206,6 @@ func (v *VerifiedRequest) WrapBody(body io.Reader) (io.ReadCloser, func() (stora
 			DecodedContentLength: v.DecodedContentLength,
 		})
 		if err != nil {
-			clear(keyCopy)
 			return nil, nil, err
 		}
 		return cr, cr.ResolveTrailer, nil

@@ -293,12 +293,31 @@ func parsePayloadMode(raw string) (PayloadMode, error) {
 	}
 }
 
+func hasAWSChunkedContentEncoding(h http.Header) bool {
+	for _, hdr := range h.Values("Content-Encoding") {
+		for tok := range strings.SplitSeq(hdr, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "aws-chunked") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func parseStreamingHeaders(r *http.Request, mode PayloadMode) (int64, []string, storage.ChecksumAlgorithm, error) {
+	hasChunked := hasAWSChunkedContentEncoding(r.Header)
+
 	switch mode {
 	case PayloadUnsigned, PayloadHexSHA256:
+		if hasChunked {
+			return -1, nil, storage.ChecksumNone, fmt.Errorf("%w: Content-Encoding aws-chunked requires a streaming payload mode", ErrInvalidArgument)
+		}
 		return -1, nil, storage.ChecksumNone, nil
 
 	case PayloadStreamingSigned:
+		if !hasChunked {
+			return -1, nil, storage.ChecksumNone, fmt.Errorf("%w: streaming payload mode requires Content-Encoding: aws-chunked", ErrInvalidArgument)
+		}
 		decodedLen, err := ParseDecodedContentLength(r)
 		if err != nil {
 			return -1, nil, storage.ChecksumNone, err
@@ -309,6 +328,9 @@ func parseStreamingHeaders(r *http.Request, mode PayloadMode) (int64, []string, 
 		return decodedLen, nil, storage.ChecksumNone, nil
 
 	case PayloadStreamingSignedTrailer, PayloadStreamingUnsignedTrailer:
+		if !hasChunked {
+			return -1, nil, storage.ChecksumNone, fmt.Errorf("%w: streaming payload mode requires Content-Encoding: aws-chunked", ErrInvalidArgument)
+		}
 		decodedLen, err := ParseDecodedContentLength(r)
 		if err != nil {
 			return -1, nil, storage.ChecksumNone, err

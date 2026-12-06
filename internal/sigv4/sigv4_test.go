@@ -810,11 +810,12 @@ func TestAWSChunkedSignedAndUnsignedTrailersAndValidatorIntegration(t *testing.T
 
 	t.Run("unsigned-trailer valid and corrupted checksum", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPut, "http://s3.local/bucket/unsigned.bin", nil)
+		req.Header.Set("Content-Encoding", "aws-chunked")
 		req.Header.Set("X-Amz-Decoded-Content-Length", fmt.Sprintf("%d", len(payload)))
 		req.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc32c")
 		signTestRequest(t, req, cred.Model.AccessKeyID, "chunked-secret-key-0123456789", awsTestRegion,
 			now, StreamingUnsignedPayloadTrailer,
-			[]string{"host", "x-amz-content-sha256", "x-amz-date", "x-amz-decoded-content-length", "x-amz-trailer"})
+			[]string{"content-encoding", "host", "x-amz-content-sha256", "x-amz-date", "x-amz-decoded-content-length", "x-amz-trailer"})
 
 		vr, err := VerifyHeader(context.Background(), req, resolver, VerifyOptions{Now: now})
 		if err != nil {
@@ -1481,6 +1482,123 @@ func TestPostPolicyVerificationAndSecurity(t *testing.T) {
 				t.Fatalf("parsePostPolicyJSON(%s) = %v, want ErrInvalidPolicyDocument", raw, err)
 			}
 		}
+	})
+
+	t.Run("trailing multipart parts after file rejected", func(t *testing.T) {
+		policy := map[string]any{
+			"expiration": now.Add(time.Hour).Format(time.RFC3339),
+			"conditions": []any{
+				map[string]string{"bucket": "uploads"},
+				map[string]string{"key": "obj.bin"},
+				map[string]string{"x-amz-algorithm": Algorithm},
+				map[string]string{"x-amz-credential": credStr},
+				map[string]string{"x-amz-date": amzDate},
+				map[string]string{"x-amz-security-token": sessTok},
+				[]any{"content-length-range", 1, 4},
+			},
+		}
+		policyB64, sig := signPostPolicy(t, policy, scope, "post-secret-key-0123456789")
+		baseParts := func(fileBody []byte, extra multipartPartSpec) []multipartPartSpec {
+			return []multipartPartSpec{
+				{name: "key", body: []byte("obj.bin")},
+				{name: "X-Amz-Algorithm", body: []byte(Algorithm)},
+				{name: "X-Amz-Credential", body: []byte(credStr)},
+				{name: "X-Amz-Date", body: []byte(amzDate)},
+				{name: "X-Amz-Security-Token", body: []byte(sessTok)},
+				{name: "policy", body: []byte(policyB64)},
+				{name: "X-Amz-Signature", body: []byte(sig)},
+				{name: "file", filename: "obj.bin", body: fileBody},
+				extra,
+			}
+		}
+
+		for _, tc := range []struct {
+			name     string
+			fileBody []byte
+			extra    multipartPartSpec
+		}{
+			{"trailing field below max", []byte("abc"), multipartPartSpec{name: "acl", body: []byte("public-read")}},
+			{"trailing second file", []byte("abc"), multipartPartSpec{name: "file", filename: "other.bin", body: []byte("x")}},
+			{"trailing field at exact max limit", []byte("abcd"), multipartPartSpec{name: "key", body: []byte("override.bin")}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := buildMultipartRequest(t, baseParts(tc.fileBody, tc.extra))
+				up, err := ParseAndVerifyPostStream(context.Background(), req, "uploads", resolver, PostPolicyOptions{Now: now, RemainingQuota: -1})
+				if err != nil {
+					t.Fatalf("ParseAndVerifyPostStream: %v", err)
+				}
+				defer func() { _ = up.File.Close() }()
+				if _, err := io.ReadAll(up.File); !errors.Is(err, ErrInvalidPolicyDocument) {
+					t.Fatalf("io.ReadAll(up.File) = %v, want ErrInvalidPolicyDocument", err)
+				}
+			})
+		}
+	})
+}
+
+func TestVerifyHeaderAWSChunkedContentEncodingValidation(t *testing.T) {
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	const secret = "chunked-enc-secret-0123456789"
+	cred := newTestCredential(t, "AKIAENCTEST", secret, nil, false)
+	resolver := staticResolver(cred)
+
+	// Streaming modes without Content-Encoding: aws-chunked must be rejected.
+	for _, tc := range []struct {
+		name    string
+		payload string
+		trailer string
+	}{
+		{"signed missing aws-chunked", StreamingPayload, ""},
+		{"signed-trailer missing aws-chunked", StreamingPayloadTrailer, "x-amz-checksum-crc32c"},
+		{"unsigned-trailer missing aws-chunked", StreamingUnsignedPayloadTrailer, "x-amz-checksum-crc32c"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "http://s3.local/bucket/obj.bin", nil)
+			req.Header.Set("X-Amz-Decoded-Content-Length", "5")
+			headers := []string{"host", "x-amz-content-sha256", "x-amz-date", "x-amz-decoded-content-length"}
+			if tc.trailer != "" {
+				req.Header.Set("X-Amz-Trailer", tc.trailer)
+				headers = append(headers, "x-amz-trailer")
+			}
+			signTestRequest(t, req, cred.Model.AccessKeyID, secret, awsTestRegion, now, tc.payload, headers)
+			if _, err := VerifyHeader(context.Background(), req, resolver, VerifyOptions{Now: now}); !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("VerifyHeader(%s) = %v, want ErrInvalidArgument", tc.name, err)
+			}
+		})
+	}
+
+	// Non-streaming modes carrying Content-Encoding: aws-chunked must be rejected.
+	emptySHA := sha256Hex(nil)
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{"unsigned with aws-chunked", UnsignedPayload},
+		{"hex sha256 with aws-chunked", emptySHA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "http://s3.local/bucket/obj.bin", nil)
+			req.Header.Set("Content-Encoding", "aws-chunked")
+			signTestRequest(t, req, cred.Model.AccessKeyID, secret, awsTestRegion, now, tc.payload,
+				[]string{"content-encoding", "host", "x-amz-content-sha256", "x-amz-date"})
+			if _, err := VerifyHeader(context.Background(), req, resolver, VerifyOptions{Now: now}); !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("VerifyHeader(%s) = %v, want ErrInvalidArgument", tc.name, err)
+			}
+		})
+	}
+
+	// Combined Content-Encoding ("aws-chunked, gzip") must be accepted for streaming mode.
+	t.Run("combined aws-chunked and gzip accepted", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "http://s3.local/bucket/obj.gz", nil)
+		req.Header.Set("Content-Encoding", "aws-chunked, gzip")
+		req.Header.Set("X-Amz-Decoded-Content-Length", "5")
+		signTestRequest(t, req, cred.Model.AccessKeyID, secret, awsTestRegion, now, StreamingPayload,
+			[]string{"content-encoding", "host", "x-amz-content-sha256", "x-amz-date", "x-amz-decoded-content-length"})
+		vr, err := VerifyHeader(context.Background(), req, resolver, VerifyOptions{Now: now})
+		if err != nil {
+			t.Fatalf("VerifyHeader(aws-chunked, gzip) = %v, want nil", err)
+		}
+		vr.Close()
 	})
 }
 

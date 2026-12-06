@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/xml"
@@ -303,21 +304,19 @@ func WriteError(w http.ResponseWriter, r *http.Request, apiErr *APIError, reques
 		return
 	}
 
-	payload, err := xml.Marshal(ErrorResponse{
+	var buf bytes.Buffer
+	buf.WriteString(xml.Header)
+	if err := xml.NewEncoder(&buf).Encode(ErrorResponse{
 		Code:      normalized.Code,
 		Message:   normalized.Message,
 		Resource:  normalized.Resource,
 		RequestID: reqID,
-	})
-	if err != nil {
+	}); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
-	body := make([]byte, 0, len(xml.Header)+len(payload))
-	body = append(body, xml.Header...)
-	body = append(body, payload...)
-
+	body := buf.Bytes()
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(normalized.Status)
 	_, _ = w.Write(body)

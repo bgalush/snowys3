@@ -182,7 +182,7 @@ func ParseAndVerifyPostStream(
 		return nil, err
 	}
 
-	fileReader := newPostFileReader(filePart, policy, opts.RemainingQuota)
+	fileReader := newPostFileReader(filePart, mr, policy, opts.RemainingQuota)
 	maxLen := int64(-1)
 	if policy.hasLengthRange {
 		maxLen = policy.maxContentBytes
@@ -677,6 +677,7 @@ func extractPostUserMetadata(fields map[string]string) map[string]string {
 
 type postFileReader struct {
 	src         io.Reader
+	mr          *multipart.Reader
 	minLimit    int64
 	hasMaxLimit bool
 	maxLimit    int64
@@ -688,9 +689,10 @@ type postFileReader struct {
 	err    error
 }
 
-func newPostFileReader(src io.Reader, policy parsedPostPolicy, remainingQuota int64) *postFileReader {
+func newPostFileReader(src io.Reader, mr *multipart.Reader, policy parsedPostPolicy, remainingQuota int64) *postFileReader {
 	r := &postFileReader{
 		src:      src,
+		mr:       mr,
 		minLimit: policy.minContentBytes,
 	}
 
@@ -745,18 +747,34 @@ func (r *postFileReader) Read(p []byte) (int, error) {
 	n, err := r.src.Read(buf)
 	r.read += int64(n)
 	if errors.Is(err, io.EOF) {
-		r.eof = true
-		if r.read < r.minLimit {
-			r.err = fmt.Errorf("%w: uploaded file size %d is below policy minimum %d", ErrEntityTooSmall, r.read, r.minLimit)
-			return n, r.err
-		}
-		return n, io.EOF
+		return n, r.finishEOF()
 	}
 	if err != nil {
 		r.err = err
 		return n, err
 	}
 	return n, nil
+}
+
+func (r *postFileReader) finishEOF() error {
+	r.eof = true
+	if r.read < r.minLimit {
+		r.err = fmt.Errorf("%w: uploaded file size %d is below policy minimum %d", ErrEntityTooSmall, r.read, r.minLimit)
+		return r.err
+	}
+	if r.mr != nil {
+		nextPart, nextErr := r.mr.NextPart()
+		if nextPart != nil {
+			_ = nextPart.Close()
+			r.err = fmt.Errorf("%w: trailing multipart parts after file are not permitted", ErrInvalidPolicyDocument)
+			return r.err
+		}
+		if !errors.Is(nextErr, io.EOF) {
+			r.err = fmt.Errorf("%w: malformed trailing multipart stream", ErrInvalidPolicyDocument)
+			return r.err
+		}
+	}
+	return io.EOF
 }
 
 func (r *postFileReader) probeAtLimit() error {
@@ -768,12 +786,7 @@ func (r *postFileReader) probeAtLimit() error {
 			return r.err
 		}
 		if errors.Is(err, io.EOF) {
-			r.eof = true
-			if r.read < r.minLimit {
-				r.err = fmt.Errorf("%w: uploaded file size %d is below policy minimum %d", ErrEntityTooSmall, r.read, r.minLimit)
-				return r.err
-			}
-			return io.EOF
+			return r.finishEOF()
 		}
 		if err != nil {
 			r.err = err
