@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.0.4](https://github.com/bgalush/snowys3/compare/v0.0.3...v0.0.4) (2026-12-06)
+
+
+### Features
+
+* **auth:** implement principals, RBAC, bootstrap, login, tokens, and S3 credentials ([#10](https://github.com/bgalush/snowys3/issues/10)) ([ed547f1](https://github.com/bgalush/snowys3/commit/ed547f127699c7970bea541bf864e6f0f5d4d4bcf7864d9077dd39619a2fc7b1))
+* **control-plane:** implement buckets, grants, Prometheus metrics, status, and OpenAPI 3.1 parity ([#12](https://github.com/bgalush/snowys3/issues/12)) ([e771974](https://github.com/bgalush/snowys3/commit/e7719741285058744779d8f0d0715904e64189ff16ce8ba4dee599752a900eb6))
+
 ## [0.0.3](https://github.com/bgalush/snowys3/compare/v0.0.2...v0.0.3) (2026-12-06)
 
 
