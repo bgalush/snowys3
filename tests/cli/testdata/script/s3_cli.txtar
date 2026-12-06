@@ -7,6 +7,8 @@
 # - presign (GET/PUT)
 # - rm (single, --recursive non-TTY -y guard, --recursive -y)
 
+[!exec:sh] skip 'requires POSIX sh for background server readiness wait'
+
 # 1. Plant fake $HOME/.aws/credentials and verify `snowy s3` ignores it when credentials are unset.
 mkdir $HOME/.aws
 cp fake_aws_creds $HOME/.aws/credentials

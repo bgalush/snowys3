@@ -22,12 +22,13 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/aws/smithy-go/logging"
 	"github.com/spf13/pflag"
+	"gopkg.in/yaml.v3"
 )
 
 const (
 	defaultS3Region = "us-east-1"
 
-	errMissingS3Credentials = "missing S3 credentials; run `snowy key create --save` or set SNOWY_ACCESS_KEY_ID and SNOWY_SECRET_ACCESS_KEY"
+	errMissingS3Credentials = "missing S3 credentials; run `snowy key create --save` or set SNOWY_ACCESS_KEY_ID and SNOWY_SECRET_ACCESS_KEY" //nolint:gosec // G101: user help text naming env vars, not credentials
 )
 
 // S3ClientConfig holds resolved connection, TLS, and credential settings for `snowy s3`.
@@ -41,12 +42,10 @@ type S3ClientConfig struct {
 }
 
 // s3ProfileLoader resolves S3 connection and credential settings from a named (or active) profile.
-// Integration wires this to profiles.go; leaving it nil keeps `s3_client.go` decoupled.
-var s3ProfileLoader func(profileName string, lookup func(string) (string, bool)) (S3ClientConfig, error)
+var s3ProfileLoader = loadProfileForS3
 
 // s3YAMLMarshaler marshals structured output to YAML for `snowy s3 ... -o yaml`.
-// Integration wires this to gopkg.in/yaml.v3; a built-in fallback is used when nil.
-var s3YAMLMarshaler func(v any) ([]byte, error)
+var s3YAMLMarshaler = yaml.Marshal
 
 type s3FlagValues struct {
 	addr     string
@@ -319,21 +318,25 @@ type s3XMLErrorBody struct {
 }
 
 func formatRawS3HTTPError(status int, body []byte) error {
+	return errors.New(formatRawS3HTTPErrorMessage(status, body))
+}
+
+func formatRawS3HTTPErrorMessage(status int, body []byte) string {
 	var xmlErr s3XMLErrorBody
 	if len(body) > 0 && xml.Unmarshal(body, &xmlErr) == nil {
 		code := collapseWhitespace(xmlErr.Code)
 		msg := collapseWhitespace(xmlErr.Message)
 		if code != "" && msg != "" {
-			return fmt.Errorf("S3 error (%s): %s", code, ensureSentence(msg))
+			return fmt.Sprintf("S3 error (%s): %s", code, ensureSentence(msg))
 		}
 		if code != "" {
-			return fmt.Errorf("S3 error (%s).", code)
+			return fmt.Sprintf("S3 error (%s).", code)
 		}
 	}
 	if text := http.StatusText(status); text != "" {
-		return fmt.Errorf("S3 request failed with HTTP %d %s.", status, text)
+		return fmt.Sprintf("S3 request failed with HTTP %d %s.", status, text)
 	}
-	return fmt.Errorf("S3 request failed with HTTP %d.", status)
+	return fmt.Sprintf("S3 request failed with HTTP %d.", status)
 }
 
 func collapseWhitespace(s string) string {

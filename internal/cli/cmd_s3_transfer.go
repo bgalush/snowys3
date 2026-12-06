@@ -169,6 +169,12 @@ func (tc *s3TransferContext) transferLocalDirToS3(srcDir string, dstURI S3URI) e
 		return fmt.Errorf("%s is not a directory", srcDir)
 	}
 
+	srcRoot, err := os.OpenRoot(cleanRoot)
+	if err != nil {
+		return fmt.Errorf("open source directory %s: %w", srcDir, err)
+	}
+	defer func() { _ = srcRoot.Close() }()
+
 	prefix := dstURI.Key
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
 		prefix += "/"
@@ -189,16 +195,25 @@ func (tc *s3TransferContext) transferLocalDirToS3(srcDir string, dstURI S3URI) e
 			Bucket: dstURI.Bucket,
 			Key:    prefix + filepath.ToSlash(rel),
 		}
-		if err := tc.uploadLocalFile(p, target); err != nil {
+		if err := tc.uploadLocalRootFile(srcRoot, rel, p, target); err != nil {
 			return err
 		}
 		if tc.deleteSrc {
-			if err := os.Remove(p); err != nil {
+			if err := srcRoot.Remove(rel); err != nil {
 				return fmt.Errorf("remove local source %s after upload: %w", p, err)
 			}
 		}
 		return nil
 	})
+}
+
+func (tc *s3TransferContext) uploadLocalRootFile(root *os.Root, relPath, displayPath string, dst S3URI) error {
+	f, err := root.Open(relPath)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", displayPath, err)
+	}
+	defer func() { _ = f.Close() }()
+	return tc.uploadOpenedFile(f, displayPath, dst)
 }
 
 func (tc *s3TransferContext) uploadLocalFile(localPath string, dst S3URI) error {
@@ -207,10 +222,13 @@ func (tc *s3TransferContext) uploadLocalFile(localPath string, dst S3URI) error 
 		return fmt.Errorf("open %s: %w", localPath, err)
 	}
 	defer func() { _ = f.Close() }()
+	return tc.uploadOpenedFile(f, localPath, dst)
+}
 
+func (tc *s3TransferContext) uploadOpenedFile(f *os.File, displayPath string, dst S3URI) error {
 	info, err := f.Stat()
 	if err != nil {
-		return fmt.Errorf("stat %s: %w", localPath, err)
+		return fmt.Errorf("stat %s: %w", displayPath, err)
 	}
 	size := info.Size()
 

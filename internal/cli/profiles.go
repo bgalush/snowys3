@@ -121,7 +121,7 @@ func SaveProfiles(lookup envLookup, pf ProfilesFile) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create config directory %s: %w", dir, err)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // G302: directory requires 0700 owner-only permissions per spec
 		return fmt.Errorf("chmod config directory %s: %w", dir, err)
 	}
 
@@ -276,6 +276,43 @@ func ResolveProfileForS3(flags *pflag.FlagSet, lookupEnv func(string) (string, b
 	sessionToken = pickEnvPair(lookupEnv, "SNOWY_SESSION_TOKEN", "AWS_SESSION_TOKEN", prof.SessionToken)
 
 	return addr, accessKeyID, secretAccessKey, sessionToken, caCert, insecure, nil
+}
+
+// loadProfileForS3 loads the explicit or active profile from profiles.yaml into S3ClientConfig.
+func loadProfileForS3(profileName string, lookup func(string) (string, bool)) (S3ClientConfig, error) {
+	pf, err := LoadProfiles(lookup)
+	if err != nil {
+		return S3ClientConfig{}, err
+	}
+
+	name := strings.TrimSpace(profileName)
+	explicit := name != ""
+	if name == "" {
+		name = pf.ActiveProfile
+	}
+	if name == "" {
+		return S3ClientConfig{}, nil
+	}
+	if !naming.ValidResourceSlug(name) {
+		return S3ClientConfig{}, fmt.Errorf("invalid profile name %q", name)
+	}
+
+	prof, ok := pf.Profiles[name]
+	if !ok {
+		if explicit {
+			return S3ClientConfig{}, fmt.Errorf("profile %q not found", name)
+		}
+		return S3ClientConfig{}, nil
+	}
+
+	return S3ClientConfig{
+		Addr:            prof.Addr,
+		AccessKeyID:     prof.AccessKeyID,
+		SecretAccessKey: prof.SecretAccessKey,
+		SessionToken:    prof.SessionToken,
+		CACert:          prof.CACert,
+		Insecure:        prof.Insecure,
+	}, nil
 }
 
 func pickFlagOrEnv(fs *pflag.FlagSet, lookup envLookup, flagName, envName, flagVal string) (string, bool) {

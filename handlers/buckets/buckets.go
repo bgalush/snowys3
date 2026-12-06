@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/validation"
@@ -192,11 +194,38 @@ func Update(r *web.Request) *web.Response {
 	return web.JSON(bucket)
 }
 
-// Destroy handles DELETE /snowy/api/v1/buckets/{bucket}.
+// Destroy handles DELETE /snowy/api/v1/buckets/{bucket} (with optional ?force=true).
 func Destroy(r *web.Request) *web.Response {
-	if err := actions.DeleteBucket(r, r.PathValue("bucket")); err != nil {
+	force, err := parseDestroyForceParam(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	if err := actions.DeleteBucketWithOptions(r, r.PathValue("bucket"), actions.DeleteBucketOptions{
+		Force: force,
+	}); err != nil {
 		return web.Fail(err)
 	}
 
 	return web.NoContent()
+}
+
+func parseDestroyForceParam(r *web.Request) (bool, error) {
+	if !r.URL.Query().Has("force") {
+		return false, nil
+	}
+	raw := strings.TrimSpace(r.URL.Query().Get("force"))
+	if raw == "" {
+		return false, nil
+	}
+	parsed, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, &web.InputError{
+			Fields: validation.Errors{{
+				Field:    "force",
+				Messages: []string{"The force query parameter must be true or false."},
+			}},
+		}
+	}
+	return parsed, nil
 }

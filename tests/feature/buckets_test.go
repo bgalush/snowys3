@@ -518,3 +518,99 @@ func TestBucketsMemoryRAMSyncAndNonEmptyDelete(t *testing.T) {
 	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/ram-cache").AssertNoContent()
 	client.ActingAs(&alice).GetJSON("/snowy/api/v1/buckets/ram-cache").AssertNotFound()
 }
+
+func TestBucketsForceDeleteAcrossBackendsAndRBAC(t *testing.T) {
+	client := newBucketsTestClient(t)
+
+	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "force-admin" })
+	auditor := client.Create(factories.Auditor, func(u *models.User) { u.Username = "force-auditor" })
+	alice := client.Create(factories.User, func(u *models.User) { u.Username = "force-alice" })
+	bob := client.Create(factories.User, func(u *models.User) { u.Username = "force-bob" })
+	collab := client.Create(factories.User, func(u *models.User) { u.Username = "force-collab" })
+
+	store := services.From(client.Context()).Store
+
+	seedBucket := func(name, storageType string) {
+		t.Helper()
+		client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets", map[string]any{
+			"name":         name,
+			"storage_type": storageType,
+		}).AssertCreated()
+
+		for _, item := range []struct {
+			key  string
+			body string
+		}{
+			{"alpha.txt", "alpha-payload"},
+			{"nested/beta.txt", "beta-payload-data"},
+		} {
+			if _, err := store.PutObject(client.Context(), storage.PutObjectInput{
+				Bucket:        name,
+				Key:           item.key,
+				ContentLength: int64(len(item.body)),
+				Body:          bytes.NewReader([]byte(item.body)),
+			}); err != nil {
+				t.Fatalf("PutObject(%s/%s): %v", name, item.key, err)
+			}
+		}
+
+		up, err := store.CreateMultipartUpload(client.Context(), storage.CreateMultipartUploadInput{
+			Bucket: name,
+			Key:    "inflight.bin",
+		})
+		if err != nil {
+			t.Fatalf("CreateMultipartUpload(%s): %v", name, err)
+		}
+		if _, err := store.UploadPart(client.Context(), storage.UploadPartInput{
+			Bucket:        name,
+			Key:           "inflight.bin",
+			UploadID:      up.UploadID,
+			PartNumber:    1,
+			ContentLength: 6,
+			Body:          bytes.NewReader([]byte("part01")),
+		}); err != nil {
+			t.Fatalf("UploadPart(%s): %v", name, err)
+		}
+	}
+
+	seedBucket("force-cas", "cas")
+	seedBucket("force-ft", "filetree")
+	seedBucket("force-mem", "memory")
+
+	// Grant collaborator manage permission on force-cas; collaborator must STILL be forbidden from deleting.
+	client.ActingAs(&alice).PutJSON("/snowy/api/v1/buckets/force-cas/grants/"+collab.Username, map[string]any{
+		"permissions": []string{"read", "write", "delete", "list", "manage"},
+	}).AssertOK()
+
+	// Without force (or with force=false), non-empty bucket still returns 409 Conflict.
+	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/force-cas").AssertConflict()
+	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/force-cas?force=false").AssertConflict()
+
+	// Invalid force query parameter returns 422 Unprocessable Entity.
+	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/force-cas?force=notabool").
+		AssertUnprocessable().
+		AssertInvalid("force")
+
+	// RBAC: auditor, non-owner member, and manage-grant collaborator receive 403 and do NOT delete objects.
+	for _, actor := range []*models.User{&auditor, &bob, &collab} {
+		client.ActingAs(actor).DeleteJSON("/snowy/api/v1/buckets/force-cas?force=true").AssertForbidden()
+	}
+	if _, err := store.HeadObject(client.Context(), storage.HeadObjectInput{Bucket: "force-cas", Key: "alpha.txt"}); err != nil {
+		t.Fatalf("unauthorized force delete must not delete objects: %v", err)
+	}
+
+	// Owner force-deletes non-empty CAS bucket -> 204, objects + multiparts + grants + blobs cleaned.
+	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/force-cas?force=true").AssertNoContent()
+	client.AssertDatabaseMissing("buckets", db.Values{"name": "force-cas"})
+	client.AssertDatabaseCount("bucket_grants", 0)
+
+	// Admin force-deletes non-empty filetree bucket -> 204, nested files + staging + bucket removed.
+	client.ActingAs(&admin).DeleteJSON("/snowy/api/v1/buckets/force-ft?force=true").AssertNoContent()
+	client.AssertDatabaseMissing("buckets", db.Values{"name": "force-ft"})
+
+	// Owner force-deletes non-empty memory bucket -> 204, RAM objects + multiparts + bucket evicted.
+	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/force-mem?force=true").AssertNoContent()
+	client.AssertDatabaseMissing("buckets", db.Values{"name": "force-mem"})
+	client.AssertDatabaseCount("objects", 0)
+	client.AssertDatabaseCount("multipart_uploads", 0)
+}

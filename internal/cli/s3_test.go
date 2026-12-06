@@ -188,6 +188,9 @@ func (e *s3TestEnv) createBucket(name string) {
 
 func (e *s3TestEnv) setS3Env(t *testing.T) {
 	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("SNOWY_ADDR", e.baseURL)
 	t.Setenv("SNOWY_ACCESS_KEY_ID", e.accessKey)
 	t.Setenv("SNOWY_SECRET_ACCESS_KEY", e.secretKey)
@@ -331,6 +334,8 @@ func TestResolveS3ClientConfigPrecedenceAndAWSIsolation(t *testing.T) {
 	}
 
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(fakeHome, ".config"))
+	t.Setenv("SNOWY_PROFILE", "")
 	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", fakeCreds)
 	t.Setenv("AWS_CONFIG_FILE", fakeCfg)
 	t.Setenv("AWS_ACCESS_KEY_ID", "")

@@ -28,11 +28,15 @@ Remote client commands SHALL resolve target server and credentials in order: (1)
 - **THEN** `snowy serve` reads only `SNOWY_SERVER_*` and `snowy status` reads only `SNOWY_ADDR` / `SNOWY_TOKEN` / `SNOWY_PROFILE`
 
 ### Requirement: Positional Target Grammar and Resource CRUD Surface
-Positional arguments MUST identify the target resource (`<user>`, `<bucket>`, `<key>`), while flags supply attributes and modifiers. Control-Plane and session commands SHALL be: `serve`, `restore <snapshot>`, `init`, `login`, `logout`, `whoami`, `status`, `version`, `completion`, and `user`, `bucket` (+ `scan`, `grant`, `ungrant`, `grants`), `key`, `token`, `backup` (`list|create|download|delete`), and `profile` (`list|get|use|delete`) using `list|get|create|update|delete`.
+Positional arguments MUST identify the target resource (`<user>`, `<bucket>`, `<key>`), while flags supply attributes. Commands SHALL be: `serve`, `restore <snapshot>`, `init`, `login`, `logout`, `whoami`, `status`, `version`, `completion`, `user`, `bucket` (+ `scan`, `grant`, `ungrant`, `grants`), `key` (`create --save`), `token`, `backup` (`list|create|download|delete`), and `profile` (`list|get|use|update|delete`).
 
 #### Scenario: Resource updates use uniform positional subject and attribute flags
 - **WHEN** an admin changes user `alice`'s role and deletes S3 key `SNOWYABC123`
 - **THEN** the admin runs `snowy user update alice --role admin` and `snowy key delete SNOWYABC123 -y` rather than bespoke verb subcommands
+
+#### Scenario: S3 key saved into active profile or updated manually
+- **WHEN** a user runs `snowy key create ci-key --grants=inherit --save` or edits a profile via `snowy profile update default --ca-cert /path/to/ca.pem`
+- **THEN** `profiles.yaml` is atomically updated (`0600`) so subsequent `snowy s3` commands use the stored credentials and TLS settings
 
 ### Requirement: Dedicated snowy s3 Data-Plane Command Group and Tab Completion
 The `snowy` CLI SHALL group S3 operations under `snowy s3`—`ls`, `cp` (local↔S3, `-` stream, S3→S3 `CopyObject`, `--recursive`), `mv` (`RenameObject`), `stat`, `rm` (`--recursive`), and `presign` (`--ttl`, `--method`)—using explicit `s3://<bucket>/<key>` URIs with no stateful active-bucket mode, dynamic tab completion (`1s` timeout, silent errors), and `snowy completion bash|zsh|fish`.

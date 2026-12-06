@@ -104,11 +104,17 @@ exec snowy backup list
 stdout 'NAME\s+SIZE\s+CREATED'
 stdout 'snowy-.*\.sqlite'
 
-# 11. Non-TTY delete guard, bucket delete, user delete, and logout.
+# 11. Non-TTY delete guard, non-empty bucket force-delete, user delete, and logout.
+stdin payload.txt
+exec snowy s3 cp - s3://docs/hello.txt
+
 ! exec snowy bucket delete docs
 stderr '-y'
 
-exec snowy bucket delete docs -y
+! exec snowy bucket delete docs -y
+stderr 'not empty'
+
+exec snowy bucket delete docs --force -y
 stdout 'Deleted bucket docs\.'
 
 exec snowy user delete alice -y
@@ -119,3 +125,8 @@ stdout 'Logged out\.'
 
 ! exec snowy whoami
 stderr 'authentication token is required'
+
+kill
+
+-- payload.txt --
+hello force delete
