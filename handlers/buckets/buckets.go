@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strconv"
-	"strings"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/validation"
@@ -211,21 +209,28 @@ func Destroy(r *web.Request) *web.Response {
 }
 
 func parseDestroyForceParam(r *web.Request) (bool, error) {
-	if !r.URL.Query().Has("force") {
+	vals, ok := r.URL.Query()["force"]
+	if !ok {
 		return false, nil
 	}
-	raw := strings.TrimSpace(r.URL.Query().Get("force"))
-	if raw == "" {
+	if len(vals) != 1 {
+		return false, invalidForceQueryError()
+	}
+	switch vals[0] {
+	case "true":
+		return true, nil
+	case "false":
 		return false, nil
+	default:
+		return false, invalidForceQueryError()
 	}
-	parsed, err := strconv.ParseBool(raw)
-	if err != nil {
-		return false, &web.InputError{
-			Fields: validation.Errors{{
-				Field:    "force",
-				Messages: []string{"The force query parameter must be true or false."},
-			}},
-		}
+}
+
+func invalidForceQueryError() error {
+	return &web.InputError{
+		Fields: validation.Errors{{
+			Field:    "force",
+			Messages: []string{"The force query parameter must be true or false."},
+		}},
 	}
-	return parsed, nil
 }

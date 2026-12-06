@@ -617,14 +617,18 @@ func (tc *s3TransferContext) transferS3ToS3(src, dst string, recursive bool) err
 
 func (tc *s3TransferContext) transferS3PrefixToS3(srcURI, dstURI S3URI) error {
 	srcBase := normalizeDirPrefix(srcURI.Key)
-	input := &s3.ListObjectsV2Input{Bucket: aws.String(srcURI.Bucket)}
-	if srcBase != "" {
-		input.Prefix = aws.String(srcBase)
-	}
-
 	dstPrefix := dstURI.Key
 	if dstPrefix != "" && !strings.HasSuffix(dstPrefix, "/") {
 		dstPrefix += "/"
+	}
+	if srcURI.Bucket == dstURI.Bucket &&
+		(srcBase == "" || dstPrefix == srcBase || strings.HasPrefix(dstPrefix, srcBase)) {
+		return fmt.Errorf("cannot recursively transfer %s into overlapping destination %s", srcURI.String(), dstURI.String())
+	}
+
+	input := &s3.ListObjectsV2Input{Bucket: aws.String(srcURI.Bucket)}
+	if srcBase != "" {
+		input.Prefix = aws.String(srcBase)
 	}
 
 	paginator := s3.NewListObjectsV2Paginator(tc.client, input)
@@ -639,11 +643,15 @@ func (tc *s3TransferContext) transferS3PrefixToS3(srcURI, dstURI S3URI) error {
 				continue
 			}
 			rel := strings.TrimPrefix(key, srcBase)
+			dstKey := dstPrefix + rel
 			if rel == "" {
-				rel = path.Base(key)
+				if dstPrefix == "" {
+					continue
+				}
+				dstKey = dstPrefix
 			}
 			from := S3URI{Bucket: srcURI.Bucket, Key: key}
-			to := S3URI{Bucket: dstURI.Bucket, Key: dstPrefix + rel}
+			to := S3URI{Bucket: dstURI.Bucket, Key: dstKey}
 			if err := tc.transferSingleS3Object(from, to); err != nil {
 				return err
 			}
@@ -786,14 +794,10 @@ func normalizeDirPrefix(prefix string) string {
 }
 
 func safeLocalRelPath(relKey string) (string, error) {
-	if strings.ContainsRune(relKey, 0) || strings.Contains(relKey, "\\") {
+	if relKey == "" || strings.HasPrefix(relKey, "/") || strings.ContainsRune(relKey, 0) || strings.Contains(relKey, "\\") {
 		return "", fmt.Errorf("refusing to write object key %q outside destination directory", relKey)
 	}
-	trimmed := strings.TrimLeft(relKey, "/")
-	if trimmed == "" {
-		return "", fmt.Errorf("refusing to write object key %q outside destination directory", relKey)
-	}
-	parts := strings.Split(trimmed, "/")
+	parts := strings.Split(relKey, "/")
 	for i, part := range parts {
 		if part == "" || part == "." || part == ".." {
 			return "", fmt.Errorf("refusing to write object key %q outside destination directory", relKey)

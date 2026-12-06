@@ -265,11 +265,12 @@ func runS3LsObjects(cmd *cobra.Command, client *s3.Client, uri S3URI, recursive 
 	tw := newS3TabWriter(cmd.OutOrStdout())
 	_, _ = fmt.Fprintln(tw, "KEY\tSIZE\tMODIFIED")
 	for _, item := range items {
+		displayKey := sanitizeDisplayText(item.Key)
 		if item.Type == "prefix" {
-			_, _ = fmt.Fprintf(tw, "%s\tPRE\t\n", item.Key)
+			_, _ = fmt.Fprintf(tw, "%s\tPRE\t\n", displayKey)
 			continue
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n", item.Key, formatIECBytes(item.Size), item.Modified)
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n", displayKey, formatIECBytes(item.Size), item.Modified)
 	}
 	return tw.Flush()
 }
@@ -327,12 +328,12 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 
 func writeS3StatTable(out io.Writer, res s3StatResult) error {
 	tw := newS3TabWriter(out)
-	_, _ = fmt.Fprintf(tw, "Bucket:\t%s\n", res.Bucket)
-	_, _ = fmt.Fprintf(tw, "Key:\t%s\n", res.Key)
+	_, _ = fmt.Fprintf(tw, "Bucket:\t%s\n", sanitizeDisplayText(res.Bucket))
+	_, _ = fmt.Fprintf(tw, "Key:\t%s\n", sanitizeDisplayText(res.Key))
 	_, _ = fmt.Fprintf(tw, "Size:\t%s\n", formatIECBytes(res.Size))
-	_, _ = fmt.Fprintf(tw, "ETag:\t%s\n", res.ETag)
-	_, _ = fmt.Fprintf(tw, "Content-Type:\t%s\n", res.ContentType)
-	_, _ = fmt.Fprintf(tw, "Last-Modified:\t%s\n", res.LastModified)
+	_, _ = fmt.Fprintf(tw, "ETag:\t%s\n", sanitizeDisplayText(res.ETag))
+	_, _ = fmt.Fprintf(tw, "Content-Type:\t%s\n", sanitizeDisplayText(res.ContentType))
+	_, _ = fmt.Fprintf(tw, "Last-Modified:\t%s\n", sanitizeDisplayText(res.LastModified))
 	if len(res.Metadata) > 0 {
 		keys := make([]string, 0, len(res.Metadata))
 		for k := range res.Metadata {
@@ -340,10 +341,30 @@ func writeS3StatTable(out io.Writer, res s3StatResult) error {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			_, _ = fmt.Fprintf(tw, "Metadata.%s:\t%s\n", k, res.Metadata[k])
+			_, _ = fmt.Fprintf(tw, "Metadata.%s:\t%s\n", sanitizeDisplayText(k), sanitizeDisplayText(res.Metadata[k]))
 		}
 	}
 	return tw.Flush()
+}
+
+func sanitizeDisplayText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			fmt.Fprintf(&b, `\x%02x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func newS3RmCmd(rt *s3Runtime) *cobra.Command {
@@ -375,7 +396,7 @@ func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 				}); err != nil {
 					return formatS3ErrorValue(err)
 				}
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s\n", uri.String())
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s\n", sanitizeDisplayText(uri.String()))
 				return nil
 			}
 
@@ -426,7 +447,7 @@ func runS3RmRecursive(ctx context.Context, client *s3.Client, uri S3URI, out io.
 		}
 		for _, del := range resp.Deleted {
 			totalDeleted++
-			_, _ = fmt.Fprintf(out, "deleted s3://%s/%s\n", uri.Bucket, aws.ToString(del.Key))
+			_, _ = fmt.Fprintf(out, "deleted s3://%s/%s\n", sanitizeDisplayText(uri.Bucket), sanitizeDisplayText(aws.ToString(del.Key)))
 		}
 		if len(resp.Errors) > 0 {
 			first := resp.Errors[0]
@@ -459,7 +480,7 @@ func runS3RmRecursive(ctx context.Context, client *s3.Client, uri S3URI, out io.
 		return err
 	}
 	if totalDeleted == 0 {
-		_, _ = fmt.Fprintf(out, "deleted 0 objects under %s\n", uri.String())
+		_, _ = fmt.Fprintf(out, "deleted 0 objects under %s\n", sanitizeDisplayText(uri.String()))
 	}
 	return nil
 }

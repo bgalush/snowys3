@@ -587,10 +587,21 @@ func TestBucketsForceDeleteAcrossBackendsAndRBAC(t *testing.T) {
 	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/force-cas").AssertConflict()
 	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/force-cas?force=false").AssertConflict()
 
-	// Invalid force query parameter returns 422 Unprocessable Entity.
-	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/force-cas?force=notabool").
-		AssertUnprocessable().
-		AssertInvalid("force")
+	// Invalid or non-strict force query parameters return 422 Unprocessable Entity.
+	for _, query := range []string{
+		"?force=notabool",
+		"?force=",
+		"?force",
+		"?force=1",
+		"?force=0",
+		"?force=t",
+		"?force=TRUE",
+		"?force=true&force=false",
+	} {
+		client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/force-cas" + query).
+			AssertUnprocessable().
+			AssertInvalid("force")
+	}
 
 	// RBAC: auditor, non-owner member, and manage-grant collaborator receive 403 and do NOT delete objects.
 	for _, actor := range []*models.User{&auditor, &bob, &collab} {

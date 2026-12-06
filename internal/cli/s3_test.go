@@ -18,10 +18,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
@@ -823,6 +826,8 @@ func TestS3PathSafetySymlinkEscapeAndLocalWalk(t *testing.T) {
 	for _, bad := range []string{
 		"",
 		"/",
+		"/report.txt",
+		"//a.txt",
 		".",
 		"..",
 		"a/..",
@@ -993,5 +998,144 @@ func TestS3RecursivePrefixBoundaryReservedRenameAndDevNullRm(t *testing.T) {
 	_, _, rmErr := execS3Cmd(devNull, "rm", "--recursive", "s3://boundary-bkt/moved")
 	if rmErr == nil || !strings.Contains(rmErr.Error(), "-y") {
 		t.Fatalf("rm --recursive </dev/null err = %v, want non-interactive error naming -y", rmErr)
+	}
+}
+
+func TestS3OverlapGuardDirMarkersAndControlCharSanitization(t *testing.T) {
+	env := startS3TestServer(t)
+	env.setS3Env(t)
+	env.createBucket("src-bkt")
+	env.createBucket("root-dst-bkt")
+
+	// Seed a trailing-slash directory marker ("tree/") via PutObject and child object ("tree/item.txt").
+	s3Cli, hc, err := newS3Client(context.Background(), S3ClientConfig{
+		Addr:            env.baseURL,
+		AccessKeyID:     env.accessKey,
+		SecretAccessKey: env.secretKey,
+	})
+	if err != nil {
+		t.Fatalf("newS3Client: %v", err)
+	}
+	defer hc.CloseIdleConnections()
+	if _, err := s3Cli.PutObject(context.Background(), &s3.PutObjectInput{
+		Bucket: aws.String("src-bkt"),
+		Key:    aws.String("tree/"),
+		Body:   bytes.NewReader(nil),
+	}); err != nil {
+		t.Fatalf("seed tree/ marker: %v", err)
+	}
+	if _, _, err := execS3Cmd(strings.NewReader("leaf"), "cp", "-", "s3://src-bkt/tree/item.txt"); err != nil {
+		t.Fatalf("seed tree/item.txt: %v", err)
+	}
+
+	// 1. Overlapping same-bucket recursive transfers are rejected before pagination.
+	for _, tc := range [][2]string{
+		{"s3://src-bkt", "s3://src-bkt/sub"},
+		{"s3://src-bkt/tree", "s3://src-bkt/tree"},
+		{"s3://src-bkt/tree", "s3://src-bkt/tree/nested"},
+	} {
+		if _, _, err := execS3Cmd(nil, "cp", "--recursive", tc[0], tc[1]); err == nil || !strings.Contains(err.Error(), "overlapping") {
+			t.Fatalf("cp --recursive %s %s err = %v, want overlapping error", tc[0], tc[1], err)
+		}
+		if _, _, err := execS3Cmd(nil, "mv", "--recursive", tc[0], tc[1]); err == nil || !strings.Contains(err.Error(), "overlapping") {
+			t.Fatalf("mv --recursive %s %s err = %v, want overlapping error", tc[0], tc[1], err)
+		}
+	}
+
+	// 2. Trailing-slash directory marker preserves trailing slash at dstPrefix (not dest/tree),
+	//    and skips empty marker when copying into bucket root.
+	if _, _, err := execS3Cmd(nil, "cp", "--recursive", "s3://src-bkt/tree", "s3://src-bkt/dest"); err != nil {
+		t.Fatalf("cp --recursive tree -> dest: %v", err)
+	}
+	if _, _, err := execS3Cmd(nil, "stat", "s3://src-bkt/dest/"); err != nil {
+		t.Fatalf("expected trailing-slash marker at s3://src-bkt/dest/: %v", err)
+	}
+	if _, _, err := execS3Cmd(nil, "stat", "s3://src-bkt/dest/tree"); err == nil {
+		t.Fatal("marker tree/ was wrongly flattened into dest/tree")
+	}
+	if out, _, err := execS3Cmd(nil, "cp", "s3://src-bkt/dest/item.txt", "-"); err != nil || out != "leaf" {
+		t.Fatalf("dest/item.txt = (%q, %v), want leaf", out, err)
+	}
+
+	if _, _, err := execS3Cmd(nil, "cp", "--recursive", "s3://src-bkt/tree", "s3://root-dst-bkt"); err != nil {
+		t.Fatalf("cp --recursive tree -> bucket root: %v", err)
+	}
+	if out, _, err := execS3Cmd(nil, "cp", "s3://root-dst-bkt/item.txt", "-"); err != nil || out != "leaf" {
+		t.Fatalf("root-dst-bkt/item.txt = (%q, %v), want leaf", out, err)
+	}
+
+	// 3. Control characters in object keys and metadata are escaped in table/text output
+	//    but preserved verbatim in JSON/YAML output.
+	if got := sanitizeDisplayText("a\x1b[31m\u009b\x00\x7f\r\n\tb"); got != `a\x1b[31m\x9b\x00\x7f\r\n\tb` {
+		t.Fatalf("sanitizeDisplayText = %q", got)
+	}
+	var statBuf bytes.Buffer
+	if err := writeS3StatTable(&statBuf, s3StatResult{
+		Bucket:      "src-bkt",
+		Key:         "esc\x1b[31m.txt",
+		ContentType: "text/plain\r\nX-Injected: 1",
+		Metadata:    map[string]string{"note": "val\x1b[0m\t1"},
+	}); err != nil {
+		t.Fatalf("writeS3StatTable: %v", err)
+	}
+	if strings.ContainsRune(statBuf.String(), '\x1b') || !strings.Contains(statBuf.String(), `esc\x1b[31m.txt`) || !strings.Contains(statBuf.String(), `val\x1b[0m\t1`) {
+		t.Fatalf("writeS3StatTable did not escape control chars: %q", statBuf.String())
+	}
+
+	rawKey := "ctrl/bad\nline\tkey.txt"
+	uri := "s3://src-bkt/" + rawKey
+	if _, _, err := execS3Cmd(strings.NewReader("esc"), "cp", "-", uri); err != nil {
+		t.Fatalf("seed control-char key: %v", err)
+	}
+
+	lsTable, _, err := execS3Cmd(nil, "ls", "--recursive", "s3://src-bkt/ctrl")
+	if err != nil {
+		t.Fatalf("ls table ctrl: %v", err)
+	}
+	if !strings.Contains(lsTable, `ctrl/bad\nline\tkey.txt`) {
+		t.Fatalf("ls table did not sanitize control chars: %q", lsTable)
+	}
+
+	lsJSON, _, err := execS3Cmd(nil, "ls", "--recursive", "s3://src-bkt/ctrl", "-o", "json")
+	if err != nil {
+		t.Fatalf("ls json ctrl: %v", err)
+	}
+	var listed []s3ObjectListItem
+	if err := json.Unmarshal([]byte(lsJSON), &listed); err != nil || len(listed) != 1 || listed[0].Key != rawKey {
+		t.Fatalf("ls json altered raw key: err=%v listed=%+v", err, listed)
+	}
+
+	lsYAML, _, err := execS3Cmd(nil, "ls", "--recursive", "s3://src-bkt/ctrl", "-o", "yaml")
+	if err != nil {
+		t.Fatalf("ls yaml ctrl: %v", err)
+	}
+	var listedYAML []s3ObjectListItem
+	if err := yaml.Unmarshal([]byte(lsYAML), &listedYAML); err != nil || len(listedYAML) != 1 || listedYAML[0].Key != rawKey {
+		t.Fatalf("ls yaml altered raw key: err=%v listed=%+v", err, listedYAML)
+	}
+
+	statTable, _, err := execS3Cmd(nil, "stat", uri)
+	if err != nil {
+		t.Fatalf("stat table ctrl: %v", err)
+	}
+	if !strings.Contains(statTable, `ctrl/bad\nline\tkey.txt`) {
+		t.Fatalf("stat table did not sanitize control chars: %q", statTable)
+	}
+
+	statJSON, _, err := execS3Cmd(nil, "stat", uri, "-o", "json")
+	if err != nil {
+		t.Fatalf("stat json ctrl: %v", err)
+	}
+	var st s3StatResult
+	if err := json.Unmarshal([]byte(statJSON), &st); err != nil || st.Key != rawKey {
+		t.Fatalf("stat json altered raw key: err=%v st=%+v", err, st)
+	}
+
+	rmOut, _, err := execS3Cmd(nil, "rm", uri)
+	if err != nil {
+		t.Fatalf("rm ctrl: %v", err)
+	}
+	if !strings.Contains(rmOut, `ctrl/bad\nline\tkey.txt`) {
+		t.Fatalf("rm text output did not sanitize control chars: %q", rmOut)
 	}
 }

@@ -270,5 +270,5 @@ func promptSecret(cmd *cobra.Command, label string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read %s: %w", label, err)
 	}
-	return strings.TrimSpace(string(raw)), nil
+	return string(raw), nil
 }
