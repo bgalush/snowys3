@@ -6,12 +6,20 @@ linters:
     - bodyclose
     - errorlint
     - exhaustive
+    - gocognit
     - gosec
     - misspell
     - sqlclosecheck
+
+  settings:
+    gocognit:
+      # Hard ceiling for production functions (> 60 fails lint & CI).
+      # Non-blocking warnings (> 35) are configured in .golangci-complexity.yml.
+      min-complexity: 60
 
   exclusions:
     rules:
       - path: _test\.go
         linters:
+          - gocognit
           - gosec

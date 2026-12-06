@@ -18,6 +18,13 @@ pre-commit:
       glob: "*.go"
       run: golangci-lint run
 
+    - name: complexity-warn
+      glob: "*.go"
+      exclude: "*_test.go"
+      run: |
+        pkgs=$(for f in {staged_files}; do echo "./$(dirname "$f")"; done | sort -u)
+        golangci-lint run --config .golangci-complexity.yml --issues-exit-code 0 $pkgs
+
     - name: openspec-validate
       glob: "openspec/**"
       run: openspec validate --all --strict

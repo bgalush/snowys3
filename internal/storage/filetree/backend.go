@@ -1052,20 +1052,7 @@ func (fb *FiletreeBackend) RenameObject(ctx context.Context, in storage.RenameOb
 	defer func() { _ = root.Close() }()
 
 	if srcKey == dstKey {
-		if err := storage.EvaluatePreconditions(&srcObj, in.DestPreconditions, true); err != nil {
-			return storage.Object{}, err
-		}
-		info, statErr := root.Stat(srcKey)
-		if statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				return storage.Object{}, storage.ErrCorruptedObject
-			}
-			return storage.Object{}, mapFSError(statErr)
-		}
-		if info.IsDir() {
-			return storage.Object{}, storage.ErrConflict
-		}
-		return srcObj, nil
+		return verifySelfRename(root, srcObj, srcKey, in.DestPreconditions)
 	}
 
 	dstObj, err := selectObjectOptional(ctx, b.ID, dstKey)
@@ -1076,37 +1063,20 @@ func (fb *FiletreeBackend) RenameObject(ctx context.Context, in storage.RenameOb
 		return storage.Object{}, err
 	}
 
-	// Check destination path FIRST so directories are never backed up or overwritten.
-	dstInfo, dstStatErr := root.Stat(dstKey)
-	if dstStatErr == nil && dstInfo.IsDir() {
-		return storage.Object{}, storage.ErrConflict
-	}
-	if dstStatErr != nil && !errors.Is(dstStatErr, os.ErrNotExist) {
-		return storage.Object{}, mapFSError(dstStatErr)
-	}
-
-	srcInfo, srcStatErr := root.Stat(srcKey)
-	if srcStatErr != nil {
-		if errors.Is(srcStatErr, os.ErrNotExist) {
-			return storage.Object{}, storage.ErrCorruptedObject
-		}
-		return storage.Object{}, mapFSError(srcStatErr)
-	}
-	if srcInfo.IsDir() {
-		return storage.Object{}, storage.ErrConflict
+	dstExists, err := validateRenamePaths(root, srcKey, dstKey)
+	if err != nil {
+		return storage.Object{}, err
 	}
 
 	if err := fb.ensureStaging(root); err != nil {
 		return storage.Object{}, err
 	}
-
-	// Ensure destination parent directories exist (detecting ENOTDIR before modifying disk).
 	if err := fb.ensureParentDirs(root, dstKey); err != nil {
 		return storage.Object{}, err
 	}
 
 	var backupRel string
-	if dstStatErr == nil {
+	if dstExists {
 		backupRel = path.Join(stagingDirName, "rename-bak-"+uuid.NewString()+".tmp")
 		if err := root.Rename(dstKey, backupRel); err != nil {
 			return storage.Object{}, mapFSError(err)
@@ -1120,56 +1090,13 @@ func (fb *FiletreeBackend) RenameObject(ctx context.Context, in storage.RenameOb
 		return storage.Object{}, err
 	}
 
-	if !fb.devMode {
-		if err := layout.SyncRootDir(root, rootParentDir(dstKey)); err != nil {
-			fb.rollbackRename(ctx, root, b.ID, srcKey, dstKey, backupRel)
-			return storage.Object{}, err
-		}
-		if rootParentDir(srcKey) != rootParentDir(dstKey) {
-			if err := layout.SyncRootDir(root, rootParentDir(srcKey)); err != nil {
-				fb.rollbackRename(ctx, root, b.ID, srcKey, dstKey, backupRel)
-				return storage.Object{}, err
-			}
-		}
+	if err := fb.syncRenameDirs(root, srcKey, dstKey); err != nil {
+		fb.rollbackRename(ctx, root, b.ID, srcKey, dstKey, backupRel)
+		return storage.Object{}, err
 	}
 
 	renamed, err := sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (storage.Object, error) {
-		if fb.testBeforeRenameCommit != nil {
-			if hookErr := fb.testBeforeRenameCommit(txCtx); hookErr != nil {
-				return storage.Object{}, hookErr
-			}
-		}
-
-		var overwrittenSize int64
-		var countDelta int64
-		oldDst, oErr := selectObjectOptional(txCtx, b.ID, dstKey)
-		if oErr != nil {
-			return storage.Object{}, oErr
-		}
-		if oldDst != nil {
-			overwrittenSize = oldDst.Size
-			countDelta = -1
-			if _, err := db.Exec(txCtx, "DELETE FROM objects WHERE id = ?", oldDst.ID); err != nil {
-				return storage.Object{}, err
-			}
-		}
-
-		now := nowUTC(txCtx)
-		if _, err := db.Exec(txCtx, "UPDATE objects SET key = ?, updated_at = ? WHERE id = ?", dstKey, now, srcObj.ID); err != nil {
-			return storage.Object{}, err
-		}
-		if overwrittenSize != 0 || countDelta != 0 {
-			if _, err := db.Exec(txCtx, `
-				UPDATE buckets
-				SET logical_bytes = logical_bytes - ?, object_count = object_count + ?, updated_at = ?
-				WHERE id = ?`,
-				overwrittenSize, countDelta, now, b.ID,
-			); err != nil {
-				return storage.Object{}, err
-			}
-		}
-
-		return selectObject(txCtx, b.ID, dstKey)
+		return fb.commitRenameTx(txCtx, b.ID, srcObj.ID, dstKey)
 	})
 	if err != nil {
 		fb.rollbackRename(ctx, root, b.ID, srcKey, dstKey, backupRel)
@@ -1181,6 +1108,98 @@ func (fb *FiletreeBackend) RenameObject(ctx context.Context, in storage.RenameOb
 	}
 	fb.pruneEmptyParents(root, srcKey)
 	return renamed, nil
+}
+
+func verifySelfRename(root *os.Root, srcObj storage.Object, srcKey string, destPrecond storage.Preconditions) (storage.Object, error) {
+	if err := storage.EvaluatePreconditions(&srcObj, destPrecond, true); err != nil {
+		return storage.Object{}, err
+	}
+	info, statErr := root.Stat(srcKey)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return storage.Object{}, storage.ErrCorruptedObject
+		}
+		return storage.Object{}, mapFSError(statErr)
+	}
+	if info.IsDir() {
+		return storage.Object{}, storage.ErrConflict
+	}
+	return srcObj, nil
+}
+
+func validateRenamePaths(root *os.Root, srcKey, dstKey string) (bool, error) {
+	// Check destination path FIRST so directories are never backed up or overwritten.
+	dstInfo, dstStatErr := root.Stat(dstKey)
+	if dstStatErr == nil && dstInfo.IsDir() {
+		return false, storage.ErrConflict
+	}
+	if dstStatErr != nil && !errors.Is(dstStatErr, os.ErrNotExist) {
+		return false, mapFSError(dstStatErr)
+	}
+
+	srcInfo, srcStatErr := root.Stat(srcKey)
+	if srcStatErr != nil {
+		if errors.Is(srcStatErr, os.ErrNotExist) {
+			return false, storage.ErrCorruptedObject
+		}
+		return false, mapFSError(srcStatErr)
+	}
+	if srcInfo.IsDir() {
+		return false, storage.ErrConflict
+	}
+	return dstStatErr == nil, nil
+}
+
+func (fb *FiletreeBackend) syncRenameDirs(root *os.Root, srcKey, dstKey string) error {
+	if fb.devMode {
+		return nil
+	}
+	if err := layout.SyncRootDir(root, rootParentDir(dstKey)); err != nil {
+		return err
+	}
+	if rootParentDir(srcKey) != rootParentDir(dstKey) {
+		return layout.SyncRootDir(root, rootParentDir(srcKey))
+	}
+	return nil
+}
+
+func (fb *FiletreeBackend) commitRenameTx(txCtx context.Context, bucketID, srcObjID int64, dstKey string) (storage.Object, error) {
+	if fb.testBeforeRenameCommit != nil {
+		if hookErr := fb.testBeforeRenameCommit(txCtx); hookErr != nil {
+			return storage.Object{}, hookErr
+		}
+	}
+
+	var overwrittenSize int64
+	var countDelta int64
+	oldDst, oErr := selectObjectOptional(txCtx, bucketID, dstKey)
+	if oErr != nil {
+		return storage.Object{}, oErr
+	}
+	if oldDst != nil {
+		overwrittenSize = oldDst.Size
+		countDelta = -1
+		if _, err := db.Exec(txCtx, "DELETE FROM objects WHERE id = ?", oldDst.ID); err != nil {
+			return storage.Object{}, err
+		}
+	}
+
+	now := nowUTC(txCtx)
+	if _, err := db.Exec(txCtx, "UPDATE objects SET key = ?, updated_at = ? WHERE id = ?", dstKey, now, srcObjID); err != nil {
+		return storage.Object{}, err
+	}
+	if overwrittenSize != 0 || countDelta != 0 {
+		if _, err := db.Exec(txCtx, `
+			UPDATE buckets
+			SET logical_bytes = logical_bytes - ?, object_count = object_count + ?, updated_at = ?
+			WHERE id = ?`,
+			overwrittenSize, countDelta, now, bucketID,
+		); err != nil {
+			return storage.Object{}, err
+		}
+	}
+
+	return selectObject(txCtx, bucketID, dstKey)
 }
 
 func (fb *FiletreeBackend) rollbackRename(ctx context.Context, root *os.Root, bucketID int64, srcKey, dstKey, backupRel string) {
@@ -1618,45 +1637,7 @@ func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in stora
 	if err != nil {
 		return storage.Object{}, err
 	}
-	partByNum := make(map[int]storage.MultipartPart, len(storedParts))
-	for _, sp := range storedParts {
-		partByNum[sp.PartNumber] = sp
-	}
-
-	partNums := make([]int, len(in.Parts))
-	partETags := make([]string, len(in.Parts))
-	partSizes := make([]int64, len(in.Parts))
-	var totalSize int64
-	prevNum := 0
-	for i, reqPart := range in.Parts {
-		if reqPart.PartNumber < 1 || reqPart.PartNumber > storage.MaxMultipartPartNumber {
-			return storage.Object{}, storage.ErrInvalidPart
-		}
-		if reqPart.PartNumber <= prevNum {
-			return storage.Object{}, storage.ErrInvalidPartOrder
-		}
-		prevNum = reqPart.PartNumber
-
-		sp, ok := partByNum[reqPart.PartNumber]
-		if !ok {
-			return storage.Object{}, storage.ErrInvalidPart
-		}
-		if storage.NormalizeETag(reqPart.ETag) != storage.NormalizeETag(sp.ETag) {
-			return storage.Object{}, storage.ErrInvalidPart
-		}
-
-		partNums[i] = reqPart.PartNumber
-		partETags[i] = sp.ETag
-		partSizes[i] = sp.Size
-		totalSize += sp.Size
-	}
-	for i := range len(in.Parts) - 1 {
-		if partSizes[i] < storage.MinMultipartPartSize {
-			return storage.Object{}, storage.ErrEntityTooSmall
-		}
-	}
-
-	finalETag, err := storage.ComputeMultipartETag(partETags)
+	partNums, totalSize, finalETag, err := validateFiletreeCompleteParts(in.Parts, storedParts)
 	if err != nil {
 		return storage.Object{}, err
 	}
@@ -1696,22 +1677,9 @@ func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in stora
 		return storage.Object{}, storage.ErrCorruptedObject
 	}
 
-	var backupRel string
-	info, statErr := root.Stat(key)
-	switch {
-	case statErr == nil:
-		if info.IsDir() {
-			_ = root.Remove(tmpRel)
-			return storage.Object{}, storage.ErrConflict
-		}
-		backupRel = path.Join(stagingDirName, "put-bak-"+uuid.NewString()+".tmp")
-		if err := root.Rename(key, backupRel); err != nil {
-			_ = root.Remove(tmpRel)
-			return storage.Object{}, mapFSError(err)
-		}
-	case !errors.Is(statErr, os.ErrNotExist):
-		_ = root.Remove(tmpRel)
-		return storage.Object{}, mapFSError(statErr)
+	backupRel, err := backupExistingObjectFile(root, key, tmpRel)
+	if err != nil {
+		return storage.Object{}, err
 	}
 
 	if err := fb.moveIntoPlace(root, tmpRel, key); err != nil {
@@ -1745,66 +1713,9 @@ func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in stora
 	}
 
 	committed, err := sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (storage.Object, error) {
-		curBucket, bErr := selectBucketByID(txCtx, b.ID)
-		if bErr != nil {
-			return storage.Object{}, bErr
-		}
-		curUpload, uErr := selectUpload(txCtx, b.ID, key, in.UploadID)
-		if uErr != nil {
-			return storage.Object{}, uErr
-		}
-		curObj, oErr := selectObjectOptional(txCtx, b.ID, key)
-		if oErr != nil {
-			return storage.Object{}, oErr
-		}
-
-		now := nowUTC(txCtx)
-		var oldObjSize int64
-		var countDelta int64
-		if curObj != nil {
-			oldObjSize = curObj.Size
-			if _, err := db.Exec(txCtx, `
-				UPDATE objects
-				SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
-				    file_mtime_ns = ?, corrupted_at = NULL, last_verified_at = ?, updated_at = ?
-				WHERE id = ?`,
-				totalSize, finalETag, sha256Hex, upload.ContentType, metaJSON, mtimeNs, now, now, curObj.ID,
-			); err != nil {
-				return storage.Object{}, err
-			}
-		} else {
-			countDelta = 1
-			if curBucket.MaxObjects > 0 && curBucket.ObjectCount+1 > curBucket.MaxObjects {
-				return storage.Object{}, storage.ErrQuotaExceeded
-			}
-			if _, err := db.SelectOne[int64](txCtx, `
-				INSERT INTO objects (
-					bucket_id, key, version_id, is_latest, size, etag, sha256,
-					content_type, user_metadata, file_mtime_ns, corrupted_at,
-					last_verified_at, created_at, updated_at
-				) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
-				RETURNING id`,
-				b.ID, key, totalSize, finalETag, sha256Hex, upload.ContentType, metaJSON, mtimeNs, now, now, now,
-			); err != nil {
-				return storage.Object{}, err
-			}
-		}
-
-		if _, err := db.Exec(txCtx, "DELETE FROM multipart_uploads WHERE id = ?", curUpload.ID); err != nil {
-			return storage.Object{}, err
-		}
-
-		byteDelta := totalSize - curUpload.StagedBytes - oldObjSize
-		if _, err := db.Exec(txCtx, `
-			UPDATE buckets
-			SET logical_bytes = logical_bytes + ?, object_count = object_count + ?, updated_at = ?
-			WHERE id = ?`,
-			byteDelta, countDelta, now, b.ID,
-		); err != nil {
-			return storage.Object{}, err
-		}
-
-		return selectObject(txCtx, b.ID, key)
+		return commitFiletreeCompleteMultipartTx(
+			txCtx, b.ID, key, in.UploadID, upload.ContentType, metaJSON, totalSize, finalETag, sha256Hex, mtimeNs,
+		)
 	})
 	if err != nil {
 		fb.rollbackMovedObject(ctx, root, b.ID, key, backupRel)
@@ -1816,6 +1727,144 @@ func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in stora
 	}
 	_ = root.RemoveAll(mpDirRel)
 	return committed, nil
+}
+
+func validateFiletreeCompleteParts(reqParts []storage.CompletePart, storedParts []storage.MultipartPart) ([]int, int64, string, error) {
+	partByNum := make(map[int]storage.MultipartPart, len(storedParts))
+	for _, sp := range storedParts {
+		partByNum[sp.PartNumber] = sp
+	}
+
+	partNums := make([]int, len(reqParts))
+	partETags := make([]string, len(reqParts))
+	partSizes := make([]int64, len(reqParts))
+	var totalSize int64
+	prevNum := 0
+	for i, reqPart := range reqParts {
+		if reqPart.PartNumber < 1 || reqPart.PartNumber > storage.MaxMultipartPartNumber {
+			return nil, 0, "", storage.ErrInvalidPart
+		}
+		if reqPart.PartNumber <= prevNum {
+			return nil, 0, "", storage.ErrInvalidPartOrder
+		}
+		prevNum = reqPart.PartNumber
+
+		sp, ok := partByNum[reqPart.PartNumber]
+		if !ok {
+			return nil, 0, "", storage.ErrInvalidPart
+		}
+		if storage.NormalizeETag(reqPart.ETag) != storage.NormalizeETag(sp.ETag) {
+			return nil, 0, "", storage.ErrInvalidPart
+		}
+
+		partNums[i] = reqPart.PartNumber
+		partETags[i] = sp.ETag
+		partSizes[i] = sp.Size
+		totalSize += sp.Size
+	}
+	for i := range len(reqParts) - 1 {
+		if partSizes[i] < storage.MinMultipartPartSize {
+			return nil, 0, "", storage.ErrEntityTooSmall
+		}
+	}
+
+	finalETag, err := storage.ComputeMultipartETag(partETags)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	return partNums, totalSize, finalETag, nil
+}
+
+func backupExistingObjectFile(root *os.Root, key, tmpRel string) (string, error) {
+	info, statErr := root.Stat(key)
+	switch {
+	case statErr == nil:
+		if info.IsDir() {
+			_ = root.Remove(tmpRel)
+			return "", storage.ErrConflict
+		}
+		backupRel := path.Join(stagingDirName, "put-bak-"+uuid.NewString()+".tmp")
+		if err := root.Rename(key, backupRel); err != nil {
+			_ = root.Remove(tmpRel)
+			return "", mapFSError(err)
+		}
+		return backupRel, nil
+	case !errors.Is(statErr, os.ErrNotExist):
+		_ = root.Remove(tmpRel)
+		return "", mapFSError(statErr)
+	default:
+		return "", nil
+	}
+}
+
+func commitFiletreeCompleteMultipartTx(
+	txCtx context.Context,
+	bucketID int64,
+	key, uploadID, contentType, metaJSON string,
+	totalSize int64,
+	finalETag, sha256Hex string,
+	mtimeNs int64,
+) (storage.Object, error) {
+	curBucket, bErr := selectBucketByID(txCtx, bucketID)
+	if bErr != nil {
+		return storage.Object{}, bErr
+	}
+	curUpload, uErr := selectUpload(txCtx, bucketID, key, uploadID)
+	if uErr != nil {
+		return storage.Object{}, uErr
+	}
+	curObj, oErr := selectObjectOptional(txCtx, bucketID, key)
+	if oErr != nil {
+		return storage.Object{}, oErr
+	}
+
+	now := nowUTC(txCtx)
+	var oldObjSize int64
+	var countDelta int64
+	if curObj != nil {
+		oldObjSize = curObj.Size
+		if _, err := db.Exec(txCtx, `
+			UPDATE objects
+			SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
+			    file_mtime_ns = ?, corrupted_at = NULL, last_verified_at = ?, updated_at = ?
+			WHERE id = ?`,
+			totalSize, finalETag, sha256Hex, contentType, metaJSON, mtimeNs, now, now, curObj.ID,
+		); err != nil {
+			return storage.Object{}, err
+		}
+	} else {
+		countDelta = 1
+		if curBucket.MaxObjects > 0 && curBucket.ObjectCount+1 > curBucket.MaxObjects {
+			return storage.Object{}, storage.ErrQuotaExceeded
+		}
+		if _, err := db.SelectOne[int64](txCtx, `
+			INSERT INTO objects (
+				bucket_id, key, version_id, is_latest, size, etag, sha256,
+				content_type, user_metadata, file_mtime_ns, corrupted_at,
+				last_verified_at, created_at, updated_at
+			) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+			RETURNING id`,
+			bucketID, key, totalSize, finalETag, sha256Hex, contentType, metaJSON, mtimeNs, now, now, now,
+		); err != nil {
+			return storage.Object{}, err
+		}
+	}
+
+	if _, err := db.Exec(txCtx, "DELETE FROM multipart_uploads WHERE id = ?", curUpload.ID); err != nil {
+		return storage.Object{}, err
+	}
+
+	byteDelta := totalSize - curUpload.StagedBytes - oldObjSize
+	if _, err := db.Exec(txCtx, `
+		UPDATE buckets
+		SET logical_bytes = logical_bytes + ?, object_count = object_count + ?, updated_at = ?
+		WHERE id = ?`,
+		byteDelta, countDelta, now, bucketID,
+	); err != nil {
+		return storage.Object{}, err
+	}
+
+	return selectObject(txCtx, bucketID, key)
 }
 
 func (fb *FiletreeBackend) AbortMultipartUpload(ctx context.Context, in storage.AbortMultipartUploadInput) error {

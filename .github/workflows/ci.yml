@@ -53,6 +53,12 @@ jobs:
         with:
           version: latest
 
+      - name: Report high cognitive complexity (>35)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+          args: --config .golangci-complexity.yml --issues-exit-code 0
+
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
