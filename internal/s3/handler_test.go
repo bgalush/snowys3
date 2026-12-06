@@ -32,6 +32,7 @@ import (
 	"github.com/bgalush/snowys3/internal/s3"
 	"github.com/bgalush/snowys3/internal/sigv4"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/storage/quota"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 )
@@ -1440,5 +1441,125 @@ func TestIdleProgressTimeoutReleasesStalledUpload(t *testing.T) {
 	okReq := env.newSignedReq(http.MethodPut, "/slow-bkt/stalled.bin", "", []byte("complete-body"), cred, "", nil)
 	if rec := env.do(okReq); rec.Code != http.StatusOK {
 		t.Fatalf("subsequent PutObject after stalled upload = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOptionsPreflightEnforcesSubresourceAllowlist(t *testing.T) {
+	env := newTestEnv(t, s3.Config{})
+	admin := env.createUser("opt-admin", models.RoleAdmin)
+	cred := env.createCred(admin, "opt-key", "AKIAOPT001", "secret-opt-1", models.CredentialGrants{Inherit: true})
+
+	if _, err := env.svc.Store.CreateBucket(env.ctx(), storage.CreateBucketInput{
+		Name:        "opt-bkt",
+		StorageType: storage.StorageCAS,
+		OwnerID:     &admin.ID,
+	}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	corsXML := `<CORSConfiguration><CORSRule><AllowedOrigin>https://app.example.test</AllowedOrigin><AllowedMethod>PUT</AllowedMethod><AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>`
+	if rec := env.do(env.newSignedReq(http.MethodPut, "/opt-bkt?cors", "", []byte(corsXML), cred, "", nil)); rec.Code != http.StatusOK {
+		t.Fatalf("PutBucketCors = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Unrecognized subresource on OPTIONS must return 501 NotImplemented (closed allowlist).
+	reqUnsupported := httptest.NewRequest(http.MethodOptions, "http://s3.local/opt-bkt?encryption", http.NoBody)
+	reqUnsupported.Header.Set("Origin", "https://app.example.test")
+	reqUnsupported.Header.Set("Access-Control-Request-Method", "PUT")
+	if rec := env.do(reqUnsupported); rec.Code != http.StatusNotImplemented || decodeErrorXML(t, rec.Body.Bytes()).Code != "NotImplemented" {
+		t.Fatalf("OPTIONS /opt-bkt?encryption = %d %s, want 501 NotImplemented", rec.Code, rec.Body.String())
+	}
+
+	// Valid unauthenticated OPTIONS preflight continues to succeed without SigV4.
+	reqValid := httptest.NewRequest(http.MethodOptions, "http://s3.local/opt-bkt/obj.bin", http.NoBody)
+	reqValid.Header.Set("Origin", "https://app.example.test")
+	reqValid.Header.Set("Access-Control-Request-Method", "PUT")
+	if rec := env.do(reqValid); rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != "https://app.example.test" {
+		t.Fatalf("valid OPTIONS preflight = %d headers=%v body=%s", rec.Code, rec.Header(), rec.Body.String())
+	}
+}
+
+func TestBrowserPostRespectsInFlightRemainingBucketQuota(t *testing.T) {
+	env := newTestEnv(t, s3.Config{})
+	admin := env.createUser("postq-admin", models.RoleAdmin)
+	cred := env.createCred(admin, "postq-key", "AKIAPOSTQ1", "secret-postq-1", models.CredentialGrants{Inherit: true})
+
+	bkt, err := env.svc.Store.CreateBucket(env.ctx(), storage.CreateBucketInput{
+		Name:        "postq-bkt",
+		StorageType: storage.StorageCAS,
+		OwnerID:     &admin.ID,
+		MaxBytes:    100,
+	})
+	if err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	// Hold an active 90-byte in-flight reservation so only 10 bytes remain before PutObject starts.
+	res, err := env.svc.Quota.Reserve(env.ctx(), quota.ReserveRequest{
+		BucketID:      bkt.ID,
+		StorageType:   bkt.StorageType,
+		ContentLength: 90,
+		IsNewObject:   true,
+	}, func(context.Context) (quota.Snapshot, error) {
+		return quota.Snapshot{BucketMaxBytes: 100}, nil
+	})
+	if err != nil {
+		t.Fatalf("Quota.Reserve: %v", err)
+	}
+	defer res.Release()
+
+	if got := env.svc.Quota.InFlightBucketBytes(bkt.ID); got != 90 {
+		t.Fatalf("InFlightBucketBytes = %d, want 90", got)
+	}
+
+	// Policy allows up to 500 bytes, but remaining bucket quota (10 bytes) caps postFileReader at 10 bytes.
+	scope := sigv4.Scope{Date: env.now.UTC().Format(sigv4.DateScopeFormat), Region: testRegion, Service: testService}
+	amzDate := env.now.UTC().Format(sigv4.ISO8601BasicFormat)
+	credStr := cred.accessKey + "/" + scope.String()
+	policyDoc := map[string]any{
+		"expiration": env.now.Add(10 * time.Minute).UTC().Format(time.RFC3339),
+		"conditions": []any{
+			map[string]string{"bucket": "postq-bkt"},
+			map[string]string{"key": "capped.bin"},
+			map[string]string{"x-amz-algorithm": sigv4.Algorithm},
+			map[string]string{"x-amz-credential": credStr},
+			map[string]string{"x-amz-date": amzDate},
+			[]any{"content-length-range", 0, 500},
+		},
+	}
+	rawPolicy, _ := json.Marshal(policyDoc)
+	policyB64 := base64.StdEncoding.EncodeToString(rawPolicy)
+	kSigning := testDeriveSigningKey([]byte(cred.secretKey), scope)
+	sig := hex.EncodeToString(testHMAC(kSigning, []byte(policyB64)))
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	for _, kv := range [][2]string{
+		{"key", "capped.bin"},
+		{"X-Amz-Algorithm", sigv4.Algorithm},
+		{"X-Amz-Credential", credStr},
+		{"X-Amz-Date", amzDate},
+		{"policy", policyB64},
+		{"X-Amz-Signature", sig},
+	} {
+		_ = mw.WriteField(kv[0], kv[1])
+	}
+	fw, _ := mw.CreateFormFile("file", "capped.bin")
+	_, _ = fw.Write(bytes.Repeat([]byte("Q"), 40))
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "http://s3.local:9000/postq-bkt", &body)
+	req.Host = "s3.local:9000"
+	req.RequestURI = "/postq-bkt"
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := env.do(req)
+	if rec.Code != http.StatusForbidden || decodeErrorXML(t, rec.Body.Bytes()).Code != "QuotaExceeded" {
+		t.Fatalf("POST exceeding remaining in-flight quota = %d %s, want 403 QuotaExceeded", rec.Code, rec.Body.String())
+	}
+
+	// Verify nothing was committed to the bucket.
+	headRec := env.do(env.newSignedReq(http.MethodHead, "/postq-bkt/capped.bin", "", nil, cred, "", nil))
+	if headRec.Code != http.StatusNotFound {
+		t.Fatalf("HEAD capped.bin after quota rejection = %d, want 404", headRec.Code)
 	}
 }

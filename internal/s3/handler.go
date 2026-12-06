@@ -144,6 +144,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	rc.target = target
 
+	sub, err := validateAndResolveSubresource(target.Query)
+	if err != nil {
+		rc.writeError(err)
+		return
+	}
+	rc.target.Subresource = sub
+
 	if r.Method == http.MethodOptions {
 		rc.op = metrics.S3OpOptions
 		rc.handleOptionsPreflight()
@@ -159,13 +166,6 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer verified.Close()
 		rc.verified = verified
 	}
-
-	sub, err := validateAndResolveSubresource(target.Query)
-	if err != nil {
-		rc.writeError(err)
-		return
-	}
-	rc.target.Subresource = sub
 
 	entry, err := h.resolveRoute(rc.target, r)
 	if err != nil {

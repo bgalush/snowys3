@@ -253,8 +253,12 @@ suite_rc=0
 		go run . --output="$RESULTS_FILE"
 ) || suite_rc=$?
 
+if [[ "$suite_rc" -ne 0 ]]; then
+	echo "ERROR: Tigris suite exited with non-zero code ${suite_rc}" >&2
+	exit "$suite_rc"
+fi
 if [[ ! -s "$RESULTS_FILE" ]]; then
-	echo "ERROR: Tigris suite exited with code ${suite_rc} without producing ${RESULTS_FILE}" >&2
+	echo "ERROR: Tigris suite exited cleanly without producing ${RESULTS_FILE}" >&2
 	exit 1
 fi
 

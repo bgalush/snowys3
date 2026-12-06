@@ -82,7 +82,11 @@ func (rc *requestContext) handleCreateBucket() error {
 // (1) X-Snowy-Storage-Type header, (2) credential default_bucket_type, (3) server default.
 func resolveCreateBucketType(h http.Header, cred *s3auth.Credential, svc *services.Services) (storage.StorageType, error) {
 	if raw := strings.TrimSpace(h.Get("X-Snowy-Storage-Type")); raw != "" {
-		return storage.ParseStorageType(raw)
+		st, err := storage.ParseStorageType(raw)
+		if err != nil {
+			return "", storage.ErrInvalidStorageType
+		}
+		return st, nil
 	}
 	if cred != nil && cred.Model.DefaultBucketType != nil && cred.Model.DefaultBucketType.Valid() {
 		return *cred.Model.DefaultBucketType, nil

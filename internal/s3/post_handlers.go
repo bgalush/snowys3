@@ -11,6 +11,7 @@ import (
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/sigv4"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/storage/quota"
 	"github.com/bgalush/snowys3/models"
 )
 
@@ -35,6 +36,8 @@ func (rc *requestContext) handlePostObject() error {
 	postReq := rc.r.Clone(rc.ctx())
 	postReq.Body = idleR
 
+	remainingQuota := remainingPostBucketQuota(bkt, rc.svc.Quota)
+
 	upload, err := sigv4.ParseAndVerifyPostStream(
 		rc.ctx(),
 		postReq,
@@ -42,7 +45,7 @@ func (rc *requestContext) handlePostObject() error {
 		rc.h.credentialResolver(rc.svc),
 		sigv4.PostPolicyOptions{
 			Now:            rc.h.currentTime(rc.ctx()),
-			RemainingQuota: -1,
+			RemainingQuota: remainingQuota,
 		},
 	)
 	if err != nil {
@@ -77,6 +80,17 @@ func (rc *requestContext) handlePostObject() error {
 	}
 
 	return rc.writePostUploadResponse(bkt.Name, upload, obj)
+}
+
+func remainingPostBucketQuota(bkt storage.Bucket, qm *quota.Manager) int64 {
+	if bkt.MaxBytes <= 0 {
+		return -1
+	}
+	var inFlight int64
+	if qm != nil {
+		inFlight = qm.InFlightBucketBytes(bkt.ID)
+	}
+	return max(int64(0), bkt.MaxBytes-bkt.LogicalBytes-inFlight)
 }
 
 func validatePostUploadFields(upload *sigv4.PostUpload) error {

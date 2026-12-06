@@ -186,10 +186,10 @@ func initDeclaredTrailers(mode PayloadMode, raw []string) ([]string, map[string]
 		name := strings.ToLower(strings.TrimSpace(item))
 		alg, ok := TrailerNameToAlgorithm(name)
 		if !ok {
-			return nil, nil, "", storage.ChecksumNone, fmt.Errorf("%w: unsupported trailer %q", ErrInvalidArgument, item)
+			return nil, nil, "", storage.ChecksumNone, fmt.Errorf("%w: unsupported declared trailer", ErrInvalidArgument)
 		}
 		if _, dup := declaredSet[name]; dup {
-			return nil, nil, "", storage.ChecksumNone, fmt.Errorf("%w: duplicate declared trailer %q", ErrInvalidArgument, name)
+			return nil, nil, "", storage.ChecksumNone, fmt.Errorf("%w: duplicate declared trailer", ErrInvalidArgument)
 		}
 		if checksumAlg != storage.ChecksumNone {
 			return nil, nil, "", storage.ChecksumNone, fmt.Errorf("%w: multiple checksum trailers are not supported", ErrInvalidArgument)
@@ -413,7 +413,7 @@ func (r *ChunkReader) readAndVerifyTrailers() error {
 
 	for _, decl := range r.declaredTrailers {
 		if _, ok := received[decl]; !ok {
-			return fmt.Errorf("%w: missing declared trailer %q", ErrInvalidDigest, decl)
+			return fmt.Errorf("%w: missing declared trailer", ErrInvalidDigest)
 		}
 	}
 
@@ -484,10 +484,10 @@ func (r *ChunkReader) applyTrailerLine(line string, received map[string]string, 
 	}
 
 	if _, declared := r.declaredSet[name]; !declared {
-		return fmt.Errorf("%w: undeclared trailer header %q", ErrInvalidArgument, name)
+		return fmt.Errorf("%w: undeclared trailer header", ErrInvalidArgument)
 	}
 	if _, dup := received[name]; dup {
-		return fmt.Errorf("%w: duplicate trailer header %q", ErrInvalidArgument, name)
+		return fmt.Errorf("%w: duplicate trailer header", ErrInvalidArgument)
 	}
 	received[name] = val
 	return nil
@@ -516,7 +516,7 @@ func parseChunkHeaderLine(line string, signed bool) (int64, string, error) {
 	}
 
 	if !isStrictHexDigits(sizeHex) || len(sizeHex) > 15 {
-		return 0, "", fmt.Errorf("%w: invalid chunk size %q", ErrInvalidArgument, sizeHex)
+		return 0, "", fmt.Errorf("%w: invalid chunk size", ErrInvalidArgument)
 	}
 	size, err := strconv.ParseInt(sizeHex, 16, 64)
 	if err != nil || size < 0 || size > MaxChunkSize {
@@ -532,7 +532,7 @@ func parseTrailerLine(line string) (string, string, error) {
 	}
 	name := strings.ToLower(strings.TrimSpace(rawName))
 	if !isLowerHeaderToken(name) {
-		return "", "", fmt.Errorf("%w: invalid trailer header name %q", ErrInvalidArgument, rawName)
+		return "", "", fmt.Errorf("%w: invalid trailer header name", ErrInvalidArgument)
 	}
 	return name, trimAllHeaderValue(rawVal), nil
 }

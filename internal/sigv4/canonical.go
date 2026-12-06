@@ -457,7 +457,7 @@ func ParseSignedHeaders(raw string) ([]string, error) {
 	hasHost := false
 	for i, name := range parts {
 		if !isLowerHeaderToken(name) {
-			return nil, fmt.Errorf("%w: invalid signed header name %q", ErrAuthorizationHeaderMalformed, name)
+			return nil, fmt.Errorf("%w: invalid signed header name", ErrAuthorizationHeaderMalformed)
 		}
 		if i > 0 && parts[i-1] >= name {
 			return nil, fmt.Errorf("%w: SignedHeaders must be sorted and unique", ErrAuthorizationHeaderMalformed)
@@ -623,19 +623,19 @@ func ParseCredentialScope(raw string) (string, Scope, error) {
 		return "", Scope{}, fmt.Errorf("%w: invalid access key id in credential", ErrAuthorizationHeaderMalformed)
 	}
 	if len(dateStr) != 8 {
-		return "", Scope{}, fmt.Errorf("%w: invalid scope date %q", ErrAuthorizationHeaderMalformed, dateStr)
+		return "", Scope{}, fmt.Errorf("%w: invalid scope date", ErrAuthorizationHeaderMalformed)
 	}
 	if _, err := time.Parse(DateScopeFormat, dateStr); err != nil {
-		return "", Scope{}, fmt.Errorf("%w: invalid scope date %q", ErrAuthorizationHeaderMalformed, dateStr)
+		return "", Scope{}, fmt.Errorf("%w: invalid scope date", ErrAuthorizationHeaderMalformed)
 	}
 	if region == "" || hasWhitespaceOrControl(region) {
 		return "", Scope{}, fmt.Errorf("%w: invalid region in credential", ErrAuthorizationHeaderMalformed)
 	}
 	if service != RequiredService {
-		return "", Scope{}, fmt.Errorf("%w: unsupported credential service %q", ErrAuthorizationHeaderMalformed, service)
+		return "", Scope{}, fmt.Errorf("%w: unsupported credential service", ErrAuthorizationHeaderMalformed)
 	}
 	if term != Terminator {
-		return "", Scope{}, fmt.Errorf("%w: invalid credential terminator %q", ErrAuthorizationHeaderMalformed, term)
+		return "", Scope{}, fmt.Errorf("%w: invalid credential terminator", ErrAuthorizationHeaderMalformed)
 	}
 	return accessKeyID, Scope{Date: dateStr, Region: region, Service: service}, nil
 }
@@ -666,11 +666,11 @@ func VerifyClockSkew(reqTime, now time.Time, maxSkew time.Duration) error {
 
 func parseStrictAmzDate(raw string) (time.Time, error) {
 	if len(raw) != len(ISO8601BasicFormat) {
-		return time.Time{}, fmt.Errorf("%w: invalid X-Amz-Date %q", ErrAuthorizationHeaderMalformed, raw)
+		return time.Time{}, fmt.Errorf("%w: invalid X-Amz-Date", ErrAuthorizationHeaderMalformed)
 	}
 	t, err := time.Parse(ISO8601BasicFormat, raw)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("%w: invalid X-Amz-Date %q", ErrAuthorizationHeaderMalformed, raw)
+		return time.Time{}, fmt.Errorf("%w: invalid X-Amz-Date", ErrAuthorizationHeaderMalformed)
 	}
 	return t.UTC(), nil
 }
