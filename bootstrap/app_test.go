@@ -1,0 +1,170 @@
+package bootstrap_test
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"go.laravel.com/crypt"
+
+	"github.com/bgalush/snowys3/bootstrap"
+	"github.com/bgalush/snowys3/services"
+)
+
+func TestRelativeDataDirAvoidsDoubleJoinAndUsesDBSubdir(t *testing.T) {
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+
+	app, err := bootstrap.New(bootstrap.Config{
+		DataDir: "./data",
+		Dev:     true,
+	})
+	if err != nil {
+		t.Fatalf("bootstrap.New relative ./data: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	if err := bootstrap.Migrate(context.Background(), app); err != nil {
+		t.Fatalf("bootstrap.Migrate: %v", err)
+	}
+
+	wantDB := filepath.Join(workDir, "data", "db", "snowy.sqlite")
+	if _, err := os.Stat(wantDB); err != nil {
+		t.Fatalf("expected SQLite file at %s: %v", wantDB, err)
+	}
+
+	doubleJoined := filepath.Join(workDir, "data", "data", "snowy.sqlite")
+	if _, err := os.Stat(doubleJoined); !os.IsNotExist(err) {
+		t.Fatalf("unexpected double-joined path exists: %s", doubleJoined)
+	}
+
+	svc := services.From(app.Context(context.Background()))
+	if svc.Dirs.DBPath() != wantDB {
+		t.Fatalf("svc.Dirs.DBPath() = %q, want %q", svc.Dirs.DBPath(), wantDB)
+	}
+	if svc.WriterGate == nil {
+		t.Fatal("expected non-nil WriterGate on services")
+	}
+	if svc.HasPersistentSecretKey {
+		t.Fatal("expected HasPersistentSecretKey = false when SecretKey omitted")
+	}
+}
+
+func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "nvme-db")
+
+	if _, err := bootstrap.New(bootstrap.Config{
+		DataDir:   filepath.Join(base, "data"),
+		SecretKey: "too-short",
+	}); err == nil {
+		t.Fatal("expected error for short raw SecretKey")
+	}
+
+	if _, err := bootstrap.New(bootstrap.Config{
+		DataDir:   filepath.Join(base, "data"),
+		SecretKey: "base64:not-valid-base64!!!",
+	}); err == nil {
+		t.Fatal("expected error for invalid base64 SecretKey")
+	}
+
+	validKey := crypt.GenerateKey(crypt.AES256CBC)
+	app, err := bootstrap.New(bootstrap.Config{
+		DataDir:   filepath.Join(base, "data"),
+		DBDir:     dbDir,
+		SecretKey: validKey,
+	})
+	if err != nil {
+		t.Fatalf("bootstrap.New split volume: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	if err := bootstrap.Migrate(context.Background(), app); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dbDir, "snowy.sqlite")); err != nil {
+		t.Fatalf("expected SQLite file in split DBDir: %v", err)
+	}
+
+	svc := services.From(app.Context(context.Background()))
+	if !svc.HasPersistentSecretKey {
+		t.Fatal("expected HasPersistentSecretKey = true")
+	}
+
+	// Also accept a 64-byte hex key cleanly.
+	appHex, err := bootstrap.New(bootstrap.Config{
+		DataDir:   filepath.Join(base, "data-hex"),
+		SecretKey: strings.Repeat("a", 64),
+	})
+	if err != nil {
+		t.Fatalf("bootstrap.New hex key: %v", err)
+	}
+	_ = appHex.Close()
+}
+
+func TestProductionTrustHostsAndTrustedProxies(t *testing.T) {
+	app, err := bootstrap.New(bootstrap.Config{
+		DataDir:    t.TempDir(),
+		ListenAddr: "127.0.0.1:9000",
+		PublicURL:  "https://s3.example.test",
+		Dev:        false,
+	})
+	if err != nil {
+		t.Fatalf("bootstrap.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	// 1. Untrusted Host in production -> 400 Bad Request.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://evil.example/snowy", nil)
+	req.RemoteAddr = "203.0.113.5:50000"
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("untrusted Host status = %d, want 400", rec.Code)
+	}
+
+	// 2. Trusted PublicURL host -> 200 OK.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "https://s3.example.test/snowy", nil)
+	req.RemoteAddr = "203.0.113.5:50000"
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PublicURL Host status = %d, want 200", rec.Code)
+	}
+
+	// 3. Untrusted remote peer spoofing X-Forwarded-Host: evil.example is stripped and ignored.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/snowy", nil)
+	req.RemoteAddr = "203.0.113.5:50000"
+	req.Header.Set("X-Forwarded-Host", "evil.example")
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("spoofed X-Forwarded-Host from untrusted peer should be ignored, got status %d", rec.Code)
+	}
+
+	// 4. Trusted loopback proxy forwarding X-Forwarded-Host: s3.example.test is honored and passes TrustHosts.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/snowy", nil)
+	req.RemoteAddr = "127.0.0.1:50000"
+	req.Header.Set("X-Forwarded-Host", "s3.example.test")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("trusted proxy X-Forwarded-Host status = %d, want 200", rec.Code)
+	}
+
+	// 5. Trusted loopback proxy forwarding an untrusted X-Forwarded-Host is rejected by TrustHosts.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/snowy", nil)
+	req.RemoteAddr = "127.0.0.1:50000"
+	req.Header.Set("X-Forwarded-Host", "evil.example")
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("trusted proxy with untrusted X-Forwarded-Host status = %d, want 400", rec.Code)
+	}
+}

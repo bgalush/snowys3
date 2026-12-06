@@ -2,15 +2,28 @@ package server_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bgalush/snowys3/internal/server"
+	"github.com/bgalush/snowys3/internal/storage/layout"
 )
 
 func TestServerSinglePortRoutingAndEnvIsolation(t *testing.T) {
@@ -85,16 +98,438 @@ func TestReadyzFailsWhenDatabaseClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
+	t.Cleanup(func() { _ = srv.Close() })
 
 	if err := srv.App.Close(); err != nil {
 		t.Fatalf("App.Close: %v", err)
 	}
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/snowy/readyz", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/snowy/readyz", nil)
 	srv.Handler.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("GET /snowy/readyz after Close = %d, want 503", rec.Code)
 	}
+}
+
+func TestRawPathPreservationNoServeMuxRedirects(t *testing.T) {
+	var seenPaths []string
+	captureS3 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPaths = append(seenPaths, r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	srv, err := server.New(context.Background(), server.Config{
+		DataDir:           t.TempDir(),
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		S3Handler:         captureS3,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPut, "/data/a//b.txt"},
+		{http.MethodGet, "/data/a//b.txt"},
+		{http.MethodGet, "/data/a/../b.txt"},
+		{http.MethodGet, "/data/./b.txt"},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, "http://127.0.0.1:9000"+tc.path, nil)
+		srv.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s status = %d (location=%q), want 200 without 301 redirect", tc.method, tc.path, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+
+	want := []string{"/data/a//b.txt", "/data/a//b.txt", "/data/a/../b.txt", "/data/./b.txt"}
+	if len(seenPaths) != len(want) {
+		t.Fatalf("seenPaths = %v, want %v", seenPaths, want)
+	}
+	for i := range want {
+		if seenPaths[i] != want[i] {
+			t.Fatalf("seenPaths[%d] = %q, want %q", i, seenPaths[i], want[i])
+		}
+	}
+}
+
+func TestReservedSnowyS3ErrorsAndControlPlanePassThrough(t *testing.T) {
+	srv, err := server.New(context.Background(), server.Config{
+		DataDir:           t.TempDir(),
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	for _, tc := range []struct {
+		name      string
+		method    string
+		target    string
+		auth      string
+		accept    string
+		wantCode  int
+		wantXML   bool
+		emptyBody bool
+	}{
+		{"PUT /snowy", http.MethodPut, "/snowy", "", "", http.StatusBadRequest, true, false},
+		{"DELETE /snowy", http.MethodDelete, "/snowy", "", "", http.StatusBadRequest, true, false},
+		{"POST /snowy", http.MethodPost, "/snowy", "", "", http.StatusBadRequest, true, false},
+		{"HEAD /snowy S3", http.MethodHead, "/snowy", "", "", http.StatusBadRequest, false, true},
+		{"SigV4 GET /snowy", http.MethodGet, "/snowy", "AWS4-HMAC-SHA256 Credential=abc/20261206/us-east-1/s3/aws4_request", "text/html", http.StatusBadRequest, true, false},
+		{"SigV4 GET /snowy/key", http.MethodGet, "/snowy/key", "AWS4-HMAC-SHA256 Credential=abc/20261206/us-east-1/s3/aws4_request", "", http.StatusBadRequest, true, false},
+		{"Presigned GET /snowy", http.MethodGet, "/snowy?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef", "", "text/html", http.StatusBadRequest, true, false},
+		{"Browser GET /snowy", http.MethodGet, "/snowy", "", "text/html", http.StatusOK, false, false},
+		{"API GET /snowy/api/status", http.MethodGet, "/snowy/api/status", "", "application/json", http.StatusOK, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(tc.method, "http://127.0.0.1:9000"+tc.target, nil)
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			if tc.accept != "" {
+				req.Header.Set("Accept", tc.accept)
+			}
+			srv.Handler.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tc.wantCode, rec.Body.String())
+			}
+			if tc.wantXML && !strings.Contains(rec.Body.String(), "<Code>InvalidBucketName</Code>") {
+				t.Fatalf("expected InvalidBucketName XML, got %q", rec.Body.String())
+			}
+			if tc.emptyBody && rec.Body.Len() != 0 {
+				t.Fatalf("expected empty body for HEAD, got %q", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestRootRedirectOnlyForHTMLBrowsers(t *testing.T) {
+	srv, err := server.New(context.Background(), server.Config{
+		DataDir:           t.TempDir(),
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// HTML browser gets 302 -> /snowy.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/", nil)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/snowy" {
+		t.Fatalf("browser GET / = %d Location=%q, want 302 /snowy", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// Non-browser unsigned S3 clients get 403 AccessDenied XML.
+	for _, accept := range []string{"", "*/*", "application/xml", "text/html;q=0"} {
+		rec = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/", nil)
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		srv.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "<Code>AccessDenied</Code>") {
+			t.Fatalf("unsigned GET / (Accept=%q) = %d %q, want 403 AccessDenied XML", accept, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Authenticated GET / does not redirect even with Accept: text/html.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/", nil)
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=abc/20261206/us-east-1/s3/aws4_request")
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code == http.StatusFound {
+		t.Fatalf("signed GET / unexpectedly redirected to %q", rec.Header().Get("Location"))
+	}
+}
+
+func TestVirtualHostedRoutingBypassesControlPlane(t *testing.T) {
+	var seen []string
+	srv, err := server.New(context.Background(), server.Config{
+		DataDir:           t.TempDir(),
+		S3Domain:          "s3.example.test",
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		S3Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen = append(seen, r.Host+r.URL.Path)
+			w.WriteHeader(http.StatusAccepted)
+		}),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Virtual-hosted GET / with Accept: text/html goes to S3, not /snowy redirect.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://my.dotted.bucket.s3.example.test:9000/", nil)
+	req.Header.Set("Accept", "text/html")
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("virtual-hosted GET / status = %d, want 202 (S3)", rec.Code)
+	}
+
+	// Virtual-hosted /snowy/healthz goes to S3, not Control Plane probe.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "http://photos.s3.example.test/snowy/healthz", nil)
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("virtual-hosted /snowy/healthz status = %d, want 202 (S3)", rec.Code)
+	}
+
+	// Apex domain s3.example.test still routes /snowy to Control Plane.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "http://s3.example.test/snowy", nil)
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("apex GET /snowy status = %d, want 200", rec.Code)
+	}
+
+	if len(seen) != 2 {
+		t.Fatalf("S3 handler saw %v, want 2 requests", seen)
+	}
+}
+
+func TestProxyResolverPrecedenceAndSpoofingProtection(t *testing.T) {
+	r, err := server.NewProxyResolver([]string{"127.0.0.1/8", "::1/128"}, "")
+	if err != nil {
+		t.Fatalf("NewProxyResolver: %v", err)
+	}
+
+	// Untrusted peer cannot spoof X-Forwarded-Host, X-Forwarded-Proto, or X-Forwarded-For.
+	req := httptest.NewRequest(http.MethodGet, "http://s3.internal:9000/", nil)
+	req.RemoteAddr = "203.0.113.10:44321"
+	req.Header.Set("X-Forwarded-Host", "evil.example")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-For", "198.51.100.7")
+
+	if got := r.EffectiveBaseURL(req); got != "http://s3.internal:9000" {
+		t.Fatalf("untrusted EffectiveBaseURL = %q, want http://s3.internal:9000", got)
+	}
+	if got := r.ClientIP(req); got != "203.0.113.10" {
+		t.Fatalf("untrusted ClientIP = %q, want 203.0.113.10", got)
+	}
+
+	// Trusted loopback peer honors X-Forwarded-*.
+	req.RemoteAddr = "127.0.0.1:44321"
+	req.Header.Set("X-Forwarded-Host", "cdn.example.com")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-For", "198.51.100.7, 127.0.0.2")
+
+	if got := r.EffectiveBaseURL(req); got != "https://cdn.example.com" {
+		t.Fatalf("trusted EffectiveBaseURL = %q, want https://cdn.example.com", got)
+	}
+	if got := r.ClientIP(req); got != "198.51.100.7" {
+		t.Fatalf("trusted ClientIP = %q, want 198.51.100.7", got)
+	}
+
+	// Explicit --public-url always takes precedence over trusted forwarded headers.
+	rPub, err := server.NewProxyResolver([]string{"127.0.0.1/8"}, "https://public.example.com/")
+	if err != nil {
+		t.Fatalf("NewProxyResolver publicURL: %v", err)
+	}
+	if got := rPub.EffectiveBaseURL(req); got != "https://public.example.com" {
+		t.Fatalf("publicURL EffectiveBaseURL = %q, want https://public.example.com", got)
+	}
+}
+
+func TestProductionHostRejectionAndProbeBypass(t *testing.T) {
+	srv, err := server.New(context.Background(), server.Config{
+		DataDir:           t.TempDir(),
+		PublicURL:         "https://storage.example.test",
+		WorkerConcurrency: 1,
+		Dev:               false,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Control plane rejects untrusted Host.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://evil.example/snowy/api/status", nil)
+	req.RemoteAddr = "203.0.113.2:1234"
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("untrusted Host /snowy/api/status = %d, want 400", rec.Code)
+	}
+
+	// Probes bypass TrustHosts so kubelet pod-IP scrapes succeed.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "http://10.244.0.15:9000/snowy/healthz", nil)
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pod-IP /snowy/healthz = %d, want 200", rec.Code)
+	}
+}
+
+func TestAdvisoryLockBlocksConcurrentServerOnSameDBDir(t *testing.T) {
+	dataDir := t.TempDir()
+
+	srv1, err := server.New(context.Background(), server.Config{
+		DataDir:           dataDir,
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("first server.New: %v", err)
+	}
+
+	if _, err := server.New(context.Background(), server.Config{
+		DataDir:           dataDir,
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}); !errors.Is(err, layout.ErrLocked) {
+		_ = srv1.Close()
+		t.Fatalf("second server.New err = %v, want layout.ErrLocked", err)
+	}
+
+	if err := srv1.Close(); err != nil {
+		t.Fatalf("srv1.Close: %v", err)
+	}
+
+	srv2, err := server.New(context.Background(), server.Config{
+		DataDir:           dataDir,
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New after Close: %v", err)
+	}
+	_ = srv2.Close()
+}
+
+func TestTLSValidationAndHTTPSServing(t *testing.T) {
+	// Mismatched flags fail startup before binding.
+	if _, err := server.New(context.Background(), server.Config{
+		DataDir: t.TempDir(),
+		TLSCert: "/nonexistent/cert.pem",
+	}); err == nil {
+		t.Fatal("expected error when --tls-cert is set without --tls-key")
+	}
+	if _, err := server.New(context.Background(), server.Config{
+		DataDir: t.TempDir(),
+		TLSKey:  "/nonexistent/key.pem",
+	}); err == nil {
+		t.Fatal("expected error when --tls-key is set without --tls-cert")
+	}
+
+	certPath, keyPath, pool := generateSelfSignedCert(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv, err := server.New(ctx, server.Config{
+		DataDir:           t.TempDir(),
+		TLSCert:           certPath,
+		TLSKey:            keyPath,
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New with TLS: %v", err)
+	}
+	if !srv.TLSEnabled() {
+		t.Fatal("expected srv.TLSEnabled() == true")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ServeListener(ctx, ln)
+	}()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:    pool,
+				MinVersion: tls.VersionTLS12,
+			},
+		},
+	}
+
+	resp, err := client.Get("https://" + ln.Addr().String() + "/snowy/healthz")
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("HTTPS GET /snowy/healthz: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTPS GET /snowy/healthz status = %d, want 200", resp.StatusCode)
+	}
+	if resp.TLS == nil || resp.TLS.Version < tls.VersionTLS12 {
+		t.Fatalf("expected TLS >= 1.2, got %+v", resp.TLS)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("ServeListener shutdown: %v", err)
+	}
+}
+
+func generateSelfSignedCert(t *testing.T) (string, string, *x509.CertPool) {
+	t.Helper()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("MarshalECPrivateKey: %v", err)
+	}
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(certPEM)
+	return certPath, keyPath, pool
 }

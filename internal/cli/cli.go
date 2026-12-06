@@ -1,0 +1,198 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/spf13/cobra"
+
+	"github.com/bgalush/snowys3/internal/build"
+	"github.com/bgalush/snowys3/internal/server"
+	"github.com/bgalush/snowys3/internal/storage/layout"
+)
+
+// Execute runs the SnowyS3 CLI with explicit args and stdio streams and returns the process exit code.
+func Execute(args []string, in io.Reader, out, errOut io.Writer) int {
+	return ExecuteContext(context.Background(), args, in, out, errOut)
+}
+
+// ExecuteContext runs the SnowyS3 CLI under ctx and returns the process exit code.
+func ExecuteContext(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) int {
+	root := NewRootCmd(in, out, errOut)
+	root.SetArgs(args)
+	if err := root.ExecuteContext(ctx); err != nil {
+		_, _ = fmt.Fprintf(errOut, "Error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// NewRootCmd constructs the Cobra command tree without global os.Args or os.Exit side effects.
+func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
+	root := &cobra.Command{
+		Use:           "snowy",
+		Short:         "SnowyS3 S3-compatible object storage server and CLI",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+	}
+	root.CompletionOptions.DisableDefaultCmd = true
+	root.SetIn(in)
+	root.SetOut(out)
+	root.SetErr(errOut)
+
+	root.AddCommand(
+		newVersionCmd(),
+		newServeCmd(),
+		newRestoreCmd(),
+		newCompletionCmd(),
+	)
+	return root
+}
+
+func newVersionCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "Print version information",
+		Args:  cobra.NoArgs,
+		Run: func(cmd *cobra.Command, _ []string) {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "snowy %s (%s, %s)\n", build.Version, build.Commit, build.Date)
+		},
+	}
+}
+
+func newServeCmd() *cobra.Command {
+	var flags serveFlagValues
+
+	cmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Start the SnowyS3 server",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := ResolveServeConfig(cmd.Flags(), &flags, os.LookupEnv)
+			if err != nil {
+				return err
+			}
+
+			dataDir := cfg.DataDir
+			if cfg.Dev && !cfg.DataDirExplicit {
+				tmpDir, err := os.MkdirTemp("", "snowy-dev-*")
+				if err != nil {
+					return fmt.Errorf("create temp data dir: %w", err)
+				}
+				defer func() { _ = os.RemoveAll(tmpDir) }()
+				dataDir = tmpDir
+			}
+
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			srv, err := server.New(ctx, server.Config{
+				DataDir:           dataDir,
+				DBDir:             cfg.DBDir,
+				CASDir:            cfg.CASDir,
+				BucketsDir:        cfg.BucketsDir,
+				BackupDir:         cfg.BackupDir,
+				ListenAddr:        cfg.ListenAddr,
+				PublicURL:         cfg.PublicURL,
+				S3Domain:          cfg.S3Domain,
+				SecretKey:         cfg.SecretKey,
+				TrustedProxies:    cfg.TrustedProxies,
+				TLSCert:           cfg.TLSCert,
+				TLSKey:            cfg.TLSKey,
+				MetricsPublic:     cfg.MetricsPublic,
+				Dev:               cfg.Dev,
+				WorkerConcurrency: cfg.WorkerConcurrency,
+			})
+			if err != nil {
+				return err
+			}
+
+			ln, err := net.Listen("tcp", cfg.ListenAddr)
+			if err != nil {
+				_ = srv.Close()
+				return err
+			}
+
+			scheme := "http"
+			if srv.TLSEnabled() {
+				scheme = "https"
+			}
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "SnowyS3 listening on %s://%s (control plane: %s://%s/snowy)\n", scheme, ln.Addr(), scheme, ln.Addr())
+			return srv.ServeListener(ctx, ln)
+		},
+	}
+
+	flags.bind(cmd.Flags())
+	return cmd
+}
+
+func newRestoreCmd() *cobra.Command {
+	var flags restoreFlagValues
+
+	cmd := &cobra.Command{
+		Use:   "restore <snapshot-file>",
+		Short: "Restore SQLite metadata from an offline snapshot and reconcile storage",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := ResolveRestoreConfig(cmd.Flags(), &flags, args[0], os.LookupEnv)
+			if err != nil {
+				return err
+			}
+
+			info, err := os.Stat(cfg.SnapshotFile)
+			if err != nil {
+				return fmt.Errorf("stat snapshot %s: %w", cfg.SnapshotFile, err)
+			}
+			if info.IsDir() {
+				return fmt.Errorf("snapshot path %s is a directory", cfg.SnapshotFile)
+			}
+
+			if !cfg.Yes {
+				return errors.New("restore requires confirmation; pass -y/--yes in non-interactive mode")
+			}
+
+			if err := cfg.Dirs.EnsureDBDir(); err != nil {
+				return err
+			}
+			lock, err := layout.AcquireLock(cfg.Dirs.LockPath())
+			if err != nil {
+				return err
+			}
+			defer func() { _ = lock.Release() }()
+
+			return errors.New("offline restore workflow is not implemented yet")
+		},
+	}
+
+	flags.bind(cmd.Flags())
+	return cmd
+}
+
+func newCompletionCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:                   "completion [bash|zsh|fish]",
+		Short:                 "Generate shell completion script",
+		DisableFlagsInUseLine: true,
+		ValidArgs:             []string{"bash", "zsh", "fish"},
+		Args:                  cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			switch args[0] {
+			case "bash":
+				return cmd.Root().GenBashCompletionV2(out, true)
+			case "zsh":
+				return cmd.Root().GenZshCompletion(out)
+			case "fish":
+				return cmd.Root().GenFishCompletion(out, true)
+			default:
+				return fmt.Errorf("unsupported shell %q: expected bash, zsh, or fish", args[0])
+			}
+		},
+	}
+}

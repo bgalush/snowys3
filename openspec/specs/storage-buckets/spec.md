@@ -14,11 +14,15 @@ The system SHALL support three bucket kinds—`cas` (persistent content-addressa
 - **THEN** the system rejects the request with a validation error and leaves `storage_type` unchanged
 
 ### Requirement: Pure In-RAM State for Memory Buckets
-For `memory` buckets, the system SHALL persist only the `buckets` table row in SQLite (preserving ownership and `bucket_grants` foreign keys), while storing all `memory` bucket objects, segment manifests, multipart uploads, and shared deduplicated blobs exclusively in Go RAM bounded by `memory_max_bytes`.
+For `memory` buckets, the system SHALL persist only the `buckets` table row in SQLite (preserving ownership and `bucket_grants` foreign keys), while storing all `memory` bucket objects, segment manifests, multipart uploads, and shared deduplicated blobs exclusively in Go RAM bounded by `memory_max_bytes`, rejecting writes that exceed `memory_max_bytes` with `403 QuotaExceeded` without evicting committed objects.
 
 #### Scenario: Memory bucket uploads perform zero disk writes and reset on restart
 - **WHEN** objects are uploaded to a `memory` bucket and the server later restarts
 - **THEN** uploads perform zero disk or SQLite object-row writes, and after restart the `memory` bucket row remains in SQLite with zero objects
+
+#### Scenario: Exceeding memory_max_bytes rejects new uploads without eviction
+- **WHEN** `memory_max_bytes` is reached by committed blobs, active multipart parts, and in-flight reservations
+- **THEN** a subsequent upload is rejected with `403 QuotaExceeded` and all previously committed `memory` objects remain intact
 
 ### Requirement: S3 Bucket Naming Rules and Sole Reserved Name
 Bucket names MUST conform to AWS general-purpose bucket rules (`3–63` chars `[a-z0-9.-]`, alphanumeric start/end, no `..`, no `.-`/`-.`, not IPv4, no AWS reserved prefixes/suffixes), with `snowy` as the sole reserved bucket name in the system.
@@ -35,15 +39,19 @@ Across all surfaces, the server default bucket kind SHALL be `cas` (`memory` und
 - **THEN** `photos` is created as `filetree` and `cache` is created as `memory`
 
 ### Requirement: Concrete Split-Volume Data Directory Layout
-Under `SNOWY_SERVER_DATA_DIR` (with per-subtree overrides `SNOWY_SERVER_DB_DIR`, `SNOWY_SERVER_CAS_DIR`, `SNOWY_SERVER_BUCKETS_DIR`, `SNOWY_SERVER_BACKUP_DIR`), on-disk paths MUST follow:
-- `db/snowy.sqlite` (plus `-wal` and `-shm`)
-- `cas/blobs/{aa}/{sha256}` (256 lowercase hex dirs `00`..`ff`, file mode `0444`) and `cas/staging/put-{uuid}.tmp`
+Under `SNOWY_SERVER_DATA_DIR` (with overrides `SNOWY_SERVER_DB_DIR`, `SNOWY_SERVER_CAS_DIR`, `SNOWY_SERVER_BUCKETS_DIR`, `SNOWY_SERVER_BACKUP_DIR` resolved via `filepath.Abs`), paths MUST follow:
+- `db/snowy.sqlite` (plus `-wal`, `-shm`, `db/snowy.lock`)
+- `cas/blobs/{aa}/{sha256}` (256 hex dirs `00`..`ff`, mode `0444`) and `cas/staging/put-{uuid}.tmp`
 - `buckets/{bucket}/{key...}` and `buckets/{bucket}/.snowy-staging/`
 - `backups/snowy-{YYYYMMDDTHHMMSSZ}.sqlite`
 
 #### Scenario: Split NVMe and NAS mount layout preserves atomic renames
 - **WHEN** `SNOWY_SERVER_DB_DIR` is on NVMe and `SNOWY_SERVER_CAS_DIR` and `SNOWY_SERVER_BUCKETS_DIR` are on separate HDD mounts
 - **THEN** CAS staging stays inside `SNOWY_SERVER_CAS_DIR` and `filetree` staging stays inside each bucket directory so every `rename` stays on one filesystem
+
+#### Scenario: Relative data-dir resolves cleanly without path double-joining
+- **WHEN** `snowy serve` runs with a relative `--data-dir ./data`
+- **THEN** the database opens at `<abs_data_dir>/db/snowy.sqlite` rather than joining relative paths twice
 
 ### Requirement: Unversioned v1 Contract with Versioning Schema Seam
 In v1, all buckets SHALL operate unversioned (`GetBucketVersioning` returns empty `<VersioningConfiguration/>` and `PutBucketVersioning` returns `501 NotImplemented`), while storing CAS objects with `int64` `id`, `version_id = 'null'`, and `is_latest = true` for post-1.0 versioning compatibility.
@@ -53,8 +61,19 @@ In v1, all buckets SHALL operate unversioned (`GetBucketVersioning` returns empt
 - **THEN** `GetBucketVersioning` returns `200 OK` with empty `<VersioningConfiguration/>` and `PutBucketVersioning` returns `501 NotImplemented`
 
 ### Requirement: Linearizable Unversioned Conditional Writes
-Unversioned `PutObject` with `If-None-Match: *` or `If-Match: "<etag>"` MUST execute as a linearizable compare-and-swap across all three bucket kinds (`cas`, `filetree`, and `memory`).
+Unversioned `PutObject` with `If-None-Match: *` or `If-Match: "<etag>"` MUST execute as a linearizable compare-and-swap across all three bucket kinds (`cas`, `filetree`, and `memory`), normalizing quoted/unquoted ETags, and `GetObject`/`HeadObject`/`CopyObject` MUST enforce conditional `If-Match`, `If-None-Match`, `If-Modified-Since`, and `If-Unmodified-Since` preconditions (`304` or `412`).
 
 #### Scenario: Concurrent create-only conditional writes race on same key
 - **WHEN** two concurrent `PutObject` requests with `If-None-Match: *` target the same `(bucket, key)` on any bucket kind
 - **THEN** at most one succeeds with `200 OK` and the loser fails with `412 PreconditionFailed`
+
+#### Scenario: Conditional GetObject returns 304 Not Modified on matching ETag
+- **WHEN** a client sends `GetObject` with `If-None-Match` matching the object's ETag
+- **THEN** the server responds with `304 Not Modified` and no payload body
+
+### Requirement: Canonical Storage Metadata Schema and Object Metadata Limits
+SQLite storage tables (`buckets`, `objects`, `object_segments`, `blobs`, `multipart_uploads`, `multipart_parts`) SHALL enforce foreign-key integrity, default missing `Content-Type` to `application/octet-stream`, cap `x-amz-meta-*` user metadata at 2 KiB (`400 MetadataTooLarge`), and reject unrecognized `X-Snowy-Storage-Type` header values with `400 InvalidArgument`.
+
+#### Scenario: Invalid X-Snowy-Storage-Type rejected on CreateBucket
+- **WHEN** a client calls `CreateBucket` with `X-Snowy-Storage-Type: invalid`
+- **THEN** the server rejects the request with `400 InvalidArgument` without creating a bucket

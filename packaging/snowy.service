@@ -20,6 +20,11 @@ EnvironmentFile=-/etc/snowy/snowy.env
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
+# When splitting volumes (SNOWY_SERVER_DB_DIR, SNOWY_SERVER_CAS_DIR,
+# SNOWY_SERVER_BUCKETS_DIR, SNOWY_SERVER_BACKUP_DIR), add those mount paths
+# via `systemctl edit snowy.service`:
+#   [Service]
+#   ReadWritePaths=/mnt/nvme/snowy-db /mnt/nas/snowy-cas /mnt/nas/snowy-buckets
 ReadWritePaths=/var/lib/snowy
 PrivateTmp=yes
 PrivateDevices=yes

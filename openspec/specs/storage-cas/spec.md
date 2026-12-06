@@ -14,7 +14,7 @@ In `cas` and `memory` buckets, a single-part `PutObject` SHALL store its payload
 - **THEN** only one physical blob file is stored in `cas/blobs/{aa}/{sha256}` and each bucket holds independent `objects` and `object_segments` rows
 
 ### Requirement: Zero-Copy Part-Manifest Multipart Uploads and Copies
-Each `UploadPart` in `cas` and `memory` buckets SHALL write its payload directly as an immutable CAS blob, and `CompleteMultipartUpload` MUST commit ordered `object_segments` rows (`seq`, `byte_offset`, `size`, `blob_id`) without re-reading, concatenating, or re-hashing part bytes. Intra-store `CopyObject` MUST clone metadata rows without copying payload bytes.
+Each `UploadPart` in `cas` and `memory` buckets SHALL write its payload directly as an immutable CAS blob, and `CompleteMultipartUpload` MUST commit ordered `object_segments` rows (`seq`, `byte_offset`, `blob_offset`, `size`, `blob_id`) without re-reading, concatenating, or re-hashing part bytes. Intra-store `CopyObject` and `UploadPartCopy` MUST clone segment slices zero-copy; cross-kind copies MUST stream bytes.
 
 #### Scenario: Zero-copy CompleteMultipartUpload
 - **WHEN** a client uploads three parts via `UploadPart` to a `cas` bucket and calls `CompleteMultipartUpload`
@@ -36,7 +36,7 @@ Each `blobs` record SHALL store `size` (logical plaintext bytes), `stored_size` 
 - **THEN** the system streams the exact requested byte range seamlessly across the corresponding slices of both part blobs
 
 ### Requirement: Reference-Counted Eager Unlink
-Live references to a CAS blob SHALL be derived from committed `object_segments` rows and active staged multipart part rows. When any delete, overwrite, or abort leaves a blob with zero references, the system MUST eagerly remove the blob row and unlink the file under per-digest synchronization.
+Live references to a CAS blob SHALL be derived from committed `object_segments` rows and active staged multipart part rows. When any delete, overwrite, or abort leaves a blob with zero references, the system MUST eagerly delete the `blobs` row and unlink the file (clearing read-only attributes on Windows) under per-digest synchronization shared with upload commits.
 
 #### Scenario: Deleting one tenant's copy preserves shared blob
 - **WHEN** Bucket A and Bucket B both reference blob `d` and Bucket A deletes its object
@@ -47,8 +47,33 @@ Live references to a CAS blob SHALL be derived from committed `object_segments` 
 - **THEN** the system unlinks blob `d` from `cas/blobs/` and deletes its `blobs` row immediately
 
 ### Requirement: Crash-Orphan Blob Sweeper
-A periodic background sweeper SHALL identify and delete any `blobs` rows with zero references and any unreferenced files in `cas/blobs/` or `cas/staging/` left behind by an unclean process termination, acquiring the same per-digest synchronization before unlinking.
+A periodic background sweeper SHALL identify and delete any `blobs` rows with zero references and any unreferenced files in `cas/blobs/` or `cas/staging/` left behind by an unclean process termination, acquiring per-digest synchronization for blobs and skipping in-flight staging files registered in memory or newer than the server boot watermark.
 
 #### Scenario: Sweeper removes orphan blob after unclean crash
 - **WHEN** a crash leaves an unreferenced blob file in `cas/blobs/` with no `object_segments` or active multipart references
 - **THEN** the next sweeper run verifies zero references under per-digest lock and removes the orphan file
+
+#### Scenario: Sweeper skips active in-flight staging file
+- **WHEN** the sweeper runs while a concurrent `PutObject` is streaming into `cas/staging/put-{uuid}.tmp`
+- **THEN** the active staging file is skipped and completes normally
+
+### Requirement: Zero-Byte Object Representation
+Single-part 0-byte `PutObject` in `cas` and `memory` buckets SHALL reference the canonical empty SHA-256 blob (`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`) via a zero-length segment, returning `200 OK` on `GetObject` and `416 InvalidRange` on any `Range` header request.
+
+#### Scenario: Range GET on 0-byte object returns 416 InvalidRange
+- **WHEN** a client uploads a 0-byte object and sends `GET` with `Range: bytes=0-0`
+- **THEN** the server responds with `416 Range Not Satisfiable` (`InvalidRange`)
+
+### Requirement: Multipart Upload Part Bounds and Cleanup
+Multipart uploads MUST validate `1..10000` part numbers, reject non-final parts smaller than 5 MiB at `CompleteMultipartUpload` with `400 EntityTooSmall`, compute `<md5-of-raw-part-md5s>-N` ETags, and eagerly unlink replaced or unused uploaded parts upon completion or part overwrite.
+
+#### Scenario: Non-final part under 5 MiB rejected at CompleteMultipartUpload
+- **WHEN** a client uploads a 1 MiB part 1 followed by part 2 and calls `CompleteMultipartUpload`
+- **THEN** the server rejects completion with `400 EntityTooSmall`
+
+### Requirement: Corrupted CAS Blob Healing on Re-Upload
+When an upload computes digest `d` matching an existing `blobs` row flagged with `corrupted_at`, `CasBackend` MUST atomically replace the corrupted file on disk under `digestLock(d)` and clear `corrupted_at` rather than deduplicating onto the corrupt file.
+
+#### Scenario: Re-uploading valid payload heals previously corrupted CAS blob
+- **WHEN** blob `d` is flagged with `corrupted_at` and a client uploads uncorrupted bytes with digest `d`
+- **THEN** the server atomically replaces the corrupted file on disk and clears `corrupted_at`

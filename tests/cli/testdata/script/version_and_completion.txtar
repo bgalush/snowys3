@@ -1,0 +1,30 @@
+# Verify version output, shell completions, and host vs client flag boundary.
+
+exec snowy version
+stdout '^snowy '
+
+exec snowy completion bash
+stdout '__start_snowy'
+
+exec snowy completion zsh
+stdout '#compdef snowy'
+
+exec snowy completion fish
+stdout 'complete -c snowy'
+
+! exec snowy completion invalid-shell
+stderr 'invalid argument'
+
+exec snowy serve --help
+! stdout '--addr'
+! stdout '--token'
+! stdout '--profile'
+stdout '--db-dir'
+stdout '--trusted-proxies'
+
+exec snowy restore --help
+! stdout '--addr'
+! stdout '--token'
+! stdout '--profile'
+stdout '--db-dir'
+stdout '--yes'
