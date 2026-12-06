@@ -13,4 +13,4 @@
 ## 3. Fuzz Targets & Public S3 Conformance CI Gates
 
 - [x] 3.1 Add all required `FuzzXxx` targets (`SafePath`, SigV4, `aws-chunked`, `POST` policy, `Range`, copy/rename-source, S3 XML, trusted-proxy) with committed `testdata/fuzz/` seeds and update `.github/workflows/fuzz.yml` (`set -o pipefail` + crasher artifact upload); verify `go test -race ./...` replays all seeds.
-- [ ] 3.2 Add the PR Tigris S3 compatibility suite + committed pass-list ratchet (`SNOWY_SERVER_DEFAULT_BUCKET_TYPE=cas`) to `.github/workflows/ci.yml` and add a scheduled/pre-release Ceph `s3-tests` workflow across `cas` and `filetree` with a committed v1 exclusion manifest; verify local execution against `snowy serve --dev`.
+- [x] 3.2 Add the PR Tigris S3 compatibility suite + committed pass-list ratchet (`SNOWY_SERVER_DEFAULT_BUCKET_TYPE=cas`) to `.github/workflows/ci.yml` and add a scheduled/pre-release Ceph `s3-tests` workflow across `cas` and `filetree` with a committed v1 exclusion manifest; verify local execution against `snowy serve --dev`.

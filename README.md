@@ -1,2 +1,24 @@
-# snowys3
-An s3 server backed by sqlite, for single-node deployments everywhere
+# SnowyS3
+
+Single-node, S3-compatible object storage server and Vault-style CLI distributed as a single static binary (`snowy`, `CGO_ENABLED=0`) backed by pure-Go SQLite.
+
+## Highlights
+
+- **Zero external dependencies:** Pure-Go SQLite, embedded background workers, online `VACUUM INTO` backups, and Prometheus metrics (`/snowy/metrics`) in one binary.
+- **Three per-bucket storage backends:** `cas` (content-addressed SHA-256 deduplication & zero-copy Part-Manifest multipart/copies), `filetree` (plain POSIX directories with online `snowy bucket scan` and live `--watch`), and `memory` (ephemeral RAM).
+- **Vault-style CLI & `snowy s3`:** Manage principals, buckets, prefix-scoped S3 keys, and backups; stream `stdin`/`stdout`, move objects atomically via `RenameObject`, and generate presigned URLs without touching `~/.aws`.
+- **Integrity & safety:** End-to-end S3 checksums, strict quotas with in-flight reservations, background bit-rot scrubber, crash-orphan sweeper, and offline `snowy restore`.
+
+## Quickstart
+
+```sh
+# Start an ephemeral local server on http://127.0.0.1:9000
+snowy serve --dev
+
+# Or run the distroless OCI image with persistent storage
+docker run --rm -p 9000:9000 -v snowy-data:/data ghcr.io/bgalush/snowys3:latest
+```
+
+## Documentation
+
+Full guides and reference documentation live in [`site/content/docs/`](site/content/docs/) and are published at <https://bgalush.github.io/snowys3/docs/>.
