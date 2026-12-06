@@ -1,6 +1,6 @@
 # SnowyS3 v0.1.0 Ceph s3-tests exclusion manifest.
 #
-# Upstream suite: https://github.com/ceph/s3-tests (s3tests_boto3/functional)
+# Upstream suite: https://github.com/ceph/s3-tests (s3tests/functional)
 # Pinned commit:  5b3987116eca0b4b8fa57d6b10f3db57bab196b6
 # Target server:  snowy serve --dev (tested across both cas and filetree backends)
 #
@@ -8,7 +8,7 @@
 # - One pytest `-k` token/pattern per line.
 # - Blank lines and `#` comments are ignored by tests/conformance/run_ceph_s3tests.sh.
 # - Every non-comment line is combined into `not (<p1> or <p2> or ...)` and passed to
-#   `pytest s3tests_boto3/functional -m "not fails_on_aws" -k "<expr>"`.
+#   `python -m pytest s3tests/functional -m "not fails_on_aws" -k "<expr>"`.
 #
 # Ratchet rules:
 # - Do NOT add new exclusions to mask regressions in supported S3 operations
@@ -45,12 +45,14 @@ canned
 # -----------------------------------------------------------------------------
 bucket_policy
 test_iam
-sts
+test_sts
+web_identity
 assume_role
 policy_status
 public_access_block
 access_point
-account
+iam_account
+account_
 
 # -----------------------------------------------------------------------------
 # 4. Object & Bucket Tagging (?tagging)
@@ -58,14 +60,15 @@ account
 # -----------------------------------------------------------------------------
 tagging
 tag_set
-tags
+bucket_tag
+object_tag
 
 # -----------------------------------------------------------------------------
 # 5. Lifecycle Rules (?lifecycle)
 # Not in the v0.1.0 closed subresource allowlist (returns 501 NotImplemented).
 # -----------------------------------------------------------------------------
 lifecycle
-expiration
+lifecycle_expiration
 transition
 
 # -----------------------------------------------------------------------------
@@ -81,7 +84,11 @@ bypass_governance
 # 7. Server-Side Encryption (SSE-S3, SSE-C, SSE-KMS, ?encryption)
 # Server-side encryption is out of scope for v0.1.0 (501 NotImplemented).
 # -----------------------------------------------------------------------------
-sse
+sse_
+ssec
+sse_c
+sse_kms
+sse_s3
 encryption
 kms
 customer_key
@@ -111,8 +118,9 @@ topic
 restore
 glacier
 storage_class
-archive
-tier
+archive_zone
+tiering
+storage_tier
 inventory
 analytics
 metrics
@@ -138,10 +146,10 @@ directory_bucket
 # against 127.0.0.1 without wildcard DNS records.
 # -----------------------------------------------------------------------------
 sigv2
-v2_
+s3v2
 subdomain
 virtual_host
-dns
+dns_name
 
 # -----------------------------------------------------------------------------
 # 13. Ceph RGW-Specific Extensions & Vendor-Only Tests
@@ -151,7 +159,8 @@ dns
 rgw
 swift
 tenant
-lua
+test_lua
+lua_
 ratelimit
 multisite
 reshard

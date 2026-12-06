@@ -10,7 +10,7 @@ SnowyS3 verifies S3 protocol compatibility through two automated conformance gat
 2. **Ceph `s3-tests` Conformance Suite (Weekly + Manual — `.github/workflows/s3-tests.yml`)**
    - Runner: `tests/conformance/run_ceph_s3tests.sh`
    - Exclusion manifest: `tests/conformance/ceph_s3_tests_exclusions.txt`
-   - Runs pinned `ceph/s3-tests` (`s3tests_boto3/functional`, commit `5b3987116eca0b4b8fa57d6b10f3db57bab196b6`) against both `cas` and `filetree` storage backends. Any unexcluded test failure fails the job.
+   - Runs pinned `ceph/s3-tests` (`s3tests/functional`, commit `5b3987116eca0b4b8fa57d6b10f3db57bab196b6`) against both `cas` and `filetree` storage backends. Any unexcluded test failure (or zero-executed-tests filter error) fails the job.
 
 ## Running Locally
 

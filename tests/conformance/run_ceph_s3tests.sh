@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Runs the pinned Ceph `s3-tests` (s3tests_boto3/functional) conformance suite
+# Runs the pinned Ceph `s3-tests` (s3tests/functional) conformance suite
 # against an ephemeral `snowy serve --dev` instance configured with either the
 # `cas` or `filetree` default bucket backend, enforcing the committed v0.1.0
 # exclusion manifest as a ratchet (any unexcluded test failure fails the run).
@@ -35,6 +35,24 @@ import sys
 
 path = sys.argv[1]
 token_re = re.compile(r"^[A-Za-z0-9_.:/\-]+$")
+sentinels = (
+    "s3tests/functional/test_s3.py",
+    "s3tests_boto3/functional/test_s3.py",
+    "s3tests/functional/test_s3.py::test_bucket_listv2_basic",
+    "s3tests/functional/test_s3.py::test_object_head_not_exists",
+    "s3tests/functional/test_s3.py::test_multipart_upload_etags",
+    "s3tests/functional/test_s3.py::test_object_write_read_update_read_delete",
+    "s3tests/functional/test_s3.py::test_presigned_url_expiration",
+    "s3tests/functional/test_s3.py::test_post_object_authenticated_request",
+    "s3tests/functional/test_s3.py::test_cors_origin_response",
+    "s3tests/functional/test_s3.py::test_object_copy_same_bucket",
+    "s3tests/functional/test_s3.py::test_bucket_delete_nonempty",
+    "s3tests/functional/test_s3.py::test_object_read_range",
+    "s3tests/functional/test_s3.py::test_bucket_create_naming_good_starts_alpha",
+    "s3tests/functional/test_s3.py::test_session_token_auth",
+    "s3tests/functional/test_s3.py::test_object_accesses_allowed",
+    "s3tests/functional/test_s3.py::test_evaluate_conditions",
+)
 patterns = []
 seen = set()
 
@@ -49,6 +67,15 @@ with open(path, "r", encoding="utf-8") as fh:
                 file=sys.stderr,
             )
             sys.exit(2)
+        lowered = line.lower()
+        for sentinel in sentinels:
+            if lowered in sentinel.lower():
+                print(
+                    f"ERROR: overly broad exclusion pattern on line {lineno} of {path}: "
+                    f"{line!r} matches supported nodeid {sentinel!r}",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
         if line in seen:
             print(
                 f"ERROR: duplicate exclusion pattern on line {lineno} of {path}: {line!r}",
@@ -63,6 +90,58 @@ if not patterns:
     sys.exit(2)
 
 print("not (" + " or ".join(patterns) + ")")
+PY
+}
+
+verify_junit_xml() {
+	local junit_path="$1"
+	local backend="$2"
+
+	"$PYTHON_BIN" - "$junit_path" "$backend" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+path, backend = sys.argv[1], sys.argv[2]
+try:
+    tree = ET.parse(path)
+except Exception as exc:
+    print(f"ERROR: failed to parse JUnit XML {path}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+root = tree.getroot()
+if root.tag == "testsuite":
+    suites = [root]
+elif root.tag == "testsuites":
+    suites = list(root.findall("testsuite"))
+else:
+    print(f"ERROR: unexpected JUnit XML root element <{root.tag}> in {path}", file=sys.stderr)
+    sys.exit(1)
+
+total = sum(int(s.attrib.get("tests", "0")) for s in suites)
+skipped = sum(int(s.attrib.get("skipped", "0")) for s in suites)
+failures = sum(int(s.attrib.get("failures", "0")) for s in suites)
+errors = sum(int(s.attrib.get("errors", "0")) for s in suites)
+executed = total - skipped
+
+if total <= 0 or executed <= 0:
+    print(
+        f"ERROR: Ceph s3-tests ({backend}) executed 0 tests (total={total}, skipped={skipped}); "
+        "check test path and exclusion filter.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+if failures != 0 or errors != 0:
+    print(
+        f"ERROR: Ceph s3-tests ({backend}) reported failures={failures}, errors={errors} "
+        f"(executed={executed}, total={total}, skipped={skipped}).",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+print(
+    f"PASS: Ceph s3-tests ({backend}) executed={executed} total={total} "
+    f"skipped={skipped} failures={failures} errors={errors}."
+)
 PY
 }
 
@@ -245,7 +324,9 @@ ALT_KEY_JSON="$(snowy_cli key create "ceph-s3tests-alt" \
 ALT_ACCESS_KEY="$(printf '%s' "$ALT_KEY_JSON" | jq -er '.credential.access_key_id')"
 ALT_SECRET_KEY="$(printf '%s' "$ALT_KEY_JSON" | jq -er '.secret_access_key')"
 
-cat >"$S3TEST_CONF" <<EOF
+(
+	umask 077
+	cat >"$S3TEST_CONF" <<EOF
 [DEFAULT]
 host = ${SNOWY_HOST}
 port = ${SNOWY_PORT}
@@ -268,6 +349,8 @@ email = alt@snowys3.local
 access_key = ${ALT_ACCESS_KEY}
 secret_key = ${ALT_SECRET_KEY}
 EOF
+)
+chmod 600 "$S3TEST_CONF"
 
 # Validate generated INI syntax and required sections/keys.
 "$PYTHON_BIN" - "$S3TEST_CONF" <<'PY'
@@ -309,13 +392,22 @@ if [[ -z "$SUITE_DIR" ]]; then
 	echo "Checked out Ceph s3-tests commit: $(git -C "$SUITE_DIR" rev-parse HEAD)"
 fi
 
+if [[ -d "${SUITE_DIR}/s3tests/functional" ]]; then
+	TEST_TARGET="s3tests/functional"
+elif [[ -d "${SUITE_DIR}/s3tests_boto3/functional" ]]; then
+	TEST_TARGET="s3tests_boto3/functional"
+else
+	echo "ERROR: neither s3tests/functional nor s3tests_boto3/functional found under ${SUITE_DIR}" >&2
+	exit 1
+fi
+
 VENV_DIR="${WORK_DIR}/venv"
 echo "Preparing isolated Python virtualenv for Ceph s3-tests..."
 "$PYTHON_BIN" -m venv "$VENV_DIR"
 "${VENV_DIR}/bin/pip" install --quiet --upgrade pip
 "${VENV_DIR}/bin/pip" install --quiet -r "${SUITE_DIR}/requirements.txt" pytest
 
-echo "Running Ceph s3-tests (backend=${STORAGE_BACKEND}) against ${BASE_URL}..."
+echo "Running Ceph s3-tests (${TEST_TARGET}, backend=${STORAGE_BACKEND}) against ${BASE_URL}..."
 (
 	cd "$SUITE_DIR"
 	env \
@@ -327,11 +419,13 @@ echo "Running Ceph s3-tests (backend=${STORAGE_BACKEND}) against ${BASE_URL}..."
 		-u AWS_PROFILE \
 		-u AWS_CONFIG_FILE \
 		-u AWS_SHARED_CREDENTIALS_FILE \
+		PYTHONPATH="$SUITE_DIR" \
 		S3TEST_CONF="$S3TEST_CONF" \
-		"${VENV_DIR}/bin/pytest" \
-			s3tests_boto3/functional \
+		"${VENV_DIR}/bin/python" -m pytest \
+			"$TEST_TARGET" \
 			-m "not fails_on_aws" \
 			-k "$EXCLUSION_EXPR" \
 			--junitxml="$JUNIT_FILE" \
 			-v
 )
+verify_junit_xml "$JUNIT_FILE" "$STORAGE_BACKEND"
