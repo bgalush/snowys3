@@ -40,8 +40,7 @@
         "operationId": "getMetrics",
         "summary": "Prometheus exposition metrics (requires auditor/admin Bearer token unless --metrics-public is enabled)",
         "security": [
-          { "bearerAuth": [] },
-          {}
+          { "bearerAuth": [] }
         ],
         "responses": {
           "200": {

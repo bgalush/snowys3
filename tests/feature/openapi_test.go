@@ -185,20 +185,9 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 				}
 			}
 
-			// Verify security scheme references exist in components.securitySchemes.
-			if secList, ok := op["security"].([]any); ok {
-				for _, entry := range secList {
-					secObj, ok := entry.(map[string]any)
-					if !ok {
-						continue
-					}
-					for schemeName := range secObj {
-						if !definedSchemes[schemeName] {
-							t.Errorf("operation %s %s references undefined securityScheme %q", strings.ToUpper(key), path, schemeName)
-						}
-					}
-				}
-			}
+			// Verify security scheme references exist in components.securitySchemes
+			// and do not include empty anonymous-fallback alternatives.
+			validateOperationSecurity(t, strings.ToUpper(key)+" "+path, op["security"], definedSchemes)
 		}
 	}
 
@@ -363,6 +352,26 @@ func hasSchemaDefinition(schema map[string]any) bool {
 		}
 	}
 	return false
+}
+
+func validateOperationSecurity(t *testing.T, opLabel string, rawSecurity any, definedSchemes map[string]bool) {
+	t.Helper()
+	secList, ok := rawSecurity.([]any)
+	if !ok {
+		return
+	}
+	for _, entry := range secList {
+		secObj, ok := entry.(map[string]any)
+		if !ok || len(secObj) == 0 {
+			t.Errorf("operation %s security entry must reference a defined securityScheme", opLabel)
+			continue
+		}
+		for schemeName := range secObj {
+			if !definedSchemes[schemeName] {
+				t.Errorf("operation %s references undefined securityScheme %q", opLabel, schemeName)
+			}
+		}
+	}
 }
 
 func validateJSONRefs(t *testing.T, root, node any, jsonPath string) {
