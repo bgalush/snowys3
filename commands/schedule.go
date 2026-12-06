@@ -10,4 +10,5 @@ import (
 
 func Schedule(_ context.Context, s *schedule.Schedule) {
 	s.Job(jobs.ReapExpiredMultipartUploads{}).EveryFiveMinutes()
+	s.Job(jobs.ReapExpiredS3Credentials{}).EveryFiveMinutes()
 }

@@ -2,12 +2,14 @@ package services
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 
 	"github.com/bgalush/snowys3/internal/build"
+	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/cas"
@@ -22,6 +24,9 @@ const defaultMultipartTTL = 7 * 24 * time.Hour
 type Options struct {
 	Dirs                    layout.Dirs
 	HasPersistentSecretKey  bool
+	SecretKey               string
+	PreviousSecretKeys      []string
+	S3SecretCodec           *s3auth.SecretCodec
 	Dev                     bool
 	WriterGate              *sqlitex.WriterGate
 	Quota                   *quota.Manager
@@ -45,6 +50,7 @@ type Services struct {
 	Dirs                    layout.Dirs
 	Version                 string
 	HasPersistentSecretKey  bool
+	S3SecretCodec           *s3auth.SecretCodec
 	Dev                     bool
 	WriterGate              *sqlitex.WriterGate
 	Quota                   *quota.Manager
@@ -66,15 +72,7 @@ func New(env *config.Env, app *laravel.App) Services {
 
 func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 	return func(_ *config.Env, app *laravel.App) Services {
-		dirs := opts.Dirs
-		if dirs.DataDir == "" {
-			if resolved, err := layout.Resolve(layout.Options{DataDir: app.Config().App.BasePath}); err == nil {
-				dirs = resolved
-			} else {
-				dirs.DataDir = app.Config().App.BasePath
-			}
-		}
-
+		dirs := resolveDirs(opts.Dirs, app.Config().App.BasePath)
 		gate := opts.WriterGate
 		if gate == nil {
 			gate = sqlitex.NewWriterGate()
@@ -85,68 +83,16 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			ttl = defaultMultipartTTL
 		}
 
-		defaultBucketType := opts.DefaultBucketType
-		if !defaultBucketType.Valid() {
-			if opts.Dev {
-				defaultBucketType = storage.StorageMemory
-			} else {
-				defaultBucketType = storage.StorageCAS
-			}
-		}
-
-		qm := opts.Quota
-		if qm == nil {
-			qm = quota.NewManager(quota.Config{
-				MemoryMaxBytes:   opts.MemoryMaxBytes,
-				DiskMaxBytes:     opts.DiskMaxBytes,
-				DiskMinFreeBytes: opts.DiskMinFreeBytes,
-				DBDir:            dirs.DBDir,
-				CASDir:           dirs.CASDir,
-				BucketsDir:       dirs.BucketsDir,
-			})
-		}
-
-		casB := opts.CAS
-		if casB == nil && dirs.CASDir != "" {
-			if b, err := cas.New(cas.Config{
-				Dirs:         dirs,
-				Gate:         gate,
-				Quota:        qm,
-				DevMode:      opts.Dev,
-				MultipartTTL: ttl,
-			}); err == nil {
-				casB = b
-			}
-		}
-
-		ftB := opts.Filetree
-		if ftB == nil && dirs.BucketsDir != "" {
-			if b, err := filetree.New(filetree.Config{
-				Dirs:         dirs,
-				Gate:         gate,
-				Quota:        qm,
-				DevMode:      opts.Dev,
-				MultipartTTL: ttl,
-			}); err == nil {
-				ftB = b
-			}
-		}
-
-		memB := opts.Memory
-		if memB == nil {
-			memB = memory.NewWithTTL(gate, qm, ttl)
-		}
-
-		store := opts.Store
-		if store == nil {
-			store = storage.NewStore(casB, ftB, memB)
-		}
+		qm := initQuotaManager(opts, dirs)
+		casB, ftB, memB, store := initStorage(opts, dirs, gate, qm, ttl)
+		codec := initSecretCodec(opts)
 
 		return Services{
 			DataDir:                 dirs.DataDir,
 			Dirs:                    dirs,
 			Version:                 build.Version,
 			HasPersistentSecretKey:  opts.HasPersistentSecretKey,
+			S3SecretCodec:           codec,
 			Dev:                     opts.Dev,
 			WriterGate:              gate,
 			Quota:                   qm,
@@ -154,7 +100,7 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			Filetree:                ftB,
 			Memory:                  memB,
 			Store:                   store,
-			DefaultBucketType:       defaultBucketType,
+			DefaultBucketType:       resolveDefaultBucketType(opts),
 			AllowMemberBucketCreate: opts.AllowMemberBucketCreate,
 			DefaultBucketMaxBytes:   opts.DefaultBucketMaxBytes,
 			DefaultBucketMaxObjects: opts.DefaultBucketMaxObjects,
@@ -162,6 +108,100 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			MetricsPublic:           opts.MetricsPublic,
 		}
 	}
+}
+
+func resolveDirs(dirs layout.Dirs, basePath string) layout.Dirs {
+	if dirs.DataDir != "" {
+		return dirs
+	}
+	if resolved, err := layout.Resolve(layout.Options{DataDir: basePath}); err == nil {
+		return resolved
+	}
+	dirs.DataDir = basePath
+	return dirs
+}
+
+func resolveDefaultBucketType(opts Options) storage.StorageType {
+	if opts.DefaultBucketType.Valid() {
+		return opts.DefaultBucketType
+	}
+	if opts.Dev {
+		return storage.StorageMemory
+	}
+	return storage.StorageCAS
+}
+
+func initQuotaManager(opts Options, dirs layout.Dirs) *quota.Manager {
+	if opts.Quota != nil {
+		return opts.Quota
+	}
+	return quota.NewManager(quota.Config{
+		MemoryMaxBytes:   opts.MemoryMaxBytes,
+		DiskMaxBytes:     opts.DiskMaxBytes,
+		DiskMinFreeBytes: opts.DiskMinFreeBytes,
+		DBDir:            dirs.DBDir,
+		CASDir:           dirs.CASDir,
+		BucketsDir:       dirs.BucketsDir,
+	})
+}
+
+func initStorage(
+	opts Options,
+	dirs layout.Dirs,
+	gate *sqlitex.WriterGate,
+	qm *quota.Manager,
+	ttl time.Duration,
+) (*cas.Backend, *filetree.FiletreeBackend, *memory.Backend, *storage.Store) {
+	casB := opts.CAS
+	if casB == nil && dirs.CASDir != "" {
+		if b, err := cas.New(cas.Config{
+			Dirs:         dirs,
+			Gate:         gate,
+			Quota:        qm,
+			DevMode:      opts.Dev,
+			MultipartTTL: ttl,
+		}); err == nil {
+			casB = b
+		}
+	}
+
+	ftB := opts.Filetree
+	if ftB == nil && dirs.BucketsDir != "" {
+		if b, err := filetree.New(filetree.Config{
+			Dirs:         dirs,
+			Gate:         gate,
+			Quota:        qm,
+			DevMode:      opts.Dev,
+			MultipartTTL: ttl,
+		}); err == nil {
+			ftB = b
+		}
+	}
+
+	memB := opts.Memory
+	if memB == nil {
+		memB = memory.NewWithTTL(gate, qm, ttl)
+	}
+
+	store := opts.Store
+	if store == nil {
+		store = storage.NewStore(casB, ftB, memB)
+	}
+	return casB, ftB, memB, store
+}
+
+func initSecretCodec(opts Options) *s3auth.SecretCodec {
+	if opts.S3SecretCodec != nil {
+		return opts.S3SecretCodec
+	}
+	if opts.HasPersistentSecretKey && opts.SecretKey == "" {
+		return nil
+	}
+	codec, err := s3auth.NewSecretCodec(opts.HasPersistentSecretKey, opts.SecretKey, opts.PreviousSecretKeys...)
+	if err != nil {
+		panic(fmt.Errorf("services: initialize S3 secret codec: %w", err))
+	}
+	return codec
 }
 
 func From(ctx context.Context) *Services {

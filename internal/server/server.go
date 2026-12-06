@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net"
@@ -19,6 +20,7 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/db"
 
+	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/bootstrap"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
@@ -36,6 +38,9 @@ type Config struct {
 	PublicURL               string
 	S3Domain                string
 	SecretKey               string
+	BootstrapAdminUsername  string
+	BootstrapAdminPassword  string
+	BootstrapStderr         io.Writer
 	AllowedHosts            []string
 	TrustedProxies          []string
 	TLSCert                 string
@@ -151,6 +156,17 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		_ = app.Close()
 		_ = lock.Release()
 		return nil, fmt.Errorf("run migrations: %w", err)
+	}
+
+	if err := actions.EnsureStartupBootstrap(app.Context(ctx), actions.StartupBootstrapConfig{
+		Dev:                    cfg.Dev,
+		BootstrapAdminUsername: cfg.BootstrapAdminUsername,
+		BootstrapAdminPassword: cfg.BootstrapAdminPassword,
+		Stderr:                 cfg.BootstrapStderr,
+	}); err != nil {
+		_ = app.Close()
+		_ = lock.Release()
+		return nil, fmt.Errorf("startup bootstrap: %w", err)
 	}
 
 	srv := &Server{

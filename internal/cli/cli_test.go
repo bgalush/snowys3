@@ -269,12 +269,15 @@ func TestServeActivatedPhase2StorageFlagsNotUnimplemented(t *testing.T) {
 		"--default-bucket-max-bytes=100MiB",
 		"--default-bucket-max-objects=500",
 		"--multipart-ttl=48h",
+		"--bootstrap-admin-username=admin",
+		"--bootstrap-admin-password=secret",
+		"--allow-member-bucket-create=false",
 	}, map[string]string{})
 	if err != nil {
 		t.Fatalf("ResolveServeConfigFromFlags: %v", err)
 	}
 	if len(cfg.UnimplementedOverrides) != 0 {
-		t.Fatalf("activated storage/quota/multipart flags unexpectedly flagged unimplemented: %v", cfg.UnimplementedOverrides)
+		t.Fatalf("activated storage/auth flags unexpectedly flagged unimplemented: %v", cfg.UnimplementedOverrides)
 	}
 	if cfg.DefaultBucketType != "filetree" ||
 		cfg.MemoryMaxBytes != 256<<20 ||
@@ -282,31 +285,32 @@ func TestServeActivatedPhase2StorageFlagsNotUnimplemented(t *testing.T) {
 		cfg.DiskMinFreeBytes != 512<<20 ||
 		cfg.DefaultBucketMaxBytes != 100<<20 ||
 		cfg.DefaultBucketMaxObjects != 500 ||
-		cfg.MultipartTTL != 48*time.Hour {
-		t.Fatalf("unexpected parsed storage/quota/multipart config: %+v", cfg)
+		cfg.MultipartTTL != 48*time.Hour ||
+		cfg.BootstrapAdminUsername != "admin" ||
+		cfg.BootstrapAdminPassword != "secret" ||
+		cfg.AllowMemberBucketCreate {
+		t.Fatalf("unexpected parsed storage/auth config: %+v", cfg)
 	}
 
-	// Verify deferred Phase 2A-2/2A-3/3 flags remain gated in UnimplementedOverrides.
+	// Verify remaining deferred Phase 2A-3/3 flags stay gated in UnimplementedOverrides.
 	cfgDeferred, err := parseServeFlags(t, []string{
-		"--bootstrap-admin-username=admin",
-		"--bootstrap-admin-password=secret",
-		"--allow-member-bucket-create=false",
 		"--metrics-public=true",
 		"--watch=photos",
 		"--scrubber-interval=12h",
+		"--scrubber-budget=50MiB/min",
 		"--backup-interval=12h",
+		"--backup-retention=3",
 	}, map[string]string{})
 	if err != nil {
 		t.Fatalf("ResolveServeConfigFromFlags(deferred): %v", err)
 	}
 	for _, want := range []string{
-		"--bootstrap-admin-username",
-		"--bootstrap-admin-password",
-		"--allow-member-bucket-create",
 		"--metrics-public",
 		"--watch",
 		"--scrubber-interval",
+		"--scrubber-budget",
 		"--backup-interval",
+		"--backup-retention",
 	} {
 		if !slices.Contains(cfgDeferred.UnimplementedOverrides, want) {
 			t.Errorf("expected %s in UnimplementedOverrides, got %v", want, cfgDeferred.UnimplementedOverrides)

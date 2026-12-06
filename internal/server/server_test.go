@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -25,10 +26,13 @@ import (
 	"time"
 
 	"go.laravel.com/db"
+	"go.laravel.com/hash"
+	"go.laravel.com/model"
 
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 )
 
@@ -820,4 +824,231 @@ func TestServerS3ErrorXMLAndExpandedSubresources(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServerStartupBootstrapDevEphemeralAdmin(t *testing.T) {
+	dataDir := t.TempDir()
+	var stderr bytes.Buffer
+
+	srv, err := server.New(context.Background(), server.Config{
+		DataDir:           dataDir,
+		Dev:               true,
+		WorkerConcurrency: 1,
+		BootstrapStderr:   &stderr,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	out := stderr.String()
+	const prefix = "Dev admin credentials: username=admin password="
+	idx := strings.Index(out, prefix)
+	if idx < 0 {
+		_ = srv.Close()
+		t.Fatalf("expected dev admin credentials on BootstrapStderr, got %q", out)
+	}
+	rawPass := strings.TrimSpace(strings.SplitN(out[idx+len(prefix):], "\n", 2)[0])
+	if rawPass == "" {
+		_ = srv.Close()
+		t.Fatalf("empty dev admin password in %q", out)
+	}
+
+	ctx := srv.App.Context(context.Background())
+	svc := services.From(ctx)
+	if svc == nil || svc.S3SecretCodec == nil {
+		_ = srv.Close()
+		t.Fatal("expected S3SecretCodec to be initialized")
+	}
+	if svc.HasPersistentSecretKey || svc.S3SecretCodec.HasPersistentKey() {
+		_ = srv.Close()
+		t.Fatal("expected plain:-only S3SecretCodec when no persistent SecretKey is set")
+	}
+
+	user, err := model.Query[models.User]().WhereEq("username", "admin").First(ctx)
+	if err != nil {
+		_ = srv.Close()
+		t.Fatalf("query admin user: %v", err)
+	}
+	if user.Kind != models.KindHuman || user.Role != models.RoleAdmin || user.Password == nil {
+		_ = srv.Close()
+		t.Fatalf("unexpected dev admin user: %+v", user)
+	}
+	if !hash.From(ctx).CheckLogin(rawPass, *user.Password) {
+		_ = srv.Close()
+		t.Fatal("printed dev admin password did not match stored bcrypt hash")
+	}
+	origHash := *user.Password
+
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+
+	// Restarting against the same DataDir must be a clean no-op without printing or rotating credentials.
+	var stderr2 bytes.Buffer
+	srv2, err := server.New(context.Background(), server.Config{
+		DataDir:           dataDir,
+		Dev:               true,
+		WorkerConcurrency: 1,
+		BootstrapStderr:   &stderr2,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("restart server.New: %v", err)
+	}
+	defer func() { _ = srv2.Close() }()
+
+	if stderr2.Len() != 0 {
+		t.Fatalf("expected no dev credentials printed on restart, got %q", stderr2.String())
+	}
+	user2, err := model.Query[models.User]().WhereEq("username", "admin").First(srv2.App.Context(context.Background()))
+	if err != nil {
+		t.Fatalf("query admin user after restart: %v", err)
+	}
+	if user2.Password == nil || *user2.Password != origHash {
+		t.Fatal("expected dev admin password hash to remain unchanged across restart")
+	}
+}
+
+func TestServerStartupBootstrapDeclarativeAdminAndIdempotentRestart(t *testing.T) {
+	dataDir := t.TempDir()
+	var stderr bytes.Buffer
+
+	srv, err := server.New(context.Background(), server.Config{
+		DataDir:                dataDir,
+		SecretKey:              "hex:" + strings.Repeat("ab", 32),
+		BootstrapAdminUsername: "ops-admin",
+		BootstrapAdminPassword: "super-secret-password",
+		BootstrapStderr:        &stderr,
+		WorkerConcurrency:      1,
+		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	if stderr.Len() != 0 {
+		_ = srv.Close()
+		t.Fatalf("expected empty BootstrapStderr for declarative bootstrap, got %q", stderr.String())
+	}
+
+	ctx := srv.App.Context(context.Background())
+	svc := services.From(ctx)
+	if svc == nil || !svc.HasPersistentSecretKey || svc.S3SecretCodec == nil || !svc.S3SecretCodec.HasPersistentKey() {
+		_ = srv.Close()
+		t.Fatal("expected encv1: S3SecretCodec when persistent SecretKey is configured")
+	}
+
+	user, err := model.Query[models.User]().WhereEq("username", "ops-admin").First(ctx)
+	if err != nil {
+		_ = srv.Close()
+		t.Fatalf("query ops-admin: %v", err)
+	}
+	if user.Kind != models.KindHuman || user.Role != models.RoleAdmin || user.Password == nil {
+		_ = srv.Close()
+		t.Fatalf("unexpected declarative admin user: %+v", user)
+	}
+	if !hash.From(ctx).CheckLogin("super-secret-password", *user.Password) {
+		_ = srv.Close()
+		t.Fatal("declarative password did not match stored hash")
+	}
+
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+
+	// Restarting with different declarative bootstrap credentials must NOT overwrite or add users.
+	srv2, err := server.New(context.Background(), server.Config{
+		DataDir:                dataDir,
+		SecretKey:              "hex:" + strings.Repeat("ab", 32),
+		BootstrapAdminUsername: "other-admin",
+		BootstrapAdminPassword: "different-password",
+		BootstrapStderr:        &stderr,
+		WorkerConcurrency:      1,
+		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("restart server.New: %v", err)
+	}
+	defer func() { _ = srv2.Close() }()
+
+	ctx2 := srv2.App.Context(context.Background())
+	count, err := db.Table("users").Count(ctx2)
+	if err != nil {
+		t.Fatalf("count users: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("users count = %d, want 1", count)
+	}
+	sameUser, err := model.Query[models.User]().WhereEq("username", "ops-admin").First(ctx2)
+	if err != nil {
+		t.Fatalf("query ops-admin after restart: %v", err)
+	}
+	if sameUser.Password == nil || !hash.From(ctx2).CheckLogin("super-secret-password", *sameUser.Password) {
+		t.Fatal("existing admin password was unexpectedly modified on restart")
+	}
+}
+
+func TestServerStartupBootstrapProductionSetupToken(t *testing.T) {
+	dataDir := t.TempDir()
+	var stderr bytes.Buffer
+
+	srv, err := server.New(context.Background(), server.Config{
+		DataDir:           dataDir,
+		Dev:               false,
+		WorkerConcurrency: 1,
+		BootstrapStderr:   &stderr,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	out := stderr.String()
+	const prefix = "First-boot setup token (single-use): snowy_setup_"
+	if !strings.Contains(out, prefix) {
+		_ = srv.Close()
+		t.Fatalf("expected setup token printed to BootstrapStderr, got %q", out)
+	}
+
+	ctx := srv.App.Context(context.Background())
+	userCount, err := db.Table("users").Count(ctx)
+	if err != nil {
+		_ = srv.Close()
+		t.Fatalf("count users: %v", err)
+	}
+	if userCount != 0 {
+		_ = srv.Close()
+		t.Fatalf("users count = %d, want 0 before bootstrap redemption", userCount)
+	}
+
+	bootCount, err := db.Table("server_bootstrap").WhereNull("consumed_at").Count(ctx)
+	if err != nil {
+		_ = srv.Close()
+		t.Fatalf("count server_bootstrap: %v", err)
+	}
+	if bootCount != 1 {
+		_ = srv.Close()
+		t.Fatalf("unconsumed server_bootstrap count = %d, want 1", bootCount)
+	}
+
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+
+	// Partial declarative config fails startup and releases snowy.lock cleanly.
+	if _, err := server.New(context.Background(), server.Config{
+		DataDir:                dataDir,
+		BootstrapAdminUsername: "ops-admin",
+		WorkerConcurrency:      1,
+		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}); err == nil {
+		t.Fatal("expected error for partial declarative bootstrap config")
+	}
+
+	lock, err := layout.AcquireLock(filepath.Join(dataDir, "db", "snowy.lock"))
+	if err != nil {
+		t.Fatalf("expected lock to be released on startup bootstrap failure: %v", err)
+	}
+	_ = lock.Release()
 }
