@@ -89,20 +89,27 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 		t.Fatalf("openapi.json missing top-level paths object")
 	}
 
-	// Verify all expected 2A-2 endpoints exist in openapi.json.
+	// Verify all expected 2A-2 and 2A-3 endpoints exist in openapi.json.
 	expectedOps := map[string][]string{
-		"/snowy/api/v1/openapi.json":        {"get"},
-		"/snowy/api/v1/status":              {"get"},
-		"/snowy/api/v1/bootstrap":           {"post"},
-		"/snowy/api/v1/login":               {"post"},
-		"/snowy/api/v1/logout":              {"post"},
-		"/snowy/api/v1/whoami":              {"get"},
-		"/snowy/api/v1/auth/tokens":         {"get", "post"},
-		"/snowy/api/v1/auth/tokens/{token}": {"patch", "delete"},
-		"/snowy/api/v1/users":               {"get", "post"},
-		"/snowy/api/v1/users/{user}":        {"get", "patch", "delete"},
-		"/snowy/api/v1/keys":                {"get", "post"},
-		"/snowy/api/v1/keys/{key}":          {"get", "patch", "delete"},
+		"/snowy/healthz":                               {"get"},
+		"/snowy/readyz":                                {"get"},
+		"/snowy/metrics":                               {"get"},
+		"/snowy/api/v1/openapi.json":                   {"get"},
+		"/snowy/api/v1/status":                         {"get"},
+		"/snowy/api/v1/bootstrap":                      {"post"},
+		"/snowy/api/v1/login":                          {"post"},
+		"/snowy/api/v1/logout":                         {"post"},
+		"/snowy/api/v1/whoami":                         {"get"},
+		"/snowy/api/v1/auth/tokens":                    {"get", "post"},
+		"/snowy/api/v1/auth/tokens/{token}":            {"patch", "delete"},
+		"/snowy/api/v1/users":                          {"get", "post"},
+		"/snowy/api/v1/users/{user}":                   {"get", "patch", "delete"},
+		"/snowy/api/v1/keys":                           {"get", "post"},
+		"/snowy/api/v1/keys/{key}":                     {"get", "patch", "delete"},
+		"/snowy/api/v1/buckets":                        {"get", "post"},
+		"/snowy/api/v1/buckets/{bucket}":               {"get", "patch", "delete"},
+		"/snowy/api/v1/buckets/{bucket}/grants":        {"get"},
+		"/snowy/api/v1/buckets/{bucket}/grants/{user}": {"put", "delete"},
 	}
 	for path, wantMethods := range expectedOps {
 		item, ok := paths[path].(map[string]any)
@@ -135,7 +142,7 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 			continue
 		}
 
-		pathParams := collectPathParamNames(item["parameters"])
+		pathParams := collectPathParamNames(t, path, item["parameters"])
 		expectedPathParams := extractTemplateParams(path)
 
 		for key, rawOp := range item {
@@ -165,15 +172,13 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 			if !ok || len(responses) == 0 {
 				t.Errorf("operation %s %s missing responses", strings.ToUpper(key), path)
 			} else {
-				validateOperationResponses(t, strings.ToUpper(key)+" "+path, responses)
+				validateOperationResponses(t, path, strings.ToUpper(key)+" "+path, responses)
 			}
 
-			if reqBody, ok := op["requestBody"].(map[string]any); ok {
-				validateMediaSchemas(t, strings.ToUpper(key)+" "+path+" requestBody", reqBody["content"])
-			}
+			validateOperationRequestBody(t, path, key, op)
 
 			// Verify path parameters in URI template are declared on path or operation.
-			opParams := collectPathParamNames(op["parameters"])
+			opParams := collectPathParamNames(t, strings.ToUpper(key)+" "+path, op["parameters"])
 			for _, paramName := range expectedPathParams {
 				if !pathParams[paramName] && !opParams[paramName] {
 					t.Errorf("operation %s %s missing path parameter declaration for {%s}", strings.ToUpper(key), path, paramName)
@@ -238,7 +243,8 @@ func extractTemplateParams(path string) []string {
 	}
 }
 
-func collectPathParamNames(raw any) map[string]bool {
+func collectPathParamNames(t *testing.T, label string, raw any) map[string]bool {
+	t.Helper()
 	out := map[string]bool{}
 	list, ok := raw.([]any)
 	if !ok {
@@ -250,17 +256,53 @@ func collectPathParamNames(raw any) map[string]bool {
 			continue
 		}
 		if p["in"] == "path" {
-			if name, ok := p["name"].(string); ok && name != "" {
-				out[name] = true
+			name, ok := p["name"].(string)
+			if !ok || name == "" {
+				continue
 			}
+			if req, _ := p["required"].(bool); !req {
+				t.Errorf("%s path parameter %q must set required=true", label, name)
+			}
+			if schema, ok := p["schema"].(map[string]any); !ok || !hasSchemaDefinition(schema) {
+				t.Errorf("%s path parameter %q missing non-empty schema", label, name)
+			}
+			out[name] = true
 		}
 	}
 	return out
 }
 
-func validateOperationResponses(t *testing.T, opLabel string, responses map[string]any) {
+func validateOperationRequestBody(t *testing.T, path, method string, op map[string]any) {
 	t.Helper()
+	opLabel := strings.ToUpper(method) + " " + path
+	rawReqBody, hasReqBody := op["requestBody"]
+	needsBody := strings.HasPrefix(path, "/snowy/api/v1/") &&
+		(method == "post" || method == "put" || method == "patch") &&
+		path != "/snowy/api/v1/logout"
+	if needsBody && !hasReqBody {
+		t.Errorf("%s missing required requestBody schema", opLabel)
+		return
+	}
+	if !hasReqBody {
+		return
+	}
+	reqBody, ok := rawReqBody.(map[string]any)
+	if !ok {
+		t.Errorf("%s requestBody is not an object", opLabel)
+		return
+	}
+	validateMediaSchemas(t, opLabel+" requestBody", reqBody["content"], true)
+}
+
+func validateOperationResponses(t *testing.T, path, opLabel string, responses map[string]any) {
+	t.Helper()
+	isAPI := strings.HasPrefix(path, "/snowy/api/v1/")
+	has2xx := false
+
 	for status, rawResp := range responses {
+		if strings.HasPrefix(status, "2") {
+			has2xx = true
+		}
 		resp, ok := rawResp.(map[string]any)
 		if !ok {
 			t.Errorf("%s response %s is not an object", opLabel, status)
@@ -272,25 +314,55 @@ func validateOperationResponses(t *testing.T, opLabel string, responses map[stri
 		if desc, _ := resp["description"].(string); strings.TrimSpace(desc) == "" {
 			t.Errorf("%s response %s missing description", opLabel, status)
 		}
-		if content, hasContent := resp["content"]; hasContent {
-			validateMediaSchemas(t, opLabel+" response "+status, content)
+		content, hasContent := resp["content"]
+		if isAPI && strings.HasPrefix(status, "2") && status != "204" && !hasContent {
+			t.Errorf("%s response %s missing JSON response content schema", opLabel, status)
+			continue
+		}
+		if hasContent {
+			validateMediaSchemas(t, opLabel+" response "+status, content, isAPI)
+		}
+	}
+	if !has2xx {
+		t.Errorf("%s missing 2xx response definition", opLabel)
+	}
+}
+
+func validateMediaSchemas(t *testing.T, label string, rawContent any, requireJSON bool) {
+	t.Helper()
+	content, ok := rawContent.(map[string]any)
+	if !ok || len(content) == 0 {
+		t.Errorf("%s content must be a non-empty object", label)
+		return
+	}
+	if requireJSON {
+		if _, ok := content["application/json"]; !ok {
+			t.Errorf("%s content missing application/json media type", label)
+		}
+	}
+	for mediaType, rawMedia := range content {
+		media, ok := rawMedia.(map[string]any)
+		if !ok {
+			t.Errorf("%s %s is not an object", label, mediaType)
+			continue
+		}
+		schema, ok := media["schema"].(map[string]any)
+		if !ok || !hasSchemaDefinition(schema) {
+			t.Errorf("%s %s missing non-empty schema definition", label, mediaType)
 		}
 	}
 }
 
-func validateMediaSchemas(t *testing.T, label string, rawContent any) {
-	t.Helper()
-	content, ok := rawContent.(map[string]any)
-	if !ok {
-		t.Errorf("%s content is not an object", label)
-		return
+func hasSchemaDefinition(schema map[string]any) bool {
+	if len(schema) == 0 {
+		return false
 	}
-	if jsonMedia, ok := content["application/json"].(map[string]any); ok {
-		schema, ok := jsonMedia["schema"].(map[string]any)
-		if !ok || len(schema) == 0 {
-			t.Errorf("%s application/json missing non-empty schema", label)
+	for _, key := range []string{"$ref", "type", "oneOf", "anyOf", "allOf"} {
+		if _, ok := schema[key]; ok {
+			return true
 		}
 	}
+	return false
 }
 
 func validateJSONRefs(t *testing.T, root, node any, jsonPath string) {

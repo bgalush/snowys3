@@ -506,7 +506,7 @@ func (r *serveFlagResolver) resolveNetworkAndTLSFlags(flags *serveFlagValues) {
 		return
 	}
 
-	cfg.MetricsPublic = r.boolVal("metrics-public", "SNOWY_SERVER_METRICS_PUBLIC", flags.metricsPublic, false, true)
+	cfg.MetricsPublic = r.boolVal("metrics-public", "SNOWY_SERVER_METRICS_PUBLIC", flags.metricsPublic, false, false)
 	cfg.TLSCert, _ = r.stringVal("tls-cert", "SNOWY_SERVER_TLS_CERT", flags.tlsCert, "", false, false)
 	cfg.TLSKey, _ = r.stringVal("tls-key", "SNOWY_SERVER_TLS_KEY", flags.tlsKey, "", false, false)
 	if r.err == nil && (cfg.TLSCert != "") != (cfg.TLSKey != "") {

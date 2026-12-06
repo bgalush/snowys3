@@ -1,23 +1,16 @@
 package feature_test
 
 import (
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	laravel "go.laravel.com"
-	"go.laravel.com/config"
-	"go.laravel.com/crypt"
 	"go.laravel.com/db"
-	"go.laravel.com/laraveltest"
-	"go.laravel.com/routing"
 
-	"github.com/bgalush/snowys3/bootstrap"
 	"github.com/bgalush/snowys3/database/factories"
 	statushandler "github.com/bgalush/snowys3/handlers/status"
 	"github.com/bgalush/snowys3/internal/build"
-	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
@@ -45,7 +38,7 @@ func TestLandingPage(t *testing.T) {
 }
 
 func TestStatusHealthSummaryAndDegradedIntegrity(t *testing.T) {
-	client := newStatusHandlerTestClient(t)
+	client := tests.New(t)
 	ctx := client.Context()
 	svc := services.From(ctx)
 
@@ -127,15 +120,13 @@ func TestStatusHealthSummaryAndDegradedIntegrity(t *testing.T) {
 		}
 	}
 
-	// When the metrics registry records a scrubber run with zero corruption, scrubber state becomes healthy.
-	reg := metrics.NewRegistry()
+	// When the shared metrics registry records a scrubber run with zero corruption, scrubber state becomes healthy over HTTP.
 	runAt := time.Date(2026, 12, 6, 17, 0, 0, 0, time.UTC)
-	reg.SetScrubberLastRun(runAt)
+	svc.Metrics.SetScrubberLastRun(runAt)
 
-	builtHealthy, err := statushandler.Build(ctx, build.Version, reg)
-	if err != nil {
-		t.Fatalf("status.Build healthy: %v", err)
-	}
+	builtHealthy := client.GetJSON("/snowy/api/v1/status").
+		AssertOK().
+		JSON[statushandler.Response]()
 	if builtHealthy.Status != statushandler.StatusOK || builtHealthy.Scrubber.State != statushandler.ScrubberStateHealthy {
 		t.Errorf("builtHealthy = %+v, want status=ok scrubber.state=healthy", builtHealthy)
 	}
@@ -163,10 +154,9 @@ func TestStatusHealthSummaryAndDegradedIntegrity(t *testing.T) {
 	if _, err := db.Exec(ctx, "UPDATE objects SET corrupted_at = ? WHERE key = ?", runAt, "secret/ft-file.bin"); err != nil {
 		t.Fatalf("flag filetree object corrupted: %v", err)
 	}
-	builtDegraded, err := statushandler.Build(ctx, build.Version, reg)
-	if err != nil {
-		t.Fatalf("status.Build degraded: %v", err)
-	}
+	builtDegraded := client.GetJSON("/snowy/api/v1/status").
+		AssertOK().
+		JSON[statushandler.Response]()
 	if builtDegraded.Status != statushandler.StatusDegraded ||
 		builtDegraded.CorruptedObjects != 2 ||
 		builtDegraded.CorruptedBlobs != 1 ||
@@ -181,32 +171,4 @@ func TestStatusHealthSummaryAndDegradedIntegrity(t *testing.T) {
 	client.GetJSON("/snowy/api/v1/status").
 		AssertOK().
 		AssertJSONPath("buckets_count", 2)
-}
-
-func newStatusHandlerTestClient(t *testing.T) *laraveltest.Client {
-	t.Helper()
-
-	dataDir := t.TempDir()
-	dbPath := filepath.ToSlash(filepath.Join(dataDir, "db", "test.sqlite"))
-	opts := bootstrap.OptionsForTesting(dataDir)
-	opts.Routes.API = func(route *routing.Router, _ *config.Config) {
-		route.Get("/status", statushandler.Show)
-	}
-
-	return laraveltest.New(t, opts,
-		laraveltest.Env(map[string]string{
-			"APP_ENV":           "testing",
-			"APP_DEBUG":         "true",
-			"APP_KEY":           crypt.GenerateKey(crypt.AES256CBC),
-			"BCRYPT_ROUNDS":     "4",
-			"CACHE_STORE":       "memory",
-			"DATABASE_URL":      "sqlite://" + dbPath,
-			"MAIL_MAILER":       "log",
-			"OTEL_SDK_DISABLED": "true",
-			"QUEUE_CONNECTION":  "sync",
-			"SESSION_DRIVER":    "memory",
-			"WORKFLOW_STORE":    "memory",
-		}),
-		laraveltest.RefreshDatabase,
-	)
 }

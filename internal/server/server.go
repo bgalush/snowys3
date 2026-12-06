@@ -22,8 +22,11 @@ import (
 
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/bootstrap"
+	metricshandler "github.com/bgalush/snowys3/handlers/metrics"
+	imetrics "github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/services"
 )
 
 const defaultShutdownTimeout = 10 * time.Second
@@ -66,12 +69,14 @@ type Server struct {
 	Handler       http.Handler
 	Dirs          layout.Dirs
 	ProxyResolver *ProxyResolver
+	Metrics       *imetrics.Registry
 
-	cfg       Config
-	s3Domain  string
-	s3Handler http.Handler
-	tlsConfig *tls.Config
-	lock      *layout.FileLock
+	cfg            Config
+	s3Domain       string
+	s3Handler      http.Handler
+	metricsHandler http.Handler
+	tlsConfig      *tls.Config
+	lock           *layout.FileLock
 
 	closeOnce sync.Once
 	closeErr  error
@@ -169,14 +174,24 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("startup bootstrap: %w", err)
 	}
 
+	var metricsReg *imetrics.Registry
+	if svc := services.From(app.Context(ctx)); svc != nil {
+		metricsReg = svc.Metrics
+	}
+	if metricsReg == nil {
+		metricsReg = imetrics.NewRegistry()
+	}
+
 	srv := &Server{
-		App:           app,
-		Dirs:          dirs,
-		ProxyResolver: proxyResolver,
-		cfg:           cfg,
-		s3Domain:      s3Domain,
-		tlsConfig:     tlsCfg,
-		lock:          lock,
+		App:            app,
+		Dirs:           dirs,
+		ProxyResolver:  proxyResolver,
+		Metrics:        metricsReg,
+		cfg:            cfg,
+		s3Domain:       s3Domain,
+		metricsHandler: metricshandler.Handler(cfg.MetricsPublic, metricsReg),
+		tlsConfig:      tlsCfg,
+		lock:           lock,
 	}
 	if cfg.S3Handler != nil {
 		srv.s3Handler = cfg.S3Handler
@@ -238,20 +253,28 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 
 	if rawPath == "/snowy" || strings.HasPrefix(rawPath, "/snowy/") {
 		if isReservedSnowyS3Request(r, rawPath) {
-			writeS3Error(w, r, http.StatusBadRequest, "InvalidBucketName", "The bucket name 'snowy' is reserved.")
+			s.Metrics.RecordHTTP(imetrics.PlaneS3, w, r, func(w http.ResponseWriter, r *http.Request) {
+				writeS3Error(w, r, http.StatusBadRequest, "InvalidBucketName", "The bucket name 'snowy' is reserved.")
+			})
 			return
 		}
 
 		if rawPath == "/snowy/healthz" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-			s.handleHealthz(w, r)
+			s.Metrics.RecordHTTP(imetrics.PlaneProbe, w, r, s.handleHealthz)
 			return
 		}
 		if rawPath == "/snowy/readyz" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-			s.handleReadyz(w, r)
+			s.Metrics.RecordHTTP(imetrics.PlaneProbe, w, r, s.handleReadyz)
+			return
+		}
+		if rawPath == "/snowy/metrics" {
+			s.serveMetrics(w, r)
 			return
 		}
 
-		s.App.ServeHTTP(w, s.ProxyResolver.SanitizeForwardedRequest(r))
+		s.Metrics.RecordHTTP(imetrics.PlaneControl, w, r, func(w http.ResponseWriter, r *http.Request) {
+			s.App.ServeHTTP(w, s.ProxyResolver.SanitizeForwardedRequest(r))
+		})
 		return
 	}
 
@@ -259,15 +282,25 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 		r.Header.Get("Authorization") == "" &&
 		r.URL.RawQuery == "" &&
 		prefersHTML(r.Header.Get("Accept")) {
-		http.Redirect(w, r, "/snowy", http.StatusFound)
+		s.Metrics.RecordHTTP(imetrics.PlaneControl, w, r, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/snowy", http.StatusFound)
+		})
 		return
 	}
 
 	s.serveS3(w, r)
 }
 
+func (s *Server) serveMetrics(w http.ResponseWriter, r *http.Request) {
+	s.Metrics.RecordHTTP(imetrics.PlaneMetrics, w, r, func(w http.ResponseWriter, r *http.Request) {
+		s.metricsHandler.ServeHTTP(w, r.WithContext(s.App.Context(r.Context())))
+	})
+}
+
 func (s *Server) serveS3(w http.ResponseWriter, r *http.Request) {
-	s.s3Handler.ServeHTTP(w, r.WithContext(s.App.Context(r.Context())))
+	s.Metrics.RecordHTTP(imetrics.PlaneS3, w, r, func(w http.ResponseWriter, r *http.Request) {
+		s.s3Handler.ServeHTTP(w, r.WithContext(s.App.Context(r.Context())))
+	})
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {

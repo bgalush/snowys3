@@ -5,56 +5,20 @@ import (
 	"errors"
 	"testing"
 
-	laravel "go.laravel.com"
-	"go.laravel.com/auth"
-	"go.laravel.com/config"
 	"go.laravel.com/db"
 	"go.laravel.com/laraveltest"
-	"go.laravel.com/routing"
 
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/database/factories"
-	"github.com/bgalush/snowys3/handlers/bucketgrants"
-	"github.com/bgalush/snowys3/handlers/buckets"
 	"github.com/bgalush/snowys3/internal/storage"
-	"github.com/bgalush/snowys3/middleware"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 	"github.com/bgalush/snowys3/tests"
 )
 
-// newBucketsTestClient returns a feature-test client that defers to routes/api.go
-// once /snowy/api/v1/buckets is registered there, and registers the buckets and
-// bucket-grants routes locally when running against an unwired router.
 func newBucketsTestClient(t testing.TB, with ...laraveltest.Option) *laraveltest.Client {
 	t.Helper()
-
-	ensureRoutes := laraveltest.OptionFunc(func(_ testing.TB, opts *laravel.Options) {
-		prev := opts.Routes.API
-		opts.Routes.API = func(route *routing.Router, cfg *config.Config) {
-			if prev != nil {
-				prev(route, cfg)
-			}
-			for _, rt := range route.Routes() {
-				if rt.URI == "/snowy/api/v1/buckets" {
-					return
-				}
-			}
-			route.Middleware(auth.Via(middleware.BearerUser)).Group(func(route *routing.Router) {
-				route.Get("/buckets", buckets.Index)
-				route.Post("/buckets", buckets.Store)
-				route.Get("/buckets/{bucket}", buckets.Show)
-				route.Patch("/buckets/{bucket}", buckets.Update)
-				route.Delete("/buckets/{bucket}", buckets.Destroy)
-
-				route.Get("/buckets/{bucket}/grants", bucketgrants.Index)
-				route.Put("/buckets/{bucket}/grants/{user}", bucketgrants.Upsert)
-				route.Delete("/buckets/{bucket}/grants/{user}", bucketgrants.Destroy)
-			})
-		}
-	})
-
-	return tests.New(t, append([]laraveltest.Option{ensureRoutes}, with...)...)
+	return tests.New(t, with...)
 }
 
 func TestBucketsUnauthenticatedAndRBACCRUD(t *testing.T) {
