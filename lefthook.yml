@@ -1,0 +1,23 @@
+# Fast pre-commit checks aligned with CI gates.
+# Install hooks with: mise run hooks:install (or `lefthook install`)
+
+pre-commit:
+  parallel: true
+  jobs:
+    - name: gofmt
+      glob: "*.go"
+      run: |
+        unformatted=$(gofmt -l {staged_files})
+        if [ -n "$unformatted" ]; then
+          echo "Unformatted Go files (run 'mise run fmt'):"
+          echo "$unformatted"
+          exit 1
+        fi
+
+    - name: golangci-lint
+      glob: "*.go"
+      run: golangci-lint run
+
+    - name: openspec-validate
+      glob: "openspec/**"
+      run: openspec validate --all --strict

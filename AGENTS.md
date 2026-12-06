@@ -6,7 +6,9 @@ SnowyS3 is a single-node, S3-compatible object storage server and Vault-style CL
 
 `mise` manages both toolchain versions and all developer tasks (`mise tasks` lists all tasks; do not add `justfile`s or `Makefile`s):
 
-- `mise run check` — Run formatting check, `go vet`, strict OpenSpec validation, race tests, and binary build
+- `mise run check` — Run formatting check, `go vet`, `golangci-lint`, strict OpenSpec validation, race tests, and binary build
+- `mise run lint` — Run `golangci-lint run`
+- `mise run hooks:install` — Install Lefthook pre-commit Git hooks (`lefthook.yml`)
 - `mise run test` — Run all unit, property, feature, integration, and CLI tests (`go test -race ./...`)
 - `mise run build` — Build static binary into `target/snowy`
 - `mise run dev` — Run `snowy serve --dev` in ephemeral mode

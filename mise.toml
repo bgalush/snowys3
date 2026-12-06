@@ -1,5 +1,7 @@
 [tools]
 go = "1.27"
+golangci-lint = "2.15.0"
+lefthook = "2.3.1"
 hugo-extended = "0.166.0"
 
 [tasks.build]
@@ -28,6 +30,14 @@ run = 'unformatted=$(gofmt -l .); if [ -n "$unformatted" ]; then echo "$unformat
 description = "Run go vet static analysis"
 run = "go vet ./..."
 
+[tasks.lint]
+description = "Run golangci-lint static analysis"
+run = "golangci-lint run"
+
+[tasks."hooks:install"]
+description = "Install Lefthook Git pre-commit hooks"
+run = "lefthook install"
+
 [tasks."spec:validate"]
 description = "Validate all OpenSpec specifications and changes in strict mode"
 run = "openspec validate --all --strict"
@@ -43,8 +53,8 @@ dir = "site"
 run = "hugo server --buildDrafts"
 
 [tasks.check]
-description = "Run all formatting, static analysis, spec, test, and build checks"
-depends = ["fmt:check", "vet", "spec:validate", "test", "build"]
+description = "Run all formatting, static analysis, lint, spec, test, and build checks"
+depends = ["fmt:check", "vet", "lint", "spec:validate", "test", "build"]
 
 [tasks.clean]
 description = "Remove build artifacts"
