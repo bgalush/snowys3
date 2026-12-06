@@ -110,6 +110,8 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 		"/snowy/api/v1/buckets/{bucket}":               {"get", "patch", "delete"},
 		"/snowy/api/v1/buckets/{bucket}/grants":        {"get"},
 		"/snowy/api/v1/buckets/{bucket}/grants/{user}": {"put", "delete"},
+		"/snowy/api/v1/buckets/{bucket}/scan":          {"post"},
+		"/snowy/api/v1/buckets/{bucket}/scan/{run_id}": {"get"},
 		"/snowy/api/v1/backups":                        {"get", "post"},
 		"/snowy/api/v1/backups/{backup}":               {"get", "delete"},
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -185,6 +186,9 @@ func CreateBucket(ctx context.Context, in CreateBucketInput) (Bucket, error) {
 	created, err := svc.Store.CreateBucket(ctx, createIn)
 	if err != nil {
 		return Bucket{}, mapBucketStorageError(err)
+	}
+	if wErr := svc.NotifyBucketCreated(ctx, created); wErr != nil {
+		slog.WarnContext(ctx, "attach live watcher to created bucket failed", "bucket", created.Name, "error", wErr)
 	}
 	return bucketToView(created, new(ownerUser.Username)), nil
 }
@@ -534,6 +538,10 @@ func bucketToView(b storage.Bucket, ownerName *string) Bucket {
 }
 
 func notifyBucketDeleted(svc any, bucketName string) {
+	if s, ok := svc.(*services.Services); ok {
+		s.NotifyBucketDeleted(bucketName)
+		return
+	}
 	if pruner, ok := svc.(BucketMetricsPruner); ok {
 		pruner.PruneBucketMetrics(bucketName)
 	}

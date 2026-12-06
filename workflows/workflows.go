@@ -1,3 +1,5 @@
 package workflows
 
-var All = []any{}
+var All = []any{
+	ScanBucketWorkflow{},
+}

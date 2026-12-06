@@ -37,6 +37,7 @@ import (
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 )
@@ -1404,6 +1405,301 @@ func TestServerGracefulShutdownBackupProductionVsDev(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestServerWatchFailFastValidation(t *testing.T) {
+	dataDir := t.TempDir()
+
+	// Seed a CAS bucket so we can verify explicit --watch rejects non-filetree buckets.
+	seedSrv, err := server.New(context.Background(), server.Config{
+		DataDir:           dataDir,
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("seed server.New: %v", err)
+	}
+	seedCtx := seedSrv.App.Context(context.Background())
+	if _, err := services.From(seedCtx).Store.CreateBucket(seedCtx, storage.CreateBucketInput{
+		Name:        "cas-only",
+		StorageType: storage.StorageCAS,
+	}); err != nil {
+		_ = seedSrv.Close()
+		t.Fatalf("CreateBucket(cas-only): %v", err)
+	}
+	if err := seedSrv.Close(); err != nil {
+		t.Fatalf("seedSrv.Close: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		watchSpec string
+		wantErr   error
+	}{
+		{"invalid wildcard mix", "*,cas-only", watch.ErrInvalidWatchSpec},
+		{"missing target bucket", "does-not-exist", watch.ErrWatchTargetNotFound},
+		{"non-filetree target bucket", "cas-only", watch.ErrWatchTargetNotFiletree},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, err := server.New(context.Background(), server.Config{
+				DataDir:           dataDir,
+				Watch:             tc.watchSpec,
+				WorkerConcurrency: 1,
+				Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+			})
+			if err == nil {
+				_ = srv.Close()
+				t.Fatalf("server.New(Watch=%q) unexpectedly succeeded", tc.watchSpec)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("server.New(Watch=%q) err = %v, want %v", tc.watchSpec, err, tc.wantErr)
+			}
+		})
+	}
+
+	// Verify advisory lock was released after every failed startup.
+	lockPath := filepath.Join(dataDir, "db", "snowy.lock")
+	lock, err := layout.AcquireLock(lockPath)
+	if err != nil {
+		t.Fatalf("expected lock released after failed watch validation: %v", err)
+	}
+	_ = lock.Release()
+}
+
+func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
+	dataDir := t.TempDir()
+
+	// Seed an initial server with a persisted filetree bucket and drop an out-of-band file while stopped.
+	seedSrv, err := server.New(context.Background(), server.Config{
+		DataDir:                dataDir,
+		Dev:                    true,
+		BootstrapAdminUsername: "watchadmin",
+		BootstrapAdminPassword: "watch-secret-pass",
+		WorkerConcurrency:      1,
+		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("seed server.New: %v", err)
+	}
+	seedCtx := seedSrv.App.Context(context.Background())
+	if _, err := services.From(seedCtx).Store.CreateBucket(seedCtx, storage.CreateBucketInput{
+		Name:        "photos",
+		StorageType: storage.StorageFiletree,
+	}); err != nil {
+		_ = seedSrv.Close()
+		t.Fatalf("CreateBucket(photos): %v", err)
+	}
+	prebootPath := filepath.Join(seedSrv.Dirs.BucketsDir, "photos", "preboot.txt")
+	if err := os.WriteFile(prebootPath, []byte("preboot-payload"), layout.FileMode); err != nil {
+		_ = seedSrv.Close()
+		t.Fatalf("write preboot.txt: %v", err)
+	}
+	if err := seedSrv.Close(); err != nil {
+		t.Fatalf("seedSrv.Close: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv, err := server.New(ctx, server.Config{
+		DataDir:           dataDir,
+		Dev:               true,
+		Watch:             "*",
+		WatchDebounce:     40 * time.Millisecond,
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("watch server.New: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = srv.Close()
+		t.Fatalf("net.Listen: %v", err)
+	}
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.ServeListener(ctx, ln)
+	}()
+
+	appCtx := srv.App.Context(ctx)
+	svc := services.From(appCtx)
+
+	waitForCondition(t, 5*time.Second, "initial catch-up scan indexes preboot.txt", func() bool {
+		obj, headErr := svc.Store.HeadObject(appCtx, storage.HeadObjectInput{Bucket: "photos", Key: "preboot.txt"})
+		return headErr == nil && obj.Size == int64(len("preboot-payload"))
+	})
+
+	// Drop a new nested file out-of-band while live; verify debounced watcher indexes it.
+	nestedDir := filepath.Join(srv.Dirs.BucketsDir, "photos", "2026")
+	if err := os.MkdirAll(nestedDir, layout.DirMode); err != nil {
+		t.Fatalf("MkdirAll nested: %v", err)
+	}
+	tripPath := filepath.Join(nestedDir, "trip.jpg")
+	tripBytes := []byte("fake-jpeg-bytes-for-watch-test")
+	if err := os.WriteFile(tripPath, tripBytes, layout.FileMode); err != nil {
+		t.Fatalf("WriteFile trip.jpg: %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "live watch indexes nested 2026/trip.jpg", func() bool {
+		obj, headErr := svc.Store.HeadObject(appCtx, storage.HeadObjectInput{Bucket: "photos", Key: "2026/trip.jpg"})
+		return headErr == nil && obj.Size == int64(len(tripBytes)) && strings.HasPrefix(obj.ContentType, "image/jpeg")
+	})
+
+	// Delete out-of-band file; verify watcher prunes it from SQLite.
+	if err := os.Remove(tripPath); err != nil {
+		t.Fatalf("Remove trip.jpg: %v", err)
+	}
+	waitForCondition(t, 5*time.Second, "live watch prunes deleted 2026/trip.jpg", func() bool {
+		_, headErr := svc.Store.HeadObject(appCtx, storage.HeadObjectInput{Bucket: "photos", Key: "2026/trip.jpg"})
+		return errors.Is(headErr, storage.ErrNoSuchKey)
+	})
+
+	// Create a new filetree bucket at runtime via Control Plane; verify --watch * attaches dynamically.
+	adminToken := loginServerAdmin(t, srv, "watchadmin", "watch-secret-pass")
+	createRec := doServerReq(srv, http.MethodPost, "http://127.0.0.1:9000/snowy/api/v1/buckets", adminToken, map[string]any{
+		"name":         "media",
+		"storage_type": "filetree",
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("POST /snowy/api/v1/buckets(media) = %d %s, want 201", createRec.Code, createRec.Body.String())
+	}
+
+	clipPath := filepath.Join(srv.Dirs.BucketsDir, "media", "clip.txt")
+	if err := os.WriteFile(clipPath, []byte("dynamic-bucket-clip"), layout.FileMode); err != nil {
+		t.Fatalf("WriteFile clip.txt: %v", err)
+	}
+	waitForCondition(t, 5*time.Second, "dynamic watch attaches and indexes media/clip.txt", func() bool {
+		obj, headErr := svc.Store.HeadObject(appCtx, storage.HeadObjectInput{Bucket: "media", Key: "clip.txt"})
+		return headErr == nil && obj.Size == int64(len("dynamic-bucket-clip"))
+	})
+
+	// Delete object + bucket via Control Plane and verify watcher detaches cleanly.
+	if err := svc.Store.DeleteObject(appCtx, storage.DeleteObjectInput{Bucket: "media", Key: "clip.txt"}); err != nil {
+		t.Fatalf("DeleteObject(media/clip.txt): %v", err)
+	}
+	delRec := doServerReq(srv, http.MethodDelete, "http://127.0.0.1:9000/snowy/api/v1/buckets/media", adminToken, nil)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /snowy/api/v1/buckets/media = %d %s, want 204", delRec.Code, delRec.Body.String())
+	}
+
+	cancel()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("ServeListener(watch) shutdown: %v", err)
+	}
+}
+
+func TestServerServeListenerClosesListenerWhenWatcherStartFailsOrCanceled(t *testing.T) {
+	t.Run("watcher start error closes listener and releases lock", func(t *testing.T) {
+		dataDir := t.TempDir()
+
+		seedSrv, err := server.New(context.Background(), server.Config{
+			DataDir:           dataDir,
+			Dev:               true,
+			WorkerConcurrency: 1,
+			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("seed server.New: %v", err)
+		}
+		seedCtx := seedSrv.App.Context(context.Background())
+		if _, err := services.From(seedCtx).Store.CreateBucket(seedCtx, storage.CreateBucketInput{
+			Name:        "broken-ft",
+			StorageType: storage.StorageFiletree,
+		}); err != nil {
+			_ = seedSrv.Close()
+			t.Fatalf("CreateBucket: %v", err)
+		}
+		bucketPath := filepath.Join(seedSrv.Dirs.BucketsDir, "broken-ft")
+		if err := seedSrv.Close(); err != nil {
+			t.Fatalf("seedSrv.Close: %v", err)
+		}
+
+		// Replace bucket directory with a regular file so watcher.Start fails after server.New succeeds.
+		if err := os.RemoveAll(bucketPath); err != nil {
+			t.Fatalf("RemoveAll: %v", err)
+		}
+		if err := os.WriteFile(bucketPath, []byte("not-a-dir"), layout.FileMode); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		srv, err := server.New(context.Background(), server.Config{
+			DataDir:           dataDir,
+			Dev:               true,
+			Watch:             "broken-ft",
+			WorkerConcurrency: 1,
+			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			_ = srv.Close()
+			t.Fatalf("net.Listen: %v", err)
+		}
+
+		if err := srv.ServeListener(context.Background(), ln); err == nil {
+			t.Fatal("expected ServeListener error when watcher.Start fails")
+		}
+		// Listener must already be closed.
+		if _, acceptErr := ln.Accept(); !errors.Is(acceptErr, net.ErrClosed) {
+			t.Fatalf("expected closed listener after watcher.Start failure, Accept err = %v", acceptErr)
+		}
+		// Lock must be released.
+		lock, err := layout.AcquireLock(filepath.Join(dataDir, "db", "snowy.lock"))
+		if err != nil {
+			t.Fatalf("expected lock released after watcher.Start failure: %v", err)
+		}
+		_ = lock.Release()
+	})
+
+	t.Run("canceled context aborts watcher start cleanly and closes listener", func(t *testing.T) {
+		dataDir := t.TempDir()
+		srv, err := server.New(context.Background(), server.Config{
+			DataDir:           dataDir,
+			Dev:               true,
+			Watch:             "*",
+			WorkerConcurrency: 1,
+			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("server.New: %v", err)
+		}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			_ = srv.Close()
+			t.Fatalf("net.Listen: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if err := srv.ServeListener(ctx, ln); err != nil {
+			t.Fatalf("ServeListener with canceled ctx = %v, want nil", err)
+		}
+		if _, acceptErr := ln.Accept(); !errors.Is(acceptErr, net.ErrClosed) {
+			t.Fatalf("expected closed listener after canceled watcher.Start, Accept err = %v", acceptErr)
+		}
+	})
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
 }
 
 func doServerReq(srv *server.Server, method, target, bearerToken string, body any) *httptest.ResponseRecorder {

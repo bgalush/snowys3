@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/xml"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -61,7 +62,7 @@ func (rc *requestContext) handleCreateBucket() error {
 	}
 
 	ownerID := cred.Owner.ID
-	_, err = rc.svc.Store.CreateBucket(rc.ctx(), storage.CreateBucketInput{
+	created, err := rc.svc.Store.CreateBucket(rc.ctx(), storage.CreateBucketInput{
 		Name:            rc.target.Bucket,
 		StorageType:     storageType,
 		OwnerID:         &ownerID,
@@ -71,6 +72,9 @@ func (rc *requestContext) handleCreateBucket() error {
 	})
 	if err != nil {
 		return err
+	}
+	if wErr := rc.svc.NotifyBucketCreated(rc.ctx(), created); wErr != nil {
+		slog.WarnContext(rc.ctx(), "attach live watcher to created bucket failed", "bucket", created.Name, "error", wErr)
 	}
 
 	rc.w.Header().Set("Location", "/"+rc.target.Bucket)
@@ -127,7 +131,7 @@ func (rc *requestContext) handleDeleteBucket() error {
 		return err
 	}
 
-	rc.svc.PruneBucketMetrics(bkt.Name)
+	rc.svc.NotifyBucketDeleted(bkt.Name)
 	rc.w.WriteHeader(http.StatusNoContent)
 	return nil
 }

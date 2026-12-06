@@ -1537,6 +1537,157 @@
         }
       }
     },
+    "/snowy/api/v1/buckets/{bucket}/scan": {
+      "post": {
+        "operationId": "scanBucket",
+        "summary": "Preview (dry_run) or start a durable online scan workflow for a filetree bucket (owner or admin only)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Target filetree bucket name",
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ScanBucketRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Synchronous stat-only dry-run diff preview (when dry_run is true)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ScanResponse" }
+              }
+            }
+          },
+          "202": {
+            "description": "Durable chunked scan workflow started (when dry_run is false)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ScanRunResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (admin or bucket owner required)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict (a scan workflow is already running for this bucket)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ScanConflictResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "Unprocessable Entity (bucket is not a filetree bucket or request validation failed)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/snowy/api/v1/buckets/{bucket}/scan/{run_id}": {
+      "get": {
+        "operationId": "getBucketScan",
+        "summary": "Inspect durable filetree bucket scan workflow status, progress, and result (owner or admin only)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Target filetree bucket name",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "description": "Durable scan workflow run ID",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current workflow run state, progress, and completed scan summary",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ScanRunResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (admin or bucket owner required)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket or scan run not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "Unprocessable Entity (bucket is not a filetree bucket)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/snowy/api/v1/backups": {
       "get": {
         "operationId": "listBackups",
@@ -2108,6 +2259,111 @@
           },
           "size": { "type": "integer", "format": "int64", "minimum": 0 },
           "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ScanBucketRequest": {
+        "type": "object",
+        "properties": {
+          "dry_run": { "type": "boolean", "default": false },
+          "prune": { "type": "boolean", "default": false }
+        }
+      },
+      "DryRunResult": {
+        "type": "object",
+        "required": [
+          "bucket",
+          "added",
+          "modified",
+          "missing",
+          "prune",
+          "total_disk_files",
+          "total_disk_bytes"
+        ],
+        "properties": {
+          "bucket": { "type": "string" },
+          "added": { "type": "integer", "format": "int64", "minimum": 0 },
+          "modified": { "type": "integer", "format": "int64", "minimum": 0 },
+          "missing": { "type": "integer", "format": "int64", "minimum": 0 },
+          "prune": { "type": "boolean" },
+          "total_disk_files": { "type": "integer", "format": "int64", "minimum": 0 },
+          "total_disk_bytes": { "type": "integer", "format": "int64", "minimum": 0 }
+        }
+      },
+      "ScanResult": {
+        "type": "object",
+        "required": [
+          "bucket",
+          "prune",
+          "added",
+          "modified",
+          "unchanged",
+          "pruned",
+          "skipped",
+          "bytes_read",
+          "total_disk_files",
+          "logical_bytes",
+          "object_count"
+        ],
+        "properties": {
+          "bucket": { "type": "string" },
+          "prune": { "type": "boolean" },
+          "added": { "type": "integer", "format": "int64", "minimum": 0 },
+          "modified": { "type": "integer", "format": "int64", "minimum": 0 },
+          "unchanged": { "type": "integer", "format": "int64", "minimum": 0 },
+          "pruned": { "type": "integer", "format": "int64", "minimum": 0 },
+          "skipped": { "type": "integer", "format": "int64", "minimum": 0 },
+          "bytes_read": { "type": "integer", "format": "int64", "minimum": 0 },
+          "total_disk_files": { "type": "integer", "format": "int64", "minimum": 0 },
+          "logical_bytes": { "type": "integer", "format": "int64", "minimum": 0 },
+          "object_count": { "type": "integer", "format": "int64", "minimum": 0 }
+        }
+      },
+      "ScanProgress": {
+        "type": "object",
+        "required": ["keys_total", "batches_total", "batches_completed"],
+        "properties": {
+          "keys_total": { "type": "integer", "minimum": 0 },
+          "batches_total": { "type": "integer", "minimum": 0 },
+          "batches_completed": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "ScanResponse": {
+        "type": "object",
+        "required": ["bucket", "dry_run", "prune", "status", "result"],
+        "properties": {
+          "bucket": { "type": "string" },
+          "dry_run": { "type": "boolean" },
+          "prune": { "type": "boolean" },
+          "status": { "type": "string" },
+          "result": { "$ref": "#/components/schemas/DryRunResult" }
+        }
+      },
+      "ScanRunResponse": {
+        "type": "object",
+        "required": ["run_id", "bucket", "dry_run", "prune", "status", "created_at", "updated_at"],
+        "properties": {
+          "run_id": { "type": "string" },
+          "bucket": { "type": "string" },
+          "dry_run": { "type": "boolean" },
+          "prune": { "type": "boolean" },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "running", "waiting", "completed", "failed", "cancelled"]
+          },
+          "phase": { "type": "string" },
+          "progress": { "$ref": "#/components/schemas/ScanProgress" },
+          "result": { "$ref": "#/components/schemas/ScanResult" },
+          "error": { "type": "string" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ScanConflictResponse": {
+        "type": "object",
+        "required": ["message", "run_id"],
+        "properties": {
+          "message": { "type": "string" },
+          "run_id": { "type": "string" }
         }
       }
     }
