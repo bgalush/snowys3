@@ -3,11 +3,11 @@
 ## 1. Layout, SQLite Pool & Schema Foundation
 
 - [x] 1.1 Fix `bootstrap/app.go` and `cmd/snowy/main.go` to resolve `DataDir`/`DBDir`/`CASDir`/`BucketsDir`/`BackupDir` via `filepath.Abs`, create `db/` at `<DBDir>/snowy.sqlite`, enforce `<DBDir>/snowy.lock` advisory locking, and wire SQLite writer-gate + pool configuration; verify with unit tests for relative `./data` and split-volume paths.
-- [ ] 1.2 Add storage migrations (`buckets`, `objects`, `object_segments` with `blob_offset`, `blobs`, `multipart_uploads`, `multipart_parts`) and OS build-tagged `syncDir`/`removeReadOnly`/`freeSpace` helpers; verify migration round-trips and `go test -race ./...`.
+- [x] 1.2 Add storage migrations (`buckets`, `objects`, `object_segments` with `blob_offset`, `blobs`, `multipart_uploads`, `multipart_parts`) and OS build-tagged `syncDir`/`removeReadOnly`/`freeSpace` helpers; verify migration round-trips and `go test -race ./...`.
 
 ## 2. Storage Backends (`memory`, `cas`, `filetree`) & `rapid` Model Tests
 
-- [ ] 2.1 Implement `MemoryBackend` (hard `memory_max_bytes` rejection, zero disk writes, zero-copy segments) and `CasBackend` (`digestLock`, `0444` blobs, zero-byte empty blob, multipart `EntityTooSmall`/`1..10000`, `UploadPartCopy`, eager unlink, and corrupted-blob healing); verify with unit tests and `pgregory.net/rapid` state-machine tests asserting zero leaked blobs and byte-for-byte parity.
+- [x] 2.1 Implement `MemoryBackend` (hard `memory_max_bytes` rejection, zero disk writes, zero-copy segments) and `CasBackend` (`digestLock`, `0444` blobs, zero-byte empty blob, multipart `EntityTooSmall`/`1..10000`, `UploadPartCopy`, eager unlink, and corrupted-blob healing); verify with unit tests and `pgregory.net/rapid` state-machine tests asserting zero leaked blobs and byte-for-byte parity.
 - [ ] 2.2 Implement `SafePath` + `os.Root` `FiletreeBackend` (`.snowy-staging`, `EISDIR`/`ENOTDIR` `409 Conflict`, per-key conditional locking, multipart concatenation, `RenameObject` rollback); verify with `FuzzSafePath` (committed seeds), `rapid` stateful tests, and `tests/integration/` (`aws-sdk-go-v2`).
 
 ## 3. Quotas, Checksums, Background Maintenance & Recovery

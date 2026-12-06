@@ -34,6 +34,10 @@ run = "go vet ./..."
 description = "Run golangci-lint static analysis"
 run = "golangci-lint run"
 
+[tasks.complexity]
+description = "Report production Go functions with high cognitive complexity (>35)"
+run = "golangci-lint run --config .golangci-complexity.yml --issues-exit-code 0"
+
 [tasks."hooks:install"]
 description = "Install Lefthook Git pre-commit hooks"
 run = "lefthook install"

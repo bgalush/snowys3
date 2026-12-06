@@ -4,4 +4,5 @@ import "go.laravel.com/db"
 
 var All = []db.Migration{
 	{Name: "0001_01_01_000000_create_framework_tables", Run: createFrameworkTables},
+	{Name: "0002_01_01_000000_create_storage_tables", Run: createStorageTables},
 }

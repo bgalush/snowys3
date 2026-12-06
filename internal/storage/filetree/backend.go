@@ -1,0 +1,2722 @@
+package filetree
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5" // #nosec G501 -- S3 ETag specification requires MD5
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/google/uuid"
+	"go.laravel.com/date"
+	"go.laravel.com/db"
+
+	"github.com/bgalush/snowys3/internal/naming"
+	"github.com/bgalush/snowys3/internal/sqlitex"
+	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/internal/storage/quota"
+)
+
+const (
+	defaultMultipartTTL = 7 * 24 * time.Hour
+	maxListLimit        = 1000
+	listBatchSize       = 1000
+)
+
+// Backend is an alias for FiletreeBackend.
+type Backend = FiletreeBackend
+
+// Config configures FiletreeBackend.
+type Config struct {
+	Dirs         layout.Dirs
+	Gate         *sqlitex.WriterGate
+	Quota        *quota.Manager
+	DevMode      bool
+	MultipartTTL time.Duration
+}
+
+// FiletreeBackend stores objects as plain POSIX files inside buckets/{bucket}/
+// contained by Go os.Root handles, with per-bucket .snowy-staging/ staging.
+type FiletreeBackend struct {
+	dirs         layout.Dirs
+	gate         *sqlitex.WriterGate
+	quota        *quota.Manager
+	devMode      bool
+	multipartTTL time.Duration
+
+	keyLock    keyedLocker[keyLockID]
+	uploadLock keyedLocker[string]
+	dirMu      sync.Mutex
+
+	// Optional hooks for unit tests exercising rollback and dirty_scan fallback.
+	testBeforeRenameCommit func(ctx context.Context) error
+	testFailReverseRename  bool
+}
+
+var _ storage.Backend = (*FiletreeBackend)(nil)
+
+type keyLockID struct {
+	bucketID int64
+	key      string
+}
+
+type refLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type keyedLocker[K comparable] struct {
+	mu    sync.Mutex
+	locks map[K]*refLock
+}
+
+func (l *keyedLocker[K]) Lock(k K) func() {
+	l.mu.Lock()
+	if l.locks == nil {
+		l.locks = make(map[K]*refLock)
+	}
+	entry, ok := l.locks[k]
+	if !ok {
+		entry = &refLock{}
+		l.locks[k] = entry
+	}
+	entry.refs++
+	l.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		l.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(l.locks, k)
+		}
+		l.mu.Unlock()
+	}
+}
+
+func (fb *FiletreeBackend) lockTwoKeys(a, b keyLockID) func() {
+	if a == b {
+		return fb.keyLock.Lock(a)
+	}
+	if a.bucketID > b.bucketID || (a.bucketID == b.bucketID && a.key > b.key) {
+		a, b = b, a
+	}
+	unlockA := fb.keyLock.Lock(a)
+	unlockB := fb.keyLock.Lock(b)
+	return func() {
+		unlockB()
+		unlockA()
+	}
+}
+
+// New constructs a FiletreeBackend.
+func New(cfg Config) (*FiletreeBackend, error) {
+	if cfg.Dirs.BucketsDir == "" {
+		return nil, errors.New("filetree backend requires non-empty Dirs.BucketsDir")
+	}
+	gate := cfg.Gate
+	if gate == nil {
+		gate = sqlitex.NewWriterGate()
+	}
+	qm := cfg.Quota
+	if qm == nil {
+		qm = quota.NewManager(quota.Config{
+			DBDir:      cfg.Dirs.DBDir,
+			CASDir:     cfg.Dirs.CASDir,
+			BucketsDir: cfg.Dirs.BucketsDir,
+		})
+	}
+	ttl := cfg.MultipartTTL
+	if ttl <= 0 {
+		ttl = defaultMultipartTTL
+	}
+	return &FiletreeBackend{
+		dirs:         cfg.Dirs,
+		gate:         gate,
+		quota:        qm,
+		devMode:      cfg.DevMode,
+		multipartTTL: ttl,
+	}, nil
+}
+
+func (fb *FiletreeBackend) Kind() storage.StorageType {
+	return storage.StorageFiletree
+}
+
+func (fb *FiletreeBackend) CreateBucket(ctx context.Context, in storage.CreateBucketInput) (storage.Bucket, error) {
+	if !naming.ValidBucketName(in.Name) {
+		return storage.Bucket{}, storage.ErrInvalidBucketName
+	}
+	st := in.StorageType
+	if st == "" {
+		st = storage.StorageFiletree
+	}
+	if !st.Valid() {
+		return storage.Bucket{}, fmt.Errorf("%w: %q", storage.ErrInvalidStorageType, in.StorageType)
+	}
+	if st != storage.StorageFiletree {
+		return storage.Bucket{}, fmt.Errorf("%w: bucket storage type %q is not filetree", storage.ErrConflict, st)
+	}
+	access := in.AnonymousAccess
+	if access == "" {
+		access = storage.AccessPrivate
+	}
+	if !access.Valid() {
+		return storage.Bucket{}, fmt.Errorf("%w: invalid anonymous access %q", storage.ErrInvalidArgument, in.AnonymousAccess)
+	}
+	if in.MaxBytes < 0 || in.MaxObjects < 0 {
+		return storage.Bucket{}, fmt.Errorf("%w: negative bucket quota", storage.ErrInvalidArgument)
+	}
+
+	now := nowUTC(ctx)
+	bucket, err := sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (storage.Bucket, error) {
+		var corsPtr *string
+		if in.CORSRules != "" {
+			c := in.CORSRules
+			corsPtr = &c
+		}
+		err := db.Table("buckets").Insert(txCtx, db.Values{
+			"name":             in.Name,
+			"storage_type":     string(storage.StorageFiletree),
+			"owner_id":         in.OwnerID,
+			"anonymous_access": string(access),
+			"cors_rules":       corsPtr,
+			"max_bytes":        in.MaxBytes,
+			"max_objects":      in.MaxObjects,
+			"logical_bytes":    0,
+			"object_count":     0,
+			"dirty_scan":       false,
+			"created_at":       now,
+			"updated_at":       now,
+		})
+		if err != nil {
+			if db.IsUniqueViolation(err) {
+				return storage.Bucket{}, storage.ErrBucketAlreadyExists
+			}
+			return storage.Bucket{}, err
+		}
+		return selectBucketByName(txCtx, in.Name)
+	})
+	if err != nil {
+		return storage.Bucket{}, err
+	}
+
+	root, err := fb.createAndOpenBucketRoot(in.Name)
+	if err != nil {
+		fb.rollbackCreateBucketRow(ctx, bucket.ID)
+		return storage.Bucket{}, err
+	}
+	defer func() { _ = root.Close() }()
+
+	if err := fb.ensureStaging(root); err != nil {
+		fb.rollbackCreateBucketRow(ctx, bucket.ID)
+		return storage.Bucket{}, err
+	}
+	if !fb.devMode {
+		if err := layout.SyncDir(fb.dirs.BucketsDir); err != nil {
+			fb.rollbackCreateBucketRow(ctx, bucket.ID)
+			return storage.Bucket{}, err
+		}
+	}
+
+	return bucket, nil
+}
+
+func (fb *FiletreeBackend) rollbackCreateBucketRow(ctx context.Context, bucketID int64) {
+	_ = fb.gate.Write(context.WithoutCancel(ctx), func(txCtx context.Context) error {
+		_, err := db.Exec(txCtx, "DELETE FROM buckets WHERE id = ?", bucketID)
+		return err
+	})
+}
+
+func (fb *FiletreeBackend) GetBucket(ctx context.Context, name string) (storage.Bucket, error) {
+	return fb.getBucket(ctx, name)
+}
+
+func (fb *FiletreeBackend) DeleteBucket(ctx context.Context, name string) error {
+	b, err := fb.getBucket(ctx, name)
+	if err != nil {
+		return err
+	}
+
+	err = fb.gate.Write(ctx, func(txCtx context.Context) error {
+		cur, err := selectBucketByName(txCtx, name)
+		if err != nil {
+			return err
+		}
+		if cur.StorageType != storage.StorageFiletree {
+			return storage.ErrConflict
+		}
+		objCount, err := db.SelectOne[int64](txCtx, "SELECT COUNT(*) FROM objects WHERE bucket_id = ?", cur.ID)
+		if err != nil {
+			return err
+		}
+		if objCount > 0 {
+			return storage.ErrBucketNotEmpty
+		}
+		mpCount, err := db.SelectOne[int64](txCtx, "SELECT COUNT(*) FROM multipart_uploads WHERE bucket_id = ?", cur.ID)
+		if err != nil {
+			return err
+		}
+		if mpCount > 0 {
+			return storage.ErrBucketNotEmpty
+		}
+		_, err = db.Exec(txCtx, "DELETE FROM buckets WHERE id = ?", cur.ID)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	root, openErr := fb.openBucketRoot(b.Name)
+	if openErr == nil {
+		remErr := root.RemoveAll(stagingDirName)
+		closeErr := root.Close()
+		if remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+			return fmt.Errorf("remove staging dir: %w", errors.Join(remErr, closeErr))
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	} else if !errors.Is(openErr, os.ErrNotExist) && !errors.Is(openErr, storage.ErrConflict) {
+		return fmt.Errorf("open bucket root for delete: %w", openErr)
+	}
+
+	if err := os.Remove(fb.bucketDir(b.Name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove bucket dir: %w", err)
+	}
+	return nil
+}
+
+func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectInput) (storage.Object, error) {
+	key, err := SafePath(in.Key)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if in.Body == nil && in.ContentLength > 0 {
+		return storage.Object{}, fmt.Errorf("%w: nil body with positive content length", storage.ErrInvalidArgument)
+	}
+	contentType := storage.NormalizeContentType(in.ContentType)
+	userMeta, err := storage.NormalizeAndValidateUserMetadata(in.UserMetadata)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	metaJSON, err := encodeUserMetadata(userMeta)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	unlockKey := fb.keyLock.Lock(keyLockID{bucketID: b.ID, key: key})
+	defer unlockKey()
+
+	root, err := fb.openBucketRoot(b.Name)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	defer func() { _ = root.Close() }()
+
+	if err := fb.ensureStaging(root); err != nil {
+		return storage.Object{}, err
+	}
+
+	existingObj, err := selectObjectOptional(ctx, b.ID, key)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if err := storage.EvaluatePreconditions(existingObj, in.Preconditions, true); err != nil {
+		return storage.Object{}, err
+	}
+
+	// Detect directory/file collisions before reserving quota or staging bytes.
+	if err := checkTargetSlotFreeOfDir(root, key); err != nil {
+		return storage.Object{}, err
+	}
+
+	body := in.Body
+	contentLength := in.ContentLength
+	if body == nil {
+		body = bytes.NewReader(nil)
+		if contentLength < 0 {
+			contentLength = 0
+		}
+	}
+
+	var existingBytes int64
+	if existingObj != nil {
+		existingBytes = existingObj.Size
+	}
+	res, err := fb.quota.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      b.ID,
+		StorageType:   storage.StorageFiletree,
+		ContentLength: contentLength,
+		ExistingBytes: existingBytes,
+		IsNewObject:   existingObj == nil,
+	}, fb.snapshotFn(b.ID))
+	if err != nil {
+		return storage.Object{}, err
+	}
+	defer res.Release()
+
+	tmpRel := path.Join(stagingDirName, "put-"+uuid.NewString()+".tmp")
+	writtenSize, sha256Hex, md5Hex, err := fb.writeStagedFile(root, tmpRel, res.BoundedReader(body))
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if contentLength >= 0 && writtenSize != contentLength {
+		_ = root.Remove(tmpRel)
+		return storage.Object{}, fmt.Errorf("%w: content length mismatch (got %d, want %d)", storage.ErrInvalidArgument, writtenSize, contentLength)
+	}
+
+	return fb.commitStagedObjectWithRoot(ctx, root, b.ID, key, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, res)
+}
+
+func (fb *FiletreeBackend) commitStagedObjectWithRoot(
+	ctx context.Context,
+	root *os.Root,
+	bucketID int64,
+	key, tmpRel string,
+	writtenSize int64,
+	etag, sha256Hex, contentType, metaJSON string,
+	res *quota.Reservation,
+) (storage.Object, error) {
+	var backupRel string
+	cleanupStaging := func() {
+		_ = root.Remove(tmpRel)
+		if backupRel != "" {
+			_ = root.Remove(backupRel)
+		}
+	}
+
+	info, statErr := root.Stat(key)
+	switch {
+	case statErr == nil:
+		if info.IsDir() {
+			cleanupStaging()
+			return storage.Object{}, storage.ErrConflict
+		}
+		backupRel = path.Join(stagingDirName, "put-bak-"+uuid.NewString()+".tmp")
+		if err := root.Rename(key, backupRel); err != nil {
+			_ = root.Remove(tmpRel)
+			return storage.Object{}, mapFSError(err)
+		}
+	case !errors.Is(statErr, os.ErrNotExist):
+		cleanupStaging()
+		return storage.Object{}, mapFSError(statErr)
+	}
+
+	if err := fb.moveIntoPlace(root, tmpRel, key); err != nil {
+		if backupRel != "" {
+			if rbErr := fb.moveIntoPlace(root, backupRel, key); rbErr != nil {
+				fb.markDirtyScan(ctx, bucketID)
+			}
+		}
+		_ = root.Remove(tmpRel)
+		return storage.Object{}, err
+	}
+
+	finalInfo, err := root.Stat(key)
+	if err != nil {
+		fb.rollbackMovedObject(ctx, root, bucketID, key, backupRel)
+		return storage.Object{}, mapFSError(err)
+	}
+	mtimeNs := finalInfo.ModTime().UnixNano()
+
+	if !fb.devMode {
+		if err := layout.SyncRootDir(root, rootParentDir(key)); err != nil {
+			fb.rollbackMovedObject(ctx, root, bucketID, key, backupRel)
+			return storage.Object{}, err
+		}
+	}
+
+	var committed storage.Object
+	err = fb.quota.WriteGateCommitWithInFlight(ctx, fb.gate, res, bucketID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
+		curBucket, bErr := selectBucketByID(txCtx, bucketID)
+		if bErr != nil {
+			return bErr
+		}
+		if curBucket.StorageType != storage.StorageFiletree {
+			return storage.ErrConflict
+		}
+
+		existing, oErr := selectObjectOptional(txCtx, bucketID, key)
+		if oErr != nil {
+			return oErr
+		}
+
+		now := nowUTC(txCtx)
+		var oldSize int64
+		var countDelta int64
+		if existing != nil {
+			oldSize = existing.Size
+		}
+		if curBucket.MaxBytes > 0 && curBucket.LogicalBytes+otherInFlightBucketBytes-oldSize+writtenSize > curBucket.MaxBytes {
+			return storage.ErrQuotaExceeded
+		}
+		if existing != nil {
+			if _, err := db.Exec(txCtx, `
+				UPDATE objects
+				SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
+				    file_mtime_ns = ?, corrupted_at = NULL, last_verified_at = ?, updated_at = ?
+				WHERE id = ?`,
+				writtenSize, etag, sha256Hex, contentType, metaJSON, mtimeNs, now, now, existing.ID,
+			); err != nil {
+				return err
+			}
+		} else {
+			countDelta = 1
+			if curBucket.MaxObjects > 0 && curBucket.ObjectCount+1 > curBucket.MaxObjects {
+				return storage.ErrQuotaExceeded
+			}
+			if _, err := db.SelectOne[int64](txCtx, `
+				INSERT INTO objects (
+					bucket_id, key, version_id, is_latest, size, etag, sha256,
+					content_type, user_metadata, file_mtime_ns, corrupted_at,
+					last_verified_at, created_at, updated_at
+				) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+				RETURNING id`,
+				bucketID, key, writtenSize, etag, sha256Hex, contentType, metaJSON, mtimeNs, now, now, now,
+			); err != nil {
+				return err
+			}
+		}
+
+		byteDelta := writtenSize - oldSize
+		if _, err := db.Exec(txCtx, `
+			UPDATE buckets
+			SET logical_bytes = logical_bytes + ?, object_count = object_count + ?, updated_at = ?
+			WHERE id = ?`,
+			byteDelta, countDelta, now, bucketID,
+		); err != nil {
+			return err
+		}
+
+		committed, err = selectObject(txCtx, bucketID, key)
+		return err
+	})
+	if err != nil {
+		fb.rollbackMovedObject(ctx, root, bucketID, key, backupRel)
+		return storage.Object{}, err
+	}
+
+	if backupRel != "" {
+		_ = root.Remove(backupRel)
+	}
+	return committed, nil
+}
+
+func (fb *FiletreeBackend) rollbackMovedObject(ctx context.Context, root *os.Root, bucketID int64, key, backupRel string) {
+	var rbErr error
+	if backupRel != "" {
+		rbErr = fb.moveIntoPlace(root, backupRel, key)
+	} else {
+		rbErr = root.Remove(key)
+		if errors.Is(rbErr, os.ErrNotExist) {
+			rbErr = nil
+		}
+		if rbErr == nil {
+			fb.pruneEmptyParents(root, key)
+		}
+	}
+	if rbErr != nil {
+		fb.markDirtyScan(ctx, bucketID)
+	}
+}
+
+func (fb *FiletreeBackend) markDirtyScan(ctx context.Context, bucketID int64) {
+	noCancel := context.WithoutCancel(ctx)
+	_ = fb.gate.Write(noCancel, func(txCtx context.Context) error {
+		_, err := db.Exec(txCtx, "UPDATE buckets SET dirty_scan = 1, updated_at = ? WHERE id = ?", nowUTC(txCtx), bucketID)
+		return err
+	})
+}
+
+func (fb *FiletreeBackend) GetObject(ctx context.Context, in storage.GetObjectInput) (storage.GetObjectOutput, error) {
+	key, err := SafePath(in.Key)
+	if err != nil {
+		return storage.GetObjectOutput{}, err
+	}
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return storage.GetObjectOutput{}, err
+	}
+
+	obj, err := selectObject(ctx, b.ID, key)
+	if err != nil {
+		return storage.GetObjectOutput{}, err
+	}
+	if obj.CorruptedAt != nil {
+		return storage.GetObjectOutput{}, storage.ErrCorruptedObject
+	}
+	if err := storage.EvaluatePreconditions(&obj, in.Preconditions, false); err != nil {
+		return storage.GetObjectOutput{}, err
+	}
+
+	var resolvedRange *storage.ResolvedRange
+	if in.Range != nil {
+		rr, rErr := in.Range.Resolve(obj.Size)
+		if rErr != nil {
+			return storage.GetObjectOutput{}, rErr
+		}
+		resolvedRange = &rr
+	}
+
+	root, err := fb.openBucketRoot(b.Name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return storage.GetObjectOutput{}, storage.ErrCorruptedObject
+		}
+		return storage.GetObjectOutput{}, err
+	}
+	f, openErr := root.Open(key)
+	_ = root.Close()
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return storage.GetObjectOutput{}, storage.ErrCorruptedObject
+		}
+		return storage.GetObjectOutput{}, mapFSError(openErr)
+	}
+
+	info, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return storage.GetObjectOutput{}, mapFSError(statErr)
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return storage.GetObjectOutput{}, storage.ErrConflict
+	}
+
+	if resolvedRange != nil {
+		if _, err := f.Seek(resolvedRange.Start, io.SeekStart); err != nil {
+			_ = f.Close()
+			return storage.GetObjectOutput{}, fmt.Errorf("seek range start: %w", err)
+		}
+		return storage.GetObjectOutput{
+			Object:       obj,
+			Body:         &rangeReadCloser{r: io.LimitReader(f, resolvedRange.Length), f: f},
+			ContentRange: resolvedRange,
+			StatusCode:   http.StatusPartialContent,
+		}, nil
+	}
+
+	return storage.GetObjectOutput{
+		Object:     obj,
+		Body:       f,
+		StatusCode: http.StatusOK,
+	}, nil
+}
+
+type rangeReadCloser struct {
+	r io.Reader
+	f *os.File
+}
+
+func (rc *rangeReadCloser) Read(p []byte) (int, error) {
+	return rc.r.Read(p)
+}
+
+func (rc *rangeReadCloser) Close() error {
+	return rc.f.Close()
+}
+
+func (fb *FiletreeBackend) HeadObject(ctx context.Context, in storage.HeadObjectInput) (storage.Object, error) {
+	key, err := SafePath(in.Key)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	obj, err := selectObject(ctx, b.ID, key)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if obj.CorruptedAt != nil {
+		return storage.Object{}, storage.ErrCorruptedObject
+	}
+
+	root, err := fb.openBucketRoot(b.Name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return storage.Object{}, storage.ErrCorruptedObject
+		}
+		return storage.Object{}, err
+	}
+	info, statErr := root.Stat(key)
+	_ = root.Close()
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return storage.Object{}, storage.ErrCorruptedObject
+		}
+		return storage.Object{}, mapFSError(statErr)
+	}
+	if info.IsDir() {
+		return storage.Object{}, storage.ErrConflict
+	}
+
+	if err := storage.EvaluatePreconditions(&obj, in.Preconditions, false); err != nil {
+		return storage.Object{}, err
+	}
+	return obj, nil
+}
+
+func (fb *FiletreeBackend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput) error {
+	key, err := SafePath(in.Key)
+	if err != nil {
+		return err
+	}
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return err
+	}
+
+	unlockKey := fb.keyLock.Lock(keyLockID{bucketID: b.ID, key: key})
+	defer unlockKey()
+
+	root, err := fb.openBucketRoot(b.Name)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		root = nil
+	} else {
+		defer func() { _ = root.Close() }()
+		if info, statErr := root.Stat(key); statErr == nil {
+			if info.IsDir() {
+				return storage.ErrConflict
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return mapFSError(statErr)
+		}
+	}
+
+	existed, err := sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (bool, error) {
+		existing, err := selectObjectOptional(txCtx, b.ID, key)
+		if err != nil {
+			return false, err
+		}
+		if existing == nil {
+			return false, nil
+		}
+		if _, err := db.Exec(txCtx, "DELETE FROM objects WHERE id = ?", existing.ID); err != nil {
+			return false, err
+		}
+		if _, err := db.Exec(txCtx, `
+			UPDATE buckets
+			SET logical_bytes = logical_bytes - ?, object_count = object_count - 1, updated_at = ?
+			WHERE id = ?`,
+			existing.Size, nowUTC(txCtx), b.ID,
+		); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	if !existed || root == nil {
+		return nil
+	}
+
+	if err := root.Remove(key); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fb.markDirtyScan(ctx, b.ID)
+		return mapFSError(err)
+	}
+	fb.pruneEmptyParents(root, key)
+	if !fb.devMode {
+		_ = layout.SyncRootDir(root, rootParentDir(key))
+	}
+	return nil
+}
+
+func (fb *FiletreeBackend) ListObjectsV2(ctx context.Context, in storage.ListObjectsInput) (storage.ListObjectsOutput, error) {
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return storage.ListObjectsOutput{}, err
+	}
+	maxKeys, err := normalizeListLimit(in.MaxKeys)
+	if err != nil {
+		return storage.ListObjectsOutput{}, err
+	}
+
+	out := storage.ListObjectsOutput{
+		Name:              b.Name,
+		Prefix:            in.Prefix,
+		Delimiter:         in.Delimiter,
+		ContinuationToken: in.ContinuationToken,
+		StartAfter:        in.StartAfter,
+		MaxKeys:           maxKeys,
+		Contents:          []storage.Object{},
+		CommonPrefixes:    []storage.CommonPrefix{},
+	}
+	if maxKeys == 0 {
+		return out, nil
+	}
+
+	cursor := in.StartAfter
+	if in.ContinuationToken != "" {
+		cursor = in.ContinuationToken
+	}
+
+	var activeCP string
+	var lastConsumedKey string
+
+	for {
+		rows, err := selectObjectPage(ctx, b.ID, in.Prefix, cursor, listBatchSize)
+		if err != nil {
+			return storage.ListObjectsOutput{}, err
+		}
+		if len(rows) == 0 {
+			break
+		}
+
+		for _, row := range rows {
+			obj, convErr := row.toStorage()
+			if convErr != nil {
+				return storage.ListObjectsOutput{}, convErr
+			}
+
+			if in.Delimiter != "" {
+				rest := strings.TrimPrefix(obj.Key, in.Prefix)
+				if idx := strings.Index(rest, in.Delimiter); idx >= 0 {
+					cp := in.Prefix + rest[:idx+len(in.Delimiter)]
+					if cp == activeCP {
+						lastConsumedKey = obj.Key
+						continue
+					}
+					if out.KeyCount >= maxKeys {
+						out.IsTruncated = true
+						out.NextContinuationToken = lastConsumedKey
+						return out, nil
+					}
+					out.CommonPrefixes = append(out.CommonPrefixes, storage.CommonPrefix{Prefix: cp})
+					out.KeyCount++
+					activeCP = cp
+					lastConsumedKey = obj.Key
+					continue
+				}
+			}
+
+			if out.KeyCount >= maxKeys {
+				out.IsTruncated = true
+				out.NextContinuationToken = lastConsumedKey
+				return out, nil
+			}
+			activeCP = ""
+			out.Contents = append(out.Contents, obj)
+			out.KeyCount++
+			lastConsumedKey = obj.Key
+		}
+
+		cursor = rows[len(rows)-1].Key
+		if len(rows) < listBatchSize {
+			break
+		}
+	}
+
+	return out, nil
+}
+
+func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (storage.Object, error) {
+	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
+		return storage.Object{}, fmt.Errorf("%w: copy source versionId is not supported", storage.ErrInvalidArgument)
+	}
+	srcKey, err := SafePath(in.SourceKey)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	dstKey, err := SafePath(in.DestKey)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	srcBucket, err := fb.getBucket(ctx, in.SourceBucket)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	dstBucket, err := fb.getBucket(ctx, in.DestBucket)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	unlockKeys := fb.lockTwoKeys(
+		keyLockID{bucketID: srcBucket.ID, key: srcKey},
+		keyLockID{bucketID: dstBucket.ID, key: dstKey},
+	)
+	defer unlockKeys()
+
+	srcObj, err := selectObject(ctx, srcBucket.ID, srcKey)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if srcObj.CorruptedAt != nil {
+		return storage.Object{}, storage.ErrCorruptedObject
+	}
+	if err := storage.EvaluatePreconditions(&srcObj, in.SourcePreconditions, true); err != nil {
+		return storage.Object{}, err
+	}
+
+	var dstExisting *storage.Object
+	if srcBucket.ID == dstBucket.ID && srcKey == dstKey {
+		dstExisting = &srcObj
+	} else {
+		dstExisting, err = selectObjectOptional(ctx, dstBucket.ID, dstKey)
+		if err != nil {
+			return storage.Object{}, err
+		}
+	}
+	if err := storage.EvaluatePreconditions(dstExisting, in.DestPreconditions, true); err != nil {
+		return storage.Object{}, err
+	}
+
+	contentType := srcObj.ContentType
+	userMeta := srcObj.UserMetadata
+	if in.ReplaceMetadata {
+		contentType = storage.NormalizeContentType(in.ContentType)
+		userMeta, err = storage.NormalizeAndValidateUserMetadata(in.UserMetadata)
+		if err != nil {
+			return storage.Object{}, err
+		}
+	}
+	metaJSON, err := encodeUserMetadata(userMeta)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	srcRoot, err := fb.openBucketRoot(srcBucket.Name)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	defer func() { _ = srcRoot.Close() }()
+
+	if srcBucket.ID == dstBucket.ID && srcKey == dstKey {
+		info, statErr := srcRoot.Stat(srcKey)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return storage.Object{}, storage.ErrCorruptedObject
+			}
+			return storage.Object{}, mapFSError(statErr)
+		}
+		if info.IsDir() {
+			return storage.Object{}, storage.ErrConflict
+		}
+		if !in.ReplaceMetadata {
+			return srcObj, nil
+		}
+		return sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (storage.Object, error) {
+			now := nowUTC(txCtx)
+			if _, err := db.Exec(txCtx, `
+				UPDATE objects SET content_type = ?, user_metadata = ?, updated_at = ?
+				WHERE id = ?`,
+				contentType, metaJSON, now, srcObj.ID,
+			); err != nil {
+				return storage.Object{}, err
+			}
+			return selectObject(txCtx, dstBucket.ID, dstKey)
+		})
+	}
+
+	srcFile, openErr := srcRoot.Open(srcKey)
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return storage.Object{}, storage.ErrCorruptedObject
+		}
+		return storage.Object{}, mapFSError(openErr)
+	}
+	defer func() { _ = srcFile.Close() }()
+
+	srcInfo, statErr := srcFile.Stat()
+	if statErr != nil {
+		return storage.Object{}, mapFSError(statErr)
+	}
+	if srcInfo.IsDir() {
+		return storage.Object{}, storage.ErrConflict
+	}
+
+	dstRoot, err := fb.openBucketRoot(dstBucket.Name)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	defer func() { _ = dstRoot.Close() }()
+
+	if err := fb.ensureStaging(dstRoot); err != nil {
+		return storage.Object{}, err
+	}
+	if err := checkTargetSlotFreeOfDir(dstRoot, dstKey); err != nil {
+		return storage.Object{}, err
+	}
+
+	var dstExistingBytes int64
+	if dstExisting != nil {
+		dstExistingBytes = dstExisting.Size
+	}
+	res, err := fb.quota.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      dstBucket.ID,
+		StorageType:   storage.StorageFiletree,
+		ContentLength: srcObj.Size,
+		ExistingBytes: dstExistingBytes,
+		IsNewObject:   dstExisting == nil,
+	}, fb.snapshotFn(dstBucket.ID))
+	if err != nil {
+		return storage.Object{}, err
+	}
+	defer res.Release()
+
+	tmpRel := path.Join(stagingDirName, "put-"+uuid.NewString()+".tmp")
+	writtenSize, sha256Hex, md5Hex, err := fb.writeStagedFile(dstRoot, tmpRel, res.BoundedReader(srcFile))
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if writtenSize != srcObj.Size {
+		_ = dstRoot.Remove(tmpRel)
+		return storage.Object{}, storage.ErrCorruptedObject
+	}
+
+	return fb.commitStagedObjectWithRoot(ctx, dstRoot, dstBucket.ID, dstKey, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, res)
+}
+
+func (fb *FiletreeBackend) RenameObject(ctx context.Context, in storage.RenameObjectInput) (storage.Object, error) {
+	if in.SourceVersionID != "" {
+		return storage.Object{}, fmt.Errorf("%w: rename source versionId is not supported", storage.ErrInvalidArgument)
+	}
+	bucketName := in.Bucket
+	if bucketName == "" {
+		bucketName = in.SourceBucket
+	}
+	if in.SourceBucket != "" && in.SourceBucket != bucketName {
+		return storage.Object{}, fmt.Errorf("%w: cross-bucket rename is not supported", storage.ErrInvalidArgument)
+	}
+
+	srcKey, err := SafePath(in.SourceKey)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	dstKey, err := SafePath(in.DestKey)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	b, err := fb.getBucket(ctx, bucketName)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	unlockKeys := fb.lockTwoKeys(
+		keyLockID{bucketID: b.ID, key: srcKey},
+		keyLockID{bucketID: b.ID, key: dstKey},
+	)
+	defer unlockKeys()
+
+	srcObj, err := selectObject(ctx, b.ID, srcKey)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if srcObj.CorruptedAt != nil {
+		return storage.Object{}, storage.ErrCorruptedObject
+	}
+	if err := storage.EvaluatePreconditions(&srcObj, in.SourcePreconditions, true); err != nil {
+		return storage.Object{}, err
+	}
+
+	root, err := fb.openBucketRoot(b.Name)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	defer func() { _ = root.Close() }()
+
+	if srcKey == dstKey {
+		return verifySelfRename(root, srcObj, srcKey, in.DestPreconditions)
+	}
+
+	dstObj, err := selectObjectOptional(ctx, b.ID, dstKey)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if err := storage.EvaluatePreconditions(dstObj, in.DestPreconditions, true); err != nil {
+		return storage.Object{}, err
+	}
+
+	dstExists, err := validateRenamePaths(root, srcKey, dstKey)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	if err := fb.ensureStaging(root); err != nil {
+		return storage.Object{}, err
+	}
+	if err := fb.ensureParentDirs(root, dstKey); err != nil {
+		return storage.Object{}, err
+	}
+
+	var backupRel string
+	if dstExists {
+		backupRel = path.Join(stagingDirName, "rename-bak-"+uuid.NewString()+".tmp")
+		if err := root.Rename(dstKey, backupRel); err != nil {
+			return storage.Object{}, mapFSError(err)
+		}
+	}
+
+	if err := fb.moveIntoPlace(root, srcKey, dstKey); err != nil {
+		if backupRel != "" {
+			_ = fb.moveIntoPlace(root, backupRel, dstKey)
+		}
+		return storage.Object{}, err
+	}
+
+	if err := fb.syncRenameDirs(root, srcKey, dstKey); err != nil {
+		fb.rollbackRename(ctx, root, b.ID, srcKey, dstKey, backupRel)
+		return storage.Object{}, err
+	}
+
+	renamed, err := sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (storage.Object, error) {
+		return fb.commitRenameTx(txCtx, b.ID, srcObj.ID, dstKey)
+	})
+	if err != nil {
+		fb.rollbackRename(ctx, root, b.ID, srcKey, dstKey, backupRel)
+		return storage.Object{}, err
+	}
+
+	if backupRel != "" {
+		_ = root.Remove(backupRel)
+	}
+	fb.pruneEmptyParents(root, srcKey)
+	return renamed, nil
+}
+
+func verifySelfRename(root *os.Root, srcObj storage.Object, srcKey string, destPrecond storage.Preconditions) (storage.Object, error) {
+	if err := storage.EvaluatePreconditions(&srcObj, destPrecond, true); err != nil {
+		return storage.Object{}, err
+	}
+	info, statErr := root.Stat(srcKey)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return storage.Object{}, storage.ErrCorruptedObject
+		}
+		return storage.Object{}, mapFSError(statErr)
+	}
+	if info.IsDir() {
+		return storage.Object{}, storage.ErrConflict
+	}
+	return srcObj, nil
+}
+
+func validateRenamePaths(root *os.Root, srcKey, dstKey string) (bool, error) {
+	// Check destination path FIRST so directories are never backed up or overwritten.
+	dstInfo, dstStatErr := root.Stat(dstKey)
+	if dstStatErr == nil && dstInfo.IsDir() {
+		return false, storage.ErrConflict
+	}
+	if dstStatErr != nil && !errors.Is(dstStatErr, os.ErrNotExist) {
+		return false, mapFSError(dstStatErr)
+	}
+
+	srcInfo, srcStatErr := root.Stat(srcKey)
+	if srcStatErr != nil {
+		if errors.Is(srcStatErr, os.ErrNotExist) {
+			return false, storage.ErrCorruptedObject
+		}
+		return false, mapFSError(srcStatErr)
+	}
+	if srcInfo.IsDir() {
+		return false, storage.ErrConflict
+	}
+	return dstStatErr == nil, nil
+}
+
+func (fb *FiletreeBackend) syncRenameDirs(root *os.Root, srcKey, dstKey string) error {
+	if fb.devMode {
+		return nil
+	}
+	if err := layout.SyncRootDir(root, rootParentDir(dstKey)); err != nil {
+		return err
+	}
+	if rootParentDir(srcKey) != rootParentDir(dstKey) {
+		return layout.SyncRootDir(root, rootParentDir(srcKey))
+	}
+	return nil
+}
+
+func (fb *FiletreeBackend) commitRenameTx(txCtx context.Context, bucketID, srcObjID int64, dstKey string) (storage.Object, error) {
+	if fb.testBeforeRenameCommit != nil {
+		if hookErr := fb.testBeforeRenameCommit(txCtx); hookErr != nil {
+			return storage.Object{}, hookErr
+		}
+	}
+
+	var overwrittenSize int64
+	var countDelta int64
+	oldDst, oErr := selectObjectOptional(txCtx, bucketID, dstKey)
+	if oErr != nil {
+		return storage.Object{}, oErr
+	}
+	if oldDst != nil {
+		overwrittenSize = oldDst.Size
+		countDelta = -1
+		if _, err := db.Exec(txCtx, "DELETE FROM objects WHERE id = ?", oldDst.ID); err != nil {
+			return storage.Object{}, err
+		}
+	}
+
+	now := nowUTC(txCtx)
+	if _, err := db.Exec(txCtx, "UPDATE objects SET key = ?, updated_at = ? WHERE id = ?", dstKey, now, srcObjID); err != nil {
+		return storage.Object{}, err
+	}
+	if overwrittenSize != 0 || countDelta != 0 {
+		if _, err := db.Exec(txCtx, `
+			UPDATE buckets
+			SET logical_bytes = logical_bytes - ?, object_count = object_count + ?, updated_at = ?
+			WHERE id = ?`,
+			overwrittenSize, countDelta, now, bucketID,
+		); err != nil {
+			return storage.Object{}, err
+		}
+	}
+
+	return selectObject(txCtx, bucketID, dstKey)
+}
+
+func (fb *FiletreeBackend) rollbackRename(ctx context.Context, root *os.Root, bucketID int64, srcKey, dstKey, backupRel string) {
+	if fb.testFailReverseRename {
+		fb.markDirtyScan(ctx, bucketID)
+		return
+	}
+	if err := fb.moveIntoPlace(root, dstKey, srcKey); err != nil {
+		fb.markDirtyScan(ctx, bucketID)
+		return
+	}
+	if backupRel != "" {
+		if err := fb.moveIntoPlace(root, backupRel, dstKey); err != nil {
+			fb.markDirtyScan(ctx, bucketID)
+			return
+		}
+	}
+}
+
+func (fb *FiletreeBackend) CreateMultipartUpload(ctx context.Context, in storage.CreateMultipartUploadInput) (storage.MultipartUpload, error) {
+	key, err := SafePath(in.Key)
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
+	contentType := storage.NormalizeContentType(in.ContentType)
+	userMeta, err := storage.NormalizeAndValidateUserMetadata(in.UserMetadata)
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
+	metaJSON, err := encodeUserMetadata(userMeta)
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
+
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
+
+	root, err := fb.openBucketRoot(b.Name)
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
+	defer func() { _ = root.Close() }()
+
+	if err := fb.ensureStaging(root); err != nil {
+		return storage.MultipartUpload{}, err
+	}
+	if err := checkTargetSlotFreeOfDir(root, key); err != nil {
+		return storage.MultipartUpload{}, err
+	}
+
+	uploadID := uuid.NewString()
+	return sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (storage.MultipartUpload, error) {
+		now := nowUTC(txCtx)
+		expiresAt := now.Add(fb.multipartTTL)
+		id, err := db.SelectOne[int64](txCtx, `
+			INSERT INTO multipart_uploads (
+				upload_id, bucket_id, key, content_type, user_metadata,
+				staged_bytes, expires_at, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
+			RETURNING id`,
+			uploadID, b.ID, key, contentType, metaJSON, expiresAt, now, now,
+		)
+		if err != nil {
+			return storage.MultipartUpload{}, err
+		}
+		return storage.MultipartUpload{
+			ID:           id,
+			UploadID:     uploadID,
+			BucketID:     b.ID,
+			Bucket:       b.Name,
+			Key:          key,
+			ContentType:  contentType,
+			UserMetadata: userMeta,
+			StagedBytes:  0,
+			ExpiresAt:    expiresAt,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}, nil
+	})
+}
+
+func (fb *FiletreeBackend) UploadPart(ctx context.Context, in storage.UploadPartInput) (storage.MultipartPart, error) {
+	if in.PartNumber < 1 || in.PartNumber > storage.MaxMultipartPartNumber {
+		return storage.MultipartPart{}, fmt.Errorf("%w: part number %d out of range 1..%d", storage.ErrInvalidPart, in.PartNumber, storage.MaxMultipartPartNumber)
+	}
+	key, err := SafePath(in.Key)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	if in.Body == nil && in.ContentLength > 0 {
+		return storage.MultipartPart{}, fmt.Errorf("%w: nil body with positive content length", storage.ErrInvalidArgument)
+	}
+
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+
+	unlockUpload := fb.uploadLock.Lock(in.UploadID)
+	defer unlockUpload()
+
+	upload, err := selectUpload(ctx, b.ID, key, in.UploadID)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+
+	body := in.Body
+	contentLength := in.ContentLength
+	if body == nil {
+		body = bytes.NewReader(nil)
+		if contentLength < 0 {
+			contentLength = 0
+		}
+	}
+
+	var existingPartBytes int64
+	if existingPart, pErr := selectPartOptional(ctx, upload.ID, in.PartNumber); pErr != nil {
+		return storage.MultipartPart{}, pErr
+	} else if existingPart != nil {
+		existingPartBytes = existingPart.Size
+	}
+
+	res, err := fb.quota.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      b.ID,
+		StorageType:   storage.StorageFiletree,
+		ContentLength: contentLength,
+		ExistingBytes: existingPartBytes,
+		IsNewObject:   false,
+	}, fb.snapshotFn(b.ID))
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	defer res.Release()
+
+	root, err := fb.openBucketRoot(b.Name)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	defer func() { _ = root.Close() }()
+
+	return fb.stageAndCommitPart(ctx, root, b.ID, upload.ID, in.UploadID, key, in.PartNumber, contentLength, res.BoundedReader(body), res)
+}
+
+func (fb *FiletreeBackend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyInput) (storage.MultipartPart, error) {
+	if in.PartNumber < 1 || in.PartNumber > storage.MaxMultipartPartNumber {
+		return storage.MultipartPart{}, fmt.Errorf("%w: part number %d out of range 1..%d", storage.ErrInvalidPart, in.PartNumber, storage.MaxMultipartPartNumber)
+	}
+	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
+		return storage.MultipartPart{}, fmt.Errorf("%w: copy source versionId is not supported", storage.ErrInvalidArgument)
+	}
+	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix > 0 || in.CopySourceRange.End < 0) {
+		return storage.MultipartPart{}, storage.ErrInvalidRange
+	}
+	srcKey, err := SafePath(in.SourceKey)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	dstKey, err := SafePath(in.DestKey)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+
+	srcBucket, err := fb.getBucket(ctx, in.SourceBucket)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	dstBucket, err := fb.getBucket(ctx, in.DestBucket)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+
+	unlockUpload := fb.uploadLock.Lock(in.UploadID)
+	defer unlockUpload()
+
+	unlockSrc := fb.keyLock.Lock(keyLockID{bucketID: srcBucket.ID, key: srcKey})
+	defer unlockSrc()
+
+	upload, err := selectUpload(ctx, dstBucket.ID, dstKey, in.UploadID)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+
+	srcObj, err := selectObject(ctx, srcBucket.ID, srcKey)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	if srcObj.CorruptedAt != nil {
+		return storage.MultipartPart{}, storage.ErrCorruptedObject
+	}
+	if err := storage.EvaluatePreconditions(&srcObj, in.SourcePreconditions, true); err != nil {
+		return storage.MultipartPart{}, err
+	}
+
+	var copyLen int64
+	var copyStart int64
+	if in.CopySourceRange != nil {
+		rr, rErr := in.CopySourceRange.Resolve(srcObj.Size)
+		if rErr != nil {
+			return storage.MultipartPart{}, rErr
+		}
+		copyStart = rr.Start
+		copyLen = rr.Length
+	} else {
+		copyStart = 0
+		copyLen = srcObj.Size
+	}
+
+	srcRoot, err := fb.openBucketRoot(srcBucket.Name)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	defer func() { _ = srcRoot.Close() }()
+
+	srcFile, openErr := srcRoot.Open(srcKey)
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return storage.MultipartPart{}, storage.ErrCorruptedObject
+		}
+		return storage.MultipartPart{}, mapFSError(openErr)
+	}
+	defer func() { _ = srcFile.Close() }()
+
+	srcInfo, statErr := srcFile.Stat()
+	if statErr != nil {
+		return storage.MultipartPart{}, mapFSError(statErr)
+	}
+	if srcInfo.IsDir() {
+		return storage.MultipartPart{}, storage.ErrConflict
+	}
+	if copyStart > 0 {
+		if _, err := srcFile.Seek(copyStart, io.SeekStart); err != nil {
+			return storage.MultipartPart{}, fmt.Errorf("seek copy source: %w", err)
+		}
+	}
+
+	var existingCopyPartBytes int64
+	if existingPart, pErr := selectPartOptional(ctx, upload.ID, in.PartNumber); pErr != nil {
+		return storage.MultipartPart{}, pErr
+	} else if existingPart != nil {
+		existingCopyPartBytes = existingPart.Size
+	}
+
+	res, err := fb.quota.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      dstBucket.ID,
+		StorageType:   storage.StorageFiletree,
+		ContentLength: copyLen,
+		ExistingBytes: existingCopyPartBytes,
+		IsNewObject:   false,
+	}, fb.snapshotFn(dstBucket.ID))
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	defer res.Release()
+
+	dstRoot, err := fb.openBucketRoot(dstBucket.Name)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	defer func() { _ = dstRoot.Close() }()
+
+	return fb.stageAndCommitPart(ctx, dstRoot, dstBucket.ID, upload.ID, in.UploadID, dstKey, in.PartNumber, copyLen, res.BoundedReader(io.LimitReader(srcFile, copyLen)), res)
+}
+
+func (fb *FiletreeBackend) stageAndCommitPart(
+	ctx context.Context,
+	root *os.Root,
+	bucketID, uploadRowID int64,
+	uploadID, key string,
+	partNumber int,
+	expectedLen int64,
+	src io.Reader,
+	res *quota.Reservation,
+) (storage.MultipartPart, error) {
+	if err := fb.ensureStaging(root); err != nil {
+		return storage.MultipartPart{}, err
+	}
+	mpDirRel := path.Join(stagingDirName, "mp-"+uploadID)
+	if err := root.MkdirAll(mpDirRel, layout.DirMode); err != nil {
+		return storage.MultipartPart{}, mapFSError(err)
+	}
+
+	tmpRel := path.Join(mpDirRel, fmt.Sprintf("%d.%s.tmp", partNumber, uuid.NewString()))
+	writtenSize, _, md5Hex, err := fb.writeStagedFile(root, tmpRel, src)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	if expectedLen >= 0 && writtenSize != expectedLen {
+		_ = root.Remove(tmpRel)
+		return storage.MultipartPart{}, fmt.Errorf("%w: part size mismatch (got %d, want %d)", storage.ErrInvalidArgument, writtenSize, expectedLen)
+	}
+
+	partRel := path.Join(mpDirRel, fmt.Sprintf("%d.part", partNumber))
+	var bakRel string
+	if _, statErr := root.Stat(partRel); statErr == nil {
+		bakRel = path.Join(mpDirRel, fmt.Sprintf("%d.%s.bak", partNumber, uuid.NewString()))
+		if err := root.Rename(partRel, bakRel); err != nil {
+			_ = root.Remove(tmpRel)
+			return storage.MultipartPart{}, mapFSError(err)
+		}
+	}
+	if err := root.Rename(tmpRel, partRel); err != nil {
+		if bakRel != "" {
+			_ = root.Rename(bakRel, partRel)
+		}
+		_ = root.Remove(tmpRel)
+		return storage.MultipartPart{}, mapFSError(err)
+	}
+	if !fb.devMode {
+		if err := layout.SyncRootDir(root, mpDirRel); err != nil {
+			if bakRel != "" {
+				_ = root.Rename(bakRel, partRel)
+			} else {
+				_ = root.Remove(partRel)
+			}
+			return storage.MultipartPart{}, err
+		}
+	}
+
+	var part storage.MultipartPart
+	err = fb.quota.WriteGateCommitWithInFlight(ctx, fb.gate, res, bucketID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
+		curBucket, bErr := selectBucketByID(txCtx, bucketID)
+		if bErr != nil {
+			return bErr
+		}
+		if _, uErr := selectUpload(txCtx, bucketID, key, uploadID); uErr != nil {
+			return uErr
+		}
+
+		existingPart, pErr := selectPartOptional(txCtx, uploadRowID, partNumber)
+		if pErr != nil {
+			return pErr
+		}
+
+		now := nowUTC(txCtx)
+		var oldPartSize int64
+		if existingPart != nil {
+			oldPartSize = existingPart.Size
+		}
+		if curBucket.MaxBytes > 0 && curBucket.LogicalBytes+otherInFlightBucketBytes-oldPartSize+writtenSize > curBucket.MaxBytes {
+			return storage.ErrQuotaExceeded
+		}
+		if existingPart != nil {
+			if _, err := db.Exec(txCtx, `
+				UPDATE multipart_parts
+				SET size = ?, etag = ?, blob_id = NULL, blob_offset = 0, updated_at = ?
+				WHERE id = ?`,
+				writtenSize, md5Hex, now, existingPart.ID,
+			); err != nil {
+				return err
+			}
+		} else {
+			if _, err := db.SelectOne[int64](txCtx, `
+				INSERT INTO multipart_parts (
+					multipart_upload_id, part_number, size, etag,
+					blob_id, blob_offset, created_at, updated_at
+				) VALUES (?, ?, ?, ?, NULL, 0, ?, ?)
+				RETURNING id`,
+				uploadRowID, partNumber, writtenSize, md5Hex, now, now,
+			); err != nil {
+				return err
+			}
+		}
+
+		deltaStaged := writtenSize - oldPartSize
+		if _, err := db.Exec(txCtx, `
+			UPDATE multipart_uploads
+			SET staged_bytes = staged_bytes + ?, updated_at = ?
+			WHERE id = ?`,
+			deltaStaged, now, uploadRowID,
+		); err != nil {
+			return err
+		}
+		if _, err := db.Exec(txCtx, `
+			UPDATE buckets
+			SET logical_bytes = logical_bytes + ?, updated_at = ?
+			WHERE id = ?`,
+			deltaStaged, now, bucketID,
+		); err != nil {
+			return err
+		}
+
+		part, err = selectPart(txCtx, uploadRowID, partNumber)
+		return err
+	})
+	if err != nil {
+		if errors.Is(err, storage.ErrNoSuchUpload) {
+			_ = root.RemoveAll(mpDirRel)
+		} else {
+			if bakRel != "" {
+				_ = root.Rename(bakRel, partRel)
+			} else {
+				_ = root.Remove(partRel)
+			}
+		}
+		return storage.MultipartPart{}, err
+	}
+
+	if bakRel != "" {
+		_ = root.Remove(bakRel)
+	}
+	return part, nil
+}
+
+func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in storage.CompleteMultipartUploadInput) (storage.Object, error) {
+	key, err := SafePath(in.Key)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if len(in.Parts) == 0 {
+		return storage.Object{}, storage.ErrInvalidPart
+	}
+
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	unlockUpload := fb.uploadLock.Lock(in.UploadID)
+	defer unlockUpload()
+
+	unlockKey := fb.keyLock.Lock(keyLockID{bucketID: b.ID, key: key})
+	defer unlockKey()
+
+	upload, err := selectUpload(ctx, b.ID, key, in.UploadID)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	storedParts, err := selectAllParts(ctx, upload.ID)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	partNums, totalSize, finalETag, err := validateFiletreeCompleteParts(in.Parts, storedParts)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	existingObj, err := selectObjectOptional(ctx, b.ID, key)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if err := storage.EvaluatePreconditions(existingObj, in.DestinationPreconditions, true); err != nil {
+		return storage.Object{}, err
+	}
+	if existingObj == nil && b.MaxObjects > 0 && b.ObjectCount >= b.MaxObjects {
+		return storage.Object{}, storage.ErrQuotaExceeded
+	}
+
+	existingBytes := upload.StagedBytes
+	if existingObj != nil {
+		existingBytes += existingObj.Size
+	}
+	res, err := fb.quota.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      b.ID,
+		StorageType:   storage.StorageFiletree,
+		ContentLength: totalSize,
+		ExistingBytes: existingBytes,
+		IsNewObject:   existingObj == nil,
+	}, fb.snapshotFn(b.ID))
+	if err != nil {
+		return storage.Object{}, err
+	}
+	defer res.Release()
+
+	root, err := fb.openBucketRoot(b.Name)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	defer func() { _ = root.Close() }()
+
+	if err := fb.ensureStaging(root); err != nil {
+		return storage.Object{}, err
+	}
+	if err := checkTargetSlotFreeOfDir(root, key); err != nil {
+		return storage.Object{}, err
+	}
+
+	mpDirRel := path.Join(stagingDirName, "mp-"+in.UploadID)
+	tmpRel := path.Join(stagingDirName, "put-"+uuid.NewString()+".tmp")
+	concatSize, sha256Hex, err := fb.concatenateParts(root, mpDirRel, partNums, tmpRel)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if concatSize != totalSize {
+		_ = root.Remove(tmpRel)
+		return storage.Object{}, storage.ErrCorruptedObject
+	}
+
+	backupRel, err := backupExistingObjectFile(root, key, tmpRel)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	if err := fb.moveIntoPlace(root, tmpRel, key); err != nil {
+		if backupRel != "" {
+			if rbErr := fb.moveIntoPlace(root, backupRel, key); rbErr != nil {
+				fb.markDirtyScan(ctx, b.ID)
+			}
+		}
+		_ = root.Remove(tmpRel)
+		return storage.Object{}, err
+	}
+
+	finalInfo, err := root.Stat(key)
+	if err != nil {
+		fb.rollbackMovedObject(ctx, root, b.ID, key, backupRel)
+		return storage.Object{}, mapFSError(err)
+	}
+	mtimeNs := finalInfo.ModTime().UnixNano()
+
+	if !fb.devMode {
+		if err := layout.SyncRootDir(root, rootParentDir(key)); err != nil {
+			fb.rollbackMovedObject(ctx, root, b.ID, key, backupRel)
+			return storage.Object{}, err
+		}
+	}
+
+	metaJSON, err := encodeUserMetadata(upload.UserMetadata)
+	if err != nil {
+		fb.rollbackMovedObject(ctx, root, b.ID, key, backupRel)
+		return storage.Object{}, err
+	}
+
+	var committed storage.Object
+	err = fb.quota.WriteGateCommitWithInFlight(ctx, fb.gate, res, b.ID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
+		var txErr error
+		committed, txErr = commitFiletreeCompleteMultipartTx(
+			txCtx, b.ID, key, in.UploadID, upload.ContentType, metaJSON, totalSize, finalETag, sha256Hex, mtimeNs, otherInFlightBucketBytes,
+		)
+		return txErr
+	})
+	if err != nil {
+		fb.rollbackMovedObject(ctx, root, b.ID, key, backupRel)
+		return storage.Object{}, err
+	}
+
+	if backupRel != "" {
+		_ = root.Remove(backupRel)
+	}
+	_ = root.RemoveAll(mpDirRel)
+	return committed, nil
+}
+
+func validateFiletreeCompleteParts(reqParts []storage.CompletePart, storedParts []storage.MultipartPart) ([]int, int64, string, error) {
+	partByNum := make(map[int]storage.MultipartPart, len(storedParts))
+	for _, sp := range storedParts {
+		partByNum[sp.PartNumber] = sp
+	}
+
+	partNums := make([]int, len(reqParts))
+	partETags := make([]string, len(reqParts))
+	partSizes := make([]int64, len(reqParts))
+	var totalSize int64
+	prevNum := 0
+	for i, reqPart := range reqParts {
+		if reqPart.PartNumber < 1 || reqPart.PartNumber > storage.MaxMultipartPartNumber {
+			return nil, 0, "", storage.ErrInvalidPart
+		}
+		if reqPart.PartNumber <= prevNum {
+			return nil, 0, "", storage.ErrInvalidPartOrder
+		}
+		prevNum = reqPart.PartNumber
+
+		sp, ok := partByNum[reqPart.PartNumber]
+		if !ok {
+			return nil, 0, "", storage.ErrInvalidPart
+		}
+		if storage.NormalizeETag(reqPart.ETag) != storage.NormalizeETag(sp.ETag) {
+			return nil, 0, "", storage.ErrInvalidPart
+		}
+
+		partNums[i] = reqPart.PartNumber
+		partETags[i] = sp.ETag
+		partSizes[i] = sp.Size
+		totalSize += sp.Size
+	}
+	for i := range len(reqParts) - 1 {
+		if partSizes[i] < storage.MinMultipartPartSize {
+			return nil, 0, "", storage.ErrEntityTooSmall
+		}
+	}
+
+	finalETag, err := storage.ComputeMultipartETag(partETags)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	return partNums, totalSize, finalETag, nil
+}
+
+func backupExistingObjectFile(root *os.Root, key, tmpRel string) (string, error) {
+	info, statErr := root.Stat(key)
+	switch {
+	case statErr == nil:
+		if info.IsDir() {
+			_ = root.Remove(tmpRel)
+			return "", storage.ErrConflict
+		}
+		backupRel := path.Join(stagingDirName, "put-bak-"+uuid.NewString()+".tmp")
+		if err := root.Rename(key, backupRel); err != nil {
+			_ = root.Remove(tmpRel)
+			return "", mapFSError(err)
+		}
+		return backupRel, nil
+	case !errors.Is(statErr, os.ErrNotExist):
+		_ = root.Remove(tmpRel)
+		return "", mapFSError(statErr)
+	default:
+		return "", nil
+	}
+}
+
+func commitFiletreeCompleteMultipartTx(
+	txCtx context.Context,
+	bucketID int64,
+	key, uploadID, contentType, metaJSON string,
+	totalSize int64,
+	finalETag, sha256Hex string,
+	mtimeNs int64,
+	otherInFlightBucketBytes int64,
+) (storage.Object, error) {
+	curBucket, bErr := selectBucketByID(txCtx, bucketID)
+	if bErr != nil {
+		return storage.Object{}, bErr
+	}
+	curUpload, uErr := selectUpload(txCtx, bucketID, key, uploadID)
+	if uErr != nil {
+		return storage.Object{}, uErr
+	}
+	curObj, oErr := selectObjectOptional(txCtx, bucketID, key)
+	if oErr != nil {
+		return storage.Object{}, oErr
+	}
+
+	var oldObjSize int64
+	if curObj != nil {
+		oldObjSize = curObj.Size
+	}
+	newLogical := max(curBucket.LogicalBytes-curUpload.StagedBytes-oldObjSize+totalSize, 0)
+	if curBucket.MaxBytes > 0 && newLogical+otherInFlightBucketBytes > curBucket.MaxBytes {
+		return storage.Object{}, storage.ErrQuotaExceeded
+	}
+
+	now := nowUTC(txCtx)
+	var countDelta int64
+	if curObj != nil {
+		oldObjSize = curObj.Size
+		if _, err := db.Exec(txCtx, `
+			UPDATE objects
+			SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
+			    file_mtime_ns = ?, corrupted_at = NULL, last_verified_at = ?, updated_at = ?
+			WHERE id = ?`,
+			totalSize, finalETag, sha256Hex, contentType, metaJSON, mtimeNs, now, now, curObj.ID,
+		); err != nil {
+			return storage.Object{}, err
+		}
+	} else {
+		countDelta = 1
+		if curBucket.MaxObjects > 0 && curBucket.ObjectCount+1 > curBucket.MaxObjects {
+			return storage.Object{}, storage.ErrQuotaExceeded
+		}
+		if _, err := db.SelectOne[int64](txCtx, `
+			INSERT INTO objects (
+				bucket_id, key, version_id, is_latest, size, etag, sha256,
+				content_type, user_metadata, file_mtime_ns, corrupted_at,
+				last_verified_at, created_at, updated_at
+			) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+			RETURNING id`,
+			bucketID, key, totalSize, finalETag, sha256Hex, contentType, metaJSON, mtimeNs, now, now, now,
+		); err != nil {
+			return storage.Object{}, err
+		}
+	}
+
+	if _, err := db.Exec(txCtx, "DELETE FROM multipart_uploads WHERE id = ?", curUpload.ID); err != nil {
+		return storage.Object{}, err
+	}
+
+	byteDelta := totalSize - curUpload.StagedBytes - oldObjSize
+	if _, err := db.Exec(txCtx, `
+		UPDATE buckets
+		SET logical_bytes = logical_bytes + ?, object_count = object_count + ?, updated_at = ?
+		WHERE id = ?`,
+		byteDelta, countDelta, now, bucketID,
+	); err != nil {
+		return storage.Object{}, err
+	}
+
+	return selectObject(txCtx, bucketID, key)
+}
+
+func (fb *FiletreeBackend) AbortMultipartUpload(ctx context.Context, in storage.AbortMultipartUploadInput) error {
+	key, err := SafePath(in.Key)
+	if err != nil {
+		return err
+	}
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return err
+	}
+
+	unlockUpload := fb.uploadLock.Lock(in.UploadID)
+	defer unlockUpload()
+
+	err = fb.gate.Write(ctx, func(txCtx context.Context) error {
+		upload, err := selectUpload(txCtx, b.ID, key, in.UploadID)
+		if err != nil {
+			return err
+		}
+		if _, err := db.Exec(txCtx, "DELETE FROM multipart_uploads WHERE id = ?", upload.ID); err != nil {
+			return err
+		}
+		if upload.StagedBytes != 0 {
+			if _, err := db.Exec(txCtx, `
+				UPDATE buckets
+				SET logical_bytes = logical_bytes - ?, updated_at = ?
+				WHERE id = ?`,
+				upload.StagedBytes, nowUTC(txCtx), b.ID,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	root, openErr := fb.openBucketRoot(b.Name)
+	if openErr == nil {
+		_ = root.RemoveAll(path.Join(stagingDirName, "mp-"+in.UploadID))
+		_ = root.Close()
+	}
+	return nil
+}
+
+func (fb *FiletreeBackend) ListMultipartUploads(ctx context.Context, in storage.ListMultipartUploadsInput) (storage.ListMultipartUploadsOutput, error) {
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return storage.ListMultipartUploadsOutput{}, err
+	}
+	maxUploads, err := normalizeListLimit(in.MaxUploads)
+	if err != nil {
+		return storage.ListMultipartUploadsOutput{}, err
+	}
+
+	out := storage.ListMultipartUploadsOutput{
+		Bucket:         b.Name,
+		Prefix:         in.Prefix,
+		Delimiter:      in.Delimiter,
+		KeyMarker:      in.KeyMarker,
+		UploadIDMarker: in.UploadIDMarker,
+		MaxUploads:     maxUploads,
+		Uploads:        []storage.MultipartUpload{},
+		CommonPrefixes: []storage.CommonPrefix{},
+	}
+	if maxUploads == 0 {
+		return out, nil
+	}
+
+	keyMarker := in.KeyMarker
+	uploadIDMarker := in.UploadIDMarker
+	count := 0
+	var activeCP string
+	var lastConsumedKey string
+	var lastConsumedUploadID string
+
+	for {
+		rows, err := selectUploadPage(ctx, b.ID, in.Prefix, keyMarker, uploadIDMarker, listBatchSize)
+		if err != nil {
+			return storage.ListMultipartUploadsOutput{}, err
+		}
+		if len(rows) == 0 {
+			break
+		}
+
+		for _, row := range rows {
+			u, convErr := row.toStorage(b.Name)
+			if convErr != nil {
+				return storage.ListMultipartUploadsOutput{}, convErr
+			}
+
+			if in.Delimiter != "" {
+				rest := strings.TrimPrefix(u.Key, in.Prefix)
+				if idx := strings.Index(rest, in.Delimiter); idx >= 0 {
+					cp := in.Prefix + rest[:idx+len(in.Delimiter)]
+					if cp == activeCP {
+						lastConsumedKey = u.Key
+						lastConsumedUploadID = u.UploadID
+						continue
+					}
+					if count >= maxUploads {
+						out.IsTruncated = true
+						out.NextKeyMarker = lastConsumedKey
+						out.NextUploadIDMarker = lastConsumedUploadID
+						return out, nil
+					}
+					out.CommonPrefixes = append(out.CommonPrefixes, storage.CommonPrefix{Prefix: cp})
+					count++
+					activeCP = cp
+					lastConsumedKey = u.Key
+					lastConsumedUploadID = u.UploadID
+					continue
+				}
+			}
+
+			if count >= maxUploads {
+				out.IsTruncated = true
+				out.NextKeyMarker = lastConsumedKey
+				out.NextUploadIDMarker = lastConsumedUploadID
+				return out, nil
+			}
+			activeCP = ""
+			out.Uploads = append(out.Uploads, u)
+			count++
+			lastConsumedKey = u.Key
+			lastConsumedUploadID = u.UploadID
+		}
+
+		last := rows[len(rows)-1]
+		keyMarker = last.Key
+		uploadIDMarker = last.UploadID
+		if len(rows) < listBatchSize {
+			break
+		}
+	}
+
+	return out, nil
+}
+
+func (fb *FiletreeBackend) ListParts(ctx context.Context, in storage.ListPartsInput) (storage.ListPartsOutput, error) {
+	key, err := SafePath(in.Key)
+	if err != nil {
+		return storage.ListPartsOutput{}, err
+	}
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return storage.ListPartsOutput{}, err
+	}
+	upload, err := selectUpload(ctx, b.ID, key, in.UploadID)
+	if err != nil {
+		return storage.ListPartsOutput{}, err
+	}
+	maxParts, err := normalizeListLimit(in.MaxParts)
+	if err != nil {
+		return storage.ListPartsOutput{}, err
+	}
+
+	out := storage.ListPartsOutput{
+		Bucket:           b.Name,
+		Key:              key,
+		UploadID:         in.UploadID,
+		PartNumberMarker: in.PartNumberMarker,
+		MaxParts:         maxParts,
+		Parts:            []storage.MultipartPart{},
+	}
+	if maxParts == 0 {
+		return out, nil
+	}
+
+	rows, err := db.Select[partRow](ctx, `
+		SELECT id, multipart_upload_id, part_number, size, etag, blob_id, blob_offset, created_at, updated_at
+		FROM multipart_parts
+		WHERE multipart_upload_id = ? AND part_number > ?
+		ORDER BY part_number ASC
+		LIMIT ?`,
+		upload.ID, in.PartNumberMarker, maxParts+1,
+	)
+	if err != nil {
+		return storage.ListPartsOutput{}, err
+	}
+
+	if len(rows) > maxParts {
+		out.IsTruncated = true
+		rows = rows[:maxParts]
+	}
+	for _, r := range rows {
+		out.Parts = append(out.Parts, r.toStorage())
+	}
+	if out.IsTruncated && len(out.Parts) > 0 {
+		out.NextPartNumberMarker = out.Parts[len(out.Parts)-1].PartNumber
+	}
+	return out, nil
+}
+
+func (fb *FiletreeBackend) bucketDir(bucketName string) string {
+	return filepath.Join(fb.dirs.BucketsDir, bucketName)
+}
+
+func (fb *FiletreeBackend) createAndOpenBucketRoot(bucketName string) (*os.Root, error) {
+	if err := os.MkdirAll(fb.dirs.BucketsDir, layout.DirMode); err != nil {
+		return nil, fmt.Errorf("create buckets dir: %w", err)
+	}
+	parentRoot, err := os.OpenRoot(fb.dirs.BucketsDir)
+	if err != nil {
+		return nil, fmt.Errorf("open buckets dir: %w", err)
+	}
+	defer func() { _ = parentRoot.Close() }()
+
+	info, lstatErr := parentRoot.Lstat(bucketName)
+	switch {
+	case lstatErr == nil:
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return nil, fmt.Errorf("%w: bucket path %q is not a regular directory", storage.ErrConflict, bucketName)
+		}
+	case errors.Is(lstatErr, os.ErrNotExist):
+		if err := parentRoot.Mkdir(bucketName, layout.DirMode); err != nil {
+			return nil, fmt.Errorf("create bucket dir: %w", mapFSError(err))
+		}
+	default:
+		return nil, fmt.Errorf("stat bucket dir: %w", mapFSError(lstatErr))
+	}
+
+	root, err := parentRoot.OpenRoot(bucketName)
+	if err != nil {
+		return nil, fmt.Errorf("open bucket root %q: %w", bucketName, mapFSError(err))
+	}
+	return root, nil
+}
+
+func (fb *FiletreeBackend) openBucketRoot(bucketName string) (*os.Root, error) {
+	parentRoot, err := os.OpenRoot(fb.dirs.BucketsDir)
+	if err != nil {
+		return nil, fmt.Errorf("open buckets dir: %w", err)
+	}
+	defer func() { _ = parentRoot.Close() }()
+
+	info, err := parentRoot.Lstat(bucketName)
+	if err != nil {
+		return nil, fmt.Errorf("open bucket root %q: %w", bucketName, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("%w: bucket root %q is not a regular directory", storage.ErrConflict, bucketName)
+	}
+	root, err := parentRoot.OpenRoot(bucketName)
+	if err != nil {
+		return nil, fmt.Errorf("open bucket root %q: %w", bucketName, mapFSError(err))
+	}
+	return root, nil
+}
+
+func (fb *FiletreeBackend) ensureStaging(root *os.Root) error {
+	info, err := root.Lstat(stagingDirName)
+	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("%w: staging path is not a directory", storage.ErrConflict)
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return mapFSError(err)
+	}
+	if err := root.MkdirAll(stagingDirName, layout.DirMode); err != nil {
+		return mapFSError(err)
+	}
+	return nil
+}
+
+func (fb *FiletreeBackend) writeStagedFile(root *os.Root, relPath string, src io.Reader) (int64, string, string, error) {
+	f, err := root.OpenFile(relPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, layout.FileMode)
+	if err != nil {
+		return 0, "", "", mapFSError(err)
+	}
+
+	shaH := sha256.New()
+	md5H := md5.New() // #nosec G401 -- S3 ETag specification requires MD5
+	mw := io.MultiWriter(f, shaH, md5H)
+
+	written, copyErr := io.Copy(mw, src)
+	if copyErr != nil {
+		_ = f.Close()
+		_ = root.Remove(relPath)
+		return 0, "", "", copyErr
+	}
+	if !fb.devMode {
+		if syncErr := f.Sync(); syncErr != nil {
+			_ = f.Close()
+			_ = root.Remove(relPath)
+			return 0, "", "", syncErr
+		}
+	}
+	if closeErr := f.Close(); closeErr != nil {
+		_ = root.Remove(relPath)
+		return 0, "", "", closeErr
+	}
+
+	return written, hex.EncodeToString(shaH.Sum(nil)), hex.EncodeToString(md5H.Sum(nil)), nil
+}
+
+func (fb *FiletreeBackend) concatenateParts(root *os.Root, mpDirRel string, partNums []int, tmpRel string) (int64, string, error) {
+	dst, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_RDWR, layout.FileMode)
+	if err != nil {
+		return 0, "", mapFSError(err)
+	}
+
+	shaH := sha256.New()
+	mw := io.MultiWriter(dst, shaH)
+	var total int64
+
+	for _, num := range partNums {
+		partRel := path.Join(mpDirRel, fmt.Sprintf("%d.part", num))
+		partFile, err := root.Open(partRel)
+		if err != nil {
+			_ = dst.Close()
+			_ = root.Remove(tmpRel)
+			if errors.Is(err, os.ErrNotExist) {
+				return 0, "", storage.ErrCorruptedObject
+			}
+			return 0, "", mapFSError(err)
+		}
+		n, copyErr := io.Copy(mw, partFile)
+		closeErr := partFile.Close()
+		if copyErr != nil {
+			_ = dst.Close()
+			_ = root.Remove(tmpRel)
+			return 0, "", copyErr
+		}
+		if closeErr != nil {
+			_ = dst.Close()
+			_ = root.Remove(tmpRel)
+			return 0, "", closeErr
+		}
+		total += n
+	}
+
+	if !fb.devMode {
+		if err := dst.Sync(); err != nil {
+			_ = dst.Close()
+			_ = root.Remove(tmpRel)
+			return 0, "", err
+		}
+	}
+	if err := dst.Close(); err != nil {
+		_ = root.Remove(tmpRel)
+		return 0, "", err
+	}
+
+	return total, hex.EncodeToString(shaH.Sum(nil)), nil
+}
+
+func (fb *FiletreeBackend) ensureParentDirs(root *os.Root, key string) error {
+	parent := path.Dir(key)
+	if parent == "." || parent == "" {
+		return nil
+	}
+	if err := root.MkdirAll(parent, layout.DirMode); err != nil {
+		return mapFSError(err)
+	}
+	return nil
+}
+
+func (fb *FiletreeBackend) moveIntoPlace(root *os.Root, srcRel, dstRel string) error {
+	fb.dirMu.Lock()
+	defer fb.dirMu.Unlock()
+
+	if err := fb.ensureParentDirs(root, dstRel); err != nil {
+		return err
+	}
+	if err := root.Rename(srcRel, dstRel); err != nil {
+		return mapFSError(err)
+	}
+	return nil
+}
+
+func (fb *FiletreeBackend) pruneEmptyParents(root *os.Root, key string) {
+	fb.dirMu.Lock()
+	defer fb.dirMu.Unlock()
+
+	dir := path.Dir(key)
+	for dir != "." && dir != "" && dir != "/" && dir != stagingDirName {
+		if err := root.Remove(dir); err != nil {
+			return
+		}
+		dir = path.Dir(dir)
+	}
+}
+
+func checkTargetSlotFreeOfDir(root *os.Root, key string) error {
+	info, err := root.Stat(key)
+	if err == nil {
+		if info.IsDir() {
+			return storage.ErrConflict
+		}
+		return nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return mapFSError(err)
+}
+
+func mapFSError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, syscall.EISDIR) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("%w: %w", storage.ErrConflict, err)
+	}
+	if errors.Is(err, syscall.ENAMETOOLONG) || errors.Is(err, os.ErrInvalid) || strings.Contains(err.Error(), "path escapes from parent") {
+		return fmt.Errorf("%w: %w", storage.ErrInvalidKey, err)
+	}
+	return err
+}
+
+func rootParentDir(key string) string {
+	dir := path.Dir(key)
+	if dir == "." {
+		return ""
+	}
+	return dir
+}
+
+func (fb *FiletreeBackend) getBucket(ctx context.Context, name string) (storage.Bucket, error) {
+	if !naming.ValidBucketName(name) {
+		return storage.Bucket{}, storage.ErrNoSuchBucket
+	}
+	b, err := selectBucketByName(ctx, name)
+	if err != nil {
+		return storage.Bucket{}, err
+	}
+	if b.StorageType != storage.StorageFiletree {
+		return storage.Bucket{}, fmt.Errorf("%w: bucket %q has storage type %s", storage.ErrConflict, name, b.StorageType)
+	}
+	return b, nil
+}
+
+func (fb *FiletreeBackend) snapshotFn(bucketID int64) func(context.Context) (quota.Snapshot, error) {
+	return func(ctx context.Context) (quota.Snapshot, error) {
+		b, err := selectBucketByID(ctx, bucketID)
+		if err != nil {
+			return quota.Snapshot{}, err
+		}
+		if b.StorageType != storage.StorageFiletree {
+			return quota.Snapshot{}, storage.ErrConflict
+		}
+		globalDisk, err := db.SelectOne[int64](ctx, `
+			SELECT
+				COALESCE((SELECT SUM(stored_size) FROM blobs), 0) +
+				COALESCE((SELECT SUM(o.size) FROM objects o JOIN buckets b ON b.id = o.bucket_id WHERE b.storage_type = 'filetree'), 0) +
+				COALESCE((SELECT SUM(mu.staged_bytes) FROM multipart_uploads mu JOIN buckets b ON b.id = mu.bucket_id WHERE b.storage_type = 'filetree'), 0)`,
+		)
+		if err != nil {
+			return quota.Snapshot{}, err
+		}
+		return quota.Snapshot{
+			BucketMaxBytes:   b.MaxBytes,
+			BucketMaxObjects: b.MaxObjects,
+			CommittedBytes:   b.LogicalBytes,
+			CommittedObjects: b.ObjectCount,
+			GlobalDiskUsed:   globalDisk,
+		}, nil
+	}
+}
+
+type bucketRow struct {
+	ID              int64     `db:"id"`
+	Name            string    `db:"name"`
+	StorageType     string    `db:"storage_type"`
+	OwnerID         *int64    `db:"owner_id"`
+	AnonymousAccess string    `db:"anonymous_access"`
+	CORSRules       *string   `db:"cors_rules"`
+	MaxBytes        int64     `db:"max_bytes"`
+	MaxObjects      int64     `db:"max_objects"`
+	LogicalBytes    int64     `db:"logical_bytes"`
+	ObjectCount     int64     `db:"object_count"`
+	DirtyScan       bool      `db:"dirty_scan"`
+	CreatedAt       time.Time `db:"created_at"`
+	UpdatedAt       time.Time `db:"updated_at"`
+}
+
+func (r bucketRow) toStorage() storage.Bucket {
+	cors := ""
+	if r.CORSRules != nil {
+		cors = *r.CORSRules
+	}
+	return storage.Bucket{
+		ID:              r.ID,
+		Name:            r.Name,
+		StorageType:     storage.StorageType(r.StorageType),
+		OwnerID:         r.OwnerID,
+		AnonymousAccess: storage.AnonymousAccess(r.AnonymousAccess),
+		CORSRules:       cors,
+		MaxBytes:        r.MaxBytes,
+		MaxObjects:      r.MaxObjects,
+		LogicalBytes:    r.LogicalBytes,
+		ObjectCount:     r.ObjectCount,
+		DirtyScan:       r.DirtyScan,
+		CreatedAt:       r.CreatedAt,
+		UpdatedAt:       r.UpdatedAt,
+	}
+}
+
+func selectBucketByName(ctx context.Context, name string) (storage.Bucket, error) {
+	row, err := db.SelectOne[bucketRow](ctx, `
+		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
+		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
+		       created_at, updated_at
+		FROM buckets
+		WHERE name = ?`, name)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return storage.Bucket{}, storage.ErrNoSuchBucket
+		}
+		return storage.Bucket{}, err
+	}
+	return row.toStorage(), nil
+}
+
+func selectBucketByID(ctx context.Context, id int64) (storage.Bucket, error) {
+	row, err := db.SelectOne[bucketRow](ctx, `
+		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
+		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
+		       created_at, updated_at
+		FROM buckets
+		WHERE id = ?`, id)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return storage.Bucket{}, storage.ErrNoSuchBucket
+		}
+		return storage.Bucket{}, err
+	}
+	return row.toStorage(), nil
+}
+
+type objectRow struct {
+	ID             int64      `db:"id"`
+	BucketID       int64      `db:"bucket_id"`
+	Key            string     `db:"key"`
+	VersionID      string     `db:"version_id"`
+	IsLatest       bool       `db:"is_latest"`
+	Size           int64      `db:"size"`
+	ETag           string     `db:"etag"`
+	SHA256         *string    `db:"sha256"`
+	ContentType    string     `db:"content_type"`
+	UserMetadata   string     `db:"user_metadata"`
+	FileMtimeNs    *int64     `db:"file_mtime_ns"`
+	CorruptedAt    *time.Time `db:"corrupted_at"`
+	LastVerifiedAt *time.Time `db:"last_verified_at"`
+	CreatedAt      time.Time  `db:"created_at"`
+	UpdatedAt      time.Time  `db:"updated_at"`
+}
+
+func (r objectRow) toStorage() (storage.Object, error) {
+	meta, err := decodeUserMetadata(r.UserMetadata)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	return storage.Object{
+		ID:             r.ID,
+		BucketID:       r.BucketID,
+		Key:            r.Key,
+		VersionID:      r.VersionID,
+		IsLatest:       r.IsLatest,
+		Size:           r.Size,
+		ETag:           r.ETag,
+		SHA256:         r.SHA256,
+		ContentType:    r.ContentType,
+		UserMetadata:   meta,
+		FileMtimeNs:    r.FileMtimeNs,
+		CorruptedAt:    r.CorruptedAt,
+		LastVerifiedAt: r.LastVerifiedAt,
+		CreatedAt:      r.CreatedAt,
+		UpdatedAt:      r.UpdatedAt,
+	}, nil
+}
+
+func selectObject(ctx context.Context, bucketID int64, key string) (storage.Object, error) {
+	row, err := db.SelectOne[objectRow](ctx, `
+		SELECT id, bucket_id, key, version_id, is_latest, size, etag, sha256,
+		       content_type, user_metadata, file_mtime_ns, corrupted_at,
+		       last_verified_at, created_at, updated_at
+		FROM objects
+		WHERE bucket_id = ? AND key = ? AND version_id = 'null'`, bucketID, key)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return storage.Object{}, storage.ErrNoSuchKey
+		}
+		return storage.Object{}, err
+	}
+	return row.toStorage()
+}
+
+func selectObjectOptional(ctx context.Context, bucketID int64, key string) (*storage.Object, error) {
+	obj, err := selectObject(ctx, bucketID, key)
+	if err != nil {
+		if errors.Is(err, storage.ErrNoSuchKey) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &obj, nil
+}
+
+func selectObjectPage(ctx context.Context, bucketID int64, prefix, afterKey string, limit int) ([]objectRow, error) {
+	var args []any
+	var sb strings.Builder
+	sb.WriteString(`
+		SELECT id, bucket_id, key, version_id, is_latest, size, etag, sha256,
+		       content_type, user_metadata, file_mtime_ns, corrupted_at,
+		       last_verified_at, created_at, updated_at
+		FROM objects
+		WHERE bucket_id = ? AND is_latest = 1`)
+	args = append(args, bucketID)
+
+	if prefix != "" {
+		sb.WriteString(" AND key >= ? COLLATE BINARY")
+		args = append(args, prefix)
+		if upper, ok := prefixUpperBound(prefix); ok {
+			sb.WriteString(" AND key < ? COLLATE BINARY")
+			args = append(args, upper)
+		}
+	}
+	if afterKey != "" {
+		sb.WriteString(" AND key > ? COLLATE BINARY")
+		args = append(args, afterKey)
+	}
+	sb.WriteString(" ORDER BY key COLLATE BINARY ASC LIMIT ?")
+	args = append(args, limit)
+
+	return db.Select[objectRow](ctx, sb.String(), args...)
+}
+
+type uploadRow struct {
+	ID           int64     `db:"id"`
+	UploadID     string    `db:"upload_id"`
+	BucketID     int64     `db:"bucket_id"`
+	Key          string    `db:"key"`
+	ContentType  string    `db:"content_type"`
+	UserMetadata string    `db:"user_metadata"`
+	StagedBytes  int64     `db:"staged_bytes"`
+	ExpiresAt    time.Time `db:"expires_at"`
+	CreatedAt    time.Time `db:"created_at"`
+	UpdatedAt    time.Time `db:"updated_at"`
+}
+
+func (r uploadRow) toStorage(bucketName string) (storage.MultipartUpload, error) {
+	meta, err := decodeUserMetadata(r.UserMetadata)
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
+	return storage.MultipartUpload{
+		ID:           r.ID,
+		UploadID:     r.UploadID,
+		BucketID:     r.BucketID,
+		Bucket:       bucketName,
+		Key:          r.Key,
+		ContentType:  r.ContentType,
+		UserMetadata: meta,
+		StagedBytes:  r.StagedBytes,
+		ExpiresAt:    r.ExpiresAt,
+		CreatedAt:    r.CreatedAt,
+		UpdatedAt:    r.UpdatedAt,
+	}, nil
+}
+
+func selectUpload(ctx context.Context, bucketID int64, key, uploadID string) (storage.MultipartUpload, error) {
+	row, err := db.SelectOne[uploadRow](ctx, `
+		SELECT id, upload_id, bucket_id, key, content_type, user_metadata,
+		       staged_bytes, expires_at, created_at, updated_at
+		FROM multipart_uploads
+		WHERE upload_id = ? AND bucket_id = ? AND key = ?`, uploadID, bucketID, key)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return storage.MultipartUpload{}, storage.ErrNoSuchUpload
+		}
+		return storage.MultipartUpload{}, err
+	}
+	return row.toStorage("")
+}
+
+func selectUploadPage(ctx context.Context, bucketID int64, prefix, keyMarker, uploadIDMarker string, limit int) ([]uploadRow, error) {
+	var args []any
+	var sb strings.Builder
+	sb.WriteString(`
+		SELECT id, upload_id, bucket_id, key, content_type, user_metadata,
+		       staged_bytes, expires_at, created_at, updated_at
+		FROM multipart_uploads
+		WHERE bucket_id = ?`)
+	args = append(args, bucketID)
+
+	if prefix != "" {
+		sb.WriteString(" AND key >= ? COLLATE BINARY")
+		args = append(args, prefix)
+		if upper, ok := prefixUpperBound(prefix); ok {
+			sb.WriteString(" AND key < ? COLLATE BINARY")
+			args = append(args, upper)
+		}
+	}
+	if keyMarker != "" && uploadIDMarker != "" {
+		sb.WriteString(" AND (key > ? COLLATE BINARY OR (key = ? COLLATE BINARY AND upload_id > ?))")
+		args = append(args, keyMarker, keyMarker, uploadIDMarker)
+	} else if keyMarker != "" {
+		sb.WriteString(" AND key > ? COLLATE BINARY")
+		args = append(args, keyMarker)
+	}
+	sb.WriteString(" ORDER BY key COLLATE BINARY ASC, upload_id ASC LIMIT ?")
+	args = append(args, limit)
+
+	return db.Select[uploadRow](ctx, sb.String(), args...)
+}
+
+type partRow struct {
+	ID                int64     `db:"id"`
+	MultipartUploadID int64     `db:"multipart_upload_id"`
+	PartNumber        int       `db:"part_number"`
+	Size              int64     `db:"size"`
+	ETag              string    `db:"etag"`
+	BlobID            *int64    `db:"blob_id"`
+	BlobOffset        int64     `db:"blob_offset"`
+	CreatedAt         time.Time `db:"created_at"`
+	UpdatedAt         time.Time `db:"updated_at"`
+}
+
+func (r partRow) toStorage() storage.MultipartPart {
+	return storage.MultipartPart{
+		ID:                r.ID,
+		MultipartUploadID: r.MultipartUploadID,
+		PartNumber:        r.PartNumber,
+		Size:              r.Size,
+		ETag:              r.ETag,
+		BlobID:            r.BlobID,
+		BlobOffset:        r.BlobOffset,
+		CreatedAt:         r.CreatedAt,
+		UpdatedAt:         r.UpdatedAt,
+	}
+}
+
+func selectPart(ctx context.Context, uploadRowID int64, partNumber int) (storage.MultipartPart, error) {
+	row, err := db.SelectOne[partRow](ctx, `
+		SELECT id, multipart_upload_id, part_number, size, etag, blob_id, blob_offset, created_at, updated_at
+		FROM multipart_parts
+		WHERE multipart_upload_id = ? AND part_number = ?`, uploadRowID, partNumber)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return storage.MultipartPart{}, storage.ErrInvalidPart
+		}
+		return storage.MultipartPart{}, err
+	}
+	return row.toStorage(), nil
+}
+
+func selectPartOptional(ctx context.Context, uploadRowID int64, partNumber int) (*storage.MultipartPart, error) {
+	p, err := selectPart(ctx, uploadRowID, partNumber)
+	if err != nil {
+		if errors.Is(err, storage.ErrInvalidPart) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &p, nil
+}
+
+func selectAllParts(ctx context.Context, uploadRowID int64) ([]storage.MultipartPart, error) {
+	rows, err := db.Select[partRow](ctx, `
+		SELECT id, multipart_upload_id, part_number, size, etag, blob_id, blob_offset, created_at, updated_at
+		FROM multipart_parts
+		WHERE multipart_upload_id = ?
+		ORDER BY part_number ASC`, uploadRowID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]storage.MultipartPart, len(rows))
+	for i, r := range rows {
+		out[i] = r.toStorage()
+	}
+	return out, nil
+}
+
+func prefixUpperBound(p string) (string, bool) {
+	b := []byte(p)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0xff {
+			b[i]++
+			return string(b[:i+1]), true
+		}
+	}
+	return "", false
+}
+
+func normalizeListLimit(raw *int) (int, error) {
+	if raw == nil {
+		return maxListLimit, nil
+	}
+	if *raw < 0 {
+		return 0, fmt.Errorf("%w: negative max limit %d", storage.ErrInvalidArgument, *raw)
+	}
+	if *raw > maxListLimit {
+		return maxListLimit, nil
+	}
+	return *raw, nil
+}
+
+func encodeUserMetadata(meta map[string]string) (string, error) {
+	if len(meta) == 0 {
+		return "{}", nil
+	}
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return "", fmt.Errorf("encode user metadata: %w", err)
+	}
+	return string(b), nil
+}
+
+func decodeUserMetadata(raw string) (map[string]string, error) {
+	if raw == "" || raw == "{}" {
+		return map[string]string{}, nil
+	}
+	var meta map[string]string
+	if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+		return nil, fmt.Errorf("decode user metadata: %w", err)
+	}
+	if meta == nil {
+		return map[string]string{}, nil
+	}
+	return meta, nil
+}
+
+func nowUTC(ctx context.Context) (t time.Time) {
+	defer func() {
+		if recover() != nil {
+			t = time.Now().UTC()
+		}
+	}()
+	return date.Now(ctx).UTC()
+}

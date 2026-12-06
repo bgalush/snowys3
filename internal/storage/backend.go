@@ -1,0 +1,37 @@
+package storage
+
+import (
+	"context"
+	"io"
+)
+
+// BlobStore provides lock-free byte-range reads over immutable content-addressed blobs.
+type BlobStore interface {
+	OpenRange(ctx context.Context, blob Blob, offset, length int64) (io.ReadCloser, error)
+}
+
+// Backend implements bucket, object, and multipart storage operations for a single StorageType.
+type Backend interface {
+	Kind() StorageType
+
+	CreateBucket(ctx context.Context, in CreateBucketInput) (Bucket, error)
+	GetBucket(ctx context.Context, name string) (Bucket, error)
+	DeleteBucket(ctx context.Context, name string) error
+
+	PutObject(ctx context.Context, in PutObjectInput) (Object, error)
+	GetObject(ctx context.Context, in GetObjectInput) (GetObjectOutput, error)
+	HeadObject(ctx context.Context, in HeadObjectInput) (Object, error)
+	DeleteObject(ctx context.Context, in DeleteObjectInput) error
+	ListObjectsV2(ctx context.Context, in ListObjectsInput) (ListObjectsOutput, error)
+
+	CopyObject(ctx context.Context, in CopyObjectInput) (Object, error)
+	RenameObject(ctx context.Context, in RenameObjectInput) (Object, error)
+
+	CreateMultipartUpload(ctx context.Context, in CreateMultipartUploadInput) (MultipartUpload, error)
+	UploadPart(ctx context.Context, in UploadPartInput) (MultipartPart, error)
+	UploadPartCopy(ctx context.Context, in UploadPartCopyInput) (MultipartPart, error)
+	CompleteMultipartUpload(ctx context.Context, in CompleteMultipartUploadInput) (Object, error)
+	AbortMultipartUpload(ctx context.Context, in AbortMultipartUploadInput) error
+	ListMultipartUploads(ctx context.Context, in ListMultipartUploadsInput) (ListMultipartUploadsOutput, error)
+	ListParts(ctx context.Context, in ListPartsInput) (ListPartsOutput, error)
+}

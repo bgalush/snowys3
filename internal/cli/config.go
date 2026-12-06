@@ -198,6 +198,175 @@ func ResolveServeConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (string,
 	return ResolveServeConfig(fs, &flags, lookup)
 }
 
+type serveFlagResolver struct {
+	fs     *pflag.FlagSet
+	lookup envLookup
+	cfg    *ServeConfig
+	err    error
+}
+
+func (r *serveFlagResolver) recordUnimplemented(flagName string, explicit bool) {
+	if r.err == nil && explicit {
+		r.cfg.UnimplementedOverrides = append(r.cfg.UnimplementedOverrides, "--"+flagName)
+	}
+}
+
+func (r *serveFlagResolver) stringVal(flagName, envName, flagVal, def string, allowFile, unimplemented bool) (string, bool) {
+	if r.err != nil {
+		return "", false
+	}
+	val, explicit, err := resolveStringFlag(r.fs, r.lookup, flagName, envName, flagVal, def, allowFile)
+	if err != nil {
+		r.err = err
+		return "", false
+	}
+	if unimplemented {
+		r.recordUnimplemented(flagName, explicit)
+	}
+	return val, explicit
+}
+
+func (r *serveFlagResolver) boolVal(flagName, envName string, flagVal, def, unimplemented bool) bool {
+	if r.err != nil {
+		return false
+	}
+	val, explicit, err := resolveBoolFlag(r.fs, r.lookup, flagName, envName, flagVal, def)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	if unimplemented {
+		r.recordUnimplemented(flagName, explicit)
+	}
+	return val
+}
+
+func (r *serveFlagResolver) intVal(flagName, envName string, flagVal, def int, unimplemented bool) int {
+	if r.err != nil {
+		return 0
+	}
+	val, explicit, err := resolveIntFlag(r.fs, r.lookup, flagName, envName, flagVal, def)
+	if err != nil {
+		r.err = err
+		return 0
+	}
+	if unimplemented {
+		r.recordUnimplemented(flagName, explicit)
+	}
+	return val
+}
+
+func (r *serveFlagResolver) int64Val(flagName, envName string, flagVal, def int64, unimplemented bool) int64 {
+	if r.err != nil {
+		return 0
+	}
+	val, explicit, err := resolveInt64Flag(r.fs, r.lookup, flagName, envName, flagVal, def)
+	if err != nil {
+		r.err = err
+		return 0
+	}
+	if unimplemented {
+		r.recordUnimplemented(flagName, explicit)
+	}
+	return val
+}
+
+func (r *serveFlagResolver) byteSizeVal(flagName, envName, flagVal, def string, positiveOnly bool) int64 {
+	raw, _ := r.stringVal(flagName, envName, flagVal, def, false, true)
+	if r.err != nil {
+		return 0
+	}
+	v, err := ParseByteSize(raw)
+	if positiveOnly && (err != nil || v <= 0) {
+		r.err = fmt.Errorf("invalid %s %q: must be a positive byte size", flagName, raw)
+		return 0
+	}
+	if err != nil {
+		r.err = fmt.Errorf("invalid %s %q: %w", flagName, raw, err)
+		return 0
+	}
+	return v
+}
+
+func (r *serveFlagResolver) durationVal(flagName, envName, flagVal, def string, positiveOnly bool) time.Duration {
+	raw, _ := r.stringVal(flagName, envName, flagVal, def, false, true)
+	if r.err != nil {
+		return 0
+	}
+	v, err := ParseDuration(raw)
+	if positiveOnly && (err != nil || v <= 0) {
+		r.err = fmt.Errorf("invalid %s %q: must be a positive duration", flagName, raw)
+		return 0
+	}
+	if err != nil {
+		r.err = fmt.Errorf("invalid %s %q: %w", flagName, raw, err)
+		return 0
+	}
+	return v
+}
+
+func resolveStringFlag(fs *pflag.FlagSet, lookup envLookup, flagName, envName, flagVal, def string, allowFile bool) (string, bool, error) {
+	if fs.Changed(flagName) {
+		return flagVal, true, nil
+	}
+	if v, ok := lookup(envName); ok && v != "" {
+		return v, true, nil
+	}
+	if !allowFile {
+		return def, false, nil
+	}
+	fileVar := envName + "_FILE"
+	path, ok := lookup(fileVar)
+	if !ok || strings.TrimSpace(path) == "" {
+		return def, false, nil
+	}
+	cleanPath := filepath.Clean(strings.TrimSpace(path))
+	data, err := os.ReadFile(cleanPath) //nolint:gosec // G304: operator-configured *_FILE secret path
+	if err != nil {
+		return "", false, fmt.Errorf("read %s (%s): %w", fileVar, path, err)
+	}
+	return strings.TrimSpace(string(data)), true, nil
+}
+
+func resolveBoolFlag(fs *pflag.FlagSet, lookup envLookup, flagName, envName string, flagVal, def bool) (bool, bool, error) {
+	if fs.Changed(flagName) {
+		return flagVal, true, nil
+	}
+	if v, ok := lookup(envName); ok && strings.TrimSpace(v) != "" {
+		parsed, err := parseBoolValue(envName, v)
+		return parsed, true, err
+	}
+	return def, false, nil
+}
+
+func resolveIntFlag(fs *pflag.FlagSet, lookup envLookup, flagName, envName string, flagVal, def int) (int, bool, error) {
+	if fs.Changed(flagName) {
+		return flagVal, true, nil
+	}
+	if v, ok := lookup(envName); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return 0, false, fmt.Errorf("invalid integer for %s: %q", envName, v)
+		}
+		return n, true, nil
+	}
+	return def, false, nil
+}
+
+func resolveInt64Flag(fs *pflag.FlagSet, lookup envLookup, flagName, envName string, flagVal, def int64) (int64, bool, error) {
+	if fs.Changed(flagName) {
+		return flagVal, true, nil
+	}
+	if v, ok := lookup(envName); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return 0, false, fmt.Errorf("invalid integer for %s: %q", envName, v)
+		}
+		return n, true, nil
+	}
+	return def, false, nil
+}
+
 // ResolveServeConfig resolves `snowy serve` configuration in strict precedence:
 // CLI flag > SNOWY_SERVER_<NAME> > SNOWY_SERVER_<NAME>_FILE > default.
 func ResolveServeConfig(fs *pflag.FlagSet, flags *serveFlagValues, lookup envLookup) (ServeConfig, error) {
@@ -205,281 +374,144 @@ func ResolveServeConfig(fs *pflag.FlagSet, flags *serveFlagValues, lookup envLoo
 		lookup = os.LookupEnv
 	}
 
-	resolveString := func(flagName, envName, flagVal, def string, allowFile bool) (string, bool, error) {
-		if fs.Changed(flagName) {
-			return flagVal, true, nil
-		}
-		if v, ok := lookup(envName); ok && v != "" {
-			return v, true, nil
-		}
-		if allowFile {
-			fileVar := envName + "_FILE"
-			if path, ok := lookup(fileVar); ok && strings.TrimSpace(path) != "" {
-				cleanPath := filepath.Clean(strings.TrimSpace(path))
-				data, err := os.ReadFile(cleanPath) //nolint:gosec // G304: operator-configured *_FILE secret path
-				if err != nil {
-					return "", false, fmt.Errorf("read %s (%s): %w", fileVar, path, err)
-				}
-				return strings.TrimSpace(string(data)), true, nil
-			}
-		}
-		return def, false, nil
-	}
-
-	resolveBool := func(flagName, envName string, flagVal, def bool) (bool, bool, error) {
-		if fs.Changed(flagName) {
-			return flagVal, true, nil
-		}
-		if v, ok := lookup(envName); ok && strings.TrimSpace(v) != "" {
-			parsed, err := parseBoolValue(envName, v)
-			return parsed, true, err
-		}
-		return def, false, nil
-	}
-
-	resolveInt := func(flagName, envName string, flagVal, def int) (int, bool, error) {
-		if fs.Changed(flagName) {
-			return flagVal, true, nil
-		}
-		if v, ok := lookup(envName); ok && strings.TrimSpace(v) != "" {
-			n, err := strconv.Atoi(strings.TrimSpace(v))
-			if err != nil {
-				return 0, false, fmt.Errorf("invalid integer for %s: %q", envName, v)
-			}
-			return n, true, nil
-		}
-		return def, false, nil
-	}
-
-	resolveInt64 := func(flagName, envName string, flagVal, def int64) (int64, bool, error) {
-		if fs.Changed(flagName) {
-			return flagVal, true, nil
-		}
-		if v, ok := lookup(envName); ok && strings.TrimSpace(v) != "" {
-			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-			if err != nil {
-				return 0, false, fmt.Errorf("invalid integer for %s: %q", envName, v)
-			}
-			return n, true, nil
-		}
-		return def, false, nil
-	}
-
 	var cfg ServeConfig
-	var err error
-	var explicit bool
-	recordUnimplemented := func(flagName string, isExplicit bool) {
-		if isExplicit {
-			cfg.UnimplementedOverrides = append(cfg.UnimplementedOverrides, "--"+flagName)
-		}
-	}
+	r := &serveFlagResolver{fs: fs, lookup: lookup, cfg: &cfg}
 
-	if cfg.ListenAddr, _, err = resolveString("listen", "SNOWY_SERVER_LISTEN", flags.listen, DefaultListenAddr, false); err != nil {
-		return ServeConfig{}, err
+	r.resolveCoreFlags(flags)
+	r.resolveStorageAndMaintenanceFlags(flags)
+	r.resolveNetworkAndTLSFlags(flags)
+
+	if r.err != nil {
+		return ServeConfig{}, r.err
 	}
-	if cfg.Dev, _, err = resolveBool("dev", "SNOWY_SERVER_DEV", flags.dev, false); err != nil {
-		return ServeConfig{}, err
-	}
-	if cfg.DataDir, cfg.DataDirExplicit, err = resolveString("data-dir", "SNOWY_SERVER_DATA_DIR", flags.dataDir, layout.DefaultDataDir, false); err != nil {
-		return ServeConfig{}, err
-	}
-	if cfg.DBDir, _, err = resolveString("db-dir", "SNOWY_SERVER_DB_DIR", flags.dbDir, "", false); err != nil {
-		return ServeConfig{}, err
-	}
-	if cfg.CASDir, _, err = resolveString("cas-dir", "SNOWY_SERVER_CAS_DIR", flags.casDir, "", false); err != nil {
-		return ServeConfig{}, err
-	}
-	if cfg.BucketsDir, _, err = resolveString("buckets-dir", "SNOWY_SERVER_BUCKETS_DIR", flags.bucketsDir, "", false); err != nil {
-		return ServeConfig{}, err
-	}
-	if cfg.BackupDir, _, err = resolveString("backup-dir", "SNOWY_SERVER_BACKUP_DIR", flags.backupDir, "", false); err != nil {
-		return ServeConfig{}, err
-	}
+	return cfg, nil
+}
+
+func (r *serveFlagResolver) resolveCoreFlags(flags *serveFlagValues) {
+	cfg := r.cfg
+	cfg.ListenAddr, _ = r.stringVal("listen", "SNOWY_SERVER_LISTEN", flags.listen, DefaultListenAddr, false, false)
+	cfg.Dev = r.boolVal("dev", "SNOWY_SERVER_DEV", flags.dev, false, false)
+	cfg.DataDir, cfg.DataDirExplicit = r.stringVal("data-dir", "SNOWY_SERVER_DATA_DIR", flags.dataDir, layout.DefaultDataDir, false, false)
+	cfg.DBDir, _ = r.stringVal("db-dir", "SNOWY_SERVER_DB_DIR", flags.dbDir, "", false, false)
+	cfg.CASDir, _ = r.stringVal("cas-dir", "SNOWY_SERVER_CAS_DIR", flags.casDir, "", false, false)
+	cfg.BucketsDir, _ = r.stringVal("buckets-dir", "SNOWY_SERVER_BUCKETS_DIR", flags.bucketsDir, "", false, false)
+	cfg.BackupDir, _ = r.stringVal("backup-dir", "SNOWY_SERVER_BACKUP_DIR", flags.backupDir, "", false, false)
 
 	defaultBucketFallback := "cas"
 	if cfg.Dev {
 		defaultBucketFallback = "memory"
 	}
-	if cfg.DefaultBucketType, explicit, err = resolveString("default-bucket-type", "SNOWY_SERVER_DEFAULT_BUCKET_TYPE", flags.defaultBucketType, defaultBucketFallback, false); err != nil {
-		return ServeConfig{}, err
+	cfg.DefaultBucketType, _ = r.stringVal("default-bucket-type", "SNOWY_SERVER_DEFAULT_BUCKET_TYPE", flags.defaultBucketType, defaultBucketFallback, false, true)
+	if r.err != nil {
+		return
 	}
-	recordUnimplemented("default-bucket-type", explicit)
 	cfg.DefaultBucketType = strings.ToLower(strings.TrimSpace(cfg.DefaultBucketType))
 	switch cfg.DefaultBucketType {
 	case "cas", "filetree", "memory":
 	default:
-		return ServeConfig{}, fmt.Errorf("invalid default-bucket-type %q: must be cas, filetree, or memory", cfg.DefaultBucketType)
+		r.err = fmt.Errorf("invalid default-bucket-type %q: must be cas, filetree, or memory", cfg.DefaultBucketType)
+		return
 	}
 
-	if cfg.WorkerConcurrency, _, err = resolveInt("worker-concurrency", "SNOWY_SERVER_WORKER_CONCURRENCY", flags.workerConcurrency, DefaultWorkerConcurrency); err != nil {
-		return ServeConfig{}, err
-	}
-	if cfg.WorkerConcurrency < 1 {
-		return ServeConfig{}, fmt.Errorf("worker-concurrency must be >= 1, got %d", cfg.WorkerConcurrency)
+	cfg.WorkerConcurrency = r.intVal("worker-concurrency", "SNOWY_SERVER_WORKER_CONCURRENCY", flags.workerConcurrency, DefaultWorkerConcurrency, false)
+	if r.err == nil && cfg.WorkerConcurrency < 1 {
+		r.err = fmt.Errorf("worker-concurrency must be >= 1, got %d", cfg.WorkerConcurrency)
+		return
 	}
 
-	if cfg.Watch, explicit, err = resolveString("watch", "SNOWY_SERVER_WATCH", flags.watch, "", false); err != nil {
-		return ServeConfig{}, err
+	cfg.Watch, _ = r.stringVal("watch", "SNOWY_SERVER_WATCH", flags.watch, "", false, true)
+	cfg.SecretKey, _ = r.stringVal("secret-key", "SNOWY_SERVER_SECRET_KEY", flags.secretKey, "", true, false)
+	cfg.BootstrapAdminUsername, _ = r.stringVal("bootstrap-admin-username", "SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME", flags.bootstrapAdminUsername, "", false, true)
+	cfg.BootstrapAdminPassword, _ = r.stringVal("bootstrap-admin-password", "SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD", flags.bootstrapAdminPassword, "", true, true)
+	if r.err != nil {
+		return
 	}
-	recordUnimplemented("watch", explicit)
-
-	if cfg.SecretKey, _, err = resolveString("secret-key", "SNOWY_SERVER_SECRET_KEY", flags.secretKey, "", true); err != nil {
-		return ServeConfig{}, err
-	}
-	if cfg.BootstrapAdminUsername, explicit, err = resolveString("bootstrap-admin-username", "SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME", flags.bootstrapAdminUsername, "", false); err != nil {
-		return ServeConfig{}, err
-	}
-	recordUnimplemented("bootstrap-admin-username", explicit)
-
-	if cfg.BootstrapAdminPassword, explicit, err = resolveString("bootstrap-admin-password", "SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD", flags.bootstrapAdminPassword, "", true); err != nil {
-		return ServeConfig{}, err
-	}
-	recordUnimplemented("bootstrap-admin-password", explicit)
-
 	if (cfg.BootstrapAdminUsername != "") != (cfg.BootstrapAdminPassword != "") {
-		return ServeConfig{}, errors.New("both bootstrap-admin-username and bootstrap-admin-password must be set together")
+		r.err = errors.New("both bootstrap-admin-username and bootstrap-admin-password must be set together")
+		return
 	}
 	if cfg.BootstrapAdminUsername != "" && !naming.ValidResourceSlug(cfg.BootstrapAdminUsername) {
-		return ServeConfig{}, fmt.Errorf("invalid bootstrap-admin-username %q: must match ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$", cfg.BootstrapAdminUsername)
+		r.err = fmt.Errorf("invalid bootstrap-admin-username %q: must match ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$", cfg.BootstrapAdminUsername)
+		return
+	}
+	cfg.AllowMemberBucketCreate = r.boolVal("allow-member-bucket-create", "SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE", flags.allowMemberBucketCreate, true, true)
+}
+
+func (r *serveFlagResolver) resolveStorageAndMaintenanceFlags(flags *serveFlagValues) {
+	if r.err != nil {
+		return
+	}
+	cfg := r.cfg
+	cfg.MemoryMaxBytes = r.byteSizeVal("memory-max-bytes", "SNOWY_SERVER_MEMORY_MAX_BYTES", flags.memoryMaxBytes, DefaultMemoryMaxBytes, true)
+	cfg.DiskMaxBytes = r.byteSizeVal("disk-max-bytes", "SNOWY_SERVER_DISK_MAX_BYTES", flags.diskMaxBytes, DefaultDiskMaxBytes, false)
+	cfg.DiskMinFreeBytes = r.byteSizeVal("disk-min-free-bytes", "SNOWY_SERVER_DISK_MIN_FREE_BYTES", flags.diskMinFreeBytes, DefaultDiskMinFreeBytes, false)
+	cfg.DefaultBucketMaxBytes = r.byteSizeVal("default-bucket-max-bytes", "SNOWY_SERVER_DEFAULT_BUCKET_MAX_BYTES", flags.defaultBucketMaxBytes, DefaultBucketMaxBytes, false)
+
+	cfg.DefaultBucketMaxObjects = r.int64Val("default-bucket-max-objects", "SNOWY_SERVER_DEFAULT_BUCKET_MAX_OBJECTS", flags.defaultBucketMaxObjects, DefaultBucketMaxObjects, true)
+	if r.err == nil && cfg.DefaultBucketMaxObjects < 0 {
+		r.err = fmt.Errorf("default-bucket-max-objects must be >= 0, got %d", cfg.DefaultBucketMaxObjects)
+		return
 	}
 
-	if cfg.AllowMemberBucketCreate, explicit, err = resolveBool("allow-member-bucket-create", "SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE", flags.allowMemberBucketCreate, true); err != nil {
-		return ServeConfig{}, err
-	}
-	recordUnimplemented("allow-member-bucket-create", explicit)
+	cfg.MultipartTTL = r.durationVal("multipart-ttl", "SNOWY_SERVER_MULTIPART_TTL", flags.multipartTTL, DefaultMultipartTTL, true)
+	cfg.ScrubberInterval = r.durationVal("scrubber-interval", "SNOWY_SERVER_SCRUBBER_INTERVAL", flags.scrubberInterval, DefaultScrubberInterval, false)
 
-	rawMem, explicit, err := resolveString("memory-max-bytes", "SNOWY_SERVER_MEMORY_MAX_BYTES", flags.memoryMaxBytes, DefaultMemoryMaxBytes, false)
-	if err != nil {
-		return ServeConfig{}, err
-	}
-	recordUnimplemented("memory-max-bytes", explicit)
-	if cfg.MemoryMaxBytes, err = ParseByteSize(rawMem); err != nil || cfg.MemoryMaxBytes <= 0 {
-		return ServeConfig{}, fmt.Errorf("invalid memory-max-bytes %q: must be a positive byte size", rawMem)
+	rawScrubBudget, _ := r.stringVal("scrubber-budget", "SNOWY_SERVER_SCRUBBER_BUDGET", flags.scrubberBudget, DefaultScrubberBudget, false, true)
+	if r.err == nil {
+		var err error
+		if cfg.ScrubberBudget, err = ParseByteRate(rawScrubBudget); err != nil {
+			r.err = fmt.Errorf("invalid scrubber-budget %q: %w", rawScrubBudget, err)
+			return
+		}
 	}
 
-	rawDiskMax, explicit, err := resolveString("disk-max-bytes", "SNOWY_SERVER_DISK_MAX_BYTES", flags.diskMaxBytes, DefaultDiskMaxBytes, false)
-	if err != nil {
-		return ServeConfig{}, err
+	cfg.BackupInterval = r.durationVal("backup-interval", "SNOWY_SERVER_BACKUP_INTERVAL", flags.backupInterval, DefaultBackupInterval, false)
+	cfg.BackupRetention = r.intVal("backup-retention", "SNOWY_SERVER_BACKUP_RETENTION", flags.backupRetention, DefaultBackupRetention, true)
+	if r.err == nil && cfg.BackupRetention < 0 {
+		r.err = fmt.Errorf("backup-retention must be >= 0, got %d", cfg.BackupRetention)
 	}
-	recordUnimplemented("disk-max-bytes", explicit)
-	if cfg.DiskMaxBytes, err = ParseByteSize(rawDiskMax); err != nil {
-		return ServeConfig{}, fmt.Errorf("invalid disk-max-bytes %q: %w", rawDiskMax, err)
-	}
+}
 
-	rawDiskFloor, explicit, err := resolveString("disk-min-free-bytes", "SNOWY_SERVER_DISK_MIN_FREE_BYTES", flags.diskMinFreeBytes, DefaultDiskMinFreeBytes, false)
-	if err != nil {
-		return ServeConfig{}, err
+func (r *serveFlagResolver) resolveNetworkAndTLSFlags(flags *serveFlagValues) {
+	if r.err != nil {
+		return
 	}
-	recordUnimplemented("disk-min-free-bytes", explicit)
-	if cfg.DiskMinFreeBytes, err = ParseByteSize(rawDiskFloor); err != nil {
-		return ServeConfig{}, fmt.Errorf("invalid disk-min-free-bytes %q: %w", rawDiskFloor, err)
-	}
-
-	rawBucketBytes, explicit, err := resolveString("default-bucket-max-bytes", "SNOWY_SERVER_DEFAULT_BUCKET_MAX_BYTES", flags.defaultBucketMaxBytes, DefaultBucketMaxBytes, false)
-	if err != nil {
-		return ServeConfig{}, err
-	}
-	recordUnimplemented("default-bucket-max-bytes", explicit)
-	if cfg.DefaultBucketMaxBytes, err = ParseByteSize(rawBucketBytes); err != nil {
-		return ServeConfig{}, fmt.Errorf("invalid default-bucket-max-bytes %q: %w", rawBucketBytes, err)
-	}
-
-	if cfg.DefaultBucketMaxObjects, explicit, err = resolveInt64("default-bucket-max-objects", "SNOWY_SERVER_DEFAULT_BUCKET_MAX_OBJECTS", flags.defaultBucketMaxObjects, DefaultBucketMaxObjects); err != nil {
-		return ServeConfig{}, err
-	}
-	recordUnimplemented("default-bucket-max-objects", explicit)
-	if cfg.DefaultBucketMaxObjects < 0 {
-		return ServeConfig{}, fmt.Errorf("default-bucket-max-objects must be >= 0, got %d", cfg.DefaultBucketMaxObjects)
-	}
-
-	rawTTL, explicit, err := resolveString("multipart-ttl", "SNOWY_SERVER_MULTIPART_TTL", flags.multipartTTL, DefaultMultipartTTL, false)
-	if err != nil {
-		return ServeConfig{}, err
-	}
-	recordUnimplemented("multipart-ttl", explicit)
-	if cfg.MultipartTTL, err = ParseDuration(rawTTL); err != nil || cfg.MultipartTTL <= 0 {
-		return ServeConfig{}, fmt.Errorf("invalid multipart-ttl %q: must be a positive duration", rawTTL)
-	}
-
-	rawScrubInt, explicit, err := resolveString("scrubber-interval", "SNOWY_SERVER_SCRUBBER_INTERVAL", flags.scrubberInterval, DefaultScrubberInterval, false)
-	if err != nil {
-		return ServeConfig{}, err
-	}
-	recordUnimplemented("scrubber-interval", explicit)
-	if cfg.ScrubberInterval, err = ParseDuration(rawScrubInt); err != nil {
-		return ServeConfig{}, fmt.Errorf("invalid scrubber-interval %q: %w", rawScrubInt, err)
-	}
-
-	rawScrubBudget, explicit, err := resolveString("scrubber-budget", "SNOWY_SERVER_SCRUBBER_BUDGET", flags.scrubberBudget, DefaultScrubberBudget, false)
-	if err != nil {
-		return ServeConfig{}, err
-	}
-	recordUnimplemented("scrubber-budget", explicit)
-	if cfg.ScrubberBudget, err = ParseByteRate(rawScrubBudget); err != nil {
-		return ServeConfig{}, fmt.Errorf("invalid scrubber-budget %q: %w", rawScrubBudget, err)
-	}
-
-	rawBackupInt, explicit, err := resolveString("backup-interval", "SNOWY_SERVER_BACKUP_INTERVAL", flags.backupInterval, DefaultBackupInterval, false)
-	if err != nil {
-		return ServeConfig{}, err
-	}
-	recordUnimplemented("backup-interval", explicit)
-	if cfg.BackupInterval, err = ParseDuration(rawBackupInt); err != nil {
-		return ServeConfig{}, fmt.Errorf("invalid backup-interval %q: %w", rawBackupInt, err)
-	}
-
-	if cfg.BackupRetention, explicit, err = resolveInt("backup-retention", "SNOWY_SERVER_BACKUP_RETENTION", flags.backupRetention, DefaultBackupRetention); err != nil {
-		return ServeConfig{}, err
-	}
-	recordUnimplemented("backup-retention", explicit)
-	if cfg.BackupRetention < 0 {
-		return ServeConfig{}, fmt.Errorf("backup-retention must be >= 0, got %d", cfg.BackupRetention)
-	}
-
-	if cfg.S3Domain, _, err = resolveString("s3-domain", "SNOWY_SERVER_S3_DOMAIN", flags.s3Domain, "", false); err != nil {
-		return ServeConfig{}, err
-	}
-	if cfg.PublicURL, _, err = resolveString("public-url", "SNOWY_SERVER_PUBLIC_URL", flags.publicURL, "", false); err != nil {
-		return ServeConfig{}, err
+	cfg := r.cfg
+	cfg.S3Domain, _ = r.stringVal("s3-domain", "SNOWY_SERVER_S3_DOMAIN", flags.s3Domain, "", false, false)
+	cfg.PublicURL, _ = r.stringVal("public-url", "SNOWY_SERVER_PUBLIC_URL", flags.publicURL, "", false, false)
+	if r.err != nil {
+		return
 	}
 	if err := server.ValidatePublicURLAndS3Domain(cfg.PublicURL, cfg.S3Domain); err != nil {
-		return ServeConfig{}, err
+		r.err = err
+		return
 	}
 
-	if rawAllowed, _, err := resolveString("allowed-hosts", "SNOWY_SERVER_ALLOWED_HOSTS", flags.allowedHosts, "", false); err != nil {
-		return ServeConfig{}, err
+	if rawAllowed, _ := r.stringVal("allowed-hosts", "SNOWY_SERVER_ALLOWED_HOSTS", flags.allowedHosts, "", false, false); r.err != nil {
+		return
 	} else if rawAllowed != "" {
 		cfg.AllowedHosts = parseCSV(rawAllowed)
 	}
 
-	if fs.Changed("trusted-proxies") {
+	if r.fs.Changed("trusted-proxies") {
 		cfg.TrustedProxies = parseCSV(flags.trustedProxies)
-	} else if v, ok := lookup("SNOWY_SERVER_TRUSTED_PROXIES"); ok {
+	} else if v, ok := r.lookup("SNOWY_SERVER_TRUSTED_PROXIES"); ok {
 		cfg.TrustedProxies = parseCSV(v)
 	} else {
 		cfg.TrustedProxies = bootstrap.DefaultTrustedProxies()
 	}
 
 	if _, err := server.NewProxyResolver(cfg.TrustedProxies, cfg.PublicURL); err != nil {
-		return ServeConfig{}, err
+		r.err = err
+		return
 	}
 
-	if cfg.MetricsPublic, explicit, err = resolveBool("metrics-public", "SNOWY_SERVER_METRICS_PUBLIC", flags.metricsPublic, false); err != nil {
-		return ServeConfig{}, err
+	cfg.MetricsPublic = r.boolVal("metrics-public", "SNOWY_SERVER_METRICS_PUBLIC", flags.metricsPublic, false, true)
+	cfg.TLSCert, _ = r.stringVal("tls-cert", "SNOWY_SERVER_TLS_CERT", flags.tlsCert, "", false, false)
+	cfg.TLSKey, _ = r.stringVal("tls-key", "SNOWY_SERVER_TLS_KEY", flags.tlsKey, "", false, false)
+	if r.err == nil && (cfg.TLSCert != "") != (cfg.TLSKey != "") {
+		r.err = errors.New("both --tls-cert and --tls-key must be set together")
 	}
-	recordUnimplemented("metrics-public", explicit)
-
-	if cfg.TLSCert, _, err = resolveString("tls-cert", "SNOWY_SERVER_TLS_CERT", flags.tlsCert, "", false); err != nil {
-		return ServeConfig{}, err
-	}
-	if cfg.TLSKey, _, err = resolveString("tls-key", "SNOWY_SERVER_TLS_KEY", flags.tlsKey, "", false); err != nil {
-		return ServeConfig{}, err
-	}
-	if (cfg.TLSCert != "") != (cfg.TLSKey != "") {
-		return ServeConfig{}, errors.New("both --tls-cert and --tls-key must be set together")
-	}
-
-	return cfg, nil
 }
 
 // RestoreConfig holds resolved split-volume directory inputs for `snowy restore`.
