@@ -1,0 +1,5 @@
+go test fuzz v1
+string("[{\"AllowedOrigins\":[\"https://*.example.com\"],\"AllowedMethods\":[\"GET\",\"PUT\"],\"AllowedHeaders\":[\"Authorization\",\"x-amz-*\"],\"ExposeHeaders\":[\"ETag\"],\"MaxAgeSeconds\":3600}]")
+string("https://app.example.com")
+string("PUT")
+string("Authorization, x-amz-date")

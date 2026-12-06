@@ -1,0 +1,11 @@
+go test fuzz v1
+string("10.1.2.3:8080")
+string("[::1]:9000")
+string("2001:db8::5, 10.1.2.3")
+string("")
+string("[2001:db8::1]:8443")
+string("")
+string("https, https")
+string("")
+string("")
+uint8(1)

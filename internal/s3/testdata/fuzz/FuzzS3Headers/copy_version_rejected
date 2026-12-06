@@ -1,0 +1,8 @@
+go test fuzz v1
+string("src-bucket/key?versionId=v1")
+string("key?versionId=null")
+string("data")
+string("bytes=0-")
+string("If-Modified-Since")
+string("Sun, 06 Dec 2026 10:00:00 GMT")
+string("")

@@ -1,0 +1,8 @@
+go test fuzz v1
+string("src-bucket/a%00b")
+string("%ZZ")
+string("snowy")
+string("bytes=0-1,2-3")
+string("Content-MD5")
+string("bad-base64")
+string("x-amz-checksum-md5")

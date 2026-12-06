@@ -1,0 +1,3 @@
+go test fuzz v1
+string("public-media")
+[]byte("{\"Statement\":[{\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::public-media/*\"}]}")
