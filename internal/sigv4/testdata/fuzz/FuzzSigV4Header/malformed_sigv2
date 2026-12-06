@@ -1,0 +1,7 @@
+go test fuzz v1
+string("AWS AKIAIOSFODNN7EXAMPLE:sigv2garbage")
+string("/public/file.txt")
+string("s3.local")
+string("20261206T120000Z")
+string("UNSIGNED-PAYLOAD")
+string("")

@@ -1,0 +1,5 @@
+go test fuzz v1
+string("/bucket/%ZZ")
+string("X-Amz-Algorithm=%ZZ&X-Amz-Signature=bad")
+string("s3.local")
+string("")

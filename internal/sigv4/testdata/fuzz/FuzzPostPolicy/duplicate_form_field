@@ -1,0 +1,6 @@
+go test fuzz v1
+[]byte("--b\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\na\r\n--b\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nb\r\n--b--\r\n")
+string("multipart/form-data; boundary=b")
+string("{\"expiration\":\"not-a-date\",\"conditions\":[[\"eq\",\"no-dollar\",\"val\"]]}")
+string("C:\\Users\\alice\\report.pdf")
+string("http://example.com/ok?x=1")

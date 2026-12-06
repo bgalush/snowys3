@@ -1,0 +1,4 @@
+go test fuzz v1
+[]byte("4000001;chunk-signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n")
+byte(0)
+int64(-1)

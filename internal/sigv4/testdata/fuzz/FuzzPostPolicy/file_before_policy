@@ -1,0 +1,6 @@
+go test fuzz v1
+[]byte("--bnd\r\nContent-Disposition: form-data; name=\"file\"; filename=\"early.bin\"\r\n\r\npayload\r\n--bnd\r\nContent-Disposition: form-data; name=\"policy\"\r\n\r\ne30=\r\n--bnd--\r\n")
+string("multipart/form-data; boundary=bnd")
+string("{}")
+string("../../etc/passwd")
+string("javascript:alert(1)")

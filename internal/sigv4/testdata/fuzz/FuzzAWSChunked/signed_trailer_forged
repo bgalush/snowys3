@@ -1,0 +1,4 @@
+go test fuzz v1
+[]byte("0;chunk-signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nx-amz-checksum-crc32c:AAAAAA==\r\nx-amz-trailer-signature:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\n\r\n")
+byte(1)
+int64(0)
