@@ -1536,6 +1536,214 @@
           }
         }
       }
+    },
+    "/snowy/api/v1/backups": {
+      "get": {
+        "operationId": "listBackups",
+        "summary": "List online SQLite backup snapshots sorted newest-first (admin only)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "responses": {
+          "200": {
+            "description": "List of SQLite backup snapshots ordered newest-first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/BackupInfo" }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (admin role required)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createBackup",
+        "summary": "Create a standalone online SQLite backup snapshot via VACUUM INTO (admin only)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "responses": {
+          "201": {
+            "description": "Online SQLite backup snapshot created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BackupInfo" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (admin role required)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "507": {
+            "description": "Insufficient storage space on backup volume",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/snowy/api/v1/backups/{backup}": {
+      "get": {
+        "operationId": "downloadBackup",
+        "summary": "Stream-download a validated SQLite backup snapshot (admin only)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "backup",
+            "in": "path",
+            "required": true,
+            "description": "Validated SQLite backup snapshot filename",
+            "schema": {
+              "type": "string",
+              "pattern": "^snowy-\\d{8}T\\d{6}Z(?:-\\d+)?\\.sqlite$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Standalone SQLite backup snapshot binary stream",
+            "headers": {
+              "Content-Disposition": {
+                "description": "Attachment filename header",
+                "schema": { "type": "string" }
+              },
+              "Content-Length": {
+                "description": "Snapshot size in bytes",
+                "schema": { "type": "integer", "format": "int64" }
+              }
+            },
+            "content": {
+              "application/vnd.sqlite3": {
+                "schema": { "type": "string", "format": "binary" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid backup filename",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (admin role required)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Backup snapshot not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteBackup",
+        "summary": "Delete a validated SQLite backup snapshot (admin only)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "backup",
+            "in": "path",
+            "required": true,
+            "description": "Validated SQLite backup snapshot filename",
+            "schema": {
+              "type": "string",
+              "pattern": "^snowy-\\d{8}T\\d{6}Z(?:-\\d+)?\\.sqlite$"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Backup snapshot deleted"
+          },
+          "400": {
+            "description": "Invalid backup filename",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (admin role required)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Backup snapshot not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1888,6 +2096,18 @@
             "minItems": 1,
             "items": { "$ref": "#/components/schemas/GrantPermission" }
           }
+        }
+      },
+      "BackupInfo": {
+        "type": "object",
+        "required": ["name", "size", "created_at"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^snowy-\\d{8}T\\d{6}Z(?:-\\d+)?\\.sqlite$"
+          },
+          "size": { "type": "integer", "format": "int64", "minimum": 0 },
+          "created_at": { "type": "string", "format": "date-time" }
         }
       }
     }

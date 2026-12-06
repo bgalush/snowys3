@@ -6,9 +6,12 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"encoding/xml"
@@ -30,6 +33,7 @@ import (
 	"go.laravel.com/hash"
 	"go.laravel.com/model"
 
+	"github.com/bgalush/snowys3/internal/backups"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
@@ -1162,6 +1166,244 @@ func TestServerMetricsEndpointRBACTrustHostsBypassAndBucketPruning(t *testing.T)
 	if pubRec.Code != http.StatusOK || !strings.Contains(pubRec.Body.String(), "go_goroutines ") {
 		t.Fatalf("public pod-IP GET /snowy/metrics = %d, want 200 Prometheus output", pubRec.Code)
 	}
+}
+
+func TestServerForwardsMaintenanceAndBackupConfig(t *testing.T) {
+	srv, err := server.New(context.Background(), server.Config{
+		DataDir:                   t.TempDir(),
+		WorkerConcurrency:         1,
+		ScrubberInterval:          12 * time.Hour,
+		ScrubberBudgetBytesPerSec: 1024 * 1024,
+		BackupInterval:            6 * time.Hour,
+		BackupRetention:           5,
+		Logger:                    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	svc := services.From(srv.App.Context(context.Background()))
+	if svc == nil || svc.Sweeper == nil || svc.Scrubber == nil || svc.Backups == nil {
+		t.Fatalf("expected wired maintenance and backup services, got %+v", svc)
+	}
+	if svc.ScrubberInterval != 12*time.Hour ||
+		svc.ScrubberBudgetBytesPerSec != 1024*1024 ||
+		svc.BackupInterval != 6*time.Hour ||
+		svc.BackupRetention != 5 ||
+		svc.Backups.Retention() != 5 ||
+		!svc.ScheduledBackupsEnabled() {
+		t.Fatalf("unexpected maintenance/backup service config: %+v", svc)
+	}
+}
+
+func TestServerStartupSweepsPreBootOrphans(t *testing.T) {
+	dataDir := t.TempDir()
+
+	// Seed an initial server with a persisted filetree bucket, then close it to simulate a prior run.
+	srv1, err := server.New(context.Background(), server.Config{
+		DataDir:           dataDir,
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("initial server.New: %v", err)
+	}
+	dirs := srv1.Dirs
+	ctx1 := srv1.App.Context(context.Background())
+	if _, err := services.From(ctx1).Store.CreateBucket(ctx1, storage.CreateBucketInput{
+		Name:        "preboot-ft",
+		StorageType: storage.StorageFiletree,
+	}); err != nil {
+		_ = srv1.Close()
+		t.Fatalf("CreateBucket(preboot-ft): %v", err)
+	}
+	if err := srv1.Close(); err != nil {
+		t.Fatalf("srv1.Close: %v", err)
+	}
+
+	preBoot := time.Now().Add(-2 * time.Hour)
+	casStaleTmp := filepath.Join(dirs.CASStagingDir(), "crash-put.tmp")
+	orphanSum := sha256.Sum256([]byte("pre-boot-orphan-blob"))
+	orphanHex := hex.EncodeToString(orphanSum[:])
+	casOrphanBlob := filepath.Join(dirs.CASBlobsDir(), orphanHex[:2], orphanHex)
+	ftStaleTmp := filepath.Join(dirs.BucketsDir, "preboot-ft", ".snowy-staging", "crash.tmp")
+
+	for _, f := range []struct {
+		path string
+		mode os.FileMode
+	}{
+		{casStaleTmp, layout.FileMode},
+		{casOrphanBlob, 0o444},
+		{ftStaleTmp, layout.FileMode},
+	} {
+		if err := os.MkdirAll(filepath.Dir(f.path), layout.DirMode); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", f.path, err)
+		}
+		if err := os.WriteFile(f.path, []byte("orphan"), layout.FileMode); err != nil {
+			t.Fatalf("WriteFile(%s): %v", f.path, err)
+		}
+		if err := os.Chtimes(f.path, preBoot, preBoot); err != nil {
+			t.Fatalf("Chtimes(%s): %v", f.path, err)
+		}
+		if err := os.Chmod(f.path, f.mode); err != nil {
+			t.Fatalf("Chmod(%s): %v", f.path, err)
+		}
+	}
+
+	srv2, err := server.New(context.Background(), server.Config{
+		DataDir:           dataDir,
+		WorkerConcurrency: 1,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("restart server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv2.Close() })
+
+	for _, gone := range []string{casStaleTmp, casOrphanBlob, ftStaleTmp} {
+		if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected startup sweep to remove pre-boot orphan %s, stat err = %v", gone, err)
+		}
+	}
+}
+
+func TestServerGracefulShutdownBackupProductionVsDev(t *testing.T) {
+	t.Run("production shutdown creates verified sqlite snapshot", func(t *testing.T) {
+		dataDir := t.TempDir()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		srv, err := server.New(ctx, server.Config{
+			DataDir:               dataDir,
+			Dev:                   false,
+			WorkerConcurrency:     1,
+			BackupRetention:       3,
+			ShutdownBackupTimeout: 5 * time.Second,
+			Logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("server.New(prod): %v", err)
+		}
+
+		// Persist a bucket so the shutdown snapshot carries real schema + data.
+		svc := services.From(srv.App.Context(ctx))
+		if _, err := svc.Store.CreateBucket(srv.App.Context(ctx), storage.CreateBucketInput{
+			Name:        "shutdown-check",
+			StorageType: storage.StorageCAS,
+		}); err != nil {
+			_ = srv.Close()
+			t.Fatalf("CreateBucket: %v", err)
+		}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			_ = srv.Close()
+			t.Fatalf("net.Listen: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- srv.ServeListener(ctx, ln)
+		}()
+
+		resp, err := http.Get("http://" + ln.Addr().String() + "/snowy/healthz")
+		if err != nil {
+			cancel()
+			if srvErr := <-done; srvErr != nil {
+				t.Errorf("ServeListener: %v", srvErr)
+			}
+			t.Fatalf("GET /snowy/healthz: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("ServeListener(prod) shutdown: %v", err)
+		}
+
+		entries, err := os.ReadDir(srv.Dirs.BackupDir)
+		if err != nil {
+			t.Fatalf("ReadDir(BackupDir): %v", err)
+		}
+		var snapName string
+		for _, e := range entries {
+			if backups.ValidFilename(e.Name()) {
+				snapName = e.Name()
+			}
+		}
+		if snapName == "" {
+			t.Fatalf("expected production shutdown to create a valid backup snapshot in %s, entries=%v", srv.Dirs.BackupDir, entries)
+		}
+
+		snapDB, err := sql.Open("sqlite", filepath.Join(srv.Dirs.BackupDir, snapName))
+		if err != nil {
+			t.Fatalf("sql.Open shutdown backup: %v", err)
+		}
+		defer func() { _ = snapDB.Close() }()
+
+		var integrity string
+		if err := snapDB.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+			t.Fatalf("shutdown backup integrity_check = (%q, %v), want ok", integrity, err)
+		}
+		var bktCount int
+		if err := snapDB.QueryRow("SELECT COUNT(*) FROM buckets WHERE name = 'shutdown-check'").Scan(&bktCount); err != nil || bktCount != 1 {
+			t.Fatalf("shutdown backup bucket count = (%d, %v), want 1", bktCount, err)
+		}
+	})
+
+	t.Run("dev mode shutdown skips backup snapshot", func(t *testing.T) {
+		dataDir := t.TempDir()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		srv, err := server.New(ctx, server.Config{
+			DataDir:           dataDir,
+			Dev:               true,
+			WorkerConcurrency: 1,
+			BackupRetention:   3,
+			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("server.New(dev): %v", err)
+		}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			_ = srv.Close()
+			t.Fatalf("net.Listen: %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- srv.ServeListener(ctx, ln)
+		}()
+
+		resp, err := http.Get("http://" + ln.Addr().String() + "/snowy/healthz")
+		if err != nil {
+			cancel()
+			if srvErr := <-done; srvErr != nil {
+				t.Errorf("ServeListener: %v", srvErr)
+			}
+			t.Fatalf("GET /snowy/healthz: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("ServeListener(dev) shutdown: %v", err)
+		}
+
+		entries, err := os.ReadDir(srv.Dirs.BackupDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ReadDir(BackupDir): %v", err)
+		}
+		for _, e := range entries {
+			if backups.ValidFilename(e.Name()) {
+				t.Fatalf("expected --dev shutdown to skip backup snapshot, found %s", e.Name())
+			}
+		}
+	})
 }
 
 func doServerReq(srv *server.Server, method, target, bearerToken string, body any) *httptest.ResponseRecorder {

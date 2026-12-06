@@ -17,10 +17,10 @@ stderr '--watch'
 stderr 'not implemented yet'
 
 # Unimplemented env overrides fail fast instead of being silently ignored.
-env SNOWY_SERVER_SCRUBBER_INTERVAL=12h
+env SNOWY_SERVER_WATCH=photos
 ! exec snowy serve
-stderr '--scrubber-interval'
-env SNOWY_SERVER_SCRUBBER_INTERVAL=
+stderr '--watch'
+env SNOWY_SERVER_WATCH=
 
 # Non-TTY restore without -y fails immediately naming -y without hanging on stdin.
 ! exec snowy restore snap.sqlite --data-dir=$WORK/data

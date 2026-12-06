@@ -14,6 +14,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/bgalush/snowys3/internal/build"
+	"github.com/bgalush/snowys3/internal/maintenance"
+	"github.com/bgalush/snowys3/internal/restore"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
@@ -98,33 +100,37 @@ func newServeCmd() *cobra.Command {
 			defer stop()
 
 			srv, err := server.New(ctx, server.Config{
-				DataDir:                 dataDir,
-				DBDir:                   cfg.DBDir,
-				CASDir:                  cfg.CASDir,
-				BucketsDir:              cfg.BucketsDir,
-				BackupDir:               cfg.BackupDir,
-				ListenAddr:              cfg.ListenAddr,
-				PublicURL:               cfg.PublicURL,
-				S3Domain:                cfg.S3Domain,
-				SecretKey:               cfg.SecretKey,
-				BootstrapAdminUsername:  cfg.BootstrapAdminUsername,
-				BootstrapAdminPassword:  cfg.BootstrapAdminPassword,
-				BootstrapStderr:         cmd.ErrOrStderr(),
-				AllowedHosts:            cfg.AllowedHosts,
-				TrustedProxies:          cfg.TrustedProxies,
-				TLSCert:                 cfg.TLSCert,
-				TLSKey:                  cfg.TLSKey,
-				MetricsPublic:           cfg.MetricsPublic,
-				Dev:                     cfg.Dev,
-				WorkerConcurrency:       cfg.WorkerConcurrency,
-				DefaultBucketType:       storage.StorageType(cfg.DefaultBucketType),
-				AllowMemberBucketCreate: cfg.AllowMemberBucketCreate,
-				MemoryMaxBytes:          cfg.MemoryMaxBytes,
-				DiskMaxBytes:            cfg.DiskMaxBytes,
-				DiskMinFreeBytes:        cfg.DiskMinFreeBytes,
-				DefaultBucketMaxBytes:   cfg.DefaultBucketMaxBytes,
-				DefaultBucketMaxObjects: cfg.DefaultBucketMaxObjects,
-				MultipartTTL:            cfg.MultipartTTL,
+				DataDir:                   dataDir,
+				DBDir:                     cfg.DBDir,
+				CASDir:                    cfg.CASDir,
+				BucketsDir:                cfg.BucketsDir,
+				BackupDir:                 cfg.BackupDir,
+				ListenAddr:                cfg.ListenAddr,
+				PublicURL:                 cfg.PublicURL,
+				S3Domain:                  cfg.S3Domain,
+				SecretKey:                 cfg.SecretKey,
+				BootstrapAdminUsername:    cfg.BootstrapAdminUsername,
+				BootstrapAdminPassword:    cfg.BootstrapAdminPassword,
+				BootstrapStderr:           cmd.ErrOrStderr(),
+				AllowedHosts:              cfg.AllowedHosts,
+				TrustedProxies:            cfg.TrustedProxies,
+				TLSCert:                   cfg.TLSCert,
+				TLSKey:                    cfg.TLSKey,
+				MetricsPublic:             cfg.MetricsPublic,
+				Dev:                       cfg.Dev,
+				WorkerConcurrency:         cfg.WorkerConcurrency,
+				DefaultBucketType:         storage.StorageType(cfg.DefaultBucketType),
+				AllowMemberBucketCreate:   cfg.AllowMemberBucketCreate,
+				MemoryMaxBytes:            cfg.MemoryMaxBytes,
+				DiskMaxBytes:              cfg.DiskMaxBytes,
+				DiskMinFreeBytes:          cfg.DiskMinFreeBytes,
+				DefaultBucketMaxBytes:     cfg.DefaultBucketMaxBytes,
+				DefaultBucketMaxObjects:   cfg.DefaultBucketMaxObjects,
+				MultipartTTL:              cfg.MultipartTTL,
+				ScrubberInterval:          cfg.ScrubberInterval,
+				ScrubberBudgetBytesPerSec: maintenance.BytesPerSecond(cfg.ScrubberBudget.Bytes, cfg.ScrubberBudget.Per),
+				BackupInterval:            cfg.BackupInterval,
+				BackupRetention:           cfg.BackupRetention,
 			})
 			if err != nil {
 				return err
@@ -183,7 +189,16 @@ func newRestoreCmd() *cobra.Command {
 			}
 			defer func() { _ = lock.Release() }()
 
-			return errors.New("offline restore workflow is not implemented yet")
+			summary, err := restore.Run(cmd.Context(), restore.Options{
+				SnapshotFile: cfg.SnapshotFile,
+				Dirs:         cfg.Dirs,
+				LockHeld:     true,
+			})
+			if err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintln(cmd.OutOrStdout(), summary.String())
+			return nil
 		},
 	}
 

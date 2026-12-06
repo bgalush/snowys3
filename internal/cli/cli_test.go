@@ -249,18 +249,18 @@ func TestServeRejectsExplicitUnimplementedOverrides(t *testing.T) {
 		t.Fatalf("unexpected stderr for --watch: %q", errOut.String())
 	}
 
-	t.Setenv("SNOWY_SERVER_SCRUBBER_INTERVAL", "12h")
+	t.Setenv("SNOWY_SERVER_WATCH", "photos")
 	out.Reset()
 	errOut.Reset()
 	if code := cli.Execute([]string{"serve"}, strings.NewReader(""), &out, &errOut); code == 0 {
-		t.Fatal("expected non-zero exit code for unimplemented SNOWY_SERVER_SCRUBBER_INTERVAL override")
+		t.Fatal("expected non-zero exit code for unimplemented SNOWY_SERVER_WATCH override")
 	}
-	if !strings.Contains(errOut.String(), "--scrubber-interval") {
-		t.Fatalf("unexpected stderr for SNOWY_SERVER_SCRUBBER_INTERVAL: %q", errOut.String())
+	if !strings.Contains(errOut.String(), "--watch") {
+		t.Fatalf("unexpected stderr for SNOWY_SERVER_WATCH: %q", errOut.String())
 	}
 }
 
-func TestServeActivatedPhase2StorageFlagsNotUnimplemented(t *testing.T) {
+func TestServeActivatedStorageAndMaintenanceFlagsNotUnimplemented(t *testing.T) {
 	cfg, err := parseServeFlags(t, []string{
 		"--default-bucket-type=filetree",
 		"--memory-max-bytes=256MiB",
@@ -269,6 +269,10 @@ func TestServeActivatedPhase2StorageFlagsNotUnimplemented(t *testing.T) {
 		"--default-bucket-max-bytes=100MiB",
 		"--default-bucket-max-objects=500",
 		"--multipart-ttl=48h",
+		"--scrubber-interval=12h",
+		"--scrubber-budget=50MiB/min",
+		"--backup-interval=6h",
+		"--backup-retention=3",
 		"--bootstrap-admin-username=admin",
 		"--bootstrap-admin-password=secret",
 		"--allow-member-bucket-create=false",
@@ -278,7 +282,7 @@ func TestServeActivatedPhase2StorageFlagsNotUnimplemented(t *testing.T) {
 		t.Fatalf("ResolveServeConfigFromFlags: %v", err)
 	}
 	if len(cfg.UnimplementedOverrides) != 0 {
-		t.Fatalf("activated storage/auth/metrics flags unexpectedly flagged unimplemented: %v", cfg.UnimplementedOverrides)
+		t.Fatalf("activated storage/auth/metrics/maintenance flags unexpectedly flagged unimplemented: %v", cfg.UnimplementedOverrides)
 	}
 	if cfg.DefaultBucketType != "filetree" ||
 		cfg.MemoryMaxBytes != 256<<20 ||
@@ -287,34 +291,42 @@ func TestServeActivatedPhase2StorageFlagsNotUnimplemented(t *testing.T) {
 		cfg.DefaultBucketMaxBytes != 100<<20 ||
 		cfg.DefaultBucketMaxObjects != 500 ||
 		cfg.MultipartTTL != 48*time.Hour ||
+		cfg.ScrubberInterval != 12*time.Hour ||
+		cfg.ScrubberBudget.Bytes != 50<<20 ||
+		cfg.ScrubberBudget.Per != time.Minute ||
+		cfg.BackupInterval != 6*time.Hour ||
+		cfg.BackupRetention != 3 ||
 		cfg.BootstrapAdminUsername != "admin" ||
 		cfg.BootstrapAdminPassword != "secret" ||
 		cfg.AllowMemberBucketCreate ||
 		!cfg.MetricsPublic {
-		t.Fatalf("unexpected parsed storage/auth/metrics config: %+v", cfg)
+		t.Fatalf("unexpected parsed storage/auth/metrics/maintenance config: %+v", cfg)
 	}
 
-	// Verify remaining deferred Phase 3 flags stay gated in UnimplementedOverrides.
-	cfgDeferred, err := parseServeFlags(t, []string{
-		"--watch=photos",
-		"--scrubber-interval=12h",
-		"--scrubber-budget=50MiB/min",
-		"--backup-interval=12h",
-		"--backup-retention=3",
+	// Zero-value maintenance knobs (disable schedules, unlimited scrubber budget, keep all backups) parse cleanly.
+	cfgZero, err := parseServeFlags(t, []string{
+		"--scrubber-interval=0",
+		"--scrubber-budget=0",
+		"--backup-interval=0",
+		"--backup-retention=0",
 	}, map[string]string{})
+	if err != nil {
+		t.Fatalf("ResolveServeConfigFromFlags(zero maintenance): %v", err)
+	}
+	if len(cfgZero.UnimplementedOverrides) != 0 {
+		t.Fatalf("zero maintenance flags unexpectedly flagged unimplemented: %v", cfgZero.UnimplementedOverrides)
+	}
+	if cfgZero.ScrubberInterval != 0 || cfgZero.ScrubberBudget.Bytes != 0 || cfgZero.BackupInterval != 0 || cfgZero.BackupRetention != 0 {
+		t.Fatalf("unexpected zero maintenance config: %+v", cfgZero)
+	}
+
+	// Verify --watch remains the sole deferred flag in UnimplementedOverrides until PR 3B.
+	cfgDeferred, err := parseServeFlags(t, []string{"--watch=photos"}, map[string]string{})
 	if err != nil {
 		t.Fatalf("ResolveServeConfigFromFlags(deferred): %v", err)
 	}
-	for _, want := range []string{
-		"--watch",
-		"--scrubber-interval",
-		"--scrubber-budget",
-		"--backup-interval",
-		"--backup-retention",
-	} {
-		if !slices.Contains(cfgDeferred.UnimplementedOverrides, want) {
-			t.Errorf("expected %s in UnimplementedOverrides, got %v", want, cfgDeferred.UnimplementedOverrides)
-		}
+	if !slices.Equal(cfgDeferred.UnimplementedOverrides, []string{"--watch"}) {
+		t.Errorf("UnimplementedOverrides = %v, want [--watch]", cfgDeferred.UnimplementedOverrides)
 	}
 }
 

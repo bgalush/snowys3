@@ -29,39 +29,47 @@ import (
 	"github.com/bgalush/snowys3/services"
 )
 
-const defaultShutdownTimeout = 10 * time.Second
+const (
+	defaultShutdownTimeout       = 10 * time.Second
+	defaultShutdownBackupTimeout = 10 * time.Second
+)
 
 type Config struct {
-	DataDir                 string
-	DBDir                   string
-	CASDir                  string
-	BucketsDir              string
-	BackupDir               string
-	ListenAddr              string
-	PublicURL               string
-	S3Domain                string
-	SecretKey               string
-	BootstrapAdminUsername  string
-	BootstrapAdminPassword  string
-	BootstrapStderr         io.Writer
-	AllowedHosts            []string
-	TrustedProxies          []string
-	TLSCert                 string
-	TLSKey                  string
-	MetricsPublic           bool
-	Dev                     bool
-	WorkerConcurrency       int
-	DefaultBucketType       storage.StorageType
-	AllowMemberBucketCreate bool
-	MemoryMaxBytes          int64
-	DiskMaxBytes            int64
-	DiskMinFreeBytes        int64
-	DefaultBucketMaxBytes   int64
-	DefaultBucketMaxObjects int64
-	MultipartTTL            time.Duration
-	ShutdownTimeout         time.Duration
-	Logger                  *slog.Logger
-	S3Handler               http.Handler
+	DataDir                   string
+	DBDir                     string
+	CASDir                    string
+	BucketsDir                string
+	BackupDir                 string
+	ListenAddr                string
+	PublicURL                 string
+	S3Domain                  string
+	SecretKey                 string
+	BootstrapAdminUsername    string
+	BootstrapAdminPassword    string
+	BootstrapStderr           io.Writer
+	AllowedHosts              []string
+	TrustedProxies            []string
+	TLSCert                   string
+	TLSKey                    string
+	MetricsPublic             bool
+	Dev                       bool
+	WorkerConcurrency         int
+	DefaultBucketType         storage.StorageType
+	AllowMemberBucketCreate   bool
+	MemoryMaxBytes            int64
+	DiskMaxBytes              int64
+	DiskMinFreeBytes          int64
+	DefaultBucketMaxBytes     int64
+	DefaultBucketMaxObjects   int64
+	MultipartTTL              time.Duration
+	ScrubberInterval          time.Duration
+	ScrubberBudgetBytesPerSec float64
+	BackupInterval            time.Duration
+	BackupRetention           int
+	ShutdownTimeout           time.Duration
+	ShutdownBackupTimeout     time.Duration
+	Logger                    *slog.Logger
+	S3Handler                 http.Handler
 }
 
 type Server struct {
@@ -128,29 +136,33 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 
 	app, err := bootstrap.New(bootstrap.Config{
-		DataDir:                 dirs.DataDir,
-		DBDir:                   dirs.DBDir,
-		CASDir:                  dirs.CASDir,
-		BucketsDir:              dirs.BucketsDir,
-		BackupDir:               dirs.BackupDir,
-		ListenAddr:              cfg.ListenAddr,
-		PublicURL:               cfg.PublicURL,
-		S3Domain:                s3Domain,
-		SecretKey:               cfg.SecretKey,
-		AllowedHosts:            cfg.AllowedHosts,
-		TrustedProxies:          trustedProxies,
-		Dev:                     cfg.Dev,
-		WorkerConcurrency:       cfg.WorkerConcurrency,
-		DefaultBucketType:       cfg.DefaultBucketType,
-		AllowMemberBucketCreate: cfg.AllowMemberBucketCreate,
-		MemoryMaxBytes:          cfg.MemoryMaxBytes,
-		DiskMaxBytes:            cfg.DiskMaxBytes,
-		DiskMinFreeBytes:        cfg.DiskMinFreeBytes,
-		DefaultBucketMaxBytes:   cfg.DefaultBucketMaxBytes,
-		DefaultBucketMaxObjects: cfg.DefaultBucketMaxObjects,
-		MultipartTTL:            cfg.MultipartTTL,
-		MetricsPublic:           cfg.MetricsPublic,
-		Logger:                  cfg.Logger,
+		DataDir:                   dirs.DataDir,
+		DBDir:                     dirs.DBDir,
+		CASDir:                    dirs.CASDir,
+		BucketsDir:                dirs.BucketsDir,
+		BackupDir:                 dirs.BackupDir,
+		ListenAddr:                cfg.ListenAddr,
+		PublicURL:                 cfg.PublicURL,
+		S3Domain:                  s3Domain,
+		SecretKey:                 cfg.SecretKey,
+		AllowedHosts:              cfg.AllowedHosts,
+		TrustedProxies:            trustedProxies,
+		Dev:                       cfg.Dev,
+		WorkerConcurrency:         cfg.WorkerConcurrency,
+		DefaultBucketType:         cfg.DefaultBucketType,
+		AllowMemberBucketCreate:   cfg.AllowMemberBucketCreate,
+		MemoryMaxBytes:            cfg.MemoryMaxBytes,
+		DiskMaxBytes:              cfg.DiskMaxBytes,
+		DiskMinFreeBytes:          cfg.DiskMinFreeBytes,
+		DefaultBucketMaxBytes:     cfg.DefaultBucketMaxBytes,
+		DefaultBucketMaxObjects:   cfg.DefaultBucketMaxObjects,
+		MultipartTTL:              cfg.MultipartTTL,
+		ScrubberInterval:          cfg.ScrubberInterval,
+		ScrubberBudgetBytesPerSec: cfg.ScrubberBudgetBytesPerSec,
+		BackupInterval:            cfg.BackupInterval,
+		BackupRetention:           cfg.BackupRetention,
+		MetricsPublic:             cfg.MetricsPublic,
+		Logger:                    cfg.Logger,
 	})
 	if err != nil {
 		_ = lock.Release()
@@ -172,6 +184,12 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		_ = app.Close()
 		_ = lock.Release()
 		return nil, fmt.Errorf("startup bootstrap: %w", err)
+	}
+
+	if err := runStartupOrphanSweep(ctx, app, cfg.Logger); err != nil {
+		_ = app.Close()
+		_ = lock.Release()
+		return nil, err
 	}
 
 	var metricsReg *imetrics.Registry
@@ -583,8 +601,60 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	cancelBG()
 	bgWG.Wait()
 
+	s.runShutdownBackup()
+
 	if closeErr := s.Close(); closeErr != nil && runErr == nil {
 		runErr = closeErr
 	}
 	return runErr
+}
+
+func (s *Server) logger() *slog.Logger {
+	if s != nil && s.cfg.Logger != nil {
+		return s.cfg.Logger
+	}
+	return slog.Default()
+}
+
+func (s *Server) runShutdownBackup() {
+	if s.cfg.Dev || s.App == nil {
+		return
+	}
+	svc := services.From(s.App.Context(context.Background()))
+	if svc == nil || svc.Backups == nil {
+		return
+	}
+
+	timeout := s.cfg.ShutdownBackupTimeout
+	if timeout <= 0 {
+		timeout = defaultShutdownBackupTimeout
+	}
+	backupCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	info, err := svc.Backups.Create(s.App.Context(backupCtx))
+	logger := s.logger()
+	if err != nil {
+		logger.Warn("graceful shutdown sqlite backup failed", "error", err)
+		return
+	}
+	logger.Info("created graceful shutdown sqlite backup", "name", info.Name, "size", info.Size)
+}
+
+func runStartupOrphanSweep(ctx context.Context, app *laravel.App, logger *slog.Logger) error {
+	appCtx := app.Context(ctx)
+	svc := services.From(appCtx)
+	if svc == nil || svc.Sweeper == nil {
+		return nil
+	}
+	if _, err := svc.Sweeper.Run(appCtx); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("startup orphan sweep: %w", err)
+		}
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.Warn("startup storage orphan sweep completed with errors", "error", err)
+	}
+	return nil
 }
