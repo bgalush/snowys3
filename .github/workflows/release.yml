@@ -68,9 +68,29 @@ jobs:
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
+            dist/checksums.txt
             dist/*.tar.gz
             dist/*.zip
             dist/*.deb
             dist/*.rpm
             dist/*.apk
             dist/*.pkg.tar.zst
+
+      - name: Extract GHCR container image digest
+        if: ${{ !github.event.repository.private }}
+        id: docker-digest
+        run: |
+          digest=$(jq -r '[.[] | select((.type == "Docker Image" or .type == "Published Docker Image" or .type == "Docker Manifest") and (.name | startswith("ghcr.io/bgalush/snowys3:")) and (.extra.Digest != null)) | .extra.Digest] | unique | .[0] // empty' dist/artifacts.json)
+          if ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "Failed to extract valid sha256 digest for ghcr.io/bgalush/snowys3 from dist/artifacts.json (got: '$digest')" >&2
+            exit 1
+          fi
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest GHCR container image build provenance
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ghcr.io/bgalush/snowys3
+          subject-digest: ${{ steps.docker-digest.outputs.digest }}
+          push-to-registry: true
