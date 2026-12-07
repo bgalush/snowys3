@@ -962,7 +962,7 @@ func TestConcurrentIfNoneMatchAndRaceSafety(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetObject: %v", err)
 	}
-	if err := b.DeleteObject(ctx, storage.DeleteObjectInput{Bucket: "race-bkt", Key: "stream-del.bin"}); err != nil {
+	if _, err := b.DeleteObject(ctx, storage.DeleteObjectInput{Bucket: "race-bkt", Key: "stream-del.bin"}); err != nil {
 		t.Fatalf("DeleteObject while reader open: %v", err)
 	}
 	readBack := readAllClose(t, got.Body)

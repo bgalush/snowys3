@@ -57,6 +57,10 @@ const (
 	VersioningUnversioned = "unversioned"
 	VersioningEnabled     = "enabled"
 	VersioningSuspended   = "suspended"
+
+	// NullVersionID is the canonical S3 version identifier for unversioned and
+	// suspended-versioning objects and delete markers.
+	NullVersionID = "null"
 )
 
 type Bucket struct {
@@ -78,30 +82,31 @@ type Bucket struct {
 }
 
 type Object struct {
-	ID                 int64
-	BucketID           int64
-	Key                string
-	VersionID          string // "null" in v1 / unversioned
-	IsLatest           bool   // true in v1 / unversioned
-	IsDeleteMarker     bool
-	NoncurrentSince    *time.Time
-	Size               int64
-	ETag               string // unquoted lowercase hex or "<md5>-<N>"
-	SHA256             *string
-	ContentType        string
-	CacheControl       string
-	ContentDisposition string
-	ContentEncoding    string
-	ContentLanguage    string
-	Expires            string
-	UserMetadata       map[string]string
-	TagCount           int
-	FileMtimeNs        *int64
-	CorruptedAt        *time.Time
-	LastVerifiedAt     *time.Time
-	Checksum           ChecksumValues
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
+	ID                  int64
+	BucketID            int64
+	Key                 string
+	VersionID           string // "null" in v1 / unversioned
+	IsLatest            bool   // true in v1 / unversioned
+	IsDeleteMarker      bool
+	NoncurrentSince     *time.Time
+	Size                int64
+	ETag                string // unquoted lowercase hex or "<md5>-<N>"
+	SHA256              *string
+	ContentType         string
+	CacheControl        string
+	ContentDisposition  string
+	ContentEncoding     string
+	ContentLanguage     string
+	Expires             string
+	UserMetadata        map[string]string
+	TagCount            int
+	FileMtimeNs         *int64
+	CorruptedAt         *time.Time
+	LastVerifiedAt      *time.Time
+	Checksum            ChecksumValues
+	CopySourceVersionID string // populated by CopyObject when source bucket is versioned or suspended
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
 }
 
 type Blob struct {
@@ -348,6 +353,7 @@ type PutObjectInput struct {
 type GetObjectInput struct {
 	Bucket        string
 	Key           string
+	VersionID     string
 	Range         *ByteRange
 	Preconditions Preconditions
 }
@@ -362,12 +368,20 @@ type GetObjectOutput struct {
 type HeadObjectInput struct {
 	Bucket        string
 	Key           string
+	VersionID     string
 	Preconditions Preconditions
 }
 
 type DeleteObjectInput struct {
-	Bucket string
-	Key    string
+	Bucket    string
+	Key       string
+	VersionID string
+}
+
+type DeleteObjectOutput struct {
+	VersionID    string
+	DeleteMarker bool
+	Deleted      bool
 }
 
 type ListObjectsInput struct {
@@ -396,6 +410,46 @@ type ListObjectsOutput struct {
 	IsTruncated           bool
 	Contents              []Object
 	CommonPrefixes        []CommonPrefix
+}
+
+type ListObjectVersionsInput struct {
+	Bucket          string
+	Prefix          string
+	Delimiter       string
+	KeyMarker       string
+	VersionIDMarker string
+	MaxKeys         *int
+}
+
+type ObjectVersion struct {
+	Key          string
+	VersionID    string
+	IsLatest     bool
+	Size         int64
+	ETag         string
+	LastModified time.Time
+}
+
+type DeleteMarkerEntry struct {
+	Key          string
+	VersionID    string
+	IsLatest     bool
+	LastModified time.Time
+}
+
+type ListObjectVersionsOutput struct {
+	Name                string
+	Prefix              string
+	Delimiter           string
+	KeyMarker           string
+	VersionIDMarker     string
+	NextKeyMarker       string
+	NextVersionIDMarker string
+	MaxKeys             int
+	IsTruncated         bool
+	Versions            []ObjectVersion
+	DeleteMarkers       []DeleteMarkerEntry
+	CommonPrefixes      []CommonPrefix
 }
 
 type CopyObjectInput struct {
@@ -484,16 +538,17 @@ type UploadPartCopyInput struct {
 }
 
 type MultipartPart struct {
-	ID                int64
-	MultipartUploadID int64
-	PartNumber        int
-	Size              int64
-	ETag              string
-	BlobID            *int64
-	BlobOffset        int64
-	Checksum          ChecksumValues
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	ID                  int64
+	MultipartUploadID   int64
+	PartNumber          int
+	Size                int64
+	ETag                string
+	BlobID              *int64
+	BlobOffset          int64
+	Checksum            ChecksumValues
+	CopySourceVersionID string // populated by UploadPartCopy when source bucket is versioned or suspended
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
 }
 
 type CompletePart struct {

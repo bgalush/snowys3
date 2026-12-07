@@ -273,6 +273,21 @@ func (b *Backend) DeleteBucket(ctx context.Context, name string) error {
 	})
 }
 
+// SetBucketVersioning transitions a `cas` bucket's versioning status to "enabled" or "suspended".
+func (b *Backend) SetBucketVersioning(ctx context.Context, bucket string, status string) error {
+	if err := storage.ValidateVersioningStatus(status); err != nil {
+		return err
+	}
+	return b.gate.Write(ctx, func(txCtx context.Context) error {
+		bkt, err := selectCASBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET versioning_status = ?, updated_at = ? WHERE id = ?", status, date.Now(txCtx).UTC(), bkt.ID)
+		return err
+	})
+}
+
 // PutObject streams payload to staging, promotes/deduplicates or heals the CAS blob under
 // digestLock(sha256), commits metadata under QuotaManager.WriteGateCommit, and eagerly unlinks
 // any overwritten unreferenced blobs.
@@ -321,20 +336,20 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	if err != nil {
 		return storage.Object{}, err
 	}
-	if err := storage.EvaluatePreconditions(existingObj, in.Preconditions, true); err != nil {
+	if err := storage.EvaluatePreconditions(liveLatestObject(existingObj), in.Preconditions, true); err != nil {
 		return storage.Object{}, err
 	}
 
-	var existingBytes int64
-	if existingObj != nil {
-		existingBytes = existingObj.Size
+	existingBytes, isNewObj, err := preflightWriteQuota(ctx, bucket, in.Key, existingObj)
+	if err != nil {
+		return storage.Object{}, err
 	}
 	res, err := b.quota.Reserve(ctx, quota.ReserveRequest{
 		BucketID:      bucket.ID,
 		StorageType:   storage.StorageCAS,
 		ContentLength: in.ContentLength,
 		ExistingBytes: existingBytes,
-		IsNewObject:   existingObj == nil,
+		IsNewObject:   isNewObj,
 	}, b.quotaSnapshotFn(bucket.ID))
 	if err != nil {
 		return storage.Object{}, err
@@ -412,70 +427,41 @@ func (b *Backend) commitPutObjectUnderDigestLock(
 		if err != nil {
 			return err
 		}
-		if err := storage.EvaluatePreconditions(existingObj, cond, true); err != nil {
+		if err := storage.EvaluatePreconditions(liveLatestObject(existingObj), cond, true); err != nil {
 			return err
 		}
-		var oldSize int64
-		if existingObj != nil {
-			oldSize = existingObj.Size
+
+		plan, err := planVersionedWrite(txCtx, bucket, key, existingObj)
+		if err != nil {
+			return err
 		}
-		if bucket.MaxBytes > 0 && bucket.LogicalBytes+otherInFlightBucketBytes-oldSize+staged.size > bucket.MaxBytes {
+		if bucket.MaxBytes > 0 && bucket.LogicalBytes+otherInFlightBucketBytes-plan.oldSize+staged.size > bucket.MaxBytes {
 			return storage.ErrQuotaExceeded
 		}
-		if existingObj == nil && bucket.MaxObjects > 0 && bucket.ObjectCount+1 > bucket.MaxObjects {
+		if plan.deltaObjects > 0 && bucket.MaxObjects > 0 && bucket.ObjectCount+plan.deltaObjects > bucket.MaxObjects {
 			return storage.ErrQuotaExceeded
 		}
 
-		var deltaObjects int64
-		var objID int64
-		if existingObj != nil {
-			refs, err := selectObjectBlobRefs(txCtx, existingObj.ID)
+		if plan.replacedObj != nil && !plan.replacedObj.IsDeleteMarker {
+			refs, err := selectObjectBlobRefs(txCtx, plan.replacedObj.ID)
 			if err != nil {
 				return err
 			}
 			oldBlobs = filterBlobRefsExcludingSHA(refs, staged.sha256Hex)
+		}
 
-			if _, err := db.Exec(txCtx, `
-				UPDATE objects
-				SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
-				    tags_json = ?, cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
-				    corrupted_at = NULL, updated_at = ?
-				WHERE id = ?
-			`, staged.size, staged.md5Hex, staged.sha256Hex, contentType, metaJSON,
-				tagsJSON, optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
-				optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
-				now, existingObj.ID); err != nil {
-				return err
-			}
-			if _, err := db.Exec(txCtx, "DELETE FROM object_segments WHERE object_id = ?", existingObj.ID); err != nil {
-				return err
-			}
-			objID = existingObj.ID
-		} else {
-			deltaObjects = 1
-			shaCopy := staged.sha256Hex
-			objID, err = db.Table("objects").InsertGetID(txCtx, db.Values{
-				"bucket_id":           bucket.ID,
-				"key":                 key,
-				"version_id":          "null",
-				"is_latest":           true,
-				"size":                staged.size,
-				"etag":                staged.md5Hex,
-				"sha256":              &shaCopy,
-				"content_type":        contentType,
-				"user_metadata":       metaJSON,
-				"tags_json":           tagsJSON,
-				"cache_control":       optionalStringPtr(hdrs.cacheControl),
-				"content_disposition": optionalStringPtr(hdrs.contentDisposition),
-				"content_encoding":    optionalStringPtr(hdrs.contentEncoding),
-				"content_language":    optionalStringPtr(hdrs.contentLanguage),
-				"expires_at_http":     optionalStringPtr(hdrs.expires),
-				"created_at":          now,
-				"updated_at":          now,
-			})
-			if err != nil {
-				return err
-			}
+		shaCopy := staged.sha256Hex
+		objID, err := writeVersionedObjectRowTx(txCtx, bucket.ID, key, plan, versionedRowPayload{
+			size:        staged.size,
+			etag:        staged.md5Hex,
+			sha256:      &shaCopy,
+			contentType: contentType,
+			metaJSON:    metaJSON,
+			tagsJSON:    tagsJSON,
+			hdrs:        hdrs,
+		}, now)
+		if err != nil {
+			return err
 		}
 
 		if err := db.Table("object_segments").Insert(txCtx, db.Values{
@@ -491,9 +477,9 @@ func (b *Backend) commitPutObjectUnderDigestLock(
 
 		if _, err := db.Exec(txCtx, `
 			UPDATE buckets
-			SET logical_bytes = logical_bytes + ?, object_count = object_count + ?, updated_at = ?
+			SET logical_bytes = MAX(0, logical_bytes + ?), object_count = MAX(0, object_count + ?), updated_at = ?
 			WHERE id = ?
-		`, staged.size-oldSize, deltaObjects, now, bucket.ID); err != nil {
+		`, staged.size-plan.oldSize, plan.deltaObjects, now, bucket.ID); err != nil {
 			return err
 		}
 
@@ -522,7 +508,7 @@ func (b *Backend) GetObject(ctx context.Context, in storage.GetObjectInput) (sto
 		return storage.GetObjectOutput{}, err
 	}
 
-	obj, err := selectLatestObjectRequired(ctx, bucket.ID, in.Key)
+	obj, err := selectObjectForRead(ctx, bucket.ID, in.Key, in.VersionID)
 	if err != nil {
 		return storage.GetObjectOutput{}, err
 	}
@@ -604,7 +590,7 @@ func (b *Backend) HeadObject(ctx context.Context, in storage.HeadObjectInput) (s
 		return storage.Object{}, err
 	}
 
-	obj, err := selectLatestObjectRequired(ctx, bucket.ID, in.Key)
+	obj, err := selectObjectForRead(ctx, bucket.ID, in.Key, in.VersionID)
 	if err != nil {
 		return storage.Object{}, err
 	}
@@ -633,55 +619,52 @@ func (b *Backend) HeadObject(ctx context.Context, in storage.HeadObjectInput) (s
 	return obj, nil
 }
 
-// DeleteObject removes an object's metadata row (idempotent if missing) and eagerly unlinks any
-// blobs left with zero remaining references.
-func (b *Backend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput) error {
+// DeleteObject handles unversioned permanent deletion, delete-marker insertion on enabled/suspended
+// buckets, and version-specific permanent deletion with automatic promotion of the next newest version.
+func (b *Backend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput) (storage.DeleteObjectOutput, error) {
 	if err := validateCASKey(in.Key); err != nil {
-		return err
+		return storage.DeleteObjectOutput{}, err
 	}
 
-	oldBlobs, err := sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) ([]blobRef, error) {
+	type deleteResult struct {
+		out      storage.DeleteObjectOutput
+		oldBlobs []blobRef
+	}
+
+	res, err := sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) (deleteResult, error) {
 		bucket, err := selectCASBucketByName(txCtx, in.Bucket)
 		if err != nil {
-			return nil, err
-		}
-
-		obj, err := selectLatestObjectOptional(txCtx, bucket.ID, in.Key)
-		if err != nil {
-			return nil, err
-		}
-		if obj == nil {
-			return nil, nil
-		}
-
-		refs, err := selectObjectBlobRefs(txCtx, obj.ID)
-		if err != nil {
-			return nil, err
-		}
-
-		if _, err := db.Exec(txCtx, "DELETE FROM objects WHERE id = ?", obj.ID); err != nil {
-			return nil, err
+			return deleteResult{}, err
 		}
 
 		now := date.Now(txCtx).UTC()
-		if _, err := db.Exec(txCtx, `
-			UPDATE buckets
-			SET logical_bytes = MAX(0, logical_bytes - ?), object_count = MAX(0, object_count - 1), updated_at = ?
-			WHERE id = ?
-		`, obj.Size, now, bucket.ID); err != nil {
-			return nil, err
+		if in.VersionID != "" {
+			out, refs, err := deleteObjectByVersionTx(txCtx, bucket.ID, in.Key, in.VersionID, now)
+			return deleteResult{out: out, oldBlobs: refs}, err
 		}
 
-		return refs, nil
+		switch bucket.VersioningStatus {
+		case storage.VersioningEnabled:
+			out, err := insertEnabledDeleteMarkerTx(txCtx, bucket.ID, in.Key, now)
+			return deleteResult{out: out}, err
+		case storage.VersioningSuspended:
+			out, refs, err := insertSuspendedDeleteMarkerTx(txCtx, bucket.ID, in.Key, now)
+			return deleteResult{out: out, oldBlobs: refs}, err
+		default:
+			out, refs, err := deleteUnversionedObjectTx(txCtx, bucket.ID, in.Key, now)
+			return deleteResult{out: out, oldBlobs: refs}, err
+		}
 	})
 	if err != nil {
-		return err
+		return storage.DeleteObjectOutput{}, err
 	}
 
-	if len(oldBlobs) > 0 {
-		return b.eagerUnlinkBlobs(context.WithoutCancel(ctx), oldBlobs)
+	if len(res.oldBlobs) > 0 {
+		if err := b.eagerUnlinkBlobs(context.WithoutCancel(ctx), res.oldBlobs); err != nil {
+			return storage.DeleteObjectOutput{}, err
+		}
 	}
-	return nil
+	return res.out, nil
 }
 
 // ListObjectsV2 lists objects in strict UTF-8 byte order (COLLATE BINARY) with prefix filtering
@@ -801,6 +784,154 @@ func (b *Backend) ListObjectsV2(ctx context.Context, in storage.ListObjectsInput
 	return out, nil
 }
 
+// ListObjectVersions lists object versions and delete markers ordered by key ASC
+// (COLLATE BINARY) and newest-first within each key (created_at DESC, id DESC).
+func (b *Backend) ListObjectVersions(ctx context.Context, in storage.ListObjectVersionsInput) (storage.ListObjectVersionsOutput, error) {
+	if in.VersionIDMarker != "" && in.KeyMarker == "" {
+		return storage.ListObjectVersionsOutput{}, fmt.Errorf("%w: version-id-marker requires key-marker", storage.ErrInvalidArgument)
+	}
+	bucket, err := selectCASBucketByName(ctx, in.Bucket)
+	if err != nil {
+		return storage.ListObjectVersionsOutput{}, err
+	}
+
+	maxKeys, err := resolveListLimit(in.MaxKeys)
+	if err != nil {
+		return storage.ListObjectVersionsOutput{}, err
+	}
+
+	out := storage.ListObjectVersionsOutput{
+		Name:            in.Bucket,
+		Prefix:          in.Prefix,
+		Delimiter:       in.Delimiter,
+		KeyMarker:       in.KeyMarker,
+		VersionIDMarker: in.VersionIDMarker,
+		MaxKeys:         maxKeys,
+	}
+	if maxKeys == 0 {
+		return out, nil
+	}
+
+	cur, err := resolveVersionCursor(ctx, bucket.ID, in.KeyMarker, in.VersionIDMarker)
+	if err != nil {
+		return storage.ListObjectVersionsOutput{}, err
+	}
+
+	batchLimit := min(max(maxKeys*2, 256), maxListLimit)
+	if in.Delimiter == "" {
+		batchLimit = maxKeys + 1
+	}
+
+	acc := &casVersionListAcc{
+		in:      in,
+		maxKeys: maxKeys,
+		out:     &out,
+	}
+
+	for {
+		rows, err := selectObjectVersionBatch(ctx, bucket.ID, in.Prefix, cur, batchLimit)
+		if err != nil {
+			return storage.ListObjectVersionsOutput{}, err
+		}
+		if len(rows) == 0 {
+			break
+		}
+
+		for _, row := range rows {
+			if acc.add(row) {
+				return out, nil
+			}
+		}
+
+		if len(rows) < batchLimit {
+			break
+		}
+		lastRow := rows[len(rows)-1]
+		cur = versionCursor{
+			key:       lastRow.Key,
+			hasSub:    true,
+			createdAt: lastRow.CreatedAt.UTC(),
+			id:        lastRow.ID,
+		}
+	}
+
+	return out, nil
+}
+
+type casVersionListAcc struct {
+	in            storage.ListObjectVersionsInput
+	maxKeys       int
+	out           *storage.ListObjectVersionsOutput
+	slotCount     int
+	activeCP      string
+	lastKey       string
+	lastVersionID string
+	lastWasPrefix bool
+}
+
+func (a *casVersionListAcc) truncate() bool {
+	a.out.IsTruncated = true
+	a.out.NextKeyMarker = a.lastKey
+	if !a.lastWasPrefix {
+		a.out.NextVersionIDMarker = a.lastVersionID
+	}
+	return true
+}
+
+func (a *casVersionListAcc) add(row objectRow) bool {
+	if a.in.Delimiter != "" {
+		rest := strings.TrimPrefix(row.Key, a.in.Prefix)
+		if idx := strings.Index(rest, a.in.Delimiter); idx >= 0 {
+			cp := a.in.Prefix + rest[:idx+len(a.in.Delimiter)]
+			if (a.in.KeyMarker != "" && cp <= a.in.KeyMarker) || cp == a.activeCP {
+				a.lastKey = row.Key
+				a.lastVersionID = row.VersionID
+				if cp == a.activeCP {
+					a.lastWasPrefix = true
+				}
+				return false
+			}
+			if a.slotCount >= a.maxKeys {
+				return a.truncate()
+			}
+			a.activeCP = cp
+			a.out.CommonPrefixes = append(a.out.CommonPrefixes, storage.CommonPrefix{Prefix: cp})
+			a.slotCount++
+			a.lastKey = row.Key
+			a.lastVersionID = row.VersionID
+			a.lastWasPrefix = true
+			return false
+		}
+	}
+
+	a.activeCP = ""
+	if a.slotCount >= a.maxKeys {
+		return a.truncate()
+	}
+	if row.IsDeleteMarker {
+		a.out.DeleteMarkers = append(a.out.DeleteMarkers, storage.DeleteMarkerEntry{
+			Key:          row.Key,
+			VersionID:    row.VersionID,
+			IsLatest:     row.IsLatest,
+			LastModified: row.UpdatedAt,
+		})
+	} else {
+		a.out.Versions = append(a.out.Versions, storage.ObjectVersion{
+			Key:          row.Key,
+			VersionID:    row.VersionID,
+			IsLatest:     row.IsLatest,
+			Size:         row.Size,
+			ETag:         row.ETag,
+			LastModified: row.UpdatedAt,
+		})
+	}
+	a.slotCount++
+	a.lastKey = row.Key
+	a.lastVersionID = row.VersionID
+	a.lastWasPrefix = false
+	return false
+}
+
 type copyObjectResult struct {
 	obj      storage.Object
 	oldBlobs []blobRef
@@ -813,9 +944,6 @@ func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (s
 	}
 	if err := validateCASKey(in.DestKey); err != nil {
 		return storage.Object{}, err
-	}
-	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
-		return storage.Object{}, fmt.Errorf("%w: versioned copy is not supported in v1", storage.ErrInvalidArgument)
 	}
 	replaceTags, err := storage.ParseTaggingDirective(in.TaggingDirective)
 	if err != nil {
@@ -886,7 +1014,7 @@ func copyObjectTx(
 		return copyObjectResult{}, err
 	}
 
-	srcObj, err := selectLatestObjectRequired(txCtx, srcBucket.ID, in.SourceKey)
+	srcObj, err := selectObjectForRead(txCtx, srcBucket.ID, in.SourceKey, in.SourceVersionID)
 	if err != nil {
 		return copyObjectResult{}, err
 	}
@@ -913,20 +1041,18 @@ func copyObjectTx(
 	if err != nil {
 		return copyObjectResult{}, err
 	}
-	if err := storage.EvaluatePreconditions(dstObj, in.DestPreconditions, true); err != nil {
+	if err := storage.EvaluatePreconditions(liveLatestObject(dstObj), in.DestPreconditions, true); err != nil {
 		return copyObjectResult{}, err
 	}
 
-	var oldDstSize int64
-	var deltaObjects int64 = 1
-	if dstObj != nil {
-		oldDstSize = dstObj.Size
-		deltaObjects = 0
+	plan, err := planVersionedWrite(txCtx, dstBucket, in.DestKey, dstObj)
+	if err != nil {
+		return copyObjectResult{}, err
 	}
-	if dstBucket.MaxBytes > 0 && dstBucket.LogicalBytes+otherInFlightBucketBytes-oldDstSize+srcObj.Size > dstBucket.MaxBytes {
+	if dstBucket.MaxBytes > 0 && dstBucket.LogicalBytes+otherInFlightBucketBytes-plan.oldSize+srcObj.Size > dstBucket.MaxBytes {
 		return copyObjectResult{}, storage.ErrQuotaExceeded
 	}
-	if dstObj == nil && dstBucket.MaxObjects > 0 && dstBucket.ObjectCount+1 > dstBucket.MaxObjects {
+	if plan.deltaObjects > 0 && dstBucket.MaxObjects > 0 && dstBucket.ObjectCount+plan.deltaObjects > dstBucket.MaxObjects {
 		return copyObjectResult{}, storage.ErrQuotaExceeded
 	}
 
@@ -964,54 +1090,25 @@ func copyObjectTx(
 
 	now := date.Now(txCtx).UTC()
 	var oldBlobs []blobRef
-	var dstObjID int64
-
-	if dstObj != nil {
-		refs, err := selectObjectBlobRefs(txCtx, dstObj.ID)
+	if plan.replacedObj != nil && !plan.replacedObj.IsDeleteMarker {
+		refs, err := selectObjectBlobRefs(txCtx, plan.replacedObj.ID)
 		if err != nil {
 			return copyObjectResult{}, err
 		}
 		oldBlobs = filterBlobRefsExcludingIDs(refs, keepBlobIDs)
+	}
 
-		if _, err := db.Exec(txCtx, `
-			UPDATE objects
-			SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
-			    tags_json = ?, cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
-			    corrupted_at = NULL, updated_at = ?
-			WHERE id = ?
-		`, srcObj.Size, srcObj.ETag, srcObj.SHA256, contentType, metaJSON,
-			tagsJSON, optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
-			optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
-			now, dstObj.ID); err != nil {
-			return copyObjectResult{}, err
-		}
-		if _, err := db.Exec(txCtx, "DELETE FROM object_segments WHERE object_id = ?", dstObj.ID); err != nil {
-			return copyObjectResult{}, err
-		}
-		dstObjID = dstObj.ID
-	} else {
-		dstObjID, err = db.Table("objects").InsertGetID(txCtx, db.Values{
-			"bucket_id":           dstBucket.ID,
-			"key":                 in.DestKey,
-			"version_id":          "null",
-			"is_latest":           true,
-			"size":                srcObj.Size,
-			"etag":                srcObj.ETag,
-			"sha256":              srcObj.SHA256,
-			"content_type":        contentType,
-			"user_metadata":       metaJSON,
-			"tags_json":           tagsJSON,
-			"cache_control":       optionalStringPtr(hdrs.cacheControl),
-			"content_disposition": optionalStringPtr(hdrs.contentDisposition),
-			"content_encoding":    optionalStringPtr(hdrs.contentEncoding),
-			"content_language":    optionalStringPtr(hdrs.contentLanguage),
-			"expires_at_http":     optionalStringPtr(hdrs.expires),
-			"created_at":          now,
-			"updated_at":          now,
-		})
-		if err != nil {
-			return copyObjectResult{}, err
-		}
+	dstObjID, err := writeVersionedObjectRowTx(txCtx, dstBucket.ID, in.DestKey, plan, versionedRowPayload{
+		size:        srcObj.Size,
+		etag:        srcObj.ETag,
+		sha256:      srcObj.SHA256,
+		contentType: contentType,
+		metaJSON:    metaJSON,
+		tagsJSON:    tagsJSON,
+		hdrs:        hdrs,
+	}, now)
+	if err != nil {
+		return copyObjectResult{}, err
 	}
 
 	segRows := make([]db.Values, 0, len(srcSegs))
@@ -1031,15 +1128,18 @@ func copyObjectTx(
 
 	if _, err := db.Exec(txCtx, `
 		UPDATE buckets
-		SET logical_bytes = logical_bytes + ?, object_count = object_count + ?, updated_at = ?
+		SET logical_bytes = MAX(0, logical_bytes + ?), object_count = MAX(0, object_count + ?), updated_at = ?
 		WHERE id = ?
-	`, srcObj.Size-oldDstSize, deltaObjects, now, dstBucket.ID); err != nil {
+	`, srcObj.Size-plan.oldSize, plan.deltaObjects, now, dstBucket.ID); err != nil {
 		return copyObjectResult{}, err
 	}
 
 	outObj, err := selectObjectByID(txCtx, dstObjID)
 	if err != nil {
 		return copyObjectResult{}, err
+	}
+	if srcBucket.VersioningStatus != storage.VersioningUnversioned {
+		outObj.CopySourceVersionID = srcObj.VersionID
 	}
 	return copyObjectResult{obj: outObj, oldBlobs: oldBlobs}, nil
 }
@@ -1077,6 +1177,9 @@ func (b *Backend) RenameObject(ctx context.Context, in storage.RenameObjectInput
 		bucket, err := selectCASBucketByName(txCtx, bucketName)
 		if err != nil {
 			return renameResult{}, err
+		}
+		if bucket.VersioningStatus != storage.VersioningUnversioned {
+			return renameResult{}, storage.NewS3Error(storage.ErrInvalidBucketState, "renameObject is not supported on versioned or suspended buckets")
 		}
 
 		srcObj, err := selectLatestObjectRequired(txCtx, bucket.ID, in.SourceKey)
@@ -1482,9 +1585,6 @@ func validateUploadPartCopyInput(in storage.UploadPartCopyInput) error {
 	if in.PartNumber < 1 || in.PartNumber > storage.MaxMultipartPartNumber {
 		return fmt.Errorf("%w: part number %d must be between 1 and %d", storage.ErrInvalidPart, in.PartNumber, storage.MaxMultipartPartNumber)
 	}
-	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
-		return fmt.Errorf("%w: versioned copy is not supported in v1", storage.ErrInvalidArgument)
-	}
 	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix != 0 || in.CopySourceRange.End < 0) {
 		return storage.ErrInvalidRange
 	}
@@ -1504,7 +1604,7 @@ func (b *Backend) prepareUploadPartCopy(ctx context.Context, in storage.UploadPa
 		return preparedCopyPart{}, false, err
 	}
 
-	snapSrcObj, err := selectLatestObjectRequired(ctx, srcBucketInit.ID, in.SourceKey)
+	snapSrcObj, err := selectObjectForRead(ctx, srcBucketInit.ID, in.SourceKey, in.SourceVersionID)
 	if err != nil {
 		return preparedCopyPart{}, false, err
 	}
@@ -1573,8 +1673,8 @@ func (b *Backend) resolveCopyPartETag(
 	partMD5, err := b.computeSegmentSlicesMD5(ctx, slices)
 	if err != nil {
 		if canRetry && errors.Is(err, storage.ErrCorruptedObject) {
-			curObj, checkErr := selectLatestObjectOptional(ctx, srcBucketID, in.SourceKey)
-			if checkErr == nil && (curObj == nil || curObj.ID != snapSrcObj.ID) {
+			curObj, checkErr := selectObjectForRead(ctx, srcBucketID, in.SourceKey, in.SourceVersionID)
+			if checkErr != nil || curObj.ID != snapSrcObj.ID {
 				return "", true, nil
 			}
 		}
@@ -1635,7 +1735,7 @@ func commitUploadPartCopyTx(
 		return copyPartResult{}, err
 	}
 
-	srcObj, err := selectLatestObjectRequired(txCtx, srcBucket.ID, in.SourceKey)
+	srcObj, err := selectObjectForRead(txCtx, srcBucket.ID, in.SourceKey, in.SourceVersionID)
 	if err != nil {
 		return copyPartResult{}, err
 	}
@@ -1748,6 +1848,9 @@ func commitUploadPartCopyTx(
 	outPart, err := selectMultipartPartByID(txCtx, partID)
 	if err != nil {
 		return copyPartResult{}, err
+	}
+	if srcBucket.VersioningStatus != storage.VersioningUnversioned {
+		outPart.CopySourceVersionID = srcObj.VersionID
 	}
 	return copyPartResult{part: outPart, oldBlobs: oldBlobs}, nil
 }
@@ -1962,20 +2065,19 @@ func completeMultipartTx(
 	if err != nil {
 		return completeMultipartResult{}, err
 	}
-	if err := storage.EvaluatePreconditions(existingObj, in.DestinationPreconditions, true); err != nil {
+	if err := storage.EvaluatePreconditions(liveLatestObject(existingObj), in.DestinationPreconditions, true); err != nil {
 		return completeMultipartResult{}, err
 	}
-	if existingObj == nil && bucket.MaxObjects > 0 && bucket.ObjectCount+1 > bucket.MaxObjects {
+
+	plan, err := planVersionedWrite(txCtx, bucket, in.Key, existingObj)
+	if err != nil {
+		return completeMultipartResult{}, err
+	}
+	if plan.deltaObjects > 0 && bucket.MaxObjects > 0 && bucket.ObjectCount+plan.deltaObjects > bucket.MaxObjects {
 		return completeMultipartResult{}, storage.ErrQuotaExceeded
 	}
 
-	var oldObjSize int64
-	var deltaObjects int64 = 1
-	if existingObj != nil {
-		oldObjSize = existingObj.Size
-		deltaObjects = 0
-	}
-	newLogical := max(bucket.LogicalBytes-upload.StagedBytes-oldObjSize+validated.totalSize, 0)
+	newLogical := max(bucket.LogicalBytes-upload.StagedBytes-plan.oldSize+validated.totalSize, 0)
 	if bucket.MaxBytes > 0 && newLogical+otherInFlightBucketBytes > bucket.MaxBytes {
 		return completeMultipartResult{}, storage.ErrQuotaExceeded
 	}
@@ -1984,8 +2086,8 @@ func completeMultipartTx(
 
 	// Collect old blob refs from overwritten object AND unused (or dropped 0-byte) parts before deleting upload.
 	var candidateRefs []blobRef
-	if existingObj != nil {
-		objRefs, err := selectObjectBlobRefs(txCtx, existingObj.ID)
+	if plan.replacedObj != nil && !plan.replacedObj.IsDeleteMarker {
+		objRefs, err := selectObjectBlobRefs(txCtx, plan.replacedObj.ID)
 		if err != nil {
 			return completeMultipartResult{}, err
 		}
@@ -2011,49 +2113,25 @@ func completeMultipartTx(
 		return completeMultipartResult{}, err
 	}
 	now := date.Now(txCtx).UTC()
-	var objID int64
 	var nilSHA *string
 
-	if existingObj != nil {
-		if _, err := db.Exec(txCtx, `
-			UPDATE objects
-			SET is_latest = 1, size = ?, etag = ?, sha256 = NULL, content_type = ?, user_metadata = ?,
-			    tags_json = ?, cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
-			    corrupted_at = NULL, updated_at = ?
-			WHERE id = ?
-		`, validated.totalSize, validated.multipartETag, upload.ContentType, metaJSON,
-			tagsJSON, optionalStringPtr(upload.CacheControl), optionalStringPtr(upload.ContentDisposition),
-			optionalStringPtr(upload.ContentEncoding), optionalStringPtr(upload.ContentLanguage), optionalStringPtr(upload.Expires),
-			now, existingObj.ID); err != nil {
-			return completeMultipartResult{}, err
-		}
-		if _, err := db.Exec(txCtx, "DELETE FROM object_segments WHERE object_id = ?", existingObj.ID); err != nil {
-			return completeMultipartResult{}, err
-		}
-		objID = existingObj.ID
-	} else {
-		objID, err = db.Table("objects").InsertGetID(txCtx, db.Values{
-			"bucket_id":           bucket.ID,
-			"key":                 in.Key,
-			"version_id":          "null",
-			"is_latest":           true,
-			"size":                validated.totalSize,
-			"etag":                validated.multipartETag,
-			"sha256":              nilSHA,
-			"content_type":        upload.ContentType,
-			"user_metadata":       metaJSON,
-			"tags_json":           tagsJSON,
-			"cache_control":       optionalStringPtr(upload.CacheControl),
-			"content_disposition": optionalStringPtr(upload.ContentDisposition),
-			"content_encoding":    optionalStringPtr(upload.ContentEncoding),
-			"content_language":    optionalStringPtr(upload.ContentLanguage),
-			"expires_at_http":     optionalStringPtr(upload.Expires),
-			"created_at":          now,
-			"updated_at":          now,
-		})
-		if err != nil {
-			return completeMultipartResult{}, err
-		}
+	objID, err := writeVersionedObjectRowTx(txCtx, bucket.ID, in.Key, plan, versionedRowPayload{
+		size:        validated.totalSize,
+		etag:        validated.multipartETag,
+		sha256:      nilSHA,
+		contentType: upload.ContentType,
+		metaJSON:    metaJSON,
+		tagsJSON:    tagsJSON,
+		hdrs: objectHTTPHeaders{
+			cacheControl:       upload.CacheControl,
+			contentDisposition: upload.ContentDisposition,
+			contentEncoding:    upload.ContentEncoding,
+			contentLanguage:    upload.ContentLanguage,
+			expires:            upload.Expires,
+		},
+	}, now)
+	if err != nil {
+		return completeMultipartResult{}, err
 	}
 
 	segRows := make([]db.Values, 0, len(flatSegs))
@@ -2073,9 +2151,9 @@ func completeMultipartTx(
 
 	if _, err := db.Exec(txCtx, `
 		UPDATE buckets
-		SET logical_bytes = ?, object_count = object_count + ?, updated_at = ?
+		SET logical_bytes = ?, object_count = MAX(0, object_count + ?), updated_at = ?
 		WHERE id = ?
-	`, newLogical, deltaObjects, now, bucket.ID); err != nil {
+	`, newLogical, plan.deltaObjects, now, bucket.ID); err != nil {
 		return completeMultipartResult{}, err
 	}
 
@@ -3109,7 +3187,7 @@ func selectLatestObjectOptional(ctx context.Context, bucketID int64, key string)
 	row, err := db.SelectOne[objectRow](ctx, `
 		SELECT `+objectSelectColumns+`
 		FROM objects
-		WHERE bucket_id = ? AND key = ? AND version_id = 'null'
+		WHERE bucket_id = ? AND key = ? AND is_latest = 1
 	`, bucketID, key)
 	if err != nil {
 		if db.IsNotFound(err) {
@@ -3124,15 +3202,416 @@ func selectLatestObjectOptional(ctx context.Context, bucketID int64, key string)
 	return &obj, nil
 }
 
-func selectLatestObjectRequired(ctx context.Context, bucketID int64, key string) (storage.Object, error) {
-	obj, err := selectLatestObjectOptional(ctx, bucketID, key)
+func selectObjectByVersionOptional(ctx context.Context, bucketID int64, key, versionID string) (*storage.Object, error) {
+	row, err := db.SelectOne[objectRow](ctx, `
+		SELECT `+objectSelectColumns+`
+		FROM objects
+		WHERE bucket_id = ? AND key = ? AND version_id = ?
+	`, bucketID, key, versionID)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	obj, err := row.toStorageObject()
+	if err != nil {
+		return nil, err
+	}
+	return &obj, nil
+}
+
+func selectObjectForRead(ctx context.Context, bucketID int64, key, versionID string) (storage.Object, error) {
+	if versionID == "" {
+		obj, err := selectLatestObjectOptional(ctx, bucketID, key)
+		if err != nil {
+			return storage.Object{}, err
+		}
+		if obj == nil {
+			return storage.Object{}, storage.ErrNoSuchKey
+		}
+		if obj.IsDeleteMarker {
+			return storage.Object{}, &storage.DeleteMarkerError{
+				VersionID:        obj.VersionID,
+				LastModified:     obj.UpdatedAt,
+				IsLatest:         true,
+				MethodNotAllowed: false,
+			}
+		}
+		return *obj, nil
+	}
+
+	obj, err := selectObjectByVersionOptional(ctx, bucketID, key, versionID)
 	if err != nil {
 		return storage.Object{}, err
 	}
 	if obj == nil {
-		return storage.Object{}, storage.ErrNoSuchKey
+		return storage.Object{}, storage.ErrNoSuchVersion
+	}
+	if obj.IsDeleteMarker {
+		return storage.Object{}, &storage.DeleteMarkerError{
+			VersionID:        obj.VersionID,
+			LastModified:     obj.UpdatedAt,
+			IsLatest:         obj.IsLatest,
+			MethodNotAllowed: true,
+		}
 	}
 	return *obj, nil
+}
+
+func selectLatestObjectRequired(ctx context.Context, bucketID int64, key string) (storage.Object, error) {
+	return selectObjectForRead(ctx, bucketID, key, "")
+}
+
+func liveLatestObject(obj *storage.Object) *storage.Object {
+	if obj == nil || obj.IsDeleteMarker {
+		return nil
+	}
+	return obj
+}
+
+type versionedWritePlan struct {
+	versionID      string
+	replacedObj    *storage.Object
+	replaceInPlace bool
+	oldSize        int64
+	deltaObjects   int64
+	demoteLatest   bool
+}
+
+type versionedRowPayload struct {
+	size        int64
+	etag        string
+	sha256      *string
+	contentType string
+	metaJSON    string
+	tagsJSON    string
+	hdrs        objectHTTPHeaders
+}
+
+func preflightWriteQuota(ctx context.Context, bucket storage.Bucket, key string, latestObj *storage.Object) (existingBytes int64, isNewObject bool, err error) {
+	switch bucket.VersioningStatus {
+	case storage.VersioningEnabled:
+		return 0, true, nil
+	case storage.VersioningSuspended:
+		nullObj, err := selectObjectByVersionOptional(ctx, bucket.ID, key, storage.NullVersionID)
+		if err != nil {
+			return 0, false, err
+		}
+		if nullObj != nil {
+			return nullObj.Size, false, nil
+		}
+		return 0, true, nil
+	default:
+		if latestObj != nil {
+			return latestObj.Size, false, nil
+		}
+		return 0, true, nil
+	}
+}
+
+func planVersionedWrite(txCtx context.Context, bucket storage.Bucket, key string, latestObj *storage.Object) (versionedWritePlan, error) {
+	switch bucket.VersioningStatus {
+	case storage.VersioningEnabled:
+		vid, err := storage.GenerateVersionID()
+		if err != nil {
+			return versionedWritePlan{}, err
+		}
+		return versionedWritePlan{
+			versionID:    vid,
+			deltaObjects: 1,
+			demoteLatest: latestObj != nil,
+		}, nil
+	case storage.VersioningSuspended:
+		nullObj, err := selectObjectByVersionOptional(txCtx, bucket.ID, key, storage.NullVersionID)
+		if err != nil {
+			return versionedWritePlan{}, err
+		}
+		if nullObj != nil {
+			return versionedWritePlan{
+				versionID:      storage.NullVersionID,
+				replacedObj:    nullObj,
+				replaceInPlace: false,
+				oldSize:        nullObj.Size,
+				deltaObjects:   0,
+				demoteLatest:   latestObj != nil && latestObj.ID != nullObj.ID,
+			}, nil
+		}
+		return versionedWritePlan{
+			versionID:    storage.NullVersionID,
+			deltaObjects: 1,
+			demoteLatest: latestObj != nil,
+		}, nil
+	default:
+		if latestObj != nil {
+			return versionedWritePlan{
+				versionID:      storage.NullVersionID,
+				replacedObj:    latestObj,
+				replaceInPlace: true,
+				oldSize:        latestObj.Size,
+				deltaObjects:   0,
+				demoteLatest:   false,
+			}, nil
+		}
+		return versionedWritePlan{
+			versionID:    storage.NullVersionID,
+			deltaObjects: 1,
+		}, nil
+	}
+}
+
+func writeVersionedObjectRowTx(
+	txCtx context.Context,
+	bucketID int64,
+	key string,
+	plan versionedWritePlan,
+	p versionedRowPayload,
+	now time.Time,
+) (int64, error) {
+	if plan.replaceInPlace && plan.replacedObj != nil {
+		if _, err := db.Exec(txCtx, `
+			UPDATE objects
+			SET is_latest = 1, is_delete_marker = 0, noncurrent_since = NULL,
+			    size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
+			    tags_json = ?, cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
+			    corrupted_at = NULL, updated_at = ?
+			WHERE id = ?
+		`, p.size, p.etag, p.sha256, p.contentType, p.metaJSON,
+			p.tagsJSON, optionalStringPtr(p.hdrs.cacheControl), optionalStringPtr(p.hdrs.contentDisposition),
+			optionalStringPtr(p.hdrs.contentEncoding), optionalStringPtr(p.hdrs.contentLanguage), optionalStringPtr(p.hdrs.expires),
+			now, plan.replacedObj.ID); err != nil {
+			return 0, err
+		}
+		if _, err := db.Exec(txCtx, "DELETE FROM object_segments WHERE object_id = ?", plan.replacedObj.ID); err != nil {
+			return 0, err
+		}
+		return plan.replacedObj.ID, nil
+	}
+
+	if plan.replacedObj != nil {
+		if _, err := db.Exec(txCtx, "DELETE FROM objects WHERE id = ?", plan.replacedObj.ID); err != nil {
+			return 0, err
+		}
+	}
+	if plan.demoteLatest {
+		if _, err := db.Exec(txCtx, `
+			UPDATE objects
+			SET is_latest = 0, noncurrent_since = ?
+			WHERE bucket_id = ? AND key = ? AND is_latest = 1
+		`, now, bucketID, key); err != nil {
+			return 0, err
+		}
+	}
+
+	return db.Table("objects").InsertGetID(txCtx, db.Values{
+		"bucket_id":           bucketID,
+		"key":                 key,
+		"version_id":          plan.versionID,
+		"is_latest":           true,
+		"is_delete_marker":    false,
+		"noncurrent_since":    nil,
+		"size":                p.size,
+		"etag":                p.etag,
+		"sha256":              p.sha256,
+		"content_type":        p.contentType,
+		"user_metadata":       p.metaJSON,
+		"tags_json":           p.tagsJSON,
+		"cache_control":       optionalStringPtr(p.hdrs.cacheControl),
+		"content_disposition": optionalStringPtr(p.hdrs.contentDisposition),
+		"content_encoding":    optionalStringPtr(p.hdrs.contentEncoding),
+		"content_language":    optionalStringPtr(p.hdrs.contentLanguage),
+		"expires_at_http":     optionalStringPtr(p.hdrs.expires),
+		"created_at":          now,
+		"updated_at":          now,
+	})
+}
+
+func deleteUnversionedObjectTx(txCtx context.Context, bucketID int64, key string, now time.Time) (storage.DeleteObjectOutput, []blobRef, error) {
+	obj, err := selectLatestObjectOptional(txCtx, bucketID, key)
+	if err != nil {
+		return storage.DeleteObjectOutput{}, nil, err
+	}
+	if obj == nil {
+		return storage.DeleteObjectOutput{}, nil, nil
+	}
+
+	var refs []blobRef
+	if !obj.IsDeleteMarker {
+		refs, err = selectObjectBlobRefs(txCtx, obj.ID)
+		if err != nil {
+			return storage.DeleteObjectOutput{}, nil, err
+		}
+	}
+	if _, err := db.Exec(txCtx, "DELETE FROM objects WHERE id = ?", obj.ID); err != nil {
+		return storage.DeleteObjectOutput{}, nil, err
+	}
+	if _, err := db.Exec(txCtx, `
+		UPDATE buckets
+		SET logical_bytes = MAX(0, logical_bytes - ?), object_count = MAX(0, object_count - 1), updated_at = ?
+		WHERE id = ?
+	`, obj.Size, now, bucketID); err != nil {
+		return storage.DeleteObjectOutput{}, nil, err
+	}
+	return storage.DeleteObjectOutput{Deleted: true}, refs, nil
+}
+
+func insertEnabledDeleteMarkerTx(txCtx context.Context, bucketID int64, key string, now time.Time) (storage.DeleteObjectOutput, error) {
+	markerID, err := storage.GenerateVersionID()
+	if err != nil {
+		return storage.DeleteObjectOutput{}, err
+	}
+	if _, err := db.Exec(txCtx, `
+		UPDATE objects
+		SET is_latest = 0, noncurrent_since = ?
+		WHERE bucket_id = ? AND key = ? AND is_latest = 1
+	`, now, bucketID, key); err != nil {
+		return storage.DeleteObjectOutput{}, err
+	}
+	if _, err := db.Table("objects").InsertGetID(txCtx, db.Values{
+		"bucket_id":        bucketID,
+		"key":              key,
+		"version_id":       markerID,
+		"is_latest":        true,
+		"is_delete_marker": true,
+		"noncurrent_since": nil,
+		"size":             int64(0),
+		"etag":             "",
+		"sha256":           nil,
+		"content_type":     storage.DefaultContentType,
+		"user_metadata":    "{}",
+		"tags_json":        "{}",
+		"created_at":       now,
+		"updated_at":       now,
+	}); err != nil {
+		return storage.DeleteObjectOutput{}, err
+	}
+	if _, err := db.Exec(txCtx, `
+		UPDATE buckets
+		SET object_count = object_count + 1, updated_at = ?
+		WHERE id = ?
+	`, now, bucketID); err != nil {
+		return storage.DeleteObjectOutput{}, err
+	}
+	return storage.DeleteObjectOutput{
+		VersionID:    markerID,
+		DeleteMarker: true,
+		Deleted:      true,
+	}, nil
+}
+
+func insertSuspendedDeleteMarkerTx(txCtx context.Context, bucketID int64, key string, now time.Time) (storage.DeleteObjectOutput, []blobRef, error) {
+	oldNull, err := selectObjectByVersionOptional(txCtx, bucketID, key, storage.NullVersionID)
+	if err != nil {
+		return storage.DeleteObjectOutput{}, nil, err
+	}
+	var (
+		refs          []blobRef
+		replacedBytes int64
+		deltaObjects  int64 = 1
+	)
+	if oldNull != nil {
+		if !oldNull.IsDeleteMarker {
+			refs, err = selectObjectBlobRefs(txCtx, oldNull.ID)
+			if err != nil {
+				return storage.DeleteObjectOutput{}, nil, err
+			}
+		}
+		replacedBytes = oldNull.Size
+		deltaObjects = 0
+		if _, err := db.Exec(txCtx, "DELETE FROM objects WHERE id = ?", oldNull.ID); err != nil {
+			return storage.DeleteObjectOutput{}, nil, err
+		}
+	}
+	if _, err := db.Exec(txCtx, `
+		UPDATE objects
+		SET is_latest = 0, noncurrent_since = ?
+		WHERE bucket_id = ? AND key = ? AND is_latest = 1
+	`, now, bucketID, key); err != nil {
+		return storage.DeleteObjectOutput{}, nil, err
+	}
+	if _, err := db.Table("objects").InsertGetID(txCtx, db.Values{
+		"bucket_id":        bucketID,
+		"key":              key,
+		"version_id":       storage.NullVersionID,
+		"is_latest":        true,
+		"is_delete_marker": true,
+		"noncurrent_since": nil,
+		"size":             int64(0),
+		"etag":             "",
+		"sha256":           nil,
+		"content_type":     storage.DefaultContentType,
+		"user_metadata":    "{}",
+		"tags_json":        "{}",
+		"created_at":       now,
+		"updated_at":       now,
+	}); err != nil {
+		return storage.DeleteObjectOutput{}, nil, err
+	}
+	if _, err := db.Exec(txCtx, `
+		UPDATE buckets
+		SET logical_bytes = MAX(0, logical_bytes - ?), object_count = MAX(0, object_count + ?), updated_at = ?
+		WHERE id = ?
+	`, replacedBytes, deltaObjects, now, bucketID); err != nil {
+		return storage.DeleteObjectOutput{}, nil, err
+	}
+	return storage.DeleteObjectOutput{
+		VersionID:    storage.NullVersionID,
+		DeleteMarker: true,
+		Deleted:      true,
+	}, refs, nil
+}
+
+func deleteObjectByVersionTx(txCtx context.Context, bucketID int64, key, versionID string, now time.Time) (storage.DeleteObjectOutput, []blobRef, error) {
+	obj, err := selectObjectByVersionOptional(txCtx, bucketID, key, versionID)
+	if err != nil {
+		return storage.DeleteObjectOutput{}, nil, err
+	}
+	if obj == nil {
+		return storage.DeleteObjectOutput{}, nil, nil
+	}
+
+	var refs []blobRef
+	if !obj.IsDeleteMarker {
+		refs, err = selectObjectBlobRefs(txCtx, obj.ID)
+		if err != nil {
+			return storage.DeleteObjectOutput{}, nil, err
+		}
+	}
+	if _, err := db.Exec(txCtx, "DELETE FROM objects WHERE id = ?", obj.ID); err != nil {
+		return storage.DeleteObjectOutput{}, nil, err
+	}
+
+	if obj.IsLatest {
+		nextID, nextErr := db.SelectOne[int64](txCtx, `
+			SELECT id
+			FROM objects
+			WHERE bucket_id = ? AND key = ?
+			ORDER BY created_at DESC, id DESC
+			LIMIT 1
+		`, bucketID, key)
+		if nextErr != nil && !db.IsNotFound(nextErr) {
+			return storage.DeleteObjectOutput{}, nil, nextErr
+		}
+		if nextErr == nil {
+			if _, err := db.Exec(txCtx, "UPDATE objects SET is_latest = 1, noncurrent_since = NULL WHERE id = ?", nextID); err != nil {
+				return storage.DeleteObjectOutput{}, nil, err
+			}
+		}
+	}
+
+	if _, err := db.Exec(txCtx, `
+		UPDATE buckets
+		SET logical_bytes = MAX(0, logical_bytes - ?), object_count = MAX(0, object_count - 1), updated_at = ?
+		WHERE id = ?
+	`, obj.Size, now, bucketID); err != nil {
+		return storage.DeleteObjectOutput{}, nil, err
+	}
+
+	return storage.DeleteObjectOutput{
+		VersionID:    obj.VersionID,
+		DeleteMarker: obj.IsDeleteMarker,
+		Deleted:      true,
+	}, refs, nil
 }
 
 func selectObjectByID(ctx context.Context, id int64) (storage.Object, error) {
@@ -3192,7 +3671,12 @@ func selectObjectRowForTagging(ctx context.Context, bucketID int64, key, version
 		}
 	}
 	if row.IsDeleteMarker {
-		return objectRow{}, storage.ErrMethodNotAllowed
+		return objectRow{}, &storage.DeleteMarkerError{
+			VersionID:        row.VersionID,
+			LastModified:     row.UpdatedAt,
+			IsLatest:         row.IsLatest,
+			MethodNotAllowed: true,
+		}
 	}
 	return row, nil
 }
@@ -3254,7 +3738,7 @@ func selectObjectSegmentsWithBlobs(ctx context.Context, objectID int64) ([]segme
 }
 
 func selectObjectListBatch(ctx context.Context, bucketID int64, prefix, cursor string, limit int) ([]objectRow, error) {
-	where := "bucket_id = ? AND is_latest = 1"
+	where := "bucket_id = ? AND is_latest = 1 AND is_delete_marker = 0"
 	args := []any{bucketID}
 	if cursor != "" {
 		where += " AND key > ? COLLATE BINARY"
@@ -3278,6 +3762,92 @@ func selectObjectListBatch(ctx context.Context, bucketID int64, prefix, cursor s
 		LIMIT ?
 	`, where)
 	return db.Select[objectRow](ctx, query, args...)
+}
+
+type versionCursor struct {
+	key       string
+	hasSub    bool
+	createdAt time.Time
+	id        int64
+}
+
+func resolveVersionCursor(ctx context.Context, bucketID int64, keyMarker, versionIDMarker string) (versionCursor, error) {
+	if keyMarker == "" {
+		return versionCursor{}, nil
+	}
+	if versionIDMarker == "" {
+		return versionCursor{key: keyMarker}, nil
+	}
+	row, err := db.SelectOne[objectRow](ctx, `
+		SELECT `+objectSelectColumns+`
+		FROM objects
+		WHERE bucket_id = ? AND key = ? AND version_id = ?
+	`, bucketID, keyMarker, versionIDMarker)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return versionCursor{key: keyMarker}, nil
+		}
+		return versionCursor{}, err
+	}
+	return versionCursor{
+		key:       row.Key,
+		hasSub:    true,
+		createdAt: row.CreatedAt.UTC(),
+		id:        row.ID,
+	}, nil
+}
+
+func selectObjectVersionBatch(ctx context.Context, bucketID int64, prefix string, cur versionCursor, limit int) ([]objectRow, error) {
+	var out []objectRow
+	remaining := limit
+
+	if cur.hasSub && (prefix == "" || strings.HasPrefix(cur.key, prefix)) {
+		sameKeyRows, err := db.Select[objectRow](ctx, `
+			SELECT `+objectSelectColumns+`
+			FROM objects
+			WHERE bucket_id = ? AND key = ? COLLATE BINARY
+			  AND (created_at < ? OR (created_at = ? AND id < ?))
+			ORDER BY created_at DESC, id DESC
+			LIMIT ?
+		`, bucketID, cur.key, cur.createdAt, cur.createdAt, cur.id, remaining)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sameKeyRows...)
+		remaining -= len(sameKeyRows)
+		if remaining <= 0 {
+			return out, nil
+		}
+	}
+
+	where := "bucket_id = ?"
+	args := []any{bucketID}
+	if cur.key != "" {
+		where += " AND key > ? COLLATE BINARY"
+		args = append(args, cur.key)
+	}
+	if prefix != "" {
+		where += " AND key >= ? COLLATE BINARY"
+		args = append(args, prefix)
+		if upper, ok := storage.PrefixUpperBound(prefix); ok {
+			where += " AND key < ? COLLATE BINARY"
+			args = append(args, upper)
+		}
+	}
+	args = append(args, remaining)
+
+	query := fmt.Sprintf(`
+		SELECT `+objectSelectColumns+`
+		FROM objects
+		WHERE %s
+		ORDER BY key COLLATE BINARY ASC, created_at DESC, id DESC
+		LIMIT ?
+	`, where)
+	nextRows, err := db.Select[objectRow](ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, nextRows...), nil
 }
 
 const multipartUploadSelectColumns = `id, upload_id, bucket_id, key, content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http, user_metadata, tags_json, staged_bytes, expires_at, created_at, updated_at`

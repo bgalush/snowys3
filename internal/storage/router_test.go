@@ -15,9 +15,14 @@ import (
 	"strings"
 	"testing"
 
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/console"
+	"go.laravel.com/crypt"
 	"go.laravel.com/db"
+	"go.laravel.com/db/sqlite"
 
-	"github.com/bgalush/snowys3/bootstrap"
+	"github.com/bgalush/snowys3/database/migrations"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/cas"
@@ -45,15 +50,27 @@ func newRouterHarness(t *testing.T) *testHarness {
 		t.Fatalf("dirs.Ensure: %v", err)
 	}
 
-	app, err := bootstrap.New(bootstrap.Config{DataDir: base, Dev: true})
+	lcfg := config.Default()
+	lcfg.App.Env = config.Local
+	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
+	lcfg.App.BasePath = dirs.DataDir
+	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
+	lcfg.Cache.Store = "memory"
+
+	app, err := laravel.New(laravel.Options{
+		Env:        config.NewEnv(nil),
+		Config:     lcfg,
+		Drivers:    []db.Driver{sqlite.Driver},
+		Migrations: migrations.All,
+	})
 	if err != nil {
-		t.Fatalf("bootstrap.New: %v", err)
+		t.Fatalf("laravel.New: %v", err)
 	}
 	t.Cleanup(func() { _ = app.Close() })
 
 	ctx := app.Context(context.Background())
-	if err := bootstrap.Migrate(ctx, app); err != nil {
-		t.Fatalf("bootstrap.Migrate: %v", err)
+	if err := app.Call(ctx, console.New(nil, io.Discard, io.Discard), "migrate", "--force"); err != nil {
+		t.Fatalf("migrate: %v", err)
 	}
 
 	gate := sqlitex.NewWriterGate()
@@ -188,7 +205,7 @@ func TestStoreBucketLifecycleAndValidation(t *testing.T) {
 			t.Fatalf("DeleteBucket(%s non-empty) err = %v, want ErrBucketNotEmpty", bk.name, err)
 		}
 
-		if err := h.store.DeleteObject(h.ctx, storage.DeleteObjectInput{
+		if _, err := h.store.DeleteObject(h.ctx, storage.DeleteObjectInput{
 			Bucket: bk.name,
 			Key:    "item.txt",
 		}); err != nil {
@@ -310,15 +327,15 @@ func TestStoreCrossKindCopyObject(t *testing.T) {
 		}
 	}
 
-	// SourceVersionID != "" (and != "null") rejected with ErrInvalidArgument.
+	// Nonexistent SourceVersionID returns ErrNoSuchVersion.
 	if _, err := h.store.CopyObject(h.ctx, storage.CopyObjectInput{
 		SourceBucket:    "src-cas",
 		SourceKey:       "from-cas.bin",
 		SourceVersionID: "v1",
 		DestBucket:      "src-ft",
 		DestKey:         "ver.bin",
-	}); !errors.Is(err, storage.ErrInvalidArgument) {
-		t.Fatalf("CopyObject(SourceVersionID=v1) err = %v, want ErrInvalidArgument", err)
+	}); !errors.Is(err, storage.ErrNoSuchVersion) {
+		t.Fatalf("CopyObject(SourceVersionID=v1) err = %v, want ErrNoSuchVersion", err)
 	}
 
 	// Destination QuotaManager enforcement (max_bytes and max_objects).
@@ -681,7 +698,7 @@ func TestStoreIntraKindCopies(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CopyObject(mem->mem): %v", err)
 	}
-	if err := h.store.DeleteObject(h.ctx, storage.DeleteObjectInput{Bucket: "mem-a", Key: "orig.txt"}); err != nil {
+	if _, err := h.store.DeleteObject(h.ctx, storage.DeleteObjectInput{Bucket: "mem-a", Key: "orig.txt"}); err != nil {
 		t.Fatalf("DeleteObject(mem-a): %v", err)
 	}
 	memOut, err := h.store.GetObject(h.ctx, storage.GetObjectInput{Bucket: "mem-b", Key: "copy.txt"})
@@ -710,7 +727,7 @@ func TestStoreIntraKindCopies(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CopyObject(ft->ft): %v", err)
 	}
-	if err := h.store.DeleteObject(h.ctx, storage.DeleteObjectInput{Bucket: "ft-a", Key: "dir/orig.txt"}); err != nil {
+	if _, err := h.store.DeleteObject(h.ctx, storage.DeleteObjectInput{Bucket: "ft-a", Key: "dir/orig.txt"}); err != nil {
 		t.Fatalf("DeleteObject(ft-a): %v", err)
 	}
 	ftOut, err := h.store.GetObject(h.ctx, storage.GetObjectInput{Bucket: "ft-b", Key: "other/copy.txt"})

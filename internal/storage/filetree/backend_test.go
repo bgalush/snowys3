@@ -254,7 +254,7 @@ func TestBucketLifecycleAndStagingExclusion(t *testing.T) {
 		t.Fatalf("DeleteBucket non-empty err = %v, want ErrBucketNotEmpty", err)
 	}
 
-	if err := h.fb.DeleteObject(h.ctx, storage.DeleteObjectInput{Bucket: "photos", Key: "2026/trip.txt"}); err != nil {
+	if _, err := h.fb.DeleteObject(h.ctx, storage.DeleteObjectInput{Bucket: "photos", Key: "2026/trip.txt"}); err != nil {
 		t.Fatalf("DeleteObject: %v", err)
 	}
 
@@ -379,7 +379,7 @@ func TestFileVsDirectoryConflicts(t *testing.T) {
 	if _, err := putBytes(t, h.fb, h.ctx, "conf", "dir", []byte("overwrite-dir"), storage.Preconditions{}); !errors.Is(err, storage.ErrConflict) {
 		t.Fatalf("PutObject(dir) err = %v, want ErrConflict", err)
 	}
-	if err := h.fb.DeleteObject(h.ctx, storage.DeleteObjectInput{Bucket: "conf", Key: "dir"}); !errors.Is(err, storage.ErrConflict) {
+	if _, err := h.fb.DeleteObject(h.ctx, storage.DeleteObjectInput{Bucket: "conf", Key: "dir"}); !errors.Is(err, storage.ErrConflict) {
 		t.Fatalf("DeleteObject(dir) err = %v, want ErrConflict", err)
 	}
 
@@ -513,7 +513,7 @@ func TestConcurrentPerKeyLockingAndPreconditions(t *testing.T) {
 						DestKey:   fmt.Sprintf("dir/moved-%d", step%2),
 					})
 				} else {
-					_ = h.fb.DeleteObject(h.ctx, storage.DeleteObjectInput{Bucket: "race", Key: key})
+					_, _ = h.fb.DeleteObject(h.ctx, storage.DeleteObjectInput{Bucket: "race", Key: key})
 				}
 			}
 		})
@@ -827,12 +827,12 @@ func TestCopyObjectUploadPartCopyAndListing(t *testing.T) {
 		t.Fatalf("page3 = %+v, err=%v", p3, err)
 	}
 
-	// CopyObject into dstb (accepting SourceVersionID="null", rejecting non-"null") + Range GET + 0-byte Range GET 416.
+	// CopyObject into dstb (accepting SourceVersionID="null", returning ErrNoSuchVersion on non-"null") + Range GET + 0-byte Range GET 416.
 	if _, err := h.fb.CopyObject(h.ctx, storage.CopyObjectInput{
 		SourceBucket: "srcb", SourceKey: "a/1.txt", SourceVersionID: "v1",
 		DestBucket: "dstb", DestKey: "copied.txt",
-	}); !errors.Is(err, storage.ErrInvalidArgument) {
-		t.Fatalf("CopyObject(SourceVersionID=v1) err = %v, want ErrInvalidArgument", err)
+	}); !errors.Is(err, storage.ErrNoSuchVersion) {
+		t.Fatalf("CopyObject(SourceVersionID=v1) err = %v, want ErrNoSuchVersion", err)
 	}
 	if _, err := h.fb.CopyObject(h.ctx, storage.CopyObjectInput{
 		SourceBucket: "srcb", SourceKey: "a/1.txt", SourceVersionID: "null",
@@ -881,8 +881,8 @@ func TestCopyObjectUploadPartCopyAndListing(t *testing.T) {
 		SourceBucket: "srcb", SourceKey: "a/1.txt", SourceVersionID: "v1",
 		DestBucket: "dstb", DestKey: "copied.txt",
 		UploadID: up.UploadID, PartNumber: 1,
-	}); !errors.Is(err, storage.ErrInvalidArgument) {
-		t.Fatalf("UploadPartCopy(SourceVersionID=v1) err = %v, want ErrInvalidArgument", err)
+	}); !errors.Is(err, storage.ErrNoSuchVersion) {
+		t.Fatalf("UploadPartCopy(SourceVersionID=v1) err = %v, want ErrNoSuchVersion", err)
 	}
 	if _, err := h.fb.UploadPartCopy(h.ctx, storage.UploadPartCopyInput{
 		SourceBucket: "srcb", SourceKey: "a/1.txt",

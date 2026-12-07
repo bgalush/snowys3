@@ -265,7 +265,7 @@ func (sm *memStateMachine) GetObjectRange(t *rapid.T) {
 func (sm *memStateMachine) DeleteObject(t *rapid.T) {
 	bktName := sm.drawExistingBucket(t)
 	key := rapid.SampledFrom(sampleKeys).Draw(t, "key")
-	if err := sm.backend.DeleteObject(sm.ctx, storage.DeleteObjectInput{
+	if _, err := sm.backend.DeleteObject(sm.ctx, storage.DeleteObjectInput{
 		Bucket: bktName,
 		Key:    key,
 	}); err != nil {
@@ -666,10 +666,11 @@ func (sm *memStateMachine) Check(t *rapid.T) {
 			t.Fatalf("bucket %q objects len = %d, want %d", bktName, len(mbActual.objects), len(mbModel.objects))
 		}
 		for key, mObj := range mbModel.objects {
-			mo, exists := mbActual.objects[key]
-			if !exists {
+			versions, exists := mbActual.objects[key]
+			if !exists || len(versions) == 0 {
 				t.Fatalf("bucket %q missing object %q", bktName, key)
 			}
+			mo := versions[0]
 			var buf bytes.Buffer
 			for _, seg := range mo.segments {
 				totalSegCount++

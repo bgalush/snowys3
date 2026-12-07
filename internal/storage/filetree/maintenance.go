@@ -401,6 +401,7 @@ func (fb *FiletreeBackend) ListObjectsForScrub(
 		JOIN buckets b ON b.id = o.bucket_id
 		WHERE b.storage_type = ?
 		  AND o.is_latest = 1
+		  AND o.is_delete_marker = 0
 		  AND o.sha256 IS NOT NULL
 		  AND o.file_mtime_ns IS NOT NULL
 		  AND (o.last_verified_at IS NULL OR o.last_verified_at <= ?)

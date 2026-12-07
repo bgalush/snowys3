@@ -50,7 +50,7 @@ type memBucket struct {
 	bucket   storage.Bucket
 	deleting bool
 	tags     map[string]string
-	objects  map[string]*memObject
+	objects  map[string][]*memObject // ordered newest-first; index 0 is always IsLatest=true
 	uploads  map[string]*memUpload
 }
 
@@ -227,7 +227,7 @@ func (b *Backend) CreateBucket(ctx context.Context, in storage.CreateBucketInput
 	b.buckets[in.Name] = &memBucket{
 		bucket:  bkt,
 		tags:    map[string]string{},
-		objects: make(map[string]*memObject),
+		objects: make(map[string][]*memObject),
 		uploads: make(map[string]*memUpload),
 	}
 	return cloneBucket(bkt), nil
@@ -273,7 +273,7 @@ func (b *Backend) GetBucket(ctx context.Context, name string) (storage.Bucket, e
 		mb := &memBucket{
 			bucket:  hydrated,
 			tags:    tags,
-			objects: make(map[string]*memObject),
+			objects: make(map[string][]*memObject),
 			uploads: make(map[string]*memUpload),
 		}
 		b.buckets[name] = mb
@@ -474,6 +474,53 @@ func (b *Backend) DeleteBucket(ctx context.Context, name string) error {
 	return nil
 }
 
+// SetBucketVersioning transitions a `memory` bucket's versioning status to "enabled" or "suspended",
+// persisting the updated status to SQLite when attached.
+func (b *Backend) SetBucketVersioning(ctx context.Context, bucket string, status string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := storage.ValidateVersioningStatus(status); err != nil {
+		return err
+	}
+	if _, err := b.ensureBucket(ctx, bucket); err != nil {
+		return err
+	}
+
+	now := nowUTC(ctx)
+	if b.gate != nil {
+		if err := b.gate.Write(ctx, func(txCtx context.Context) error {
+			n, err := db.Table("buckets").
+				WhereEq("name", bucket).
+				WhereEq("storage_type", string(storage.StorageMemory)).
+				Update(txCtx, db.Values{
+					"versioning_status": status,
+					"updated_at":        now,
+				})
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return storage.ErrNoSuchBucket
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return storage.ErrNoSuchBucket
+	}
+	mb.bucket.VersioningStatus = status
+	mb.bucket.UpdatedAt = now
+	return nil
+}
+
 // PutObject streams and commits an immutable object into RAM under QuotaManager reservations.
 func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (storage.Object, error) {
 	if err := ctx.Err(); err != nil {
@@ -511,14 +558,8 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 		return storage.Object{}, storage.ErrNoSuchBucket
 	}
 	bucketID := mb.bucket.ID
-	existingObj, objExists := mb.objects[in.Key]
-	var existingMeta *storage.Object
-	var existingBytes int64
-	if objExists {
-		cp := existingObj.obj
-		existingMeta = &cp
-		existingBytes = existingObj.obj.Size
-	}
+	existingMeta := liveLatestMemMetaLocked(mb, in.Key)
+	existingBytes, isNewObj := preflightMemWriteQuotaLocked(mb, in.Key)
 	precondErr := storage.EvaluatePreconditions(existingMeta, in.Preconditions, true)
 	b.mu.Unlock()
 
@@ -531,7 +572,7 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 		StorageType:   storage.StorageMemory,
 		ContentLength: in.ContentLength,
 		ExistingBytes: existingBytes,
-		IsNewObject:   !objExists,
+		IsNewObject:   isNewObj,
 	}, b.snapshotFn(in.Bucket))
 	if err != nil {
 		return storage.Object{}, err
@@ -573,44 +614,34 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 			return storage.ErrNoSuchBucket
 		}
 
-		cur, curExists := bkt.objects[in.Key]
-		var curMeta *storage.Object
-		if curExists {
-			curMeta = &cur.obj
-		}
-		if err := storage.EvaluatePreconditions(curMeta, in.Preconditions, true); err != nil {
+		if err := storage.EvaluatePreconditions(liveLatestMemMetaLocked(bkt, in.Key), in.Preconditions, true); err != nil {
 			return err
 		}
 
-		if !curExists && bkt.bucket.MaxObjects > 0 && bkt.bucket.ObjectCount+1 > bkt.bucket.MaxObjects {
+		plan, err := planMemWriteLocked(bkt, in.Key)
+		if err != nil {
+			return err
+		}
+		if plan.deltaObjects > 0 && bkt.bucket.MaxObjects > 0 && bkt.bucket.ObjectCount+plan.deltaObjects > bkt.bucket.MaxObjects {
 			return storage.ErrQuotaExceeded
 		}
-
-		var oldSize int64
-		if curExists {
-			oldSize = cur.obj.Size
-		}
-		if bkt.bucket.MaxBytes > 0 && bkt.bucket.LogicalBytes-oldSize+newSize > bkt.bucket.MaxBytes {
+		if bkt.bucket.MaxBytes > 0 && bkt.bucket.LogicalBytes-plan.oldSize+newSize > bkt.bucket.MaxBytes {
 			return storage.ErrQuotaExceeded
 		}
 
 		blob := b.acquireBlobLocked(shaHex, data, newSize)
-		if curExists {
-			b.releaseSegmentsLocked(cur.segments)
-		}
-
-		now := time.Now().UTC()
+		now := nowUTC(ctx)
 		b.nextObjID++
 		shaCopy := shaHex
 		createdAt := now
-		if curExists {
-			createdAt = cur.obj.CreatedAt
+		if plan.preserveCreatedAt && plan.replacedObj != nil {
+			createdAt = plan.replacedObj.obj.CreatedAt
 		}
 		obj := storage.Object{
 			ID:                 b.nextObjID,
 			BucketID:           bkt.bucket.ID,
 			Key:                in.Key,
-			VersionID:          "null",
+			VersionID:          plan.versionID,
 			IsLatest:           true,
 			Size:               newSize,
 			ETag:               etag,
@@ -626,15 +657,13 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 			CreatedAt:          createdAt,
 			UpdatedAt:          now,
 		}
-		bkt.objects[in.Key] = &memObject{
+		b.applyMemWriteLocked(bkt, in.Key, plan, &memObject{
 			obj:      obj,
 			tags:     cloneMap(tags),
 			segments: []memSegment{{blob: blob, blobOffset: 0, size: newSize}},
-		}
-		bkt.bucket.LogicalBytes = bkt.bucket.LogicalBytes - oldSize + newSize
-		if !curExists {
-			bkt.bucket.ObjectCount++
-		}
+		}, now)
+		bkt.bucket.LogicalBytes = max(bkt.bucket.LogicalBytes-plan.oldSize+newSize, 0)
+		bkt.bucket.ObjectCount = max(bkt.bucket.ObjectCount+plan.deltaObjects, 0)
 		committed = cloneObject(obj)
 		return nil
 	})
@@ -665,9 +694,9 @@ func (b *Backend) GetObject(ctx context.Context, in storage.GetObjectInput) (sto
 	if !exists || mb.deleting {
 		return storage.GetObjectOutput{}, storage.ErrNoSuchBucket
 	}
-	mo, objExists := mb.objects[in.Key]
-	if !objExists {
-		return storage.GetObjectOutput{}, storage.ErrNoSuchKey
+	mo, err := lookupMemObjectForReadLocked(mb, in.Key, in.VersionID)
+	if err != nil {
+		return storage.GetObjectOutput{}, err
 	}
 	if err := storage.EvaluatePreconditions(&mo.obj, in.Preconditions, false); err != nil {
 		return storage.GetObjectOutput{}, err
@@ -714,9 +743,9 @@ func (b *Backend) HeadObject(ctx context.Context, in storage.HeadObjectInput) (s
 	if !exists || mb.deleting {
 		return storage.Object{}, storage.ErrNoSuchBucket
 	}
-	mo, objExists := mb.objects[in.Key]
-	if !objExists {
-		return storage.Object{}, storage.ErrNoSuchKey
+	mo, err := lookupMemObjectForReadLocked(mb, in.Key, in.VersionID)
+	if err != nil {
+		return storage.Object{}, err
 	}
 	if err := storage.EvaluatePreconditions(&mo.obj, in.Preconditions, false); err != nil {
 		return storage.Object{}, err
@@ -724,17 +753,18 @@ func (b *Backend) HeadObject(ctx context.Context, in storage.HeadObjectInput) (s
 	return cloneObject(mo.obj), nil
 }
 
-// DeleteObject removes a key idempotently and releases unreferenced blobs.
-func (b *Backend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput) error {
+// DeleteObject handles unversioned permanent deletion, delete-marker insertion on enabled/suspended
+// buckets, and version-specific permanent deletion with automatic promotion of the next newest version.
+func (b *Backend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput) (storage.DeleteObjectOutput, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return storage.DeleteObjectOutput{}, err
 	}
 	if err := validateKey(in.Key); err != nil {
-		return err
+		return storage.DeleteObjectOutput{}, err
 	}
 
 	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
-		return err
+		return storage.DeleteObjectOutput{}, err
 	}
 
 	b.mu.Lock()
@@ -742,18 +772,22 @@ func (b *Backend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput
 
 	mb, exists := b.buckets[in.Bucket]
 	if !exists || mb.deleting {
-		return storage.ErrNoSuchBucket
-	}
-	mo, objExists := mb.objects[in.Key]
-	if !objExists {
-		return nil
+		return storage.DeleteObjectOutput{}, storage.ErrNoSuchBucket
 	}
 
-	b.releaseSegmentsLocked(mo.segments)
-	delete(mb.objects, in.Key)
-	mb.bucket.LogicalBytes -= mo.obj.Size
-	mb.bucket.ObjectCount--
-	return nil
+	now := nowUTC(ctx)
+	if in.VersionID != "" {
+		return b.deleteMemObjectByVersionLocked(mb, in.Key, in.VersionID), nil
+	}
+
+	switch mb.bucket.VersioningStatus {
+	case storage.VersioningEnabled:
+		return b.insertMemEnabledDeleteMarkerLocked(mb, in.Key, now)
+	case storage.VersioningSuspended:
+		return b.insertMemSuspendedDeleteMarkerLocked(mb, in.Key, now), nil
+	default:
+		return b.deleteMemUnversionedObjectLocked(mb, in.Key), nil
+	}
 }
 
 // ListObjectsV2 lists objects in strict UTF-8 byte order with delimiter grouping and pagination.
@@ -839,7 +873,7 @@ func (b *Backend) ListObjectsV2(ctx context.Context, in storage.ListObjectsInput
 		}
 
 		activeCPLastKey = ""
-		out.Contents = append(out.Contents, cloneObject(mb.objects[k].obj))
+		out.Contents = append(out.Contents, cloneObject(mb.objects[k][0].obj))
 		out.KeyCount++
 		lastEmittedKey = k
 	}
@@ -847,12 +881,184 @@ func (b *Backend) ListObjectsV2(ctx context.Context, in storage.ListObjectsInput
 	return out, nil
 }
 
-func collectSortedKeysAfter(objs map[string]*memObject, prefix, marker string) []string {
+// ListObjectVersions lists object versions and delete markers ordered by key ASC
+// and newest-first within each key, with delimiter grouping and cursor pagination.
+func (b *Backend) ListObjectVersions(ctx context.Context, in storage.ListObjectVersionsInput) (storage.ListObjectVersionsOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return storage.ListObjectVersionsOutput{}, err
+	}
+	if in.VersionIDMarker != "" && in.KeyMarker == "" {
+		return storage.ListObjectVersionsOutput{}, fmt.Errorf("%w: version-id-marker requires key-marker", storage.ErrInvalidArgument)
+	}
+
+	maxKeys := 1000
+	if in.MaxKeys != nil {
+		if *in.MaxKeys < 0 {
+			return storage.ListObjectVersionsOutput{}, fmt.Errorf("%w: max-keys cannot be negative", storage.ErrInvalidArgument)
+		}
+		maxKeys = min(*in.MaxKeys, 1000)
+	}
+
+	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
+		return storage.ListObjectVersionsOutput{}, err
+	}
+
+	out := storage.ListObjectVersionsOutput{
+		Name:            in.Bucket,
+		Prefix:          in.Prefix,
+		Delimiter:       in.Delimiter,
+		KeyMarker:       in.KeyMarker,
+		VersionIDMarker: in.VersionIDMarker,
+		MaxKeys:         maxKeys,
+	}
+	if maxKeys == 0 {
+		return out, nil
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[in.Bucket]
+	if !exists || mb.deleting {
+		return storage.ListObjectVersionsOutput{}, storage.ErrNoSuchBucket
+	}
+
+	keys := collectSortedVersionKeys(mb.objects, in.Prefix, in.KeyMarker, in.VersionIDMarker)
+	acc := &memVersionListAcc{
+		in:      in,
+		maxKeys: maxKeys,
+		out:     &out,
+	}
+
+	for _, k := range keys {
+		versions := mb.objects[k]
+		startIdx := versionStartIndex(k, versions, in.KeyMarker, in.VersionIDMarker)
+		if startIdx < 0 {
+			continue
+		}
+		for _, v := range versions[startIdx:] {
+			if acc.add(k, v) {
+				return out, nil
+			}
+		}
+	}
+
+	return out, nil
+}
+
+type memVersionListAcc struct {
+	in            storage.ListObjectVersionsInput
+	maxKeys       int
+	out           *storage.ListObjectVersionsOutput
+	slotCount     int
+	activeCP      string
+	lastKey       string
+	lastVersionID string
+	lastWasPrefix bool
+}
+
+func (a *memVersionListAcc) truncate() bool {
+	a.out.IsTruncated = true
+	a.out.NextKeyMarker = a.lastKey
+	if !a.lastWasPrefix {
+		a.out.NextVersionIDMarker = a.lastVersionID
+	}
+	return true
+}
+
+func (a *memVersionListAcc) add(key string, v *memObject) bool {
+	if a.in.Delimiter != "" {
+		if cp, matched := matchCommonPrefix(key, a.in.Prefix, a.in.Delimiter); matched {
+			if (a.in.KeyMarker != "" && cp <= a.in.KeyMarker) || cp == a.activeCP {
+				a.lastKey = key
+				a.lastVersionID = v.obj.VersionID
+				if cp == a.activeCP {
+					a.lastWasPrefix = true
+				}
+				return false
+			}
+			if a.slotCount >= a.maxKeys {
+				return a.truncate()
+			}
+			a.activeCP = cp
+			a.out.CommonPrefixes = append(a.out.CommonPrefixes, storage.CommonPrefix{Prefix: cp})
+			a.slotCount++
+			a.lastKey = key
+			a.lastVersionID = v.obj.VersionID
+			a.lastWasPrefix = true
+			return false
+		}
+	}
+
+	a.activeCP = ""
+	if a.slotCount >= a.maxKeys {
+		return a.truncate()
+	}
+	if v.obj.IsDeleteMarker {
+		a.out.DeleteMarkers = append(a.out.DeleteMarkers, storage.DeleteMarkerEntry{
+			Key:          v.obj.Key,
+			VersionID:    v.obj.VersionID,
+			IsLatest:     v.obj.IsLatest,
+			LastModified: v.obj.UpdatedAt,
+		})
+	} else {
+		a.out.Versions = append(a.out.Versions, storage.ObjectVersion{
+			Key:          v.obj.Key,
+			VersionID:    v.obj.VersionID,
+			IsLatest:     v.obj.IsLatest,
+			Size:         v.obj.Size,
+			ETag:         v.obj.ETag,
+			LastModified: v.obj.UpdatedAt,
+		})
+	}
+	a.slotCount++
+	a.lastKey = key
+	a.lastVersionID = v.obj.VersionID
+	a.lastWasPrefix = false
+	return false
+}
+
+func versionStartIndex(key string, versions []*memObject, keyMarker, versionIDMarker string) int {
+	if keyMarker == "" || key != keyMarker || versionIDMarker == "" {
+		return 0
+	}
+	idx := findMemVersionIdxLocked(versions, versionIDMarker)
+	if idx < 0 {
+		return -1
+	}
+	return idx + 1
+}
+
+func collectSortedKeysAfter(objs map[string][]*memObject, prefix, marker string) []string {
 	keys := make([]string, 0, len(objs))
-	for k := range objs {
+	for k, versions := range objs {
+		if len(versions) == 0 || versions[0].obj.IsDeleteMarker {
+			continue
+		}
 		if strings.HasPrefix(k, prefix) && k > marker {
 			keys = append(keys, k)
 		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func collectSortedVersionKeys(objs map[string][]*memObject, prefix, keyMarker, versionIDMarker string) []string {
+	keys := make([]string, 0, len(objs))
+	for k, versions := range objs {
+		if len(versions) == 0 || !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		if keyMarker != "" {
+			if versionIDMarker == "" {
+				if k <= keyMarker {
+					continue
+				}
+			} else if k < keyMarker {
+				continue
+			}
+		}
+		keys = append(keys, k)
 	}
 	slices.Sort(keys)
 	return keys
@@ -878,9 +1084,6 @@ func firstNonEmpty(a, b string) string {
 func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (storage.Object, error) {
 	if err := ctx.Err(); err != nil {
 		return storage.Object{}, err
-	}
-	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
-		return storage.Object{}, fmt.Errorf("%w: versioning is not supported", storage.ErrInvalidArgument)
 	}
 	replaceTags, err := storage.ParseTaggingDirective(in.TaggingDirective)
 	if err != nil {
@@ -934,32 +1137,26 @@ func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (s
 			return storage.ErrNoSuchBucket
 		}
 
-		srcObj, srcExists := srcBucket.objects[in.SourceKey]
-		if !srcExists {
-			return storage.ErrNoSuchKey
+		srcObj, err := lookupMemObjectForReadLocked(srcBucket, in.SourceKey, in.SourceVersionID)
+		if err != nil {
+			return err
 		}
 		if err := storage.EvaluatePreconditions(&srcObj.obj, in.SourcePreconditions, true); err != nil {
 			return err
 		}
 
-		dstObj, dstExists := dstBucket.objects[in.DestKey]
-		var dstMeta *storage.Object
-		if dstExists {
-			dstMeta = &dstObj.obj
-		}
-		if err := storage.EvaluatePreconditions(dstMeta, in.DestPreconditions, true); err != nil {
+		if err := storage.EvaluatePreconditions(liveLatestMemMetaLocked(dstBucket, in.DestKey), in.DestPreconditions, true); err != nil {
 			return err
 		}
 
-		if !dstExists && dstBucket.bucket.MaxObjects > 0 && dstBucket.bucket.ObjectCount+1 > dstBucket.bucket.MaxObjects {
+		plan, err := planMemWriteLocked(dstBucket, in.DestKey)
+		if err != nil {
+			return err
+		}
+		if plan.deltaObjects > 0 && dstBucket.bucket.MaxObjects > 0 && dstBucket.bucket.ObjectCount+plan.deltaObjects > dstBucket.bucket.MaxObjects {
 			return storage.ErrQuotaExceeded
 		}
-
-		var oldDstSize int64
-		if dstExists {
-			oldDstSize = dstObj.obj.Size
-		}
-		if dstBucket.bucket.MaxBytes > 0 && dstBucket.bucket.LogicalBytes-oldDstSize+srcObj.obj.Size > dstBucket.bucket.MaxBytes {
+		if dstBucket.bucket.MaxBytes > 0 && dstBucket.bucket.LogicalBytes-plan.oldSize+srcObj.obj.Size > dstBucket.bucket.MaxBytes {
 			return storage.ErrQuotaExceeded
 		}
 
@@ -967,11 +1164,8 @@ func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (s
 		for _, seg := range newSegs {
 			seg.blob.refCount++
 		}
-		if dstExists {
-			b.releaseSegmentsLocked(dstObj.segments)
-		}
 
-		now := time.Now().UTC()
+		now := nowUTC(ctx)
 		b.nextObjID++
 		ct := srcObj.obj.ContentType
 		cc := srcObj.obj.CacheControl
@@ -998,7 +1192,7 @@ func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (s
 			ID:                 b.nextObjID,
 			BucketID:           dstBucket.bucket.ID,
 			Key:                in.DestKey,
-			VersionID:          "null",
+			VersionID:          plan.versionID,
 			IsLatest:           true,
 			Size:               srcObj.obj.Size,
 			ETag:               srcObj.obj.ETag,
@@ -1014,16 +1208,17 @@ func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (s
 			CreatedAt:          now,
 			UpdatedAt:          now,
 		}
-		dstBucket.objects[in.DestKey] = &memObject{
+		b.applyMemWriteLocked(dstBucket, in.DestKey, plan, &memObject{
 			obj:      newObj,
 			tags:     newTags,
 			segments: newSegs,
-		}
-		dstBucket.bucket.LogicalBytes = dstBucket.bucket.LogicalBytes - oldDstSize + srcObj.obj.Size
-		if !dstExists {
-			dstBucket.bucket.ObjectCount++
-		}
+		}, now)
+		dstBucket.bucket.LogicalBytes = max(dstBucket.bucket.LogicalBytes-plan.oldSize+srcObj.obj.Size, 0)
+		dstBucket.bucket.ObjectCount = max(dstBucket.bucket.ObjectCount+plan.deltaObjects, 0)
 		committed = cloneObject(newObj)
+		if srcBucket.bucket.VersioningStatus != storage.VersioningUnversioned {
+			committed.CopySourceVersionID = srcObj.obj.VersionID
+		}
 		return nil
 	})
 	if err != nil {
@@ -1067,18 +1262,24 @@ func (b *Backend) RenameObject(ctx context.Context, in storage.RenameObjectInput
 		if !exists || mb.deleting {
 			return storage.ErrNoSuchBucket
 		}
+		if mb.bucket.VersioningStatus != storage.VersioningUnversioned {
+			return storage.NewS3Error(storage.ErrInvalidBucketState, "renameObject is not supported on versioned or suspended buckets")
+		}
 
-		srcObj, srcExists := mb.objects[in.SourceKey]
-		if !srcExists {
+		srcVersions := mb.objects[in.SourceKey]
+		if len(srcVersions) == 0 || srcVersions[0].obj.IsDeleteMarker {
 			return storage.ErrNoSuchKey
 		}
+		srcObj := srcVersions[0]
 		if err := storage.EvaluatePreconditions(&srcObj.obj, in.SourcePreconditions, true); err != nil {
 			return err
 		}
 
-		dstObj, dstExists := mb.objects[in.DestKey]
+		dstVersions := mb.objects[in.DestKey]
+		var dstObj *memObject
 		var dstMeta *storage.Object
-		if dstExists {
+		if len(dstVersions) > 0 && !dstVersions[0].obj.IsDeleteMarker {
+			dstObj = dstVersions[0]
 			dstMeta = &dstObj.obj
 		}
 		if err := storage.EvaluatePreconditions(dstMeta, in.DestPreconditions, true); err != nil {
@@ -1090,7 +1291,7 @@ func (b *Backend) RenameObject(ctx context.Context, in storage.RenameObjectInput
 			return nil
 		}
 
-		if dstExists {
+		if dstObj != nil {
 			b.releaseSegmentsLocked(dstObj.segments)
 			mb.bucket.LogicalBytes -= dstObj.obj.Size
 			mb.bucket.ObjectCount--
@@ -1098,8 +1299,8 @@ func (b *Backend) RenameObject(ctx context.Context, in storage.RenameObjectInput
 
 		delete(mb.objects, in.SourceKey)
 		srcObj.obj.Key = in.DestKey
-		srcObj.obj.UpdatedAt = time.Now().UTC()
-		mb.objects[in.DestKey] = srcObj
+		srcObj.obj.UpdatedAt = nowUTC(ctx)
+		mb.objects[in.DestKey] = []*memObject{srcObj}
 		result = cloneObject(srcObj.obj)
 		return nil
 	})
@@ -1310,9 +1511,6 @@ func (b *Backend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyI
 	if err := ctx.Err(); err != nil {
 		return storage.MultipartPart{}, err
 	}
-	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
-		return storage.MultipartPart{}, fmt.Errorf("%w: versioning is not supported", storage.ErrInvalidArgument)
-	}
 	if err := validateKey(in.SourceKey); err != nil {
 		return storage.MultipartPart{}, err
 	}
@@ -1354,9 +1552,9 @@ func (b *Backend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyI
 			return upErr
 		}
 
-		srcObj, srcExists := srcBucket.objects[in.SourceKey]
-		if !srcExists {
-			return storage.ErrNoSuchKey
+		srcObj, err := lookupMemObjectForReadLocked(srcBucket, in.SourceKey, in.SourceVersionID)
+		if err != nil {
+			return err
 		}
 		if err := storage.EvaluatePreconditions(&srcObj.obj, in.SourcePreconditions, true); err != nil {
 			return err
@@ -1419,6 +1617,9 @@ func (b *Backend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyI
 		up.upload.StagedBytes = up.upload.StagedBytes - oldPartSize + rangeLen
 		up.upload.UpdatedAt = now
 		dstBucket.bucket.LogicalBytes = dstBucket.bucket.LogicalBytes - oldPartSize + rangeLen
+		if srcBucket.bucket.VersioningStatus != storage.VersioningUnversioned {
+			part.CopySourceVersionID = srcObj.obj.VersionID
+		}
 		committed = part
 		return nil
 	})
@@ -1498,24 +1699,19 @@ func (b *Backend) CompleteMultipartUpload(ctx context.Context, in storage.Comple
 			return err
 		}
 
-		cur, curExists := mb.objects[in.Key]
-		var curMeta *storage.Object
-		if curExists {
-			curMeta = &cur.obj
-		}
-		if err := storage.EvaluatePreconditions(curMeta, in.DestinationPreconditions, true); err != nil {
+		if err := storage.EvaluatePreconditions(liveLatestMemMetaLocked(mb, in.Key), in.DestinationPreconditions, true); err != nil {
 			return err
 		}
 
-		if !curExists && mb.bucket.MaxObjects > 0 && mb.bucket.ObjectCount+1 > mb.bucket.MaxObjects {
+		plan, err := planMemWriteLocked(mb, in.Key)
+		if err != nil {
+			return err
+		}
+		if plan.deltaObjects > 0 && mb.bucket.MaxObjects > 0 && mb.bucket.ObjectCount+plan.deltaObjects > mb.bucket.MaxObjects {
 			return storage.ErrQuotaExceeded
 		}
-
-		var oldObjSize int64
-		if curExists {
-			oldObjSize = cur.obj.Size
-		}
-		if mb.bucket.MaxBytes > 0 && mb.bucket.LogicalBytes-up.upload.StagedBytes-oldObjSize+newSize > mb.bucket.MaxBytes {
+		newLogical := max(mb.bucket.LogicalBytes-up.upload.StagedBytes-plan.oldSize+newSize, 0)
+		if mb.bucket.MaxBytes > 0 && newLogical > mb.bucket.MaxBytes {
 			return storage.ErrQuotaExceeded
 		}
 
@@ -1530,23 +1726,20 @@ func (b *Backend) CompleteMultipartUpload(ctx context.Context, in storage.Comple
 		for _, mp := range up.parts {
 			b.releaseSegmentsLocked(mp.segments)
 		}
-		if curExists {
-			b.releaseSegmentsLocked(cur.segments)
-		}
 		delete(mb.uploads, in.UploadID)
 
-		now := time.Now().UTC()
+		now := nowUTC(ctx)
 		b.nextObjID++
 		createdAt := now
-		if curExists {
-			createdAt = cur.obj.CreatedAt
+		if plan.preserveCreatedAt && plan.replacedObj != nil {
+			createdAt = plan.replacedObj.obj.CreatedAt
 		}
 		upTags := cloneMap(up.upload.Tags)
 		obj := storage.Object{
 			ID:                 b.nextObjID,
 			BucketID:           mb.bucket.ID,
 			Key:                in.Key,
-			VersionID:          "null",
+			VersionID:          plan.versionID,
 			IsLatest:           true,
 			Size:               newSize,
 			ETag:               etag,
@@ -1562,15 +1755,13 @@ func (b *Backend) CompleteMultipartUpload(ctx context.Context, in storage.Comple
 			CreatedAt:          createdAt,
 			UpdatedAt:          now,
 		}
-		mb.objects[in.Key] = &memObject{
+		b.applyMemWriteLocked(mb, in.Key, plan, &memObject{
 			obj:      obj,
 			tags:     upTags,
 			segments: newSegs,
-		}
-		mb.bucket.LogicalBytes = mb.bucket.LogicalBytes - up.upload.StagedBytes - oldObjSize + newSize
-		if !curExists {
-			mb.bucket.ObjectCount++
-		}
+		}, now)
+		mb.bucket.LogicalBytes = newLogical
+		mb.bucket.ObjectCount = max(mb.bucket.ObjectCount+plan.deltaObjects, 0)
 		committed = cloneObject(obj)
 		return nil
 	})
@@ -1945,20 +2136,36 @@ func (b *Backend) DeleteObjectTagging(ctx context.Context, in storage.DeleteObje
 }
 
 func lookupObjectForTaggingLocked(mb *memBucket, key, versionID string) (*memObject, error) {
-	mo, exists := mb.objects[key]
-	if !exists {
-		if versionID != "" {
-			return nil, storage.ErrNoSuchVersion
+	versions := mb.objects[key]
+	if versionID == "" {
+		if len(versions) == 0 {
+			return nil, storage.ErrNoSuchKey
 		}
-		return nil, storage.ErrNoSuchKey
+		latest := versions[0]
+		if latest.obj.IsDeleteMarker {
+			return nil, &storage.DeleteMarkerError{
+				VersionID:        latest.obj.VersionID,
+				LastModified:     latest.obj.UpdatedAt,
+				IsLatest:         true,
+				MethodNotAllowed: true,
+			}
+		}
+		return latest, nil
 	}
-	if versionID != "" && versionID != mo.obj.VersionID {
-		return nil, storage.ErrNoSuchVersion
+	for _, v := range versions {
+		if v.obj.VersionID == versionID {
+			if v.obj.IsDeleteMarker {
+				return nil, &storage.DeleteMarkerError{
+					VersionID:        v.obj.VersionID,
+					LastModified:     v.obj.UpdatedAt,
+					IsLatest:         v.obj.IsLatest,
+					MethodNotAllowed: true,
+				}
+			}
+			return v, nil
+		}
 	}
-	if mo.obj.IsDeleteMarker {
-		return nil, storage.ErrMethodNotAllowed
-	}
-	return mo, nil
+	return nil, storage.ErrNoSuchVersion
 }
 
 // GetBucketTagging returns the tag set for a `memory` bucket, or ErrNoSuchTagSet if empty.
@@ -2108,7 +2315,7 @@ func (b *Backend) ensureBucket(ctx context.Context, name string) (*memBucket, er
 	mb := &memBucket{
 		bucket:  bucketFromRow(row),
 		tags:    tags,
-		objects: make(map[string]*memObject),
+		objects: make(map[string][]*memObject),
 		uploads: make(map[string]*memUpload),
 	}
 	b.buckets[name] = mb
@@ -2179,6 +2386,276 @@ func (b *Backend) releaseSegmentsLocked(segs []memSegment) {
 			delete(b.blobs, seg.blob.sha256)
 			b.globalMemUsed -= seg.blob.size
 		}
+	}
+}
+
+type memWritePlan struct {
+	versionID         string
+	replacedIdx       int // -1 if none
+	replacedObj       *memObject
+	preserveCreatedAt bool
+	oldSize           int64
+	deltaObjects      int64
+}
+
+func liveLatestMemMetaLocked(mb *memBucket, key string) *storage.Object {
+	versions := mb.objects[key]
+	if len(versions) == 0 || versions[0].obj.IsDeleteMarker {
+		return nil
+	}
+	cp := versions[0].obj
+	return &cp
+}
+
+func findMemVersionIdxLocked(versions []*memObject, versionID string) int {
+	for idx, v := range versions {
+		if v.obj.VersionID == versionID {
+			return idx
+		}
+	}
+	return -1
+}
+
+func preflightMemWriteQuotaLocked(mb *memBucket, key string) (existingBytes int64, isNewObject bool) {
+	versions := mb.objects[key]
+	switch mb.bucket.VersioningStatus {
+	case storage.VersioningEnabled:
+		return 0, true
+	case storage.VersioningSuspended:
+		if idx := findMemVersionIdxLocked(versions, storage.NullVersionID); idx >= 0 {
+			return versions[idx].obj.Size, false
+		}
+		return 0, true
+	default:
+		if len(versions) > 0 {
+			return versions[0].obj.Size, false
+		}
+		return 0, true
+	}
+}
+
+func planMemWriteLocked(mb *memBucket, key string) (memWritePlan, error) {
+	versions := mb.objects[key]
+	switch mb.bucket.VersioningStatus {
+	case storage.VersioningEnabled:
+		vid, err := storage.GenerateVersionID()
+		if err != nil {
+			return memWritePlan{}, err
+		}
+		return memWritePlan{
+			versionID:    vid,
+			replacedIdx:  -1,
+			deltaObjects: 1,
+		}, nil
+	case storage.VersioningSuspended:
+		if idx := findMemVersionIdxLocked(versions, storage.NullVersionID); idx >= 0 {
+			return memWritePlan{
+				versionID:    storage.NullVersionID,
+				replacedIdx:  idx,
+				replacedObj:  versions[idx],
+				oldSize:      versions[idx].obj.Size,
+				deltaObjects: 0,
+			}, nil
+		}
+		return memWritePlan{
+			versionID:    storage.NullVersionID,
+			replacedIdx:  -1,
+			deltaObjects: 1,
+		}, nil
+	default:
+		if len(versions) > 0 {
+			return memWritePlan{
+				versionID:         storage.NullVersionID,
+				replacedIdx:       0,
+				replacedObj:       versions[0],
+				preserveCreatedAt: true,
+				oldSize:           versions[0].obj.Size,
+				deltaObjects:      0,
+			}, nil
+		}
+		return memWritePlan{
+			versionID:    storage.NullVersionID,
+			replacedIdx:  -1,
+			deltaObjects: 1,
+		}, nil
+	}
+}
+
+func (b *Backend) applyMemWriteLocked(mb *memBucket, key string, plan memWritePlan, newEntry *memObject, now time.Time) {
+	versions := mb.objects[key]
+	if plan.replacedIdx >= 0 && plan.replacedIdx < len(versions) {
+		b.releaseSegmentsLocked(versions[plan.replacedIdx].segments)
+		versions = slices.Delete(versions, plan.replacedIdx, plan.replacedIdx+1)
+	}
+	if len(versions) > 0 && versions[0].obj.IsLatest {
+		versions[0].obj.IsLatest = false
+		ts := now
+		versions[0].obj.NoncurrentSince = &ts
+	}
+	updated := make([]*memObject, 0, len(versions)+1)
+	updated = append(updated, newEntry)
+	updated = append(updated, versions...)
+	mb.objects[key] = updated
+}
+
+func lookupMemObjectForReadLocked(mb *memBucket, key, versionID string) (*memObject, error) {
+	versions := mb.objects[key]
+	if versionID == "" {
+		if len(versions) == 0 {
+			return nil, storage.ErrNoSuchKey
+		}
+		latest := versions[0]
+		if latest.obj.IsDeleteMarker {
+			return nil, &storage.DeleteMarkerError{
+				VersionID:        latest.obj.VersionID,
+				LastModified:     latest.obj.UpdatedAt,
+				IsLatest:         true,
+				MethodNotAllowed: false,
+			}
+		}
+		return latest, nil
+	}
+	idx := findMemVersionIdxLocked(versions, versionID)
+	if idx < 0 {
+		return nil, storage.ErrNoSuchVersion
+	}
+	target := versions[idx]
+	if target.obj.IsDeleteMarker {
+		return nil, &storage.DeleteMarkerError{
+			VersionID:        target.obj.VersionID,
+			LastModified:     target.obj.UpdatedAt,
+			IsLatest:         target.obj.IsLatest,
+			MethodNotAllowed: true,
+		}
+	}
+	return target, nil
+}
+
+func (b *Backend) deleteMemUnversionedObjectLocked(mb *memBucket, key string) storage.DeleteObjectOutput {
+	versions := mb.objects[key]
+	if len(versions) == 0 {
+		return storage.DeleteObjectOutput{}
+	}
+	target := versions[0]
+	b.releaseSegmentsLocked(target.segments)
+	delete(mb.objects, key)
+	mb.bucket.LogicalBytes = max(mb.bucket.LogicalBytes-target.obj.Size, 0)
+	mb.bucket.ObjectCount = max(mb.bucket.ObjectCount-1, 0)
+	return storage.DeleteObjectOutput{Deleted: true}
+}
+
+func (b *Backend) insertMemEnabledDeleteMarkerLocked(mb *memBucket, key string, now time.Time) (storage.DeleteObjectOutput, error) {
+	markerID, err := storage.GenerateVersionID()
+	if err != nil {
+		return storage.DeleteObjectOutput{}, err
+	}
+	versions := mb.objects[key]
+	if len(versions) > 0 && versions[0].obj.IsLatest {
+		versions[0].obj.IsLatest = false
+		ts := now
+		versions[0].obj.NoncurrentSince = &ts
+	}
+	b.nextObjID++
+	marker := &memObject{
+		obj: storage.Object{
+			ID:             b.nextObjID,
+			BucketID:       mb.bucket.ID,
+			Key:            key,
+			VersionID:      markerID,
+			IsLatest:       true,
+			IsDeleteMarker: true,
+			Size:           0,
+			ContentType:    storage.DefaultContentType,
+			UserMetadata:   map[string]string{},
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		},
+		tags: map[string]string{},
+	}
+	updated := make([]*memObject, 0, len(versions)+1)
+	updated = append(updated, marker)
+	updated = append(updated, versions...)
+	mb.objects[key] = updated
+	mb.bucket.ObjectCount++
+	return storage.DeleteObjectOutput{
+		VersionID:    markerID,
+		DeleteMarker: true,
+		Deleted:      true,
+	}, nil
+}
+
+func (b *Backend) insertMemSuspendedDeleteMarkerLocked(mb *memBucket, key string, now time.Time) storage.DeleteObjectOutput {
+	versions := mb.objects[key]
+	var (
+		replacedBytes int64
+		deltaObjects  int64 = 1
+	)
+	if idx := findMemVersionIdxLocked(versions, storage.NullVersionID); idx >= 0 {
+		old := versions[idx]
+		b.releaseSegmentsLocked(old.segments)
+		replacedBytes = old.obj.Size
+		deltaObjects = 0
+		versions = slices.Delete(versions, idx, idx+1)
+	}
+	if len(versions) > 0 && versions[0].obj.IsLatest {
+		versions[0].obj.IsLatest = false
+		ts := now
+		versions[0].obj.NoncurrentSince = &ts
+	}
+	b.nextObjID++
+	marker := &memObject{
+		obj: storage.Object{
+			ID:             b.nextObjID,
+			BucketID:       mb.bucket.ID,
+			Key:            key,
+			VersionID:      storage.NullVersionID,
+			IsLatest:       true,
+			IsDeleteMarker: true,
+			Size:           0,
+			ContentType:    storage.DefaultContentType,
+			UserMetadata:   map[string]string{},
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		},
+		tags: map[string]string{},
+	}
+	updated := make([]*memObject, 0, len(versions)+1)
+	updated = append(updated, marker)
+	updated = append(updated, versions...)
+	mb.objects[key] = updated
+	mb.bucket.LogicalBytes = max(mb.bucket.LogicalBytes-replacedBytes, 0)
+	mb.bucket.ObjectCount = max(mb.bucket.ObjectCount+deltaObjects, 0)
+	return storage.DeleteObjectOutput{
+		VersionID:    storage.NullVersionID,
+		DeleteMarker: true,
+		Deleted:      true,
+	}
+}
+
+func (b *Backend) deleteMemObjectByVersionLocked(mb *memBucket, key, versionID string) storage.DeleteObjectOutput {
+	versions := mb.objects[key]
+	idx := findMemVersionIdxLocked(versions, versionID)
+	if idx < 0 {
+		return storage.DeleteObjectOutput{}
+	}
+	target := versions[idx]
+	b.releaseSegmentsLocked(target.segments)
+	mb.bucket.LogicalBytes = max(mb.bucket.LogicalBytes-target.obj.Size, 0)
+	mb.bucket.ObjectCount = max(mb.bucket.ObjectCount-1, 0)
+	versions = slices.Delete(versions, idx, idx+1)
+	if len(versions) == 0 {
+		delete(mb.objects, key)
+	} else {
+		if idx == 0 {
+			versions[0].obj.IsLatest = true
+			versions[0].obj.NoncurrentSince = nil
+		}
+		mb.objects[key] = versions
+	}
+	return storage.DeleteObjectOutput{
+		VersionID:    target.obj.VersionID,
+		DeleteMarker: target.obj.IsDeleteMarker,
+		Deleted:      true,
 	}
 }
 

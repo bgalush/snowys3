@@ -2,6 +2,8 @@ package storage
 
 import (
 	"crypto/md5" // #nosec G501 -- S3 multipart ETag specification requires MD5
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -208,4 +210,29 @@ func ValidateUpdateBucketInput(in UpdateBucketInput) error {
 		return fmt.Errorf("%w: max_objects must be non-negative", ErrInvalidArgument)
 	}
 	return nil
+}
+
+// GenerateVersionID generates a unique, URL-safe, opaque 32-character version ID
+// (24 cryptographically random bytes encoded with raw base64url, no '=' padding, never "null").
+func GenerateVersionID() (string, error) {
+	var raw [24]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate version id: %w", err)
+	}
+	id := base64.RawURLEncoding.EncodeToString(raw[:])
+	if id == NullVersionID {
+		return "", fmt.Errorf("generated reserved version id")
+	}
+	return id, nil
+}
+
+// ValidateVersioningStatus validates a target bucket versioning status ("enabled" or "suspended").
+// Reverting a bucket to "unversioned" is not permitted.
+func ValidateVersioningStatus(status string) error {
+	switch status {
+	case VersioningEnabled, VersioningSuspended:
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid versioning status %q", ErrInvalidArgument, status)
+	}
 }
