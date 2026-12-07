@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0](https://github.com/bgalush/snowys3/compare/v0.2.0...v0.3.0) (2026-12-07)
+
+
+### Features
+
+* **cli:** add S3 checksum CLI flags, conformance ratchet, docs, and archive Phase 5 specs ([#31](https://github.com/bgalush/snowys3/issues/31)) ([e47414b](https://github.com/bgalush/snowys3/commit/e47414be89b457c9586ba8e4aa8d28a70d487864a36e092bb6569c3a6896af50))
+* **s3:** add ?partNumber reads, GetObjectAttributes, and ListBuckets pagination ([#30](https://github.com/bgalush/snowys3/issues/30)) ([4729bd4](https://github.com/bgalush/snowys3/commit/4729bd4e0d48c1890af90cab41e0f7d96734c03e251a6979b732615a4236ecf2))
+* **s3:** persist flexible S3 checksums and object_parts metadata ([#29](https://github.com/bgalush/snowys3/issues/29)) ([b12275d](https://github.com/bgalush/snowys3/commit/b12275d0ed706b98a246ae9e14cba1b420b487d075ff85ca2f857abbbfc10a37))
+
+
+### Bug Fixes
+
+* **s3:** add Phase 5 specs/ADR, resolve packaging GAPs, and fix 3 S3 edge cases ([#27](https://github.com/bgalush/snowys3/issues/27)) ([4800a2a](https://github.com/bgalush/snowys3/commit/4800a2a127ed5fa3bb060ec3eca111529e2516ee31e596f3017557ad88292d37))
+
 ## [0.2.0](https://github.com/bgalush/snowys3/compare/v0.1.0...v0.2.0) (2026-12-07)
 
 
