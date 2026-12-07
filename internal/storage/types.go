@@ -437,6 +437,14 @@ type DeleteMarkerEntry struct {
 	LastModified time.Time
 }
 
+// ListVersionEntry preserves the canonical interleaved (key ASC, newest-first)
+// ordering of object versions and delete markers returned by ListObjectVersions.
+type ListVersionEntry struct {
+	IsDeleteMarker bool
+	Version        ObjectVersion
+	DeleteMarker   DeleteMarkerEntry
+}
+
 type ListObjectVersionsOutput struct {
 	Name                string
 	Prefix              string
@@ -449,6 +457,7 @@ type ListObjectVersionsOutput struct {
 	IsTruncated         bool
 	Versions            []ObjectVersion
 	DeleteMarkers       []DeleteMarkerEntry
+	Entries             []ListVersionEntry
 	CommonPrefixes      []CommonPrefix
 }
 

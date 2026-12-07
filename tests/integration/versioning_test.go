@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/services"
 )
 
 func TestS3ObjectVersioningCASAndMemory(t *testing.T) {
@@ -654,4 +656,97 @@ func TestS3VersioningFiletreeRejectedAndPostAndRBAC(t *testing.T) {
 			t.Fatalf("anon current GET body = %q, want current-public-v2", string(body))
 		}
 	}
+
+	// 5. ListObjectVersions raw XML interleaves <Version> and <DeleteMarker> in exact (Key ASC, newest-first) order.
+	const orderBucket = "ver-xml-order"
+	env.createBucketCP(env.adminToken, orderBucket, storage.StorageCAS)
+	if _, err := adminClient.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
+		Bucket: aws.String(orderBucket),
+		VersioningConfiguration: &types.VersioningConfiguration{
+			Status: types.BucketVersioningStatusEnabled,
+		},
+	}); err != nil {
+		t.Fatalf("PutBucketVersioning orderBucket: %v", err)
+	}
+	ordV1, err := adminClient.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(orderBucket),
+		Key:    aws.String("seq.txt"),
+		Body:   strings.NewReader("one"),
+	})
+	if err != nil {
+		t.Fatalf("PutObject ordV1: %v", err)
+	}
+	ordDM, err := adminClient.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(orderBucket),
+		Key:    aws.String("seq.txt"),
+	})
+	if err != nil {
+		t.Fatalf("DeleteObject ordDM: %v", err)
+	}
+	ordV2, err := adminClient.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(orderBucket),
+		Key:    aws.String("seq.txt"),
+		Body:   strings.NewReader("two"),
+	})
+	if err != nil {
+		t.Fatalf("PutObject ordV2: %v", err)
+	}
+
+	var capturedRawXML string
+	captureRT := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		resp, rtErr := env.httpClient.Transport.RoundTrip(r)
+		if rtErr != nil {
+			return nil, rtErr
+		}
+		raw, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		capturedRawXML = string(raw)
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		return resp, nil
+	})
+	if _, err := env.s3ClientWithTransport(env.adminKey, captureRT).ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+		Bucket: aws.String(orderBucket),
+	}); err != nil {
+		t.Fatalf("ListObjectVersions raw XML capture: %v", err)
+	}
+	idxV2 := strings.Index(capturedRawXML, "<VersionId>"+aws.ToString(ordV2.VersionId)+"</VersionId>")
+	idxDM := strings.Index(capturedRawXML, "<DeleteMarker><Key>seq.txt</Key><VersionId>"+aws.ToString(ordDM.VersionId)+"</VersionId>")
+	idxV1 := strings.Index(capturedRawXML, "<VersionId>"+aws.ToString(ordV1.VersionId)+"</VersionId>")
+	if idxV2 < 0 || idxDM < 0 || idxV1 < 0 || idxV2 >= idxDM || idxDM >= idxV1 {
+		t.Fatalf("ListObjectVersions raw XML not interleaved (v2 < dm < v1): idx=(%d,%d,%d)\n%s", idxV2, idxDM, idxV1, capturedRawXML)
+	}
+
+	// 6. Control-Plane DELETE ?force=true purges >1000 versions of the SAME key across multiple pages.
+	const bigVerBucket = "ver-force-many"
+	env.createBucketCP(env.adminToken, bigVerBucket, storage.StorageMemory)
+	if _, err := adminClient.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
+		Bucket: aws.String(bigVerBucket),
+		VersioningConfiguration: &types.VersioningConfiguration{
+			Status: types.BucketVersioningStatusEnabled,
+		},
+	}); err != nil {
+		t.Fatalf("PutBucketVersioning bigVerBucket: %v", err)
+	}
+	appCtx := env.srv.App.Context(ctx)
+	svc := services.From(appCtx)
+	for i := range 1005 {
+		if _, err := svc.Store.PutObject(appCtx, storage.PutObjectInput{
+			Bucket:        bigVerBucket,
+			Key:           "hot-key.txt",
+			ContentLength: 1,
+			Body:          strings.NewReader("x"),
+		}); err != nil {
+			t.Fatalf("PutObject hot-key version %d: %v", i, err)
+		}
+	}
+	env.doControlJSON(http.MethodDelete, "/snowy/api/v1/buckets/"+bigVerBucket+"?force=true", env.adminToken, nil, http.StatusNoContent, nil)
+	_, err = adminClient.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bigVerBucket)})
+	assertS3Error(t, err, http.StatusNotFound, "")
 }
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -909,20 +909,29 @@ func (a *casVersionListAcc) add(row objectRow) bool {
 		return a.truncate()
 	}
 	if row.IsDeleteMarker {
-		a.out.DeleteMarkers = append(a.out.DeleteMarkers, storage.DeleteMarkerEntry{
+		dm := storage.DeleteMarkerEntry{
 			Key:          row.Key,
 			VersionID:    row.VersionID,
 			IsLatest:     row.IsLatest,
 			LastModified: row.UpdatedAt,
+		}
+		a.out.DeleteMarkers = append(a.out.DeleteMarkers, dm)
+		a.out.Entries = append(a.out.Entries, storage.ListVersionEntry{
+			IsDeleteMarker: true,
+			DeleteMarker:   dm,
 		})
 	} else {
-		a.out.Versions = append(a.out.Versions, storage.ObjectVersion{
+		ver := storage.ObjectVersion{
 			Key:          row.Key,
 			VersionID:    row.VersionID,
 			IsLatest:     row.IsLatest,
 			Size:         row.Size,
 			ETag:         row.ETag,
 			LastModified: row.UpdatedAt,
+		}
+		a.out.Versions = append(a.out.Versions, ver)
+		a.out.Entries = append(a.out.Entries, storage.ListVersionEntry{
+			Version: ver,
 		})
 	}
 	a.slotCount++

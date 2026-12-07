@@ -488,8 +488,21 @@ func (b *Backend) SetBucketVersioning(ctx context.Context, bucket string, status
 	}
 
 	now := nowUTC(ctx)
+	updateMem := func() error {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+
+		mb, exists := b.buckets[bucket]
+		if !exists || mb.deleting {
+			return storage.ErrNoSuchBucket
+		}
+		mb.bucket.VersioningStatus = status
+		mb.bucket.UpdatedAt = now
+		return nil
+	}
+
 	if b.gate != nil {
-		if err := b.gate.Write(ctx, func(txCtx context.Context) error {
+		return b.gate.Write(ctx, func(txCtx context.Context) error {
 			n, err := db.Table("buckets").
 				WhereEq("name", bucket).
 				WhereEq("storage_type", string(storage.StorageMemory)).
@@ -503,22 +516,11 @@ func (b *Backend) SetBucketVersioning(ctx context.Context, bucket string, status
 			if n == 0 {
 				return storage.ErrNoSuchBucket
 			}
-			return nil
-		}); err != nil {
-			return err
-		}
+			return updateMem()
+		})
 	}
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	mb, exists := b.buckets[bucket]
-	if !exists || mb.deleting {
-		return storage.ErrNoSuchBucket
-	}
-	mb.bucket.VersioningStatus = status
-	mb.bucket.UpdatedAt = now
-	return nil
+	return updateMem()
 }
 
 // PutObject streams and commits an immutable object into RAM under QuotaManager reservations.
@@ -995,20 +997,29 @@ func (a *memVersionListAcc) add(key string, v *memObject) bool {
 		return a.truncate()
 	}
 	if v.obj.IsDeleteMarker {
-		a.out.DeleteMarkers = append(a.out.DeleteMarkers, storage.DeleteMarkerEntry{
+		dm := storage.DeleteMarkerEntry{
 			Key:          v.obj.Key,
 			VersionID:    v.obj.VersionID,
 			IsLatest:     v.obj.IsLatest,
 			LastModified: v.obj.UpdatedAt,
+		}
+		a.out.DeleteMarkers = append(a.out.DeleteMarkers, dm)
+		a.out.Entries = append(a.out.Entries, storage.ListVersionEntry{
+			IsDeleteMarker: true,
+			DeleteMarker:   dm,
 		})
 	} else {
-		a.out.Versions = append(a.out.Versions, storage.ObjectVersion{
+		ver := storage.ObjectVersion{
 			Key:          v.obj.Key,
 			VersionID:    v.obj.VersionID,
 			IsLatest:     v.obj.IsLatest,
 			Size:         v.obj.Size,
 			ETag:         v.obj.ETag,
 			LastModified: v.obj.UpdatedAt,
+		}
+		a.out.Versions = append(a.out.Versions, ver)
+		a.out.Entries = append(a.out.Entries, storage.ListVersionEntry{
+			Version: ver,
 		})
 	}
 	a.slotCount++

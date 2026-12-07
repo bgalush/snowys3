@@ -1108,13 +1108,17 @@ func (a *ftVersionListAcc) add(row objectRow) bool {
 	if a.slotCount >= a.maxKeys {
 		return a.truncate()
 	}
-	a.out.Versions = append(a.out.Versions, storage.ObjectVersion{
+	ver := storage.ObjectVersion{
 		Key:          row.Key,
 		VersionID:    storage.NullVersionID,
 		IsLatest:     true,
 		Size:         row.Size,
 		ETag:         row.ETag,
 		LastModified: row.UpdatedAt,
+	}
+	a.out.Versions = append(a.out.Versions, ver)
+	a.out.Entries = append(a.out.Entries, storage.ListVersionEntry{
+		Version: ver,
 	})
 	a.slotCount++
 	a.lastKey = row.Key

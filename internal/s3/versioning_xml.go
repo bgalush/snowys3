@@ -118,24 +118,59 @@ type DeleteMarkerXML struct {
 	Owner        *Owner `xml:"Owner,omitempty"`
 }
 
+// ListVersionItemXML represents a single entry in the canonical interleaved
+// (Key ASC, newest-first) wire order of ListVersionsResultXML.
+type ListVersionItemXML struct {
+	IsDeleteMarker bool
+	Version        ObjectVersionXML
+	DeleteMarker   DeleteMarkerXML
+}
+
 // ListVersionsResultXML is the XML response document for S3 ListObjectVersions
 // (GET /{bucket}?versions).
 type ListVersionsResultXML struct {
-	XMLName             xml.Name           `xml:"ListVersionsResult"`
-	XMLNS               string             `xml:"xmlns,attr"`
-	Name                string             `xml:"Name"`
-	Prefix              string             `xml:"Prefix"`
-	KeyMarker           string             `xml:"KeyMarker"`
-	VersionIDMarker     string             `xml:"VersionIdMarker"`
-	NextKeyMarker       string             `xml:"NextKeyMarker,omitempty"`
-	NextVersionIDMarker string             `xml:"NextVersionIdMarker,omitempty"`
-	MaxKeys             int                `xml:"MaxKeys"`
-	Delimiter           string             `xml:"Delimiter,omitempty"`
-	EncodingType        string             `xml:"EncodingType,omitempty"`
-	IsTruncated         bool               `xml:"IsTruncated"`
-	Versions            []ObjectVersionXML `xml:"Version"`
-	DeleteMarkers       []DeleteMarkerXML  `xml:"DeleteMarker"`
-	CommonPrefixes      []CommonPrefixXML  `xml:"CommonPrefixes"`
+	XMLName             xml.Name             `xml:"ListVersionsResult"`
+	XMLNS               string               `xml:"xmlns,attr"`
+	Name                string               `xml:"Name"`
+	Prefix              string               `xml:"Prefix"`
+	KeyMarker           string               `xml:"KeyMarker"`
+	VersionIDMarker     string               `xml:"VersionIdMarker"`
+	NextKeyMarker       string               `xml:"NextKeyMarker,omitempty"`
+	NextVersionIDMarker string               `xml:"NextVersionIdMarker,omitempty"`
+	MaxKeys             int                  `xml:"MaxKeys"`
+	Delimiter           string               `xml:"Delimiter,omitempty"`
+	EncodingType        string               `xml:"EncodingType,omitempty"`
+	IsTruncated         bool                 `xml:"IsTruncated"`
+	Versions            []ObjectVersionXML   `xml:"Version"`
+	DeleteMarkers       []DeleteMarkerXML    `xml:"DeleteMarker"`
+	Items               []ListVersionItemXML `xml:"-"`
+	CommonPrefixes      []CommonPrefixXML    `xml:"CommonPrefixes"`
+}
+
+func normalizeObjectVersionXML(v ObjectVersionXML, urlEncode bool) ObjectVersionXML {
+	item := v
+	item.Key = maybeEncodeS3URL(v.Key, urlEncode)
+	if item.ETag != "" {
+		item.ETag = QuoteETag(item.ETag)
+	}
+	if item.StorageClass == "" {
+		item.StorageClass = DefaultStorageClass
+	}
+	if v.Owner != nil {
+		o := *v.Owner
+		item.Owner = &o
+	}
+	return item
+}
+
+func normalizeDeleteMarkerXML(dm DeleteMarkerXML, urlEncode bool) DeleteMarkerXML {
+	item := dm
+	item.Key = maybeEncodeS3URL(dm.Key, urlEncode)
+	if dm.Owner != nil {
+		o := *dm.Owner
+		item.Owner = &o
+	}
+	return item
 }
 
 // BuildListVersionsResultXML returns a normalized copy of res with the canonical S3 XML
@@ -151,30 +186,26 @@ func BuildListVersionsResultXML(res ListVersionsResultXML) (ListVersionsResultXM
 
 	versions := make([]ObjectVersionXML, 0, len(res.Versions))
 	for _, v := range res.Versions {
-		item := v
-		item.Key = maybeEncodeS3URL(v.Key, urlEncode)
-		if item.ETag != "" {
-			item.ETag = QuoteETag(item.ETag)
-		}
-		if item.StorageClass == "" {
-			item.StorageClass = DefaultStorageClass
-		}
-		if v.Owner != nil {
-			o := *v.Owner
-			item.Owner = &o
-		}
-		versions = append(versions, item)
+		versions = append(versions, normalizeObjectVersionXML(v, urlEncode))
 	}
 
 	markers := make([]DeleteMarkerXML, 0, len(res.DeleteMarkers))
 	for _, dm := range res.DeleteMarkers {
-		item := dm
-		item.Key = maybeEncodeS3URL(dm.Key, urlEncode)
-		if dm.Owner != nil {
-			o := *dm.Owner
-			item.Owner = &o
+		markers = append(markers, normalizeDeleteMarkerXML(dm, urlEncode))
+	}
+
+	items := make([]ListVersionItemXML, 0, len(res.Items))
+	for _, entry := range res.Items {
+		if entry.IsDeleteMarker {
+			items = append(items, ListVersionItemXML{
+				IsDeleteMarker: true,
+				DeleteMarker:   normalizeDeleteMarkerXML(entry.DeleteMarker, urlEncode),
+			})
+		} else {
+			items = append(items, ListVersionItemXML{
+				Version: normalizeObjectVersionXML(entry.Version, urlEncode),
+			})
 		}
-		markers = append(markers, item)
 	}
 
 	prefixes := make([]CommonPrefixXML, 0, len(res.CommonPrefixes))
@@ -196,6 +227,7 @@ func BuildListVersionsResultXML(res ListVersionsResultXML) (ListVersionsResultXM
 		IsTruncated:     res.IsTruncated,
 		Versions:        versions,
 		DeleteMarkers:   markers,
+		Items:           items,
 		CommonPrefixes:  prefixes,
 	}
 	if res.IsTruncated {
@@ -203,6 +235,88 @@ func BuildListVersionsResultXML(res ListVersionsResultXML) (ListVersionsResultXM
 		out.NextVersionIDMarker = res.NextVersionIDMarker
 	}
 	return out, nil
+}
+
+// MarshalXML encodes ListVersionsResultXML while preserving exact interleaved
+// <Version> and <DeleteMarker> wire order when Items is populated.
+func (r ListVersionsResultXML) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	start.Name = xml.Name{Local: "ListVersionsResult"}
+	if r.XMLNS != "" {
+		start.Attr = []xml.Attr{{Name: xml.Name{Local: "xmlns"}, Value: r.XMLNS}}
+	}
+	if err := e.EncodeToken(start); err != nil {
+		return err
+	}
+	if err := r.encodeHeaderElements(e); err != nil {
+		return err
+	}
+	if err := r.encodeBodyEntries(e); err != nil {
+		return err
+	}
+	for _, cp := range r.CommonPrefixes {
+		if err := e.EncodeElement(cp, xml.StartElement{Name: xml.Name{Local: "CommonPrefixes"}}); err != nil {
+			return err
+		}
+	}
+	return e.EncodeToken(start.End())
+}
+
+func (r ListVersionsResultXML) encodeHeaderElements(e *xml.Encoder) error {
+	fields := []struct {
+		name      string
+		val       any
+		omitempty bool
+	}{
+		{"Name", r.Name, false},
+		{"Prefix", r.Prefix, false},
+		{"KeyMarker", r.KeyMarker, false},
+		{"VersionIdMarker", r.VersionIDMarker, false},
+		{"NextKeyMarker", r.NextKeyMarker, true},
+		{"NextVersionIdMarker", r.NextVersionIDMarker, true},
+		{"MaxKeys", r.MaxKeys, false},
+		{"Delimiter", r.Delimiter, true},
+		{"EncodingType", r.EncodingType, true},
+		{"IsTruncated", r.IsTruncated, false},
+	}
+	for _, f := range fields {
+		if f.omitempty {
+			if s, ok := f.val.(string); ok && s == "" {
+				continue
+			}
+		}
+		if err := e.EncodeElement(f.val, xml.StartElement{Name: xml.Name{Local: f.name}}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r ListVersionsResultXML) encodeBodyEntries(e *xml.Encoder) error {
+	if len(r.Items) > 0 {
+		for _, item := range r.Items {
+			if item.IsDeleteMarker {
+				if err := e.EncodeElement(item.DeleteMarker, xml.StartElement{Name: xml.Name{Local: "DeleteMarker"}}); err != nil {
+					return err
+				}
+			} else {
+				if err := e.EncodeElement(item.Version, xml.StartElement{Name: xml.Name{Local: "Version"}}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for _, v := range r.Versions {
+		if err := e.EncodeElement(v, xml.StartElement{Name: xml.Name{Local: "Version"}}); err != nil {
+			return err
+		}
+	}
+	for _, dm := range r.DeleteMarkers {
+		if err := e.EncodeElement(dm, xml.StartElement{Name: xml.Name{Local: "DeleteMarker"}}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // MarshalListVersionsResultXML normalizes and marshals a ListVersionsResultXML into

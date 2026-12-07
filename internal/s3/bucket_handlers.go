@@ -269,6 +269,33 @@ func (rc *requestContext) handleListObjectVersions() error {
 			Owner:        owner,
 		})
 	}
+	items := make([]ListVersionItemXML, 0, len(out.Entries))
+	for _, entry := range out.Entries {
+		if entry.IsDeleteMarker {
+			items = append(items, ListVersionItemXML{
+				IsDeleteMarker: true,
+				DeleteMarker: DeleteMarkerXML{
+					Key:          entry.DeleteMarker.Key,
+					VersionID:    entry.DeleteMarker.VersionID,
+					IsLatest:     entry.DeleteMarker.IsLatest,
+					LastModified: FormatS3Timestamp(entry.DeleteMarker.LastModified),
+					Owner:        owner,
+				},
+			})
+		} else {
+			items = append(items, ListVersionItemXML{
+				Version: ObjectVersionXML{
+					Key:          entry.Version.Key,
+					VersionID:    entry.Version.VersionID,
+					IsLatest:     entry.Version.IsLatest,
+					LastModified: FormatS3Timestamp(entry.Version.LastModified),
+					ETag:         entry.Version.ETag,
+					Size:         entry.Version.Size,
+					Owner:        owner,
+				},
+			})
+		}
+	}
 	prefixes := make([]CommonPrefixXML, 0, len(out.CommonPrefixes))
 	for _, cp := range out.CommonPrefixes {
 		prefixes = append(prefixes, CommonPrefixXML{Prefix: cp.Prefix})
@@ -287,6 +314,7 @@ func (rc *requestContext) handleListObjectVersions() error {
 		IsTruncated:         out.IsTruncated,
 		Versions:            versions,
 		DeleteMarkers:       markers,
+		Items:               items,
 		CommonPrefixes:      prefixes,
 	})
 	if err != nil {

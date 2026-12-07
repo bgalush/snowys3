@@ -333,49 +333,61 @@ func abortAllBucketMultipartUploads(ctx context.Context, store *storage.Store, b
 
 func deleteAllBucketObjects(ctx context.Context, store *storage.Store, bucketName string) error {
 	maxKeys := 1000
-	var keyMarker, versionIDMarker string
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// Always list from the beginning: every entry returned on the page is deleted
+		// below, so advancing a version-id-marker pointing to a just-deleted version
+		// would skip remaining versions when a single key has > maxKeys versions.
 		page, err := store.ListObjectVersions(ctx, storage.ListObjectVersionsInput{
-			Bucket:          bucketName,
-			KeyMarker:       keyMarker,
-			VersionIDMarker: versionIDMarker,
-			MaxKeys:         &maxKeys,
+			Bucket:  bucketName,
+			MaxKeys: &maxKeys,
 		})
 		if err != nil {
 			return err
 		}
+		totalEntries := len(page.Versions) + len(page.DeleteMarkers)
+		if totalEntries == 0 {
+			return nil
+		}
+
+		deletedAny := false
 		for _, v := range page.Versions {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if _, err := store.DeleteObject(ctx, storage.DeleteObjectInput{
+			out, err := store.DeleteObject(ctx, storage.DeleteObjectInput{
 				Bucket:    bucketName,
 				Key:       v.Key,
 				VersionID: v.VersionID,
-			}); err != nil && !errors.Is(err, storage.ErrNoSuchKey) && !errors.Is(err, storage.ErrNoSuchVersion) {
+			})
+			if err != nil && !errors.Is(err, storage.ErrNoSuchKey) && !errors.Is(err, storage.ErrNoSuchVersion) {
 				return err
+			}
+			if out.Deleted {
+				deletedAny = true
 			}
 		}
 		for _, dm := range page.DeleteMarkers {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if _, err := store.DeleteObject(ctx, storage.DeleteObjectInput{
+			out, err := store.DeleteObject(ctx, storage.DeleteObjectInput{
 				Bucket:    bucketName,
 				Key:       dm.Key,
 				VersionID: dm.VersionID,
-			}); err != nil && !errors.Is(err, storage.ErrNoSuchKey) && !errors.Is(err, storage.ErrNoSuchVersion) {
+			})
+			if err != nil && !errors.Is(err, storage.ErrNoSuchKey) && !errors.Is(err, storage.ErrNoSuchVersion) {
 				return err
 			}
+			if out.Deleted {
+				deletedAny = true
+			}
 		}
-		if !page.IsTruncated || (len(page.Versions) == 0 && len(page.DeleteMarkers) == 0) {
-			return nil
+		if !deletedAny {
+			return fmt.Errorf("force-delete bucket %q made no progress deleting %d remaining object versions", bucketName, totalEntries)
 		}
-		keyMarker = page.NextKeyMarker
-		versionIDMarker = page.NextVersionIDMarker
 	}
 }
 
