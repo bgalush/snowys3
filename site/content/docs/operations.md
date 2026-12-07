@@ -3,7 +3,31 @@ title: Operations, Backups & Integrity
 weight: 6
 ---
 
-SnowyS3 is designed for safe, low-maintenance single-node operation with built-in SQLite backups, offline disaster recovery, background integrity verification, and Prometheus observability.
+SnowyS3 is designed for safe, low-maintenance single-node operation with built-in SQLite backups, offline disaster recovery, scheduled bucket lifecycle sweeps, background integrity verification, and Prometheus observability.
+
+## Bucket Lifecycle Execution
+
+Buckets with an S3 Lifecycle configuration (`PUT /{bucket}?lifecycle` or `snowy bucket lifecycle set`) are evaluated automatically across `cas`, `filetree`, and `memory` buckets using a shared bounded-batch engine:
+
+- **Scheduled Sweep:** Runs in the background every `--lifecycle-interval` (`SNOWY_SERVER_LIFECYCLE_INTERVAL`, default `1h`; set to `0` to disable scheduled sweeps). Candidate scans paginate in bounded batches with short SQLite write transactions so lifecycle expirations never stall concurrent S3 traffic.
+- **Supported Actions:**
+  - `Expiration` (`Days`, `Date`): inserts a delete marker on versioned (`Enabled` / `Suspended`) buckets and permanently deletes matching objects on unversioned (`cas`, `filetree`, `memory`) buckets.
+  - `ExpiredObjectDeleteMarker`: permanently removes an orphaned latest delete marker when zero noncurrent versions remain for that key.
+  - `NoncurrentVersionExpiration`: permanently deletes noncurrent versions older than `NoncurrentDays` (measured precisely from each version's `noncurrent_since` timestamp), optionally retaining the newest `NewerNoncurrentVersions`.
+  - `AbortIncompleteMultipartUpload`: aborts incomplete multipart uploads older than `DaysAfterInitiation` and frees staged bytes/blobs.
+- **On-Demand Trigger & Dry-Run (`admin` or bucket owner):** Evaluate a single bucket immediately via the Control-Plane REST API or CLI (`POST /snowy/api/v1/buckets/{bucket}/lifecycle/run`, supporting `?dry_run=true` / `?dry_run=false`, documented in OpenAPI 3.1):
+
+```sh
+# Preview candidate expirations without mutating storage, metadata, or metrics
+snowy bucket lifecycle run artifacts --dry-run
+
+# Execute lifecycle rules immediately on a bucket
+snowy bucket lifecycle run artifacts
+```
+
+Dry-run mode returns the exact candidate breakdown (`expired_objects`, `expired_delete_markers`, `expired_noncurrent_versions`, `aborted_multiparts`, `bytes_reclaimed`) without deleting data or incrementing Prometheus lifecycle counters.
+
+---
 
 ## Online SQLite Backups
 
@@ -53,10 +77,10 @@ For split-volume deployments, pass the same `--db-dir`, `--cas-dir`, `--buckets-
 2. **Snapshot Validation:** Runs `PRAGMA integrity_check` on the snapshot file before touching the live database.
 3. **Safe Swap:** Saves a `0600` timestamped `.pre-restore.<timestamp>.bak` copy of the prior `snowy.sqlite`, swaps the snapshot into place atomically, and removes stale `-wal` and `-shm` files.
 4. **Storage Drift Reconciliation:**
-   - **`cas` buckets:** Prunes dangling `objects`, `blobs`, `multipart_parts`, and `multipart_uploads` rows whose backing blob files were deleted after the snapshot.
+   - **`cas` buckets:** Prunes dangling `objects` (across current and noncurrent versions), `blobs`, `multipart_parts`, and `multipart_uploads` rows whose backing blob files were deleted after the snapshot, promoting remaining versions as needed.
    - **`filetree` buckets:** Reconciles **bidirectionally**—prunes rows for files missing on disk, re-hashes modified files, and indexes files added after the snapshot.
-   - **`memory` buckets:** Preserves bucket definitions while zeroing `logical_bytes` and `object_count` and pruning stale multipart rows.
-5. **Quota Recomputation:** Recomputes all bucket `logical_bytes` and `object_count` counters and prints a recovery summary.
+   - **`memory` buckets:** Preserves bucket definitions (including versioning status, bucket tags, and lifecycle configuration) while zeroing `logical_bytes` and `object_count` and pruning stale multipart rows.
+5. **Version-Aware Quota Recomputation:** Recomputes all bucket `logical_bytes` and `object_count` counters accurately across current versions, noncurrent versions, and delete markers (`0` bytes / `1` object count) and prints a recovery summary.
 
 ---
 
@@ -66,13 +90,13 @@ For split-volume deployments, pass the same `--db-dir`, `--cas-dir`, `--buckets-
 
 Runs at startup and periodically to clean up artifacts left by unclean crashes (`SIGKILL`, power loss):
 - Removes pre-boot staging temp files in `cas/staging/` and `buckets/*/.snowy-staging/` while skipping active in-flight uploads tracked in `StagingRegistry`.
-- Removes unreferenced CAS blob files on disk after verifying zero database references under per-digest locking (`digestLock`) and checking the server boot watermark.
+- Derives live CAS blob references across `object_segments` of **both current and noncurrent object versions** plus active staged multipart parts (delete markers hold zero blob references), and removes unreferenced CAS blob files on disk after verifying zero database references under per-digest locking (`digestLock`) and checking the server boot watermark.
 
 ### Throttled Bit-Rot Scrubber
 
 Verifies stored data in the background ordered by oldest `last_verified_at`:
 - Controlled by `--scrubber-interval` (default `24h`; `0` disables) and `--scrubber-budget` (default `100MiB/min`; `0` = unlimited).
-- **`cas` blobs:** Re-hashes each blob file and flags `corrupted_at` if missing or SHA-256 mismatches.
+- **`cas` blobs:** Re-hashes each blob file (including blobs referenced only by noncurrent object versions) and flags `corrupted_at` if missing or SHA-256 mismatches; delete markers carry no blob segments and are skipped without error.
 - **`filetree` objects:** Flags `corrupted_at` if `size` and `mtime` still match SQLite while SHA-256 mismatches (indicating silent media corruption rather than an intentional out-of-band edit).
 - **Fail-Closed Reads:** Corrupted objects return `500 InternalError` instead of silently serving corrupt bytes as `200 OK`.
 - **Degraded Status Visibility:** Any detected corruption immediately surfaces on:
@@ -105,12 +129,16 @@ All labels use strictly bounded enums or bucket names—never S3 object keys, us
 | `snowy_http_requests_total` | Counter | `method`, `plane`, `status_class` | Total HTTP requests handled by SnowyS3. |
 | `snowy_http_request_duration_seconds` | Histogram | `method`, `plane` | HTTP request latency in seconds. |
 | `snowy_s3_operations_total` | Counter | `operation`, `status` | Total S3 API operations processed. |
-| `snowy_bucket_logical_bytes` | Gauge | `bucket`, `storage_type` | Logical bytes stored per bucket (including active staged multipart parts). |
-| `snowy_bucket_objects` | Gauge | `bucket`, `storage_type` | Committed objects per bucket. |
+| `snowy_bucket_logical_bytes` | Gauge | `bucket`, `storage_type` | Logical bytes stored per bucket (across current/noncurrent versions and active staged multipart parts). |
+| `snowy_bucket_objects` | Gauge | `bucket`, `storage_type` | Committed object versions and delete markers per bucket. |
 | `snowy_auth_outcomes_total` | Counter | `mechanism`, `outcome` | Authentication and authorization outcomes. |
 | `snowy_integrity_corrupted_objects` | Gauge | — | Latest objects flagged as corrupted or referencing corrupted blobs. |
 | `snowy_integrity_corrupted_blobs` | Gauge | — | CAS blobs flagged as corrupted. |
 | `snowy_scrubber_last_run_timestamp_seconds` | Gauge | — | Unix timestamp of last completed scrubber run (`0` if never run). |
+| `snowy_lifecycle_runs_total` | Counter | `outcome` | Total non-dry-run bucket lifecycle evaluation runs (`success` or `error`). |
+| `snowy_lifecycle_expired_objects_total` | Counter | `bucket` | Total current objects and orphaned delete markers expired by lifecycle rules per bucket. |
+| `snowy_lifecycle_expired_versions_total` | Counter | `bucket` | Total noncurrent object versions permanently expired by lifecycle rules per bucket. |
+| `snowy_lifecycle_aborted_multiparts_total` | Counter | `bucket` | Total incomplete multipart uploads aborted by lifecycle rules per bucket. |
 
 Standard Go runtime metrics (`go_info`, `go_goroutines`, `go_threads`, `go_memstats_*`, `go_gc_duration_seconds`) are also exported.
 

@@ -47,11 +47,15 @@ The S3 data plane SHALL support `POST /{bucket}` multipart/form-data uploads aut
 - **THEN** the server streams and commits the uploaded object and returns the configured success status (`204`, `201`, or redirect)
 
 ### Requirement: Dual S3 Conformance Verification Gates
-Protocol compatibility SHALL be verified continuously against the pure-Go Tigris S3 API compatibility suite on pull requests and against the Ceph `s3-tests` suite (`boto3`/`pytest` with documented out-of-scope exclusions such as multi-grantee ACLs and versioning) as the deep conformance suite.
+Protocol compatibility SHALL be verified continuously against the pure-Go Tigris S3 API compatibility suite on pull requests and against the Ceph `s3-tests` suite (`boto3`/`pytest`, covering object versioning on `cas`, tagging, lifecycle, and persisted HTTP headers alongside documented out-of-scope exclusions such as multi-grantee ACLs) as the deep conformance suite.
 
 #### Scenario: Pull request CI catches S3 compatibility regressions
 - **WHEN** a pull request modifies S3 routing, authentication, or storage handlers
 - **THEN** GitHub Actions boots an ephemeral `snowy serve --dev` instance and executes the Go S3 compatibility suite against it
+
+#### Scenario: Ceph s3-tests verifies versioning, tagging, and lifecycle conformance
+- **WHEN** the Ceph `s3-tests` conformance workflow runs against `cas` and `filetree` backends
+- **THEN** versioning tests pass on `cas`, tagging, lifecycle, and persisted HTTP header tests pass on both `cas` and `filetree`, and bucket cleanup tears down versioned buckets cleanly
 
 ### Requirement: Raw Request Path Preservation and Reserved /snowy S3 Errors
 The HTTP entrypoint MUST dispatch S3 requests without Go `http.ServeMux` path cleaning so keys containing `//`, `.`, or `..` segments do not trigger `301` redirects and preserve exact SigV4 canonical URIs. Non-browser S3 methods (`PUT`, `DELETE`, `POST`), `HEAD` with S3/non-HTML semantics, or SigV4-authenticated requests targeting `/snowy` MUST return S3 XML `400 InvalidBucketName` (with empty body on `HEAD`).

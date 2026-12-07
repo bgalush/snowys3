@@ -103,7 +103,7 @@ func newS3Cmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "s3",
-		Short: "S3 data-plane operations (ls, cp, mv, stat, rm, presign)",
+		Short: "S3 data-plane operations (ls, cp, mv, stat, rm, tag, presign)",
 	}
 	flags.bind(cmd.PersistentFlags())
 
@@ -113,6 +113,7 @@ func newS3Cmd() *cobra.Command {
 		newS3MvCmd(rt),
 		newS3StatCmd(rt),
 		newS3RmCmd(rt),
+		newS3TagCmd(rt),
 		newS3PresignCmd(rt),
 	)
 	return cmd
@@ -131,18 +132,34 @@ type s3ObjectListItem struct {
 	ETag     string `json:"etag,omitempty" yaml:"etag,omitempty"`
 }
 
+type s3VersionListItem struct {
+	Key            string `json:"key" yaml:"key"`
+	Type           string `json:"type" yaml:"type"`
+	VersionID      string `json:"version_id,omitempty" yaml:"version_id,omitempty"`
+	IsLatest       bool   `json:"is_latest,omitempty" yaml:"is_latest,omitempty"`
+	IsDeleteMarker bool   `json:"is_delete_marker,omitempty" yaml:"is_delete_marker,omitempty"`
+	Size           int64  `json:"size,omitempty" yaml:"size,omitempty"`
+	Modified       string `json:"modified,omitempty" yaml:"modified,omitempty"`
+	ETag           string `json:"etag,omitempty" yaml:"etag,omitempty"`
+}
+
 type s3StatResult struct {
 	Bucket       string            `json:"bucket" yaml:"bucket"`
 	Key          string            `json:"key" yaml:"key"`
+	VersionID    string            `json:"version_id,omitempty" yaml:"version_id,omitempty"`
 	Size         int64             `json:"size" yaml:"size"`
 	ETag         string            `json:"etag" yaml:"etag"`
 	ContentType  string            `json:"content_type" yaml:"content_type"`
 	LastModified string            `json:"last_modified" yaml:"last_modified"`
+	TagCount     int32             `json:"tag_count,omitempty" yaml:"tag_count,omitempty"`
 	Metadata     map[string]string `json:"metadata,omitempty" yaml:"metadata,omitempty"`
 }
 
 func newS3LsCmd(rt *s3Runtime) *cobra.Command {
-	var recursive bool
+	var (
+		recursive bool
+		versions  bool
+	)
 
 	cmd := &cobra.Command{
 		Use:               "ls [s3://bucket[/prefix]]",
@@ -153,6 +170,9 @@ func newS3LsCmd(rt *s3Runtime) *cobra.Command {
 			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, os.LookupEnv)
 			if err != nil {
 				return err
+			}
+			if versions && len(args) == 0 {
+				return fmt.Errorf("--versions requires an s3://<bucket>[/<prefix>] URI")
 			}
 			_, client, cleanup, err := rt.connect(cmd)
 			if err != nil {
@@ -167,10 +187,14 @@ func newS3LsCmd(rt *s3Runtime) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if versions {
+				return runS3LsVersions(cmd, client, uri, recursive, format)
+			}
 			return runS3LsObjects(cmd, client, uri, recursive, format)
 		},
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "List objects recursively without '/' delimiter")
+	cmd.Flags().BoolVar(&versions, "versions", false, "List all object versions and delete markers")
 	return cmd
 }
 
@@ -275,8 +299,107 @@ func runS3LsObjects(cmd *cobra.Command, client *s3.Client, uri S3URI, recursive 
 	return tw.Flush()
 }
 
+func runS3LsVersions(cmd *cobra.Command, client *s3.Client, uri S3URI, recursive bool, format string) error {
+	input := &s3.ListObjectVersionsInput{
+		Bucket: aws.String(uri.Bucket),
+	}
+	if uri.Key != "" {
+		input.Prefix = aws.String(uri.Key)
+	}
+	if !recursive {
+		input.Delimiter = aws.String("/")
+	}
+
+	items := make([]s3VersionListItem, 0)
+	paginator := s3.NewListObjectVersionsPaginator(client, input)
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(cmd.Context())
+		if err != nil {
+			return formatS3ErrorValue(err)
+		}
+		for _, cp := range page.CommonPrefixes {
+			items = append(items, s3VersionListItem{
+				Key:  aws.ToString(cp.Prefix),
+				Type: "prefix",
+			})
+		}
+		for _, v := range page.Versions {
+			modified := ""
+			if v.LastModified != nil {
+				modified = v.LastModified.UTC().Format(time.RFC3339)
+			}
+			items = append(items, s3VersionListItem{
+				Key:       aws.ToString(v.Key),
+				Type:      "version",
+				VersionID: aws.ToString(v.VersionId),
+				IsLatest:  aws.ToBool(v.IsLatest),
+				Size:      aws.ToInt64(v.Size),
+				Modified:  modified,
+				ETag:      strings.Trim(aws.ToString(v.ETag), "\""),
+			})
+		}
+		for _, dm := range page.DeleteMarkers {
+			modified := ""
+			if dm.LastModified != nil {
+				modified = dm.LastModified.UTC().Format(time.RFC3339)
+			}
+			items = append(items, s3VersionListItem{
+				Key:            aws.ToString(dm.Key),
+				Type:           "delete_marker",
+				VersionID:      aws.ToString(dm.VersionId),
+				IsLatest:       aws.ToBool(dm.IsLatest),
+				IsDeleteMarker: true,
+				Modified:       modified,
+			})
+		}
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Key != items[j].Key {
+			return items[i].Key < items[j].Key
+		}
+		if items[i].Type == "prefix" || items[j].Type == "prefix" {
+			return items[i].Type == "prefix"
+		}
+		if items[i].IsLatest != items[j].IsLatest {
+			return items[i].IsLatest
+		}
+		if items[i].Modified != items[j].Modified {
+			return items[i].Modified > items[j].Modified
+		}
+		return items[i].VersionID < items[j].VersionID
+	})
+
+	if format != "table" {
+		return writeS3Structured(cmd.OutOrStdout(), format, items)
+	}
+	if len(items) == 0 {
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "No object versions found.")
+		return nil
+	}
+
+	tw := newS3TabWriter(cmd.OutOrStdout())
+	_, _ = fmt.Fprintln(tw, "KEY\tVERSION_ID\tLATEST\tSIZE\tMODIFIED")
+	for _, item := range items {
+		displayKey := sanitizeDisplayText(item.Key)
+		if item.Type == "prefix" {
+			_, _ = fmt.Fprintf(tw, "%s\t\t\tPRE\t\n", displayKey)
+			continue
+		}
+		displayVID := sanitizeDisplayText(item.VersionID)
+		if item.IsDeleteMarker {
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%t\t[DELETE MARKER]\t%s\n", displayKey, displayVID, item.IsLatest, item.Modified)
+			continue
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%t\t%s\t%s\n", displayKey, displayVID, item.IsLatest, formatIECBytes(item.Size), item.Modified)
+	}
+	return tw.Flush()
+}
+
 func newS3StatCmd(rt *s3Runtime) *cobra.Command {
-	return &cobra.Command{
+	var versionID string
+
+	cmd := &cobra.Command{
 		Use:               "stat s3://<bucket>/<key>",
 		Short:             "Show metadata for an S3 object",
 		Args:              cobra.ExactArgs(1),
@@ -296,10 +419,15 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 			}
 			defer cleanup()
 
-			resp, err := client.HeadObject(cmd.Context(), &s3.HeadObjectInput{
+			input := &s3.HeadObjectInput{
 				Bucket: aws.String(uri.Bucket),
 				Key:    aws.String(uri.Key),
-			})
+			}
+			if strings.TrimSpace(versionID) != "" {
+				input.VersionId = aws.String(versionID)
+			}
+
+			resp, err := client.HeadObject(cmd.Context(), input)
 			if err != nil {
 				return formatS3ErrorValue(err)
 			}
@@ -311,10 +439,12 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 			res := s3StatResult{
 				Bucket:       uri.Bucket,
 				Key:          uri.Key,
+				VersionID:    aws.ToString(resp.VersionId),
 				Size:         aws.ToInt64(resp.ContentLength),
 				ETag:         strings.Trim(aws.ToString(resp.ETag), "\""),
 				ContentType:  aws.ToString(resp.ContentType),
 				LastModified: lastMod,
+				TagCount:     aws.ToInt32(resp.TagCount),
 				Metadata:     resp.Metadata,
 			}
 
@@ -324,16 +454,25 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 			return writeS3StatTable(cmd.OutOrStdout(), res)
 		},
 	}
+
+	cmd.Flags().StringVar(&versionID, "version-id", "", "Inspect a specific object version ID")
+	return cmd
 }
 
 func writeS3StatTable(out io.Writer, res s3StatResult) error {
 	tw := newS3TabWriter(out)
 	_, _ = fmt.Fprintf(tw, "Bucket:\t%s\n", sanitizeDisplayText(res.Bucket))
 	_, _ = fmt.Fprintf(tw, "Key:\t%s\n", sanitizeDisplayText(res.Key))
+	if res.VersionID != "" {
+		_, _ = fmt.Fprintf(tw, "VersionId:\t%s\n", sanitizeDisplayText(res.VersionID))
+	}
 	_, _ = fmt.Fprintf(tw, "Size:\t%s\n", formatIECBytes(res.Size))
 	_, _ = fmt.Fprintf(tw, "ETag:\t%s\n", sanitizeDisplayText(res.ETag))
 	_, _ = fmt.Fprintf(tw, "Content-Type:\t%s\n", sanitizeDisplayText(res.ContentType))
 	_, _ = fmt.Fprintf(tw, "Last-Modified:\t%s\n", sanitizeDisplayText(res.LastModified))
+	if res.TagCount > 0 {
+		_, _ = fmt.Fprintf(tw, "TagCount:\t%d\n", res.TagCount)
+	}
 	if len(res.Metadata) > 0 {
 		keys := make([]string, 0, len(res.Metadata))
 		for k := range res.Metadata {
@@ -369,16 +508,27 @@ func sanitizeDisplayText(s string) string {
 
 func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 	var (
-		recursive bool
-		yes       bool
+		recursive   bool
+		allVersions bool
+		versionID   string
+		yes         bool
 	)
 
 	cmd := &cobra.Command{
 		Use:               "rm s3://<bucket>[/<key>]",
-		Short:             "Delete an S3 object or recursively delete a prefix",
+		Short:             "Delete an S3 object, specific version, all versions, or recursively delete a prefix",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			vid := strings.TrimSpace(versionID)
+			if vid != "" && (recursive || allVersions) {
+				return fmt.Errorf("--version-id cannot be combined with --recursive or --all-versions")
+			}
+
+			if allVersions {
+				return runS3RmAllVersionsCmd(cmd, rt, args[0], recursive, yes)
+			}
+
 			if !recursive {
 				uri, err := ParseS3ObjectURI(args[0])
 				if err != nil {
@@ -390,11 +540,19 @@ func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 				}
 				defer cleanup()
 
-				if _, err := client.DeleteObject(cmd.Context(), &s3.DeleteObjectInput{
+				input := &s3.DeleteObjectInput{
 					Bucket: aws.String(uri.Bucket),
 					Key:    aws.String(uri.Key),
-				}); err != nil {
+				}
+				if vid != "" {
+					input.VersionId = aws.String(vid)
+				}
+				if _, err := client.DeleteObject(cmd.Context(), input); err != nil {
 					return formatS3ErrorValue(err)
+				}
+				if vid != "" {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s (version %s)\n", sanitizeDisplayText(uri.String()), sanitizeDisplayText(vid))
+					return nil
 				}
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s\n", sanitizeDisplayText(uri.String()))
 				return nil
@@ -417,8 +575,136 @@ func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "Recursively delete all objects under prefix")
-	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm recursive deletion without interactive prompt")
+	cmd.Flags().StringVar(&versionID, "version-id", "", "Permanently delete a specific object version or delete marker")
+	cmd.Flags().BoolVar(&allVersions, "all-versions", false, "Permanently delete all object versions and delete markers")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm destructive deletion without interactive prompt")
 	return cmd
+}
+
+func runS3RmAllVersionsCmd(cmd *cobra.Command, rt *s3Runtime, rawURI string, recursive, yes bool) error {
+	var (
+		uri    S3URI
+		err    error
+		prompt string
+	)
+	if recursive {
+		uri, err = ParseS3URI(rawURI)
+		if err != nil {
+			return err
+		}
+		prompt = fmt.Sprintf("Permanently delete all versions and delete markers under %s?", uri.String())
+	} else {
+		uri, err = ParseS3ObjectURI(rawURI)
+		if err != nil {
+			return err
+		}
+		prompt = fmt.Sprintf("Permanently delete all versions and delete markers for %s?", uri.String())
+	}
+	if err := ConfirmDestructive(cmd, yes, prompt); err != nil {
+		return err
+	}
+	_, client, cleanup, err := rt.connect(cmd)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	return runS3RmAllVersions(cmd.Context(), client, uri, recursive, cmd.OutOrStdout())
+}
+
+func runS3RmAllVersions(ctx context.Context, client *s3.Client, uri S3URI, recursive bool, out io.Writer) error {
+	var prefix *string
+	if uri.Key != "" {
+		prefix = aws.String(uri.Key)
+	}
+
+	totalDeleted := 0
+	// Re-list from the start after deleting each page instead of passing deleted
+	// (NextKeyMarker, NextVersionIdMarker) values, which can be invalidated when
+	// a single key spans >1,000 versions across pages.
+	for {
+		page, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+			Bucket: aws.String(uri.Bucket),
+			Prefix: prefix,
+		})
+		if err != nil {
+			return formatS3ErrorValue(err)
+		}
+
+		matches := collectMatchingVersionIDs(page, uri.Key, recursive)
+		// With Prefix=uri.Key, exact key matches always sort before any suffixed keys;
+		// zero matches from the start means no target versions remain.
+		if len(matches) == 0 {
+			break
+		}
+
+		deletedThisPage, err := deleteS3VersionBatches(ctx, client, uri.Bucket, matches, out)
+		totalDeleted += deletedThisPage
+		if err != nil {
+			return err
+		}
+		if deletedThisPage == 0 {
+			return fmt.Errorf("failed to make progress deleting object versions for %s", uri.String())
+		}
+		if !aws.ToBool(page.IsTruncated) {
+			break
+		}
+	}
+
+	if totalDeleted == 0 {
+		_, _ = fmt.Fprintf(out, "deleted 0 object versions for %s\n", sanitizeDisplayText(uri.String()))
+	}
+	return nil
+}
+
+func collectMatchingVersionIDs(page *s3.ListObjectVersionsOutput, targetKey string, recursive bool) []types.ObjectIdentifier {
+	matches := make([]types.ObjectIdentifier, 0, len(page.Versions)+len(page.DeleteMarkers))
+	for _, v := range page.Versions {
+		if recursive || aws.ToString(v.Key) == targetKey {
+			matches = append(matches, types.ObjectIdentifier{Key: v.Key, VersionId: v.VersionId})
+		}
+	}
+	for _, dm := range page.DeleteMarkers {
+		if recursive || aws.ToString(dm.Key) == targetKey {
+			matches = append(matches, types.ObjectIdentifier{Key: dm.Key, VersionId: dm.VersionId})
+		}
+	}
+	return matches
+}
+
+func deleteS3VersionBatches(ctx context.Context, client *s3.Client, bucket string, objects []types.ObjectIdentifier, out io.Writer) (int, error) {
+	deletedTotal := 0
+	for start := 0; start < len(objects); start += s3DeleteBatchSize {
+		end := min(start+s3DeleteBatchSize, len(objects))
+		resp, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(bucket),
+			Delete: &types.Delete{
+				Objects: objects[start:end],
+				Quiet:   aws.Bool(false),
+			},
+		})
+		if err != nil {
+			return deletedTotal, formatS3ErrorValue(err)
+		}
+		for _, del := range resp.Deleted {
+			deletedTotal++
+			vid := aws.ToString(del.VersionId)
+			if vid != "" {
+				_, _ = fmt.Fprintf(out, "deleted s3://%s/%s (version %s)\n", sanitizeDisplayText(bucket), sanitizeDisplayText(aws.ToString(del.Key)), sanitizeDisplayText(vid))
+			} else {
+				_, _ = fmt.Fprintf(out, "deleted s3://%s/%s\n", sanitizeDisplayText(bucket), sanitizeDisplayText(aws.ToString(del.Key)))
+			}
+		}
+		if len(resp.Errors) > 0 {
+			first := resp.Errors[0]
+			return deletedTotal, fmt.Errorf("S3 error (%s) deleting %s: %s",
+				aws.ToString(first.Code),
+				aws.ToString(first.Key),
+				ensureSentence(collapseWhitespace(aws.ToString(first.Message))),
+			)
+		}
+	}
+	return deletedTotal, nil
 }
 
 func runS3RmRecursive(ctx context.Context, client *s3.Client, uri S3URI, out io.Writer) error {

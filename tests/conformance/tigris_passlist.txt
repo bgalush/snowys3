@@ -7,8 +7,9 @@
 # - Every operation listed below MUST report status == "pass" in PR CI.
 # - Do NOT remove passing operations to hide regressions; add newly passing
 #   operations in alphabetical order to ratchet compatibility monotonically.
-# - Out-of-scope v1 operations (versioning, ACL grants, lifecycle, encryption,
-#   object lock, bucket tagging, STS federation) remain excluded from this list.
+# - Out-of-scope operations (multi-grantee ACL grants, full IAM policies,
+#   encryption/SSE, object lock, notifications, accelerate, request payment,
+#   storage classes, STS federation) remain excluded from this list.
 
 AbortMultipartUpload
 CompleteMultipartUpload
@@ -21,25 +22,38 @@ CreateBucket
 CreateMultipartUpload
 DeleteBucket
 DeleteBucketCors
+DeleteBucketLifecycle
+DeleteBucketTagging
 DeleteObject
+DeleteObjectTagging
+DeleteObjectTagging_VersionId
+DeleteObject_VersionId
 DeleteObjects
 DeleteObjects_Quiet
 GetBucketAcl
 GetBucketCors
+GetBucketLifecycle
 GetBucketLocation
+GetBucketTagging
+GetBucketVersioning
 GetObject
 GetObjectAcl
+GetObjectTagging
+GetObjectTagging_VersionId
 GetObject_IfMatch
 GetObject_IfModifiedSince
 GetObject_IfNoneMatch
 GetObject_IfUnmodifiedSince
 GetObject_NoSuchKey
 GetObject_Range
+GetObject_VersionId
 HeadBucket
 HeadBucket_NoSuchBucket
 HeadObject
+HeadObject_VersionId
 ListBuckets
 ListMultipartUploads
+ListObjectVersions
 ListObjects
 ListObjectsV2
 ListObjectsV2_Delimiter
@@ -54,13 +68,20 @@ PresignPutObject
 PresignUploadPart
 PutBucketAcl
 PutBucketCors
+PutBucketLifecycle
+PutBucketTagging
+PutBucketVersioning
+PutBucketVersioning_Idempotent
 PutObject
 PutObjectAcl
+PutObjectTagging
+PutObjectTagging_VersionId
 PutObject_BadChecksumSHA256
 PutObject_ChecksumSHA256
 PutObject_IfMatch
 PutObject_IfNoneMatch
 PutObject_Metadata
+PutObject_Versioned
 RenameObject
 RenameObject_IfNoneMatch
 UploadPart

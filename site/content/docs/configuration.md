@@ -70,10 +70,11 @@ Configuration resolves in strict order (highest to lowest):
 | `--default-bucket-max-objects` | `SNOWY_SERVER_DEFAULT_BUCKET_MAX_OBJECTS` | `0` | Default per-bucket committed object count quota assigned to new buckets (`0` = unlimited). |
 | `--multipart-ttl` | `SNOWY_SERVER_MULTIPART_TTL` | `168h` | Lifetime of incomplete multipart uploads before the background reaper aborts them and releases quota/blobs. |
 
-### Maintenance, Scrubber & Backups
+### Maintenance, Lifecycle, Scrubber & Backups
 
 | CLI Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
+| `--lifecycle-interval` | `SNOWY_SERVER_LIFECYCLE_INTERVAL` | `1h` | Interval between scheduled bucket lifecycle evaluation sweeps across `cas`, `filetree`, and `memory` buckets (`0` disables scheduled sweeps; on-demand `POST /snowy/api/v1/buckets/{bucket}/lifecycle/run` remains available). |
 | `--scrubber-interval` | `SNOWY_SERVER_SCRUBBER_INTERVAL` | `24h` | Interval between background bit-rot scrubber runs (`0` disables scheduled scrubbing). |
 | `--scrubber-budget` | `SNOWY_SERVER_SCRUBBER_BUDGET` | `100MiB/min` | Maximum disk read rate for the bit-rot scrubber (`0` = unlimited). |
 | `--backup-interval` | `SNOWY_SERVER_BACKUP_INTERVAL` | `24h` | Interval between scheduled online `VACUUM INTO` SQLite backups (`0` disables scheduled backups). |

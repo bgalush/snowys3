@@ -115,14 +115,15 @@ snowy key create team-a-ro --grants 'shared/team-a/:read,list'
 
 | S3 Operation | Required Capability |
 | :--- | :--- |
-| `GetObject`, `HeadObject` | `read` on key |
-| `PutObject`, `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `POST` upload | `write` on key (allows create and overwrite without `delete`) |
+| `GetObject`, `HeadObject`, `GetObjectTagging` | `read` on key |
+| `PutObject`, `PutObjectTagging`, `DeleteObjectTagging`, `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `POST` upload | `write` on key (allows create and overwrite without `delete`) |
 | `DeleteObject`, `DeleteObjects` | `delete` per key (`DeleteObjects` returns partial-failure XML) |
 | `CopyObject`, `UploadPartCopy` | `read` on source key **and** `write` on destination key |
 | `RenameObject` | `delete` on source key **and** `write` on destination key |
-| `ListObjects`, `ListObjectsV2`, `HeadBucket`, `GetBucketLocation` | `list` matching requested `prefix` |
+| `ListObjects`, `ListObjectsV2`, `ListObjectVersions`, `HeadBucket`, `GetBucketLocation` | `list` matching requested `prefix` |
 | `ListBuckets` (`GET /`) | Returns `200 OK` filtered to buckets where the key has any effective action |
 | `PutBucketPolicy`, `PutBucketCors`, `ListBucketMultipartUploads`, `AbortMultipartUpload` | `manage` on bucket |
+| `Get/PutBucketVersioning`, `Get/Put/DeleteBucketTagging`, `Get/Put/DeleteBucketLifecycleConfiguration` | `admin` or bucket owner (`owner_id`) only (`403 AccessDenied` for collaborators) |
 
 ---
 

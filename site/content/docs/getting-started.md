@@ -7,6 +7,21 @@ SnowyS3 packages both the S3 server daemon (`snowy serve`) and the remote manage
 
 ## Installation
 
+### mise
+
+Install the latest release binary globally with [mise](https://mise.jdx.dev/):
+
+```sh
+mise use -g "github:bgalush/snowys3[bin=snowy]@latest"
+```
+
+Or add SnowyS3 to `~/.config/mise/config.toml`:
+
+```toml
+[tools]
+"github:bgalush/snowys3[bin=snowy]" = "latest"
+```
+
 ### Prebuilt Binaries & Packages
 
 Download the latest release archive or Linux package (`.deb` / `.rpm`) from [GitHub Releases](https://github.com/bgalush/snowys3/releases) for Linux, macOS, or Windows (`amd64` and `arm64`).
@@ -16,6 +31,12 @@ Linux packages install:
 - `/usr/lib/systemd/system/snowy.service`
 - `/etc/snowy/snowy.env`
 - Bash, Zsh, and Fish shell completions
+
+Verify any binary installation with `snowy --version` (`-v`) or `snowy version`:
+
+```sh
+snowy --version
+```
 
 ### Container Image (OCI / Docker)
 

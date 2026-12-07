@@ -4,13 +4,19 @@ SnowyS3 verifies S3 protocol compatibility through two automated conformance gat
 
 1. **Tigris S3 API Compatibility Ratchet (PR CI — `.github/workflows/ci.yml`)**
    - Runner: `tests/conformance/run_tigris.sh`
-   - Ratchet manifest: `tests/conformance/tigris_passlist.txt`
+   - Ratchet manifest: `tests/conformance/tigris_passlist.txt` (75 required passing operations in `v0.2.0`, including Object Versioning, Object & Bucket Tagging, and Bucket Lifecycle)
    - Runs on every pull request against `snowy serve --dev` with `SNOWY_SERVER_DEFAULT_BUCKET_TYPE=cas`. Any regression in a pass-listed operation fails CI.
 
 2. **Ceph `s3-tests` Conformance Suite (Weekly + Manual — `.github/workflows/s3-tests.yml`)**
    - Runner: `tests/conformance/run_ceph_s3tests.sh`
+   - Teardown plugin: `tests/conformance/snowy_s3tests_plugin.py` (version-aware `snowy_nuke_bucket` paginating `ListObjectVersions` to remove all versions and delete markers, aborting active multipart uploads, and deleting buckets without Object Lock `BypassGovernanceRetention`)
    - Exclusion manifest: `tests/conformance/ceph_s3_tests_exclusions.txt`
    - Runs pinned `ceph/s3-tests` (`s3tests/functional`, commit `5b3987116eca0b4b8fa57d6b10f3db57bab196b6`) against both `cas` and `filetree` storage backends. Any unexcluded test failure (or zero-executed-tests filter error) fails the job.
+
+## `v0.2.0` Backend Coverage Matrix
+
+- **`cas` backend:** Runs core S3 operations, **Object Versioning** (`Put/GetBucketVersioning`, `ListObjectVersions`, version-aware `Get/Head/Put/Copy/Delete/DeleteObjects`, delete markers, multipart versioning), **Object & Bucket Tagging**, **Bucket Lifecycle Configuration** CRUD & validation, and persisted `Cache-Control`/`Expires` object HTTP headers.
+- **`filetree` backend:** Runs core S3 operations, **Object & Bucket Tagging**, **Bucket Lifecycle Configuration** CRUD & validation, and persisted `Cache-Control`/`Expires` object HTTP headers. Because `filetree` buckets preserve a plain POSIX `buckets/{bucket}/{key}` layout with zero sidecars and intentionally reject `PutBucketVersioning` with `400 InvalidBucketState`, `run_ceph_s3tests.sh` automatically appends versioning exclusion tokens (plus POSIX file-vs-directory collision deselections) when `STORAGE_BACKEND=filetree`.
 
 ## Running Locally
 
@@ -37,12 +43,12 @@ STORAGE_BACKEND=filetree ./tests/conformance/run_ceph_s3tests.sh
 
 Useful local flags and overrides:
 
-- `--bootstrap-only` — boots `snowy serve --dev`, mints `main` and `alt` credentials via the `snowy` CLI, verifies the default bucket backend override, generates and validates `s3tests.conf`, and parses the exclusion manifest without requiring network access.
-- `--print-exclusions` — validates `ceph_s3_tests_exclusions.txt` and prints the generated `pytest -k` expression.
+- `--bootstrap-only` — boots `snowy serve --dev`, mints `main`, `alt`, and `tenant` credentials via the `snowy` CLI, verifies the default bucket backend override, generates and validates `s3tests.conf`, and parses the exclusion manifest without requiring network access.
+- `--print-exclusions` — validates `ceph_s3_tests_exclusions.txt` against supported sentinel nodeids (core S3, versioning, tagging, lifecycle, and persisted HTTP headers) and prints the generated `pytest -k` expression for the active `STORAGE_BACKEND` (`cas` or `filetree`).
 - `CEPH_S3TESTS_DIR=/path/to/s3-tests` — reuse an existing local clone instead of fetching from GitHub.
 - `SNOWY_BIN=/path/to/snowy` — override the `snowy` binary path.
 
 ## Maintaining Exclusions & Pass-Lists
 
 - **`tigris_passlist.txt`** is a monotonic pass-list ratchet: only add newly passing operations (sorted alphabetically); never remove passing operations to hide regressions.
-- **`ceph_s3_tests_exclusions.txt`** documents out-of-scope `v0.1.0` S3 features (versioning, multi-grantee ACLs, full IAM/STS policies, tagging, lifecycle, object lock, SSE/KMS, website, logging, notifications, replication, Glacier/restore, S3 Select, SigV2, and Ceph RGW-specific extensions). Each section carries a comment explaining why the group is excluded. Remove patterns as SnowyS3 implements additional subresources.
+- **`ceph_s3_tests_exclusions.txt`** documents remaining out-of-scope S3 features (MFA Delete, multi-grantee ACLs, full IAM/STS policies, lifecycle storage-class transitions, Ceph RGW `rgw_lc_debug_interval`-dependent lifecycle execution tests, `x-amz-expiration` response headers, object lock, SSE/KMS, website, logging, notifications, replication, Glacier/restore, S3 Select, SigV2, and Ceph RGW-specific extensions). Each section carries a comment explaining why the group is excluded. Remove patterns as SnowyS3 implements additional subresources.

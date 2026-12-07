@@ -38,8 +38,8 @@ All remote commands resolve settings in strict order:
 
 - `-o table` *(default)*: Human-readable deterministic aligned table.
 - `-o json` / `-o yaml`: Structured `snake_case` output for scripts and automation.
-- Destructive commands (`delete`, `bucket scan --prune`, `s3 rm --recursive`, `restore`) prompt for confirmation interactively unless `-y` / `--yes` is passed.
-- `snowy bucket delete <bucket> --force` additionally authorizes deleting a non-empty bucket (server-side `DELETE /snowy/api/v1/buckets/{bucket}?force=true`). Combine `--force -y` for non-interactive force deletion.
+- Destructive commands (`delete`, `bucket scan --prune`, `s3 rm --recursive`, `s3 rm --all-versions`, `restore`) prompt for confirmation interactively unless `-y` / `--yes` is passed (non-TTY runs without `-y` fail immediately).
+- `snowy bucket delete <bucket> --force` additionally authorizes deleting a non-empty bucket (server-side `DELETE /snowy/api/v1/buckets/{bucket}?force=true`, purging all versions, delete markers, tags, and active multipart uploads). Combine `--force -y` for non-interactive force deletion.
 
 ---
 
@@ -54,7 +54,7 @@ All remote commands resolve settings in strict order:
 | `snowy logout` | Revoke the current Bearer token on the server and clear it from the profile. |
 | `snowy whoami` | Display the currently authenticated principal and role. |
 | `snowy status` | Display server status, version, bucket count, corruption counts, and scrubber state. |
-| `snowy version` | Print `snowy` binary version, commit, and build date. |
+| `snowy version` / `snowy --version` (`-v`) | Print `snowy` binary version, commit, and build date (`--version` and `-v` match `snowy version` identically). |
 
 ### Users & Principals (`snowy user`)
 
@@ -66,7 +66,7 @@ All remote commands resolve settings in strict order:
 | `snowy user update <user> [--role ...] [--password ...] [--disabled=true\|false]` | Update role, password, or disable/re-enable a principal (`admin`). |
 | `snowy user delete <user> [-y]` | Delete a principal (`admin`; last enabled `human` `admin` is protected). |
 
-### Buckets, Grants & Filetree Scans (`snowy bucket`)
+### Buckets, Grants, Versioning, Lifecycle & Filetree Scans (`snowy bucket`)
 
 | Command | Description |
 | :--- | :--- |
@@ -74,8 +74,15 @@ All remote commands resolve settings in strict order:
 | `snowy bucket get <bucket>` | Show bucket metadata, backend type, quotas, and usage counters. |
 | `snowy bucket create <bucket> [--type cas\|filetree\|memory] [--access private\|download\|public] [--max-bytes ...] [--max-objects ...] [--owner ...] [--cors ...]` | Create a new bucket. |
 | `snowy bucket update <bucket> [--access ...] [--max-bytes ...] [--max-objects ...] [--owner ...] [--cors ...]` | Update bucket settings or quotas. |
-| `snowy bucket delete <bucket> [--force] [-y]` | Delete an empty bucket, or a non-empty bucket with `--force`. |
+| `snowy bucket delete <bucket> [--force] [-y]` | Delete an empty bucket, or a non-empty bucket (including all versions and delete markers) with `--force`. |
 | `snowy bucket scan <bucket> [--dry-run] [--prune] [--no-wait] [-y]` | Scan a `filetree` bucket for out-of-band disk changes. |
+| `snowy bucket versioning get <bucket>` | Show the bucket's Object Versioning status (`Unversioned`, `Enabled`, or `Suspended`). |
+| `snowy bucket versioning enable <bucket>` | Enable Object Versioning on a `cas` or `memory` bucket (rejected with `400 InvalidBucketState` on `filetree`). |
+| `snowy bucket versioning suspend <bucket>` | Suspend Object Versioning on a `cas` or `memory` bucket. |
+| `snowy bucket lifecycle get <bucket>` | Display the bucket's current S3 Lifecycle configuration (`table`, `json`, `yaml`, or `xml`). |
+| `snowy bucket lifecycle set <bucket> -f/--file <path\|->` | Upload an S3 Lifecycle XML configuration from a local file or `stdin` (`-`). |
+| `snowy bucket lifecycle delete <bucket> [-y]` | Remove the bucket's S3 Lifecycle configuration. |
+| `snowy bucket lifecycle run <bucket> [--dry-run]` | Trigger on-demand lifecycle evaluation via the Control Plane (`--dry-run` previews candidate expirations without mutating data). |
 | `snowy bucket grants <bucket>` | List collaborator grants on a bucket. |
 | `snowy bucket grant <bucket> <user> --permissions read,write,delete,list,manage` | Grant or update a principal's permissions on a bucket. |
 | `snowy bucket ungrant <bucket> <user>` | Revoke a principal's grant on a bucket. |
@@ -119,33 +126,49 @@ All remote commands resolve settings in strict order:
 `snowy s3` is strictly explicit:
 - It **never** reads `~/.aws/credentials`, `~/.aws/config`, or EC2 IMDS.
 - It **never** auto-mints hidden S3 keys in the background.
-- Credentials resolve strictly from: `SNOWY_ACCESS_KEY_ID` / `SNOWY_SECRET_ACCESS_KEY` / `SNOWY_SESSION_TOKEN` -> `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` -> active profile in `profiles.yaml`.
+- Credentials resolve strictly from: `--access-key` / `--secret-key` CLI flags -> `SNOWY_ACCESS_KEY_ID` / `SNOWY_SECRET_ACCESS_KEY` / `SNOWY_SESSION_TOKEN` -> `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` -> active profile in `profiles.yaml`.
 - If credentials are missing, `snowy s3` exits with a hint to run `snowy key create --save` or set `SNOWY_ACCESS_KEY_ID` and `SNOWY_SECRET_ACCESS_KEY`.
 
 ### Commands
 
 | Command | Description |
 | :--- | :--- |
-| `snowy s3 ls [s3://bucket[/prefix]] [-r/--recursive]` | List buckets (no arg), or list objects/common prefixes (`-r` lists recursively without `/` delimiter). |
-| `snowy s3 cp <src> <dst> [-r/--recursive]` | Copy local ↔ S3, S3 ↔ S3, or stream stdin/stdout using `-`. |
-| `snowy s3 mv <src> <dst> [-r/--recursive]` | Move objects: uses atomic `RenameObject` for same-bucket S3→S3 moves (zero payload copy), falls back to `CopyObject` + `DeleteObject` across buckets, and streams + deletes source for local ↔ S3 moves. |
-| `snowy s3 stat s3://<bucket>/<key>` | Display object metadata (`HeadObject`: size, ETag, Content-Type, Last-Modified, user metadata). |
-| `snowy s3 rm s3://<bucket>[/<key>] [-r/--recursive] [-y/--yes]` | Delete a single object or recursively delete all objects under a prefix. |
+| `snowy s3 ls [s3://bucket[/prefix]] [-r/--recursive] [--versions]` | List buckets (no arg), current objects/common prefixes (`-r` omits `/` delimiter), or all object versions and delete markers (`--versions` via `ListObjectVersions`). |
+| `snowy s3 cp <src> <dst> [-r/--recursive] [--version-id <id>] [--tags k1=v1[,k2=v2]]` | Copy local ↔ S3, S3 ↔ S3, or stream stdin/stdout using `-`. `--version-id` targets a specific S3 source version; `--tags` attaches `x-amz-tagging` on upload or copy. |
+| `snowy s3 mv <src> <dst> [-r/--recursive]` | Move objects: uses atomic `RenameObject` for same-bucket S3→S3 moves on unversioned buckets (zero payload copy), automatically falls back to `CopyObject` + `DeleteObject` across buckets or when `RenameObject` returns `400 InvalidBucketState` on versioned/suspended buckets, and streams + deletes source for local ↔ S3 moves. |
+| `snowy s3 stat s3://<bucket>/<key> [--version-id <id>]` | Display object metadata (`HeadObject`: size, ETag, Content-Type, Last-Modified, `VersionId`, `TagCount`, and user metadata) for the latest or targeted version. |
+| `snowy s3 rm s3://<bucket>[/<key>] [-r/--recursive] [--version-id <id>] [--all-versions] [-y/--yes]` | Delete a single object (inserts a delete marker on versioned buckets), permanently delete a specific version or delete marker (`--version-id`), or permanently delete all versions and delete markers (`--all-versions`, requires confirmation or `-y`). |
+| `snowy s3 tag get s3://<bucket>/<key> [--version-id <id>]` | Display object tags (`GetObjectTagging`) in `table`, `json`, or `yaml`. |
+| `snowy s3 tag set s3://<bucket>/<key> <k1=v1> [k2=v2 ...] [--version-id <id>]` | Replace object tags (`PutObjectTagging`) on the latest or targeted version. |
+| `snowy s3 tag rm s3://<bucket>/<key> [--version-id <id>]` | Delete all object tags (`DeleteObjectTagging`) from the latest or targeted version. |
 | `snowy s3 presign s3://<bucket>/<key> [--ttl 15m] [--method GET\|PUT]` | Generate a SigV4 presigned URL (default `15m`, `GET`). |
 
-### Streaming `stdin` / `stdout` Examples
+### Streaming, Versioning, Tagging & Lifecycle Examples
 
 `snowy s3 cp - s3://...` streams directly via multipart upload chunks without buffering the entire input into RAM:
 
 ```sh
-# Stream a compressed tarball directly into S3 without a local temp file
-tar czf - ./project | snowy s3 cp - s3://backups/project.tar.gz
+# Stream a compressed tarball directly into S3 with object tags
+tar czf - ./project | snowy s3 cp - s3://backups/project.tar.gz --tags env=prod,app=web
 
 # Stream an object to stdout
 snowy s3 cp s3://backups/project.tar.gz - | tar tzf -
 
-# Atomically rename an object within the same bucket (zero bytes copied)
+# Atomically rename an object within an unversioned bucket (zero bytes copied;
+# on versioned buckets snowy s3 mv falls back automatically to CopyObject + DeleteObject)
 snowy s3 mv s3://data/staging/report.parquet s3://data/final/report.parquet
+
+# Enable versioning, inspect version history, download an older version, and manage tags
+snowy bucket versioning enable artifacts
+snowy s3 ls --versions s3://artifacts/
+snowy s3 stat s3://artifacts/model.bin --version-id <version-id>
+snowy s3 cp s3://artifacts/model.bin ./model-old.bin --version-id <version-id>
+snowy s3 tag set s3://artifacts/model.bin stage=release --version-id <version-id>
+snowy s3 tag get s3://artifacts/model.bin --version-id <version-id>
+
+# Configure and dry-run bucket lifecycle rules
+snowy bucket lifecycle set artifacts --file ./lifecycle.xml
+snowy bucket lifecycle run artifacts --dry-run
 ```
 
 ---
@@ -165,4 +188,4 @@ source <(snowy completion zsh)
 snowy completion fish | source
 ```
 
-`snowy s3` supports dynamic tab completion for `s3://` bucket names and `s3://bucket/prefix` keys with a built-in `1s` timeout so unreachable servers never stall your shell prompt.
+`snowy s3` (including `ls`, `cp`, `mv`, `stat`, `rm`, `tag`, and `presign`) supports dynamic tab completion for `s3://` bucket names and `s3://bucket/prefix` keys with a built-in `1s` timeout so unreachable servers never stall your shell prompt.

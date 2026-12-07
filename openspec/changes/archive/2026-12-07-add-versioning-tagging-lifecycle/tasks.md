@@ -24,10 +24,10 @@
 
 ## 4. PR 4D — CLI Extensions, Conformance Ratchet & Documentation
 
-- [ ] 4.1 Wire root `snowy --version` / `-v`, `snowy bucket versioning get|enable|suspend <bucket>`, `snowy bucket lifecycle get|set|delete|run [--dry-run] <bucket>`, `snowy s3 ls --versions`, `cp --version-id`/`--tags`, `stat --version-id`, `rm --version-id`/`--all-versions` (with non-TTY `-y` guard), `tag get|set|rm`, and `mv` automatic `CopyObject`+`DeleteObject` fallback on `400 InvalidBucketState`; verify with `tests/cli/` `.txtar` tests using isolated `HOME`/`XDG_CONFIG_HOME`.
-- [ ] 4.2 Update `tests/conformance/snowy_s3tests_plugin.py` for version-aware `nuke_bucket`, un-exclude newly supported Versioning, Tagging, Lifecycle, and HTTP header tests in `tests/conformance/ceph_s3_tests_exclusions.txt`, run live `s3-tests.yml` across `cas` and `filetree`, and ratchet `tests/conformance/tigris_passlist.txt` upward.
-- [ ] 4.3 Update `README.md` and Hugo docs (`site/content/docs/`: `getting-started.md` with `mise` install, `configuration.md`, `storage-backends.md`, `cli-reference.md`, `operations.md`, `s3-compatibility.md`); verify with `mise run docs:build`.
-- [ ] 4.4 Sync remaining PR 4D CLI/conformance requirements into canonical `openspec/specs/` and verify full repo checks (`mise run check`).
+- [x] 4.1 Wire root `snowy --version` / `-v`, `snowy bucket versioning get|enable|suspend <bucket>`, `snowy bucket lifecycle get|set|delete|run [--dry-run] <bucket>`, `snowy s3 ls --versions`, `cp --version-id`/`--tags`, `stat --version-id`, `rm --version-id`/`--all-versions` (with non-TTY `-y` guard), `tag get|set|rm`, and `mv` automatic `CopyObject`+`DeleteObject` fallback on `400 InvalidBucketState`; verify with `tests/cli/` `.txtar` tests using isolated `HOME`/`XDG_CONFIG_HOME`.
+- [x] 4.2 Update `tests/conformance/snowy_s3tests_plugin.py` for version-aware `nuke_bucket`, un-exclude newly supported Versioning, Tagging, Lifecycle, and HTTP header tests in `tests/conformance/ceph_s3_tests_exclusions.txt`, run live `s3-tests.yml` across `cas` and `filetree`, and ratchet `tests/conformance/tigris_passlist.txt` upward.
+- [x] 4.3 Update `README.md` and Hugo docs (`site/content/docs/`: `getting-started.md` with `mise` install, `configuration.md`, `storage-backends.md`, `cli-reference.md`, `operations.md`, `s3-compatibility.md`); verify with `mise run docs:build`.
+- [x] 4.4 Sync remaining PR 4D CLI/conformance requirements into canonical `openspec/specs/` and verify full repo checks (`mise run check`).
 
 ## Workflow follow-up
 

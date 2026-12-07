@@ -2,6 +2,13 @@
 
 exec snowy version
 stdout '^snowy '
+cp stdout version.out
+
+exec snowy --version
+cmp stdout version.out
+
+exec snowy -v
+cmp stdout version.out
 
 exec snowy completion bash
 stdout '__start_snowy'
@@ -19,12 +26,17 @@ exec snowy serve --help
 ! stdout '--addr'
 ! stdout '--token'
 ! stdout '--profile'
+! stdout '--access-key'
+! stdout '--version'
 stdout '--db-dir'
 stdout '--trusted-proxies'
+stdout '--lifecycle-interval'
 
 exec snowy restore --help
 ! stdout '--addr'
 ! stdout '--token'
 ! stdout '--profile'
+! stdout '--access-key'
+! stdout '--version'
 stdout '--db-dir'
 stdout '--yes'

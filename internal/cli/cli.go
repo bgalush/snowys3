@@ -41,9 +41,11 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "snowy",
 		Short:         "SnowyS3 S3-compatible object storage server and CLI",
+		Version:       formatVersionLine(),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	root.SetVersionTemplate("{{.Version}}\n")
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetIn(in)
 	root.SetOut(out)
@@ -60,13 +62,17 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 	return root
 }
 
+func formatVersionLine() string {
+	return fmt.Sprintf("snowy %s (%s, %s)", build.Version, build.Commit, build.Date)
+}
+
 func newVersionCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",
 		Short: "Print version information",
 		Args:  cobra.NoArgs,
 		Run: func(cmd *cobra.Command, _ []string) {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "snowy %s (%s, %s)\n", build.Version, build.Commit, build.Date)
+			_, _ = fmt.Fprintln(cmd.OutOrStdout(), formatVersionLine())
 		},
 	}
 }
