@@ -103,7 +103,7 @@ func newS3Cmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "s3",
-		Short: "S3 data-plane operations (ls, cp, mv, stat, rm, tag, presign)",
+		Short: "S3 data-plane operations (ls, cp, mv, stat, rm, tag, lock, presign)",
 	}
 	flags.bind(cmd.PersistentFlags())
 
@@ -114,6 +114,7 @@ func newS3Cmd() *cobra.Command {
 		newS3StatCmd(rt),
 		newS3RmCmd(rt),
 		newS3TagCmd(rt),
+		newS3LockCmd(rt),
 		newS3PresignCmd(rt),
 	)
 	return cmd
@@ -144,19 +145,22 @@ type s3VersionListItem struct {
 }
 
 type s3StatResult struct {
-	Bucket            string            `json:"bucket" yaml:"bucket"`
-	Key               string            `json:"key" yaml:"key"`
-	VersionID         string            `json:"version_id,omitempty" yaml:"version_id,omitempty"`
-	Size              int64             `json:"size" yaml:"size"`
-	ETag              string            `json:"etag" yaml:"etag"`
-	ContentType       string            `json:"content_type" yaml:"content_type"`
-	LastModified      string            `json:"last_modified" yaml:"last_modified"`
-	ChecksumAlgorithm string            `json:"checksum_algorithm,omitempty" yaml:"checksum_algorithm,omitempty"`
-	ChecksumType      string            `json:"checksum_type,omitempty" yaml:"checksum_type,omitempty"`
-	ChecksumValue     string            `json:"checksum_value,omitempty" yaml:"checksum_value,omitempty"`
-	PartsCount        int32             `json:"parts_count,omitempty" yaml:"parts_count,omitempty"`
-	TagCount          int32             `json:"tag_count,omitempty" yaml:"tag_count,omitempty"`
-	Metadata          map[string]string `json:"metadata,omitempty" yaml:"metadata,omitempty"`
+	Bucket                    string            `json:"bucket" yaml:"bucket"`
+	Key                       string            `json:"key" yaml:"key"`
+	VersionID                 string            `json:"version_id,omitempty" yaml:"version_id,omitempty"`
+	Size                      int64             `json:"size" yaml:"size"`
+	ETag                      string            `json:"etag" yaml:"etag"`
+	ContentType               string            `json:"content_type" yaml:"content_type"`
+	LastModified              string            `json:"last_modified" yaml:"last_modified"`
+	ChecksumAlgorithm         string            `json:"checksum_algorithm,omitempty" yaml:"checksum_algorithm,omitempty"`
+	ChecksumType              string            `json:"checksum_type,omitempty" yaml:"checksum_type,omitempty"`
+	ChecksumValue             string            `json:"checksum_value,omitempty" yaml:"checksum_value,omitempty"`
+	PartsCount                int32             `json:"parts_count,omitempty" yaml:"parts_count,omitempty"`
+	TagCount                  int32             `json:"tag_count,omitempty" yaml:"tag_count,omitempty"`
+	ObjectLockMode            string            `json:"object_lock_mode,omitempty" yaml:"object_lock_mode,omitempty"`
+	ObjectLockRetainUntilDate string            `json:"object_lock_retain_until_date,omitempty" yaml:"object_lock_retain_until_date,omitempty"`
+	ObjectLockLegalHoldStatus string            `json:"object_lock_legal_hold_status,omitempty" yaml:"object_lock_legal_hold_status,omitempty"`
+	Metadata                  map[string]string `json:"metadata,omitempty" yaml:"metadata,omitempty"`
 }
 
 func newS3LsCmd(rt *s3Runtime) *cobra.Command {
@@ -444,21 +448,28 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 			etag := strings.Trim(aws.ToString(resp.ETag), "\"")
 			csAlg, csType, csVal := extractHeadObjectChecksum(resp)
 			partsCount := resolveStatPartsCount(cmd.Context(), client, uri, input.VersionId, resp, etag, csType)
+			var lockRetainUntil string
+			if resp.ObjectLockRetainUntilDate != nil {
+				lockRetainUntil = resp.ObjectLockRetainUntilDate.UTC().Format(time.RFC3339)
+			}
 
 			res := s3StatResult{
-				Bucket:            uri.Bucket,
-				Key:               uri.Key,
-				VersionID:         aws.ToString(resp.VersionId),
-				Size:              aws.ToInt64(resp.ContentLength),
-				ETag:              etag,
-				ContentType:       aws.ToString(resp.ContentType),
-				LastModified:      lastMod,
-				ChecksumAlgorithm: csAlg,
-				ChecksumType:      csType,
-				ChecksumValue:     csVal,
-				PartsCount:        partsCount,
-				TagCount:          aws.ToInt32(resp.TagCount),
-				Metadata:          resp.Metadata,
+				Bucket:                    uri.Bucket,
+				Key:                       uri.Key,
+				VersionID:                 aws.ToString(resp.VersionId),
+				Size:                      aws.ToInt64(resp.ContentLength),
+				ETag:                      etag,
+				ContentType:               aws.ToString(resp.ContentType),
+				LastModified:              lastMod,
+				ChecksumAlgorithm:         csAlg,
+				ChecksumType:              csType,
+				ChecksumValue:             csVal,
+				PartsCount:                partsCount,
+				TagCount:                  aws.ToInt32(resp.TagCount),
+				ObjectLockMode:            string(resp.ObjectLockMode),
+				ObjectLockRetainUntilDate: lockRetainUntil,
+				ObjectLockLegalHoldStatus: string(resp.ObjectLockLegalHoldStatus),
+				Metadata:                  resp.Metadata,
 			}
 
 			if format != "table" {
@@ -563,6 +574,15 @@ func writeS3StatTable(out io.Writer, res s3StatResult) error {
 	if res.TagCount > 0 {
 		_, _ = fmt.Fprintf(tw, "TagCount:\t%d\n", res.TagCount)
 	}
+	if res.ObjectLockMode != "" {
+		_, _ = fmt.Fprintf(tw, "ObjectLockMode:\t%s\n", sanitizeDisplayText(res.ObjectLockMode))
+	}
+	if res.ObjectLockRetainUntilDate != "" {
+		_, _ = fmt.Fprintf(tw, "ObjectLockRetainUntilDate:\t%s\n", sanitizeDisplayText(res.ObjectLockRetainUntilDate))
+	}
+	if res.ObjectLockLegalHoldStatus != "" {
+		_, _ = fmt.Fprintf(tw, "ObjectLockLegalHoldStatus:\t%s\n", sanitizeDisplayText(res.ObjectLockLegalHoldStatus))
+	}
 	if len(res.Metadata) > 0 {
 		keys := make([]string, 0, len(res.Metadata))
 		for k := range res.Metadata {
@@ -598,10 +618,11 @@ func sanitizeDisplayText(s string) string {
 
 func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 	var (
-		recursive   bool
-		allVersions bool
-		versionID   string
-		yes         bool
+		recursive        bool
+		allVersions      bool
+		versionID        string
+		bypassGovernance bool
+		yes              bool
 	)
 
 	cmd := &cobra.Command{
@@ -616,7 +637,7 @@ func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 			}
 
 			if allVersions {
-				return runS3RmAllVersionsCmd(cmd, rt, args[0], recursive, yes)
+				return runS3RmAllVersionsCmd(cmd, rt, args[0], recursive, bypassGovernance, yes)
 			}
 
 			if !recursive {
@@ -636,6 +657,9 @@ func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 				}
 				if vid != "" {
 					input.VersionId = aws.String(vid)
+				}
+				if bypassGovernance {
+					input.BypassGovernanceRetention = aws.Bool(true)
 				}
 				if _, err := client.DeleteObject(cmd.Context(), input); err != nil {
 					return formatS3ErrorValue(err)
@@ -661,17 +685,18 @@ func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 			}
 			defer cleanup()
 
-			return runS3RmRecursive(cmd.Context(), client, uri, cmd.OutOrStdout())
+			return runS3RmRecursive(cmd.Context(), client, uri, bypassGovernance, cmd.OutOrStdout())
 		},
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "Recursively delete all objects under prefix")
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Permanently delete a specific object version or delete marker")
 	cmd.Flags().BoolVar(&allVersions, "all-versions", false, "Permanently delete all object versions and delete markers")
+	cmd.Flags().BoolVar(&bypassGovernance, "bypass-governance", false, "Bypass active GOVERNANCE Object Lock retention (admin/owner only)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm destructive deletion without interactive prompt")
 	return cmd
 }
 
-func runS3RmAllVersionsCmd(cmd *cobra.Command, rt *s3Runtime, rawURI string, recursive, yes bool) error {
+func runS3RmAllVersionsCmd(cmd *cobra.Command, rt *s3Runtime, rawURI string, recursive, bypassGovernance, yes bool) error {
 	var (
 		uri    S3URI
 		err    error
@@ -690,6 +715,9 @@ func runS3RmAllVersionsCmd(cmd *cobra.Command, rt *s3Runtime, rawURI string, rec
 		}
 		prompt = fmt.Sprintf("Permanently delete all versions and delete markers for %s?", uri.String())
 	}
+	if bypassGovernance {
+		prompt = strings.TrimSuffix(prompt, "?") + " (bypassing GOVERNANCE retention)?"
+	}
 	if err := ConfirmDestructive(cmd, yes, prompt); err != nil {
 		return err
 	}
@@ -699,10 +727,10 @@ func runS3RmAllVersionsCmd(cmd *cobra.Command, rt *s3Runtime, rawURI string, rec
 	}
 	defer cleanup()
 
-	return runS3RmAllVersions(cmd.Context(), client, uri, recursive, cmd.OutOrStdout())
+	return runS3RmAllVersions(cmd.Context(), client, uri, recursive, bypassGovernance, cmd.OutOrStdout())
 }
 
-func runS3RmAllVersions(ctx context.Context, client *s3.Client, uri S3URI, recursive bool, out io.Writer) error {
+func runS3RmAllVersions(ctx context.Context, client *s3.Client, uri S3URI, recursive, bypassGovernance bool, out io.Writer) error {
 	var prefix *string
 	if uri.Key != "" {
 		prefix = aws.String(uri.Key)
@@ -728,7 +756,7 @@ func runS3RmAllVersions(ctx context.Context, client *s3.Client, uri S3URI, recur
 			break
 		}
 
-		deletedThisPage, err := deleteS3VersionBatches(ctx, client, uri.Bucket, matches, out)
+		deletedThisPage, err := deleteS3VersionBatches(ctx, client, uri.Bucket, matches, bypassGovernance, out)
 		totalDeleted += deletedThisPage
 		if err != nil {
 			return err
@@ -762,17 +790,21 @@ func collectMatchingVersionIDs(page *s3.ListObjectVersionsOutput, targetKey stri
 	return matches
 }
 
-func deleteS3VersionBatches(ctx context.Context, client *s3.Client, bucket string, objects []types.ObjectIdentifier, out io.Writer) (int, error) {
+func deleteS3VersionBatches(ctx context.Context, client *s3.Client, bucket string, objects []types.ObjectIdentifier, bypassGovernance bool, out io.Writer) (int, error) {
 	deletedTotal := 0
 	for start := 0; start < len(objects); start += s3DeleteBatchSize {
 		end := min(start+s3DeleteBatchSize, len(objects))
-		resp, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		delInput := &s3.DeleteObjectsInput{
 			Bucket: aws.String(bucket),
 			Delete: &types.Delete{
 				Objects: objects[start:end],
 				Quiet:   aws.Bool(false),
 			},
-		})
+		}
+		if bypassGovernance {
+			delInput.BypassGovernanceRetention = aws.Bool(true)
+		}
+		resp, err := client.DeleteObjects(ctx, delInput)
 		if err != nil {
 			return deletedTotal, formatS3ErrorValue(err)
 		}
@@ -797,7 +829,7 @@ func deleteS3VersionBatches(ctx context.Context, client *s3.Client, bucket strin
 	return deletedTotal, nil
 }
 
-func runS3RmRecursive(ctx context.Context, client *s3.Client, uri S3URI, out io.Writer) error {
+func runS3RmRecursive(ctx context.Context, client *s3.Client, uri S3URI, bypassGovernance bool, out io.Writer) error {
 	input := &s3.ListObjectsV2Input{
 		Bucket: aws.String(uri.Bucket),
 	}
@@ -811,13 +843,17 @@ func runS3RmRecursive(ctx context.Context, client *s3.Client, uri S3URI, out io.
 		if len(batch) == 0 {
 			return nil
 		}
-		resp, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		delInput := &s3.DeleteObjectsInput{
 			Bucket: aws.String(uri.Bucket),
 			Delete: &types.Delete{
 				Objects: batch,
 				Quiet:   aws.Bool(false),
 			},
-		})
+		}
+		if bypassGovernance {
+			delInput.BypassGovernanceRetention = aws.Bool(true)
+		}
+		resp, err := client.DeleteObjects(ctx, delInput)
 		if err != nil {
 			return formatS3ErrorValue(err)
 		}

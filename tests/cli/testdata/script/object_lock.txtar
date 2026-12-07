@@ -1,0 +1,135 @@
+# End-to-end testscript for Phase 6B Object Lock (WORM) CLI commands:
+# - snowy bucket create --object-lock (cas succeeds, filetree rejected) & bucket get/list fields
+# - snowy bucket lock get|enable|set-default (including 404 & unversioned 400 InvalidBucketState)
+# - snowy s3 cp --lock-mode --lock-retain-until --lock-legal-hold (and DefaultRetention auto-checksum)
+# - snowy s3 stat displaying ObjectLockMode / ObjectLockRetainUntilDate / ObjectLockLegalHoldStatus
+# - snowy s3 lock get|set-retention|set-legal-hold (including --clear --bypass-governance)
+# - snowy s3 rm --bypass-governance (--version-id & --all-versions)
+# - snowy bucket delete --force --bypass-governance (including guard requiring --force)
+
+[!exec:sh] skip 'requires POSIX sh for background server readiness wait'
+
+# 1. Start an ephemeral SnowyS3 server on dedicated port 19890 and authenticate.
+exec snowy serve --dev --listen=127.0.0.1:19890 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+exec sh -c 'for i in $(seq 1 80); do snowy status --addr=http://127.0.0.1:19890 >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1'
+
+exec snowy login --addr=http://127.0.0.1:19890 --username=admin --password=supersecretpass
+exec snowy key create ol-key --grants=inherit --save
+
+# 2. Create an Object Lock-enabled CAS bucket; verify filetree rejection and `bucket get` / `bucket list` output.
+exec snowy bucket create worm --type=cas --object-lock
+stdout 'VERSIONING\s+enabled'
+stdout 'OBJECT_LOCK\s+true'
+
+exec snowy bucket get worm -o json
+stdout '"versioning_status": "enabled"'
+stdout '"object_lock_enabled": true'
+
+exec snowy bucket list -o json
+stdout '"object_lock_enabled": true'
+
+! exec snowy bucket create ft-worm --type=filetree --object-lock
+stderr 'filetree|object_lock'
+
+# 3. Enable Object Lock on an existing versioned bucket and configure default retention.
+exec snowy bucket create existing --type=cas
+
+! exec snowy bucket lock get existing
+stderr 'ObjectLockConfigurationNotFoundError'
+
+! exec snowy bucket lock enable existing
+stderr 'InvalidBucketState'
+
+exec snowy bucket versioning enable existing
+exec snowy bucket lock enable existing
+stdout 'OBJECT_LOCK\s+Enabled'
+
+exec snowy bucket lock set-default existing --mode GOVERNANCE --days 30
+stdout 'DEFAULT_MODE\s+GOVERNANCE'
+stdout 'DEFAULT_DAYS\s+30'
+
+exec snowy bucket lock get existing -o json
+stdout '"object_lock_enabled": "Enabled"'
+stdout '"default_mode": "GOVERNANCE"'
+stdout '"default_days": 30'
+
+# Upload without explicit --lock-* or --checksum-algorithm to a DefaultRetention bucket.
+exec snowy s3 cp payload.txt s3://existing/default.txt
+exec snowy s3 stat s3://existing/default.txt
+stdout 'ObjectLockMode:\s+GOVERNANCE'
+stdout 'ObjectLockRetainUntilDate:'
+
+# 4. Upload with explicit --lock-* flags, inspect via `s3 stat` & `s3 lock get`, mutate retention & legal hold.
+exec snowy s3 cp --lock-mode GOVERNANCE --lock-retain-until 2099-01-01T00:00:00Z --lock-legal-hold ON payload.txt s3://worm/snap.txt
+
+exec snowy s3 stat s3://worm/snap.txt
+stdout 'ObjectLockMode:\s+GOVERNANCE'
+stdout 'ObjectLockRetainUntilDate:\s+2099-01-01T00:00:00Z'
+stdout 'ObjectLockLegalHoldStatus:\s+ON'
+
+exec snowy s3 stat s3://worm/snap.txt -o json
+stdout '"object_lock_mode": "GOVERNANCE"'
+stdout '"object_lock_retain_until_date": "2099-01-01T00:00:00Z"'
+stdout '"object_lock_legal_hold_status": "ON"'
+
+exec snowy s3 lock get s3://worm/snap.txt
+stdout 'RETENTION_MODE\s+GOVERNANCE'
+stdout 'RETAIN_UNTIL\s+2099-01-01T00:00:00Z'
+stdout 'LEGAL_HOLD\s+ON'
+
+exec snowy s3 lock get s3://worm/snap.txt -o json
+stdout '"mode": "GOVERNANCE"'
+stdout '"legal_hold_status": "ON"'
+
+# Extend retention without bypass; shorten requires --bypass-governance; clear requires --bypass-governance.
+exec snowy s3 lock set-retention s3://worm/snap.txt --mode GOVERNANCE --retain-until 2099-06-01T00:00:00Z
+stdout 'RETAIN_UNTIL\s+2099-06-01T00:00:00Z'
+
+! exec snowy s3 lock set-retention s3://worm/snap.txt --mode GOVERNANCE --retain-until 2099-02-01T00:00:00Z
+stderr 'AccessDenied'
+
+exec snowy s3 lock set-retention s3://worm/snap.txt --mode GOVERNANCE --retain-until 2099-02-01T00:00:00Z --bypass-governance
+stdout 'RETAIN_UNTIL\s+2099-02-01T00:00:00Z'
+
+! exec snowy s3 lock set-retention s3://worm/snap.txt --clear
+stderr '--clear requires --bypass-governance'
+
+exec snowy s3 lock set-retention s3://worm/snap.txt --clear --bypass-governance
+stdout 'cleared retention on s3://worm/snap\.txt'
+
+exec snowy s3 lock get s3://worm/snap.txt
+stdout 'RETENTION_MODE\s+-'
+stdout 'LEGAL_HOLD\s+ON'
+
+# Re-apply GOVERNANCE retention, lift LegalHold OFF, and purge via `s3 rm --all-versions --bypass-governance -y`.
+exec snowy s3 lock set-retention s3://worm/snap.txt --mode GOVERNANCE --retain-until 2099-01-01T00:00:00Z
+
+! exec snowy s3 rm --all-versions --bypass-governance -y s3://worm/snap.txt
+stderr 'AccessDenied'
+
+exec snowy s3 lock set-legal-hold s3://worm/snap.txt --status OFF
+stdout 'LEGAL_HOLD\s+OFF'
+
+! exec snowy s3 rm --all-versions -y s3://worm/snap.txt
+stderr 'AccessDenied'
+
+exec snowy s3 rm --all-versions --bypass-governance -y s3://worm/snap.txt
+stdout 'deleted s3://worm/snap\.txt \(version '
+
+# 5. Control-Plane `bucket delete --force --bypass-governance` guard and execution.
+! exec snowy bucket delete existing --bypass-governance -y
+stderr '--bypass-governance requires --force'
+
+! exec snowy bucket delete existing --force -y
+stderr 'lock|retention|governance|conflict|Cannot|cannot'
+
+exec snowy bucket delete existing --force --bypass-governance -y
+stdout 'Deleted bucket existing\.'
+
+exec snowy bucket delete worm --force -y
+stdout 'Deleted bucket worm\.'
+
+kill
+
+-- payload.txt --
+worm-test-data

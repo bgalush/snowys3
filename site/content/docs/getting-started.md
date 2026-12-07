@@ -140,8 +140,16 @@ snowy s3 cp s3://artifacts/hello.txt -
 
 # 6. Generate a 15-minute presigned GET URL
 snowy s3 presign s3://artifacts/hello.txt --ttl 15m
+
+# 7. (Optional) Create an immutable WORM backup bucket with Object Lock (cas or memory)
+snowy bucket create backups --type cas --object-lock
+snowy bucket lock set-default backups --mode GOVERNANCE --days 30
 ```
 
 {{< callout type="info" >}}
 `snowy s3` never reads `~/.aws/credentials`, `~/.aws/config`, or EC2 IMDS. It uses only explicit flags, `SNOWY_*` / `AWS_*` environment variables, or your SnowyS3 profile (`profiles.yaml`).
+{{< /callout >}}
+
+{{< callout type="tip" >}}
+New in `v0.4.0`: **S3 Object Lock / WORM** on `cas` and `memory` buckets provides `GOVERNANCE`/`COMPLIANCE` retention, `LegalHold`, bucket `<DefaultRetention>`, lock-aware lifecycle sweeps, and backup-safe RBAC so compromised backup keys cannot weaken retention or lift legal holds. See [S3 Compatibility & Conformance](../s3-compatibility/) and [Authentication, Users & RBAC](../authentication-and-rbac/).
 {{< /callout >}}

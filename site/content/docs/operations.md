@@ -11,9 +11,9 @@ Buckets with an S3 Lifecycle configuration (`PUT /{bucket}?lifecycle` or `snowy 
 
 - **Scheduled Sweep:** Runs in the background every `--lifecycle-interval` (`SNOWY_SERVER_LIFECYCLE_INTERVAL`, default `1h`; set to `0` to disable scheduled sweeps). Candidate scans paginate in bounded batches with short SQLite write transactions so lifecycle expirations never stall concurrent S3 traffic.
 - **Supported Actions:**
-  - `Expiration` (`Days`, `Date`): inserts a delete marker on versioned (`Enabled` / `Suspended`) buckets and permanently deletes matching objects on unversioned (`cas`, `filetree`, `memory`) buckets.
+  - `Expiration` (`Days`, `Date`): inserts a delete marker on versioned (`Enabled` / `Suspended`) and Object Lock buckets (preserving locked historical versions) and permanently deletes matching objects on unversioned (`cas`, `filetree`, `memory`) buckets.
   - `ExpiredObjectDeleteMarker`: permanently removes an orphaned latest delete marker when zero noncurrent versions remain for that key.
-  - `NoncurrentVersionExpiration`: permanently deletes noncurrent versions older than `NoncurrentDays` (measured precisely from each version's `noncurrent_since` timestamp), optionally retaining the newest `NewerNoncurrentVersions`.
+  - `NoncurrentVersionExpiration`: permanently deletes noncurrent versions older than `NoncurrentDays` (measured precisely from each version's `noncurrent_since` timestamp), optionally retaining the newest `NewerNoncurrentVersions`. On Object Lock buckets, any noncurrent version under active retention (`retain_until_date > now` UTC) or `LegalHold: ON` is skipped without failing the bucket sweep and counted in `SkippedLockedVersions` (`skipped_locked_versions`).
   - `AbortIncompleteMultipartUpload`: aborts incomplete multipart uploads older than `DaysAfterInitiation` and frees staged bytes/blobs.
 - **On-Demand Trigger & Dry-Run (`admin` or bucket owner):** Evaluate a single bucket immediately via the Control-Plane REST API or CLI (`POST /snowy/api/v1/buckets/{bucket}/lifecycle/run`, supporting `?dry_run=true` / `?dry_run=false`, documented in OpenAPI 3.1):
 
@@ -25,7 +25,25 @@ snowy bucket lifecycle run artifacts --dry-run
 snowy bucket lifecycle run artifacts
 ```
 
-Dry-run mode returns the exact candidate breakdown (`expired_objects`, `expired_delete_markers`, `expired_noncurrent_versions`, `aborted_multiparts`, `bytes_reclaimed`) without deleting data or incrementing Prometheus lifecycle counters.
+Dry-run and live runs return the exact breakdown (`expired_objects`, `expired_delete_markers`, `expired_noncurrent_versions`, `skipped_locked_versions`, `aborted_multiparts`, `bytes_reclaimed`), with dry-run mutating no data and incrementing no Prometheus lifecycle counters.
+
+---
+
+## Object Lock Force-Delete Guardrails (Control Plane)
+
+Control-Plane `DELETE /snowy/api/v1/buckets/{bucket}?force=true` enforces WORM protection atomically before modifying bucket state:
+
+- **`?force=true` (default `bypass_governance=false`):** Refuses deletion with `409 Conflict` if any object version in the bucket is protected by active `GOVERNANCE` retention, active `COMPLIANCE` retention, or `LegalHold: ON`.
+- **`?force=true&bypass_governance=true` (`admin` or bucket owner only):** Authorizes deleting active `GOVERNANCE` versions that do not have `LegalHold: ON`, while **still strictly refusing (`409 Conflict`)** if any version has active `COMPLIANCE` retention or `LegalHold: ON`.
+- **Strict Query Validation:** `?bypass_governance` accepts only strict boolean values (`true` | `false`) and MUST be paired with `force=true`; invalid values or `?bypass_governance=true` without `force=true` fail with `422 Unprocessable Entity`.
+
+```sh
+# Force-delete a bucket containing only unlocked or expired versions
+snowy bucket delete backups --force -y
+
+# Force-delete a bucket bypassing active GOVERNANCE locks (COMPLIANCE & LegalHold: ON still refused)
+snowy bucket delete backups --force --bypass-governance -y
+```
 
 ---
 
@@ -79,7 +97,7 @@ For split-volume deployments, pass the same `--db-dir`, `--cas-dir`, `--buckets-
 4. **Storage Drift Reconciliation:**
    - **`cas` buckets:** Prunes dangling `objects` (across current and noncurrent versions), `blobs`, `multipart_parts`, and `multipart_uploads` rows whose backing blob files were deleted after the snapshot, promoting remaining versions as needed.
    - **`filetree` buckets:** Reconciles **bidirectionally**—prunes rows for files missing on disk, re-hashes modified files, and indexes files added after the snapshot.
-   - **`memory` buckets:** Preserves bucket definitions (including versioning status, bucket tags, and lifecycle configuration) while zeroing `logical_bytes` and `object_count` and pruning stale multipart rows.
+   - **`memory` buckets:** Preserves bucket definitions (including versioning status, Object Lock configuration, bucket tags, and lifecycle configuration) while zeroing `logical_bytes` and `object_count` and pruning stale multipart rows.
 5. **Version-Aware Quota Recomputation:** Recomputes all bucket `logical_bytes` and `object_count` counters accurately across current versions, noncurrent versions, and delete markers (`0` bytes / `1` object count) and prints a recovery summary.
 
 ---
@@ -128,7 +146,7 @@ All labels use strictly bounded enums or bucket names—never S3 object keys, us
 | :--- | :--- | :--- | :--- |
 | `snowy_http_requests_total` | Counter | `method`, `plane`, `status_class` | Total HTTP requests handled by SnowyS3. |
 | `snowy_http_request_duration_seconds` | Histogram | `method`, `plane` | HTTP request latency in seconds. |
-| `snowy_s3_operations_total` | Counter | `operation`, `status` | Total S3 API operations processed. |
+| `snowy_s3_operations_total` | Counter | `operation`, `status` | Total S3 API operations processed (bounded `S3Op*` labels, including Object Lock operations `GetObjectLockConfiguration`, `PutObjectLockConfiguration`, `GetObjectRetention`, `PutObjectRetention`, `GetObjectLegalHold`, and `PutObjectLegalHold`). |
 | `snowy_bucket_logical_bytes` | Gauge | `bucket`, `storage_type` | Logical bytes stored per bucket (across current/noncurrent versions and active staged multipart parts). |
 | `snowy_bucket_objects` | Gauge | `bucket`, `storage_type` | Committed object versions and delete markers per bucket. |
 | `snowy_auth_outcomes_total` | Counter | `mechanism`, `outcome` | Authentication and authorization outcomes. |

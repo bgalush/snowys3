@@ -16,19 +16,21 @@ import (
 )
 
 type apiBucket struct {
-	Name            string  `json:"name" yaml:"name"`
-	StorageType     string  `json:"storage_type" yaml:"storage_type"`
-	OwnerID         *int64  `json:"owner_id" yaml:"owner_id"`
-	Owner           *string `json:"owner" yaml:"owner"`
-	AnonymousAccess string  `json:"anonymous_access" yaml:"anonymous_access"`
-	CORSRules       *string `json:"cors_rules" yaml:"cors_rules"`
-	MaxBytes        int64   `json:"max_bytes" yaml:"max_bytes"`
-	MaxObjects      int64   `json:"max_objects" yaml:"max_objects"`
-	LogicalBytes    int64   `json:"logical_bytes" yaml:"logical_bytes"`
-	ObjectCount     int64   `json:"object_count" yaml:"object_count"`
-	DirtyScan       bool    `json:"dirty_scan" yaml:"dirty_scan"`
-	CreatedAt       string  `json:"created_at" yaml:"created_at"`
-	UpdatedAt       string  `json:"updated_at" yaml:"updated_at"`
+	Name              string  `json:"name" yaml:"name"`
+	StorageType       string  `json:"storage_type" yaml:"storage_type"`
+	OwnerID           *int64  `json:"owner_id" yaml:"owner_id"`
+	Owner             *string `json:"owner" yaml:"owner"`
+	AnonymousAccess   string  `json:"anonymous_access" yaml:"anonymous_access"`
+	CORSRules         *string `json:"cors_rules" yaml:"cors_rules"`
+	VersioningStatus  string  `json:"versioning_status" yaml:"versioning_status"`
+	ObjectLockEnabled bool    `json:"object_lock_enabled" yaml:"object_lock_enabled"`
+	MaxBytes          int64   `json:"max_bytes" yaml:"max_bytes"`
+	MaxObjects        int64   `json:"max_objects" yaml:"max_objects"`
+	LogicalBytes      int64   `json:"logical_bytes" yaml:"logical_bytes"`
+	ObjectCount       int64   `json:"object_count" yaml:"object_count"`
+	DirtyScan         bool    `json:"dirty_scan" yaml:"dirty_scan"`
+	CreatedAt         string  `json:"created_at" yaml:"created_at"`
+	UpdatedAt         string  `json:"updated_at" yaml:"updated_at"`
 }
 
 type apiBucketGrant struct {
@@ -98,7 +100,7 @@ const scanStatusCancelled = "cancelled" //nolint:misspell // matches OpenAPI Sca
 func newBucketCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "bucket",
-		Short: "Manage storage buckets, versioning, lifecycle rules, scans, and grants",
+		Short: "Manage storage buckets, versioning, Object Lock, lifecycle rules, scans, and grants",
 	}
 	cmd.AddCommand(
 		newBucketListCmd(),
@@ -112,6 +114,7 @@ func newBucketCmd() *cobra.Command {
 		newBucketUngrantCmd(),
 		newBucketVersioningCmd(),
 		newBucketLifecycleCmd(),
+		newBucketLockCmd(),
 	)
 	return cmd
 }
@@ -187,6 +190,7 @@ func newBucketCreateCmd() *cobra.Command {
 	var cFlags clientFlagValues
 	var storageType, access, maxBytesRaw, owner, cors string
 	var maxObjects int64
+	var objectLock bool
 
 	cmd := &cobra.Command{
 		Use:   "create <bucket>",
@@ -220,6 +224,9 @@ func newBucketCreateCmd() *cobra.Command {
 			if cmd.Flags().Changed("cors") {
 				payload["cors_rules"] = cors
 			}
+			if cmd.Flags().Changed("object-lock") {
+				payload["object_lock_enabled"] = objectLock
+			}
 
 			var bucket apiBucket
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/buckets", payload, &bucket); err != nil {
@@ -236,6 +243,7 @@ func newBucketCreateCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&maxObjects, "max-objects", 0, "Maximum object count quota (0 for unlimited)")
 	cmd.Flags().StringVar(&owner, "owner", "", "Bucket owner username (admin only)")
 	cmd.Flags().StringVar(&cors, "cors", "", "CORS rules JSON document")
+	cmd.Flags().BoolVar(&objectLock, "object-lock", false, "Enable S3 Object Lock (WORM) and object versioning on bucket creation (cas/memory only)")
 	return cmd
 }
 
@@ -305,19 +313,24 @@ func newBucketUpdateCmd() *cobra.Command {
 
 func newBucketDeleteCmd() *cobra.Command {
 	var cFlags clientFlagValues
-	var force, yes bool
+	var force, bypassGovernance, yes bool
 
 	cmd := &cobra.Command{
 		Use:   "delete <bucket>",
 		Short: "Delete a storage bucket",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if bypassGovernance && !force {
+				return errors.New("--bypass-governance requires --force")
+			}
 			cfg, client, err := authenticatedClient(cmd, &cFlags)
 			if err != nil {
 				return err
 			}
 			prompt := fmt.Sprintf("Delete bucket %q?", args[0])
-			if force {
+			if force && bypassGovernance {
+				prompt = fmt.Sprintf("Force-delete bucket %q and all its objects (bypassing GOVERNANCE Object Lock retention)?", args[0])
+			} else if force {
 				prompt = fmt.Sprintf("Force-delete bucket %q and all its objects?", args[0])
 			}
 			if err := ConfirmDestructive(cmd, yes, prompt); err != nil {
@@ -327,12 +340,19 @@ func newBucketDeleteCmd() *cobra.Command {
 			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0])
 			if force {
 				path += "?force=true"
+				if bypassGovernance {
+					path += "&bypass_governance=true"
+				}
 			}
 			if _, err := client.DoJSON(cmd.Context(), http.MethodDelete, path, nil, nil); err != nil {
 				return err
 			}
 			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": args[0], "force": force})
+				res := map[string]any{"deleted": args[0], "force": force}
+				if bypassGovernance {
+					res["bypass_governance"] = true
+				}
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, res)
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted bucket %s.\n", args[0])
 			return err
@@ -341,6 +361,7 @@ func newBucketDeleteCmd() *cobra.Command {
 
 	cFlags.bind(cmd.Flags())
 	cmd.Flags().BoolVar(&force, "force", false, "Delete bucket even if it contains objects or active multipart uploads")
+	cmd.Flags().BoolVar(&bypassGovernance, "bypass-governance", false, "Bypass active GOVERNANCE Object Lock retention during --force deletion (admin/owner only)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	return cmd
 }
@@ -578,10 +599,16 @@ func renderBucketDetail(cmd *cobra.Command, format OutputFormat, b apiBucket) er
 	if b.MaxObjects > 0 {
 		maxObjStr = strconv.FormatInt(b.MaxObjects, 10)
 	}
+	versioning := b.VersioningStatus
+	if versioning == "" {
+		versioning = "unversioned"
+	}
 	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
 		{"NAME", b.Name},
 		{"TYPE", b.StorageType},
 		{"ACCESS", b.AnonymousAccess},
+		{"VERSIONING", versioning},
+		{"OBJECT_LOCK", strconv.FormatBool(b.ObjectLockEnabled)},
 		{"OWNER", optionalString(b.Owner)},
 		{"OBJECTS", strconv.FormatInt(b.ObjectCount, 10)},
 		{"SIZE", FormatIECBytes(b.LogicalBytes)},

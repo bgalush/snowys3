@@ -39,7 +39,7 @@ All remote commands resolve settings in strict order:
 - `-o table` *(default)*: Human-readable deterministic aligned table.
 - `-o json` / `-o yaml`: Structured `snake_case` output for scripts and automation.
 - Destructive commands (`delete`, `bucket scan --prune`, `s3 rm --recursive`, `s3 rm --all-versions`, `restore`) prompt for confirmation interactively unless `-y` / `--yes` is passed (non-TTY runs without `-y` fail immediately).
-- `snowy bucket delete <bucket> --force` additionally authorizes deleting a non-empty bucket (server-side `DELETE /snowy/api/v1/buckets/{bucket}?force=true`, purging all versions, delete markers, tags, and active multipart uploads). Combine `--force -y` for non-interactive force deletion.
+- `--force` and `--bypass-governance` enable explicit destructive overrides: `snowy bucket delete <bucket> --force` authorizes deleting a non-empty bucket (`DELETE /snowy/api/v1/buckets/{bucket}?force=true`), adding `--bypass-governance` (`?force=true&bypass_governance=true`, `admin`/owner only) additionally bypasses active `GOVERNANCE` locks (while still strictly refusing active `COMPLIANCE` or `LegalHold: ON`), and `--bypass-governance` on `snowy s3 rm` or `snowy s3 lock set-retention` sends `x-amz-bypass-governance-retention: true`. Combine with `-y` for non-interactive runs.
 
 ---
 
@@ -66,23 +66,26 @@ All remote commands resolve settings in strict order:
 | `snowy user update <user> [--role ...] [--password ...] [--disabled=true\|false]` | Update role, password, or disable/re-enable a principal (`admin`). |
 | `snowy user delete <user> [-y]` | Delete a principal (`admin`; last enabled `human` `admin` is protected). |
 
-### Buckets, Grants, Versioning, Lifecycle & Filetree Scans (`snowy bucket`)
+### Buckets, Grants, Versioning, Object Lock, Lifecycle & Filetree Scans (`snowy bucket`)
 
 | Command | Description |
 | :--- | :--- |
 | `snowy bucket list` | List buckets visible to the caller. |
-| `snowy bucket get <bucket>` | Show bucket metadata, backend type, quotas, and usage counters. |
-| `snowy bucket create <bucket> [--type cas\|filetree\|memory] [--access private\|download\|public] [--max-bytes ...] [--max-objects ...] [--owner ...] [--cors ...]` | Create a new bucket. |
+| `snowy bucket get <bucket>` | Show bucket metadata, backend type, `versioning_status`, `object_lock_enabled`, quotas, and usage counters. |
+| `snowy bucket create <bucket> [--type cas\|filetree\|memory] [--access private\|download\|public] [--object-lock] [--max-bytes ...] [--max-objects ...] [--owner ...] [--cors ...]` | Create a new bucket. `--object-lock` enables Object Lock and auto-enables versioning on `cas`/`memory` buckets (rejected with `422` on `filetree`). |
 | `snowy bucket update <bucket> [--access ...] [--max-bytes ...] [--max-objects ...] [--owner ...] [--cors ...]` | Update bucket settings or quotas. |
-| `snowy bucket delete <bucket> [--force] [-y]` | Delete an empty bucket, or a non-empty bucket (including all versions and delete markers) with `--force`. |
+| `snowy bucket delete <bucket> [--force] [--bypass-governance] [-y]` | Delete an empty bucket, or a non-empty bucket with `--force` (add `--bypass-governance` for `admin`/owner to override active `GOVERNANCE` locks; active `COMPLIANCE` and `LegalHold: ON` are always refused with `409 Conflict`). |
 | `snowy bucket scan <bucket> [--dry-run] [--prune] [--no-wait] [-y]` | Scan a `filetree` bucket for out-of-band disk changes. |
 | `snowy bucket versioning get <bucket>` | Show the bucket's Object Versioning status (`Unversioned`, `Enabled`, or `Suspended`). |
 | `snowy bucket versioning enable <bucket>` | Enable Object Versioning on a `cas` or `memory` bucket (rejected with `400 InvalidBucketState` on `filetree`). |
-| `snowy bucket versioning suspend <bucket>` | Suspend Object Versioning on a `cas` or `memory` bucket. |
+| `snowy bucket versioning suspend <bucket>` | Suspend Object Versioning on a `cas` or `memory` bucket (rejected with `409 InvalidBucketState` once Object Lock is enabled). |
+| `snowy bucket lock get <bucket>` | Show the bucket's S3 Object Lock configuration and `<DefaultRetention>` (`table`, `json`, or `yaml`). |
+| `snowy bucket lock enable <bucket>` | Enable S3 Object Lock on an existing `Enabled` versioned `cas` or `memory` bucket (`PutObjectLockConfiguration`). |
+| `snowy bucket lock set-default <bucket> --mode GOVERNANCE\|COMPLIANCE (--days N \| --years N)` | Configure or update the bucket's `<DefaultRetention>` rule (`Days` and `Years` are mutually exclusive positive integers). |
 | `snowy bucket lifecycle get <bucket>` | Display the bucket's current S3 Lifecycle configuration (`table`, `json`, `yaml`, or `xml`). |
 | `snowy bucket lifecycle set <bucket> -f/--file <path\|->` | Upload an S3 Lifecycle XML configuration from a local file or `stdin` (`-`). |
 | `snowy bucket lifecycle delete <bucket> [-y]` | Remove the bucket's S3 Lifecycle configuration. |
-| `snowy bucket lifecycle run <bucket> [--dry-run]` | Trigger on-demand lifecycle evaluation via the Control Plane (`--dry-run` previews candidate expirations without mutating data). |
+| `snowy bucket lifecycle run <bucket> [--dry-run]` | Trigger on-demand lifecycle evaluation via the Control Plane (`--dry-run` previews candidate expirations and `skipped_locked_versions` without mutating data). |
 | `snowy bucket grants <bucket>` | List collaborator grants on a bucket. |
 | `snowy bucket grant <bucket> <user> --permissions read,write,delete,list,manage` | Grant or update a principal's permissions on a bucket. |
 | `snowy bucket ungrant <bucket> <user>` | Revoke a principal's grant on a bucket. |
@@ -134,16 +137,19 @@ All remote commands resolve settings in strict order:
 | Command | Description |
 | :--- | :--- |
 | `snowy s3 ls [s3://bucket[/prefix]] [-r/--recursive] [--versions]` | List buckets (no arg), current objects/common prefixes (`-r` omits `/` delimiter), or all object versions and delete markers (`--versions` via `ListObjectVersions`). |
-| `snowy s3 cp <src> <dst> [-r/--recursive] [--version-id <id>] [--tags k1=v1[,k2=v2]] [--checksum-algorithm CRC32\|CRC32C\|SHA1\|SHA256\|CRC64NVME]` | Copy local ↔ S3, S3 ↔ S3, or stream stdin/stdout using `-`. `--version-id` targets a specific S3 source version; `--tags` attaches `x-amz-tagging` on upload or copy; `--checksum-algorithm` computes, verifies, and persists the requested S3 Additional Checksum on uploads (including multipart stdin). |
+| `snowy s3 cp <src> <dst> [-r/--recursive] [--version-id <id>] [--tags k1=v1[,k2=v2]] [--checksum-algorithm CRC32\|CRC32C\|SHA1\|SHA256\|CRC64NVME] [--lock-mode GOVERNANCE\|COMPLIANCE] [--lock-retain-until <rfc3339>] [--lock-legal-hold ON\|OFF]` | Copy local ↔ S3, S3 ↔ S3, or stream stdin/stdout using `-`. `--version-id` targets a specific S3 source version; `--tags` attaches `x-amz-tagging` on upload or copy; `--checksum-algorithm` computes, verifies, and persists the requested S3 Additional Checksum on uploads (including multipart stdin); `--lock-mode`/`--lock-retain-until` (paired) and `--lock-legal-hold` attach Object Lock headers on writes. |
 | `snowy s3 mv <src> <dst> [-r/--recursive]` | Move objects: uses atomic `RenameObject` for same-bucket S3→S3 moves on unversioned buckets (zero payload copy), automatically falls back to `CopyObject` + `DeleteObject` across buckets or when `RenameObject` returns `400 InvalidBucketState` on versioned/suspended buckets, and streams + deletes source for local ↔ S3 moves. |
-| `snowy s3 stat s3://<bucket>/<key> [--version-id <id>]` | Display object metadata (`HeadObject` with `x-amz-checksum-mode: ENABLED`: size, ETag, Content-Type, Last-Modified, `VersionId`, `TagCount`, persisted checksum algorithm/type/value, multipart `PartsCount` / `parts_count`, and user metadata) for the latest or targeted version in `table`, `json`, or `yaml`. |
-| `snowy s3 rm s3://<bucket>[/<key>] [-r/--recursive] [--version-id <id>] [--all-versions] [-y/--yes]` | Delete a single object (inserts a delete marker on versioned buckets), permanently delete a specific version or delete marker (`--version-id`), or permanently delete all versions and delete markers (`--all-versions`, requires confirmation or `-y`). |
+| `snowy s3 stat s3://<bucket>/<key> [--version-id <id>]` | Display object metadata (`HeadObject` with `x-amz-checksum-mode: ENABLED`: size, ETag, Content-Type, Last-Modified, `VersionId`, `TagCount`, persisted checksum algorithm/type/value, multipart `PartsCount` / `parts_count`, Object Lock `object_lock_mode` / `object_lock_retain_until_date` / `object_lock_legal_hold_status`, and user metadata) for the latest or targeted version in `table`, `json`, or `yaml`. |
+| `snowy s3 rm s3://<bucket>[/<key>] [-r/--recursive] [--version-id <id>] [--all-versions] [--bypass-governance] [-y/--yes]` | Delete a single object (inserts a delete marker on versioned buckets), permanently delete a specific version or delete marker (`--version-id`), or permanently delete all versions and delete markers (`--all-versions`, requires confirmation or `-y`). `--bypass-governance` passes `x-amz-bypass-governance-retention: true` (`admin`/owner only). |
 | `snowy s3 tag get s3://<bucket>/<key> [--version-id <id>]` | Display object tags (`GetObjectTagging`) in `table`, `json`, or `yaml`. |
 | `snowy s3 tag set s3://<bucket>/<key> <k1=v1> [k2=v2 ...] [--version-id <id>]` | Replace object tags (`PutObjectTagging`) on the latest or targeted version. |
 | `snowy s3 tag rm s3://<bucket>/<key> [--version-id <id>]` | Delete all object tags (`DeleteObjectTagging`) from the latest or targeted version. |
+| `snowy s3 lock get s3://<bucket>/<key> [--version-id <id>]` | Inspect an object version's retention (`GetObjectRetention`) and legal hold (`GetObjectLegalHold`) state in `table`, `json`, or `yaml`. |
+| `snowy s3 lock set-retention s3://<bucket>/<key> [--mode GOVERNANCE\|COMPLIANCE --retain-until <rfc3339> \| --clear] [--version-id <id>] [--bypass-governance]` | Set, update, or clear (`--clear`) an object version's retention (`PutObjectRetention`). `--bypass-governance` (`admin`/owner only) is required to shorten, clear, or upgrade active `GOVERNANCE` retention to `COMPLIANCE`. |
+| `snowy s3 lock set-legal-hold s3://<bucket>/<key> --status ON\|OFF [--version-id <id>]` | Enable or lift an object version's legal hold (`PutObjectLegalHold`, `admin`/owner only). |
 | `snowy s3 presign s3://<bucket>/<key> [--ttl 15m] [--method GET\|PUT]` | Generate a SigV4 presigned URL (default `15m`, `GET`). |
 
-### Streaming, Checksums, Versioning, Tagging & Lifecycle Examples
+### Streaming, Checksums, Versioning, Object Lock, Tagging & Lifecycle Examples
 
 `snowy s3 cp - s3://...` streams directly via multipart upload chunks without buffering the entire input into RAM:
 
@@ -174,9 +180,26 @@ snowy s3 cp s3://artifacts/model.bin ./model-old.bin --version-id <version-id>
 snowy s3 tag set s3://artifacts/model.bin stage=release --version-id <version-id>
 snowy s3 tag get s3://artifacts/model.bin --version-id <version-id>
 
-# Configure and dry-run bucket lifecycle rules
+# Configure and dry-run bucket lifecycle rules (reports skipped_locked_versions on Object Lock buckets)
 snowy bucket lifecycle set artifacts --file ./lifecycle.xml
 snowy bucket lifecycle run artifacts --dry-run
+
+# Provision an Object Lock bucket, configure default retention, and manage per-object locks
+snowy bucket create backups --type cas --object-lock
+snowy bucket lock set-default backups --mode GOVERNANCE --days 30
+snowy bucket lock get backups
+
+# Upload with explicit retention and legal hold, inspect via stat/lock get, and manage governance bypass
+snowy s3 cp ./snapshot.tar.zst s3://backups/snapshot.tar.zst \
+  --lock-mode GOVERNANCE \
+  --lock-retain-until 2027-01-01T00:00:00Z \
+  --lock-legal-hold ON
+snowy s3 stat s3://backups/snapshot.tar.zst -o json
+snowy s3 lock get s3://backups/snapshot.tar.zst
+snowy s3 lock set-legal-hold s3://backups/snapshot.tar.zst --status OFF
+snowy s3 lock set-retention s3://backups/snapshot.tar.zst \
+  --mode GOVERNANCE --retain-until 2026-12-15T00:00:00Z --bypass-governance
+snowy s3 rm s3://backups/snapshot.tar.zst --version-id <version-id> --bypass-governance
 ```
 
 ---
@@ -196,4 +219,4 @@ source <(snowy completion zsh)
 snowy completion fish | source
 ```
 
-`snowy s3` (including `ls`, `cp`, `mv`, `stat`, `rm`, `tag`, and `presign`) supports dynamic tab completion for `s3://` bucket names and `s3://bucket/prefix` keys with a built-in `1s` timeout so unreachable servers never stall your shell prompt.
+`snowy s3` (including `ls`, `cp`, `mv`, `stat`, `rm`, `tag`, `lock`, and `presign`) supports dynamic tab completion for `s3://` bucket names and `s3://bucket/prefix` keys with a built-in `1s` timeout so unreachable servers never stall your shell prompt.
