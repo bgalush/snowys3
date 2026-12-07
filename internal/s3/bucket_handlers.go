@@ -162,6 +162,78 @@ func (rc *requestContext) handleGetBucketVersioning() error {
 	return rc.writeXML(http.StatusOK, BuildVersioningConfiguration(""))
 }
 
+func (rc *requestContext) handleGetBucketTagging() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
+		return err
+	}
+
+	tags, err := rc.svc.Store.GetBucketTagging(rc.ctx(), bkt.Name)
+	if err != nil {
+		return err
+	}
+	return rc.writeXML(http.StatusOK, BuildTaggingXML(tags))
+}
+
+func (rc *requestContext) handlePutBucketTagging() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
+		return err
+	}
+
+	data, err := rc.readAndVerifyBody(MaxConfigXMLBytes, ErrMalformedXML, true)
+	if err != nil {
+		return err
+	}
+	tags, err := ParseTaggingXML(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	if err := ValidateTagSet(tags, MaxBucketTags); err != nil {
+		return err
+	}
+
+	if err := rc.svc.Store.PutBucketTagging(rc.ctx(), bkt.Name, tags); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (rc *requestContext) handleDeleteBucketTagging() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
+		return err
+	}
+
+	if err := rc.svc.Store.DeleteBucketTagging(rc.ctx(), bkt.Name); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
 func (rc *requestContext) handleGetBucketPolicy() error {
 	cred, err := requireAuthenticated(rc.svc, rc.verified)
 	if err != nil {

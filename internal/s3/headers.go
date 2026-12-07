@@ -289,6 +289,99 @@ func parseOptionalHeaderTime(vals []string, headerName string) (*time.Time, erro
 	return &t, nil
 }
 
+// ObjectHTTPHeaders holds the five standard S3 persisted object HTTP headers.
+type ObjectHTTPHeaders struct {
+	CacheControl       string
+	ContentDisposition string
+	ContentEncoding    string
+	ContentLanguage    string
+	Expires            string
+}
+
+// ExtractObjectHTTPHeaders extracts Cache-Control, Content-Disposition,
+// Content-Encoding, Content-Language, and Expires from h, validating UTF-8 and
+// rejecting control characters. When stripAWSChunked is true (for SigV4
+// streaming aws-chunked uploads), the framing token "aws-chunked" is stripped
+// from Content-Encoding before persistence.
+func ExtractObjectHTTPHeaders(h http.Header, stripAWSChunked bool) (ObjectHTTPHeaders, error) {
+	if len(h) == 0 {
+		return ObjectHTTPHeaders{}, nil
+	}
+
+	var out ObjectHTTPHeaders
+	var err error
+
+	if out.CacheControl, err = joinValidatedHeaderValues(headerValuesCI(h, "Cache-Control"), "Cache-Control"); err != nil {
+		return ObjectHTTPHeaders{}, err
+	}
+	if out.ContentDisposition, err = joinValidatedHeaderValues(headerValuesCI(h, "Content-Disposition"), "Content-Disposition"); err != nil {
+		return ObjectHTTPHeaders{}, err
+	}
+	if out.ContentEncoding, err = extractContentEncodingHeader(headerValuesCI(h, "Content-Encoding"), stripAWSChunked); err != nil {
+		return ObjectHTTPHeaders{}, err
+	}
+	if out.ContentLanguage, err = joinValidatedHeaderValues(headerValuesCI(h, "Content-Language"), "Content-Language"); err != nil {
+		return ObjectHTTPHeaders{}, err
+	}
+	if out.Expires, err = joinValidatedHeaderValues(headerValuesCI(h, "Expires"), "Expires"); err != nil {
+		return ObjectHTTPHeaders{}, err
+	}
+	return out, nil
+}
+
+func joinValidatedHeaderValues(vals []string, headerName string) (string, error) {
+	var cleaned []string
+	for _, v := range vals {
+		if !utf8.ValidString(v) || hasHeaderControlChar(v) {
+			return "", invalidArgError(fmt.Sprintf("%s contains invalid characters.", headerName))
+		}
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	return strings.Join(cleaned, ", "), nil
+}
+
+func extractContentEncodingHeader(vals []string, stripAWSChunked bool) (string, error) {
+	if !stripAWSChunked {
+		return joinValidatedHeaderValues(vals, "Content-Encoding")
+	}
+	var tokens []string
+	for _, v := range vals {
+		if !utf8.ValidString(v) || hasHeaderControlChar(v) {
+			return "", invalidArgError("Content-Encoding contains invalid characters.")
+		}
+		for tok := range strings.SplitSeq(v, ",") {
+			trimmed := strings.TrimSpace(tok)
+			if trimmed == "" || strings.EqualFold(trimmed, "aws-chunked") {
+				continue
+			}
+			tokens = append(tokens, trimmed)
+		}
+	}
+	return strings.Join(tokens, ", "), nil
+}
+
+// ParseObjectTaggingHeader parses and validates the optional x-amz-tagging
+// request header against object tag limits (at most MaxObjectTags).
+func ParseObjectTaggingHeader(h http.Header) (map[string]string, error) {
+	vals := headerValuesCI(h, "x-amz-tagging")
+	if len(vals) == 0 {
+		return nil, nil
+	}
+	if len(vals) > 1 {
+		return nil, invalidArgError("Multiple x-amz-tagging headers are not allowed.")
+	}
+	tags, err := ParseTaggingHeader(vals[0])
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateTagSet(tags, MaxObjectTags); err != nil {
+		return nil, err
+	}
+	return tags, nil
+}
+
 // ExtractUserMetadata extracts x-amz-meta-* headers into normalized lowercase keys
 // (without the "x-amz-meta-" prefix), joining multi-value headers with ",", rejecting
 // invalid control characters or non-UTF-8 values, and enforcing the 2048-byte metadata cap.

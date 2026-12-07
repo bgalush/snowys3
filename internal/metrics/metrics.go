@@ -51,6 +51,9 @@ const (
 	S3OpPutBucketCORS              = "PutBucketCors"
 	S3OpDeleteBucketCORS           = "DeleteBucketCors"
 	S3OpGetBucketOwnershipControls = "GetBucketOwnershipControls"
+	S3OpGetBucketTagging           = "GetBucketTagging"
+	S3OpPutBucketTagging           = "PutBucketTagging"
+	S3OpDeleteBucketTagging        = "DeleteBucketTagging"
 	S3OpListObjects                = "ListObjects"
 	S3OpListObjectsV2              = "ListObjectsV2"
 	S3OpPutObject                  = "PutObject"
@@ -61,6 +64,9 @@ const (
 	S3OpDeleteObjects              = "DeleteObjects"
 	S3OpCopyObject                 = "CopyObject"
 	S3OpRenameObject               = "RenameObject"
+	S3OpGetObjectTagging           = "GetObjectTagging"
+	S3OpPutObjectTagging           = "PutObjectTagging"
+	S3OpDeleteObjectTagging        = "DeleteObjectTagging"
 	S3OpCreateMultipartUpload      = "CreateMultipartUpload"
 	S3OpUploadPart                 = "UploadPart"
 	S3OpUploadPartCopy             = "UploadPartCopy"
@@ -141,6 +147,9 @@ var allowedS3Operations = map[string]struct{}{
 	S3OpPutBucketCORS:              {},
 	S3OpDeleteBucketCORS:           {},
 	S3OpGetBucketOwnershipControls: {},
+	S3OpGetBucketTagging:           {},
+	S3OpPutBucketTagging:           {},
+	S3OpDeleteBucketTagging:        {},
 	S3OpListObjects:                {},
 	S3OpListObjectsV2:              {},
 	S3OpPutObject:                  {},
@@ -151,6 +160,9 @@ var allowedS3Operations = map[string]struct{}{
 	S3OpDeleteObjects:              {},
 	S3OpCopyObject:                 {},
 	S3OpRenameObject:               {},
+	S3OpGetObjectTagging:           {},
+	S3OpPutObjectTagging:           {},
+	S3OpDeleteObjectTagging:        {},
 	S3OpCreateMultipartUpload:      {},
 	S3OpUploadPart:                 {},
 	S3OpUploadPartCopy:             {},

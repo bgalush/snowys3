@@ -160,6 +160,10 @@ var errorMappings = []errorMapping{
 	{sentinel: storage.ErrBadDigest, status: http.StatusBadRequest, code: "BadDigest", message: "The Content-MD5 or checksum you specified did not match what we received."},
 	{sentinel: storage.ErrInvalidDigest, status: http.StatusBadRequest, code: "InvalidDigest", message: "The Content-MD5 or checksum you specified is not valid."},
 	{sentinel: storage.ErrInvalidArgument, status: http.StatusBadRequest, code: "InvalidArgument", message: "Invalid Argument"},
+	{sentinel: storage.ErrInvalidTag, status: http.StatusBadRequest, code: "InvalidTag", message: "The tag provided was not a valid tag."},
+	{sentinel: storage.ErrNoSuchTagSet, status: http.StatusNotFound, code: "NoSuchTagSet", message: "The TagSet does not exist."},
+	{sentinel: storage.ErrMethodNotAllowed, status: http.StatusMethodNotAllowed, code: "MethodNotAllowed", message: "The specified method is not allowed against this resource."},
+	{sentinel: storage.ErrNoSuchVersion, status: http.StatusNotFound, code: "NoSuchVersion", message: "The specified version does not exist."},
 
 	// s3 protocol sentinel mappings
 	{sentinel: ErrMalformedXML, status: http.StatusBadRequest, code: "MalformedXML", message: "The XML you provided was not well-formed or did not validate against our published schema."},
@@ -167,6 +171,9 @@ var errorMappings = []errorMapping{
 	{sentinel: ErrNoSuchBucketPolicy, status: http.StatusNotFound, code: "NoSuchBucketPolicy", message: "The bucket policy does not exist."},
 	{sentinel: ErrNoSuchCORSConfiguration, status: http.StatusNotFound, code: "NoSuchCORSConfiguration", message: "The CORS configuration does not exist."},
 	{sentinel: ErrAccessControlListNotSupported, status: http.StatusBadRequest, code: "AccessControlListNotSupported", message: "The bucket does not allow ACLs."},
+	{sentinel: ErrInvalidTag, status: http.StatusBadRequest, code: "InvalidTag", message: "The tag provided was not a valid tag."},
+	{sentinel: ErrNoSuchTagSet, status: http.StatusNotFound, code: "NoSuchTagSet", message: "The TagSet does not exist."},
+	{sentinel: ErrIllegalVersioningConfiguration, status: http.StatusBadRequest, code: "IllegalVersioningConfigurationException", message: "The versioning configuration specified in the request is invalid."},
 	{sentinel: ErrNotImplemented, status: http.StatusNotImplemented, code: "NotImplemented", message: "A header or query parameter you provided implies functionality that is not implemented."},
 	{sentinel: ErrInvalidArgument, status: http.StatusBadRequest, code: "InvalidArgument", message: "Invalid Argument"},
 	{sentinel: ErrInvalidRequest, status: http.StatusBadRequest, code: "InvalidRequest", message: "Invalid Request"},

@@ -298,6 +298,43 @@ func CanDeleteBucket(_ context.Context, cred *Credential, bucket *storage.Bucket
 	return ErrAccessDenied
 }
 
+// CanManageBucketConfig checks whether cred is authorized to manage bucket-level
+// administrative configurations (such as bucket tagging, versioning, and lifecycle).
+// Access is strictly restricted to admin users and the bucket owner (owner_id),
+// excluding non-owner collaborators even if they hold bucket_grants. When the
+// credential uses explicit grants (Inherit=false), an unscoped PermManage rule
+// matching the bucket is also required.
+func CanManageBucketConfig(_ context.Context, cred *Credential, bucket *storage.Bucket) error {
+	if cred == nil || bucket == nil || !cred.Owner.IsEnabled() {
+		return ErrAccessDenied
+	}
+
+	switch cred.Owner.Role {
+	case models.RoleAdmin:
+	case models.RoleMember:
+		if bucket.OwnerID == nil || *bucket.OwnerID != cred.Owner.ID {
+			return ErrAccessDenied
+		}
+	case models.RoleAuditor:
+		return ErrAccessDenied
+	default:
+		return ErrAccessDenied
+	}
+
+	if cred.Model.Grants.Inherit {
+		return nil
+	}
+	for _, rule := range cred.Model.Grants.Rules {
+		if (rule.Bucket != "*" && rule.Bucket != bucket.Name) || rule.KeyPrefix != "" {
+			continue
+		}
+		if slices.Contains(rule.Actions, models.PermManage) {
+			return nil
+		}
+	}
+	return ErrAccessDenied
+}
+
 // FilterListBuckets returns the subset of buckets for which cred holds at least
 // one effective S3 capability (owner_s3_access ∩ credential_grants).
 func FilterListBuckets(ctx context.Context, cred *Credential, buckets []storage.Bucket) ([]storage.Bucket, error) {

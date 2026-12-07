@@ -585,7 +585,7 @@ func TestS3ExpiredTokenAndUnsupportedSubresources(t *testing.T) {
 	assertS3Error(t, err, http.StatusForbidden, "ExpiredToken")
 
 	// Unrecognized subresources MUST return 501 NotImplemented and never mutate or fall through.
-	_, err = adminClient.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{
+	_, err = adminClient.GetBucketEncryption(ctx, &s3.GetBucketEncryptionInput{
 		Bucket: aws.String(bucket),
 	})
 	assertS3Error(t, err, http.StatusNotImplemented, "NotImplemented")

@@ -66,20 +66,86 @@ func (rc *requestContext) handlePostObject() error {
 	if err := validatePostUploadFields(upload); err != nil {
 		return err
 	}
+	httpHdrs, err := extractPostObjectHTTPHeaders(upload)
+	if err != nil {
+		return err
+	}
+	tags, err := extractPostObjectTags(upload)
+	if err != nil {
+		return err
+	}
 
 	obj, err := rc.svc.Store.PutObject(rc.ctx(), storage.PutObjectInput{
-		Bucket:        bkt.Name,
-		Key:           upload.Key,
-		ContentLength: -1,
-		Body:          upload.File,
-		ContentType:   upload.ContentType,
-		UserMetadata:  upload.UserMetadata,
+		Bucket:             bkt.Name,
+		Key:                upload.Key,
+		ContentLength:      -1,
+		Body:               upload.File,
+		ContentType:        upload.ContentType,
+		CacheControl:       httpHdrs.CacheControl,
+		ContentDisposition: httpHdrs.ContentDisposition,
+		ContentEncoding:    httpHdrs.ContentEncoding,
+		ContentLanguage:    httpHdrs.ContentLanguage,
+		Expires:            httpHdrs.Expires,
+		UserMetadata:       upload.UserMetadata,
+		Tags:               tags,
 	})
 	if err != nil {
 		return err
 	}
 
 	return rc.writePostUploadResponse(bkt.Name, upload, obj)
+}
+
+func extractPostObjectHTTPHeaders(upload *sigv4.PostUpload) (ObjectHTTPHeaders, error) {
+	fields := []struct {
+		name string
+		val  string
+	}{
+		{"Cache-Control", upload.CacheControl},
+		{"Content-Disposition", upload.ContentDisposition},
+		{"Content-Encoding", upload.ContentEncoding},
+		{"Content-Language", upload.ContentLanguage},
+		{"Expires", upload.Expires},
+	}
+	for _, f := range fields {
+		if f.val != "" && (!utf8.ValidString(f.val) || hasHeaderControlChar(f.val)) {
+			return ObjectHTTPHeaders{}, invalidArgError(f.name + " contains invalid characters.")
+		}
+	}
+	return ObjectHTTPHeaders{
+		CacheControl:       strings.TrimSpace(upload.CacheControl),
+		ContentDisposition: strings.TrimSpace(upload.ContentDisposition),
+		ContentEncoding:    strings.TrimSpace(upload.ContentEncoding),
+		ContentLanguage:    strings.TrimSpace(upload.ContentLanguage),
+		Expires:            strings.TrimSpace(upload.Expires),
+	}, nil
+}
+
+func extractPostObjectTags(upload *sigv4.PostUpload) (map[string]string, error) {
+	rawXML := strings.TrimSpace(upload.Fields["tagging"])
+	rawHeader := strings.TrimSpace(upload.Fields["x-amz-tagging"])
+	if rawXML != "" && rawHeader != "" {
+		return nil, invalidArgError("Cannot specify both tagging and x-amz-tagging fields.")
+	}
+	var (
+		tags map[string]string
+		err  error
+	)
+	switch {
+	case rawXML != "":
+		tags, err = ParseTaggingXML(strings.NewReader(rawXML))
+	case rawHeader != "":
+		tags, err = ParseTaggingHeader(rawHeader)
+	default:
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateTagSet(tags, MaxObjectTags); err != nil {
+		return nil, err
+	}
+	return tags, nil
 }
 
 func remainingPostBucketQuota(bkt storage.Bucket, qm *quota.Manager) int64 {
