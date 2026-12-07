@@ -1,0 +1,129 @@
+# Spec Delta
+
+## MODIFIED Requirements
+
+### Requirement: Closed Subresource Routing Allowlist
+S3 dispatchers MUST allowlist only implemented subresources (`list-type`, `uploads`, `location`, `versioning`, `versions`, `versionId`, `tagging`, `lifecycle`, `policy`, `cors`, `delete`, `ownershipControls`, `acl`, `uploadId`, `partNumber`, `renameObject`), listing params (`prefix`, `delimiter`, `marker`, `continuation-token`, `start-after`, `fetch-owner`, `*-marker`, `max-*`, `encoding-type`), `response-*`, `X-Amz-*`, and `x-id`, returning `501 NotImplemented` for unrecognized subresources.
+
+#### Scenario: Unsupported bucket subresource delete does not delete bucket
+- **WHEN** an S3 client sends `DELETE /{bucket}?encryption` or `DELETE /{bucket}?replication`
+- **THEN** the server responds with `501 NotImplemented` and leaves `{bucket}` and its objects completely intact
+
+#### Scenario: Unsupported bucket subresource GET does not return ListBucketResult
+- **WHEN** an S3 client sends `GET /{bucket}?accelerate` or `GET /{bucket}?requestPayment`
+- **THEN** the server responds with `501 NotImplemented` and never falls through to `ListObjects`
+
+#### Scenario: Tagging, versions, and lifecycle subresources dispatch cleanly
+- **WHEN** an authorized client sends requests using `?tagging`, `?versions`, `?versionId=...`, or `?lifecycle`
+- **THEN** the S3 dispatcher routes them to their respective handlers rather than returning `501 NotImplemented`
+
+### Requirement: Atomic RenameObject Operation
+The S3 data plane SHALL implement `PUT /{bucket}/{dstKey}?renameObject` with URL-decoded `x-amz-rename-source` (same bucket, rejecting cross-bucket or `?versionId=` sources, self-rename as a precondition-checked no-op) and `If-Match`/`If-None-Match` preconditions atomically without copying bytes across unversioned `cas`, `filetree`, and `memory` buckets, and MUST reject `RenameObject` on `Enabled` or `Suspended` buckets with `400 InvalidBucketState`.
+
+#### Scenario: RenameObject moves key atomically without copying blob
+- **WHEN** a client sends `PUT /data/final.parquet?renameObject` with `x-amz-rename-source: staging.parquet` on an unversioned bucket
+- **THEN** `final.parquet` points to the original object's payload/metadata, `HeadObject` on `staging.parquet` returns `404 NoSuchKey`, and zero payload bytes are duplicated
+
+#### Scenario: RenameObject rejected on versioned bucket
+- **WHEN** a client sends `PUT /versioned/dst?renameObject` with `x-amz-rename-source: src` on a bucket whose versioning status is `Enabled` or `Suspended`
+- **THEN** the server rejects the request with `400 InvalidBucketState` and leaves both keys unchanged
+
+### Requirement: Dual S3 Conformance Verification Gates
+Protocol compatibility SHALL be verified continuously against the pure-Go Tigris S3 API compatibility suite on pull requests and against the Ceph `s3-tests` suite (`boto3`/`pytest`, covering object versioning on `cas`, tagging, lifecycle, and persisted HTTP headers alongside documented out-of-scope exclusions such as multi-grantee ACLs) as the deep conformance suite.
+
+#### Scenario: Pull request CI catches S3 compatibility regressions
+- **WHEN** a pull request modifies S3 routing, authentication, or storage handlers
+- **THEN** GitHub Actions boots an ephemeral `snowy serve --dev` instance and executes the Go S3 compatibility suite against it
+
+#### Scenario: Ceph s3-tests verifies versioning, tagging, and lifecycle conformance
+- **WHEN** the Ceph `s3-tests` conformance workflow runs against `cas` and `filetree` backends
+- **THEN** versioning tests pass on `cas`, tagging, lifecycle, and persisted HTTP header tests pass on both `cas` and `filetree`, and bucket cleanup tears down versioned buckets cleanly
+
+### Requirement: Object Tagging API and Header Semantics
+The S3 data plane SHALL implement `Get/Put/DeleteObjectTagging` (`?tagging`, version-aware via `?versionId=`), `x-amz-tagging` on `PutObject`, `CreateMultipartUpload`, `CopyObject`, and `POST`, `x-amz-tagging-directive` (`COPY`|`REPLACE`), and `x-amz-tagging-count` on `Get`/`HeadObject` when tags exist. Object tags MUST enforce at most 10 unique keys (`1..128` chars, value `0..256`, S3 charset; `400 InvalidTag`), requiring `read` to get and `write` to put or delete.
+
+#### Scenario: PutObject with x-amz-tagging returns x-amz-tagging-count on HeadObject
+- **WHEN** a client uploads an object with `x-amz-tagging: env=prod&team=ml`
+- **THEN** `GetObjectTagging` returns both tags and `HeadObject`/`GetObject` include `x-amz-tagging-count: 2`
+
+#### Scenario: Invalid or excess object tags rejected with 400 InvalidTag
+- **WHEN** a client sends `PutObjectTagging` with 11 tags, duplicate keys, a key longer than 128 characters, or disallowed characters
+- **THEN** the server rejects the request with `400 InvalidTag` and leaves existing tags unchanged
+
+#### Scenario: CopyObject respects x-amz-tagging-directive COPY and REPLACE
+- **WHEN** a client calls `CopyObject` with default/`COPY` versus `x-amz-tagging-directive: REPLACE`
+- **THEN** `COPY` copies the source object's tags onto the destination while `REPLACE` sets only the tags from the copy request's `x-amz-tagging` header
+
+#### Scenario: Object tagging on a delete marker returns 405 MethodNotAllowed
+- **WHEN** a client calls `GetObjectTagging`, `PutObjectTagging`, or `DeleteObjectTagging` targeting a delete marker version
+- **THEN** the server responds with `405 MethodNotAllowed` and includes `x-amz-delete-marker: true`
+
+## ADDED Requirements
+
+### Requirement: S3 Object HTTP Header Persistence
+The S3 data plane SHALL persist `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, and `Expires` across `PutObject`, `CreateMultipartUpload`/`CompleteMultipartUpload`, and `CopyObject` (`x-amz-metadata-directive` `COPY` default or `REPLACE`) across all three bucket kinds, returning them on `HeadObject` and `GetObject` with `response-*` query overrides taking precedence on `GetObject`.
+
+#### Scenario: PutObject and CompleteMultipartUpload persist standard HTTP headers
+- **WHEN** a client uploads an object with `Cache-Control: max-age=3600`, `Content-Disposition: attachment; filename="a.bin"`, `Content-Encoding: gzip`, `Content-Language: en-US`, and `Expires`
+- **THEN** subsequent `HeadObject` and `GetObject` responses return those exact HTTP header values
+
+#### Scenario: CopyObject respects MetadataDirective COPY and REPLACE for HTTP headers
+- **WHEN** a client copies an object with `x-amz-metadata-directive: COPY` versus `REPLACE`
+- **THEN** `COPY` preserves the source object's persisted HTTP headers while `REPLACE` applies only the HTTP headers supplied on the `CopyObject` request
+
+#### Scenario: GetObject response query parameters override persisted HTTP headers
+- **WHEN** a client calls `GetObject` with `response-cache-control=no-store` on an object whose persisted `Cache-Control` is `max-age=3600`
+- **THEN** the `GetObject` response emits `Cache-Control: no-store` while leaving the stored `Cache-Control` unchanged
+
+### Requirement: Bucket Tagging API
+The S3 data plane SHALL implement `GetBucketTagging` (returning `404 NoSuchTagSet` when no tags exist), `PutBucketTagging`, and `DeleteBucketTagging` (`/{bucket}?tagging`) across all three bucket kinds, enforcing at most 50 unique tags (key `1..128`, value `0..256`, S3 charset; `400 InvalidTag`) and restricting all bucket tagging operations to `admin` and the bucket owner (`403 AccessDenied`).
+
+#### Scenario: Bucket owner sets, reads, and deletes bucket tags
+- **WHEN** a bucket owner calls `PutBucketTagging`, then `GetBucketTagging`, then `DeleteBucketTagging`, and calls `GetBucketTagging` again
+- **THEN** the first `GetBucketTagging` returns the stored tag set, `DeleteBucketTagging` returns `204 No Content`, and the final `GetBucketTagging` returns `404 NoSuchTagSet`
+
+#### Scenario: Non-owner caller denied bucket tagging access
+- **WHEN** a non-admin user who is not the bucket owner calls `GetBucketTagging` or `PutBucketTagging`
+- **THEN** the server responds with `403 AccessDenied`
+
+#### Scenario: Bucket tagging rejects more than 50 tags
+- **WHEN** a bucket owner calls `PutBucketTagging` with 51 tags
+- **THEN** the server rejects the request with `400 InvalidTag` and leaves existing bucket tags unchanged
+
+### Requirement: Object Versioning Protocol Semantics
+On `cas` and `memory` buckets, the S3 data plane SHALL implement `Get/PutBucketVersioning` (`Enabled`|`Suspended`, `admin`/owner only), `ListObjectVersions` (`?versions`, newest-first per key), and version-aware object operations. Unversioned `DeleteObject` on `Enabled`/`Suspended` buckets MUST insert a delete marker (`x-amz-delete-marker: true`); reading a delete marker returns `404` without `?versionId=` and `405 MethodNotAllowed` with `?versionId=`.
+
+#### Scenario: Overwriting and deleting an object on an Enabled bucket preserves history
+- **WHEN** a client enables versioning on a `cas` bucket, uploads `doc.txt` twice, and calls `DeleteObject` without `?versionId=`
+- **THEN** each `PutObject` returns a distinct `x-amz-version-id`, `DeleteObject` returns `x-amz-delete-marker: true` with a marker `x-amz-version-id`, `GetObject` without `?versionId=` returns `404 NoSuchKey` with `x-amz-delete-marker: true`, and `GetObject` with an earlier `?versionId=` still returns that version's payload
+
+#### Scenario: Targeting a delete marker with versionId returns 405 MethodNotAllowed
+- **WHEN** a client sends `GetObject` or `HeadObject` with `?versionId=<markerId>` targeting a delete marker
+- **THEN** the server responds with `405 MethodNotAllowed`, `x-amz-delete-marker: true`, and `x-amz-version-id: <markerId>`
+
+#### Scenario: Permanent delete of latest version promotes the next newest version
+- **WHEN** a client sends `DeleteObject` with `?versionId=<latestId>` (or deletes a latest delete marker)
+- **THEN** that specific version row is permanently removed and the next newest remaining version for that key becomes current
+
+#### Scenario: ListObjectVersions returns versions and delete markers newest-first per key
+- **WHEN** a client calls `GET /{bucket}?versions` with optional `prefix`, `delimiter`, `key-marker`, `version-id-marker`, `max-keys`, and `encoding-type=url`
+- **THEN** the response lists all versions and delete markers ordered by key ascending and newest-first within each key, with accurate `IsLatest` flags and pagination markers
+
+#### Scenario: ListObjectsV2 hides noncurrent versions and delete markers
+- **WHEN** a versioned bucket contains multiple versions and keys whose latest entry is a delete marker
+- **THEN** `ListObjects` and `ListObjectsV2` return only current non-delete-marker object versions
+
+### Requirement: Bucket Lifecycle Configuration API
+The S3 data plane SHALL implement `Get/Put/DeleteBucketLifecycleConfiguration` (`/{bucket}?lifecycle`, `admin`/owner only; `404 NoSuchLifecycleConfiguration` when unset) across all three bucket kinds. Validation MUST allow up to 1,000 rules (`Filter` `Prefix`/`Tag`/`And`/size bounds, `Expiration`, `NoncurrentVersionExpiration`, `AbortIncompleteMultipartUpload`) and MUST reject `Transition` or `NoncurrentVersionTransition` with `501 NotImplemented`.
+
+#### Scenario: Owner configures, reads, and deletes a valid lifecycle policy
+- **WHEN** a bucket owner submits valid v2 lifecycle XML via `PutBucketLifecycleConfiguration`, fetches it via `GetBucketLifecycleConfiguration`, and deletes it via `DeleteBucketLifecycle`
+- **THEN** the stored rules round-trip cleanly and a subsequent `GetBucketLifecycleConfiguration` returns `404 NoSuchLifecycleConfiguration`
+
+#### Scenario: Storage-class transitions rejected with 501 NotImplemented
+- **WHEN** a client calls `PutBucketLifecycleConfiguration` containing a `Transition` or `NoncurrentVersionTransition` action
+- **THEN** the server responds with `501 NotImplemented` without modifying the bucket's lifecycle configuration
+
+#### Scenario: Invalid filter and action combinations rejected with 400 MalformedXML
+- **WHEN** a client calls `PutBucketLifecycleConfiguration` combining `ExpiredObjectDeleteMarker` with `Days`/`Date` or with tag/size filters, combining `AbortIncompleteMultipartUpload` with tag/size filters, or supplying duplicate rule IDs or more than 1,000 rules
+- **THEN** the server rejects the request with `400 MalformedXML` (or `400 InvalidArgument`) without saving the configuration

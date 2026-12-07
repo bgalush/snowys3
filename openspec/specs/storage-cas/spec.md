@@ -77,3 +77,10 @@ When an upload computes digest `d` matching an existing `blobs` row flagged with
 #### Scenario: Re-uploading valid payload heals previously corrupted CAS blob
 - **WHEN** blob `d` is flagged with `corrupted_at` and a client uploads uncorrupted bytes with digest `d`
 - **THEN** the server atomically replaces the corrupted file on disk and clears `corrupted_at`
+
+### Requirement: CAS Object Tags and HTTP Header Preservation
+In `cas` and `memory` buckets, object tags (`tags_json`) and persisted HTTP headers (`Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`) SHALL be stored per object row and updated via metadata-only transactions without reading or rewriting CAS blobs.
+
+#### Scenario: Updating object tags does not rewrite CAS blobs
+- **WHEN** a client calls `PutObjectTagging` or `DeleteObjectTagging` on a committed `cas` or `memory` object
+- **THEN** only the target object row's `tags_json` updates in SQLite (or RAM for `memory`), leaving `object_segments`, `blobs`, and ETag untouched

@@ -14,7 +14,7 @@ The system SHALL support three bucket kinds—`cas` (persistent content-addressa
 - **THEN** the system rejects the request with a validation error and leaves `storage_type` unchanged
 
 ### Requirement: Pure In-RAM State for Memory Buckets
-For `memory` buckets, the system SHALL persist only the `buckets` table row in SQLite (preserving ownership and `bucket_grants` foreign keys), while storing all `memory` bucket objects, segment manifests, multipart uploads, and shared deduplicated blobs exclusively in Go RAM bounded by `memory_max_bytes`, rejecting writes that exceed `memory_max_bytes` with `403 QuotaExceeded` without evicting committed objects.
+For `memory` buckets, the system SHALL persist only the `buckets` row in SQLite (preserving ownership, `bucket_grants`, and bucket `tags_json`), while storing all `memory` bucket objects, object tags, persisted HTTP headers, segment manifests, multipart uploads, and shared deduplicated blobs exclusively in Go RAM bounded by `memory_max_bytes`, rejecting writes that exceed `memory_max_bytes` with `403 QuotaExceeded` without evicting committed objects.
 
 #### Scenario: Memory bucket uploads perform zero disk writes and reset on restart
 - **WHEN** objects are uploaded to a `memory` bucket and the server later restarts
@@ -72,8 +72,12 @@ Unversioned `PutObject` with `If-None-Match: *` or `If-Match: "<etag>"` MUST exe
 - **THEN** the server responds with `304 Not Modified` and no payload body
 
 ### Requirement: Canonical Storage Metadata Schema and Object Metadata Limits
-SQLite storage tables (`buckets`, `objects`, `object_segments`, `blobs`, `multipart_uploads`, `multipart_parts`) SHALL enforce foreign-key integrity, default missing `Content-Type` to `application/octet-stream`, cap `x-amz-meta-*` user metadata at 2 KiB (`400 MetadataTooLarge`), and reject unrecognized `X-Snowy-Storage-Type` header values with `400 InvalidArgument`.
+SQLite storage tables (`buckets`, `objects`, `object_segments`, `blobs`, `multipart_uploads`, `multipart_parts`) SHALL enforce foreign-key integrity, default `Content-Type` to `application/octet-stream`, cap `x-amz-meta-*` at 2 KiB (`400 MetadataTooLarge`), reject invalid `X-Snowy-Storage-Type` (`400 InvalidArgument`), and persist `versioning_status`, `tags_json`, `lifecycle_json`, `is_delete_marker`, `noncurrent_since`, and standard HTTP headers via additive migration.
 
 #### Scenario: Invalid X-Snowy-Storage-Type rejected on CreateBucket
 - **WHEN** a client calls `CreateBucket` with `X-Snowy-Storage-Type: invalid`
 - **THEN** the server rejects the request with `400 InvalidArgument` without creating a bucket
+
+#### Scenario: Forward additive migration preserves existing v0.1.0 databases
+- **WHEN** an existing `v0.1.0` SQLite database upgrades through the Phase 4 storage migration
+- **THEN** existing buckets default to `versioning_status = 'unversioned'`, empty `tags_json = '{}'`, and `NULL` `lifecycle_json`, and existing objects default to `is_delete_marker = false`, `tags_json = '{}'`, and `NULL` HTTP header columns without data loss
