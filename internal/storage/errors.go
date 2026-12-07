@@ -30,6 +30,7 @@ var (
 	ErrBadDigest                    = errors.New("the Content-MD5 or checksum you specified did not match what we received")
 	ErrInvalidDigest                = errors.New("the Content-MD5 or checksum you specified is not valid")
 	ErrInvalidArgument              = errors.New("invalid argument")
+	ErrInvalidRequest               = errors.New("invalid request")
 	ErrInvalidTag                   = errors.New("the tag provided was not a valid tag")
 	ErrNoSuchTagSet                 = errors.New("the TagSet does not exist")
 	ErrMethodNotAllowed             = errors.New("the specified method is not allowed against this resource")
@@ -68,6 +69,7 @@ var errorMappings = []errorMapping{
 	{sentinel: ErrBadDigest, httpStatus: http.StatusBadRequest, code: "BadDigest"},
 	{sentinel: ErrInvalidDigest, httpStatus: http.StatusBadRequest, code: "InvalidDigest"},
 	{sentinel: ErrInvalidArgument, httpStatus: http.StatusBadRequest, code: "InvalidArgument"},
+	{sentinel: ErrInvalidRequest, httpStatus: http.StatusBadRequest, code: "InvalidRequest"},
 	{sentinel: ErrInvalidTag, httpStatus: http.StatusBadRequest, code: "InvalidTag"},
 	{sentinel: ErrNoSuchTagSet, httpStatus: http.StatusNotFound, code: "NoSuchTagSet"},
 	{sentinel: ErrMethodNotAllowed, httpStatus: http.StatusMethodNotAllowed, code: "MethodNotAllowed"},

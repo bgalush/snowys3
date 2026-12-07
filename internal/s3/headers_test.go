@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bgalush/snowys3/internal/s3"
+	"github.com/bgalush/snowys3/internal/storage"
 )
 
 func TestExtractObjectHTTPHeaders(t *testing.T) {
@@ -99,6 +100,74 @@ func TestParseObjectTaggingHeader(t *testing.T) {
 		_, err := s3.ParseObjectTaggingHeader(h)
 		if !errors.Is(err, s3.ErrInvalidTag) {
 			t.Fatalf("err = %v, want ErrInvalidTag", err)
+		}
+	})
+}
+
+func TestParseChecksumModeAndMultipartHeaders(t *testing.T) {
+	t.Run("ParseChecksumModeHeader", func(t *testing.T) {
+		if ok, err := s3.ParseChecksumModeHeader(http.Header{}); err != nil || ok {
+			t.Fatalf("empty = (%v, %v), want (false, nil)", ok, err)
+		}
+		if ok, err := s3.ParseChecksumModeHeader(http.Header{"X-Amz-Checksum-Mode": {"ENABLED"}}); err != nil || !ok {
+			t.Fatalf("ENABLED = (%v, %v), want (true, nil)", ok, err)
+		}
+		if ok, err := s3.ParseChecksumModeHeader(http.Header{"x-amz-checksum-mode": {"enabled"}}); err != nil || !ok {
+			t.Fatalf("enabled = (%v, %v), want (true, nil)", ok, err)
+		}
+		if _, err := s3.ParseChecksumModeHeader(http.Header{"X-Amz-Checksum-Mode": {"DISABLED"}}); !errors.Is(err, s3.ErrInvalidArgument) {
+			t.Fatalf("DISABLED err = %v, want ErrInvalidArgument", err)
+		}
+	})
+
+	t.Run("ParseMultipartCreateChecksumHeaders", func(t *testing.T) {
+		alg, typ, err := s3.ParseMultipartCreateChecksumHeaders(http.Header{"X-Amz-Checksum-Algorithm": {"CRC32C"}})
+		if err != nil || alg != storage.ChecksumCRC32C || typ != storage.ChecksumTypeComposite {
+			t.Fatalf("CRC32C default = (%q, %q, %v)", alg, typ, err)
+		}
+		alg, typ, err = s3.ParseMultipartCreateChecksumHeaders(http.Header{
+			"X-Amz-Checksum-Algorithm": {"CRC32C"},
+			"X-Amz-Checksum-Type":      {"FULL_OBJECT"},
+		})
+		if err != nil || alg != storage.ChecksumCRC32C || typ != storage.ChecksumTypeFullObject {
+			t.Fatalf("CRC32C FULL_OBJECT = (%q, %q, %v)", alg, typ, err)
+		}
+		alg, typ, err = s3.ParseMultipartCreateChecksumHeaders(http.Header{"X-Amz-Checksum-Algorithm": {"CRC64NVME"}})
+		if err != nil || alg != storage.ChecksumCRC64NVME || typ != storage.ChecksumTypeFullObject {
+			t.Fatalf("CRC64NVME default = (%q, %q, %v)", alg, typ, err)
+		}
+		if _, _, err := s3.ParseMultipartCreateChecksumHeaders(http.Header{
+			"X-Amz-Checksum-Algorithm": {"CRC64NVME"},
+			"X-Amz-Checksum-Type":      {"COMPOSITE"},
+		}); !errors.Is(err, storage.ErrInvalidRequest) {
+			t.Fatalf("CRC64NVME+COMPOSITE err = %v, want storage.ErrInvalidRequest", err)
+		}
+		if _, _, err := s3.ParseMultipartCreateChecksumHeaders(http.Header{
+			"X-Amz-Checksum-Algorithm": {"SHA256"},
+			"X-Amz-Checksum-Type":      {"FULL_OBJECT"},
+		}); !errors.Is(err, storage.ErrInvalidRequest) {
+			t.Fatalf("SHA256+FULL_OBJECT err = %v, want storage.ErrInvalidRequest", err)
+		}
+		if _, _, err := s3.ParseMultipartCreateChecksumHeaders(http.Header{
+			"X-Amz-Checksum-Type": {"COMPOSITE"},
+		}); !errors.Is(err, storage.ErrInvalidRequest) {
+			t.Fatalf("type without alg err = %v, want storage.ErrInvalidRequest", err)
+		}
+	})
+
+	t.Run("ParseCompleteMultipartChecksumHeaders", func(t *testing.T) {
+		alg, val, typ, err := s3.ParseCompleteMultipartChecksumHeaders(http.Header{
+			"X-Amz-Checksum-Crc32": {"AAAAAA==-2"},
+			"X-Amz-Checksum-Type":  {"COMPOSITE"},
+		})
+		if err != nil || alg != storage.ChecksumCRC32 || val != "AAAAAA==-2" || typ != storage.ChecksumTypeComposite {
+			t.Fatalf("got (%q, %q, %q, %v)", alg, val, typ, err)
+		}
+		if _, _, _, err := s3.ParseCompleteMultipartChecksumHeaders(http.Header{
+			"X-Amz-Checksum-Crc32":  {"AAAAAA=="},
+			"X-Amz-Checksum-Sha256": {"BBBBBB=="},
+		}); !errors.Is(err, s3.ErrInvalidArgument) {
+			t.Fatalf("multiple checksum headers err = %v, want ErrInvalidArgument", err)
 		}
 	})
 }

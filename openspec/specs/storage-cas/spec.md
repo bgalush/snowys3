@@ -14,15 +14,19 @@ In `cas` and `memory` buckets, a single-part `PutObject` SHALL store its payload
 - **THEN** only one physical blob file is stored in `cas/blobs/{aa}/{sha256}` and each bucket holds independent `objects` and `object_segments` rows
 
 ### Requirement: Zero-Copy Part-Manifest Multipart Uploads and Copies
-Each `UploadPart` in `cas` and `memory` buckets SHALL write its payload directly as an immutable CAS blob, and `CompleteMultipartUpload` MUST commit ordered `object_segments` rows (`seq`, `byte_offset`, `blob_offset`, `size`, `blob_id`) without re-reading, concatenating, or re-hashing part bytes. Intra-store `CopyObject` (including explicit `?versionId=` sources) and `UploadPartCopy` MUST clone segment slices zero-copy; cross-kind copies MUST stream bytes.
+Each `UploadPart` in `cas` and `memory` SHALL write an immutable blob, and `CompleteMultipartUpload` MUST commit ordered `object_segments` and `object_parts` rows without re-reading or copying part bytes—computing `FULL_OBJECT` CRC checksums (`CRC32`, `CRC32C`, `CRC64NVME`) via GF(2) CRC-combine over stored `(partCRC, partLen)`. Intra-store `CopyObject` (`?versionId=`) and `UploadPartCopy` MUST clone slices (and multipart `object_parts`) zero-copy; cross-kind copies stream.
 
 #### Scenario: Zero-copy CompleteMultipartUpload
 - **WHEN** a client uploads three parts via `UploadPart` to a `cas` bucket and calls `CompleteMultipartUpload`
-- **THEN** the system commits an `objects` row with multipart ETag (`<md5-of-part-md5s>-3`) and three `object_segments` rows referencing the existing part blobs without copying bytes
+- **THEN** the system commits an `objects` row with multipart ETag (`<md5-of-part-md5s>-3`), three `object_segments` rows, and three `object_parts` rows referencing the existing part blobs without copying bytes
+
+#### Scenario: Zero-copy CompleteMultipartUpload with FULL_OBJECT CRC checksum
+- **WHEN** a client uploads three parts via `UploadPart` to a `cas` bucket under `CRC64NVME` (`FULL_OBJECT`) and calls `CompleteMultipartUpload`
+- **THEN** the system computes the exact full-object `CRC64NVME` checksum via GF(2) algebraic CRC-combine and commits `objects`, `object_segments`, and `object_parts` rows without reading or copying part blob bytes
 
 #### Scenario: Zero-copy CopyObject within same CAS store
 - **WHEN** `CopyObject` copies an object (or a noncurrent `?versionId=` version) between two `cas` buckets (or between two `memory` buckets)
-- **THEN** the system inserts new `objects` and `object_segments` rows referencing the same `blob_id`s without reading blob payloads
+- **THEN** the system inserts new `objects`, `object_segments`, and applicable `object_parts` rows referencing the same `blob_id`s without reading blob payloads
 
 ### Requirement: Lock-Free Range Reads and Encryption-Ready Blob Seams
 Each `blobs` record SHALL store `size` (logical plaintext bytes), `stored_size` (physical bytes), `encoding` (`'raw'` in v1), and `storage_key`. All reads (`GetObject`, HTTP `Range` GETs, `UploadPartCopy`) MUST read exclusively through `BlobStore.OpenRange(ctx, blob, offset, length)` with zero SQLite writes.
@@ -99,3 +103,10 @@ In `cas` and `memory` buckets, `Enabled` uploads SHALL generate unique URL-safe 
 #### Scenario: Suspended bucket overwrites existing null version
 - **WHEN** a `cas` bucket has an existing version `v1` and a `'null'` version, and a client uploads a new object while versioning is `Suspended`
 - **THEN** the new upload replaces the prior `'null'` version as latest while preserving `v1` as a noncurrent version
+
+### Requirement: CAS Persisted Checksums and Object Parts Storage
+In `cas` and `memory` buckets, persisted checksum metadata (`checksum_algorithm`, `checksum_type`, `checksum_value`) and per-part metadata (`object_parts`) SHALL be stored per object version row, and storage-layer `PartNumber` reads MUST resolve the requested part's `(byte_offset, size)` from `object_parts` and stream exclusively through `BlobStore.OpenRange` with zero SQLite writes.
+
+#### Scenario: Multi-segment UploadPartCopy preserves exact logical part boundaries
+- **WHEN** a client builds part 1 via `UploadPartCopy` from a multi-segment source object on a `cas` bucket and reads part 1 via the storage backend's `PartNumber` read or `ListObjectParts`
+- **THEN** `object_parts` maps part 1 to its exact combined byte offset and size across its underlying `object_segments`, and part 1 streams cleanly through `BlobStore.OpenRange` with zero SQLite writes

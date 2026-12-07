@@ -527,6 +527,85 @@ func ParseChecksumHeaders(h http.Header) (storage.ChecksumSpec, error) {
 	return spec, nil
 }
 
+// ParseChecksumTypeHeader parses the optional x-amz-checksum-type header.
+func ParseChecksumTypeHeader(h http.Header) (storage.ChecksumType, error) {
+	raw, err := singleOptionalHeader(h, "x-amz-checksum-type", ErrInvalidArgument)
+	if err != nil {
+		return storage.ChecksumTypeNone, err
+	}
+	if raw == "" {
+		return storage.ChecksumTypeNone, nil
+	}
+	typ, err := storage.ParseChecksumType(raw)
+	if err != nil {
+		return storage.ChecksumTypeNone, invalidArgError("Unsupported checksum type in x-amz-checksum-type.")
+	}
+	return typ, nil
+}
+
+// ParseChecksumModeHeader parses the optional x-amz-checksum-mode header on
+// GetObject and HeadObject. Only "ENABLED" (case-insensitive) is accepted.
+func ParseChecksumModeHeader(h http.Header) (bool, error) {
+	raw, err := singleOptionalHeader(h, "x-amz-checksum-mode", ErrInvalidArgument)
+	if err != nil {
+		return false, err
+	}
+	if raw == "" {
+		return false, nil
+	}
+	if strings.EqualFold(raw, "ENABLED") {
+		return true, nil
+	}
+	return false, invalidArgError("Value for x-amz-checksum-mode header is invalid.")
+}
+
+// ParseMultipartCreateChecksumHeaders parses and validates x-amz-checksum-algorithm
+// and x-amz-checksum-type headers for CreateMultipartUpload.
+func ParseMultipartCreateChecksumHeaders(h http.Header) (storage.ChecksumAlgorithm, storage.ChecksumType, error) {
+	if len(h) == 0 {
+		return storage.ChecksumNone, storage.ChecksumTypeNone, nil
+	}
+	alg, err := parseDeclaredChecksumAlgorithm(h)
+	if err != nil {
+		return storage.ChecksumNone, storage.ChecksumTypeNone, err
+	}
+	typ, err := ParseChecksumTypeHeader(h)
+	if err != nil {
+		return storage.ChecksumNone, storage.ChecksumTypeNone, err
+	}
+	resolvedType, err := storage.ValidateMultipartChecksumConfig(alg, typ)
+	if err != nil {
+		return storage.ChecksumNone, storage.ChecksumTypeNone, err
+	}
+	return alg, resolvedType, nil
+}
+
+// ParseCopyChecksumAlgorithmHeader parses optional x-amz-checksum-algorithm /
+// x-amz-sdk-checksum-algorithm headers for CopyObject.
+func ParseCopyChecksumAlgorithmHeader(h http.Header) (storage.ChecksumAlgorithm, error) {
+	if len(h) == 0 {
+		return storage.ChecksumNone, nil
+	}
+	return parseDeclaredChecksumAlgorithm(h)
+}
+
+// ParseCompleteMultipartChecksumHeaders parses optional top-level x-amz-checksum-<alg>
+// and x-amz-checksum-type headers for CompleteMultipartUpload.
+func ParseCompleteMultipartChecksumHeaders(h http.Header) (storage.ChecksumAlgorithm, string, storage.ChecksumType, error) {
+	if len(h) == 0 {
+		return storage.ChecksumNone, "", storage.ChecksumTypeNone, nil
+	}
+	alg, expected, err := parseUpfrontChecksumValue(h)
+	if err != nil {
+		return storage.ChecksumNone, "", storage.ChecksumTypeNone, err
+	}
+	typ, err := ParseChecksumTypeHeader(h)
+	if err != nil {
+		return storage.ChecksumNone, "", storage.ChecksumTypeNone, err
+	}
+	return alg, expected, typ, nil
+}
+
 func parseDeclaredChecksumAlgorithm(h http.Header) (storage.ChecksumAlgorithm, error) {
 	algA, err := parseSingleAlgorithmHeader(h, "x-amz-checksum-algorithm")
 	if err != nil {

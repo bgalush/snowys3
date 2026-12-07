@@ -81,6 +81,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 		"blobs",
 		"objects",
 		"object_segments",
+		"object_parts",
 		"multipart_uploads",
 		"multipart_parts",
 		"multipart_part_segments",
@@ -109,19 +110,25 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"is_delete_marker", "noncurrent_since", "tags_json",
 			"cache_control", "content_disposition", "content_encoding",
 			"content_language", "expires_at_http",
+			"checksum_algorithm", "checksum_type", "checksum_value",
 		},
 		"object_segments": {
 			"id", "object_id", "seq", "byte_offset", "blob_offset", "size", "blob_id",
+		},
+		"object_parts": {
+			"id", "object_id", "part_number", "byte_offset", "size", "etag", "checksum_value",
 		},
 		"multipart_uploads": {
 			"id", "upload_id", "bucket_id", "key", "content_type",
 			"user_metadata", "staged_bytes", "expires_at", "created_at", "updated_at",
 			"tags_json", "cache_control", "content_disposition",
 			"content_encoding", "content_language", "expires_at_http",
+			"checksum_algorithm", "checksum_type",
 		},
 		"multipart_parts": {
 			"id", "multipart_upload_id", "part_number", "size", "etag",
 			"blob_id", "blob_offset", "created_at", "updated_at",
+			"checksum_value",
 		},
 		"multipart_part_segments": {
 			"id", "multipart_part_id", "seq", "blob_offset", "size", "blob_id",
@@ -152,6 +159,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 		{table: "blobs", cols: []string{"sha256"}},
 		{table: "objects", cols: []string{"bucket_id", "key", "version_id"}},
 		{table: "object_segments", cols: []string{"object_id", "seq"}},
+		{table: "object_parts", cols: []string{"object_id", "part_number"}},
 		{table: "multipart_uploads", cols: []string{"upload_id"}},
 		{table: "multipart_parts", cols: []string{"multipart_upload_id", "part_number"}},
 		{table: "multipart_part_segments", cols: []string{"multipart_part_id", "seq"}},
@@ -244,6 +252,17 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 		t.Fatalf("insert object_segment: %v", err)
 	}
 
+	if err := db.Table("object_parts").Insert(ctx, db.Values{
+		"object_id":      objectID,
+		"part_number":    1,
+		"byte_offset":    0,
+		"size":           90,
+		"etag":           "0123456789abcdef0123456789abcdef",
+		"checksum_value": "4waSgw==",
+	}); err != nil {
+		t.Fatalf("insert object_part: %v", err)
+	}
+
 	if err := db.Table("multipart_uploads").Insert(ctx, db.Values{
 		"upload_id":    "upload-1",
 		"bucket_id":    bucketID,
@@ -321,6 +340,14 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			fn: func() error {
 				return db.Table("object_segments").Insert(ctx, db.Values{
 					"object_id": objectID, "seq": 0, "byte_offset": 0, "blob_offset": 0, "size": 1, "blob_id": blob1ID,
+				})
+			},
+		},
+		{
+			name: "duplicate object_parts object/part_number",
+			fn: func() error {
+				return db.Table("object_parts").Insert(ctx, db.Values{
+					"object_id": objectID, "part_number": 1, "byte_offset": 0, "size": 1, "etag": "e",
 				})
 			},
 		},
@@ -426,6 +453,38 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			},
 		},
 		{
+			name: "object_parts part_number 0",
+			fn: func() error {
+				return db.Table("object_parts").Insert(ctx, db.Values{
+					"object_id": objectID, "part_number": 0, "byte_offset": 0, "size": 1, "etag": "e",
+				})
+			},
+		},
+		{
+			name: "object_parts part_number 10001",
+			fn: func() error {
+				return db.Table("object_parts").Insert(ctx, db.Values{
+					"object_id": objectID, "part_number": 10001, "byte_offset": 0, "size": 1, "etag": "e",
+				})
+			},
+		},
+		{
+			name: "object_parts negative byte_offset",
+			fn: func() error {
+				return db.Table("object_parts").Insert(ctx, db.Values{
+					"object_id": objectID, "part_number": 2, "byte_offset": -1, "size": 1, "etag": "e",
+				})
+			},
+		},
+		{
+			name: "object_parts negative size",
+			fn: func() error {
+				return db.Table("object_parts").Insert(ctx, db.Values{
+					"object_id": objectID, "part_number": 2, "byte_offset": 0, "size": -1, "etag": "e",
+				})
+			},
+		},
+		{
 			name: "multipart_uploads negative staged_bytes",
 			fn: func() error {
 				return db.Table("multipart_uploads").Insert(ctx, db.Values{
@@ -485,7 +544,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 	_, err = db.Exec(ctx, "DELETE FROM buckets WHERE id = ?", bucketID)
 	assertForeignKeyBlocked(t, err, "delete non-empty bucket")
 
-	// CASCADE from objects -> object_segments, then blob1 becomes deletable.
+	// CASCADE from objects -> object_segments and object_parts, then blob1 becomes deletable.
 	if _, err := db.Exec(ctx, "DELETE FROM objects WHERE id = ?", objectID); err != nil {
 		t.Fatalf("delete object: %v", err)
 	}
@@ -495,6 +554,13 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 	}
 	if segCount != 0 {
 		t.Fatalf("object_segments count after object delete = %d, want 0", segCount)
+	}
+	objPartCount, err := db.SelectOne[int](ctx, "SELECT COUNT(*) FROM object_parts WHERE object_id = ?", objectID)
+	if err != nil {
+		t.Fatalf("count object_parts: %v", err)
+	}
+	if objPartCount != 0 {
+		t.Fatalf("object_parts count after object delete = %d, want 0", objPartCount)
 	}
 	if _, err := db.Exec(ctx, "DELETE FROM blobs WHERE id = ?", blob1ID); err != nil {
 		t.Fatalf("delete unreferenced blob1: %v", err)
@@ -540,6 +606,9 @@ func TestStorageMigrationsRoundTripAndFresh(t *testing.T) {
 		t.Fatalf("initial Migrate: %v", err)
 	}
 
+	if err := dropChecksumsAndObjectParts(ctx); err != nil {
+		t.Fatalf("dropChecksumsAndObjectParts: %v", err)
+	}
 	if err := dropStorageTables(ctx); err != nil {
 		t.Fatalf("dropStorageTables: %v", err)
 	}
@@ -684,9 +753,9 @@ func TestMigration0004UpgradeFromV010AndRoundTrip(t *testing.T) {
 		t.Fatalf("insert v0.1.0 multipart_upload: %v", err)
 	}
 
-	// Step 2: Run full Migrator (applies 0004 cleanly with existing rows and active FKs).
-	fullMigrator := db.Migrator{DB: conn, Migrations: All}
-	ran, err = fullMigrator.Migrate(ctx)
+	// Step 2: Run 0004 migrator (applies 0004 cleanly with existing rows and active FKs).
+	v020Migrator := db.Migrator{DB: conn, Migrations: All[:4]}
+	ran, err = v020Migrator.Migrate(ctx)
 	if err != nil {
 		t.Fatalf("upgrade Migrate 0004: %v", err)
 	}
@@ -868,5 +937,219 @@ func TestMigration0004UpgradeFromV010AndRoundTrip(t *testing.T) {
 	hasCol, err := conn.Schema().HasColumn(ctx, "buckets", "versioning_status")
 	if err != nil || !hasCol {
 		t.Fatalf("buckets.versioning_status missing after re-up: has=%v err=%v", hasCol, err)
+	}
+}
+
+func TestMigration0005UpgradeFromV020AndRoundTrip(t *testing.T) {
+	conn, ctx := openMigrationTestDB(t)
+
+	// Step 1: Migrate only 0001..0004 to simulate a live v0.2.0 SQLite database.
+	v020Migrator := db.Migrator{DB: conn, Migrations: All[:4]}
+	ran, err := v020Migrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("v0.2.0 Migrate: %v", err)
+	}
+	if ran != 4 {
+		t.Fatalf("v0.2.0 Migrate ran = %d, want 4", ran)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	expires := now.Add(24 * time.Hour)
+	sha := "2222222222222222222222222222222222222222222222222222222222222222"
+
+	bucketID, err := db.Table("buckets").InsertGetID(ctx, db.Values{
+		"name":              "v020-bucket",
+		"storage_type":      "cas",
+		"anonymous_access":  "private",
+		"versioning_status": "enabled",
+		"created_at":        now,
+		"updated_at":        now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.2.0 bucket: %v", err)
+	}
+	blobID, err := db.Table("blobs").InsertGetID(ctx, db.Values{
+		"sha256":      sha,
+		"size":        128,
+		"stored_size": 128,
+		"encoding":    "raw",
+		"storage_key": "22/" + sha,
+		"created_at":  now,
+		"updated_at":  now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.2.0 blob: %v", err)
+	}
+	objID, err := db.Table("objects").InsertGetID(ctx, db.Values{
+		"bucket_id":  bucketID,
+		"key":        "v020.bin",
+		"size":       128,
+		"etag":       "0123456789abcdef0123456789abcdef",
+		"sha256":     sha,
+		"created_at": now,
+		"updated_at": now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.2.0 object: %v", err)
+	}
+	if err := db.Table("object_segments").Insert(ctx, db.Values{
+		"object_id":   objID,
+		"seq":         0,
+		"byte_offset": 0,
+		"blob_offset": 0,
+		"size":        128,
+		"blob_id":     blobID,
+	}); err != nil {
+		t.Fatalf("insert v0.2.0 object_segment: %v", err)
+	}
+	uploadID, err := db.Table("multipart_uploads").InsertGetID(ctx, db.Values{
+		"upload_id":    "v020-upload",
+		"bucket_id":    bucketID,
+		"key":          "v020-mp.bin",
+		"staged_bytes": 128,
+		"expires_at":   expires,
+		"created_at":   now,
+		"updated_at":   now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.2.0 multipart_upload: %v", err)
+	}
+	partID, err := db.Table("multipart_parts").InsertGetID(ctx, db.Values{
+		"multipart_upload_id": uploadID,
+		"part_number":         1,
+		"size":                128,
+		"etag":                "0123456789abcdef0123456789abcdef",
+		"blob_id":             blobID,
+		"blob_offset":         0,
+		"created_at":          now,
+		"updated_at":          now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.2.0 multipart_part: %v", err)
+	}
+
+	// Step 2: Run full Migrator (applies 0005 cleanly with existing rows and active FKs).
+	fullMigrator := db.Migrator{DB: conn, Migrations: All}
+	ran, err = fullMigrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("upgrade Migrate 0005: %v", err)
+	}
+	if ran != 1 {
+		t.Fatalf("upgrade Migrate 0005 ran = %d, want 1", ran)
+	}
+
+	// Step 3: Verify pre-existing rows have NULL defaults for new checksum columns.
+	type objChecksumCols struct {
+		Alg *string `db:"checksum_algorithm"`
+		Typ *string `db:"checksum_type"`
+		Val *string `db:"checksum_value"`
+	}
+	oc, err := db.SelectOne[objChecksumCols](ctx, `
+		SELECT checksum_algorithm, checksum_type, checksum_value
+		FROM objects WHERE id = ?`, objID)
+	if err != nil {
+		t.Fatalf("select upgraded object checksum cols: %v", err)
+	}
+	if oc.Alg != nil || oc.Typ != nil || oc.Val != nil {
+		t.Fatalf("upgraded object checksum cols = %+v, want all nil", oc)
+	}
+
+	type mpChecksumCols struct {
+		Alg *string `db:"checksum_algorithm"`
+		Typ *string `db:"checksum_type"`
+	}
+	mc, err := db.SelectOne[mpChecksumCols](ctx, `
+		SELECT checksum_algorithm, checksum_type
+		FROM multipart_uploads WHERE id = ?`, uploadID)
+	if err != nil {
+		t.Fatalf("select upgraded multipart_upload checksum cols: %v", err)
+	}
+	if mc.Alg != nil || mc.Typ != nil {
+		t.Fatalf("upgraded multipart_upload checksum cols = %+v, want all nil", mc)
+	}
+
+	partCS, err := db.SelectOne[*string](ctx, `SELECT checksum_value FROM multipart_parts WHERE id = ?`, partID)
+	if err != nil {
+		t.Fatalf("select upgraded multipart_part checksum_value: %v", err)
+	}
+	if partCS != nil {
+		t.Fatalf("upgraded multipart_part checksum_value = %v, want nil", *partCS)
+	}
+
+	// Step 4: Verify object_parts insert, FK violation on missing object, and CASCADE delete.
+	if err := db.Table("object_parts").Insert(ctx, db.Values{
+		"object_id":      999999,
+		"part_number":    1,
+		"byte_offset":    0,
+		"size":           10,
+		"etag":           "e",
+		"checksum_value": nil,
+	}); db.FailureOf(err) != db.ForeignKeyViolation {
+		t.Fatalf("insert orphan object_part: err=%v (failure=%v), want ForeignKeyViolation", err, db.FailureOf(err))
+	}
+
+	if err := db.Table("object_parts").Insert(ctx, db.Values{
+		"object_id":      objID,
+		"part_number":    1,
+		"byte_offset":    0,
+		"size":           64,
+		"etag":           "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"checksum_value": "4waSgw==",
+	}); err != nil {
+		t.Fatalf("insert object_part 1: %v", err)
+	}
+	if err := db.Table("object_parts").Insert(ctx, db.Values{
+		"object_id":      objID,
+		"part_number":    2,
+		"byte_offset":    64,
+		"size":           64,
+		"etag":           "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		"checksum_value": nil,
+	}); err != nil {
+		t.Fatalf("insert object_part 2: %v", err)
+	}
+
+	// Step 5: Verify Down -> Up round-trip of migration 0005.
+	if err := dropChecksumsAndObjectParts(ctx); err != nil {
+		t.Fatalf("dropChecksumsAndObjectParts: %v", err)
+	}
+	hasPartsTbl, err := conn.Schema().HasTable(ctx, "object_parts")
+	if err != nil {
+		t.Fatalf("HasTable(object_parts) after down: %v", err)
+	}
+	if hasPartsTbl {
+		t.Fatal("object_parts table still exists after dropChecksumsAndObjectParts")
+	}
+	for _, check := range []struct{ table, col string }{
+		{"objects", "checksum_algorithm"},
+		{"objects", "checksum_type"},
+		{"objects", "checksum_value"},
+		{"multipart_uploads", "checksum_algorithm"},
+		{"multipart_uploads", "checksum_type"},
+		{"multipart_parts", "checksum_value"},
+	} {
+		has, hErr := conn.Schema().HasColumn(ctx, check.table, check.col)
+		if hErr != nil {
+			t.Fatalf("HasColumn(%s.%s): %v", check.table, check.col, hErr)
+		}
+		if has {
+			t.Fatalf("column %s.%s still exists after dropChecksumsAndObjectParts", check.table, check.col)
+		}
+	}
+
+	if err := addChecksumsAndObjectParts(ctx); err != nil {
+		t.Fatalf("addChecksumsAndObjectParts (Up after Down): %v", err)
+	}
+	hasPartsTbl, err = conn.Schema().HasTable(ctx, "object_parts")
+	if err != nil || !hasPartsTbl {
+		t.Fatalf("object_parts missing after re-up: has=%v err=%v", hasPartsTbl, err)
+	}
+	hasUnique, err := conn.Schema().HasUnique(ctx, "object_parts", "object_id", "part_number")
+	if err != nil || !hasUnique {
+		t.Fatalf("object_parts unique constraint missing after re-up: has=%v err=%v", hasUnique, err)
+	}
+	hasCol, err := conn.Schema().HasColumn(ctx, "objects", "checksum_value")
+	if err != nil || !hasCol {
+		t.Fatalf("objects.checksum_value missing after re-up: has=%v err=%v", hasCol, err)
 	}
 }

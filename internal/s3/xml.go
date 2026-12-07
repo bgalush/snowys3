@@ -263,8 +263,39 @@ type completeMultipartUploadXML struct {
 }
 
 type completePartXML struct {
-	PartNumber *int   `xml:"PartNumber"`
-	ETag       string `xml:"ETag"`
+	PartNumber        *int   `xml:"PartNumber"`
+	ETag              string `xml:"ETag"`
+	ChecksumCRC32     string `xml:"ChecksumCRC32"`
+	ChecksumCRC32C    string `xml:"ChecksumCRC32C"`
+	ChecksumCRC64NVME string `xml:"ChecksumCRC64NVME"`
+	ChecksumSHA1      string `xml:"ChecksumSHA1"`
+	ChecksumSHA256    string `xml:"ChecksumSHA256"`
+}
+
+func extractCompletePartChecksum(p completePartXML) (storage.ChecksumAlgorithm, string, error) {
+	candidates := []struct {
+		alg storage.ChecksumAlgorithm
+		val string
+	}{
+		{storage.ChecksumCRC32, strings.TrimSpace(p.ChecksumCRC32)},
+		{storage.ChecksumCRC32C, strings.TrimSpace(p.ChecksumCRC32C)},
+		{storage.ChecksumCRC64NVME, strings.TrimSpace(p.ChecksumCRC64NVME)},
+		{storage.ChecksumSHA1, strings.TrimSpace(p.ChecksumSHA1)},
+		{storage.ChecksumSHA256, strings.TrimSpace(p.ChecksumSHA256)},
+	}
+	var foundAlg storage.ChecksumAlgorithm
+	var foundVal string
+	for _, c := range candidates {
+		if c.val == "" {
+			continue
+		}
+		if foundAlg != storage.ChecksumNone {
+			return storage.ChecksumNone, "", malformedXMLError("Each Part in CompleteMultipartUpload may specify at most one checksum value.")
+		}
+		foundAlg = c.alg
+		foundVal = c.val
+	}
+	return foundAlg, foundVal, nil
 }
 
 // DecodeCompleteMultipartUpload decodes and validates a CompleteMultipartUpload XML body
@@ -287,9 +318,15 @@ func DecodeCompleteMultipartUpload(r io.Reader) ([]storage.CompletePart, error) 
 		if etag == "" || storage.NormalizeETag(etag) == "" {
 			return nil, malformedXMLError("Each Part must include a non-empty ETag.")
 		}
+		csAlg, csVal, err := extractCompletePartChecksum(p)
+		if err != nil {
+			return nil, err
+		}
 		parts = append(parts, storage.CompletePart{
-			PartNumber: *p.PartNumber,
-			ETag:       etag,
+			PartNumber:        *p.PartNumber,
+			ETag:              etag,
+			ChecksumAlgorithm: csAlg,
+			ChecksumValue:     csVal,
 		})
 	}
 	return parts, nil
@@ -409,6 +446,7 @@ type ObjectSummary struct {
 	StorageClass      string `xml:"StorageClass"`
 	Owner             *Owner `xml:"Owner,omitempty"`
 	ChecksumAlgorithm string `xml:"ChecksumAlgorithm,omitempty"`
+	ChecksumType      string `xml:"ChecksumType,omitempty"`
 }
 
 // ListBucketResultV1 is the XML response for S3 ListObjects (v1).
@@ -523,6 +561,7 @@ func buildObjectSummaries(objects []storage.Object, urlEncode bool, owner *Owner
 			StorageClass:      DefaultStorageClass,
 			Owner:             ownerCopy,
 			ChecksumAlgorithm: string(obj.Checksum.Algorithm),
+			ChecksumType:      string(obj.Checksum.Type),
 		})
 	}
 	return out
@@ -576,16 +615,21 @@ type CopyObjectResult struct {
 	ETag         string   `xml:"ETag"`
 	LastModified string   `xml:"LastModified"`
 	XMLChecksumFields
+	ChecksumType string `xml:"ChecksumType,omitempty"`
 }
 
 // BuildCopyObjectResult constructs a CopyObjectResult from a committed object.
 func BuildCopyObjectResult(obj storage.Object) CopyObjectResult {
-	return CopyObjectResult{
+	res := CopyObjectResult{
 		XMLNS:             S3XMLNamespace,
 		ETag:              QuoteETag(obj.ETag),
 		LastModified:      FormatS3Timestamp(obj.UpdatedAt),
 		XMLChecksumFields: buildXMLChecksumFields(obj.Checksum),
 	}
+	if obj.Checksum.Algorithm.Valid() && obj.Checksum.Value != "" && obj.Checksum.Type.Valid() {
+		res.ChecksumType = string(obj.Checksum.Type)
+	}
+	return res
 }
 
 // CopyPartResult is the XML response for S3 UploadPartCopy.
@@ -635,11 +679,12 @@ type CompleteMultipartUploadResult struct {
 	Key      string   `xml:"Key"`
 	ETag     string   `xml:"ETag"`
 	XMLChecksumFields
+	ChecksumType string `xml:"ChecksumType,omitempty"`
 }
 
 // BuildCompleteMultipartUploadResult constructs a CompleteMultipartUploadResult.
 func BuildCompleteMultipartUploadResult(location, bucket string, obj storage.Object) CompleteMultipartUploadResult {
-	return CompleteMultipartUploadResult{
+	res := CompleteMultipartUploadResult{
 		XMLNS:             S3XMLNamespace,
 		Location:          location,
 		Bucket:            bucket,
@@ -647,16 +692,22 @@ func BuildCompleteMultipartUploadResult(location, bucket string, obj storage.Obj
 		ETag:              QuoteETag(obj.ETag),
 		XMLChecksumFields: buildXMLChecksumFields(obj.Checksum),
 	}
+	if obj.Checksum.Algorithm.Valid() && obj.Checksum.Value != "" && obj.Checksum.Type.Valid() {
+		res.ChecksumType = string(obj.Checksum.Type)
+	}
+	return res
 }
 
 // MultipartUploadSummary represents an <Upload> entry in ListMultipartUploadsResult.
 type MultipartUploadSummary struct {
-	Key          string `xml:"Key"`
-	UploadID     string `xml:"UploadId"`
-	Initiator    *Owner `xml:"Initiator,omitempty"`
-	Owner        *Owner `xml:"Owner,omitempty"`
-	StorageClass string `xml:"StorageClass"`
-	Initiated    string `xml:"Initiated"`
+	Key               string `xml:"Key"`
+	UploadID          string `xml:"UploadId"`
+	Initiator         *Owner `xml:"Initiator,omitempty"`
+	Owner             *Owner `xml:"Owner,omitempty"`
+	StorageClass      string `xml:"StorageClass"`
+	Initiated         string `xml:"Initiated"`
+	ChecksumAlgorithm string `xml:"ChecksumAlgorithm,omitempty"`
+	ChecksumType      string `xml:"ChecksumType,omitempty"`
 }
 
 // ListMultipartUploadsResult is the XML response for S3 ListMultipartUploads.
@@ -691,12 +742,14 @@ func BuildListMultipartUploadsResult(out storage.ListMultipartUploadsOutput, enc
 			ownerCopy = &o2
 		}
 		uploads = append(uploads, MultipartUploadSummary{
-			Key:          maybeEncodeS3URL(u.Key, urlEncode),
-			UploadID:     u.UploadID,
-			Initiator:    initCopy,
-			Owner:        ownerCopy,
-			StorageClass: DefaultStorageClass,
-			Initiated:    FormatS3Timestamp(u.CreatedAt),
+			Key:               maybeEncodeS3URL(u.Key, urlEncode),
+			UploadID:          u.UploadID,
+			Initiator:         initCopy,
+			Owner:             ownerCopy,
+			StorageClass:      DefaultStorageClass,
+			Initiated:         FormatS3Timestamp(u.CreatedAt),
+			ChecksumAlgorithm: string(u.ChecksumAlgorithm),
+			ChecksumType:      string(u.ChecksumType),
 		})
 	}
 
@@ -744,6 +797,8 @@ type ListPartsResult struct {
 	MaxParts             int           `xml:"MaxParts"`
 	IsTruncated          bool          `xml:"IsTruncated"`
 	Parts                []PartSummary `xml:"Part"`
+	ChecksumAlgorithm    string        `xml:"ChecksumAlgorithm,omitempty"`
+	ChecksumType         string        `xml:"ChecksumType,omitempty"`
 }
 
 // BuildListPartsResult constructs a ListPartsResult from storage.ListPartsOutput.
@@ -778,6 +833,8 @@ func BuildListPartsResult(out storage.ListPartsOutput, owner *Owner) ListPartsRe
 		MaxParts:             out.MaxParts,
 		IsTruncated:          out.IsTruncated,
 		Parts:                parts,
+		ChecksumAlgorithm:    string(out.ChecksumAlgorithm),
+		ChecksumType:         string(out.ChecksumType),
 	}
 }
 

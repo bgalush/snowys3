@@ -160,6 +160,7 @@ var errorMappings = []errorMapping{
 	{sentinel: storage.ErrBadDigest, status: http.StatusBadRequest, code: "BadDigest", message: "The Content-MD5 or checksum you specified did not match what we received."},
 	{sentinel: storage.ErrInvalidDigest, status: http.StatusBadRequest, code: "InvalidDigest", message: "The Content-MD5 or checksum you specified is not valid."},
 	{sentinel: storage.ErrInvalidArgument, status: http.StatusBadRequest, code: "InvalidArgument", message: "Invalid Argument"},
+	{sentinel: storage.ErrInvalidRequest, status: http.StatusBadRequest, code: "InvalidRequest", message: "Invalid Request"},
 	{sentinel: storage.ErrInvalidTag, status: http.StatusBadRequest, code: "InvalidTag", message: "The tag provided was not a valid tag."},
 	{sentinel: storage.ErrNoSuchTagSet, status: http.StatusNotFound, code: "NoSuchTagSet", message: "The TagSet does not exist."},
 	{sentinel: storage.ErrMethodNotAllowed, status: http.StatusMethodNotAllowed, code: "MethodNotAllowed", message: "The specified method is not allowed against this resource."},

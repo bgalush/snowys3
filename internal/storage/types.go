@@ -106,9 +106,22 @@ type Object struct {
 	CorruptedAt         *time.Time
 	LastVerifiedAt      *time.Time
 	Checksum            ChecksumValues
-	CopySourceVersionID string // populated by CopyObject when source bucket is versioned or suspended
+	PartsCount          int            // 0 for single-part objects; N >= 1 for completed multipart objects
+	PartChecksumValue   string         // populated when HeadObject/GetObject specifies PartNumber > 0
+	PartRange           *ResolvedRange // populated when HeadObject/GetObject specifies PartNumber > 0 for non-empty slices
+	CopySourceVersionID string         // populated by CopyObject when source bucket is versioned or suspended
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
+}
+
+// ObjectPart records a completed multipart object's logical 1-based part boundary
+// and optional part checksum digest, uniform across cas, filetree, and memory.
+type ObjectPart struct {
+	PartNumber    int
+	ByteOffset    int64
+	Size          int64
+	ETag          string
+	ChecksumValue string
 }
 
 type Blob struct {
@@ -357,6 +370,7 @@ type GetObjectInput struct {
 	Key           string
 	VersionID     string
 	Range         *ByteRange
+	PartNumber    int // optional 1..10000; mutually exclusive with Range
 	Preconditions Preconditions
 }
 
@@ -371,7 +385,33 @@ type HeadObjectInput struct {
 	Bucket        string
 	Key           string
 	VersionID     string
+	PartNumber    int // optional 1..10000
 	Preconditions Preconditions
+}
+
+const (
+	// DefaultObjectPartsMaxParts is the default page size for ListObjectParts.
+	DefaultObjectPartsMaxParts = 1000
+	// MaxObjectPartsMaxParts is the maximum page size for ListObjectParts.
+	MaxObjectPartsMaxParts = 1000
+)
+
+type ListObjectPartsInput struct {
+	Bucket           string
+	Key              string
+	VersionID        string
+	MaxParts         int // 0 defaults to 1000; 1..1000
+	PartNumberMarker int // >= 0
+}
+
+type ListObjectPartsOutput struct {
+	Object               Object
+	TotalPartsCount      int
+	PartNumberMarker     int
+	NextPartNumberMarker int
+	MaxParts             int
+	IsTruncated          bool
+	Parts                []ObjectPart
 }
 
 // CurrentObjectMatch specifies an optional atomic precondition on unversioned
@@ -507,6 +547,7 @@ type CopyObjectInput struct {
 	ReplaceMetadata     bool
 	Tags                map[string]string
 	TaggingDirective    string // "" | "COPY" | "REPLACE"
+	ChecksumAlgorithm   ChecksumAlgorithm
 	SourcePreconditions Preconditions
 	DestPreconditions   Preconditions
 }
@@ -532,6 +573,8 @@ type CreateMultipartUploadInput struct {
 	Expires            string
 	UserMetadata       map[string]string
 	Tags               map[string]string
+	ChecksumAlgorithm  ChecksumAlgorithm
+	ChecksumType       ChecksumType
 }
 
 type MultipartUpload struct {
@@ -548,6 +591,8 @@ type MultipartUpload struct {
 	Expires            string
 	UserMetadata       map[string]string
 	Tags               map[string]string
+	ChecksumAlgorithm  ChecksumAlgorithm
+	ChecksumType       ChecksumType
 	StagedBytes        int64
 	ExpiresAt          time.Time
 	CreatedAt          time.Time
@@ -591,16 +636,21 @@ type MultipartPart struct {
 }
 
 type CompletePart struct {
-	PartNumber int
-	ETag       string
+	PartNumber        int
+	ETag              string
+	ChecksumAlgorithm ChecksumAlgorithm
+	ChecksumValue     string
 }
 
 type CompleteMultipartUploadInput struct {
-	Bucket                   string
-	Key                      string
-	UploadID                 string
-	Parts                    []CompletePart
-	DestinationPreconditions Preconditions
+	Bucket                    string
+	Key                       string
+	UploadID                  string
+	Parts                     []CompletePart
+	ExpectedChecksumAlgorithm ChecksumAlgorithm
+	ExpectedChecksum          string
+	ExpectedChecksumType      ChecksumType
+	DestinationPreconditions  Preconditions
 }
 
 type AbortMultipartUploadInput struct {
@@ -647,6 +697,8 @@ type ListPartsOutput struct {
 	Bucket               string
 	Key                  string
 	UploadID             string
+	ChecksumAlgorithm    ChecksumAlgorithm
+	ChecksumType         ChecksumType
 	PartNumberMarker     int
 	NextPartNumberMarker int
 	MaxParts             int

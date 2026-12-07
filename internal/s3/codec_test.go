@@ -229,7 +229,7 @@ func TestDecodeXMLSecurityBounds(t *testing.T) {
 func TestDecodeCompleteMultipartUpload(t *testing.T) {
 	validXML := `<?xml version="1.0" encoding="UTF-8"?>
 <CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Part><PartNumber>2</PartNumber><ETag>"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"</ETag></Part>
+  <Part><PartNumber>2</PartNumber><ETag>"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"</ETag><ChecksumCRC32C>AAAAAA==</ChecksumCRC32C></Part>
   <Part><PartNumber>1</PartNumber><ETag>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</ETag></Part>
 </CompleteMultipartUpload>`
 
@@ -237,8 +237,8 @@ func TestDecodeCompleteMultipartUpload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeCompleteMultipartUpload valid: %v", err)
 	}
-	if len(parts) != 2 || parts[0].PartNumber != 2 || parts[1].PartNumber != 1 {
-		t.Fatalf("parts = %+v, want order preserved [2, 1]", parts)
+	if len(parts) != 2 || parts[0].PartNumber != 2 || parts[0].ChecksumAlgorithm != storage.ChecksumCRC32C || parts[0].ChecksumValue != "AAAAAA==" || parts[1].PartNumber != 1 || parts[1].ChecksumAlgorithm != storage.ChecksumNone {
+		t.Fatalf("parts = %+v, want order preserved [2 (CRC32C), 1]", parts)
 	}
 
 	for _, tc := range []struct {
@@ -251,6 +251,7 @@ func TestDecodeCompleteMultipartUpload(t *testing.T) {
 		{"part number > 10000", `<CompleteMultipartUpload><Part><PartNumber>10001</PartNumber><ETag>"abc"</ETag></Part></CompleteMultipartUpload>`},
 		{"empty etag", `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>""</ETag></Part></CompleteMultipartUpload>`},
 		{"non-numeric part number", `<CompleteMultipartUpload><Part><PartNumber>one</PartNumber><ETag>"abc"</ETag></Part></CompleteMultipartUpload>`},
+		{"multiple checksums on one part", `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"abc"</ETag><ChecksumCRC32>AAAAAA==</ChecksumCRC32><ChecksumCRC32C>AAAAAA==</ChecksumCRC32C></Part></CompleteMultipartUpload>`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := s3.DecodeCompleteMultipartUpload(strings.NewReader(tc.body)); !errors.Is(err, s3.ErrMalformedXML) {
@@ -507,10 +508,14 @@ func TestXMLEncodersAndURLEncoding(t *testing.T) {
 		Key:       "dst.bin",
 		ETag:      "0123456789abcdef0123456789abcdef",
 		UpdatedAt: now,
-		Checksum:  storage.ChecksumValues{Algorithm: storage.ChecksumSHA256, Value: "FeKw08M4keuw8e9gnsQZQgwg4yDOlMZfvIwzEkSOsiU="},
+		Checksum: storage.ChecksumValues{
+			Algorithm: storage.ChecksumSHA256,
+			Type:      storage.ChecksumTypeFullObject,
+			Value:     "FeKw08M4keuw8e9gnsQZQgwg4yDOlMZfvIwzEkSOsiU=",
+		},
 	}
 	copyXML, err := s3.MarshalXML(s3.BuildCopyObjectResult(obj))
-	if err != nil || !strings.Contains(string(copyXML), "<CopyObjectResult") || !strings.Contains(string(copyXML), "<ChecksumSHA256>") {
+	if err != nil || !strings.Contains(string(copyXML), "<CopyObjectResult") || !strings.Contains(string(copyXML), "<ChecksumSHA256>") || !strings.Contains(string(copyXML), "<ChecksumType>FULL_OBJECT</ChecksumType>") {
 		t.Fatalf("CopyObjectResult = %s (err=%v)", copyXML, err)
 	}
 
@@ -536,7 +541,7 @@ func TestXMLEncodersAndURLEncoding(t *testing.T) {
 	}
 
 	completeXML, err := s3.MarshalXML(s3.BuildCompleteMultipartUploadResult("http://s3.test/photos/dst.bin", "photos", obj))
-	if err != nil || !strings.Contains(string(completeXML), "<CompleteMultipartUploadResult") || !strings.Contains(string(completeXML), "<Location>http://s3.test/photos/dst.bin</Location>") {
+	if err != nil || !strings.Contains(string(completeXML), "<CompleteMultipartUploadResult") || !strings.Contains(string(completeXML), "<Location>http://s3.test/photos/dst.bin</Location>") || !strings.Contains(string(completeXML), "<ChecksumType>FULL_OBJECT</ChecksumType>") {
 		t.Fatalf("CompleteMultipartUploadResult = %s (err=%v)", completeXML, err)
 	}
 
@@ -546,21 +551,23 @@ func TestXMLEncodersAndURLEncoding(t *testing.T) {
 		Prefix:     "a+b/",
 		MaxUploads: 1000,
 		Uploads: []storage.MultipartUpload{
-			{Key: "a+b/item 1.bin", UploadID: "u1", CreatedAt: now},
+			{Key: "a+b/item 1.bin", UploadID: "u1", ChecksumAlgorithm: storage.ChecksumCRC64NVME, ChecksumType: storage.ChecksumTypeFullObject, CreatedAt: now},
 		},
 	}, "url", &owner))
-	if err != nil || !strings.Contains(string(lmuXML), "<Key>a%2Bb/item%201.bin</Key>") {
+	if err != nil || !strings.Contains(string(lmuXML), "<Key>a%2Bb/item%201.bin</Key>") || !strings.Contains(string(lmuXML), "<ChecksumAlgorithm>CRC64NVME</ChecksumAlgorithm>") || !strings.Contains(string(lmuXML), "<ChecksumType>FULL_OBJECT</ChecksumType>") {
 		t.Fatalf("ListMultipartUploadsResult = %s (err=%v)", lmuXML, err)
 	}
 
 	lpXML, err := s3.MarshalXML(s3.BuildListPartsResult(storage.ListPartsOutput{
-		Bucket:   "photos",
-		Key:      "big.bin",
-		UploadID: "u1",
-		MaxParts: 1000,
-		Parts:    []storage.MultipartPart{part},
+		Bucket:            "photos",
+		Key:               "big.bin",
+		UploadID:          "u1",
+		ChecksumAlgorithm: storage.ChecksumCRC64NVME,
+		ChecksumType:      storage.ChecksumTypeFullObject,
+		MaxParts:          1000,
+		Parts:             []storage.MultipartPart{part},
 	}, &owner))
-	if err != nil || !strings.Contains(string(lpXML), "<ListPartsResult") || !strings.Contains(string(lpXML), "<PartNumber>1</PartNumber>") {
+	if err != nil || !strings.Contains(string(lpXML), "<ListPartsResult") || !strings.Contains(string(lpXML), "<PartNumber>1</PartNumber>") || !strings.Contains(string(lpXML), "<ChecksumAlgorithm>CRC64NVME</ChecksumAlgorithm>") || !strings.Contains(string(lpXML), "<ChecksumType>FULL_OBJECT</ChecksumType>") {
 		t.Fatalf("ListPartsResult = %s (err=%v)", lpXML, err)
 	}
 
