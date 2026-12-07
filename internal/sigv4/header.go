@@ -305,17 +305,15 @@ func hasAWSChunkedContentEncoding(h http.Header) bool {
 }
 
 func parseStreamingHeaders(r *http.Request, mode PayloadMode) (int64, []string, storage.ChecksumAlgorithm, error) {
-	hasChunked := hasAWSChunkedContentEncoding(r.Header)
-
 	switch mode {
 	case PayloadUnsigned, PayloadHexSHA256:
-		if hasChunked {
-			return -1, nil, storage.ChecksumNone, fmt.Errorf("%w: Content-Encoding aws-chunked requires a streaming payload mode", ErrInvalidArgument)
-		}
+		// AWS S3 permits non-streaming requests to carry Content-Encoding: aws-chunked
+		// (e.g., "aws-chunked" or "aws-chunked, gzip"); the payload is NOT decoded as
+		// chunked framing and the S3 handler strips the aws-chunked token before storing.
 		return -1, nil, storage.ChecksumNone, nil
 
 	case PayloadStreamingSigned:
-		if !hasChunked {
+		if !hasAWSChunkedContentEncoding(r.Header) {
 			return -1, nil, storage.ChecksumNone, fmt.Errorf("%w: streaming payload mode requires Content-Encoding: aws-chunked", ErrInvalidArgument)
 		}
 		decodedLen, err := ParseDecodedContentLength(r)
@@ -328,7 +326,7 @@ func parseStreamingHeaders(r *http.Request, mode PayloadMode) (int64, []string, 
 		return decodedLen, nil, storage.ChecksumNone, nil
 
 	case PayloadStreamingSignedTrailer, PayloadStreamingUnsignedTrailer:
-		if !hasChunked {
+		if !hasAWSChunkedContentEncoding(r.Header) {
 			return -1, nil, storage.ChecksumNone, fmt.Errorf("%w: streaming payload mode requires Content-Encoding: aws-chunked", ErrInvalidArgument)
 		}
 		decodedLen, err := ParseDecodedContentLength(r)

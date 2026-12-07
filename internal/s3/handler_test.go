@@ -1834,4 +1834,144 @@ func TestS3ProtocolConformanceRegressions(t *testing.T) {
 			t.Fatalf("CompleteMultipartUpload missing key If-Match=* = %d %s, want 404 NoSuchKey", compRec.Code, compRec.Body.String())
 		}
 	})
+
+	t.Run("PutBucketVersioning accepts MfaDelete Disabled and rejects Enabled or invalid", func(t *testing.T) {
+		rec := env.do(env.newSignedReq(http.MethodPut, "/compat-cas?versioning", "",
+			[]byte(`<VersioningConfiguration><Status>Enabled</Status><MfaDelete>Disabled</MfaDelete></VersioningConfiguration>`), cred, "", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PutBucketVersioning MfaDelete=Disabled (Enabled) = %d %s, want 200", rec.Code, rec.Body.String())
+		}
+		getRec := env.do(env.newSignedReq(http.MethodGet, "/compat-cas?versioning", "", nil, cred, "", nil))
+		if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), "<Status>Enabled</Status>") {
+			t.Fatalf("GetBucketVersioning after MfaDelete=Disabled = %d %s", getRec.Code, getRec.Body.String())
+		}
+
+		rec = env.do(env.newSignedReq(http.MethodPut, "/compat-cas?versioning", "",
+			[]byte(`<VersioningConfiguration><Status>Suspended</Status><MfaDelete>Disabled</MfaDelete></VersioningConfiguration>`), cred, "", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PutBucketVersioning MfaDelete=Disabled (Suspended) = %d %s, want 200", rec.Code, rec.Body.String())
+		}
+		getRec = env.do(env.newSignedReq(http.MethodGet, "/compat-cas?versioning", "", nil, cred, "", nil))
+		if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), "<Status>Suspended</Status>") {
+			t.Fatalf("GetBucketVersioning after suspend = %d %s", getRec.Code, getRec.Body.String())
+		}
+
+		rec = env.do(env.newSignedReq(http.MethodPut, "/compat-cas?versioning", "",
+			[]byte(`<VersioningConfiguration><Status>Enabled</Status><MfaDelete>Enabled</MfaDelete></VersioningConfiguration>`), cred, "", nil))
+		if rec.Code != http.StatusNotImplemented || decodeErrorXML(t, rec.Body.Bytes()).Code != "NotImplemented" {
+			t.Fatalf("PutBucketVersioning MfaDelete=Enabled = %d %s, want 501 NotImplemented", rec.Code, rec.Body.String())
+		}
+
+		rec = env.do(env.newSignedReq(http.MethodPut, "/compat-cas?versioning", "",
+			[]byte(`<VersioningConfiguration><Status>Enabled</Status><MfaDelete>Bogus</MfaDelete></VersioningConfiguration>`), cred, "", nil))
+		if rec.Code != http.StatusBadRequest || decodeErrorXML(t, rec.Body.Bytes()).Code != "MalformedXML" {
+			t.Fatalf("PutBucketVersioning MfaDelete=Bogus = %d %s, want 400 MalformedXML", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("PutObject and CreateMultipartUpload accept bare x-amz-tagging keys", func(t *testing.T) {
+		rec := env.do(env.newSignedReq(http.MethodPut, "/compat-cas/bare-tags.txt", "", []byte("tagged"), cred, "", map[string]string{
+			"x-amz-tagging": "foo=bar&bar",
+		}))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PutObject bare tags = %d %s", rec.Code, rec.Body.String())
+		}
+		headRec := env.do(env.newSignedReq(http.MethodHead, "/compat-cas/bare-tags.txt", "", nil, cred, "", nil))
+		if headRec.Code != http.StatusOK || headRec.Header().Get("x-amz-tagging-count") != "2" {
+			t.Fatalf("HeadObject bare tags = %d count=%q", headRec.Code, headRec.Header().Get("x-amz-tagging-count"))
+		}
+		tagRec := env.do(env.newSignedReq(http.MethodGet, "/compat-cas/bare-tags.txt?tagging", "", nil, cred, "", nil))
+		if tagRec.Code != http.StatusOK {
+			t.Fatalf("GetObjectTagging bare tags = %d %s", tagRec.Code, tagRec.Body.String())
+		}
+		tags, err := s3.ParseTaggingXML(bytes.NewReader(tagRec.Body.Bytes()))
+		if err != nil || len(tags) != 2 || tags["foo"] != "bar" || tags["bar"] != "" {
+			t.Fatalf("GetObjectTagging parsed=%v err=%v, want foo=bar and bar=''", tags, err)
+		}
+
+		rec = env.do(env.newSignedReq(http.MethodPut, "/compat-cas/single-bare-tag.txt", "", []byte("t"), cred, "", map[string]string{
+			"x-amz-tagging": "bar",
+		}))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PutObject single bare tag = %d %s", rec.Code, rec.Body.String())
+		}
+		tagRec = env.do(env.newSignedReq(http.MethodGet, "/compat-cas/single-bare-tag.txt?tagging", "", nil, cred, "", nil))
+		tags, err = s3.ParseTaggingXML(bytes.NewReader(tagRec.Body.Bytes()))
+		if err != nil || len(tags) != 1 || tags["bar"] != "" {
+			t.Fatalf("GetObjectTagging single bare parsed=%v err=%v, want bar=''", tags, err)
+		}
+
+		rec = env.do(env.newSignedReq(http.MethodPut, "/compat-cas/dup-bare-tag.txt", "", []byte("t"), cred, "", map[string]string{
+			"x-amz-tagging": "bar=1&bar",
+		}))
+		if rec.Code != http.StatusBadRequest || decodeErrorXML(t, rec.Body.Bytes()).Code != "InvalidTag" {
+			t.Fatalf("PutObject dup bare tag = %d %s, want 400 InvalidTag", rec.Code, rec.Body.String())
+		}
+
+		rec = env.do(env.newSignedReq(http.MethodPut, "/compat-cas/empty-seg-tag.txt", "", []byte("t"), cred, "", map[string]string{
+			"x-amz-tagging": "foo=bar&&baz",
+		}))
+		if rec.Code != http.StatusBadRequest || decodeErrorXML(t, rec.Body.Bytes()).Code != "InvalidArgument" {
+			t.Fatalf("PutObject empty segment tag = %d %s, want 400 InvalidArgument", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("Non-streaming PutObject and CreateMultipartUpload strip aws-chunked Content-Encoding", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			header string
+			want   string
+		}{
+			{"aws-chunked only", "aws-chunked", ""},
+			{"aws-chunked then gzip", "aws-chunked, gzip", "gzip"},
+			{"gzip then aws-chunked", "gzip, aws-chunked", "gzip"},
+			{"deflate and gzip preserved", "deflate, gzip", "deflate, gzip"},
+		}
+		payload := []byte("non-streaming-content-encoding-body")
+
+		for i, tc := range cases {
+			for _, payloadHash := range []string{"", sigv4.UnsignedPayload} {
+				key := fmt.Sprintf("enc-put-%d-%v.bin", i, payloadHash == sigv4.UnsignedPayload)
+				rec := env.do(env.newSignedReq(http.MethodPut, "/compat-cas/"+key, "", payload, cred, payloadHash, map[string]string{
+					"Content-Encoding": tc.header,
+				}))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("PutObject(%s, payload=%q) = %d %s", tc.name, payloadHash, rec.Code, rec.Body.String())
+				}
+				headRec := env.do(env.newSignedReq(http.MethodHead, "/compat-cas/"+key, "", nil, cred, "", nil))
+				if headRec.Code != http.StatusOK || headRec.Header().Get("Content-Encoding") != tc.want {
+					t.Fatalf("HeadObject(%s) = %d Content-Encoding=%q, want %q", tc.name, headRec.Code, headRec.Header().Get("Content-Encoding"), tc.want)
+				}
+				getRec := env.do(env.newSignedReq(http.MethodGet, "/compat-cas/"+key, "", nil, cred, "", nil))
+				if getRec.Code != http.StatusOK || getRec.Header().Get("Content-Encoding") != tc.want || !bytes.Equal(getRec.Body.Bytes(), payload) {
+					t.Fatalf("GetObject(%s) = %d Content-Encoding=%q body=%q, want %q", tc.name, getRec.Code, getRec.Header().Get("Content-Encoding"), getRec.Body.String(), tc.want)
+				}
+			}
+
+			mpKey := fmt.Sprintf("enc-mp-%d.bin", i)
+			initRec := env.do(env.newSignedReq(http.MethodPost, "/compat-cas/"+mpKey+"?uploads", "", nil, cred, "", map[string]string{
+				"Content-Encoding": tc.header,
+			}))
+			if initRec.Code != http.StatusOK {
+				t.Fatalf("CreateMultipartUpload(%s) = %d %s", tc.name, initRec.Code, initRec.Body.String())
+			}
+			var initRes s3.InitiateMultipartUploadResult
+			if err := xml.Unmarshal(initRec.Body.Bytes(), &initRes); err != nil {
+				t.Fatalf("unmarshal init (%s): %v", tc.name, err)
+			}
+			upRec := env.do(env.newSignedReq(http.MethodPut, "/compat-cas/"+mpKey+"?partNumber=1&uploadId="+url.QueryEscape(initRes.UploadID), "", payload, cred, "", nil))
+			if upRec.Code != http.StatusOK {
+				t.Fatalf("UploadPart(%s) = %d %s", tc.name, upRec.Code, upRec.Body.String())
+			}
+			compXML := fmt.Sprintf(`<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>%s</ETag></Part></CompleteMultipartUpload>`, upRec.Header().Get("ETag"))
+			compRec := env.do(env.newSignedReq(http.MethodPost, "/compat-cas/"+mpKey+"?uploadId="+url.QueryEscape(initRes.UploadID), "", []byte(compXML), cred, "", nil))
+			if compRec.Code != http.StatusOK {
+				t.Fatalf("CompleteMultipartUpload(%s) = %d %s", tc.name, compRec.Code, compRec.Body.String())
+			}
+			headRec := env.do(env.newSignedReq(http.MethodHead, "/compat-cas/"+mpKey, "", nil, cred, "", nil))
+			if headRec.Code != http.StatusOK || headRec.Header().Get("Content-Encoding") != tc.want {
+				t.Fatalf("HeadObject multipart(%s) = %d Content-Encoding=%q, want %q", tc.name, headRec.Code, headRec.Header().Get("Content-Encoding"), tc.want)
+			}
+		}
+	})
 }

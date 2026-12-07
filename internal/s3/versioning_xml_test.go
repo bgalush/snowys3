@@ -32,6 +32,16 @@ func TestParseVersioningConfigurationXMLHappy(t *testing.T) {
 </VersioningConfiguration>`,
 			want: s3.VersioningStatusSuspended,
 		},
+		{
+			name: "enabled with MfaDelete Disabled",
+			raw:  `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status><MfaDelete>Disabled</MfaDelete></VersioningConfiguration>`,
+			want: s3.VersioningStatusEnabled,
+		},
+		{
+			name: "suspended with MfaDelete Disabled",
+			raw:  `<VersioningConfiguration><Status>Suspended</Status><MfaDelete>Disabled</MfaDelete></VersioningConfiguration>`,
+			want: s3.VersioningStatusSuspended,
+		},
 	}
 
 	for _, tc := range cases {
@@ -67,11 +77,32 @@ func TestParseVersioningConfigurationXMLErrors(t *testing.T) {
 			wantTarget: s3.ErrNotImplemented,
 		},
 		{
-			name:       "mfa delete disabled with status",
-			raw:        `<VersioningConfiguration><Status>Suspended</Status><MfaDelete>Disabled</MfaDelete></VersioningConfiguration>`,
-			wantStatus: http.StatusNotImplemented,
-			wantCode:   "NotImplemented",
-			wantTarget: s3.ErrNotImplemented,
+			name:       "mfa delete disabled without status",
+			raw:        `<VersioningConfiguration><MfaDelete>Disabled</MfaDelete></VersioningConfiguration>`,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "MalformedXML",
+			wantTarget: s3.ErrMalformedXML,
+		},
+		{
+			name:       "mfa delete invalid value",
+			raw:        `<VersioningConfiguration><Status>Enabled</Status><MfaDelete>Bogus</MfaDelete></VersioningConfiguration>`,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "MalformedXML",
+			wantTarget: s3.ErrMalformedXML,
+		},
+		{
+			name:       "mfa delete lowercase disabled rejected",
+			raw:        `<VersioningConfiguration><Status>Enabled</Status><MfaDelete>disabled</MfaDelete></VersioningConfiguration>`,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "MalformedXML",
+			wantTarget: s3.ErrMalformedXML,
+		},
+		{
+			name:       "mfa delete empty element rejected",
+			raw:        `<VersioningConfiguration><Status>Enabled</Status><MfaDelete></MfaDelete></VersioningConfiguration>`,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "MalformedXML",
+			wantTarget: s3.ErrMalformedXML,
 		},
 		{
 			name:       "mfa delete without status",

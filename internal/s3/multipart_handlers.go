@@ -60,7 +60,7 @@ func (rc *requestContext) handleCreateMultipartUpload() error {
 	if err != nil {
 		return err
 	}
-	httpHdrs, err := ExtractObjectHTTPHeaders(rc.r.Header, false)
+	httpHdrs, err := ExtractObjectHTTPHeaders(rc.r.Header, true)
 	if err != nil {
 		return err
 	}

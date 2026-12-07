@@ -300,9 +300,9 @@ type ObjectHTTPHeaders struct {
 
 // ExtractObjectHTTPHeaders extracts Cache-Control, Content-Disposition,
 // Content-Encoding, Content-Language, and Expires from h, validating UTF-8 and
-// rejecting control characters. When stripAWSChunked is true (for SigV4
-// streaming aws-chunked uploads), the framing token "aws-chunked" is stripped
-// from Content-Encoding before persistence.
+// rejecting control characters. When stripAWSChunked is true (for PutObject
+// and CreateMultipartUpload, whether streaming or non-streaming), the framing
+// token "aws-chunked" is stripped from Content-Encoding before persistence.
 func ExtractObjectHTTPHeaders(h http.Header, stripAWSChunked bool) (ObjectHTTPHeaders, error) {
 	if len(h) == 0 {
 		return ObjectHTTPHeaders{}, nil
@@ -346,6 +346,10 @@ func extractContentEncodingHeader(vals []string, stripAWSChunked bool) (string, 
 	if !stripAWSChunked {
 		return joinValidatedHeaderValues(vals, "Content-Encoding")
 	}
+	return stripAWSChunkedEncoding(vals)
+}
+
+func stripAWSChunkedEncoding(vals []string) (string, error) {
 	var tokens []string
 	for _, v := range vals {
 		if !utf8.ValidString(v) || hasHeaderControlChar(v) {

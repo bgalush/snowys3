@@ -35,9 +35,10 @@ func illegalVersioningError(msg string) *APIError {
 
 // ParseVersioningConfigurationXML reads and parses an S3 PutBucketVersioning
 // <VersioningConfiguration> XML body bounded to MaxConfigXMLBytes (64 KiB).
-// It returns "Enabled" or "Suspended" on success, rejects <MfaDelete> with
-// 501 NotImplemented (wrapping ErrNotImplemented), rejects malformed XML or missing/duplicate
-// elements with 400 MalformedXML, and rejects unrecognized <Status> values with
+// It returns "Enabled" or "Suspended" on success, accepts <MfaDelete>Disabled</MfaDelete>,
+// rejects <MfaDelete>Enabled</MfaDelete> with 501 NotImplemented (wrapping ErrNotImplemented),
+// rejects other <MfaDelete> values, malformed XML, or missing/duplicate elements with
+// 400 MalformedXML, and rejects unrecognized <Status> values with
 // 400 IllegalVersioningConfigurationException (wrapping ErrIllegalVersioningConfiguration).
 func ParseVersioningConfigurationXML(r io.Reader) (string, error) {
 	var doc versioningConfigDecodeXML
@@ -51,7 +52,14 @@ func ParseVersioningConfigurationXML(r io.Reader) (string, error) {
 		return "", malformedXMLError("VersioningConfiguration must not contain multiple MfaDelete elements.")
 	}
 	if len(doc.MfaDelete) == 1 {
-		return "", WrapError(http.StatusNotImplemented, "NotImplemented", "MFA Delete is not supported.", ErrNotImplemented)
+		switch doc.MfaDelete[0] {
+		case "Disabled":
+			// Explicitly disabled MFA Delete is accepted as a no-op.
+		case "Enabled":
+			return "", WrapError(http.StatusNotImplemented, "NotImplemented", "MFA Delete is not supported.", ErrNotImplemented)
+		default:
+			return "", malformedXMLError(fmt.Sprintf("Invalid MfaDelete %q; must be Enabled or Disabled.", doc.MfaDelete[0]))
+		}
 	}
 	if len(doc.Status) == 0 {
 		return "", malformedXMLError("VersioningConfiguration must contain a Status element.")

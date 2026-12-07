@@ -86,7 +86,8 @@ func ValidateBucketTags(tags map[string]string) error {
 }
 
 // ParseTaggingQuery parses a URL-query-encoded x-amz-tagging header value
-// (e.g. "k1=v1&k2=v2"), rejecting malformed escapes, empty segments, duplicate keys,
+// (e.g. "k1=v1&k2=v2" or bare keys like "foo=bar&bar" where a segment without '='
+// represents an empty value ""), rejecting malformed escapes, empty segments, duplicate keys,
 // invalid characters/lengths, and tag sets exceeding MaxObjectTags.
 func ParseTaggingQuery(raw string) (map[string]string, error) {
 	if raw == "" {
@@ -98,10 +99,7 @@ func ParseTaggingQuery(raw string) (map[string]string, error) {
 		if part == "" {
 			return nil, fmt.Errorf("%w: empty tag entry in tagging header", ErrInvalidTag)
 		}
-		rawKey, rawVal, hasEq := strings.Cut(part, "=")
-		if !hasEq {
-			return nil, fmt.Errorf("%w: missing '=' in tagging entry", ErrInvalidTag)
-		}
+		rawKey, rawVal, _ := strings.Cut(part, "=")
 		key, err := url.QueryUnescape(rawKey)
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid URL encoding in tag key: %w", ErrInvalidTag, err)

@@ -435,20 +435,6 @@ func (rc *requestContext) resolveBucketOwnerXML(bkt *storage.Bucket) *Owner {
 	return &Owner{ID: idStr, DisplayName: u.Username}
 }
 
-func (rc *requestContext) isStreamingUpload() bool {
-	if rc.verified == nil {
-		return false
-	}
-	switch rc.verified.PayloadMode {
-	case sigv4.PayloadStreamingSigned, sigv4.PayloadStreamingSignedTrailer, sigv4.PayloadStreamingUnsignedTrailer:
-		return true
-	case sigv4.PayloadUnsigned, sigv4.PayloadHexSHA256:
-		return false
-	default:
-		return false
-	}
-}
-
 func (rc *requestContext) resolvedUploadContentLength() int64 {
 	if rc.verified != nil {
 		switch rc.verified.PayloadMode {
