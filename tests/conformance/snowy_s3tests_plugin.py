@@ -1,12 +1,21 @@
-"""Pytest plugin adapting Ceph s3-tests bucket teardown for unversioned S3 servers.
+"""Pytest plugin adapting Ceph s3-tests bucket teardown for SnowyS3.
 
-Ceph s3-tests' default ``nuke_bucket`` unconditionally calls ``list_object_versions``
-(``GET /{bucket}?versions``) and ``delete_objects(..., BypassGovernanceRetention=True)``.
-SnowyS3 v0.1.0 is unversioned and intentionally rejects ``?versions`` with
-``501 NotImplemented`` per spec, so this plugin replaces ``nuke_bucket`` during
-conformance runs to empty unversioned buckets via ``list_objects_v2``,
-``delete_objects``, ``list_multipart_uploads``/``abort_multipart_upload``, and
+Ceph s3-tests' default ``nuke_bucket`` calls ``delete_objects(...,
+BypassGovernanceRetention=True)`` and queries ``get_object_retention`` for
+Object Lock handling, and does not abort active multipart uploads before
 ``delete_bucket``.
+
+SnowyS3 v0.2.0 implements ``ListObjectVersions`` (``GET /{bucket}?versions``)
+across all storage backends (``cas``, ``filetree``, ``memory``) while keeping
+Object Lock out of scope. This plugin replaces ``nuke_bucket`` with
+``snowy_nuke_bucket``, which:
+
+1. Aborts all active multipart uploads.
+2. Paginates ``list_object_versions`` (collecting all ``Versions`` and
+   ``DeleteMarkers`` with ``Key`` and ``VersionId``) and deletes them in
+   1000-entry ``delete_objects`` batches without ``BypassGovernanceRetention``.
+   Falls back to ``list_objects_v2`` only if ``NotImplemented`` is returned.
+3. Calls ``delete_bucket``.
 """
 
 from __future__ import annotations
@@ -16,16 +25,35 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
+_DELETE_BATCH_SIZE = 1000
+
 
 def _error_code(exc: ClientError) -> str:
     return str(exc.response.get("Error", {}).get("Code", ""))
 
 
-def _delete_all_objects(client: Any, bucket: str) -> None:
-    batch_size = 1000
+def _delete_batch(client: Any, bucket: str, objects: list[dict[str, str]]) -> None:
+    for start in range(0, len(objects), _DELETE_BATCH_SIZE):
+        chunk = objects[start : start + _DELETE_BATCH_SIZE]
+        resp = client.delete_objects(
+            Bucket=bucket,
+            Delete={"Objects": chunk, "Quiet": True},
+        )
+        errors = [
+            e
+            for e in (resp.get("Errors") or [])
+            if e.get("Code") not in ("NoSuchKey", "NoSuchVersion")
+        ]
+        if errors:
+            raise RuntimeError(
+                f"snowy_nuke_bucket({bucket}) failed to delete objects: {errors}"
+            )
+
+
+def _delete_all_objects_v2(client: Any, bucket: str) -> None:
     token: str | None = None
     while True:
-        kwargs: dict[str, Any] = {"Bucket": bucket, "MaxKeys": batch_size}
+        kwargs: dict[str, Any] = {"Bucket": bucket, "MaxKeys": _DELETE_BATCH_SIZE}
         if token:
             kwargs["ContinuationToken"] = token
         try:
@@ -38,17 +66,7 @@ def _delete_all_objects(client: Any, bucket: str) -> None:
         contents = listing.get("Contents") or []
         if contents:
             objects = [{"Key": obj["Key"]} for obj in contents]
-            resp = client.delete_objects(
-                Bucket=bucket,
-                Delete={"Objects": objects, "Quiet": True},
-            )
-            errors = [
-                e for e in (resp.get("Errors") or []) if e.get("Code") != "NoSuchKey"
-            ]
-            if errors:
-                raise RuntimeError(
-                    f"nuke_bucket({bucket}) failed to delete objects: {errors}"
-                )
+            _delete_batch(client, bucket, objects)
 
         if not listing.get("IsTruncated"):
             return
@@ -57,11 +75,52 @@ def _delete_all_objects(client: Any, bucket: str) -> None:
             return
 
 
+def _delete_all_object_versions(client: Any, bucket: str) -> None:
+    key_marker: str | None = None
+    version_id_marker: str | None = None
+    while True:
+        kwargs: dict[str, Any] = {"Bucket": bucket, "MaxKeys": _DELETE_BATCH_SIZE}
+        if key_marker:
+            kwargs["KeyMarker"] = key_marker
+        if version_id_marker:
+            kwargs["VersionIdMarker"] = version_id_marker
+        try:
+            listing = client.list_object_versions(**kwargs)
+        except ClientError as exc:
+            code = _error_code(exc)
+            if code == "NoSuchBucket":
+                return
+            if code == "NotImplemented":
+                _delete_all_objects_v2(client, bucket)
+                return
+            raise
+
+        objects: list[dict[str, str]] = []
+        for entry in (listing.get("Versions") or []) + (
+            listing.get("DeleteMarkers") or []
+        ):
+            item: dict[str, str] = {"Key": entry["Key"]}
+            version_id = entry.get("VersionId")
+            if version_id is not None and version_id != "":
+                item["VersionId"] = version_id
+            objects.append(item)
+
+        if objects:
+            _delete_batch(client, bucket, objects)
+
+        if not listing.get("IsTruncated"):
+            return
+        key_marker = listing.get("NextKeyMarker")
+        version_id_marker = listing.get("NextVersionIdMarker")
+        if not key_marker and not version_id_marker:
+            return
+
+
 def _abort_all_multipart_uploads(client: Any, bucket: str) -> None:
     key_marker: str | None = None
     upload_id_marker: str | None = None
     while True:
-        kwargs: dict[str, Any] = {"Bucket": bucket, "MaxUploads": 1000}
+        kwargs: dict[str, Any] = {"Bucket": bucket, "MaxUploads": _DELETE_BATCH_SIZE}
         if key_marker:
             kwargs["KeyMarker"] = key_marker
         if upload_id_marker:
@@ -93,10 +152,10 @@ def _abort_all_multipart_uploads(client: Any, bucket: str) -> None:
             return
 
 
-def nuke_unversioned_bucket(client: Any, bucket: str) -> None:
-    """Empty an unversioned S3 bucket (objects + active multipart uploads) and delete it."""
+def snowy_nuke_bucket(client: Any, bucket: str) -> None:
+    """Empty an S3 bucket (active multiparts, all object versions, delete markers) and delete it."""
     _abort_all_multipart_uploads(client, bucket)
-    _delete_all_objects(client, bucket)
+    _delete_all_object_versions(client, bucket)
     try:
         client.delete_bucket(Bucket=bucket)
     except ClientError as exc:
@@ -111,13 +170,39 @@ def _patch_s3tests_nuke() -> None:
             mod = importlib.import_module(mod_name)
         except ModuleNotFoundError:
             continue
-        mod.nuke_bucket = nuke_unversioned_bucket
+        mod.nuke_bucket = snowy_nuke_bucket
         patched = True
     if not patched:
         raise RuntimeError(
             "snowy_s3tests_plugin could not import s3tests.functional or "
             "s3tests_boto3.functional to patch nuke_bucket"
         )
+
+
+def pytest_addoption(parser: Any) -> None:
+    parser.addoption(
+        "--snowy-deselect-exact",
+        action="append",
+        default=[],
+        help="Deselect a test only when its nodeid matches exactly (no prefix matching).",
+    )
+
+
+def pytest_collection_modifyitems(config: Any, items: list[Any]) -> None:
+    exact = set(config.getoption("--snowy-deselect-exact") or [])
+    if not exact:
+        return
+    remaining: list[Any] = []
+    deselected: list[Any] = []
+    for item in items:
+        base_nodeid = item.nodeid.split("[", 1)[0]
+        if item.nodeid in exact or base_nodeid in exact:
+            deselected.append(item)
+        else:
+            remaining.append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = remaining
 
 
 def pytest_configure(config: Any) -> None:

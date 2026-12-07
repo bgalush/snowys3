@@ -3,8 +3,10 @@ set -euo pipefail
 
 # Runs the pinned Ceph `s3-tests` (s3tests/functional) conformance suite
 # against an ephemeral `snowy serve --dev` instance configured with either the
-# `cas` or `filetree` default bucket backend, enforcing the committed v0.1.0
+# `cas` or `filetree` default bucket backend, enforcing the committed v0.2.0
 # exclusion manifest as a ratchet (any unexcluded test failure fails the run).
+# Versioning tests run on `cas` and are automatically excluded on `filetree`
+# (which intentionally rejects PutBucketVersioning with 400 InvalidBucketState).
 #
 # Usage:
 #   STORAGE_BACKEND=cas ./tests/conformance/run_ceph_s3tests.sh
@@ -29,14 +31,16 @@ PYTEST_VERSION="${PYTEST_VERSION:-8.3.5}"
 
 build_exclusion_expr() {
 	local exclusions_path="$1"
+	local backend="${2:-$STORAGE_BACKEND}"
 
-	"$PYTHON_BIN" - "$exclusions_path" <<'PY'
+	"$PYTHON_BIN" - "$exclusions_path" "$backend" <<'PY'
 import re
 import sys
 
 path = sys.argv[1]
+backend = sys.argv[2]
 token_re = re.compile(r"^[A-Za-z0-9_.:/\-]+$")
-sentinels = (
+base_sentinels = (
     "s3tests/functional/test_s3.py",
     "s3tests_boto3/functional/test_s3.py",
     "s3tests/functional/test_s3.py::test_bucket_listv2_basic",
@@ -46,6 +50,8 @@ sentinels = (
     "s3tests/functional/test_s3.py::test_multipart_upload_contents",
     "s3tests/functional/test_s3.py::test_object_write_read_update_read_delete",
     "s3tests/functional/test_s3.py::test_object_set_get_metadata_none_to_good",
+    "s3tests/functional/test_s3.py::test_object_write_cache_control",
+    "s3tests/functional/test_s3.py::test_object_write_expires",
     "s3tests/functional/test_s3.py::test_presigned_url_expiration",
     "s3tests/functional/test_s3.py::test_set_cors",
     "s3tests/functional/test_s3.py::test_object_copy_same_bucket",
@@ -59,6 +65,31 @@ sentinels = (
     "s3tests/functional/test_s3.py::test_session_token_auth",
     "s3tests/functional/test_s3.py::test_object_accesses_allowed",
     "s3tests/functional/test_s3.py::test_evaluate_conditions",
+    "s3tests/functional/test_s3.py::test_set_bucket_tagging",
+    "s3tests/functional/test_s3.py::test_get_obj_tagging",
+    "s3tests/functional/test_s3.py::test_get_obj_head_tagging",
+    "s3tests/functional/test_s3.py::test_set_multipart_tagging",
+    "s3tests/functional/test_s3.py::test_lifecycle_set",
+    "s3tests/functional/test_s3.py::test_lifecycle_delete",
+    "s3tests/functional/test_s3.py::test_lifecycle_set_filter",
+    "s3tests/functional/test_s3.py::test_lifecycle_set_multipart",
+)
+versioning_sentinels = (
+    "s3tests/functional/test_s3.py::test_versioning_bucket_create_suspend",
+    "s3tests/functional/test_s3.py::test_versioning_obj_create_versions_remove_all",
+    "s3tests/functional/test_s3.py::test_versioning_multi_object_delete",
+    "s3tests/functional/test_s3.py::test_delete_marker_versioned",
+    "s3tests/functional/test_s3.py::test_object_copy_versioned_bucket",
+)
+all_sentinels = base_sentinels + versioning_sentinels
+filetree_unversioned_tokens = (
+    "versioning",
+    "version_id",
+    "versioned",
+    "list_versions",
+    "delete_marker",
+    "current_object",
+    "object_current",
 )
 patterns = []
 exact_deselects = []
@@ -77,7 +108,7 @@ with open(path, "r", encoding="utf-8") as fh:
             sys.exit(2)
         lowered = line.lower()
         is_exact = "::" in line
-        for sentinel in sentinels:
+        for sentinel in all_sentinels:
             matched = (lowered == sentinel.lower()) if is_exact else (lowered in sentinel.lower())
             if matched:
                 print(
@@ -97,6 +128,22 @@ with open(path, "r", encoding="utf-8") as fh:
             exact_deselects.append(line)
         else:
             patterns.append(line)
+
+if backend == "filetree":
+    # POSIX filetree buckets intentionally remain unversioned (PutBucketVersioning
+    # returns 400 InvalidBucketState); exclude versioning tests only on filetree
+    # while preserving all tagging, lifecycle, and core S3 tests.
+    for token in filetree_unversioned_tokens:
+        for sentinel in base_sentinels:
+            if token.lower() in sentinel.lower():
+                print(
+                    f"ERROR: filetree exclusion token {token!r} matches base sentinel {sentinel!r}",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+        if token not in seen:
+            seen.add(token)
+            patterns.append(token)
 
 if not patterns:
     print(f"ERROR: exclusion manifest {path} contains no patterns", file=sys.stderr)
@@ -177,10 +224,19 @@ print(
 PY
 }
 
+case "$STORAGE_BACKEND" in
+	cas|filetree)
+		;;
+	*)
+		echo "ERROR: STORAGE_BACKEND must be 'cas' or 'filetree', got: ${STORAGE_BACKEND}" >&2
+		exit 2
+		;;
+esac
+
 BOOTSTRAP_ONLY=0
 case "${1:-}" in
 	--print-exclusions)
-		build_exclusion_expr "${2:-${EXCLUSIONS_FILE}}"
+		build_exclusion_expr "${2:-${EXCLUSIONS_FILE}}" "$STORAGE_BACKEND"
 		exit 0
 		;;
 	--bootstrap-only)
@@ -190,15 +246,6 @@ case "${1:-}" in
 		;;
 	*)
 		echo "Usage: $0 [--bootstrap-only | --print-exclusions [exclusions.txt]]" >&2
-		exit 2
-		;;
-esac
-
-case "$STORAGE_BACKEND" in
-	cas|filetree)
-		;;
-	*)
-		echo "ERROR: STORAGE_BACKEND must be 'cas' or 'filetree', got: ${STORAGE_BACKEND}" >&2
 		exit 2
 		;;
 esac
@@ -226,11 +273,11 @@ fi
 
 PLUGIN_FILE="${SCRIPT_DIR}/snowy_s3tests_plugin.py"
 if [[ ! -f "$PLUGIN_FILE" ]]; then
-	echo "ERROR: pytest unversioned teardown plugin not found: $PLUGIN_FILE" >&2
+	echo "ERROR: pytest bucket teardown plugin not found: $PLUGIN_FILE" >&2
 	exit 1
 fi
 
-EXCLUSION_EXPR="$(build_exclusion_expr "$EXCLUSIONS_FILE")"
+EXCLUSION_EXPR="$(build_exclusion_expr "$EXCLUSIONS_FILE" "$STORAGE_BACKEND")"
 
 SNOWY_HOST="${SNOWY_LISTEN_ADDR%:*}"
 SNOWY_PORT="${SNOWY_LISTEN_ADDR##*:}"
@@ -507,7 +554,7 @@ echo "Preparing isolated Python virtualenv for Ceph s3-tests..."
 DESELECT_ARGS=()
 while IFS= read -r nodeid; do
 	if [[ -n "$nodeid" ]]; then
-		DESELECT_ARGS+=(--deselect "$nodeid")
+		DESELECT_ARGS+=(--snowy-deselect-exact "$nodeid")
 	fi
 done < <(collect_exact_deselects "$EXCLUSIONS_FILE" "$TEST_TARGET")
 
@@ -517,11 +564,11 @@ done < <(collect_exact_deselects "$EXCLUSIONS_FILE" "$TEST_TARGET")
 # these tests active on cas while deselecting them on filetree.
 if [[ "$STORAGE_BACKEND" == "filetree" ]]; then
 	DESELECT_ARGS+=(
-		--deselect "${TEST_TARGET}/test_s3.py::test_bucket_list_delimiter_basic"
-		--deselect "${TEST_TARGET}/test_s3.py::test_bucket_listv2_delimiter_basic"
-		--deselect "${TEST_TARGET}/test_s3.py::test_bucket_list_delimiter_prefix_ends_with_delimiter"
-		--deselect "${TEST_TARGET}/test_s3.py::test_bucket_listv2_delimiter_prefix_ends_with_delimiter"
-		--deselect "${TEST_TARGET}/test_s3.py::test_bucket_list_delimiter_not_skip_special"
+		--snowy-deselect-exact "${TEST_TARGET}/test_s3.py::test_bucket_list_delimiter_basic"
+		--snowy-deselect-exact "${TEST_TARGET}/test_s3.py::test_bucket_listv2_delimiter_basic"
+		--snowy-deselect-exact "${TEST_TARGET}/test_s3.py::test_bucket_list_delimiter_prefix_ends_with_delimiter"
+		--snowy-deselect-exact "${TEST_TARGET}/test_s3.py::test_bucket_listv2_delimiter_prefix_ends_with_delimiter"
+		--snowy-deselect-exact "${TEST_TARGET}/test_s3.py::test_bucket_list_delimiter_not_skip_special"
 	)
 fi
 
