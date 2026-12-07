@@ -333,34 +333,49 @@ func abortAllBucketMultipartUploads(ctx context.Context, store *storage.Store, b
 
 func deleteAllBucketObjects(ctx context.Context, store *storage.Store, bucketName string) error {
 	maxKeys := 1000
-	var token string
+	var keyMarker, versionIDMarker string
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		page, err := store.ListObjectsV2(ctx, storage.ListObjectsInput{
-			Bucket:            bucketName,
-			ContinuationToken: token,
-			MaxKeys:           &maxKeys,
+		page, err := store.ListObjectVersions(ctx, storage.ListObjectVersionsInput{
+			Bucket:          bucketName,
+			KeyMarker:       keyMarker,
+			VersionIDMarker: versionIDMarker,
+			MaxKeys:         &maxKeys,
 		})
 		if err != nil {
 			return err
 		}
-		for _, obj := range page.Contents {
+		for _, v := range page.Versions {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := store.DeleteObject(ctx, storage.DeleteObjectInput{
-				Bucket: bucketName,
-				Key:    obj.Key,
-			}); err != nil && !errors.Is(err, storage.ErrNoSuchKey) {
+			if _, err := store.DeleteObject(ctx, storage.DeleteObjectInput{
+				Bucket:    bucketName,
+				Key:       v.Key,
+				VersionID: v.VersionID,
+			}); err != nil && !errors.Is(err, storage.ErrNoSuchKey) && !errors.Is(err, storage.ErrNoSuchVersion) {
 				return err
 			}
 		}
-		if !page.IsTruncated || len(page.Contents) == 0 {
+		for _, dm := range page.DeleteMarkers {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if _, err := store.DeleteObject(ctx, storage.DeleteObjectInput{
+				Bucket:    bucketName,
+				Key:       dm.Key,
+				VersionID: dm.VersionID,
+			}); err != nil && !errors.Is(err, storage.ErrNoSuchKey) && !errors.Is(err, storage.ErrNoSuchVersion) {
+				return err
+			}
+		}
+		if !page.IsTruncated || (len(page.Versions) == 0 && len(page.DeleteMarkers) == 0) {
 			return nil
 		}
-		token = page.NextContinuationToken
+		keyMarker = page.NextKeyMarker
+		versionIDMarker = page.NextVersionIDMarker
 	}
 }
 

@@ -247,7 +247,7 @@ func TestBucketsUnauthenticatedAndRBACCRUD(t *testing.T) {
 	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/alice-data").AssertConflict()
 
 	// Delete object, start an active multipart upload -> still 409 Conflict.
-	if err := store.DeleteObject(client.Context(), storage.DeleteObjectInput{
+	if _, err := store.DeleteObject(client.Context(), storage.DeleteObjectInput{
 		Bucket: "alice-data",
 		Key:    "hello.txt",
 	}); err != nil {
@@ -283,7 +283,7 @@ func TestBucketsUnauthenticatedAndRBACCRUD(t *testing.T) {
 		t.Fatalf("PutObject(filetree): %v", err)
 	}
 	client.ActingAs(&bob).DeleteJSON("/snowy/api/v1/buckets/my.dotted.bucket").AssertConflict()
-	if err := store.DeleteObject(client.Context(), storage.DeleteObjectInput{
+	if _, err := store.DeleteObject(client.Context(), storage.DeleteObjectInput{
 		Bucket: "my.dotted.bucket",
 		Key:    "notes.txt",
 	}); err != nil {
@@ -509,7 +509,7 @@ func TestBucketsMemoryRAMSyncAndNonEmptyDelete(t *testing.T) {
 
 	// Remove RAM objects, then DELETE succeeds (204) and evicts RAM + SQLite.
 	for _, key := range []string{"obj-1", "obj-2"} {
-		if err := store.DeleteObject(client.Context(), storage.DeleteObjectInput{
+		if _, err := store.DeleteObject(client.Context(), storage.DeleteObjectInput{
 			Bucket: "ram-cache",
 			Key:    key,
 		}); err != nil {

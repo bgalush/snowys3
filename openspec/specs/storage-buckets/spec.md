@@ -14,11 +14,11 @@ The system SHALL support three bucket kinds—`cas` (persistent content-addressa
 - **THEN** the system rejects the request with a validation error and leaves `storage_type` unchanged
 
 ### Requirement: Pure In-RAM State for Memory Buckets
-For `memory` buckets, the system SHALL persist only the `buckets` row in SQLite (preserving ownership, `bucket_grants`, and bucket `tags_json`), while storing all `memory` bucket objects, object tags, persisted HTTP headers, segment manifests, multipart uploads, and shared deduplicated blobs exclusively in Go RAM bounded by `memory_max_bytes`, rejecting writes that exceed `memory_max_bytes` with `403 QuotaExceeded` without evicting committed objects.
+For `memory` buckets, the system SHALL persist only the `buckets` row in SQLite (ownership, `bucket_grants`, `versioning_status`, `tags_json`, `lifecycle_json`), storing all object versions, delete markers, object tags, HTTP headers, manifests, multipart uploads, and deduplicated blobs exclusively in Go RAM bounded by `memory_max_bytes`, rejecting excess writes with `403 QuotaExceeded` without evicting committed objects.
 
 #### Scenario: Memory bucket uploads perform zero disk writes and reset on restart
-- **WHEN** objects are uploaded to a `memory` bucket and the server later restarts
-- **THEN** uploads perform zero disk or SQLite object-row writes, and after restart the `memory` bucket row remains in SQLite with zero objects
+- **WHEN** versioned or tagged objects are uploaded to a `memory` bucket and the server later restarts
+- **THEN** uploads perform zero disk or SQLite object-row writes, and after restart the `memory` bucket row (with its versioning and bucket tags) remains in SQLite with zero objects
 
 #### Scenario: Exceeding memory_max_bytes rejects new uploads without eviction
 - **WHEN** `memory_max_bytes` is reached by committed blobs, active multipart parts, and in-flight reservations
@@ -53,12 +53,16 @@ Under `SNOWY_SERVER_DATA_DIR` (with overrides `SNOWY_SERVER_DB_DIR`, `SNOWY_SERV
 - **WHEN** `snowy serve` runs with a relative `--data-dir ./data`
 - **THEN** the database opens at `<abs_data_dir>/db/snowy.sqlite` rather than joining relative paths twice
 
-### Requirement: Unversioned v1 Contract with Versioning Schema Seam
-In v1, all buckets SHALL operate unversioned (`GetBucketVersioning` returns empty `<VersioningConfiguration/>` and `PutBucketVersioning` returns `501 NotImplemented`), while storing CAS objects with `int64` `id`, `version_id = 'null'`, and `is_latest = true` for post-1.0 versioning compatibility.
+### Requirement: Bucket Versioning Lifecycle Across Storage Kinds
+Buckets SHALL initialize in `Unversioned` state (`GetBucketVersioning` returns empty `<VersioningConfiguration/>`). On `cas` and `memory` buckets, `PutBucketVersioning` SHALL transition `Unversioned` to `Enabled` and allow toggling between `Enabled` and `Suspended` (never back to `Unversioned`). On `filetree` buckets, `PutBucketVersioning` MUST fail with `400 InvalidBucketState`.
 
-#### Scenario: Versioning API calls on v1 buckets
-- **WHEN** an S3 client calls `GetBucketVersioning` or `PutBucketVersioning` on any bucket in v1
-- **THEN** `GetBucketVersioning` returns `200 OK` with empty `<VersioningConfiguration/>` and `PutBucketVersioning` returns `501 NotImplemented`
+#### Scenario: Enabling and suspending versioning on a CAS or memory bucket
+- **WHEN** a bucket owner calls `PutBucketVersioning` with `Status=Enabled` followed by `Status=Suspended` on a `cas` or `memory` bucket
+- **THEN** `GetBucketVersioning` reflects `Enabled` then `Suspended`, uploads while `Enabled` receive unique opaque `version_id`s, and uploads while `Suspended` write version `"null"` overwriting any prior `"null"` version
+
+#### Scenario: PutBucketVersioning rejected on filetree buckets
+- **WHEN** an owner or admin calls `PutBucketVersioning` with `Status=Enabled` or `Status=Suspended` on a `filetree` bucket
+- **THEN** the server rejects the request with `400 InvalidBucketState` and leaves the bucket unversioned
 
 ### Requirement: Linearizable Unversioned Conditional Writes
 Unversioned `PutObject` with `If-None-Match: *` or `If-Match: "<etag>"` MUST execute as a linearizable compare-and-swap across all three bucket kinds (`cas`, `filetree`, and `memory`), normalizing quoted/unquoted ETags, and `GetObject`/`HeadObject`/`CopyObject` MUST enforce conditional `If-Match`, `If-None-Match`, `If-Modified-Since`, and `If-Unmodified-Since` preconditions (`304` or `412`).

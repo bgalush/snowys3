@@ -1579,7 +1579,7 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 	})
 
 	// Delete object + bucket via Control Plane and verify watcher detaches cleanly.
-	if err := svc.Store.DeleteObject(appCtx, storage.DeleteObjectInput{Bucket: "media", Key: "clip.txt"}); err != nil {
+	if _, err := svc.Store.DeleteObject(appCtx, storage.DeleteObjectInput{Bucket: "media", Key: "clip.txt"}); err != nil {
 		t.Fatalf("DeleteObject(media/clip.txt): %v", err)
 	}
 	delRec := doServerReq(srv, http.MethodDelete, "http://127.0.0.1:9000/snowy/api/v1/buckets/media", adminToken, nil)

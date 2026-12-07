@@ -93,7 +93,7 @@ func (rc *requestContext) handlePostObject() error {
 		return err
 	}
 
-	return rc.writePostUploadResponse(bkt.Name, upload, obj)
+	return rc.writePostUploadResponse(bkt, upload, obj)
 }
 
 func extractPostObjectHTTPHeaders(upload *sigv4.PostUpload) (ObjectHTTPHeaders, error) {
@@ -172,10 +172,12 @@ func validatePostUploadFields(upload *sigv4.PostUpload) error {
 	return nil
 }
 
-func (rc *requestContext) writePostUploadResponse(bucketName string, upload *sigv4.PostUpload, obj storage.Object) error {
+func (rc *requestContext) writePostUploadResponse(bkt storage.Bucket, upload *sigv4.PostUpload, obj storage.Object) error {
+	bucketName := bkt.Name
 	quotedETag := QuoteETag(obj.ETag)
 	location := rc.objectLocationForKey(upload.Key)
 	rc.w.Header().Set("ETag", quotedETag)
+	setWriteVersionHeader(rc.w, bkt, obj.VersionID)
 
 	if upload.SuccessActionRedirect != "" {
 		redirectTarget, err := buildPostRedirectLocation(upload.SuccessActionRedirect, bucketName, upload.Key, quotedETag)

@@ -44,6 +44,8 @@ const (
 	S3OpHeadBucket                 = "HeadBucket"
 	S3OpGetBucketLocation          = "GetBucketLocation"
 	S3OpGetBucketVersioning        = "GetBucketVersioning"
+	S3OpPutBucketVersioning        = "PutBucketVersioning"
+	S3OpListObjectVersions         = "ListObjectVersions"
 	S3OpGetBucketPolicy            = "GetBucketPolicy"
 	S3OpPutBucketPolicy            = "PutBucketPolicy"
 	S3OpDeleteBucketPolicy         = "DeleteBucketPolicy"
@@ -140,6 +142,8 @@ var allowedS3Operations = map[string]struct{}{
 	S3OpHeadBucket:                 {},
 	S3OpGetBucketLocation:          {},
 	S3OpGetBucketVersioning:        {},
+	S3OpPutBucketVersioning:        {},
+	S3OpListObjectVersions:         {},
 	S3OpGetBucketPolicy:            {},
 	S3OpPutBucketPolicy:            {},
 	S3OpDeleteBucketPolicy:         {},
@@ -551,7 +555,7 @@ func QueryIntegritySummary(ctx context.Context) (IntegritySummary, error) {
 	corruptedObjects, err := db.SelectOne[int64](ctx, `
 		SELECT COUNT(*)
 		FROM objects o
-		WHERE o.is_latest = 1 AND (
+		WHERE o.is_delete_marker = 0 AND (
 			o.corrupted_at IS NOT NULL
 			OR EXISTS (
 				SELECT 1
@@ -593,7 +597,7 @@ func queryLatestVerifiedAt(ctx context.Context) (*time.Time, error) {
 	objVerified, err := selectOptionalTimestamp(ctx, `
 		SELECT last_verified_at
 		FROM objects
-		WHERE is_latest = 1 AND last_verified_at IS NOT NULL
+		WHERE is_delete_marker = 0 AND last_verified_at IS NOT NULL
 		ORDER BY last_verified_at DESC
 		LIMIT 1
 	`)

@@ -73,3 +73,10 @@ For `filetree` buckets, object tags (`tags_json`) and persisted HTTP headers (`C
 #### Scenario: Tagging a filetree object creates no sidecar files on disk
 - **WHEN** a client uploads `photos/trip.jpg` with `Cache-Control: max-age=60` and calls `PutObjectTagging` on a `filetree` bucket
 - **THEN** `HeadObject` and `GetObjectTagging` return the persisted header and tags while `buckets/photos/` contains only `trip.jpg` and zero sidecar files
+
+### Requirement: Filetree Unversioned POSIX Invariant
+`filetree` buckets SHALL remain strictly unversioned—rejecting `PutBucketVersioning` with `400 InvalidBucketState`—preserving the plain POSIX `buckets/{bucket}/{key}` directory tree with zero version sidecars while supporting Object Tagging and Bucket Tagging.
+
+#### Scenario: PutBucketVersioning fails on filetree without altering files
+- **WHEN** a client sends `PutBucketVersioning` with `Status=Enabled` to a `filetree` bucket
+- **THEN** the server responds with `400 InvalidBucketState` explaining that `filetree` buckets do not support object versioning

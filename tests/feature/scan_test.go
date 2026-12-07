@@ -444,7 +444,7 @@ func TestBucketScanRunIsolatedAcrossBucketDeleteAndRecreate(t *testing.T) {
 
 	// Delete object + bucket, then recreate the same bucket name for Bob (new bucket_id).
 	svc := services.From(client.Context())
-	if err := svc.Store.DeleteObject(client.Context(), storage.DeleteObjectInput{
+	if _, err := svc.Store.DeleteObject(client.Context(), storage.DeleteObjectInput{
 		Bucket: "reused-ft",
 		Key:    "alice-secret.txt",
 	}); err != nil {
@@ -551,7 +551,7 @@ func TestBucketScanOverQuotaOutOfBandIndexedReadableAndDeletable(t *testing.T) {
 	}
 
 	// Deleting the over-quota file succeeds and unblocks subsequent S3 writes.
-	if err := svc.Store.DeleteObject(client.Context(), storage.DeleteObjectInput{
+	if _, err := svc.Store.DeleteObject(client.Context(), storage.DeleteObjectInput{
 		Bucket: "tight-quota",
 		Key:    "oversize.bin",
 	}); err != nil {

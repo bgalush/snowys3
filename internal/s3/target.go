@@ -25,6 +25,7 @@ const (
 	subUploads
 	subLocation
 	subVersioning
+	subVersions
 	subTagging
 	subPolicy
 	subCORS
@@ -245,6 +246,7 @@ var allowedSubresourceParams = map[string]subresourceKind{
 	"uploads":           subUploads,
 	"location":          subLocation,
 	"versioning":        subVersioning,
+	"versions":          subVersions,
 	"tagging":           subTagging,
 	"policy":            subPolicy,
 	"cors":              subCORS,
@@ -264,6 +266,7 @@ var allowedListingParams = map[string]struct{}{
 	"fetch-owner":        {},
 	"encoding-type":      {},
 	"key-marker":         {},
+	"version-id-marker":  {},
 	"upload-id-marker":   {},
 	"part-number-marker": {},
 	"max-keys":           {},
@@ -330,7 +333,7 @@ func validateAndResolveSubresource(q url.Values) (subresourceKind, error) {
 }
 
 func isAllowedNonSubresourceParam(key string) bool {
-	if key == "x-id" {
+	if key == "x-id" || key == "versionId" {
 		return true
 	}
 	if _, ok := allowedListingParams[key]; ok {

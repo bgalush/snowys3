@@ -7,7 +7,7 @@ Defines storage quota reservations, global memory and disk exhaustion guards, wr
 ## Requirements
 
 ### Requirement: Per-Bucket Logical Quotas with In-Flight Reservations
-The system SHALL enforce optional per-bucket `max_bytes` (logical bytes including active staged multipart parts, unaffected by cross-bucket CAS dedup) and `max_objects` (committed objects only) across all three bucket kinds using in-flight reservations acquired before streaming `PutObject` or `UploadPart` payloads; overwrites and `RenameObject` MUST NOT reject due to `max_objects` when net object count does not increase.
+The system SHALL enforce per-bucket `max_bytes` (logical bytes across current/noncurrent versions and staged multipart parts, unaffected by CAS dedup) and `max_objects` (counting every committed object version and delete marker as `1`, with delete markers at `0` bytes) across all three bucket kinds via upfront in-flight reservations. Non-force `DeleteBucket` MUST reject buckets with any version, delete marker, or active multipart upload (`409 BucketNotEmpty`).
 
 #### Scenario: Concurrent uploads cannot race past bucket max_bytes
 - **WHEN** a bucket has `max_bytes = 100 MiB` (`current = 0`) and two concurrent `60 MiB` `PutObject` streams arrive simultaneously
@@ -18,8 +18,12 @@ The system SHALL enforce optional per-bucket `max_bytes` (logical bytes includin
 - **THEN** the bounded reader aborts the stream, removes staged temp data, releases the reservation, and returns `403 QuotaExceeded`
 
 #### Scenario: Overwriting existing key succeeds at max_objects ceiling
-- **WHEN** a bucket has `max_objects = 10` and `object_count = 10` and a client overwrites an existing key
+- **WHEN** an unversioned bucket has `max_objects = 10` and `object_count = 10` and a client overwrites an existing key
 - **THEN** the overwrite succeeds and `object_count` remains `10`
+
+#### Scenario: Noncurrent versions and delete markers count against bucket quotas
+- **WHEN** a client overwrites a key and then creates a delete marker on an `Enabled` bucket
+- **THEN** both the current and noncurrent versions count toward `logical_bytes` and `object_count`, the delete marker adds `0` to `logical_bytes` and `1` to `object_count`, and non-force `DeleteBucket` returns `409 BucketNotEmpty` until every version and delete marker is permanently removed
 
 ### Requirement: Global Memory Cap and Disk Free-Space Floor
 The system SHALL enforce `memory_max_bytes` across unique RAM blobs (plus active `memory` staging/parts), an optional `disk_max_bytes` cap across persistent storage (`cas/` + `buckets/`), and a mandatory `disk_min_free_bytes` floor checked across BOTH `DBDir` and the target backend volume (plus `BackupDir` before snapshots) so writes fail cleanly before `ENOSPC` starves SQLite WAL operations.
@@ -43,11 +47,15 @@ Every `PutObject` and `UploadPart` SHALL compute `SHA-256` (and `MD5` when neede
 - **THEN** the system deletes the staged temp file, commits no SQLite row, and returns HTTP `400 BadRequest` (`BadDigest`)
 
 ### Requirement: Throttled Background Bit-Rot Scrubber
-A scheduled background job SHALL verify stored objects ordered by oldest `last_verified_at` within an I/O budget—flagging any `cas` blob whose `SHA-256` mismatches or is missing, and any `filetree` object whose `size` and `mtime` match SQLite while its `SHA-256` mismatches. Corrupted objects MUST return `500 InternalError` rather than `200 OK` and surface in `/snowy`, `/snowy/api/v1/status`, and `/snowy/metrics`.
+A scheduled background job SHALL verify stored objects ordered by oldest `last_verified_at` within an I/O budget—flagging missing or mismatched `cas` blobs (including blobs held only by noncurrent versions), skipping delete markers, and flagging `filetree` files whose `SHA-256` mismatches while `size`/`mtime` match SQLite. Corrupted objects MUST return `500 InternalError` rather than `200 OK` and surface in `/snowy`, `/snowy/api/v1/status`, and `/snowy/metrics`.
 
 #### Scenario: Scrubber detects silent bit-rot in a CAS blob
-- **WHEN** storage media corrupts bytes in `cas/blobs/ab/<sha256>` and the background scrubber checks that blob
+- **WHEN** storage media corrupts bytes in `cas/blobs/ab/<sha256>` (whether referenced by a current or noncurrent object version) and the background scrubber checks that blob
 - **THEN** the scrubber marks the blob corrupted, increments degraded-integrity metrics/status, logs an error, and prevents `GetObject` from serving corrupt bytes as `200 OK`
+
+#### Scenario: Scrubber skips delete markers without error
+- **WHEN** a versioned `cas` bucket contains delete markers with zero blob segments and the background scrubber runs
+- **THEN** the scrubber skips the delete markers without flagging integrity errors
 
 ### Requirement: Online SQLite Snapshots and Off-Box Download
 The system SHALL write standalone online SQLite snapshots to `backups/snowy-{YYYYMMDDTHHMMSSZ}.sqlite.tmp` via `VACUUM INTO`, `fsync` file and directory, and atomically rename to `.sqlite` in `SNOWY_SERVER_BACKUP_DIR` on schedule, graceful shutdown, and `snowy backup create`, exposing `list`, streaming `download`, and `delete` (validating snapshot filenames against traversal) to `admin` callers while pruning old snapshots.
@@ -57,8 +65,8 @@ The system SHALL write standalone online SQLite snapshots to `backups/snowy-{YYY
 - **THEN** SQLite produces a consistent snapshot via `VACUUM INTO` without blocking readers and streams it over HTTPS to the client
 
 ### Requirement: Offline Snapshot Restore and Drift Reconciliation
-`snowy restore <snapshot-file>` (honoring `--data-dir` and split-dir overrides `--db-dir`, `--cas-dir`, `--buckets-dir`, `--backup-dir`) SHALL acquire an exclusive advisory lock on `db/snowy.lock` to verify `snowy serve` is stopped, replace `db/snowy.sqlite` (removing stale `-wal`/`-shm` files), prune dangling `objects`/`blobs`/`multipart_parts`/`multipart_uploads` rows whose files are missing, reconcile `filetree` buckets and quota counters, and print a recovery summary.
+`snowy restore <snapshot-file>` (honoring `--data-dir` and split-dir overrides) SHALL acquire an exclusive advisory lock on `db/snowy.lock` to verify `snowy serve` is stopped, replace `db/snowy.sqlite` (removing stale `-wal`/`-shm`), prune dangling `objects`/`blobs`/`multipart_*` rows for missing files, reconcile `filetree` buckets and version-aware quota counters (including noncurrent versions and delete markers), and print a recovery summary.
 
 #### Scenario: Restoring an older snapshot after SSD replacement cleans post-snapshot deletes
 - **WHEN** an operator replaces a failed `db/` drive and runs `snowy restore backups/snowy-20261205T140000Z.sqlite --data-dir /var/lib/snowy` after some CAS blobs were deleted post-snapshot
-- **THEN** `snowy restore` installs the snapshot, removes stale WAL files, prunes dangling CAS pointer rows for missing blobs, reconciles `filetree` buckets, and leaves the data directory consistent for `snowy serve`
+- **THEN** `snowy restore` installs the snapshot, removes stale WAL files, prunes dangling CAS pointer rows for missing blobs, reconciles `filetree` buckets and version-aware counters, and leaves the data directory consistent for `snowy serve`

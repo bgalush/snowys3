@@ -607,6 +607,27 @@ func pruneCASReferencesToMissingBlobs(ctx context.Context, tx *sql.Tx, summary *
 		summary.PrunedObjects += n
 	}
 
+	// Promote the newest remaining version to is_latest=1 for any (bucket_id, key)
+	// whose current version was pruned due to missing CAS blobs.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE objects
+		SET is_latest = 1, noncurrent_since = NULL
+		WHERE id IN (
+			SELECT id FROM (
+				SELECT id,
+				       ROW_NUMBER() OVER (PARTITION BY bucket_id, key ORDER BY created_at DESC, id DESC) AS rn
+				FROM objects o
+				WHERE NOT EXISTS (
+					SELECT 1 FROM objects l
+					WHERE l.bucket_id = o.bucket_id AND l.key = o.key AND l.is_latest = 1
+				)
+			)
+			WHERE rn = 1
+		)
+	`); err != nil {
+		return fmt.Errorf("promote remaining object versions after cas prune: %w", err)
+	}
+
 	// Track multipart uploads that contain any part referencing a missing blob.
 	affectedUploads, err := loadAffectedCASMultipartUploads(ctx, tx)
 	if err != nil {
@@ -1011,7 +1032,7 @@ func recomputeBucketQuotas(ctx context.Context, tx *sql.Tx, buckets []bucketReco
 		var objectCount, objectBytes, stagedBytes int64
 		if err := tx.QueryRowContext(
 			ctx,
-			"SELECT COUNT(*), COALESCE(SUM(size), 0) FROM objects WHERE bucket_id = ? AND is_latest = 1",
+			"SELECT COUNT(*), COALESCE(SUM(size), 0) FROM objects WHERE bucket_id = ?",
 			b.ID,
 		).Scan(&objectCount, &objectBytes); err != nil {
 			return fmt.Errorf("compute object counters for bucket %q: %w", b.Name, err)

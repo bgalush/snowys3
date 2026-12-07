@@ -214,6 +214,9 @@ func (rc *requestContext) handleUploadPartCopy() error {
 	if err != nil {
 		return err
 	}
+	if part.CopySourceVersionID != "" {
+		rc.w.Header().Set("x-amz-copy-source-version-id", part.CopySourceVersionID)
+	}
 	return rc.writeXML(http.StatusOK, BuildCopyPartResult(part))
 }
 
@@ -263,6 +266,7 @@ func (rc *requestContext) handleCompleteMultipartUpload() error {
 	}
 
 	rc.w.Header().Set("ETag", QuoteETag(obj.ETag))
+	setWriteVersionHeader(rc.w, bkt, obj.VersionID)
 	location := rc.objectLocationForKey(rc.target.Key)
 	return rc.writeXML(http.StatusOK, BuildCompleteMultipartUploadResult(location, bkt.Name, obj))
 }
