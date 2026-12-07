@@ -407,7 +407,7 @@ func (s *Store) UploadPartCopy(ctx context.Context, in UploadPartCopyInput) (Mul
 	if in.PartNumber < 1 || in.PartNumber > MaxMultipartPartNumber {
 		return MultipartPart{}, fmt.Errorf("%w: part number %d must be between 1 and %d", ErrInvalidPart, in.PartNumber, MaxMultipartPartNumber)
 	}
-	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix > 0 || in.CopySourceRange.End < 0) {
+	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix != 0 || in.CopySourceRange.End < 0) {
 		return MultipartPart{}, ErrInvalidRange
 	}
 

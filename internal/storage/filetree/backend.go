@@ -1452,7 +1452,7 @@ func (fb *FiletreeBackend) UploadPartCopy(ctx context.Context, in storage.Upload
 	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
 		return storage.MultipartPart{}, fmt.Errorf("%w: copy source versionId is not supported", storage.ErrInvalidArgument)
 	}
-	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix > 0 || in.CopySourceRange.End < 0) {
+	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix != 0 || in.CopySourceRange.End < 0) {
 		return storage.MultipartPart{}, storage.ErrInvalidRange
 	}
 	srcKey, err := SafePath(in.SourceKey)

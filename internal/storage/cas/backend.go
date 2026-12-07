@@ -1387,7 +1387,7 @@ func validateUploadPartCopyInput(in storage.UploadPartCopyInput) error {
 	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
 		return fmt.Errorf("%w: versioned copy is not supported in v1", storage.ErrInvalidArgument)
 	}
-	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix > 0 || in.CopySourceRange.End < 0) {
+	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix != 0 || in.CopySourceRange.End < 0) {
 		return storage.ErrInvalidRange
 	}
 	return nil

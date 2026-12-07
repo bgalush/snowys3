@@ -219,6 +219,7 @@ func TestRangeParsingAndResolution(t *testing.T) {
 		{Start: 3, End: 2},
 		{Start: 0, End: -1},
 		{Suffix: 3, End: -1},
+		{Suffix: -1, Start: 0, End: 0},
 	} {
 		if _, err := badRange.ResolveCopyRange(5); !errors.Is(err, storage.ErrInvalidRange) {
 			t.Fatalf("ResolveCopyRange(%+v, 5) err = %v, want ErrInvalidRange", badRange, err)

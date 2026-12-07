@@ -1256,7 +1256,7 @@ func (b *Backend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyI
 	if in.PartNumber < 1 || in.PartNumber > storage.MaxMultipartPartNumber {
 		return storage.MultipartPart{}, fmt.Errorf("%w: part number %d must be between 1 and %d", storage.ErrInvalidPart, in.PartNumber, storage.MaxMultipartPartNumber)
 	}
-	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix > 0 || in.CopySourceRange.End < 0) {
+	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix != 0 || in.CopySourceRange.End < 0) {
 		return storage.MultipartPart{}, storage.ErrInvalidRange
 	}
 
