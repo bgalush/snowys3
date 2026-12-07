@@ -112,6 +112,9 @@ func buildRouteTable() map[routeKey]routeEntry {
 		// Object-level
 		{targetObject, http.MethodGet, subNone}:         {metrics.S3OpGetObject, (*requestContext).handleGetObject},
 		{targetObject, http.MethodHead, subNone}:        {metrics.S3OpHeadObject, (*requestContext).handleHeadObject},
+		{targetObject, http.MethodGet, subPartNumber}:   {metrics.S3OpGetObject, (*requestContext).handleGetObject},
+		{targetObject, http.MethodHead, subPartNumber}:  {metrics.S3OpHeadObject, (*requestContext).handleHeadObject},
+		{targetObject, http.MethodGet, subAttributes}:   {metrics.S3OpGetObjectAttributes, (*requestContext).handleGetObjectAttributes},
 		{targetObject, http.MethodDelete, subNone}:      {metrics.S3OpDeleteObject, (*requestContext).handleDeleteObject},
 		{targetObject, http.MethodGet, subTagging}:      {metrics.S3OpGetObjectTagging, (*requestContext).handleGetObjectTagging},
 		{targetObject, http.MethodPut, subTagging}:      {metrics.S3OpPutObjectTagging, (*requestContext).handlePutObjectTagging},
@@ -200,6 +203,9 @@ func (h *handler) resolveRoute(target requestTarget, r *http.Request) (routeEntr
 			}
 			return routeEntry{op: metrics.S3OpPutObject, handler: (*requestContext).handlePutObject}, nil
 		}
+		if target.Subresource == subPartNumber {
+			return routeEntry{}, invalidArgError("partNumber query parameter requires uploadId.")
+		}
 		if target.Subresource == subPartNumberUploadID {
 			if r.Header.Get("X-Amz-Copy-Source") != "" {
 				return routeEntry{op: metrics.S3OpUploadPartCopy, handler: (*requestContext).handleUploadPartCopy}, nil
@@ -227,14 +233,14 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 		case subNone, subListType, subUploads, subLocation, subVersioning, subVersions, subTagging, subLifecycle,
 			subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
 			return true
-		case subUploadID, subPartNumberUploadID, subRenameObject:
+		case subUploadID, subPartNumber, subPartNumberUploadID, subAttributes, subRenameObject:
 			return false
 		default:
 			return false
 		}
 	case targetObject:
 		switch sub {
-		case subNone, subUploads, subTagging, subACL, subUploadID, subPartNumberUploadID, subRenameObject:
+		case subNone, subUploads, subTagging, subACL, subUploadID, subPartNumber, subPartNumberUploadID, subAttributes, subRenameObject:
 			return true
 		case subListType, subLocation, subVersioning, subVersions, subLifecycle, subPolicy, subCORS, subDelete, subOwnershipControls:
 			return false
@@ -263,7 +269,12 @@ func validateVersionIDParam(target requestTarget, method string) error {
 			return invalidArgError("versionId query parameter is not valid on PutObject or CopyObject.")
 		}
 		return nil
-	case subTagging, subACL:
+	case subPartNumber:
+		if method == http.MethodPut {
+			return invalidArgError("partNumber query parameter requires uploadId.")
+		}
+		return nil
+	case subTagging, subACL, subAttributes:
 		return nil
 	case subListType, subUploads, subLocation, subVersioning, subVersions, subLifecycle,
 		subPolicy, subCORS, subDelete, subOwnershipControls,

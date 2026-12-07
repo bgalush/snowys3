@@ -7,7 +7,7 @@ Defines SnowyS3's S3 HTTP protocol surface, strict subresource routing safety, p
 ## Requirements
 
 ### Requirement: Closed Subresource Routing Allowlist
-S3 dispatchers MUST allowlist only implemented subresources (`list-type`, `uploads`, `location`, `versioning`, `versions`, `versionId`, `tagging`, `lifecycle`, `policy`, `cors`, `delete`, `ownershipControls`, `acl`, `uploadId`, `partNumber`, `renameObject`), listing params (`prefix`, `delimiter`, `marker`, `continuation-token`, `start-after`, `fetch-owner`, `*-marker`, `max-*`, `encoding-type`), `response-*`, `X-Amz-*`, and `x-id`, returning `501 NotImplemented` for unrecognized subresources.
+S3 dispatchers MUST allowlist only implemented subresources (`list-type`, `uploads`, `location`, `versioning`, `versions`, `versionId`, `tagging`, `lifecycle`, `policy`, `cors`, `delete`, `ownershipControls`, `acl`, `uploadId`, `partNumber`, `attributes`, `renameObject`), listing params (`prefix`, `delimiter`, `marker`, `continuation-token`, `start-after`, `fetch-owner`, `*-marker`, `max-*`, `encoding-type`), `response-*`, `X-Amz-*`, and `x-id`, returning `501 NotImplemented` otherwise.
 
 #### Scenario: Unsupported bucket subresource delete does not delete bucket
 - **WHEN** an S3 client sends `DELETE /{bucket}?encryption` or `DELETE /{bucket}?replication`
@@ -20,6 +20,10 @@ S3 dispatchers MUST allowlist only implemented subresources (`list-type`, `uploa
 #### Scenario: Tagging, versions, and lifecycle subresources dispatch cleanly
 - **WHEN** an authorized client sends requests using `?tagging`, `?versions`, `?versionId=...`, or `?lifecycle`
 - **THEN** the S3 dispatcher routes them to their respective handlers rather than returning `501 NotImplemented`
+
+#### Scenario: Attributes and completed-object partNumber subresources dispatch cleanly
+- **WHEN** an authorized client sends `GET /{bucket}/{key}?attributes` or `GET`/`HEAD /{bucket}/{key}?partNumber=1` (without `uploadId`) versus `PUT /{bucket}/{key}?partNumber=1` (without `uploadId`)
+- **THEN** `GET`/`HEAD` route to `GetObjectAttributes` and completed-object part retrieval while `PUT ?partNumber` without `uploadId` still fails validation
 
 ### Requirement: Path-Style and Virtual-Hosted-Style Addressing
 The S3 router SHALL always accept path-style requests (`/{bucket}/{key}`) and, when `SNOWY_SERVER_S3_DOMAIN` (`--s3-domain`) is configured, SHALL strip optional `:port` from `Host`, extract `<bucket>` by matching the `.<s3-domain>` suffix (supporting dotted bucket names), route virtual-hosted `GET /` to `ListObjects` on `<bucket>`, and verify SigV4 `host` against the raw `Host` header.
@@ -192,3 +196,44 @@ The S3 data plane SHALL persist `CRC32`, `CRC32C`, `SHA1`, `SHA256`, and `CRC64N
 #### Scenario: CompleteMultipartUpload rejects mismatched part or top-level checksum
 - **WHEN** a client submits a `<Part><Checksum*>` value or top-level `x-amz-checksum-<alg>` header on `CompleteMultipartUpload` that does not match stored part digests
 - **THEN** the server rejects completion with `400 InvalidDigest` (or `400 BadDigest`) without committing the object
+
+### Requirement: Completed-Object PartNumber Retrieval
+The S3 data plane SHALL support `GET` and `HEAD /{bucket}/{key}?partNumber=N` (with optional `?versionId=`) across `cas`, `filetree`, and `memory`, rejecting simultaneous `Range`+`?partNumber` with `400 InvalidRequest`, non-integer or out-of-range (`1..10000`) values with `400 InvalidArgument`, and `partNumber` exceeding part count with `416 InvalidRange`, returning `206` (or `200` for 0-byte), `Content-Range`, `x-amz-mp-parts-count`, and part checksums under `ChecksumMode=ENABLED`.
+
+#### Scenario: GET and HEAD ?partNumber=N return exact multipart slice and parts count
+- **WHEN** a client completes a 3-part multipart upload and sends `HEAD` and `GET /{bucket}/{key}?partNumber=2` with `x-amz-checksum-mode: ENABLED`
+- **THEN** the server responds with `206 Partial Content`, `Content-Range` covering part 2's exact byte offset and length, `Content-Length: <part2Size>`, `x-amz-mp-parts-count: 3`, part 2's checksum header, and on `GET` streams only part 2's bytes
+
+#### Scenario: Single-part object supports partNumber=1 and rejects partNumber>1
+- **WHEN** a client sends `GET /{bucket}/{key}?partNumber=1` versus `?partNumber=2` on a non-empty single-part object
+- **THEN** `partNumber=1` returns `206 Partial Content` with `Content-Range: bytes 0-(size-1)/size` (`200 OK` on 0-byte objects) while `partNumber=2` returns `416 InvalidRange`
+
+#### Scenario: Simultaneous Range and partNumber headers rejected with 400 InvalidRequest
+- **WHEN** a client sends `GET /{bucket}/{key}?partNumber=1` with `Range: bytes=0-10`
+- **THEN** the server responds with `400 InvalidRequest`
+
+### Requirement: GetObjectAttributes API
+The S3 data plane SHALL implement `GET /{bucket}/{key}?attributes` (`?versionId=`) across `cas`, `filetree`, and `memory` with `read` RBAC (auth required for `?versionId=`) and delete-marker `404`/`405` headers. Requests MUST supply valid `x-amz-object-attributes` (`ETag`, `Checksum`, `ObjectParts`, `StorageClass`, `ObjectSize`; `400 InvalidArgument` otherwise), returning `Last-Modified`, `x-amz-version-id`, and paginated `<ObjectParts>` (`x-amz-max-parts`, `x-amz-part-number-marker`).
+
+#### Scenario: GetObjectAttributes returns requested fields and paginated ObjectParts
+- **WHEN** an authorized client sends `GET /{bucket}/{key}?attributes` with `x-amz-object-attributes: ETag,Checksum,ObjectParts,ObjectSize,StorageClass` and `x-amz-max-parts: 2` on a 3-part object
+- **THEN** the server returns `200 OK` with `Last-Modified`, `<ETag>`, `<Checksum>`, `<ObjectSize>`, `<StorageClass>`, and `<ObjectParts>` containing `TotalPartsCount=3`, `MaxParts=2`, `IsTruncated=true`, `NextPartNumberMarker=2`, and parts 1 and 2 with sizes and per-part checksums
+
+#### Scenario: Missing or unknown x-amz-object-attributes rejected with 400 InvalidArgument
+- **WHEN** a client sends `GET /{bucket}/{key}?attributes` without `x-amz-object-attributes` or with an unknown attribute name
+- **THEN** the server responds with `400 InvalidArgument`
+
+#### Scenario: GetObjectAttributes on delete marker returns 404 or 405 with delete-marker header
+- **WHEN** a client sends `GET /{bucket}/{key}?attributes` targeting a current delete marker versus `?attributes&versionId=<markerId>`
+- **THEN** the unversioned request returns `404 NoSuchKey` and the explicit `?versionId=` request returns `405 MethodNotAllowed`, both carrying `x-amz-delete-marker: true`
+
+### Requirement: ListBuckets Pagination and Prefix Filtering
+`ListBuckets` (`GET /`) SHALL accept optional `max-buckets` (`1..10000`, rejecting invalid values with `400 InvalidArgument`), `prefix`, and opaque `continuation-token` query parameters, filtering authorized buckets in ascending ASCII name order and emitting `<ContinuationToken>` (when truncated) and `<Prefix>` (when provided) inside `<ListAllMyBucketsResult>`.
+
+#### Scenario: ListBuckets paginates prefix-filtered buckets with continuation token
+- **WHEN** an authorized caller owns buckets `app-a`, `app-b`, `app-c`, and `logs` and sends `GET /?prefix=app-&max-buckets=2` followed by `GET /?prefix=app-&max-buckets=2&continuation-token=<token>`
+- **THEN** the first response returns `app-a` and `app-b` with `<Prefix>app-</Prefix>` and `<ContinuationToken>`, and the second response returns `app-c` with no `<ContinuationToken>`
+
+#### Scenario: Invalid max-buckets rejected with 400 InvalidArgument
+- **WHEN** a caller sends `GET /?max-buckets=0` or `GET /?max-buckets=10001`
+- **THEN** the server responds with `400 InvalidArgument`

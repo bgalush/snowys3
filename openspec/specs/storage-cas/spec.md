@@ -104,9 +104,9 @@ In `cas` and `memory` buckets, `Enabled` uploads SHALL generate unique URL-safe 
 - **WHEN** a `cas` bucket has an existing version `v1` and a `'null'` version, and a client uploads a new object while versioning is `Suspended`
 - **THEN** the new upload replaces the prior `'null'` version as latest while preserving `v1` as a noncurrent version
 
-### Requirement: CAS Persisted Checksums and Object Parts Storage
-In `cas` and `memory` buckets, persisted checksum metadata (`checksum_algorithm`, `checksum_type`, `checksum_value`) and per-part metadata (`object_parts`) SHALL be stored per object version row, and storage-layer `PartNumber` reads MUST resolve the requested part's `(byte_offset, size)` from `object_parts` and stream exclusively through `BlobStore.OpenRange` with zero SQLite writes.
+### Requirement: CAS Persisted Checksums and Object Parts Retrieval
+In `cas` and `memory` buckets, persisted checksum metadata (`checksum_algorithm`, `checksum_type`, `checksum_value`) and per-part metadata (`object_parts`) SHALL be stored per object version row, and completed-object `GET`/`HEAD ?partNumber=N` reads MUST resolve the requested part's `(byte_offset, size)` from `object_parts` and stream exclusively through `BlobStore.OpenRange` with zero SQLite writes.
 
 #### Scenario: Multi-segment UploadPartCopy preserves exact logical part boundaries
-- **WHEN** a client builds part 1 via `UploadPartCopy` from a multi-segment source object on a `cas` bucket and reads part 1 via the storage backend's `PartNumber` read or `ListObjectParts`
-- **THEN** `object_parts` maps part 1 to its exact combined byte offset and size across its underlying `object_segments`, and part 1 streams cleanly through `BlobStore.OpenRange` with zero SQLite writes
+- **WHEN** a client builds part 1 via `UploadPartCopy` from a multi-segment source object on a `cas` bucket and calls `GET /{bucket}/{key}?partNumber=1`
+- **THEN** `object_parts` maps part 1 to its exact combined byte offset and size across its underlying `object_segments`, and `GET ?partNumber=1` streams the complete part through `BlobStore.OpenRange` without SQLite writes

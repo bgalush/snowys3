@@ -2,10 +2,12 @@ package s3
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/xml"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -23,6 +25,11 @@ func (rc *requestContext) handleListBuckets() error {
 		return err
 	}
 
+	q, err := ParseListBucketsQuery(rc.target.Query)
+	if err != nil {
+		return err
+	}
+
 	allBuckets, err := rc.svc.Store.ListBuckets(rc.ctx())
 	if err != nil {
 		return err
@@ -32,11 +39,32 @@ func (rc *requestContext) handleListBuckets() error {
 		return err
 	}
 
+	slices.SortFunc(visible, func(a, b storage.Bucket) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+
+	filtered := make([]storage.Bucket, 0, len(visible))
+	for _, b := range visible {
+		if q.Prefix != "" && !strings.HasPrefix(b.Name, q.Prefix) {
+			continue
+		}
+		if q.ContinuationToken != "" && b.Name <= q.ContinuationToken {
+			continue
+		}
+		filtered = append(filtered, b)
+	}
+
+	nextToken := ""
+	if len(filtered) > q.MaxBuckets {
+		filtered = filtered[:q.MaxBuckets]
+		nextToken = EncodeListBucketsToken(filtered[len(filtered)-1].Name)
+	}
+
 	owner := Owner{
 		ID:          strconv.FormatInt(cred.Owner.ID, 10),
 		DisplayName: cred.Owner.Username,
 	}
-	return rc.writeXML(http.StatusOK, BuildListAllMyBucketsResult(owner, visible))
+	return rc.writeXML(http.StatusOK, BuildListAllMyBucketsResultPage(owner, filtered, nextToken, q.Prefix, q.HasPrefix))
 }
 
 func (rc *requestContext) handleCreateBucket() error {
