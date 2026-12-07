@@ -639,3 +639,39 @@ func (s *Store) DeleteBucketTagging(ctx context.Context, bucket string) error {
 	}
 	return b.DeleteBucketTagging(ctx, bucket)
 }
+
+// GetBucketLifecycle routes bucket lifecycle configuration lookup to the bucket's backend.
+func (s *Store) GetBucketLifecycle(ctx context.Context, bucket string) (string, error) {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return "", err
+	}
+	return b.GetBucketLifecycle(ctx, bucket)
+}
+
+// PutBucketLifecycle routes bucket lifecycle configuration updates to the bucket's backend.
+func (s *Store) PutBucketLifecycle(ctx context.Context, bucket string, lifecycleJSON string) error {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.PutBucketLifecycle(ctx, bucket, lifecycleJSON)
+}
+
+// DeleteBucketLifecycle routes bucket lifecycle configuration deletion to the bucket's backend.
+func (s *Store) DeleteBucketLifecycle(ctx context.Context, bucket string) error {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.DeleteBucketLifecycle(ctx, bucket)
+}
+
+// ListLifecycleObjectPage routes bounded lifecycle object page scans to the bucket's backend.
+func (s *Store) ListLifecycleObjectPage(ctx context.Context, in ListLifecycleObjectPageInput) (ListLifecycleObjectPageOutput, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return ListLifecycleObjectPageOutput{}, err
+	}
+	return b.ListLifecycleObjectPage(ctx, in)
+}

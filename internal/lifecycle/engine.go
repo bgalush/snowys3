@@ -1,0 +1,595 @@
+package lifecycle
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"go.laravel.com/date"
+
+	"github.com/bgalush/snowys3/internal/storage"
+)
+
+// DefaultBatchSize is the default number of distinct object keys (or multipart
+// uploads) fetched per bounded page during a lifecycle evaluation pass.
+const DefaultBatchSize = 256
+
+// Engine evaluates S3 bucket lifecycle configurations in bounded batches against
+// a storage.Store without holding database write locks across pagination.
+type Engine struct {
+	Store               *storage.Store
+	Now                 func() time.Time
+	BatchSize           int
+	MaxActionsPerBucket int
+}
+
+// RunOptions configures a single lifecycle evaluation pass.
+type RunOptions struct {
+	DryRun bool
+}
+
+// BucketRunResult summarizes the outcome of evaluating lifecycle rules on one bucket.
+type BucketRunResult struct {
+	Bucket                    string `json:"bucket"`
+	DryRun                    bool   `json:"dry_run"`
+	RulesEvaluated            int    `json:"rules_evaluated"`
+	ExpiredObjects            int64  `json:"expired_objects"`
+	ExpiredDeleteMarkers      int64  `json:"expired_delete_markers"`
+	ExpiredNoncurrentVersions int64  `json:"expired_noncurrent_versions"`
+	AbortedMultiparts         int64  `json:"aborted_multiparts"`
+	BytesReclaimed            int64  `json:"bytes_reclaimed"`
+}
+
+// TotalActions returns the total number of lifecycle mutation actions taken (or
+// projected in DryRun mode) for this bucket.
+func (r BucketRunResult) TotalActions() int64 {
+	return r.ExpiredObjects + r.ExpiredDeleteMarkers + r.ExpiredNoncurrentVersions + r.AbortedMultiparts
+}
+
+type rulePlan struct {
+	noncurrent   []Rule
+	deleteMarker []Rule
+	current      []Rule
+	multipart    []Rule
+}
+
+func buildRulePlan(enabled []Rule) rulePlan {
+	var plan rulePlan
+	for _, r := range enabled {
+		if r.NoncurrentVersionExpiration != nil {
+			plan.noncurrent = append(plan.noncurrent, r)
+		}
+		if r.Expiration != nil {
+			if r.Expiration.ExpiredObjectDeleteMarker != nil && *r.Expiration.ExpiredObjectDeleteMarker {
+				plan.deleteMarker = append(plan.deleteMarker, r)
+			}
+			if r.Expiration.Days != nil || r.Expiration.Date != nil {
+				plan.current = append(plan.current, r)
+			}
+		}
+		if r.AbortIncompleteMultipartUpload != nil {
+			plan.multipart = append(plan.multipart, r)
+		}
+	}
+	return plan
+}
+
+func (p rulePlan) needsObjectScan() bool {
+	return len(p.noncurrent) > 0 || len(p.deleteMarker) > 0 || len(p.current) > 0
+}
+
+// RunBucket evaluates all enabled lifecycle rules on bucketName using bounded
+// pagination. It returns storage.ErrNoSuchBucket if the bucket does not exist,
+// and returns a zero-count BucketRunResult with nil error if the bucket has no
+// lifecycle configuration or zero enabled rules.
+func (e *Engine) RunBucket(ctx context.Context, bucketName string, opts RunOptions) (BucketRunResult, error) {
+	if e == nil || e.Store == nil {
+		return BucketRunResult{}, errors.New("lifecycle engine requires non-nil Store")
+	}
+	if err := ctx.Err(); err != nil {
+		return BucketRunResult{}, err
+	}
+
+	bkt, err := e.Store.GetBucket(ctx, bucketName)
+	if err != nil {
+		return BucketRunResult{}, err
+	}
+
+	res := BucketRunResult{
+		Bucket: bkt.Name,
+		DryRun: opts.DryRun,
+	}
+	if strings.TrimSpace(bkt.LifecycleJSON) == "" {
+		return res, nil
+	}
+
+	cfg, err := DecodeConfigurationJSON(bkt.LifecycleJSON)
+	if err != nil {
+		return res, fmt.Errorf("decode bucket %q lifecycle configuration: %w", bkt.Name, err)
+	}
+
+	enabled := cfg.EnabledRules()
+	res.RulesEvaluated = len(enabled)
+	if len(enabled) == 0 {
+		return res, nil
+	}
+
+	plan := buildRulePlan(enabled)
+	now := e.nowUTC(ctx)
+
+	if plan.needsObjectScan() && !e.reachedActionCap(res) {
+		if err := e.evaluateObjects(ctx, bkt, plan, now, opts, &res); err != nil {
+			return res, err
+		}
+	}
+
+	if len(plan.multipart) > 0 && !e.reachedActionCap(res) {
+		if err := e.evaluateMultiparts(ctx, bkt.Name, plan.multipart, now, opts, &res); err != nil {
+			return res, err
+		}
+	}
+
+	return res, nil
+}
+
+// RunAll evaluates every bucket that has a non-empty lifecycle configuration.
+// Errors on individual buckets are aggregated and returned without aborting
+// evaluation of remaining buckets.
+func (e *Engine) RunAll(ctx context.Context, opts RunOptions) ([]BucketRunResult, error) {
+	if e == nil || e.Store == nil {
+		return nil, errors.New("lifecycle engine requires non-nil Store")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	buckets, err := e.Store.ListBuckets(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		results []BucketRunResult
+		errs    []error
+	)
+	for _, bkt := range buckets {
+		if strings.TrimSpace(bkt.LifecycleJSON) == "" {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		res, runErr := e.RunBucket(ctx, bkt.Name, opts)
+		if runErr != nil {
+			if errors.Is(runErr, storage.ErrNoSuchBucket) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("bucket %q: %w", bkt.Name, runErr))
+			continue
+		}
+		results = append(results, res)
+	}
+	return results, errors.Join(errs...)
+}
+
+func (e *Engine) evaluateObjects(
+	ctx context.Context,
+	bkt storage.Bucket,
+	plan rulePlan,
+	now time.Time,
+	opts RunOptions,
+	res *BucketRunResult,
+) error {
+	batchSize := e.effectiveBatchSize()
+	afterKey := ""
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if e.reachedActionCap(*res) {
+			return nil
+		}
+
+		page, err := e.Store.ListLifecycleObjectPage(ctx, storage.ListLifecycleObjectPageInput{
+			Bucket:   bkt.Name,
+			AfterKey: afterKey,
+			Limit:    batchSize,
+		})
+		if err != nil {
+			return err
+		}
+
+		for _, group := range page.Keys {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if e.reachedActionCap(*res) {
+				return nil
+			}
+			if err := e.evaluateKeyGroup(ctx, bkt, group, plan, now, opts, res); err != nil {
+				return err
+			}
+		}
+
+		if !page.HasMore || page.NextAfterKey == "" || page.NextAfterKey <= afterKey {
+			return nil
+		}
+		afterKey = page.NextAfterKey
+	}
+}
+
+func (e *Engine) evaluateKeyGroup(
+	ctx context.Context,
+	bkt storage.Bucket,
+	group storage.LifecycleKeyGroup,
+	plan rulePlan,
+	now time.Time,
+	opts RunOptions,
+	res *BucketRunResult,
+) error {
+	if len(group.Versions) == 0 {
+		return nil
+	}
+
+	var (
+		latest     *storage.LifecycleObjectVersion
+		noncurrent []storage.LifecycleObjectVersion
+	)
+	for i := range group.Versions {
+		if group.Versions[i].IsLatest && latest == nil {
+			latest = &group.Versions[i]
+		} else {
+			noncurrent = append(noncurrent, group.Versions[i])
+		}
+	}
+
+	// Phase 1: NoncurrentVersionExpiration (runs before ExpiredObjectDeleteMarker
+	// so newly orphaned delete markers can be cleaned up in the same pass).
+	var deletedNoncurrent map[string]struct{}
+	if len(plan.noncurrent) > 0 && len(noncurrent) > 0 {
+		var err error
+		deletedNoncurrent, err = e.evaluateNoncurrent(ctx, bkt.Name, group.Key, noncurrent, plan.noncurrent, now, opts, res)
+		if err != nil {
+			return err
+		}
+	}
+
+	if e.reachedActionCap(*res) || latest == nil {
+		return nil
+	}
+
+	// Phase 2: ExpiredObjectDeleteMarker (applies only when latest is a delete marker
+	// and zero noncurrent versions remain beneath it).
+	if len(plan.deleteMarker) > 0 && latest.IsDeleteMarker {
+		remainingNoncurrent := len(noncurrent) - len(deletedNoncurrent)
+		if err := e.evaluateDeleteMarker(ctx, bkt.Name, group.Key, *latest, remainingNoncurrent > 0, plan.deleteMarker, opts, res); err != nil {
+			return err
+		}
+	}
+
+	if e.reachedActionCap(*res) {
+		return nil
+	}
+
+	// Phase 3: Current object Expiration (Days / Date).
+	if len(plan.current) > 0 && !latest.IsDeleteMarker {
+		if err := e.evaluateCurrent(ctx, bkt, *latest, noncurrent, deletedNoncurrent, plan.current, now, opts, res); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (e *Engine) evaluateNoncurrent(
+	ctx context.Context,
+	bucketName string,
+	key string,
+	noncurrent []storage.LifecycleObjectVersion,
+	rules []Rule,
+	now time.Time,
+	opts RunOptions,
+	res *BucketRunResult,
+) (map[string]struct{}, error) {
+	// Deduplicate across all matching rules so each version ID is deleted at most once.
+	toDelete := make(map[string]struct{})
+	for _, rule := range rules {
+		matching := make([]VersionRef, 0, len(noncurrent))
+		for _, v := range noncurrent {
+			if !rule.MatchesObject(v.Key, v.Size, v.Tags) {
+				continue
+			}
+			matching = append(matching, VersionRef{
+				Key:             v.Key,
+				VersionID:       v.VersionID,
+				NoncurrentSince: derefTime(v.NoncurrentSince),
+			})
+		}
+		for _, exp := range rule.NoncurrentVersionsToExpire(matching, now) {
+			toDelete[exp.VersionID] = struct{}{}
+		}
+	}
+	if len(toDelete) == 0 {
+		return nil, nil
+	}
+
+	deleted := make(map[string]struct{}, len(toDelete))
+	for _, v := range noncurrent {
+		if _, ok := toDelete[v.VersionID]; !ok {
+			continue
+		}
+		if e.reachedActionCap(*res) {
+			break
+		}
+		if !opts.DryRun {
+			delOut, err := e.Store.DeleteObject(ctx, storage.DeleteObjectInput{
+				Bucket:    bucketName,
+				Key:       key,
+				VersionID: v.VersionID,
+			})
+			if err != nil {
+				if errors.Is(err, storage.ErrNoSuchKey) || errors.Is(err, storage.ErrNoSuchVersion) {
+					continue
+				}
+				return deleted, err
+			}
+			if !delOut.Deleted {
+				continue
+			}
+		}
+		deleted[v.VersionID] = struct{}{}
+		res.ExpiredNoncurrentVersions++
+		if !v.IsDeleteMarker {
+			res.BytesReclaimed += v.Size
+		}
+	}
+	return deleted, nil
+}
+
+func (e *Engine) evaluateDeleteMarker(
+	ctx context.Context,
+	bucketName string,
+	key string,
+	latest storage.LifecycleObjectVersion,
+	hasNoncurrent bool,
+	rules []Rule,
+	opts RunOptions,
+	res *BucketRunResult,
+) error {
+	matched := false
+	for _, rule := range rules {
+		if rule.ShouldExpireDeleteMarker(latest.IsLatest, hasNoncurrent) && rule.Filter.MatchesObject(key, 0, nil) {
+			matched = true
+			break
+		}
+	}
+	if !matched || e.reachedActionCap(*res) {
+		return nil
+	}
+
+	if !opts.DryRun {
+		delOut, err := e.Store.DeleteObject(ctx, storage.DeleteObjectInput{
+			Bucket:    bucketName,
+			Key:       key,
+			VersionID: latest.VersionID,
+		})
+		if err != nil {
+			if errors.Is(err, storage.ErrNoSuchKey) || errors.Is(err, storage.ErrNoSuchVersion) {
+				return nil
+			}
+			return err
+		}
+		if !delOut.Deleted {
+			return nil
+		}
+	}
+	res.ExpiredDeleteMarkers++
+	return nil
+}
+
+func (e *Engine) evaluateCurrent(
+	ctx context.Context,
+	bkt storage.Bucket,
+	latest storage.LifecycleObjectVersion,
+	noncurrent []storage.LifecycleObjectVersion,
+	deletedNoncurrent map[string]struct{},
+	rules []Rule,
+	now time.Time,
+	opts RunOptions,
+	res *BucketRunResult,
+) error {
+	matched := false
+	for _, rule := range rules {
+		if rule.ShouldExpireCurrent(latest.CreatedAt, now) && rule.MatchesObject(latest.Key, latest.Size, latest.Tags) {
+			matched = true
+			break
+		}
+	}
+	if !matched || e.reachedActionCap(*res) {
+		return nil
+	}
+
+	reclaimed := currentExpirationReclaimedBytes(bkt.VersioningStatus, latest, noncurrent, deletedNoncurrent)
+
+	if !opts.DryRun {
+		delOut, err := e.Store.DeleteObject(ctx, storage.DeleteObjectInput{
+			Bucket: bkt.Name,
+			Key:    latest.Key,
+		})
+		if err != nil {
+			if errors.Is(err, storage.ErrNoSuchKey) {
+				return nil
+			}
+			return err
+		}
+		if !delOut.Deleted && !delOut.DeleteMarker {
+			return nil
+		}
+	}
+	res.ExpiredObjects++
+	res.BytesReclaimed += reclaimed
+	return nil
+}
+
+func currentExpirationReclaimedBytes(
+	versioningStatus string,
+	latest storage.LifecycleObjectVersion,
+	noncurrent []storage.LifecycleObjectVersion,
+	deletedNoncurrent map[string]struct{},
+) int64 {
+	switch versioningStatus {
+	case storage.VersioningEnabled:
+		// Unversioned DeleteObject on an Enabled bucket inserts a delete marker
+		// and demotes the current version to noncurrent (0 bytes reclaimed now).
+		return 0
+	case storage.VersioningSuspended:
+		// Inserting a "null" delete marker on a Suspended bucket replaces any
+		// existing "null" object version for this key.
+		if latest.VersionID == storage.NullVersionID {
+			return latest.Size
+		}
+		for _, v := range noncurrent {
+			if _, removed := deletedNoncurrent[v.VersionID]; removed {
+				continue
+			}
+			if v.VersionID == storage.NullVersionID && !v.IsDeleteMarker {
+				return v.Size
+			}
+		}
+		return 0
+	default:
+		// Unversioned (including filetree): DeleteObject permanently deletes the object.
+		return latest.Size
+	}
+}
+
+func (e *Engine) evaluateMultiparts(
+	ctx context.Context,
+	bucketName string,
+	rules []Rule,
+	now time.Time,
+	opts RunOptions,
+	res *BucketRunResult,
+) error {
+	batchSize := e.effectiveBatchSize()
+	keyMarker := ""
+	uploadIDMarker := ""
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if e.reachedActionCap(*res) {
+			return nil
+		}
+
+		maxUploads := batchSize
+		page, err := e.Store.ListMultipartUploads(ctx, storage.ListMultipartUploadsInput{
+			Bucket:         bucketName,
+			KeyMarker:      keyMarker,
+			UploadIDMarker: uploadIDMarker,
+			MaxUploads:     &maxUploads,
+			IncludeExpired: true,
+		})
+		if err != nil {
+			return err
+		}
+
+		for _, up := range page.Uploads {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if e.reachedActionCap(*res) {
+				return nil
+			}
+			if err := e.evaluateMultipartUpload(ctx, bucketName, up, rules, now, opts, res); err != nil {
+				return err
+			}
+		}
+
+		if !page.IsTruncated || page.NextKeyMarker == "" {
+			return nil
+		}
+		if page.NextKeyMarker < keyMarker || (page.NextKeyMarker == keyMarker && page.NextUploadIDMarker <= uploadIDMarker) {
+			return nil
+		}
+		keyMarker = page.NextKeyMarker
+		uploadIDMarker = page.NextUploadIDMarker
+	}
+}
+
+func (e *Engine) evaluateMultipartUpload(
+	ctx context.Context,
+	bucketName string,
+	up storage.MultipartUpload,
+	rules []Rule,
+	now time.Time,
+	opts RunOptions,
+	res *BucketRunResult,
+) error {
+	if !matchesAnyMultipartRule(rules, up, now) {
+		return nil
+	}
+	if !opts.DryRun {
+		if err := e.Store.AbortMultipartUpload(ctx, storage.AbortMultipartUploadInput{
+			Bucket:   bucketName,
+			Key:      up.Key,
+			UploadID: up.UploadID,
+		}); err != nil {
+			if errors.Is(err, storage.ErrNoSuchUpload) {
+				return nil
+			}
+			return err
+		}
+	}
+	res.AbortedMultiparts++
+	res.BytesReclaimed += up.StagedBytes
+	return nil
+}
+
+func matchesAnyMultipartRule(rules []Rule, up storage.MultipartUpload, now time.Time) bool {
+	for _, rule := range rules {
+		if rule.MatchesMultipart(up.Key) && rule.ShouldAbortMultipart(up.CreatedAt, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) effectiveBatchSize() int {
+	if e.BatchSize <= 0 {
+		return DefaultBatchSize
+	}
+	return storage.NormalizeLifecyclePageLimit(e.BatchSize)
+}
+
+func (e *Engine) reachedActionCap(res BucketRunResult) bool {
+	return e.MaxActionsPerBucket > 0 && res.TotalActions() >= int64(e.MaxActionsPerBucket)
+}
+
+func (e *Engine) nowUTC(ctx context.Context) time.Time {
+	if e.Now != nil {
+		return e.Now().UTC()
+	}
+	return contextNowUTC(ctx)
+}
+
+func contextNowUTC(ctx context.Context) (t time.Time) {
+	defer func() {
+		if recover() != nil {
+			t = time.Now().UTC()
+		}
+	}()
+	return date.Now(ctx).UTC()
+}
+
+func derefTime(p *time.Time) time.Time {
+	if p == nil {
+		return time.Time{}
+	}
+	return *p
+}

@@ -1907,7 +1907,7 @@ func (b *Backend) ListMultipartUploads(ctx context.Context, in storage.ListMulti
 	items := make([]storage.MultipartUpload, 0, len(mb.uploads))
 	for _, up := range mb.uploads {
 		u := up.upload
-		if !u.ExpiresAt.IsZero() && !now.Before(u.ExpiresAt) {
+		if !in.IncludeExpired && !u.ExpiresAt.IsZero() && !now.Before(u.ExpiresAt) {
 			continue
 		}
 		if !strings.HasPrefix(u.Key, in.Prefix) {
@@ -2282,6 +2282,236 @@ func (b *Backend) PutBucketTagging(ctx context.Context, bucket string, tags map[
 // DeleteBucketTagging clears all tags on a `memory` bucket, persisting to SQLite if attached.
 func (b *Backend) DeleteBucketTagging(ctx context.Context, bucket string) error {
 	return b.PutBucketTagging(ctx, bucket, nil)
+}
+
+// GetBucketLifecycle returns the stored lifecycle JSON for a `memory` bucket,
+// or ErrNoSuchLifecycleConfiguration if unset.
+func (b *Backend) GetBucketLifecycle(ctx context.Context, bucket string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if bucket == "" {
+		return "", storage.ErrInvalidBucketName
+	}
+
+	if b.gate != nil {
+		row, err := b.selectBucketRow(ctx, bucket)
+		if err != nil {
+			return "", err
+		}
+		var lifecycle string
+		if row.LifecycleJSON != nil {
+			lifecycle = *row.LifecycleJSON
+		}
+
+		b.mu.Lock()
+		if mb, exists := b.buckets[bucket]; exists {
+			if mb.deleting && mb.bucket.ID == row.ID {
+				b.mu.Unlock()
+				return "", storage.ErrNoSuchBucket
+			}
+			if !mb.deleting {
+				mb.bucket.LifecycleJSON = lifecycle
+			}
+		}
+		b.mu.Unlock()
+
+		if strings.TrimSpace(lifecycle) == "" {
+			return "", storage.ErrNoSuchLifecycleConfiguration
+		}
+		return lifecycle, nil
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return "", storage.ErrNoSuchBucket
+	}
+	if strings.TrimSpace(mb.bucket.LifecycleJSON) == "" {
+		return "", storage.ErrNoSuchLifecycleConfiguration
+	}
+	return mb.bucket.LifecycleJSON, nil
+}
+
+// PutBucketLifecycle persists a validated lifecycle JSON configuration on a `memory` bucket,
+// writing to SQLite when attached and updating RAM state.
+func (b *Backend) PutBucketLifecycle(ctx context.Context, bucket string, lifecycleJSON string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := storage.ValidateLifecycleJSON(lifecycleJSON); err != nil {
+		return err
+	}
+	if _, err := b.ensureBucket(ctx, bucket); err != nil {
+		return err
+	}
+
+	now := nowUTC(ctx)
+	if b.gate != nil {
+		return b.gate.Write(ctx, func(txCtx context.Context) error {
+			n, err := db.Table("buckets").
+				WhereEq("name", bucket).
+				WhereEq("storage_type", string(storage.StorageMemory)).
+				Update(txCtx, db.Values{
+					"lifecycle_json": lifecycleJSON,
+					"updated_at":     now,
+				})
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return storage.ErrNoSuchBucket
+			}
+
+			b.mu.Lock()
+			defer b.mu.Unlock()
+
+			mb, exists := b.buckets[bucket]
+			if !exists || mb.deleting {
+				return storage.ErrNoSuchBucket
+			}
+			mb.bucket.LifecycleJSON = lifecycleJSON
+			mb.bucket.UpdatedAt = now
+			return nil
+		})
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return storage.ErrNoSuchBucket
+	}
+	mb.bucket.LifecycleJSON = lifecycleJSON
+	mb.bucket.UpdatedAt = now
+	return nil
+}
+
+// DeleteBucketLifecycle clears the lifecycle configuration on a `memory` bucket,
+// persisting NULL to SQLite when attached. It is idempotent if already unset.
+func (b *Backend) DeleteBucketLifecycle(ctx context.Context, bucket string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := b.ensureBucket(ctx, bucket); err != nil {
+		return err
+	}
+
+	now := nowUTC(ctx)
+	if b.gate != nil {
+		return b.gate.Write(ctx, func(txCtx context.Context) error {
+			n, err := db.Table("buckets").
+				WhereEq("name", bucket).
+				WhereEq("storage_type", string(storage.StorageMemory)).
+				Update(txCtx, db.Values{
+					"lifecycle_json": nil,
+					"updated_at":     now,
+				})
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return storage.ErrNoSuchBucket
+			}
+
+			b.mu.Lock()
+			defer b.mu.Unlock()
+
+			mb, exists := b.buckets[bucket]
+			if !exists || mb.deleting {
+				return storage.ErrNoSuchBucket
+			}
+			mb.bucket.LifecycleJSON = ""
+			mb.bucket.UpdatedAt = now
+			return nil
+		})
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return storage.ErrNoSuchBucket
+	}
+	mb.bucket.LifecycleJSON = ""
+	mb.bucket.UpdatedAt = now
+	return nil
+}
+
+// ListLifecycleObjectPage returns a bounded page of distinct object keys strictly
+// greater than in.AfterKey with deep-cloned version histories ordered newest-first.
+func (b *Backend) ListLifecycleObjectPage(ctx context.Context, in storage.ListLifecycleObjectPageInput) (storage.ListLifecycleObjectPageOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return storage.ListLifecycleObjectPageOutput{}, err
+	}
+	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
+		return storage.ListLifecycleObjectPageOutput{}, err
+	}
+
+	limit := storage.NormalizeLifecyclePageLimit(in.Limit)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[in.Bucket]
+	if !exists || mb.deleting {
+		return storage.ListLifecycleObjectPageOutput{}, storage.ErrNoSuchBucket
+	}
+
+	keys := make([]string, 0, len(mb.objects))
+	for k, versions := range mb.objects {
+		if len(versions) == 0 {
+			continue
+		}
+		if in.AfterKey != "" && k <= in.AfterKey {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return storage.ListLifecycleObjectPageOutput{}, nil
+	}
+	slices.Sort(keys)
+
+	hasMore := len(keys) > limit
+	if hasMore {
+		keys = keys[:limit]
+	}
+
+	groups := make([]storage.LifecycleKeyGroup, 0, len(keys))
+	for _, k := range keys {
+		srcVersions := mb.objects[k]
+		versions := make([]storage.LifecycleObjectVersion, 0, len(srcVersions))
+		for _, mo := range srcVersions {
+			versions = append(versions, storage.LifecycleObjectVersion{
+				Key:             mo.obj.Key,
+				VersionID:       mo.obj.VersionID,
+				IsLatest:        mo.obj.IsLatest,
+				IsDeleteMarker:  mo.obj.IsDeleteMarker,
+				Size:            mo.obj.Size,
+				CreatedAt:       mo.obj.CreatedAt,
+				NoncurrentSince: cloneTimePtr(mo.obj.NoncurrentSince),
+				Tags:            cloneMap(mo.tags),
+			})
+		}
+		groups = append(groups, storage.LifecycleKeyGroup{
+			Key:      k,
+			Versions: versions,
+		})
+	}
+
+	out := storage.ListLifecycleObjectPageOutput{
+		Keys:    groups,
+		HasMore: hasMore,
+	}
+	if hasMore {
+		out.NextAfterKey = keys[len(keys)-1]
+	}
+	return out, nil
 }
 
 func (b *Backend) ensureBucket(ctx context.Context, name string) (*memBucket, error) {
