@@ -1836,33 +1836,41 @@ func TestS3ProtocolConformanceRegressions(t *testing.T) {
 	})
 
 	t.Run("PutBucketVersioning accepts MfaDelete Disabled and rejects Enabled or invalid", func(t *testing.T) {
-		rec := env.do(env.newSignedReq(http.MethodPut, "/compat-cas?versioning", "",
+		if _, err := env.svc.Store.CreateBucket(env.ctx(), storage.CreateBucketInput{
+			Name:        "compat-cas-mfa",
+			StorageType: storage.StorageCAS,
+			OwnerID:     &admin.ID,
+		}); err != nil {
+			t.Fatalf("CreateBucket(compat-cas-mfa): %v", err)
+		}
+
+		rec := env.do(env.newSignedReq(http.MethodPut, "/compat-cas-mfa?versioning", "",
 			[]byte(`<VersioningConfiguration><Status>Enabled</Status><MfaDelete>Disabled</MfaDelete></VersioningConfiguration>`), cred, "", nil))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("PutBucketVersioning MfaDelete=Disabled (Enabled) = %d %s, want 200", rec.Code, rec.Body.String())
 		}
-		getRec := env.do(env.newSignedReq(http.MethodGet, "/compat-cas?versioning", "", nil, cred, "", nil))
+		getRec := env.do(env.newSignedReq(http.MethodGet, "/compat-cas-mfa?versioning", "", nil, cred, "", nil))
 		if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), "<Status>Enabled</Status>") {
 			t.Fatalf("GetBucketVersioning after MfaDelete=Disabled = %d %s", getRec.Code, getRec.Body.String())
 		}
 
-		rec = env.do(env.newSignedReq(http.MethodPut, "/compat-cas?versioning", "",
+		rec = env.do(env.newSignedReq(http.MethodPut, "/compat-cas-mfa?versioning", "",
 			[]byte(`<VersioningConfiguration><Status>Suspended</Status><MfaDelete>Disabled</MfaDelete></VersioningConfiguration>`), cred, "", nil))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("PutBucketVersioning MfaDelete=Disabled (Suspended) = %d %s, want 200", rec.Code, rec.Body.String())
 		}
-		getRec = env.do(env.newSignedReq(http.MethodGet, "/compat-cas?versioning", "", nil, cred, "", nil))
+		getRec = env.do(env.newSignedReq(http.MethodGet, "/compat-cas-mfa?versioning", "", nil, cred, "", nil))
 		if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), "<Status>Suspended</Status>") {
 			t.Fatalf("GetBucketVersioning after suspend = %d %s", getRec.Code, getRec.Body.String())
 		}
 
-		rec = env.do(env.newSignedReq(http.MethodPut, "/compat-cas?versioning", "",
+		rec = env.do(env.newSignedReq(http.MethodPut, "/compat-cas-mfa?versioning", "",
 			[]byte(`<VersioningConfiguration><Status>Enabled</Status><MfaDelete>Enabled</MfaDelete></VersioningConfiguration>`), cred, "", nil))
 		if rec.Code != http.StatusNotImplemented || decodeErrorXML(t, rec.Body.Bytes()).Code != "NotImplemented" {
 			t.Fatalf("PutBucketVersioning MfaDelete=Enabled = %d %s, want 501 NotImplemented", rec.Code, rec.Body.String())
 		}
 
-		rec = env.do(env.newSignedReq(http.MethodPut, "/compat-cas?versioning", "",
+		rec = env.do(env.newSignedReq(http.MethodPut, "/compat-cas-mfa?versioning", "",
 			[]byte(`<VersioningConfiguration><Status>Enabled</Status><MfaDelete>Bogus</MfaDelete></VersioningConfiguration>`), cred, "", nil))
 		if rec.Code != http.StatusBadRequest || decodeErrorXML(t, rec.Body.Bytes()).Code != "MalformedXML" {
 			t.Fatalf("PutBucketVersioning MfaDelete=Bogus = %d %s, want 400 MalformedXML", rec.Code, rec.Body.String())

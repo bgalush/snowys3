@@ -80,7 +80,13 @@ jobs:
         if: ${{ !github.event.repository.private }}
         id: docker-digest
         run: |
-          digest=$(jq -r '[.[] | select((.type == "Docker Image" or .type == "Published Docker Image" or .type == "Docker Manifest") and (.name | startswith("ghcr.io/bgalush/snowys3:")) and (.extra.Digest != null)) | .extra.Digest] | unique | .[0] // empty' dist/artifacts.json)
+          digests_json=$(jq -c '[.[] | select((.type == "Docker Image" or .type == "Published Docker Image" or .type == "Docker Manifest") and (.name | startswith("ghcr.io/bgalush/snowys3:")) and (.extra.Digest != null)) | .extra.Digest] | unique' dist/artifacts.json)
+          digest_count=$(jq 'length' <<<"$digests_json")
+          if [ "$digest_count" -ne 1 ]; then
+            echo "Expected exactly 1 unique sha256 digest for ghcr.io/bgalush/snowys3 in dist/artifacts.json, found ${digest_count}: ${digests_json}" >&2
+            exit 1
+          fi
+          digest=$(jq -r '.[0]' <<<"$digests_json")
           if ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
             echo "Failed to extract valid sha256 digest for ghcr.io/bgalush/snowys3 from dist/artifacts.json (got: '$digest')" >&2
             exit 1
