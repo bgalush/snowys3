@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.0](https://github.com/bgalush/snowys3/compare/v0.0.4...v0.1.0) (2026-12-07)
+
+
+### Features
+
+* **cli:** add Vault-style control-plane CLI, snowy s3 commands, and force bucket delete ([#18](https://github.com/bgalush/snowys3/issues/18)) ([5bf6008](https://github.com/bgalush/snowys3/commit/5bf60085a255e9b2cc1e21eca3a921ffbe38ad92f0066f36e41a1df8abfbb203))
+* **conformance:** add Ceph s3-tests workflow, expand Hugo docs, and archive Phase 3 specs ([#19](https://github.com/bgalush/snowys3/issues/19)) ([2a3b6bf](https://github.com/bgalush/snowys3/commit/2a3b6bf0b6eb2b78352ad4705717ede3525a162416104129e3af617a3e8ef737))
+* **filetree:** add durable bucket scan workflow and live --watch filesystem watcher ([#17](https://github.com/bgalush/snowys3/issues/17)) ([b2ba9d6](https://github.com/bgalush/snowys3/commit/b2ba9d6e686d12844e1b11d0ba4bafc8b3dd6b03054d8698c5a60fd5a73feac9))
+* **maintenance:** add orphan sweeper, bit-rot scrubber, online backups, and offline restore ([#15](https://github.com/bgalush/snowys3/issues/15)) ([0110913](https://github.com/bgalush/snowys3/commit/011091350512e5e107f58e7b5c1b3edfebb94e205a7d7483ffe99bca3a4b82ce))
+
+
+### Bug Fixes
+
+* **s3:** resolve Ceph s3-tests protocol bugs, filetree deadlocks, and v0.1.0 conformance exclusions ([#20](https://github.com/bgalush/snowys3/issues/20)) ([2a1068c](https://github.com/bgalush/snowys3/commit/2a1068cdb21650202eb293487695a7e17bdef329f058b8af5bf190fa7a704f43))
+
 ## [0.0.4](https://github.com/bgalush/snowys3/compare/v0.0.3...v0.0.4) (2026-12-06)
 
 
