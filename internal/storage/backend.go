@@ -46,4 +46,9 @@ type Backend interface {
 	GetBucketTagging(ctx context.Context, bucket string) (map[string]string, error)
 	PutBucketTagging(ctx context.Context, bucket string, tags map[string]string) error
 	DeleteBucketTagging(ctx context.Context, bucket string) error
+
+	GetBucketLifecycle(ctx context.Context, bucket string) (string, error)
+	PutBucketLifecycle(ctx context.Context, bucket string, lifecycleJSON string) error
+	DeleteBucketLifecycle(ctx context.Context, bucket string) error
+	ListLifecycleObjectPage(ctx context.Context, in ListLifecycleObjectPageInput) (ListLifecycleObjectPageOutput, error)
 }

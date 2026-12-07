@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bgalush/snowys3/internal/lifecycle"
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/storage"
@@ -389,6 +390,86 @@ func (rc *requestContext) handleDeleteBucketTagging() error {
 	}
 
 	if err := rc.svc.Store.DeleteBucketTagging(rc.ctx(), bkt.Name); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (rc *requestContext) handleGetBucketLifecycle() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
+		return err
+	}
+
+	rawJSON, err := rc.svc.Store.GetBucketLifecycle(rc.ctx(), bkt.Name)
+	if err != nil {
+		return err
+	}
+	cfg, err := lifecycle.DecodeConfigurationJSON(rawJSON)
+	if err != nil {
+		return err
+	}
+	doc, err := BuildLifecycleConfigurationXML(cfg)
+	if err != nil {
+		return err
+	}
+	return rc.writeXML(http.StatusOK, doc)
+}
+
+func (rc *requestContext) handlePutBucketLifecycle() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
+		return err
+	}
+
+	data, err := rc.readAndVerifyBody(MaxLifecycleXMLBytes, ErrMalformedXML, true)
+	if err != nil {
+		return err
+	}
+	cfg, err := ParseLifecycleConfigurationXML(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	encoded, err := lifecycle.EncodeConfigurationJSON(cfg)
+	if err != nil {
+		return err
+	}
+	if err := rc.svc.Store.PutBucketLifecycle(rc.ctx(), bkt.Name, encoded); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+func (rc *requestContext) handleDeleteBucketLifecycle() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
+		return err
+	}
+
+	if err := rc.svc.Store.DeleteBucketLifecycle(rc.ctx(), bkt.Name); err != nil {
 		return err
 	}
 	rc.w.WriteHeader(http.StatusNoContent)

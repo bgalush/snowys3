@@ -875,6 +875,9 @@ func (fb *FiletreeBackend) DeleteObject(ctx context.Context, in storage.DeleteOb
 		if existing == nil {
 			return false, nil
 		}
+		if in.VersionID == "" && in.IfCurrentMatch != nil && (existing.IsDeleteMarker || !in.IfCurrentMatch.Matches(existing.VersionID, existing.CreatedAt, existing.UpdatedAt, existing.ETag)) {
+			return false, nil
+		}
 		if _, err := db.Exec(txCtx, "DELETE FROM objects WHERE id = ?", existing.ID); err != nil {
 			return false, err
 		}
@@ -2474,7 +2477,7 @@ func (fb *FiletreeBackend) ListMultipartUploads(ctx context.Context, in storage.
 	var lastConsumedUploadID string
 
 	for {
-		rows, err := selectUploadPage(ctx, b.ID, in.Prefix, keyMarker, uploadIDMarker, listBatchSize)
+		rows, err := selectUploadPage(ctx, b.ID, in.Prefix, keyMarker, uploadIDMarker, listBatchSize, in.IncludeExpired)
 		if err != nil {
 			return storage.ListMultipartUploadsOutput{}, err
 		}
@@ -2731,6 +2734,142 @@ func (fb *FiletreeBackend) DeleteBucketTagging(ctx context.Context, bucket strin
 		_, err = db.Exec(txCtx, "UPDATE buckets SET tags_json = '{}', updated_at = ? WHERE id = ?", nowUTC(txCtx), b.ID)
 		return err
 	})
+}
+
+func (fb *FiletreeBackend) GetBucketLifecycle(ctx context.Context, bucket string) (string, error) {
+	if !naming.ValidBucketName(bucket) {
+		return "", storage.ErrNoSuchBucket
+	}
+	row, err := selectBucketRowByName(ctx, bucket)
+	if err != nil {
+		return "", err
+	}
+	if storage.StorageType(row.StorageType) != storage.StorageFiletree {
+		return "", fmt.Errorf("%w: bucket %q has storage type %s", storage.ErrConflict, bucket, row.StorageType)
+	}
+	if row.LifecycleJSON == nil || strings.TrimSpace(*row.LifecycleJSON) == "" {
+		return "", storage.ErrNoSuchLifecycleConfiguration
+	}
+	return *row.LifecycleJSON, nil
+}
+
+func (fb *FiletreeBackend) PutBucketLifecycle(ctx context.Context, bucket string, lifecycleJSON string) error {
+	if err := storage.ValidateLifecycleJSON(lifecycleJSON); err != nil {
+		return err
+	}
+	return fb.gate.Write(ctx, func(txCtx context.Context) error {
+		b, err := fb.getBucket(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET lifecycle_json = ?, updated_at = ? WHERE id = ?", lifecycleJSON, nowUTC(txCtx), b.ID)
+		return err
+	})
+}
+
+func (fb *FiletreeBackend) DeleteBucketLifecycle(ctx context.Context, bucket string) error {
+	return fb.gate.Write(ctx, func(txCtx context.Context) error {
+		b, err := fb.getBucket(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET lifecycle_json = NULL, updated_at = ? WHERE id = ?", nowUTC(txCtx), b.ID)
+		return err
+	})
+}
+
+func (fb *FiletreeBackend) ListLifecycleObjectPage(ctx context.Context, in storage.ListLifecycleObjectPageInput) (storage.ListLifecycleObjectPageOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return storage.ListLifecycleObjectPageOutput{}, err
+	}
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return storage.ListLifecycleObjectPageOutput{}, err
+	}
+
+	limit := storage.NormalizeLifecyclePageLimit(in.Limit)
+
+	type lifecycleRow struct {
+		Key             string     `db:"key"`
+		VersionID       string     `db:"version_id"`
+		IsLatest        bool       `db:"is_latest"`
+		IsDeleteMarker  bool       `db:"is_delete_marker"`
+		NoncurrentSince *time.Time `db:"noncurrent_since"`
+		Size            int64      `db:"size"`
+		ETag            string     `db:"etag"`
+		TagsJSON        string     `db:"tags_json"`
+		CreatedAt       time.Time  `db:"created_at"`
+		UpdatedAt       time.Time  `db:"updated_at"`
+	}
+
+	var (
+		query string
+		args  []any
+	)
+	if in.AfterKey == "" {
+		query = `
+			SELECT key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, tags_json, created_at, updated_at
+			FROM objects
+			WHERE bucket_id = ? AND is_latest = 1 AND is_delete_marker = 0
+			ORDER BY key COLLATE BINARY ASC
+			LIMIT ?`
+		args = []any{b.ID, limit + 1}
+	} else {
+		query = `
+			SELECT key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, tags_json, created_at, updated_at
+			FROM objects
+			WHERE bucket_id = ? AND is_latest = 1 AND is_delete_marker = 0 AND key > ? COLLATE BINARY
+			ORDER BY key COLLATE BINARY ASC
+			LIMIT ?`
+		args = []any{b.ID, in.AfterKey, limit + 1}
+	}
+
+	rows, err := db.Select[lifecycleRow](ctx, query, args...)
+	if err != nil {
+		return storage.ListLifecycleObjectPageOutput{}, err
+	}
+	if len(rows) == 0 {
+		return storage.ListLifecycleObjectPageOutput{}, nil
+	}
+
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+
+	groups := make([]storage.LifecycleKeyGroup, 0, len(rows))
+	for _, r := range rows {
+		tags, err := storage.DecodeTagsJSON(r.TagsJSON)
+		if err != nil {
+			return storage.ListLifecycleObjectPageOutput{}, err
+		}
+		groups = append(groups, storage.LifecycleKeyGroup{
+			Key: r.Key,
+			Versions: []storage.LifecycleObjectVersion{
+				{
+					Key:             r.Key,
+					VersionID:       r.VersionID,
+					IsLatest:        r.IsLatest,
+					IsDeleteMarker:  r.IsDeleteMarker,
+					Size:            r.Size,
+					ETag:            r.ETag,
+					CreatedAt:       r.CreatedAt,
+					UpdatedAt:       r.UpdatedAt,
+					NoncurrentSince: r.NoncurrentSince,
+					Tags:            tags,
+				},
+			},
+		})
+	}
+
+	out := storage.ListLifecycleObjectPageOutput{
+		Keys:    groups,
+		HasMore: hasMore,
+	}
+	if hasMore {
+		out.NextAfterKey = rows[len(rows)-1].Key
+	}
+	return out, nil
 }
 
 func (fb *FiletreeBackend) bucketDir(bucketName string) string {
@@ -3358,14 +3497,18 @@ func selectUpload(ctx context.Context, bucketID int64, key, uploadID string) (st
 	return up, nil
 }
 
-func selectUploadPage(ctx context.Context, bucketID int64, prefix, keyMarker, uploadIDMarker string, limit int) ([]uploadRow, error) {
+func selectUploadPage(ctx context.Context, bucketID int64, prefix, keyMarker, uploadIDMarker string, limit int, includeExpired bool) ([]uploadRow, error) {
 	var args []any
 	var sb strings.Builder
 	sb.WriteString(`
 		SELECT ` + uploadSelectColumns + `
 		FROM multipart_uploads
-		WHERE bucket_id = ? AND expires_at > ?`)
-	args = append(args, bucketID, nowUTC(ctx))
+		WHERE bucket_id = ?`)
+	args = append(args, bucketID)
+	if !includeExpired {
+		sb.WriteString(" AND expires_at > ?")
+		args = append(args, nowUTC(ctx))
+	}
 
 	if prefix != "" {
 		sb.WriteString(" AND key >= ? COLLATE BINARY")

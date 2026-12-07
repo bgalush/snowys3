@@ -27,6 +27,7 @@ const (
 	subVersioning
 	subVersions
 	subTagging
+	subLifecycle
 	subPolicy
 	subCORS
 	subDelete
@@ -248,6 +249,7 @@ var allowedSubresourceParams = map[string]subresourceKind{
 	"versioning":        subVersioning,
 	"versions":          subVersions,
 	"tagging":           subTagging,
+	"lifecycle":         subLifecycle,
 	"policy":            subPolicy,
 	"cors":              subCORS,
 	"delete":            subDelete,

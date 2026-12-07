@@ -31,6 +31,7 @@ const (
 	DefaultScrubberBudget          = "100MiB/min"
 	DefaultBackupInterval          = "24h"
 	DefaultBackupRetention         = 7
+	DefaultLifecycleInterval       = "1h"
 )
 
 // ServeConfig holds the fully resolved and validated configuration for `snowy serve`.
@@ -60,6 +61,7 @@ type ServeConfig struct {
 	ScrubberBudget          ByteRate
 	BackupInterval          time.Duration
 	BackupRetention         int
+	LifecycleInterval       time.Duration
 	S3Domain                string
 	PublicURL               string
 	AllowedHosts            []string
@@ -98,6 +100,7 @@ type serveFlagValues struct {
 	scrubberBudget          string
 	backupInterval          string
 	backupRetention         int
+	lifecycleInterval       string
 	s3Domain                string
 	publicURL               string
 	allowedHosts            string
@@ -132,6 +135,7 @@ func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.scrubberBudget, "scrubber-budget", DefaultScrubberBudget, "Bit-rot scrubber I/O rate budget (SNOWY_SERVER_SCRUBBER_BUDGET)")
 	fs.StringVar(&f.backupInterval, "backup-interval", DefaultBackupInterval, "Online SQLite snapshot interval (SNOWY_SERVER_BACKUP_INTERVAL)")
 	fs.IntVar(&f.backupRetention, "backup-retention", DefaultBackupRetention, "Number of online SQLite backups to retain (SNOWY_SERVER_BACKUP_RETENTION)")
+	fs.StringVar(&f.lifecycleInterval, "lifecycle-interval", DefaultLifecycleInterval, "Bucket lifecycle evaluation interval, 0 to disable (SNOWY_SERVER_LIFECYCLE_INTERVAL)")
 	fs.StringVar(&f.s3Domain, "s3-domain", "", "Base domain for virtual-hosted-style S3 requests (SNOWY_SERVER_S3_DOMAIN)")
 	fs.StringVar(&f.publicURL, "public-url", "", "Explicit external base URL (SNOWY_SERVER_PUBLIC_URL)")
 	fs.StringVar(&f.allowedHosts, "allowed-hosts", "", "Comma-separated additional trusted Control-Plane hostnames (SNOWY_SERVER_ALLOWED_HOSTS)")
@@ -188,6 +192,7 @@ func ResolveServeConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (string,
 		scrubberBudget:          str("scrubber-budget"),
 		backupInterval:          str("backup-interval"),
 		backupRetention:         intVal("backup-retention"),
+		lifecycleInterval:       str("lifecycle-interval"),
 		s3Domain:                str("s3-domain"),
 		publicURL:               str("public-url"),
 		allowedHosts:            str("allowed-hosts"),
@@ -461,7 +466,9 @@ func (r *serveFlagResolver) resolveStorageAndMaintenanceFlags(flags *serveFlagVa
 	cfg.BackupRetention = r.intVal("backup-retention", "SNOWY_SERVER_BACKUP_RETENTION", flags.backupRetention, DefaultBackupRetention)
 	if r.err == nil && cfg.BackupRetention < 0 {
 		r.err = fmt.Errorf("backup-retention must be >= 0, got %d", cfg.BackupRetention)
+		return
 	}
+	cfg.LifecycleInterval = r.durationVal("lifecycle-interval", "SNOWY_SERVER_LIFECYCLE_INTERVAL", flags.lifecycleInterval, DefaultLifecycleInterval, false)
 }
 
 func (r *serveFlagResolver) resolveNetworkAndTLSFlags(flags *serveFlagValues) {

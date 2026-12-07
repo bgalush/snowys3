@@ -67,6 +67,7 @@ type Config struct {
 	ScrubberBudgetBytesPerSec float64
 	BackupInterval            time.Duration
 	BackupRetention           int
+	LifecycleInterval         time.Duration
 	Watch                     string
 	WatchDebounce             time.Duration
 	ShutdownTimeout           time.Duration
@@ -169,6 +170,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		ScrubberBudgetBytesPerSec: cfg.ScrubberBudgetBytesPerSec,
 		BackupInterval:            cfg.BackupInterval,
 		BackupRetention:           cfg.BackupRetention,
+		LifecycleInterval:         cfg.LifecycleInterval,
 		WatchSpec:                 watchSpec,
 		WatchDebounce:             cfg.WatchDebounce,
 		MetricsPublic:             cfg.MetricsPublic,

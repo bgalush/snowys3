@@ -740,7 +740,7 @@ func TestPolicyAnonymousBoundaryCORSAndUnrecognizedSubresources(t *testing.T) {
 		target string
 	}{
 		{http.MethodDelete, "/pub-bkt?encryption"},
-		{http.MethodDelete, "/pub-bkt?lifecycle"},
+		{http.MethodDelete, "/pub-bkt?replication"},
 		{http.MethodGet, "/pub-bkt?accelerate"},
 		{http.MethodGet, "/pub-bkt?requestPayment"},
 		{http.MethodGet, "/pub-bkt?publicAccessBlock"},

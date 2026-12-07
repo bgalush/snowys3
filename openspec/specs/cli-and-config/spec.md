@@ -78,11 +78,11 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** `snowy serve` seeds the initial admin using the trimmed secret file contents
 
 ### Requirement: Storage Capacity and Maintenance Server Knobs
-`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--memory-max-bytes` (`512MiB`), `--disk-max-bytes` (`0`), `--disk-min-free-bytes` (`1GiB`), `--default-bucket-max-bytes` (`0`), `--default-bucket-max-objects` (`0`), `--multipart-ttl` (`168h`), `--scrubber-interval` (`24h`), `--scrubber-budget` (`100MiB/min`), `--backup-interval` (`24h`), and `--backup-retention` (`7`).
+`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--memory-max-bytes` (`512MiB`), `--disk-max-bytes` (`0`), `--disk-min-free-bytes` (`1GiB`), `--default-bucket-max-bytes` (`0`), `--default-bucket-max-objects` (`0`), `--multipart-ttl` (`168h`), `--scrubber-interval` (`24h`), `--scrubber-budget` (`100MiB/min`), `--backup-interval` (`24h`), `--backup-retention` (`7`), and `--lifecycle-interval` (`1h`, `0` disables).
 
 #### Scenario: Storage floor and multipart TTL defaults apply when unconfigured
-- **WHEN** `snowy serve` starts without storage capacity or multipart TTL overrides
-- **THEN** the server enforces `512MiB` memory cap, `1GiB` free-space floor, `168h` multipart TTL, `24h` scrubber/backup intervals, and `7` backup retention
+- **WHEN** `snowy serve` starts without storage capacity or maintenance overrides
+- **THEN** the server enforces `512MiB` memory cap, `1GiB` free-space floor, `168h` multipart TTL, `24h` scrubber/backup intervals, `7` backup retention, and `1h` lifecycle interval
 
 ### Requirement: Server HTTP, Proxy, Metrics, and TLS Knobs
 `snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--s3-domain` (unset), `--public-url` (unset), `--allowed-hosts` (unset), `--trusted-proxies` (`127.0.0.1/8,::1/128`), `--metrics-public` (`false`), `--tls-cert` (unset), and `--tls-key` (unset).

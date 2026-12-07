@@ -6,4 +6,5 @@ var All = []any{
 	SweepStorageOrphans{},
 	ScrubStorageIntegrity{},
 	CreateSQLiteBackup{},
+	EvaluateBucketLifecycle{},
 }

@@ -70,3 +70,22 @@ The system SHALL write standalone online SQLite snapshots to `backups/snowy-{YYY
 #### Scenario: Restoring an older snapshot after SSD replacement cleans post-snapshot deletes
 - **WHEN** an operator replaces a failed `db/` drive and runs `snowy restore backups/snowy-20261205T140000Z.sqlite --data-dir /var/lib/snowy` after some CAS blobs were deleted post-snapshot
 - **THEN** `snowy restore` installs the snapshot, removes stale WAL files, prunes dangling CAS pointer rows for missing blobs, reconciles `filetree` buckets and version-aware counters, and leaves the data directory consistent for `snowy serve`
+
+### Requirement: Scheduled and On-Demand Bucket Lifecycle Execution
+A scheduled background job (`--lifecycle-interval`, default `1h`, `0` disables) and on-demand evaluator SHALL run enabled lifecycle rules across `cas`, `filetree`, and `memory` buckets in bounded batches, executing `Expiration` (`Days`, `Date`, `ExpiredObjectDeleteMarker`), `NoncurrentVersionExpiration` (`NoncurrentDays`, `NewerNoncurrentVersions`), and `AbortIncompleteMultipartUpload` across `Prefix`/tag/size filters, with side-effect-free dry-run support.
+
+#### Scenario: Expiration inserts delete marker on versioned bucket and permanently deletes on unversioned bucket
+- **WHEN** a lifecycle `Expiration` `Days` rule matches an aged current object in both an `Enabled` `cas` bucket and an unversioned `filetree` bucket
+- **THEN** the evaluator inserts a delete marker in the `Enabled` `cas` bucket (making the prior version noncurrent) and permanently removes the object from the unversioned `filetree` bucket
+
+#### Scenario: NoncurrentVersionExpiration honors NoncurrentDays and NewerNoncurrentVersions
+- **WHEN** a key has four noncurrent versions older than `NoncurrentDays` and the rule specifies `NewerNoncurrentVersions = 2`
+- **THEN** the evaluator permanently deletes only the two oldest noncurrent versions while retaining the two newest noncurrent versions
+
+#### Scenario: ExpiredObjectDeleteMarker cleans orphaned latest delete marker
+- **WHEN** a key's latest entry is a delete marker with zero remaining noncurrent versions and an enabled `ExpiredObjectDeleteMarker` rule matches its prefix
+- **THEN** the evaluator permanently removes the orphaned delete marker and decrements `object_count`
+
+#### Scenario: Dry-run lifecycle evaluation mutates no storage or metadata
+- **WHEN** an operator triggers lifecycle evaluation in dry-run mode on a bucket with expired objects and incomplete multipart uploads
+- **THEN** the evaluator returns exact candidate counts without deleting any objects, versions, delete markers, or multipart uploads

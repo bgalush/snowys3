@@ -53,6 +53,9 @@ const (
 	S3OpPutBucketCORS              = "PutBucketCors"
 	S3OpDeleteBucketCORS           = "DeleteBucketCors"
 	S3OpGetBucketOwnershipControls = "GetBucketOwnershipControls"
+	S3OpGetBucketLifecycle         = "GetBucketLifecycleConfiguration"
+	S3OpPutBucketLifecycle         = "PutBucketLifecycleConfiguration"
+	S3OpDeleteBucketLifecycle      = "DeleteBucketLifecycle"
 	S3OpGetBucketTagging           = "GetBucketTagging"
 	S3OpPutBucketTagging           = "PutBucketTagging"
 	S3OpDeleteBucketTagging        = "DeleteBucketTagging"
@@ -121,6 +124,12 @@ const (
 	AuthOutcomeOther           = "other"
 )
 
+// Bounded lifecycle execution outcome label values.
+const (
+	LifecycleOutcomeSuccess = "success"
+	LifecycleOutcomeError   = "error"
+)
+
 var httpDurationBuckets = []float64{
 	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
 }
@@ -151,6 +160,9 @@ var allowedS3Operations = map[string]struct{}{
 	S3OpPutBucketCORS:              {},
 	S3OpDeleteBucketCORS:           {},
 	S3OpGetBucketOwnershipControls: {},
+	S3OpGetBucketLifecycle:         {},
+	S3OpPutBucketLifecycle:         {},
+	S3OpDeleteBucketLifecycle:      {},
 	S3OpGetBucketTagging:           {},
 	S3OpPutBucketTagging:           {},
 	S3OpDeleteBucketTagging:        {},
@@ -266,6 +278,12 @@ type bucketStats struct {
 	objectCount  int64
 }
 
+type lifecycleBucketStats struct {
+	expiredObjects    uint64
+	expiredVersions   uint64
+	abortedMultiparts uint64
+}
+
 type histogramSeries struct {
 	buckets []uint64
 	count   uint64
@@ -281,6 +299,8 @@ type Registry struct {
 	s3Operations     map[s3OpKey]uint64
 	authOutcomes     map[authKey]uint64
 	buckets          map[string]bucketStats
+	lifecycleRuns    map[string]uint64
+	lifecycleBuckets map[string]lifecycleBucketStats
 	corruptedObjects int64
 	corruptedBlobs   int64
 	scrubberLastRun  *time.Time
@@ -289,11 +309,13 @@ type Registry struct {
 // NewRegistry creates an empty SnowyS3 Prometheus metrics registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		httpRequests:  make(map[httpReqKey]uint64),
-		httpDurations: make(map[httpDurKey]*histogramSeries),
-		s3Operations:  make(map[s3OpKey]uint64),
-		authOutcomes:  make(map[authKey]uint64),
-		buckets:       make(map[string]bucketStats),
+		httpRequests:     make(map[httpReqKey]uint64),
+		httpDurations:    make(map[httpDurKey]*histogramSeries),
+		s3Operations:     make(map[s3OpKey]uint64),
+		authOutcomes:     make(map[authKey]uint64),
+		buckets:          make(map[string]bucketStats),
+		lifecycleRuns:    make(map[string]uint64),
+		lifecycleBuckets: make(map[string]lifecycleBucketStats),
 	}
 }
 
@@ -435,7 +457,7 @@ func (r *Registry) SetBucketStats(bucket string, storageType storage.StorageType
 	r.mu.Unlock()
 }
 
-// PruneBucket deletes all bucket-labeled gauge series for a removed bucket.
+// PruneBucket deletes all bucket-labeled series (gauges and lifecycle counters) for a removed bucket.
 func (r *Registry) PruneBucket(bucketName string) {
 	if r == nil || bucketName == "" {
 		return
@@ -443,6 +465,42 @@ func (r *Registry) PruneBucket(bucketName string) {
 
 	r.mu.Lock()
 	delete(r.buckets, bucketName)
+	delete(r.lifecycleBuckets, bucketName)
+	r.mu.Unlock()
+}
+
+// RecordLifecycleRun increments snowy_lifecycle_runs_total using a bounded outcome label ("success" | "error").
+func (r *Registry) RecordLifecycleRun(outcome string) {
+	if r == nil {
+		return
+	}
+	norm := LifecycleOutcomeError
+	if strings.EqualFold(strings.TrimSpace(outcome), LifecycleOutcomeSuccess) {
+		norm = LifecycleOutcomeSuccess
+	}
+	r.mu.Lock()
+	r.lifecycleRuns[norm]++
+	r.mu.Unlock()
+}
+
+// RecordLifecycleBucketResult increments bounded bucket-labeled lifecycle expiration and abort counters.
+func (r *Registry) RecordLifecycleBucketResult(bucket string, expiredObjects, expiredVersions, abortedMultiparts int64) {
+	if r == nil || !naming.ValidBucketName(bucket) {
+		return
+	}
+	expObj := uint64(max(int64(0), expiredObjects))
+	expVer := uint64(max(int64(0), expiredVersions))
+	aborted := uint64(max(int64(0), abortedMultiparts))
+	if expObj == 0 && expVer == 0 && aborted == 0 {
+		return
+	}
+
+	r.mu.Lock()
+	cur := r.lifecycleBuckets[bucket]
+	cur.expiredObjects += expObj
+	cur.expiredVersions += expVer
+	cur.abortedMultiparts += aborted
+	r.lifecycleBuckets[bucket] = cur
 	r.mu.Unlock()
 }
 
@@ -467,6 +525,11 @@ func (r *Registry) SyncBuckets(buckets []storage.Bucket) {
 
 	r.mu.Lock()
 	r.buckets = next
+	for name := range r.lifecycleBuckets {
+		if _, ok := next[name]; !ok {
+			delete(r.lifecycleBuckets, name)
+		}
+	}
 	r.mu.Unlock()
 }
 
@@ -636,9 +699,21 @@ type registrySnapshot struct {
 	s3Operations     []s3OpSample
 	authOutcomes     []authSample
 	buckets          []bucketSample
+	lifecycleRuns    []lifecycleRunSample
+	lifecycleBuckets []lifecycleBucketSample
 	corruptedObjects int64
 	corruptedBlobs   int64
 	scrubberLastRun  *time.Time
+}
+
+type lifecycleRunSample struct {
+	outcome string
+	value   uint64
+}
+
+type lifecycleBucketSample struct {
+	bucket string
+	stats  lifecycleBucketStats
 }
 
 type httpReqSample struct {
@@ -678,6 +753,8 @@ func (r *Registry) snapshot() registrySnapshot {
 		s3Operations:     make([]s3OpSample, 0, len(r.s3Operations)),
 		authOutcomes:     make([]authSample, 0, len(r.authOutcomes)),
 		buckets:          make([]bucketSample, 0, len(r.buckets)),
+		lifecycleRuns:    make([]lifecycleRunSample, 0, len(r.lifecycleRuns)),
+		lifecycleBuckets: make([]lifecycleBucketSample, 0, len(r.lifecycleBuckets)),
 		corruptedObjects: r.corruptedObjects,
 		corruptedBlobs:   r.corruptedBlobs,
 	}
@@ -705,6 +782,12 @@ func (r *Registry) snapshot() registrySnapshot {
 	}
 	for name, st := range r.buckets {
 		snap.buckets = append(snap.buckets, bucketSample{name: name, stats: st})
+	}
+	for outcome, v := range r.lifecycleRuns {
+		snap.lifecycleRuns = append(snap.lifecycleRuns, lifecycleRunSample{outcome: outcome, value: v})
+	}
+	for name, st := range r.lifecycleBuckets {
+		snap.lifecycleBuckets = append(snap.lifecycleBuckets, lifecycleBucketSample{bucket: name, stats: st})
 	}
 
 	sortSnapshot(&snap)
@@ -740,6 +823,12 @@ func sortSnapshot(snap *registrySnapshot) {
 	slices.SortFunc(snap.buckets, func(a, b bucketSample) int {
 		return cmp.Compare(a.name, b.name)
 	})
+	slices.SortFunc(snap.lifecycleRuns, func(a, b lifecycleRunSample) int {
+		return cmp.Compare(a.outcome, b.outcome)
+	})
+	slices.SortFunc(snap.lifecycleBuckets, func(a, b lifecycleBucketSample) int {
+		return cmp.Compare(a.bucket, b.bucket)
+	})
 }
 
 // WritePrometheus writes all SnowyS3 and Go runtime metrics in Prometheus text format 0.0.4.
@@ -756,6 +845,7 @@ func (r *Registry) WritePrometheus(w io.Writer) error {
 	writeBucketMetrics(&buf, snap.buckets)
 	writeAuthMetrics(&buf, snap.authOutcomes)
 	writeIntegrityMetrics(&buf, snap.corruptedObjects, snap.corruptedBlobs, snap.scrubberLastRun)
+	writeLifecycleMetrics(&buf, snap.lifecycleRuns, snap.lifecycleBuckets)
 
 	_, err := w.Write(buf.Bytes())
 	return err
@@ -909,6 +999,34 @@ func writeIntegrityMetrics(buf *bytes.Buffer, corruptedObjects, corruptedBlobs i
 		unixSecs = scrubberLastRun.Unix()
 	}
 	fmt.Fprintf(buf, "snowy_scrubber_last_run_timestamp_seconds %d\n", unixSecs)
+}
+
+func writeLifecycleMetrics(buf *bytes.Buffer, runs []lifecycleRunSample, buckets []lifecycleBucketSample) {
+	writeMetricHeader(buf, "snowy_lifecycle_runs_total", "Total number of bucket lifecycle evaluation runs.", "counter")
+	for _, r := range runs {
+		fmt.Fprintf(buf, "snowy_lifecycle_runs_total{outcome=\"%s\"} %d\n", escapeLabelValue(r.outcome), r.value)
+	}
+
+	writeMetricHeader(buf, "snowy_lifecycle_expired_objects_total", "Total number of current objects and expired delete markers expired by lifecycle rules per bucket.", "counter")
+	for _, b := range buckets {
+		if b.stats.expiredObjects > 0 {
+			fmt.Fprintf(buf, "snowy_lifecycle_expired_objects_total{bucket=\"%s\"} %d\n", escapeLabelValue(b.bucket), b.stats.expiredObjects)
+		}
+	}
+
+	writeMetricHeader(buf, "snowy_lifecycle_expired_versions_total", "Total number of noncurrent object versions expired by lifecycle rules per bucket.", "counter")
+	for _, b := range buckets {
+		if b.stats.expiredVersions > 0 {
+			fmt.Fprintf(buf, "snowy_lifecycle_expired_versions_total{bucket=\"%s\"} %d\n", escapeLabelValue(b.bucket), b.stats.expiredVersions)
+		}
+	}
+
+	writeMetricHeader(buf, "snowy_lifecycle_aborted_multiparts_total", "Total number of incomplete multipart uploads aborted by lifecycle rules per bucket.", "counter")
+	for _, b := range buckets {
+		if b.stats.abortedMultiparts > 0 {
+			fmt.Fprintf(buf, "snowy_lifecycle_aborted_multiparts_total{bucket=\"%s\"} %d\n", escapeLabelValue(b.bucket), b.stats.abortedMultiparts)
+		}
+	}
 }
 
 func writeMetricHeader(buf *bytes.Buffer, name, help, metricType string) {

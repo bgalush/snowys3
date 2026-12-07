@@ -303,6 +303,7 @@ func TestServeAllFlagsActivated(t *testing.T) {
 		"--scrubber-budget=50MiB/min",
 		"--backup-interval=6h",
 		"--backup-retention=3",
+		"--lifecycle-interval=30m",
 		"--bootstrap-admin-username=admin",
 		"--bootstrap-admin-password=secret",
 		"--allow-member-bucket-create=false",
@@ -327,6 +328,7 @@ func TestServeAllFlagsActivated(t *testing.T) {
 		cfg.ScrubberBudget.Per != time.Minute ||
 		cfg.BackupInterval != 6*time.Hour ||
 		cfg.BackupRetention != 3 ||
+		cfg.LifecycleInterval != 30*time.Minute ||
 		cfg.BootstrapAdminUsername != "admin" ||
 		cfg.BootstrapAdminPassword != "secret" ||
 		cfg.AllowMemberBucketCreate ||
@@ -340,6 +342,7 @@ func TestServeAllFlagsActivated(t *testing.T) {
 		"--scrubber-budget=0",
 		"--backup-interval=0",
 		"--backup-retention=0",
+		"--lifecycle-interval=0",
 	}, map[string]string{})
 	if err != nil {
 		t.Fatalf("ResolveServeConfigFromFlags(zero maintenance): %v", err)
@@ -347,7 +350,7 @@ func TestServeAllFlagsActivated(t *testing.T) {
 	if len(cfgZero.UnimplementedOverrides) != 0 {
 		t.Fatalf("zero maintenance flags unexpectedly flagged unimplemented: %v", cfgZero.UnimplementedOverrides)
 	}
-	if cfgZero.ScrubberInterval != 0 || cfgZero.ScrubberBudget.Bytes != 0 || cfgZero.BackupInterval != 0 || cfgZero.BackupRetention != 0 {
+	if cfgZero.ScrubberInterval != 0 || cfgZero.ScrubberBudget.Bytes != 0 || cfgZero.BackupInterval != 0 || cfgZero.BackupRetention != 0 || cfgZero.LifecycleInterval != 0 {
 		t.Fatalf("unexpected zero maintenance config: %+v", cfgZero)
 	}
 }

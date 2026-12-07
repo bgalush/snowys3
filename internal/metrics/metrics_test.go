@@ -639,3 +639,47 @@ func parseLabelPairs(block string, out map[string]string) bool {
 func histogramSeriesKey(base string, labels map[string]string) string {
 	return fmt.Sprintf("%s|method=%s|plane=%s", base, labels["method"], labels["plane"])
 }
+
+func TestLifecycleMetricsRecordingAndBucketPruning(t *testing.T) {
+	reg := metrics.NewRegistry()
+	reg.RecordLifecycleRun(metrics.LifecycleOutcomeSuccess)
+	reg.RecordLifecycleRun(metrics.LifecycleOutcomeError)
+	reg.RecordLifecycleBucketResult("keep-bkt", 3, 2, 1)
+	reg.RecordLifecycleBucketResult("drop-bkt", 5, 4, 2)
+	// Invalid bucket name is rejected.
+	reg.RecordLifecycleBucketResult("Bad_Bucket", 9, 9, 9)
+
+	var buf bytes.Buffer
+	if err := reg.WritePrometheus(&buf); err != nil {
+		t.Fatalf("WritePrometheus: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		`snowy_lifecycle_runs_total{outcome="success"} 1`,
+		`snowy_lifecycle_runs_total{outcome="error"} 1`,
+		`snowy_lifecycle_expired_objects_total{bucket="keep-bkt"} 3`,
+		`snowy_lifecycle_expired_versions_total{bucket="keep-bkt"} 2`,
+		`snowy_lifecycle_aborted_multiparts_total{bucket="keep-bkt"} 1`,
+		`snowy_lifecycle_expired_objects_total{bucket="drop-bkt"} 5`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing lifecycle metric %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, `Bad_Bucket`) {
+		t.Fatalf("invalid bucket name leaked into Prometheus output:\n%s", out)
+	}
+
+	reg.PruneBucket("drop-bkt")
+	buf.Reset()
+	if err := reg.WritePrometheus(&buf); err != nil {
+		t.Fatalf("WritePrometheus after PruneBucket: %v", err)
+	}
+	pruned := buf.String()
+	if strings.Contains(pruned, `drop-bkt`) {
+		t.Fatalf("pruned bucket drop-bkt still present in lifecycle metrics:\n%s", pruned)
+	}
+	if !strings.Contains(pruned, `snowy_lifecycle_expired_objects_total{bucket="keep-bkt"} 3`) {
+		t.Fatalf("keep-bkt lifecycle metrics missing after pruning drop-bkt:\n%s", pruned)
+	}
+}

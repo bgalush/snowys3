@@ -642,6 +642,15 @@ func (b *Backend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput
 			out, refs, err := deleteObjectByVersionTx(txCtx, bucket.ID, in.Key, in.VersionID, now)
 			return deleteResult{out: out, oldBlobs: refs}, err
 		}
+		if in.IfCurrentMatch != nil {
+			current, err := selectLatestObjectOptional(txCtx, bucket.ID, in.Key)
+			if err != nil {
+				return deleteResult{}, err
+			}
+			if current == nil || current.IsDeleteMarker || !in.IfCurrentMatch.Matches(current.VersionID, current.CreatedAt, current.UpdatedAt, current.ETag) {
+				return deleteResult{}, nil
+			}
+		}
 
 		switch bucket.VersioningStatus {
 		case storage.VersioningEnabled:
@@ -2283,7 +2292,7 @@ func (b *Backend) ListMultipartUploads(ctx context.Context, in storage.ListMulti
 	}
 
 	if in.Delimiter == "" {
-		rows, err := selectMultipartUploadListBatch(ctx, bucket.ID, in.Prefix, in.KeyMarker, in.UploadIDMarker, maxUploads+1)
+		rows, err := selectMultipartUploadListBatch(ctx, bucket.ID, in.Prefix, in.KeyMarker, in.UploadIDMarker, maxUploads+1, in.IncludeExpired)
 		if err != nil {
 			return storage.ListMultipartUploadsOutput{}, err
 		}
@@ -2319,7 +2328,7 @@ func (b *Backend) ListMultipartUploads(ctx context.Context, in storage.ListMulti
 	)
 
 	for {
-		rows, err := selectMultipartUploadListBatch(ctx, bucket.ID, in.Prefix, keyMarker, uploadIDMarker, batchLimit)
+		rows, err := selectMultipartUploadListBatch(ctx, bucket.ID, in.Prefix, keyMarker, uploadIDMarker, batchLimit, in.IncludeExpired)
 		if err != nil {
 			return storage.ListMultipartUploadsOutput{}, err
 		}
@@ -2580,6 +2589,166 @@ func (b *Backend) DeleteBucketTagging(ctx context.Context, bucket string) error 
 		_, err = db.Exec(txCtx, "UPDATE buckets SET tags_json = '{}', updated_at = ? WHERE id = ?", date.Now(txCtx).UTC(), bkt.ID)
 		return err
 	})
+}
+
+// GetBucketLifecycle returns the stored lifecycle JSON for a `cas` bucket,
+// or ErrNoSuchLifecycleConfiguration if unset.
+func (b *Backend) GetBucketLifecycle(ctx context.Context, bucket string) (string, error) {
+	row, err := selectCASBucketRowByName(ctx, bucket)
+	if err != nil {
+		return "", err
+	}
+	if row.LifecycleJSON == nil || strings.TrimSpace(*row.LifecycleJSON) == "" {
+		return "", storage.ErrNoSuchLifecycleConfiguration
+	}
+	return *row.LifecycleJSON, nil
+}
+
+// PutBucketLifecycle persists a validated lifecycle JSON configuration on a `cas` bucket.
+func (b *Backend) PutBucketLifecycle(ctx context.Context, bucket string, lifecycleJSON string) error {
+	if err := storage.ValidateLifecycleJSON(lifecycleJSON); err != nil {
+		return err
+	}
+	return b.gate.Write(ctx, func(txCtx context.Context) error {
+		bkt, err := selectCASBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET lifecycle_json = ?, updated_at = ? WHERE id = ?", lifecycleJSON, date.Now(txCtx).UTC(), bkt.ID)
+		return err
+	})
+}
+
+// DeleteBucketLifecycle clears the lifecycle configuration on a `cas` bucket.
+// It is idempotent if no lifecycle configuration is set.
+func (b *Backend) DeleteBucketLifecycle(ctx context.Context, bucket string) error {
+	return b.gate.Write(ctx, func(txCtx context.Context) error {
+		bkt, err := selectCASBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET lifecycle_json = NULL, updated_at = ? WHERE id = ?", date.Now(txCtx).UTC(), bkt.ID)
+		return err
+	})
+}
+
+// ListLifecycleObjectPage returns a bounded page of distinct object keys strictly
+// greater than in.AfterKey (COLLATE BINARY) with all of their versions ordered newest-first,
+// without acquiring the SQLite WriterGate.
+func (b *Backend) ListLifecycleObjectPage(ctx context.Context, in storage.ListLifecycleObjectPageInput) (storage.ListLifecycleObjectPageOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return storage.ListLifecycleObjectPageOutput{}, err
+	}
+	bucket, err := selectCASBucketByName(ctx, in.Bucket)
+	if err != nil {
+		return storage.ListLifecycleObjectPageOutput{}, err
+	}
+
+	limit := storage.NormalizeLifecyclePageLimit(in.Limit)
+
+	var (
+		keyQuery string
+		keyArgs  []any
+	)
+	if in.AfterKey == "" {
+		keyQuery = `
+			SELECT DISTINCT key
+			FROM objects
+			WHERE bucket_id = ?
+			ORDER BY key COLLATE BINARY ASC
+			LIMIT ?
+		`
+		keyArgs = []any{bucket.ID, limit + 1}
+	} else {
+		keyQuery = `
+			SELECT DISTINCT key
+			FROM objects
+			WHERE bucket_id = ? AND key > ? COLLATE BINARY
+			ORDER BY key COLLATE BINARY ASC
+			LIMIT ?
+		`
+		keyArgs = []any{bucket.ID, in.AfterKey, limit + 1}
+	}
+
+	keys, err := db.Select[string](ctx, keyQuery, keyArgs...)
+	if err != nil {
+		return storage.ListLifecycleObjectPageOutput{}, err
+	}
+	if len(keys) == 0 {
+		return storage.ListLifecycleObjectPageOutput{}, nil
+	}
+
+	hasMore := len(keys) > limit
+	if hasMore {
+		keys = keys[:limit]
+	}
+	firstKey := keys[0]
+	lastKey := keys[len(keys)-1]
+
+	type lifecycleRow struct {
+		Key             string     `db:"key"`
+		VersionID       string     `db:"version_id"`
+		IsLatest        bool       `db:"is_latest"`
+		IsDeleteMarker  bool       `db:"is_delete_marker"`
+		NoncurrentSince *time.Time `db:"noncurrent_since"`
+		Size            int64      `db:"size"`
+		ETag            string     `db:"etag"`
+		TagsJSON        string     `db:"tags_json"`
+		CreatedAt       time.Time  `db:"created_at"`
+		UpdatedAt       time.Time  `db:"updated_at"`
+	}
+
+	rows, err := db.Select[lifecycleRow](ctx, `
+		SELECT key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, tags_json, created_at, updated_at
+		FROM objects
+		WHERE bucket_id = ? AND key >= ? COLLATE BINARY AND key <= ? COLLATE BINARY
+		ORDER BY key COLLATE BINARY ASC, created_at DESC, id DESC
+	`, bucket.ID, firstKey, lastKey)
+	if err != nil {
+		return storage.ListLifecycleObjectPageOutput{}, err
+	}
+
+	groups := make([]storage.LifecycleKeyGroup, 0, len(keys))
+	for _, r := range rows {
+		tags, err := storage.DecodeTagsJSON(r.TagsJSON)
+		if err != nil {
+			return storage.ListLifecycleObjectPageOutput{}, err
+		}
+		ver := storage.LifecycleObjectVersion{
+			Key:             r.Key,
+			VersionID:       r.VersionID,
+			IsLatest:        r.IsLatest,
+			IsDeleteMarker:  r.IsDeleteMarker,
+			Size:            r.Size,
+			ETag:            r.ETag,
+			CreatedAt:       r.CreatedAt,
+			UpdatedAt:       r.UpdatedAt,
+			NoncurrentSince: r.NoncurrentSince,
+			Tags:            tags,
+		}
+		if len(groups) == 0 || groups[len(groups)-1].Key != r.Key {
+			groups = append(groups, storage.LifecycleKeyGroup{
+				Key:      r.Key,
+				Versions: []storage.LifecycleObjectVersion{ver},
+			})
+			continue
+		}
+		g := &groups[len(groups)-1]
+		if ver.IsLatest && len(g.Versions) > 0 && !g.Versions[0].IsLatest {
+			g.Versions = append([]storage.LifecycleObjectVersion{ver}, g.Versions...)
+		} else {
+			g.Versions = append(g.Versions, ver)
+		}
+	}
+
+	out := storage.ListLifecycleObjectPageOutput{
+		Keys:    groups,
+		HasMore: hasMore,
+	}
+	if hasMore {
+		out.NextAfterKey = lastKey
+	}
+	return out, nil
 }
 
 // --- Staging, Disk Promotion, and Eager Unlink Helpers ---
@@ -3861,9 +4030,13 @@ func selectObjectVersionBatch(ctx context.Context, bucketID int64, prefix string
 
 const multipartUploadSelectColumns = `id, upload_id, bucket_id, key, content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http, user_metadata, tags_json, staged_bytes, expires_at, created_at, updated_at`
 
-func selectMultipartUploadListBatch(ctx context.Context, bucketID int64, prefix, keyMarker, uploadIDMarker string, limit int) ([]multipartUploadRow, error) {
-	where := "bucket_id = ? AND expires_at > ?"
-	args := []any{bucketID, date.Now(ctx).UTC()}
+func selectMultipartUploadListBatch(ctx context.Context, bucketID int64, prefix, keyMarker, uploadIDMarker string, limit int, includeExpired bool) ([]multipartUploadRow, error) {
+	where := "bucket_id = ?"
+	args := []any{bucketID}
+	if !includeExpired {
+		where += " AND expires_at > ?"
+		args = append(args, date.Now(ctx).UTC())
+	}
 
 	if keyMarker != "" && uploadIDMarker != "" {
 		where += " AND ((key > ? COLLATE BINARY) OR (key = ? COLLATE BINARY AND upload_id > ? COLLATE BINARY))"

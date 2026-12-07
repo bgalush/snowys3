@@ -91,6 +91,9 @@ func buildRouteTable() map[routeKey]routeEntry {
 		{targetBucket, http.MethodGet, subTagging}:              {metrics.S3OpGetBucketTagging, (*requestContext).handleGetBucketTagging},
 		{targetBucket, http.MethodPut, subTagging}:              {metrics.S3OpPutBucketTagging, (*requestContext).handlePutBucketTagging},
 		{targetBucket, http.MethodDelete, subTagging}:           {metrics.S3OpDeleteBucketTagging, (*requestContext).handleDeleteBucketTagging},
+		{targetBucket, http.MethodGet, subLifecycle}:            {metrics.S3OpGetBucketLifecycle, (*requestContext).handleGetBucketLifecycle},
+		{targetBucket, http.MethodPut, subLifecycle}:            {metrics.S3OpPutBucketLifecycle, (*requestContext).handlePutBucketLifecycle},
+		{targetBucket, http.MethodDelete, subLifecycle}:         {metrics.S3OpDeleteBucketLifecycle, (*requestContext).handleDeleteBucketLifecycle},
 		{targetBucket, http.MethodGet, subPolicy}:               {metrics.S3OpGetBucketPolicy, (*requestContext).handleGetBucketPolicy},
 		{targetBucket, http.MethodPut, subPolicy}:               {metrics.S3OpPutBucketPolicy, (*requestContext).handlePutBucketPolicy},
 		{targetBucket, http.MethodDelete, subPolicy}:            {metrics.S3OpDeleteBucketPolicy, (*requestContext).handleDeleteBucketPolicy},
@@ -221,7 +224,7 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 		return sub == subNone
 	case targetBucket:
 		switch sub {
-		case subNone, subListType, subUploads, subLocation, subVersioning, subVersions, subTagging,
+		case subNone, subListType, subUploads, subLocation, subVersioning, subVersions, subTagging, subLifecycle,
 			subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
 			return true
 		case subUploadID, subPartNumberUploadID, subRenameObject:
@@ -233,7 +236,7 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 		switch sub {
 		case subNone, subUploads, subTagging, subACL, subUploadID, subPartNumberUploadID, subRenameObject:
 			return true
-		case subListType, subLocation, subVersioning, subVersions, subPolicy, subCORS, subDelete, subOwnershipControls:
+		case subListType, subLocation, subVersioning, subVersions, subLifecycle, subPolicy, subCORS, subDelete, subOwnershipControls:
 			return false
 		default:
 			return false
@@ -262,7 +265,7 @@ func validateVersionIDParam(target requestTarget, method string) error {
 		return nil
 	case subTagging, subACL:
 		return nil
-	case subListType, subUploads, subLocation, subVersioning, subVersions,
+	case subListType, subUploads, subLocation, subVersioning, subVersions, subLifecycle,
 		subPolicy, subCORS, subDelete, subOwnershipControls,
 		subUploadID, subPartNumberUploadID, subRenameObject:
 		return invalidArgError("versionId query parameter is not valid for this subresource.")

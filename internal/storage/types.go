@@ -1,11 +1,13 @@
 package storage
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type StorageType string
@@ -372,10 +374,38 @@ type HeadObjectInput struct {
 	Preconditions Preconditions
 }
 
-type DeleteObjectInput struct {
-	Bucket    string
-	Key       string
+// CurrentObjectMatch specifies an optional atomic precondition on unversioned
+// DeleteObject calls so background sweeps (such as bucket lifecycle expiration)
+// do not delete or mask an object version that was overwritten after scanning.
+type CurrentObjectMatch struct {
 	VersionID string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	ETag      string
+}
+
+// Matches reports whether a live current object version still matches this precondition.
+func (m *CurrentObjectMatch) Matches(versionID string, createdAt, updatedAt time.Time, etag string) bool {
+	if m == nil {
+		return true
+	}
+	if m.VersionID != versionID || m.ETag != etag {
+		return false
+	}
+	if !m.CreatedAt.IsZero() && !createdAt.Equal(m.CreatedAt) {
+		return false
+	}
+	if !m.UpdatedAt.IsZero() && !updatedAt.Equal(m.UpdatedAt) {
+		return false
+	}
+	return true
+}
+
+type DeleteObjectInput struct {
+	Bucket         string
+	Key            string
+	VersionID      string
+	IfCurrentMatch *CurrentObjectMatch
 }
 
 type DeleteObjectOutput struct {
@@ -586,6 +616,9 @@ type ListMultipartUploadsInput struct {
 	KeyMarker      string
 	UploadIDMarker string
 	MaxUploads     *int
+	// IncludeExpired returns un-aborted uploads even after ExpiresAt has elapsed
+	// (used by internal lifecycle evaluation; S3 ListMultipartUploads leaves it false).
+	IncludeExpired bool
 }
 
 type ListMultipartUploadsOutput struct {
@@ -643,4 +676,77 @@ type DeleteObjectTaggingInput struct {
 type ObjectTaggingOutput struct {
 	VersionID string
 	Tags      map[string]string
+}
+
+// DefaultLifecyclePageSize is the fallback key-group page size for ListLifecycleObjectPage
+// when Limit <= 0.
+const DefaultLifecyclePageSize = 256
+
+// MaxLifecyclePageSize caps the maximum distinct keys returned in a single
+// ListLifecycleObjectPage call.
+const MaxLifecyclePageSize = 1000
+
+// LifecycleObjectVersion represents a single object version or delete marker
+// exposed to the bucket lifecycle evaluator.
+type LifecycleObjectVersion struct {
+	Key             string
+	VersionID       string
+	IsLatest        bool
+	IsDeleteMarker  bool
+	Size            int64
+	ETag            string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	NoncurrentSince *time.Time
+	Tags            map[string]string
+}
+
+// LifecycleKeyGroup groups all versions and delete markers for a single object key
+// ordered newest-first (index 0 is always IsLatest=true).
+type LifecycleKeyGroup struct {
+	Key      string
+	Versions []LifecycleObjectVersion
+}
+
+// ListLifecycleObjectPageInput requests a bounded page of distinct keys strictly
+// greater than AfterKey (in UTF-8 binary order) along with their version histories.
+type ListLifecycleObjectPageInput struct {
+	Bucket   string
+	AfterKey string
+	Limit    int
+}
+
+// ListLifecycleObjectPageOutput contains up to Limit distinct object keys with all
+// of their versions ordered newest-first and a cursor for subsequent pages.
+type ListLifecycleObjectPageOutput struct {
+	Keys         []LifecycleKeyGroup
+	NextAfterKey string
+	HasMore      bool
+}
+
+// ValidateLifecycleJSON checks that raw is non-empty valid UTF-8 JSON before storing
+// it in buckets.lifecycle_json. Full S3 lifecycle schema validation is performed by
+// internal/lifecycle prior to persistence.
+func ValidateLifecycleJSON(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return fmt.Errorf("%w: lifecycle configuration JSON must not be empty", ErrInvalidArgument)
+	}
+	if !utf8.ValidString(raw) {
+		return fmt.Errorf("%w: lifecycle configuration JSON must be valid UTF-8", ErrInvalidArgument)
+	}
+	if !json.Valid([]byte(raw)) {
+		return fmt.Errorf("%w: lifecycle configuration must be valid JSON", ErrInvalidArgument)
+	}
+	return nil
+}
+
+// NormalizeLifecyclePageLimit resolves a bounded page limit for ListLifecycleObjectPage.
+func NormalizeLifecyclePageLimit(limit int) int {
+	if limit <= 0 {
+		return DefaultLifecyclePageSize
+	}
+	if limit > MaxLifecyclePageSize {
+		return MaxLifecyclePageSize
+	}
+	return limit
 }
