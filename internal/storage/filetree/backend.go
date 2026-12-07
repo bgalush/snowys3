@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path"
@@ -250,6 +251,7 @@ func (fb *FiletreeBackend) GetBucket(ctx context.Context, name string) (storage.
 func (fb *FiletreeBackend) ListBuckets(ctx context.Context) ([]storage.Bucket, error) {
 	rows, err := db.Select[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
+		       versioning_status, tags_json, lifecycle_json,
 		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
@@ -382,6 +384,20 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 	if err != nil {
 		return storage.Object{}, err
 	}
+	if err := storage.ValidateObjectTags(in.Tags); err != nil {
+		return storage.Object{}, err
+	}
+	tagsJSON, err := storage.EncodeTagsJSON(in.Tags)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	hdrs := objectHTTPHeaders{
+		cacheControl:       in.CacheControl,
+		contentDisposition: in.ContentDisposition,
+		contentEncoding:    in.ContentEncoding,
+		contentLanguage:    in.ContentLanguage,
+		expires:            in.Expires,
+	}
 
 	b, err := fb.getBucket(ctx, in.Bucket)
 	if err != nil {
@@ -448,12 +464,20 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 		return storage.Object{}, fmt.Errorf("%w: content length mismatch (got %d, want %d)", storage.ErrInvalidArgument, writtenSize, contentLength)
 	}
 
-	obj, err := fb.commitPutStagedObject(ctx, root, b.ID, key, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, in.Preconditions, res)
+	obj, err := fb.commitPutStagedObject(ctx, root, b.ID, key, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, tagsJSON, hdrs, in.Preconditions, res)
 	if err != nil {
 		return storage.Object{}, err
 	}
 	obj.Checksum = checksumVals
 	return obj, nil
+}
+
+type objectHTTPHeaders struct {
+	cacheControl       string
+	contentDisposition string
+	contentEncoding    string
+	contentLanguage    string
+	expires            string
 }
 
 func (fb *FiletreeBackend) commitPutStagedObject(
@@ -462,7 +486,8 @@ func (fb *FiletreeBackend) commitPutStagedObject(
 	bucketID int64,
 	key, tmpRel string,
 	writtenSize int64,
-	etag, sha256Hex, contentType, metaJSON string,
+	etag, sha256Hex, contentType, metaJSON, tagsJSON string,
+	hdrs objectHTTPHeaders,
 	cond storage.Preconditions,
 	res *quota.Reservation,
 ) (storage.Object, error) {
@@ -483,7 +508,7 @@ func (fb *FiletreeBackend) commitPutStagedObject(
 		return storage.Object{}, err
 	}
 
-	return fb.commitStagedObjectWithRoot(ctx, root, bucketID, key, tmpRel, writtenSize, etag, sha256Hex, contentType, metaJSON, res)
+	return fb.commitStagedObjectWithRoot(ctx, root, bucketID, key, tmpRel, writtenSize, etag, sha256Hex, contentType, metaJSON, tagsJSON, hdrs, res)
 }
 
 func (fb *FiletreeBackend) commitStagedObjectWithRoot(
@@ -492,7 +517,8 @@ func (fb *FiletreeBackend) commitStagedObjectWithRoot(
 	bucketID int64,
 	key, tmpRel string,
 	writtenSize int64,
-	etag, sha256Hex, contentType, metaJSON string,
+	etag, sha256Hex, contentType, metaJSON, tagsJSON string,
+	hdrs objectHTTPHeaders,
 	res *quota.Reservation,
 ) (storage.Object, error) {
 	var backupRel string
@@ -572,9 +598,13 @@ func (fb *FiletreeBackend) commitStagedObjectWithRoot(
 			if _, err := db.Exec(txCtx, `
 				UPDATE objects
 				SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
+				    tags_json = ?, cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
 				    file_mtime_ns = ?, corrupted_at = NULL, last_verified_at = ?, updated_at = ?
 				WHERE id = ?`,
-				writtenSize, etag, sha256Hex, contentType, metaJSON, mtimeNs, now, now, existing.ID,
+				writtenSize, etag, sha256Hex, contentType, metaJSON,
+				tagsJSON, optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
+				optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+				mtimeNs, now, now, existing.ID,
 			); err != nil {
 				return err
 			}
@@ -586,11 +616,15 @@ func (fb *FiletreeBackend) commitStagedObjectWithRoot(
 			if _, err := db.SelectOne[int64](txCtx, `
 				INSERT INTO objects (
 					bucket_id, key, version_id, is_latest, size, etag, sha256,
-					content_type, user_metadata, file_mtime_ns, corrupted_at,
-					last_verified_at, created_at, updated_at
-				) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+					content_type, user_metadata, tags_json,
+					cache_control, content_disposition, content_encoding, content_language, expires_at_http,
+					file_mtime_ns, corrupted_at, last_verified_at, created_at, updated_at
+				) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
 				RETURNING id`,
-				bucketID, key, writtenSize, etag, sha256Hex, contentType, metaJSON, mtimeNs, now, now, now,
+				bucketID, key, writtenSize, etag, sha256Hex, contentType, metaJSON, tagsJSON,
+				optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
+				optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+				mtimeNs, now, now, now,
 			); err != nil {
 				return err
 			}
@@ -940,6 +974,20 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
 		return storage.Object{}, fmt.Errorf("%w: copy source versionId is not supported", storage.ErrInvalidArgument)
 	}
+	replaceTags, err := storage.ParseTaggingDirective(in.TaggingDirective)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	var replaceTagsJSON string
+	if replaceTags {
+		if err := storage.ValidateObjectTags(in.Tags); err != nil {
+			return storage.Object{}, err
+		}
+		replaceTagsJSON, err = storage.EncodeTagsJSON(in.Tags)
+		if err != nil {
+			return storage.Object{}, err
+		}
+	}
 	srcKey, err := SafePath(in.SourceKey)
 	if err != nil {
 		return storage.Object{}, err
@@ -990,16 +1038,37 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 
 	contentType := srcObj.ContentType
 	userMeta := srcObj.UserMetadata
+	hdrs := objectHTTPHeaders{
+		cacheControl:       srcObj.CacheControl,
+		contentDisposition: srcObj.ContentDisposition,
+		contentEncoding:    srcObj.ContentEncoding,
+		contentLanguage:    srcObj.ContentLanguage,
+		expires:            srcObj.Expires,
+	}
 	if in.ReplaceMetadata {
 		contentType = storage.NormalizeContentType(in.ContentType)
 		userMeta, err = storage.NormalizeAndValidateUserMetadata(in.UserMetadata)
 		if err != nil {
 			return storage.Object{}, err
 		}
+		hdrs = objectHTTPHeaders{
+			cacheControl:       in.CacheControl,
+			contentDisposition: in.ContentDisposition,
+			contentEncoding:    in.ContentEncoding,
+			contentLanguage:    in.ContentLanguage,
+			expires:            in.Expires,
+		}
 	}
 	metaJSON, err := encodeUserMetadata(userMeta)
 	if err != nil {
 		return storage.Object{}, err
+	}
+	tagsJSON := replaceTagsJSON
+	if !replaceTags {
+		tagsJSON, err = selectObjectTagsJSONByID(ctx, srcObj.ID)
+		if err != nil {
+			return storage.Object{}, err
+		}
 	}
 
 	srcRoot, err := fb.openBucketRoot(srcBucket.Name)
@@ -1019,15 +1088,21 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 		if info.IsDir() {
 			return storage.Object{}, storage.ErrConflict
 		}
-		if !in.ReplaceMetadata {
+		if !in.ReplaceMetadata && !replaceTags {
 			return srcObj, nil
 		}
 		return sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (storage.Object, error) {
 			now := nowUTC(txCtx)
 			if _, err := db.Exec(txCtx, `
-				UPDATE objects SET content_type = ?, user_metadata = ?, updated_at = ?
+				UPDATE objects
+				SET content_type = ?, user_metadata = ?, tags_json = ?,
+				    cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
+				    updated_at = ?
 				WHERE id = ?`,
-				contentType, metaJSON, now, srcObj.ID,
+				contentType, metaJSON, tagsJSON,
+				optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
+				optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+				now, srcObj.ID,
 			); err != nil {
 				return storage.Object{}, err
 			}
@@ -1091,7 +1166,7 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 		return storage.Object{}, storage.ErrCorruptedObject
 	}
 
-	return fb.commitStagedObjectWithRoot(ctx, dstRoot, dstBucket.ID, dstKey, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, res)
+	return fb.commitStagedObjectWithRoot(ctx, dstRoot, dstBucket.ID, dstKey, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, tagsJSON, hdrs, res)
 }
 
 func (fb *FiletreeBackend) RenameObject(ctx context.Context, in storage.RenameObjectInput) (storage.Object, error) {
@@ -1325,6 +1400,13 @@ func (fb *FiletreeBackend) CreateMultipartUpload(ctx context.Context, in storage
 	if err != nil {
 		return storage.MultipartUpload{}, err
 	}
+	if err := storage.ValidateObjectTags(in.Tags); err != nil {
+		return storage.MultipartUpload{}, err
+	}
+	tagsJSON, err := storage.EncodeTagsJSON(in.Tags)
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
 
 	b, err := fb.getBucket(ctx, in.Bucket)
 	if err != nil {
@@ -1345,32 +1427,46 @@ func (fb *FiletreeBackend) CreateMultipartUpload(ctx context.Context, in storage
 	}
 
 	uploadID := uuid.NewString()
+	outTags := map[string]string{}
+	if len(in.Tags) > 0 {
+		outTags = maps.Clone(in.Tags)
+	}
 	return sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (storage.MultipartUpload, error) {
 		now := nowUTC(txCtx)
 		expiresAt := now.Add(fb.multipartTTL)
 		id, err := db.SelectOne[int64](txCtx, `
 			INSERT INTO multipart_uploads (
-				upload_id, bucket_id, key, content_type, user_metadata,
+				upload_id, bucket_id, key, content_type, user_metadata, tags_json,
+				cache_control, content_disposition, content_encoding, content_language, expires_at_http,
 				staged_bytes, expires_at, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
 			RETURNING id`,
-			uploadID, b.ID, key, contentType, metaJSON, expiresAt, now, now,
+			uploadID, b.ID, key, contentType, metaJSON, tagsJSON,
+			optionalStringPtr(in.CacheControl), optionalStringPtr(in.ContentDisposition),
+			optionalStringPtr(in.ContentEncoding), optionalStringPtr(in.ContentLanguage), optionalStringPtr(in.Expires),
+			expiresAt, now, now,
 		)
 		if err != nil {
 			return storage.MultipartUpload{}, err
 		}
 		return storage.MultipartUpload{
-			ID:           id,
-			UploadID:     uploadID,
-			BucketID:     b.ID,
-			Bucket:       b.Name,
-			Key:          key,
-			ContentType:  contentType,
-			UserMetadata: userMeta,
-			StagedBytes:  0,
-			ExpiresAt:    expiresAt,
-			CreatedAt:    now,
-			UpdatedAt:    now,
+			ID:                 id,
+			UploadID:           uploadID,
+			BucketID:           b.ID,
+			Bucket:             b.Name,
+			Key:                key,
+			ContentType:        contentType,
+			CacheControl:       in.CacheControl,
+			ContentDisposition: in.ContentDisposition,
+			ContentEncoding:    in.ContentEncoding,
+			ContentLanguage:    in.ContentLanguage,
+			Expires:            in.Expires,
+			UserMetadata:       userMeta,
+			Tags:               outTags,
+			StagedBytes:        0,
+			ExpiresAt:          expiresAt,
+			CreatedAt:          now,
+			UpdatedAt:          now,
 		}, nil
 	})
 }
@@ -1917,12 +2013,24 @@ func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in stora
 		fb.rollbackMovedObject(ctx, root, b.ID, key, backupRel)
 		return storage.Object{}, err
 	}
+	tagsJSON, err := storage.EncodeTagsJSON(upload.Tags)
+	if err != nil {
+		fb.rollbackMovedObject(ctx, root, b.ID, key, backupRel)
+		return storage.Object{}, err
+	}
+	hdrs := objectHTTPHeaders{
+		cacheControl:       upload.CacheControl,
+		contentDisposition: upload.ContentDisposition,
+		contentEncoding:    upload.ContentEncoding,
+		contentLanguage:    upload.ContentLanguage,
+		expires:            upload.Expires,
+	}
 
 	var committed storage.Object
 	err = fb.quota.WriteGateCommitWithInFlight(ctx, fb.gate, res, b.ID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
 		var txErr error
 		committed, txErr = commitFiletreeCompleteMultipartTx(
-			txCtx, b.ID, key, in.UploadID, upload.ContentType, metaJSON, totalSize, finalETag, sha256Hex, mtimeNs, otherInFlightBucketBytes,
+			txCtx, b.ID, key, in.UploadID, upload.ContentType, metaJSON, tagsJSON, hdrs, totalSize, finalETag, sha256Hex, mtimeNs, otherInFlightBucketBytes,
 		)
 		return txErr
 	})
@@ -2009,7 +2117,8 @@ func backupExistingObjectFile(root *os.Root, key, tmpRel string) (string, error)
 func commitFiletreeCompleteMultipartTx(
 	txCtx context.Context,
 	bucketID int64,
-	key, uploadID, contentType, metaJSON string,
+	key, uploadID, contentType, metaJSON, tagsJSON string,
+	hdrs objectHTTPHeaders,
 	totalSize int64,
 	finalETag, sha256Hex string,
 	mtimeNs int64,
@@ -2044,9 +2153,13 @@ func commitFiletreeCompleteMultipartTx(
 		if _, err := db.Exec(txCtx, `
 			UPDATE objects
 			SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
+			    tags_json = ?, cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
 			    file_mtime_ns = ?, corrupted_at = NULL, last_verified_at = ?, updated_at = ?
 			WHERE id = ?`,
-			totalSize, finalETag, sha256Hex, contentType, metaJSON, mtimeNs, now, now, curObj.ID,
+			totalSize, finalETag, sha256Hex, contentType, metaJSON,
+			tagsJSON, optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
+			optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+			mtimeNs, now, now, curObj.ID,
 		); err != nil {
 			return storage.Object{}, err
 		}
@@ -2058,11 +2171,15 @@ func commitFiletreeCompleteMultipartTx(
 		if _, err := db.SelectOne[int64](txCtx, `
 			INSERT INTO objects (
 				bucket_id, key, version_id, is_latest, size, etag, sha256,
-				content_type, user_metadata, file_mtime_ns, corrupted_at,
-				last_verified_at, created_at, updated_at
-			) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+				content_type, user_metadata, tags_json,
+				cache_control, content_disposition, content_encoding, content_language, expires_at_http,
+				file_mtime_ns, corrupted_at, last_verified_at, created_at, updated_at
+			) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
 			RETURNING id`,
-			bucketID, key, totalSize, finalETag, sha256Hex, contentType, metaJSON, mtimeNs, now, now, now,
+			bucketID, key, totalSize, finalETag, sha256Hex, contentType, metaJSON, tagsJSON,
+			optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
+			optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+			mtimeNs, now, now, now,
 		); err != nil {
 			return storage.Object{}, err
 		}
@@ -2310,6 +2427,148 @@ func (fb *FiletreeBackend) ListParts(ctx context.Context, in storage.ListPartsIn
 		out.NextPartNumberMarker = out.Parts[len(out.Parts)-1].PartNumber
 	}
 	return out, nil
+}
+
+func (fb *FiletreeBackend) GetObjectTagging(ctx context.Context, in storage.GetObjectTaggingInput) (storage.ObjectTaggingOutput, error) {
+	key, err := SafePath(in.Key)
+	if err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	row, err := selectObjectRowForTagging(ctx, b.ID, key, in.VersionID)
+	if err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	tags, err := storage.DecodeTagsJSON(row.TagsJSON)
+	if err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	return storage.ObjectTaggingOutput{
+		VersionID: row.VersionID,
+		Tags:      tags,
+	}, nil
+}
+
+func (fb *FiletreeBackend) PutObjectTagging(ctx context.Context, in storage.PutObjectTaggingInput) (storage.ObjectTaggingOutput, error) {
+	key, err := SafePath(in.Key)
+	if err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	if err := storage.ValidateObjectTags(in.Tags); err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	tagsJSON, err := storage.EncodeTagsJSON(in.Tags)
+	if err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+
+	versionID, err := sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (string, error) {
+		b, err := fb.getBucket(txCtx, in.Bucket)
+		if err != nil {
+			return "", err
+		}
+		row, err := selectObjectRowForTagging(txCtx, b.ID, key, in.VersionID)
+		if err != nil {
+			return "", err
+		}
+		if _, err := db.Exec(txCtx, "UPDATE objects SET tags_json = ? WHERE id = ?", tagsJSON, row.ID); err != nil {
+			return "", err
+		}
+		return row.VersionID, nil
+	})
+	if err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	outTags := map[string]string{}
+	if len(in.Tags) > 0 {
+		outTags = maps.Clone(in.Tags)
+	}
+	return storage.ObjectTaggingOutput{
+		VersionID: versionID,
+		Tags:      outTags,
+	}, nil
+}
+
+func (fb *FiletreeBackend) DeleteObjectTagging(ctx context.Context, in storage.DeleteObjectTaggingInput) (storage.ObjectTaggingOutput, error) {
+	key, err := SafePath(in.Key)
+	if err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+
+	versionID, err := sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (string, error) {
+		b, err := fb.getBucket(txCtx, in.Bucket)
+		if err != nil {
+			return "", err
+		}
+		row, err := selectObjectRowForTagging(txCtx, b.ID, key, in.VersionID)
+		if err != nil {
+			return "", err
+		}
+		if _, err := db.Exec(txCtx, "UPDATE objects SET tags_json = '{}' WHERE id = ?", row.ID); err != nil {
+			return "", err
+		}
+		return row.VersionID, nil
+	})
+	if err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	return storage.ObjectTaggingOutput{
+		VersionID: versionID,
+		Tags:      map[string]string{},
+	}, nil
+}
+
+func (fb *FiletreeBackend) GetBucketTagging(ctx context.Context, bucket string) (map[string]string, error) {
+	if !naming.ValidBucketName(bucket) {
+		return nil, storage.ErrNoSuchBucket
+	}
+	row, err := selectBucketRowByName(ctx, bucket)
+	if err != nil {
+		return nil, err
+	}
+	if storage.StorageType(row.StorageType) != storage.StorageFiletree {
+		return nil, fmt.Errorf("%w: bucket %q has storage type %s", storage.ErrConflict, bucket, row.StorageType)
+	}
+	tags, err := storage.DecodeTagsJSON(row.TagsJSON)
+	if err != nil {
+		return nil, err
+	}
+	if len(tags) == 0 {
+		return nil, storage.ErrNoSuchTagSet
+	}
+	return tags, nil
+}
+
+func (fb *FiletreeBackend) PutBucketTagging(ctx context.Context, bucket string, tags map[string]string) error {
+	if err := storage.ValidateBucketTags(tags); err != nil {
+		return err
+	}
+	tagsJSON, err := storage.EncodeTagsJSON(tags)
+	if err != nil {
+		return err
+	}
+	return fb.gate.Write(ctx, func(txCtx context.Context) error {
+		b, err := fb.getBucket(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET tags_json = ?, updated_at = ? WHERE id = ?", tagsJSON, nowUTC(txCtx), b.ID)
+		return err
+	})
+}
+
+func (fb *FiletreeBackend) DeleteBucketTagging(ctx context.Context, bucket string) error {
+	return fb.gate.Write(ctx, func(txCtx context.Context) error {
+		b, err := fb.getBucket(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET tags_json = '{}', updated_at = ? WHERE id = ?", nowUTC(txCtx), b.ID)
+		return err
+	})
 }
 
 func (fb *FiletreeBackend) bucketDir(bucketName string) string {
@@ -2595,55 +2854,80 @@ func (fb *FiletreeBackend) snapshotFn(bucketID int64) func(context.Context) (quo
 	}
 }
 
+func optionalStringPtr(s string) *string {
+	if s == "" {
+		return nil
+	}
+	v := s
+	return &v
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
 type bucketRow struct {
-	ID              int64     `db:"id"`
-	Name            string    `db:"name"`
-	StorageType     string    `db:"storage_type"`
-	OwnerID         *int64    `db:"owner_id"`
-	AnonymousAccess string    `db:"anonymous_access"`
-	CORSRules       *string   `db:"cors_rules"`
-	MaxBytes        int64     `db:"max_bytes"`
-	MaxObjects      int64     `db:"max_objects"`
-	LogicalBytes    int64     `db:"logical_bytes"`
-	ObjectCount     int64     `db:"object_count"`
-	DirtyScan       bool      `db:"dirty_scan"`
-	CreatedAt       time.Time `db:"created_at"`
-	UpdatedAt       time.Time `db:"updated_at"`
+	ID               int64     `db:"id"`
+	Name             string    `db:"name"`
+	StorageType      string    `db:"storage_type"`
+	OwnerID          *int64    `db:"owner_id"`
+	AnonymousAccess  string    `db:"anonymous_access"`
+	CORSRules        *string   `db:"cors_rules"`
+	VersioningStatus string    `db:"versioning_status"`
+	TagsJSON         string    `db:"tags_json"`
+	LifecycleJSON    *string   `db:"lifecycle_json"`
+	MaxBytes         int64     `db:"max_bytes"`
+	MaxObjects       int64     `db:"max_objects"`
+	LogicalBytes     int64     `db:"logical_bytes"`
+	ObjectCount      int64     `db:"object_count"`
+	DirtyScan        bool      `db:"dirty_scan"`
+	CreatedAt        time.Time `db:"created_at"`
+	UpdatedAt        time.Time `db:"updated_at"`
 }
 
 func (r bucketRow) toStorage() storage.Bucket {
-	cors := ""
-	if r.CORSRules != nil {
-		cors = *r.CORSRules
-	}
 	return storage.Bucket{
-		ID:              r.ID,
-		Name:            r.Name,
-		StorageType:     storage.StorageType(r.StorageType),
-		OwnerID:         r.OwnerID,
-		AnonymousAccess: storage.AnonymousAccess(r.AnonymousAccess),
-		CORSRules:       cors,
-		MaxBytes:        r.MaxBytes,
-		MaxObjects:      r.MaxObjects,
-		LogicalBytes:    r.LogicalBytes,
-		ObjectCount:     r.ObjectCount,
-		DirtyScan:       r.DirtyScan,
-		CreatedAt:       r.CreatedAt,
-		UpdatedAt:       r.UpdatedAt,
+		ID:               r.ID,
+		Name:             r.Name,
+		StorageType:      storage.StorageType(r.StorageType),
+		OwnerID:          r.OwnerID,
+		AnonymousAccess:  storage.AnonymousAccess(r.AnonymousAccess),
+		CORSRules:        derefString(r.CORSRules),
+		VersioningStatus: r.VersioningStatus,
+		LifecycleJSON:    derefString(r.LifecycleJSON),
+		MaxBytes:         r.MaxBytes,
+		MaxObjects:       r.MaxObjects,
+		LogicalBytes:     r.LogicalBytes,
+		ObjectCount:      r.ObjectCount,
+		DirtyScan:        r.DirtyScan,
+		CreatedAt:        r.CreatedAt,
+		UpdatedAt:        r.UpdatedAt,
 	}
 }
 
-func selectBucketByName(ctx context.Context, name string) (storage.Bucket, error) {
+func selectBucketRowByName(ctx context.Context, name string) (bucketRow, error) {
 	row, err := db.SelectOne[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
+		       versioning_status, tags_json, lifecycle_json,
 		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
 		WHERE name = ?`, name)
 	if err != nil {
 		if db.IsNotFound(err) {
-			return storage.Bucket{}, storage.ErrNoSuchBucket
+			return bucketRow{}, storage.ErrNoSuchBucket
 		}
+		return bucketRow{}, err
+	}
+	return row, nil
+}
+
+func selectBucketByName(ctx context.Context, name string) (storage.Bucket, error) {
+	row, err := selectBucketRowByName(ctx, name)
+	if err != nil {
 		return storage.Bucket{}, err
 	}
 	return row.toStorage(), nil
@@ -2652,6 +2936,7 @@ func selectBucketByName(ctx context.Context, name string) (storage.Bucket, error
 func selectBucketByID(ctx context.Context, id int64) (storage.Bucket, error) {
 	row, err := db.SelectOne[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
+		       versioning_status, tags_json, lifecycle_json,
 		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
@@ -2666,21 +2951,29 @@ func selectBucketByID(ctx context.Context, id int64) (storage.Bucket, error) {
 }
 
 type objectRow struct {
-	ID             int64      `db:"id"`
-	BucketID       int64      `db:"bucket_id"`
-	Key            string     `db:"key"`
-	VersionID      string     `db:"version_id"`
-	IsLatest       bool       `db:"is_latest"`
-	Size           int64      `db:"size"`
-	ETag           string     `db:"etag"`
-	SHA256         *string    `db:"sha256"`
-	ContentType    string     `db:"content_type"`
-	UserMetadata   string     `db:"user_metadata"`
-	FileMtimeNs    *int64     `db:"file_mtime_ns"`
-	CorruptedAt    *time.Time `db:"corrupted_at"`
-	LastVerifiedAt *time.Time `db:"last_verified_at"`
-	CreatedAt      time.Time  `db:"created_at"`
-	UpdatedAt      time.Time  `db:"updated_at"`
+	ID                 int64      `db:"id"`
+	BucketID           int64      `db:"bucket_id"`
+	Key                string     `db:"key"`
+	VersionID          string     `db:"version_id"`
+	IsLatest           bool       `db:"is_latest"`
+	IsDeleteMarker     bool       `db:"is_delete_marker"`
+	NoncurrentSince    *time.Time `db:"noncurrent_since"`
+	Size               int64      `db:"size"`
+	ETag               string     `db:"etag"`
+	SHA256             *string    `db:"sha256"`
+	ContentType        string     `db:"content_type"`
+	CacheControl       *string    `db:"cache_control"`
+	ContentDisposition *string    `db:"content_disposition"`
+	ContentEncoding    *string    `db:"content_encoding"`
+	ContentLanguage    *string    `db:"content_language"`
+	ExpiresAtHTTP      *string    `db:"expires_at_http"`
+	UserMetadata       string     `db:"user_metadata"`
+	TagsJSON           string     `db:"tags_json"`
+	FileMtimeNs        *int64     `db:"file_mtime_ns"`
+	CorruptedAt        *time.Time `db:"corrupted_at"`
+	LastVerifiedAt     *time.Time `db:"last_verified_at"`
+	CreatedAt          time.Time  `db:"created_at"`
+	UpdatedAt          time.Time  `db:"updated_at"`
 }
 
 func (r objectRow) toStorage() (storage.Object, error) {
@@ -2688,30 +2981,45 @@ func (r objectRow) toStorage() (storage.Object, error) {
 	if err != nil {
 		return storage.Object{}, err
 	}
+	tags, err := storage.DecodeTagsJSON(r.TagsJSON)
+	if err != nil {
+		return storage.Object{}, err
+	}
 	return storage.Object{
-		ID:             r.ID,
-		BucketID:       r.BucketID,
-		Key:            r.Key,
-		VersionID:      r.VersionID,
-		IsLatest:       r.IsLatest,
-		Size:           r.Size,
-		ETag:           r.ETag,
-		SHA256:         r.SHA256,
-		ContentType:    r.ContentType,
-		UserMetadata:   meta,
-		FileMtimeNs:    r.FileMtimeNs,
-		CorruptedAt:    r.CorruptedAt,
-		LastVerifiedAt: r.LastVerifiedAt,
-		CreatedAt:      r.CreatedAt,
-		UpdatedAt:      r.UpdatedAt,
+		ID:                 r.ID,
+		BucketID:           r.BucketID,
+		Key:                r.Key,
+		VersionID:          r.VersionID,
+		IsLatest:           r.IsLatest,
+		IsDeleteMarker:     r.IsDeleteMarker,
+		NoncurrentSince:    r.NoncurrentSince,
+		Size:               r.Size,
+		ETag:               r.ETag,
+		SHA256:             r.SHA256,
+		ContentType:        r.ContentType,
+		CacheControl:       derefString(r.CacheControl),
+		ContentDisposition: derefString(r.ContentDisposition),
+		ContentEncoding:    derefString(r.ContentEncoding),
+		ContentLanguage:    derefString(r.ContentLanguage),
+		Expires:            derefString(r.ExpiresAtHTTP),
+		UserMetadata:       meta,
+		TagCount:           len(tags),
+		FileMtimeNs:        r.FileMtimeNs,
+		CorruptedAt:        r.CorruptedAt,
+		LastVerifiedAt:     r.LastVerifiedAt,
+		CreatedAt:          r.CreatedAt,
+		UpdatedAt:          r.UpdatedAt,
 	}, nil
 }
 
+const objectSelectColumns = `id, bucket_id, key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, sha256,
+		       content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http,
+		       user_metadata, tags_json, file_mtime_ns, corrupted_at,
+		       last_verified_at, created_at, updated_at`
+
 func selectObject(ctx context.Context, bucketID int64, key string) (storage.Object, error) {
 	row, err := db.SelectOne[objectRow](ctx, `
-		SELECT id, bucket_id, key, version_id, is_latest, size, etag, sha256,
-		       content_type, user_metadata, file_mtime_ns, corrupted_at,
-		       last_verified_at, created_at, updated_at
+		SELECT `+objectSelectColumns+`
 		FROM objects
 		WHERE bucket_id = ? AND key = ? AND version_id = 'null'`, bucketID, key)
 	if err != nil {
@@ -2721,6 +3029,51 @@ func selectObject(ctx context.Context, bucketID int64, key string) (storage.Obje
 		return storage.Object{}, err
 	}
 	return row.toStorage()
+}
+
+func selectObjectTagsJSONByID(ctx context.Context, id int64) (string, error) {
+	raw, err := db.SelectOne[string](ctx, "SELECT tags_json FROM objects WHERE id = ?", id)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return "{}", storage.ErrNoSuchKey
+		}
+		return "", err
+	}
+	return raw, nil
+}
+
+func selectObjectRowForTagging(ctx context.Context, bucketID int64, key, versionID string) (objectRow, error) {
+	var (
+		row objectRow
+		err error
+	)
+	if versionID == "" {
+		row, err = db.SelectOne[objectRow](ctx, `
+			SELECT `+objectSelectColumns+`
+			FROM objects
+			WHERE bucket_id = ? AND key = ? AND is_latest = 1`, bucketID, key)
+		if err != nil {
+			if db.IsNotFound(err) {
+				return objectRow{}, storage.ErrNoSuchKey
+			}
+			return objectRow{}, err
+		}
+	} else {
+		row, err = db.SelectOne[objectRow](ctx, `
+			SELECT `+objectSelectColumns+`
+			FROM objects
+			WHERE bucket_id = ? AND key = ? AND version_id = ?`, bucketID, key, versionID)
+		if err != nil {
+			if db.IsNotFound(err) {
+				return objectRow{}, storage.ErrNoSuchVersion
+			}
+			return objectRow{}, err
+		}
+	}
+	if row.IsDeleteMarker {
+		return objectRow{}, storage.ErrMethodNotAllowed
+	}
+	return row, nil
 }
 
 func selectObjectOptional(ctx context.Context, bucketID int64, key string) (*storage.Object, error) {
@@ -2738,9 +3091,7 @@ func selectObjectPage(ctx context.Context, bucketID int64, prefix, afterKey stri
 	var args []any
 	var sb strings.Builder
 	sb.WriteString(`
-		SELECT id, bucket_id, key, version_id, is_latest, size, etag, sha256,
-		       content_type, user_metadata, file_mtime_ns, corrupted_at,
-		       last_verified_at, created_at, updated_at
+		SELECT ` + objectSelectColumns + `
 		FROM objects
 		WHERE bucket_id = ? AND is_latest = 1`)
 	args = append(args, bucketID)
@@ -2764,16 +3115,22 @@ func selectObjectPage(ctx context.Context, bucketID int64, prefix, afterKey stri
 }
 
 type uploadRow struct {
-	ID           int64     `db:"id"`
-	UploadID     string    `db:"upload_id"`
-	BucketID     int64     `db:"bucket_id"`
-	Key          string    `db:"key"`
-	ContentType  string    `db:"content_type"`
-	UserMetadata string    `db:"user_metadata"`
-	StagedBytes  int64     `db:"staged_bytes"`
-	ExpiresAt    time.Time `db:"expires_at"`
-	CreatedAt    time.Time `db:"created_at"`
-	UpdatedAt    time.Time `db:"updated_at"`
+	ID                 int64     `db:"id"`
+	UploadID           string    `db:"upload_id"`
+	BucketID           int64     `db:"bucket_id"`
+	Key                string    `db:"key"`
+	ContentType        string    `db:"content_type"`
+	CacheControl       *string   `db:"cache_control"`
+	ContentDisposition *string   `db:"content_disposition"`
+	ContentEncoding    *string   `db:"content_encoding"`
+	ContentLanguage    *string   `db:"content_language"`
+	ExpiresAtHTTP      *string   `db:"expires_at_http"`
+	UserMetadata       string    `db:"user_metadata"`
+	TagsJSON           string    `db:"tags_json"`
+	StagedBytes        int64     `db:"staged_bytes"`
+	ExpiresAt          time.Time `db:"expires_at"`
+	CreatedAt          time.Time `db:"created_at"`
+	UpdatedAt          time.Time `db:"updated_at"`
 }
 
 func (r uploadRow) toStorage(bucketName string) (storage.MultipartUpload, error) {
@@ -2781,25 +3138,37 @@ func (r uploadRow) toStorage(bucketName string) (storage.MultipartUpload, error)
 	if err != nil {
 		return storage.MultipartUpload{}, err
 	}
+	tags, err := storage.DecodeTagsJSON(r.TagsJSON)
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
 	return storage.MultipartUpload{
-		ID:           r.ID,
-		UploadID:     r.UploadID,
-		BucketID:     r.BucketID,
-		Bucket:       bucketName,
-		Key:          r.Key,
-		ContentType:  r.ContentType,
-		UserMetadata: meta,
-		StagedBytes:  r.StagedBytes,
-		ExpiresAt:    r.ExpiresAt,
-		CreatedAt:    r.CreatedAt,
-		UpdatedAt:    r.UpdatedAt,
+		ID:                 r.ID,
+		UploadID:           r.UploadID,
+		BucketID:           r.BucketID,
+		Bucket:             bucketName,
+		Key:                r.Key,
+		ContentType:        r.ContentType,
+		CacheControl:       derefString(r.CacheControl),
+		ContentDisposition: derefString(r.ContentDisposition),
+		ContentEncoding:    derefString(r.ContentEncoding),
+		ContentLanguage:    derefString(r.ContentLanguage),
+		Expires:            derefString(r.ExpiresAtHTTP),
+		UserMetadata:       meta,
+		Tags:               tags,
+		StagedBytes:        r.StagedBytes,
+		ExpiresAt:          r.ExpiresAt,
+		CreatedAt:          r.CreatedAt,
+		UpdatedAt:          r.UpdatedAt,
 	}, nil
 }
 
+const uploadSelectColumns = `id, upload_id, bucket_id, key, content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http, user_metadata, tags_json,
+		       staged_bytes, expires_at, created_at, updated_at`
+
 func selectUploadForAbort(ctx context.Context, bucketID int64, key, uploadID string) (storage.MultipartUpload, error) {
 	row, err := db.SelectOne[uploadRow](ctx, `
-		SELECT id, upload_id, bucket_id, key, content_type, user_metadata,
-		       staged_bytes, expires_at, created_at, updated_at
+		SELECT `+uploadSelectColumns+`
 		FROM multipart_uploads
 		WHERE upload_id = ? AND bucket_id = ? AND key = ?`, uploadID, bucketID, key)
 	if err != nil {
@@ -2826,8 +3195,7 @@ func selectUploadPage(ctx context.Context, bucketID int64, prefix, keyMarker, up
 	var args []any
 	var sb strings.Builder
 	sb.WriteString(`
-		SELECT id, upload_id, bucket_id, key, content_type, user_metadata,
-		       staged_bytes, expires_at, created_at, updated_at
+		SELECT ` + uploadSelectColumns + `
 		FROM multipart_uploads
 		WHERE bucket_id = ? AND expires_at > ?`)
 	args = append(args, bucketID, nowUTC(ctx))

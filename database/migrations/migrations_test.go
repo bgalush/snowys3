@@ -96,6 +96,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"id", "name", "storage_type", "owner_id", "anonymous_access",
 			"cors_rules", "max_bytes", "max_objects", "logical_bytes",
 			"object_count", "dirty_scan", "last_scanned_at", "created_at", "updated_at",
+			"versioning_status", "tags_json", "lifecycle_json",
 		},
 		"blobs": {
 			"id", "sha256", "size", "stored_size", "encoding", "storage_key",
@@ -105,6 +106,9 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"id", "bucket_id", "key", "version_id", "is_latest", "size", "etag",
 			"sha256", "content_type", "user_metadata", "file_mtime_ns",
 			"corrupted_at", "last_verified_at", "created_at", "updated_at",
+			"is_delete_marker", "noncurrent_since", "tags_json",
+			"cache_control", "content_disposition", "content_encoding",
+			"content_language", "expires_at_http",
 		},
 		"object_segments": {
 			"id", "object_id", "seq", "byte_offset", "blob_offset", "size", "blob_id",
@@ -112,6 +116,8 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 		"multipart_uploads": {
 			"id", "upload_id", "bucket_id", "key", "content_type",
 			"user_metadata", "staged_bytes", "expires_at", "created_at", "updated_at",
+			"tags_json", "cache_control", "content_disposition",
+			"content_encoding", "content_language", "expires_at_http",
 		},
 		"multipart_parts": {
 			"id", "multipart_upload_id", "part_number", "size", "etag",
@@ -387,6 +393,14 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			},
 		},
 		{
+			name: "buckets invalid versioning_status",
+			fn: func() error {
+				return db.Table("buckets").Insert(ctx, db.Values{
+					"name": "bad-b5", "storage_type": "cas", "versioning_status": "paused", "created_at": now, "updated_at": now,
+				})
+			},
+		},
+		{
 			name: "blobs negative size",
 			fn: func() error {
 				return db.Table("blobs").Insert(ctx, db.Values{
@@ -593,5 +607,266 @@ func TestStorageMigrationsRoundTripAndFresh(t *testing.T) {
 	}
 	if bucketCount != 0 {
 		t.Fatalf("buckets count after Fresh = %d, want 0", bucketCount)
+	}
+}
+
+func TestMigration0004UpgradeFromV010AndRoundTrip(t *testing.T) {
+	conn, ctx := openMigrationTestDB(t)
+
+	// Step 1: Migrate only 0001..0003 to simulate a live v0.1.0 SQLite database.
+	v010Migrator := db.Migrator{DB: conn, Migrations: All[:3]}
+	ran, err := v010Migrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("v0.1.0 Migrate: %v", err)
+	}
+	if ran != 3 {
+		t.Fatalf("v0.1.0 Migrate ran = %d, want 3", ran)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	expires := now.Add(24 * time.Hour)
+	sha := "1111111111111111111111111111111111111111111111111111111111111111"
+
+	bucketID, err := db.Table("buckets").InsertGetID(ctx, db.Values{
+		"name":             "v010-bucket",
+		"storage_type":     "cas",
+		"anonymous_access": "private",
+		"created_at":       now,
+		"updated_at":       now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.1.0 bucket: %v", err)
+	}
+	blobID, err := db.Table("blobs").InsertGetID(ctx, db.Values{
+		"sha256":      sha,
+		"size":        42,
+		"stored_size": 42,
+		"encoding":    "raw",
+		"storage_key": "11/" + sha,
+		"created_at":  now,
+		"updated_at":  now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.1.0 blob: %v", err)
+	}
+	objID, err := db.Table("objects").InsertGetID(ctx, db.Values{
+		"bucket_id":  bucketID,
+		"key":        "legacy.txt",
+		"size":       42,
+		"etag":       "0123456789abcdef0123456789abcdef",
+		"sha256":     sha,
+		"created_at": now,
+		"updated_at": now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.1.0 object: %v", err)
+	}
+	if err := db.Table("object_segments").Insert(ctx, db.Values{
+		"object_id":   objID,
+		"seq":         0,
+		"byte_offset": 0,
+		"blob_offset": 0,
+		"size":        42,
+		"blob_id":     blobID,
+	}); err != nil {
+		t.Fatalf("insert v0.1.0 object_segment: %v", err)
+	}
+	uploadID, err := db.Table("multipart_uploads").InsertGetID(ctx, db.Values{
+		"upload_id":    "v010-upload",
+		"bucket_id":    bucketID,
+		"key":          "legacy-mp.bin",
+		"staged_bytes": 0,
+		"expires_at":   expires,
+		"created_at":   now,
+		"updated_at":   now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.1.0 multipart_upload: %v", err)
+	}
+
+	// Step 2: Run full Migrator (applies 0004 cleanly with existing rows and active FKs).
+	fullMigrator := db.Migrator{DB: conn, Migrations: All}
+	ran, err = fullMigrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("upgrade Migrate 0004: %v", err)
+	}
+	if ran != 1 {
+		t.Fatalf("upgrade Migrate ran = %d, want 1", ran)
+	}
+
+	// Step 3: Verify existing rows got exact defaults.
+	type bktDefaults struct {
+		VersioningStatus string  `db:"versioning_status"`
+		TagsJSON         string  `db:"tags_json"`
+		LifecycleJSON    *string `db:"lifecycle_json"`
+	}
+	bd, err := db.SelectOne[bktDefaults](ctx, "SELECT versioning_status, tags_json, lifecycle_json FROM buckets WHERE id = ?", bucketID)
+	if err != nil {
+		t.Fatalf("select upgraded bucket: %v", err)
+	}
+	if bd.VersioningStatus != "unversioned" || bd.TagsJSON != "{}" || bd.LifecycleJSON != nil {
+		t.Fatalf("upgraded bucket defaults = %+v, want versioning_status=unversioned tags_json={} lifecycle_json=nil", bd)
+	}
+
+	type objDefaults struct {
+		IsDeleteMarker     bool       `db:"is_delete_marker"`
+		NoncurrentSince    *time.Time `db:"noncurrent_since"`
+		TagsJSON           string     `db:"tags_json"`
+		CacheControl       *string    `db:"cache_control"`
+		ContentDisposition *string    `db:"content_disposition"`
+		ContentEncoding    *string    `db:"content_encoding"`
+		ContentLanguage    *string    `db:"content_language"`
+		ExpiresAtHTTP      *string    `db:"expires_at_http"`
+	}
+	od, err := db.SelectOne[objDefaults](ctx, `
+		SELECT is_delete_marker, noncurrent_since, tags_json,
+		       cache_control, content_disposition, content_encoding,
+		       content_language, expires_at_http
+		FROM objects WHERE id = ?`, objID)
+	if err != nil {
+		t.Fatalf("select upgraded object: %v", err)
+	}
+	if od.IsDeleteMarker || od.NoncurrentSince != nil || od.TagsJSON != "{}" ||
+		od.CacheControl != nil || od.ContentDisposition != nil || od.ContentEncoding != nil ||
+		od.ContentLanguage != nil || od.ExpiresAtHTTP != nil {
+		t.Fatalf("upgraded object defaults = %+v, want zero/empty defaults", od)
+	}
+
+	type mpDefaults struct {
+		TagsJSON           string  `db:"tags_json"`
+		CacheControl       *string `db:"cache_control"`
+		ContentDisposition *string `db:"content_disposition"`
+		ContentEncoding    *string `db:"content_encoding"`
+		ContentLanguage    *string `db:"content_language"`
+		ExpiresAtHTTP      *string `db:"expires_at_http"`
+	}
+	md, err := db.SelectOne[mpDefaults](ctx, `
+		SELECT tags_json, cache_control, content_disposition,
+		       content_encoding, content_language, expires_at_http
+		FROM multipart_uploads WHERE id = ?`, uploadID)
+	if err != nil {
+		t.Fatalf("select upgraded multipart_upload: %v", err)
+	}
+	if md.TagsJSON != "{}" || md.CacheControl != nil || md.ContentDisposition != nil ||
+		md.ContentEncoding != nil || md.ContentLanguage != nil || md.ExpiresAtHTTP != nil {
+		t.Fatalf("upgraded multipart_upload defaults = %+v, want zero/empty defaults", md)
+	}
+
+	// Step 4: Verify versioning_status CHECK constraint allows valid values and rejects invalid values.
+	for _, validStatus := range []string{"enabled", "suspended", "unversioned"} {
+		if _, err := db.Exec(ctx, "UPDATE buckets SET versioning_status = ? WHERE id = ?", validStatus, bucketID); err != nil {
+			t.Fatalf("update versioning_status=%q: %v", validStatus, err)
+		}
+	}
+	if _, err := db.Exec(ctx, "UPDATE buckets SET versioning_status = ? WHERE id = ?", "bogus", bucketID); db.FailureOf(err) != db.CheckViolation {
+		t.Fatalf("update versioning_status=bogus: err=%v (failure=%v), want CheckViolation", err, db.FailureOf(err))
+	}
+
+	// Step 5: Verify noncurrent_since timestamp and is_delete_marker boolean round-trip.
+	ncTime := now.Add(5 * time.Minute)
+	if _, err := db.Exec(ctx, "UPDATE objects SET is_delete_marker = 1, noncurrent_since = ? WHERE id = ?", ncTime, objID); err != nil {
+		t.Fatalf("update object versioning cols: %v", err)
+	}
+	odUpdated, err := db.SelectOne[objDefaults](ctx, `
+		SELECT is_delete_marker, noncurrent_since, tags_json,
+		       cache_control, content_disposition, content_encoding,
+		       content_language, expires_at_http
+		FROM objects WHERE id = ?`, objID)
+	if err != nil {
+		t.Fatalf("select updated object: %v", err)
+	}
+	if !odUpdated.IsDeleteMarker || odUpdated.NoncurrentSince == nil || !odUpdated.NoncurrentSince.UTC().Equal(ncTime) {
+		t.Fatalf("updated object = %+v, want is_delete_marker=true noncurrent_since=%v", odUpdated, ncTime)
+	}
+
+	// Step 6: Verify objects_bucket_key_versions_index column order & sort directions.
+	type idxXInfo struct {
+		Seqno int     `db:"seqno"`
+		Cid   int     `db:"cid"`
+		Name  *string `db:"name"`
+		Desc  int     `db:"desc"`
+		Coll  string  `db:"coll"`
+		Key   int     `db:"key"`
+	}
+	xinfo, err := db.Select[idxXInfo](ctx, "PRAGMA index_xinfo('objects_bucket_key_versions_index')")
+	if err != nil {
+		t.Fatalf("PRAGMA index_xinfo: %v", err)
+	}
+	var keyCols []struct {
+		name string
+		desc int
+	}
+	for _, row := range xinfo {
+		if row.Key == 1 && row.Name != nil {
+			keyCols = append(keyCols, struct {
+				name string
+				desc int
+			}{name: *row.Name, desc: row.Desc})
+		}
+	}
+	wantCols := []struct {
+		name string
+		desc int
+	}{
+		{name: "bucket_id", desc: 0},
+		{name: "key", desc: 0},
+		{name: "created_at", desc: 1},
+		{name: "id", desc: 1},
+	}
+	if len(keyCols) != len(wantCols) {
+		t.Fatalf("objects_bucket_key_versions_index cols = %+v, want %+v", keyCols, wantCols)
+	}
+	for i := range wantCols {
+		if keyCols[i] != wantCols[i] {
+			t.Fatalf("objects_bucket_key_versions_index col[%d] = %+v, want %+v", i, keyCols[i], wantCols[i])
+		}
+	}
+
+	// Step 7: Verify Down -> Up round-trip of migration 0004.
+	if err := dropVersioningTaggingLifecycle(ctx); err != nil {
+		t.Fatalf("dropVersioningTaggingLifecycle: %v", err)
+	}
+	for _, check := range []struct{ table, col string }{
+		{"buckets", "versioning_status"},
+		{"buckets", "tags_json"},
+		{"buckets", "lifecycle_json"},
+		{"objects", "is_delete_marker"},
+		{"objects", "noncurrent_since"},
+		{"objects", "tags_json"},
+		{"objects", "cache_control"},
+		{"objects", "expires_at_http"},
+		{"multipart_uploads", "tags_json"},
+		{"multipart_uploads", "cache_control"},
+		{"multipart_uploads", "expires_at_http"},
+	} {
+		has, hErr := conn.Schema().HasColumn(ctx, check.table, check.col)
+		if hErr != nil {
+			t.Fatalf("HasColumn(%s.%s): %v", check.table, check.col, hErr)
+		}
+		if has {
+			t.Fatalf("column %s.%s still exists after dropVersioningTaggingLifecycle", check.table, check.col)
+		}
+	}
+	hasIdx, err := conn.Schema().HasIndex(ctx, "objects", "objects_bucket_key_versions_index")
+	if err != nil {
+		t.Fatalf("HasIndex after down: %v", err)
+	}
+	if hasIdx {
+		t.Fatal("objects_bucket_key_versions_index still exists after dropVersioningTaggingLifecycle")
+	}
+
+	if err := addVersioningTaggingLifecycle(ctx); err != nil {
+		t.Fatalf("addVersioningTaggingLifecycle (Up after Down): %v", err)
+	}
+	hasIdx, err = conn.Schema().HasIndex(ctx, "objects", "objects_bucket_key_versions_index")
+	if err != nil {
+		t.Fatalf("HasIndex after re-up: %v", err)
+	}
+	if !hasIdx {
+		t.Fatal("objects_bucket_key_versions_index missing after re-up")
+	}
+	hasCol, err := conn.Schema().HasColumn(ctx, "buckets", "versioning_status")
+	if err != nil || !hasCol {
+		t.Fatalf("buckets.versioning_status missing after re-up: has=%v err=%v", hasCol, err)
 	}
 }

@@ -53,39 +53,55 @@ func (a AnonymousAccess) Valid() bool {
 	}
 }
 
+const (
+	VersioningUnversioned = "unversioned"
+	VersioningEnabled     = "enabled"
+	VersioningSuspended   = "suspended"
+)
+
 type Bucket struct {
-	ID              int64
-	Name            string
-	StorageType     StorageType
-	OwnerID         *int64
-	AnonymousAccess AnonymousAccess
-	CORSRules       string
-	MaxBytes        int64
-	MaxObjects      int64
-	LogicalBytes    int64
-	ObjectCount     int64
-	DirtyScan       bool
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID               int64
+	Name             string
+	StorageType      StorageType
+	OwnerID          *int64
+	AnonymousAccess  AnonymousAccess
+	CORSRules        string
+	VersioningStatus string // "unversioned" | "enabled" | "suspended"
+	LifecycleJSON    string
+	MaxBytes         int64
+	MaxObjects       int64
+	LogicalBytes     int64
+	ObjectCount      int64
+	DirtyScan        bool
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
 type Object struct {
-	ID             int64
-	BucketID       int64
-	Key            string
-	VersionID      string // "null" in v1
-	IsLatest       bool   // true in v1
-	Size           int64
-	ETag           string // unquoted lowercase hex or "<md5>-<N>"
-	SHA256         *string
-	ContentType    string
-	UserMetadata   map[string]string
-	FileMtimeNs    *int64
-	CorruptedAt    *time.Time
-	LastVerifiedAt *time.Time
-	Checksum       ChecksumValues
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	ID                 int64
+	BucketID           int64
+	Key                string
+	VersionID          string // "null" in v1 / unversioned
+	IsLatest           bool   // true in v1 / unversioned
+	IsDeleteMarker     bool
+	NoncurrentSince    *time.Time
+	Size               int64
+	ETag               string // unquoted lowercase hex or "<md5>-<N>"
+	SHA256             *string
+	ContentType        string
+	CacheControl       string
+	ContentDisposition string
+	ContentEncoding    string
+	ContentLanguage    string
+	Expires            string
+	UserMetadata       map[string]string
+	TagCount           int
+	FileMtimeNs        *int64
+	CorruptedAt        *time.Time
+	LastVerifiedAt     *time.Time
+	Checksum           ChecksumValues
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 }
 
 type Blob struct {
@@ -313,14 +329,20 @@ type UpdateBucketInput struct {
 }
 
 type PutObjectInput struct {
-	Bucket        string
-	Key           string
-	ContentLength int64 // >= 0 if known, < 0 if unknown/chunked
-	Body          io.Reader
-	ContentType   string
-	UserMetadata  map[string]string
-	Preconditions Preconditions
-	Checksum      ChecksumSpec
+	Bucket             string
+	Key                string
+	ContentLength      int64 // >= 0 if known, < 0 if unknown/chunked
+	Body               io.Reader
+	ContentType        string
+	CacheControl       string
+	ContentDisposition string
+	ContentEncoding    string
+	ContentLanguage    string
+	Expires            string
+	UserMetadata       map[string]string
+	Tags               map[string]string
+	Preconditions      Preconditions
+	Checksum           ChecksumSpec
 }
 
 type GetObjectInput struct {
@@ -383,8 +405,15 @@ type CopyObjectInput struct {
 	DestBucket          string
 	DestKey             string
 	ContentType         string
+	CacheControl        string
+	ContentDisposition  string
+	ContentEncoding     string
+	ContentLanguage     string
+	Expires             string
 	UserMetadata        map[string]string
 	ReplaceMetadata     bool
+	Tags                map[string]string
+	TaggingDirective    string // "" | "COPY" | "REPLACE"
 	SourcePreconditions Preconditions
 	DestPreconditions   Preconditions
 }
@@ -400,24 +429,36 @@ type RenameObjectInput struct {
 }
 
 type CreateMultipartUploadInput struct {
-	Bucket       string
-	Key          string
-	ContentType  string
-	UserMetadata map[string]string
+	Bucket             string
+	Key                string
+	ContentType        string
+	CacheControl       string
+	ContentDisposition string
+	ContentEncoding    string
+	ContentLanguage    string
+	Expires            string
+	UserMetadata       map[string]string
+	Tags               map[string]string
 }
 
 type MultipartUpload struct {
-	ID           int64
-	UploadID     string
-	BucketID     int64
-	Bucket       string
-	Key          string
-	ContentType  string
-	UserMetadata map[string]string
-	StagedBytes  int64
-	ExpiresAt    time.Time
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	ID                 int64
+	UploadID           string
+	BucketID           int64
+	Bucket             string
+	Key                string
+	ContentType        string
+	CacheControl       string
+	ContentDisposition string
+	ContentEncoding    string
+	ContentLanguage    string
+	Expires            string
+	UserMetadata       map[string]string
+	Tags               map[string]string
+	StagedBytes        int64
+	ExpiresAt          time.Time
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 }
 
 type UploadPartInput struct {
@@ -514,4 +555,28 @@ type ListPartsOutput struct {
 	MaxParts             int
 	IsTruncated          bool
 	Parts                []MultipartPart
+}
+
+type GetObjectTaggingInput struct {
+	Bucket    string
+	Key       string
+	VersionID string
+}
+
+type PutObjectTaggingInput struct {
+	Bucket    string
+	Key       string
+	VersionID string
+	Tags      map[string]string
+}
+
+type DeleteObjectTaggingInput struct {
+	Bucket    string
+	Key       string
+	VersionID string
+}
+
+type ObjectTaggingOutput struct {
+	VersionID string
+	Tags      map[string]string
 }

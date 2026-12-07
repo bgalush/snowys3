@@ -49,6 +49,7 @@ type Backend struct {
 type memBucket struct {
 	bucket   storage.Bucket
 	deleting bool
+	tags     map[string]string
 	objects  map[string]*memObject
 	uploads  map[string]*memUpload
 }
@@ -68,6 +69,7 @@ type memSegment struct {
 
 type memObject struct {
 	obj      storage.Object
+	tags     map[string]string
 	segments []memSegment
 }
 
@@ -82,19 +84,22 @@ type memPart struct {
 }
 
 type bucketRow struct {
-	ID              int64     `db:"id"`
-	Name            string    `db:"name"`
-	StorageType     string    `db:"storage_type"`
-	OwnerID         *int64    `db:"owner_id"`
-	AnonymousAccess string    `db:"anonymous_access"`
-	CORSRules       *string   `db:"cors_rules"`
-	MaxBytes        int64     `db:"max_bytes"`
-	MaxObjects      int64     `db:"max_objects"`
-	LogicalBytes    int64     `db:"logical_bytes"`
-	ObjectCount     int64     `db:"object_count"`
-	DirtyScan       bool      `db:"dirty_scan"`
-	CreatedAt       time.Time `db:"created_at"`
-	UpdatedAt       time.Time `db:"updated_at"`
+	ID               int64     `db:"id"`
+	Name             string    `db:"name"`
+	StorageType      string    `db:"storage_type"`
+	OwnerID          *int64    `db:"owner_id"`
+	AnonymousAccess  string    `db:"anonymous_access"`
+	CORSRules        *string   `db:"cors_rules"`
+	VersioningStatus string    `db:"versioning_status"`
+	TagsJSON         string    `db:"tags_json"`
+	LifecycleJSON    *string   `db:"lifecycle_json"`
+	MaxBytes         int64     `db:"max_bytes"`
+	MaxObjects       int64     `db:"max_objects"`
+	LogicalBytes     int64     `db:"logical_bytes"`
+	ObjectCount      int64     `db:"object_count"`
+	DirtyScan        bool      `db:"dirty_scan"`
+	CreatedAt        time.Time `db:"created_at"`
+	UpdatedAt        time.Time `db:"updated_at"`
 }
 
 // New constructs a MemoryBackend. If gate is nil, buckets are kept solely in RAM;
@@ -207,19 +212,21 @@ func (b *Backend) CreateBucket(ctx context.Context, in storage.CreateBucketInput
 	}
 
 	bkt := storage.Bucket{
-		ID:              bucketID,
-		Name:            in.Name,
-		StorageType:     storage.StorageMemory,
-		OwnerID:         cloneInt64Ptr(in.OwnerID),
-		AnonymousAccess: access,
-		CORSRules:       in.CORSRules,
-		MaxBytes:        in.MaxBytes,
-		MaxObjects:      in.MaxObjects,
-		CreatedAt:       now,
-		UpdatedAt:       now,
+		ID:               bucketID,
+		Name:             in.Name,
+		StorageType:      storage.StorageMemory,
+		OwnerID:          cloneInt64Ptr(in.OwnerID),
+		AnonymousAccess:  access,
+		CORSRules:        in.CORSRules,
+		VersioningStatus: storage.VersioningUnversioned,
+		MaxBytes:         in.MaxBytes,
+		MaxObjects:       in.MaxObjects,
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}
 	b.buckets[in.Name] = &memBucket{
 		bucket:  bkt,
+		tags:    map[string]string{},
 		objects: make(map[string]*memObject),
 		uploads: make(map[string]*memUpload),
 	}
@@ -240,6 +247,10 @@ func (b *Backend) GetBucket(ctx context.Context, name string) (storage.Bucket, e
 		if err != nil {
 			return storage.Bucket{}, err
 		}
+		tags, err := storage.DecodeTagsJSON(row.TagsJSON)
+		if err != nil {
+			return storage.Bucket{}, err
+		}
 
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -254,12 +265,14 @@ func (b *Backend) GetBucket(ctx context.Context, name string) (storage.Bucket, e
 				hydrated.LogicalBytes = mb.bucket.LogicalBytes
 				hydrated.ObjectCount = mb.bucket.ObjectCount
 				mb.bucket = hydrated
+				mb.tags = tags
 				return cloneBucket(mb.bucket), nil
 			}
 		}
 
 		mb := &memBucket{
 			bucket:  hydrated,
+			tags:    tags,
 			objects: make(map[string]*memObject),
 			uploads: make(map[string]*memUpload),
 		}
@@ -285,6 +298,7 @@ func (b *Backend) ListBuckets(ctx context.Context) ([]storage.Bucket, error) {
 	if b.gate != nil {
 		rows, err := db.Select[bucketRow](ctx, `
 			SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
+			       versioning_status, tags_json, lifecycle_json,
 			       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 			       created_at, updated_at
 			FROM buckets
@@ -481,6 +495,10 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	if err != nil {
 		return storage.Object{}, err
 	}
+	if err := storage.ValidateObjectTags(in.Tags); err != nil {
+		return storage.Object{}, err
+	}
+	tags := cloneMap(in.Tags)
 
 	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
 		return storage.Object{}, err
@@ -589,21 +607,28 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 			createdAt = cur.obj.CreatedAt
 		}
 		obj := storage.Object{
-			ID:           b.nextObjID,
-			BucketID:     bkt.bucket.ID,
-			Key:          in.Key,
-			VersionID:    "null",
-			IsLatest:     true,
-			Size:         newSize,
-			ETag:         etag,
-			SHA256:       &shaCopy,
-			ContentType:  contentType,
-			UserMetadata: cloneMap(userMeta),
-			CreatedAt:    createdAt,
-			UpdatedAt:    now,
+			ID:                 b.nextObjID,
+			BucketID:           bkt.bucket.ID,
+			Key:                in.Key,
+			VersionID:          "null",
+			IsLatest:           true,
+			Size:               newSize,
+			ETag:               etag,
+			SHA256:             &shaCopy,
+			ContentType:        contentType,
+			CacheControl:       in.CacheControl,
+			ContentDisposition: in.ContentDisposition,
+			ContentEncoding:    in.ContentEncoding,
+			ContentLanguage:    in.ContentLanguage,
+			Expires:            in.Expires,
+			UserMetadata:       cloneMap(userMeta),
+			TagCount:           len(tags),
+			CreatedAt:          createdAt,
+			UpdatedAt:          now,
 		}
 		bkt.objects[in.Key] = &memObject{
 			obj:      obj,
+			tags:     cloneMap(tags),
 			segments: []memSegment{{blob: blob, blobOffset: 0, size: newSize}},
 		}
 		bkt.bucket.LogicalBytes = bkt.bucket.LogicalBytes - oldSize + newSize
@@ -857,6 +882,17 @@ func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (s
 	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
 		return storage.Object{}, fmt.Errorf("%w: versioning is not supported", storage.ErrInvalidArgument)
 	}
+	replaceTags, err := storage.ParseTaggingDirective(in.TaggingDirective)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	var replaceTagMap map[string]string
+	if replaceTags {
+		if err := storage.ValidateObjectTags(in.Tags); err != nil {
+			return storage.Object{}, err
+		}
+		replaceTagMap = cloneMap(in.Tags)
+	}
 	if err := validateKey(in.SourceKey); err != nil {
 		return storage.Object{}, err
 	}
@@ -885,7 +921,7 @@ func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (s
 	}
 
 	var committed storage.Object
-	err := b.qm.Commit(ctx, nil, func(context.Context) error {
+	err = b.qm.Commit(ctx, nil, func(context.Context) error {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 
@@ -938,28 +974,49 @@ func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (s
 		now := time.Now().UTC()
 		b.nextObjID++
 		ct := srcObj.obj.ContentType
+		cc := srcObj.obj.CacheControl
+		cd := srcObj.obj.ContentDisposition
+		ce := srcObj.obj.ContentEncoding
+		cl := srcObj.obj.ContentLanguage
+		exp := srcObj.obj.Expires
 		um := cloneMap(srcObj.obj.UserMetadata)
 		if in.ReplaceMetadata {
 			ct = contentType
+			cc = in.CacheControl
+			cd = in.ContentDisposition
+			ce = in.ContentEncoding
+			cl = in.ContentLanguage
+			exp = in.Expires
 			um = cloneMap(userMeta)
+		}
+		newTags := cloneMap(srcObj.tags)
+		if replaceTags {
+			newTags = cloneMap(replaceTagMap)
 		}
 
 		newObj := storage.Object{
-			ID:           b.nextObjID,
-			BucketID:     dstBucket.bucket.ID,
-			Key:          in.DestKey,
-			VersionID:    "null",
-			IsLatest:     true,
-			Size:         srcObj.obj.Size,
-			ETag:         srcObj.obj.ETag,
-			SHA256:       cloneStringPtr(srcObj.obj.SHA256),
-			ContentType:  ct,
-			UserMetadata: um,
-			CreatedAt:    now,
-			UpdatedAt:    now,
+			ID:                 b.nextObjID,
+			BucketID:           dstBucket.bucket.ID,
+			Key:                in.DestKey,
+			VersionID:          "null",
+			IsLatest:           true,
+			Size:               srcObj.obj.Size,
+			ETag:               srcObj.obj.ETag,
+			SHA256:             cloneStringPtr(srcObj.obj.SHA256),
+			ContentType:        ct,
+			CacheControl:       cc,
+			ContentDisposition: cd,
+			ContentEncoding:    ce,
+			ContentLanguage:    cl,
+			Expires:            exp,
+			UserMetadata:       um,
+			TagCount:           len(newTags),
+			CreatedAt:          now,
+			UpdatedAt:          now,
 		}
 		dstBucket.objects[in.DestKey] = &memObject{
 			obj:      newObj,
+			tags:     newTags,
 			segments: newSegs,
 		}
 		dstBucket.bucket.LogicalBytes = dstBucket.bucket.LogicalBytes - oldDstSize + srcObj.obj.Size
@@ -1066,6 +1123,9 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 	if err != nil {
 		return storage.MultipartUpload{}, err
 	}
+	if err := storage.ValidateObjectTags(in.Tags); err != nil {
+		return storage.MultipartUpload{}, err
+	}
 
 	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
 		return storage.MultipartUpload{}, err
@@ -1088,16 +1148,22 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 	b.nextUploadID++
 	up := &memUpload{
 		upload: storage.MultipartUpload{
-			ID:           b.nextUploadID,
-			UploadID:     uploadID,
-			BucketID:     mb.bucket.ID,
-			Bucket:       in.Bucket,
-			Key:          in.Key,
-			ContentType:  contentType,
-			UserMetadata: cloneMap(userMeta),
-			ExpiresAt:    now.Add(b.multipartTTL),
-			CreatedAt:    now,
-			UpdatedAt:    now,
+			ID:                 b.nextUploadID,
+			UploadID:           uploadID,
+			BucketID:           mb.bucket.ID,
+			Bucket:             in.Bucket,
+			Key:                in.Key,
+			ContentType:        contentType,
+			CacheControl:       in.CacheControl,
+			ContentDisposition: in.ContentDisposition,
+			ContentEncoding:    in.ContentEncoding,
+			ContentLanguage:    in.ContentLanguage,
+			Expires:            in.Expires,
+			UserMetadata:       cloneMap(userMeta),
+			Tags:               cloneMap(in.Tags),
+			ExpiresAt:          now.Add(b.multipartTTL),
+			CreatedAt:          now,
+			UpdatedAt:          now,
 		},
 		parts: make(map[int]*memPart),
 	}
@@ -1475,22 +1541,30 @@ func (b *Backend) CompleteMultipartUpload(ctx context.Context, in storage.Comple
 		if curExists {
 			createdAt = cur.obj.CreatedAt
 		}
+		upTags := cloneMap(up.upload.Tags)
 		obj := storage.Object{
-			ID:           b.nextObjID,
-			BucketID:     mb.bucket.ID,
-			Key:          in.Key,
-			VersionID:    "null",
-			IsLatest:     true,
-			Size:         newSize,
-			ETag:         etag,
-			SHA256:       nil,
-			ContentType:  up.upload.ContentType,
-			UserMetadata: cloneMap(up.upload.UserMetadata),
-			CreatedAt:    createdAt,
-			UpdatedAt:    now,
+			ID:                 b.nextObjID,
+			BucketID:           mb.bucket.ID,
+			Key:                in.Key,
+			VersionID:          "null",
+			IsLatest:           true,
+			Size:               newSize,
+			ETag:               etag,
+			SHA256:             nil,
+			ContentType:        up.upload.ContentType,
+			CacheControl:       up.upload.CacheControl,
+			ContentDisposition: up.upload.ContentDisposition,
+			ContentEncoding:    up.upload.ContentEncoding,
+			ContentLanguage:    up.upload.ContentLanguage,
+			Expires:            up.upload.Expires,
+			UserMetadata:       cloneMap(up.upload.UserMetadata),
+			TagCount:           len(upTags),
+			CreatedAt:          createdAt,
+			UpdatedAt:          now,
 		}
 		mb.objects[in.Key] = &memObject{
 			obj:      obj,
+			tags:     upTags,
 			segments: newSegs,
 		}
 		mb.bucket.LogicalBytes = mb.bucket.LogicalBytes - up.upload.StagedBytes - oldObjSize + newSize
@@ -1776,6 +1850,222 @@ func (b *Backend) ListParts(ctx context.Context, in storage.ListPartsInput) (sto
 	return out, nil
 }
 
+// GetObjectTagging returns the tag set and version ID for an object in a `memory` bucket.
+func (b *Backend) GetObjectTagging(ctx context.Context, in storage.GetObjectTaggingInput) (storage.ObjectTaggingOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	if err := validateKey(in.Key); err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[in.Bucket]
+	if !exists || mb.deleting {
+		return storage.ObjectTaggingOutput{}, storage.ErrNoSuchBucket
+	}
+	mo, err := lookupObjectForTaggingLocked(mb, in.Key, in.VersionID)
+	if err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	return storage.ObjectTaggingOutput{
+		VersionID: mo.obj.VersionID,
+		Tags:      cloneMap(mo.tags),
+	}, nil
+}
+
+// PutObjectTagging replaces the tag set of an object in a `memory` bucket without modifying LastModified.
+func (b *Backend) PutObjectTagging(ctx context.Context, in storage.PutObjectTaggingInput) (storage.ObjectTaggingOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	if err := validateKey(in.Key); err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	if err := storage.ValidateObjectTags(in.Tags); err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[in.Bucket]
+	if !exists || mb.deleting {
+		return storage.ObjectTaggingOutput{}, storage.ErrNoSuchBucket
+	}
+	mo, err := lookupObjectForTaggingLocked(mb, in.Key, in.VersionID)
+	if err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	mo.tags = cloneMap(in.Tags)
+	mo.obj.TagCount = len(mo.tags)
+	return storage.ObjectTaggingOutput{
+		VersionID: mo.obj.VersionID,
+		Tags:      cloneMap(mo.tags),
+	}, nil
+}
+
+// DeleteObjectTagging clears all tags on an object in a `memory` bucket without modifying LastModified.
+func (b *Backend) DeleteObjectTagging(ctx context.Context, in storage.DeleteObjectTaggingInput) (storage.ObjectTaggingOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	if err := validateKey(in.Key); err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[in.Bucket]
+	if !exists || mb.deleting {
+		return storage.ObjectTaggingOutput{}, storage.ErrNoSuchBucket
+	}
+	mo, err := lookupObjectForTaggingLocked(mb, in.Key, in.VersionID)
+	if err != nil {
+		return storage.ObjectTaggingOutput{}, err
+	}
+	mo.tags = map[string]string{}
+	mo.obj.TagCount = 0
+	return storage.ObjectTaggingOutput{
+		VersionID: mo.obj.VersionID,
+		Tags:      map[string]string{},
+	}, nil
+}
+
+func lookupObjectForTaggingLocked(mb *memBucket, key, versionID string) (*memObject, error) {
+	mo, exists := mb.objects[key]
+	if !exists {
+		if versionID != "" {
+			return nil, storage.ErrNoSuchVersion
+		}
+		return nil, storage.ErrNoSuchKey
+	}
+	if versionID != "" && versionID != mo.obj.VersionID {
+		return nil, storage.ErrNoSuchVersion
+	}
+	if mo.obj.IsDeleteMarker {
+		return nil, storage.ErrMethodNotAllowed
+	}
+	return mo, nil
+}
+
+// GetBucketTagging returns the tag set for a `memory` bucket, or ErrNoSuchTagSet if empty.
+func (b *Backend) GetBucketTagging(ctx context.Context, bucket string) (map[string]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if bucket == "" {
+		return nil, storage.ErrInvalidBucketName
+	}
+
+	if b.gate != nil {
+		row, err := b.selectBucketRow(ctx, bucket)
+		if err != nil {
+			return nil, err
+		}
+		tags, err := storage.DecodeTagsJSON(row.TagsJSON)
+		if err != nil {
+			return nil, err
+		}
+
+		b.mu.Lock()
+		if mb, exists := b.buckets[bucket]; exists {
+			if mb.deleting && mb.bucket.ID == row.ID {
+				b.mu.Unlock()
+				return nil, storage.ErrNoSuchBucket
+			}
+			if !mb.deleting {
+				mb.tags = cloneMap(tags)
+			}
+		}
+		b.mu.Unlock()
+
+		if len(tags) == 0 {
+			return nil, storage.ErrNoSuchTagSet
+		}
+		return tags, nil
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return nil, storage.ErrNoSuchBucket
+	}
+	if len(mb.tags) == 0 {
+		return nil, storage.ErrNoSuchTagSet
+	}
+	return cloneMap(mb.tags), nil
+}
+
+// PutBucketTagging validates and replaces the tag set for a `memory` bucket, persisting to SQLite if attached.
+func (b *Backend) PutBucketTagging(ctx context.Context, bucket string, tags map[string]string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := storage.ValidateBucketTags(tags); err != nil {
+		return err
+	}
+	tagsJSON, err := storage.EncodeTagsJSON(tags)
+	if err != nil {
+		return err
+	}
+	if _, err := b.ensureBucket(ctx, bucket); err != nil {
+		return err
+	}
+
+	now := nowUTC(ctx)
+	if b.gate != nil {
+		if err := b.gate.Write(ctx, func(txCtx context.Context) error {
+			n, err := db.Table("buckets").
+				WhereEq("name", bucket).
+				WhereEq("storage_type", string(storage.StorageMemory)).
+				Update(txCtx, db.Values{
+					"tags_json":  tagsJSON,
+					"updated_at": now,
+				})
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return storage.ErrNoSuchBucket
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return storage.ErrNoSuchBucket
+	}
+	mb.tags = cloneMap(tags)
+	mb.bucket.UpdatedAt = now
+	return nil
+}
+
+// DeleteBucketTagging clears all tags on a `memory` bucket, persisting to SQLite if attached.
+func (b *Backend) DeleteBucketTagging(ctx context.Context, bucket string) error {
+	return b.PutBucketTagging(ctx, bucket, nil)
+}
+
 func (b *Backend) ensureBucket(ctx context.Context, name string) (*memBucket, error) {
 	if name == "" {
 		return nil, storage.ErrInvalidBucketName
@@ -1800,6 +2090,10 @@ func (b *Backend) ensureBucket(ctx context.Context, name string) (*memBucket, er
 	if err != nil {
 		return nil, err
 	}
+	tags, err := storage.DecodeTagsJSON(row.TagsJSON)
+	if err != nil {
+		return nil, err
+	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1813,6 +2107,7 @@ func (b *Backend) ensureBucket(ctx context.Context, name string) (*memBucket, er
 
 	mb := &memBucket{
 		bucket:  bucketFromRow(row),
+		tags:    tags,
 		objects: make(map[string]*memObject),
 		uploads: make(map[string]*memUpload),
 	}
@@ -1824,6 +2119,7 @@ func (b *Backend) selectBucketRow(ctx context.Context, name string) (bucketRow, 
 	row, err := db.SelectOne[bucketRow](
 		ctx,
 		`SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
+		        versioning_status, tags_json, lifecycle_json,
 		        max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		        created_at, updated_at
 		 FROM buckets WHERE name = ?`,
@@ -1898,20 +2194,30 @@ func bucketFromRow(row bucketRow) storage.Bucket {
 	if row.CORSRules != nil {
 		cors = *row.CORSRules
 	}
+	var lifecycle string
+	if row.LifecycleJSON != nil {
+		lifecycle = *row.LifecycleJSON
+	}
+	versioning := row.VersioningStatus
+	if versioning == "" {
+		versioning = storage.VersioningUnversioned
+	}
 	return storage.Bucket{
-		ID:              row.ID,
-		Name:            row.Name,
-		StorageType:     storage.StorageType(row.StorageType),
-		OwnerID:         cloneInt64Ptr(row.OwnerID),
-		AnonymousAccess: storage.AnonymousAccess(row.AnonymousAccess),
-		CORSRules:       cors,
-		MaxBytes:        row.MaxBytes,
-		MaxObjects:      row.MaxObjects,
-		LogicalBytes:    0,
-		ObjectCount:     0,
-		DirtyScan:       row.DirtyScan,
-		CreatedAt:       row.CreatedAt,
-		UpdatedAt:       row.UpdatedAt,
+		ID:               row.ID,
+		Name:             row.Name,
+		StorageType:      storage.StorageType(row.StorageType),
+		OwnerID:          cloneInt64Ptr(row.OwnerID),
+		AnonymousAccess:  storage.AnonymousAccess(row.AnonymousAccess),
+		CORSRules:        cors,
+		VersioningStatus: versioning,
+		LifecycleJSON:    lifecycle,
+		MaxBytes:         row.MaxBytes,
+		MaxObjects:       row.MaxObjects,
+		LogicalBytes:     0,
+		ObjectCount:      0,
+		DirtyScan:        row.DirtyScan,
+		CreatedAt:        row.CreatedAt,
+		UpdatedAt:        row.UpdatedAt,
 	}
 }
 
@@ -1969,6 +2275,7 @@ func cloneBucket(bkt storage.Bucket) storage.Bucket {
 }
 
 func cloneObject(obj storage.Object) storage.Object {
+	obj.NoncurrentSince = cloneTimePtr(obj.NoncurrentSince)
 	obj.SHA256 = cloneStringPtr(obj.SHA256)
 	obj.FileMtimeNs = cloneInt64Ptr(obj.FileMtimeNs)
 	obj.CorruptedAt = cloneTimePtr(obj.CorruptedAt)
@@ -1979,6 +2286,7 @@ func cloneObject(obj storage.Object) storage.Object {
 
 func cloneMultipartUpload(up storage.MultipartUpload) storage.MultipartUpload {
 	up.UserMetadata = cloneMap(up.UserMetadata)
+	up.Tags = cloneMap(up.Tags)
 	return up
 }
 

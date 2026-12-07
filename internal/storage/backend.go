@@ -36,4 +36,12 @@ type Backend interface {
 	AbortMultipartUpload(ctx context.Context, in AbortMultipartUploadInput) error
 	ListMultipartUploads(ctx context.Context, in ListMultipartUploadsInput) (ListMultipartUploadsOutput, error)
 	ListParts(ctx context.Context, in ListPartsInput) (ListPartsOutput, error)
+
+	GetObjectTagging(ctx context.Context, in GetObjectTaggingInput) (ObjectTaggingOutput, error)
+	PutObjectTagging(ctx context.Context, in PutObjectTaggingInput) (ObjectTaggingOutput, error)
+	DeleteObjectTagging(ctx context.Context, in DeleteObjectTaggingInput) (ObjectTaggingOutput, error)
+
+	GetBucketTagging(ctx context.Context, bucket string) (map[string]string, error)
+	PutBucketTagging(ctx context.Context, bucket string, tags map[string]string) error
+	DeleteBucketTagging(ctx context.Context, bucket string) error
 }
