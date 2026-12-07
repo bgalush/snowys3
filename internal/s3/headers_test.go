@@ -1,0 +1,103 @@
+package s3_test
+
+import (
+	"errors"
+	"net/http"
+	"testing"
+
+	"github.com/bgalush/snowys3/internal/s3"
+)
+
+func TestExtractObjectHTTPHeaders(t *testing.T) {
+	t.Run("extracts all five headers verbatim when non-streaming", func(t *testing.T) {
+		h := http.Header{
+			"Cache-Control":       {"max-age=3600, public"},
+			"Content-Disposition": {`attachment; filename="report.bin"`},
+			"Content-Encoding":    {"gzip"},
+			"Content-Language":    {"en-US"},
+			"Expires":             {"Wed, 21 Oct 2026 07:28:00 GMT"},
+		}
+		got, err := s3.ExtractObjectHTTPHeaders(h, false)
+		if err != nil {
+			t.Fatalf("ExtractObjectHTTPHeaders: %v", err)
+		}
+		if got.CacheControl != "max-age=3600, public" ||
+			got.ContentDisposition != `attachment; filename="report.bin"` ||
+			got.ContentEncoding != "gzip" ||
+			got.ContentLanguage != "en-US" ||
+			got.Expires != "Wed, 21 Oct 2026 07:28:00 GMT" {
+			t.Fatalf("unexpected extracted headers: %+v", got)
+		}
+	})
+
+	t.Run("strips aws-chunked framing token on streaming uploads", func(t *testing.T) {
+		cases := []struct {
+			name string
+			vals []string
+			want string
+		}{
+			{"only aws-chunked", []string{"aws-chunked"}, ""},
+			{"case-insensitive aws-chunked", []string{"AWS-CHUNKED"}, ""},
+			{"aws-chunked then gzip", []string{"aws-chunked, gzip"}, "gzip"},
+			{"gzip then aws-chunked", []string{"gzip, aws-chunked"}, "gzip"},
+			{"multi-header aws-chunked and br", []string{"aws-chunked", "br"}, "br"},
+			{"multiple encodings preserved", []string{"aws-chunked, gzip, br"}, "gzip, br"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h := http.Header{"Content-Encoding": tc.vals}
+				got, err := s3.ExtractObjectHTTPHeaders(h, true)
+				if err != nil {
+					t.Fatalf("ExtractObjectHTTPHeaders(%v): %v", tc.vals, err)
+				}
+				if got.ContentEncoding != tc.want {
+					t.Fatalf("ContentEncoding = %q, want %q", got.ContentEncoding, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects control characters", func(t *testing.T) {
+		h := http.Header{"Cache-Control": {"no-cache\r\nX-Injected: 1"}}
+		_, err := s3.ExtractObjectHTTPHeaders(h, false)
+		if !errors.Is(err, s3.ErrInvalidArgument) {
+			t.Fatalf("err = %v, want ErrInvalidArgument", err)
+		}
+	})
+}
+
+func TestParseObjectTaggingHeader(t *testing.T) {
+	t.Run("absent returns nil map", func(t *testing.T) {
+		tags, err := s3.ParseObjectTaggingHeader(http.Header{})
+		if err != nil || tags != nil {
+			t.Fatalf("got (%v, %v), want (nil, nil)", tags, err)
+		}
+	})
+
+	t.Run("valid tags parsed and validated", func(t *testing.T) {
+		h := http.Header{"X-Amz-Tagging": {"env=prod&team=ml+ops"}}
+		tags, err := s3.ParseObjectTaggingHeader(h)
+		if err != nil {
+			t.Fatalf("ParseObjectTaggingHeader: %v", err)
+		}
+		if len(tags) != 2 || tags["env"] != "prod" || tags["team"] != "ml ops" {
+			t.Fatalf("tags = %v", tags)
+		}
+	})
+
+	t.Run("rejects multiple x-amz-tagging headers", func(t *testing.T) {
+		h := http.Header{"X-Amz-Tagging": {"a=1", "b=2"}}
+		_, err := s3.ParseObjectTaggingHeader(h)
+		if !errors.Is(err, s3.ErrInvalidArgument) {
+			t.Fatalf("err = %v, want ErrInvalidArgument", err)
+		}
+	})
+
+	t.Run("rejects > 10 object tags with ErrInvalidTag", func(t *testing.T) {
+		h := http.Header{"X-Amz-Tagging": {"k1=1&k2=2&k3=3&k4=4&k5=5&k6=6&k7=7&k8=8&k9=9&k10=10&k11=11"}}
+		_, err := s3.ParseObjectTaggingHeader(h)
+		if !errors.Is(err, s3.ErrInvalidTag) {
+			t.Fatalf("err = %v, want ErrInvalidTag", err)
+		}
+	})
+}

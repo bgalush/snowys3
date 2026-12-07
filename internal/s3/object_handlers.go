@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"bytes"
 	"net/http"
 	"net/url"
 	"sort"
@@ -71,7 +72,7 @@ func parseOptionalHTTPRange(h http.Header) (*storage.ByteRange, error) {
 	return &br, nil
 }
 
-func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange *storage.ResolvedRange, ov responseHeaderOverrides) int {
+func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange *storage.ResolvedRange, ov responseHeaderOverrides, includeTagCount bool) int {
 	h := w.Header()
 
 	contentType := storage.NormalizeContentType(obj.ContentType)
@@ -83,8 +84,12 @@ func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange
 	h.Set("Last-Modified", obj.UpdatedAt.UTC().Format(http.TimeFormat))
 	h.Set("Accept-Ranges", "bytes")
 
+	writePersistedObjectHTTPHeaders(h, obj)
 	applyResponseHeaderOverrides(h, ov)
 	writeUserMetadataHeaders(h, obj.UserMetadata)
+	if includeTagCount && obj.TagCount > 0 {
+		h.Set("x-amz-tagging-count", strconv.Itoa(obj.TagCount))
+	}
 
 	if resolvedRange != nil {
 		h.Set("Content-Range", resolvedRange.ContentRangeHeader())
@@ -93,6 +98,24 @@ func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange
 	}
 	h.Set("Content-Length", strconv.FormatInt(obj.Size, 10))
 	return http.StatusOK
+}
+
+func writePersistedObjectHTTPHeaders(h http.Header, obj storage.Object) {
+	if obj.CacheControl != "" {
+		h.Set("Cache-Control", obj.CacheControl)
+	}
+	if obj.ContentDisposition != "" {
+		h.Set("Content-Disposition", obj.ContentDisposition)
+	}
+	if obj.ContentEncoding != "" {
+		h.Set("Content-Encoding", obj.ContentEncoding)
+	}
+	if obj.ContentLanguage != "" {
+		h.Set("Content-Language", obj.ContentLanguage)
+	}
+	if obj.Expires != "" {
+		h.Set("Expires", obj.Expires)
+	}
 }
 
 func applyResponseHeaderOverrides(h http.Header, ov responseHeaderOverrides) {
@@ -157,6 +180,14 @@ func (rc *requestContext) handlePutObject() error {
 	if err != nil {
 		return err
 	}
+	httpHdrs, err := ExtractObjectHTTPHeaders(rc.r.Header, rc.isStreamingUpload())
+	if err != nil {
+		return err
+	}
+	tags, err := ParseObjectTaggingHeader(rc.r.Header)
+	if err != nil {
+		return err
+	}
 	checksumSpec, err := ParseChecksumHeaders(rc.r.Header)
 	if err != nil {
 		return err
@@ -173,14 +204,20 @@ func (rc *requestContext) handlePutObject() error {
 	checksumSpec.ResolveTrailer = resolveTrailer
 
 	obj, err := rc.svc.Store.PutObject(rc.ctx(), storage.PutObjectInput{
-		Bucket:        bkt.Name,
-		Key:           rc.target.Key,
-		ContentLength: rc.resolvedUploadContentLength(),
-		Body:          bodyReader,
-		ContentType:   rc.r.Header.Get("Content-Type"),
-		UserMetadata:  userMeta,
-		Preconditions: cond,
-		Checksum:      checksumSpec,
+		Bucket:             bkt.Name,
+		Key:                rc.target.Key,
+		ContentLength:      rc.resolvedUploadContentLength(),
+		Body:               bodyReader,
+		ContentType:        rc.r.Header.Get("Content-Type"),
+		CacheControl:       httpHdrs.CacheControl,
+		ContentDisposition: httpHdrs.ContentDisposition,
+		ContentEncoding:    httpHdrs.ContentEncoding,
+		ContentLanguage:    httpHdrs.ContentLanguage,
+		Expires:            httpHdrs.Expires,
+		UserMetadata:       userMeta,
+		Tags:               tags,
+		Preconditions:      cond,
+		Checksum:           checksumSpec,
 	})
 	if err != nil {
 		return err
@@ -230,7 +267,7 @@ func (rc *requestContext) handleGetObject() error {
 		defer func() { _ = out.Body.Close() }()
 	}
 
-	status := writeObjectHeaders(rc.w, out.Object, out.ContentRange, ov)
+	status := writeObjectHeaders(rc.w, out.Object, out.ContentRange, ov, rc.verified != nil)
 	rc.w.WriteHeader(status)
 
 	if out.Body != nil {
@@ -288,7 +325,7 @@ func (rc *requestContext) handleHeadObject() error {
 		resolvedRange = &rr
 	}
 
-	status := writeObjectHeaders(rc.w, obj, resolvedRange, ov)
+	status := writeObjectHeaders(rc.w, obj, resolvedRange, ov, rc.verified != nil)
 	rc.w.WriteHeader(status)
 	return nil
 }
@@ -336,6 +373,10 @@ func (rc *requestContext) handleCopyObject() error {
 	if err != nil {
 		return err
 	}
+	replaceTags, err := ParseTaggingDirective(rc.r.Header.Get("X-Amz-Tagging-Directive"))
+	if err != nil {
+		return err
+	}
 	srcCond, err := ParseCopySourcePreconditions(rc.r.Header)
 	if err != nil {
 		return err
@@ -366,7 +407,7 @@ func (rc *requestContext) handleCopyObject() error {
 	}); err != nil {
 		return err
 	}
-	if srcBkt.Name == dstBkt.Name && src.Key == rc.target.Key && !replaceMeta {
+	if srcBkt.Name == dstBkt.Name && src.Key == rc.target.Key && !replaceMeta && !replaceTags {
 		return WrapError(
 			http.StatusBadRequest,
 			"InvalidRequest",
@@ -375,12 +416,14 @@ func (rc *requestContext) handleCopyObject() error {
 		)
 	}
 
-	var userMeta map[string]string
-	if replaceMeta {
-		userMeta, err = ExtractUserMetadata(rc.r.Header)
-		if err != nil {
-			return err
-		}
+	userMeta, httpHdrs, tags, err := extractCopyMetadataAndTags(rc.r.Header, replaceMeta, replaceTags)
+	if err != nil {
+		return err
+	}
+
+	taggingDirective := storage.TaggingDirectiveCopy
+	if replaceTags {
+		taggingDirective = storage.TaggingDirectiveReplace
 	}
 
 	obj, err := rc.svc.Store.CopyObject(rc.ctx(), storage.CopyObjectInput{
@@ -390,8 +433,15 @@ func (rc *requestContext) handleCopyObject() error {
 		DestBucket:          dstBkt.Name,
 		DestKey:             rc.target.Key,
 		ContentType:         rc.r.Header.Get("Content-Type"),
+		CacheControl:        httpHdrs.CacheControl,
+		ContentDisposition:  httpHdrs.ContentDisposition,
+		ContentEncoding:     httpHdrs.ContentEncoding,
+		ContentLanguage:     httpHdrs.ContentLanguage,
+		Expires:             httpHdrs.Expires,
 		UserMetadata:        userMeta,
 		ReplaceMetadata:     replaceMeta,
+		Tags:                tags,
+		TaggingDirective:    taggingDirective,
 		SourcePreconditions: srcCond,
 		DestPreconditions:   dstCond,
 	})
@@ -400,6 +450,120 @@ func (rc *requestContext) handleCopyObject() error {
 	}
 
 	return rc.writeXML(http.StatusOK, BuildCopyObjectResult(obj))
+}
+
+func extractCopyMetadataAndTags(h http.Header, replaceMeta, replaceTags bool) (map[string]string, ObjectHTTPHeaders, map[string]string, error) {
+	var (
+		userMeta map[string]string
+		httpHdrs ObjectHTTPHeaders
+		tags     map[string]string
+		err      error
+	)
+	if replaceMeta {
+		if userMeta, err = ExtractUserMetadata(h); err != nil {
+			return nil, ObjectHTTPHeaders{}, nil, err
+		}
+		if httpHdrs, err = ExtractObjectHTTPHeaders(h, false); err != nil {
+			return nil, ObjectHTTPHeaders{}, nil, err
+		}
+	}
+	if replaceTags {
+		if tags, err = ParseObjectTaggingHeader(h); err != nil {
+			return nil, ObjectHTTPHeaders{}, nil, err
+		}
+	}
+	return userMeta, httpHdrs, tags, nil
+}
+
+func (rc *requestContext) handleGetObjectTagging() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{
+		Action: models.PermRead,
+		Key:    rc.target.Key,
+	}); err != nil {
+		return err
+	}
+
+	out, err := rc.svc.Store.GetObjectTagging(rc.ctx(), storage.GetObjectTaggingInput{
+		Bucket: bkt.Name,
+		Key:    rc.target.Key,
+	})
+	if err != nil {
+		return err
+	}
+	return rc.writeXML(http.StatusOK, BuildTaggingXML(out.Tags))
+}
+
+func (rc *requestContext) handlePutObjectTagging() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{
+		Action: models.PermWrite,
+		Key:    rc.target.Key,
+	}); err != nil {
+		return err
+	}
+
+	data, err := rc.readAndVerifyBody(MaxConfigXMLBytes, ErrMalformedXML, true)
+	if err != nil {
+		return err
+	}
+	tags, err := ParseTaggingXML(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	if err := ValidateTagSet(tags, MaxObjectTags); err != nil {
+		return err
+	}
+
+	if _, err := rc.svc.Store.PutObjectTagging(rc.ctx(), storage.PutObjectTaggingInput{
+		Bucket: bkt.Name,
+		Key:    rc.target.Key,
+		Tags:   tags,
+	}); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+func (rc *requestContext) handleDeleteObjectTagging() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{
+		Action: models.PermWrite,
+		Key:    rc.target.Key,
+	}); err != nil {
+		return err
+	}
+
+	if _, err := rc.svc.Store.DeleteObjectTagging(rc.ctx(), storage.DeleteObjectTaggingInput{
+		Bucket: bkt.Name,
+		Key:    rc.target.Key,
+	}); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (rc *requestContext) handleRenameObject() error {

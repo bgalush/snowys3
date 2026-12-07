@@ -153,23 +153,26 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 	}
 
 	type bucketRow struct {
-		ID              int64     `db:"id"`
-		Name            string    `db:"name"`
-		StorageType     string    `db:"storage_type"`
-		OwnerID         *int64    `db:"owner_id"`
-		AnonymousAccess string    `db:"anonymous_access"`
-		CORSRules       *string   `db:"cors_rules"`
-		MaxBytes        int64     `db:"max_bytes"`
-		MaxObjects      int64     `db:"max_objects"`
-		LogicalBytes    int64     `db:"logical_bytes"`
-		ObjectCount     int64     `db:"object_count"`
-		DirtyScan       bool      `db:"dirty_scan"`
-		CreatedAt       time.Time `db:"created_at"`
-		UpdatedAt       time.Time `db:"updated_at"`
+		ID               int64     `db:"id"`
+		Name             string    `db:"name"`
+		StorageType      string    `db:"storage_type"`
+		OwnerID          *int64    `db:"owner_id"`
+		AnonymousAccess  string    `db:"anonymous_access"`
+		CORSRules        *string   `db:"cors_rules"`
+		VersioningStatus string    `db:"versioning_status"`
+		LifecycleJSON    *string   `db:"lifecycle_json"`
+		MaxBytes         int64     `db:"max_bytes"`
+		MaxObjects       int64     `db:"max_objects"`
+		LogicalBytes     int64     `db:"logical_bytes"`
+		ObjectCount      int64     `db:"object_count"`
+		DirtyScan        bool      `db:"dirty_scan"`
+		CreatedAt        time.Time `db:"created_at"`
+		UpdatedAt        time.Time `db:"updated_at"`
 	}
 
 	rows, err := db.Select[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
+		       versioning_status, lifecycle_json,
 		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
@@ -185,20 +188,26 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 		if r.CORSRules != nil {
 			cors = *r.CORSRules
 		}
+		var lifecycle string
+		if r.LifecycleJSON != nil {
+			lifecycle = *r.LifecycleJSON
+		}
 		bkt := Bucket{
-			ID:              r.ID,
-			Name:            r.Name,
-			StorageType:     StorageType(r.StorageType),
-			OwnerID:         r.OwnerID,
-			AnonymousAccess: AnonymousAccess(r.AnonymousAccess),
-			CORSRules:       cors,
-			MaxBytes:        r.MaxBytes,
-			MaxObjects:      r.MaxObjects,
-			LogicalBytes:    r.LogicalBytes,
-			ObjectCount:     r.ObjectCount,
-			DirtyScan:       r.DirtyScan,
-			CreatedAt:       r.CreatedAt,
-			UpdatedAt:       r.UpdatedAt,
+			ID:               r.ID,
+			Name:             r.Name,
+			StorageType:      StorageType(r.StorageType),
+			OwnerID:          r.OwnerID,
+			AnonymousAccess:  AnonymousAccess(r.AnonymousAccess),
+			CORSRules:        cors,
+			VersioningStatus: r.VersioningStatus,
+			LifecycleJSON:    lifecycle,
+			MaxBytes:         r.MaxBytes,
+			MaxObjects:       r.MaxObjects,
+			LogicalBytes:     r.LogicalBytes,
+			ObjectCount:      r.ObjectCount,
+			DirtyScan:        r.DirtyScan,
+			CreatedAt:        r.CreatedAt,
+			UpdatedAt:        r.UpdatedAt,
 		}
 		if bkt.StorageType == StorageMemory && s.memory != nil {
 			if live, liveErr := s.memory.GetBucket(ctx, bkt.Name); liveErr == nil {
@@ -302,6 +311,15 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
 		return Object{}, fmt.Errorf("%w: versioned copy is not supported in v1", ErrInvalidArgument)
 	}
+	replaceTags, err := ParseTaggingDirective(in.TaggingDirective)
+	if err != nil {
+		return Object{}, err
+	}
+	if replaceTags {
+		if err := ValidateObjectTags(in.Tags); err != nil {
+			return Object{}, err
+		}
+	}
 
 	srcB, err := s.resolveBucketBackend(ctx, in.SourceBucket)
 	if err != nil {
@@ -341,20 +359,51 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 	}
 
 	contentType := getOut.Object.ContentType
+	cacheControl := getOut.Object.CacheControl
+	contentDisposition := getOut.Object.ContentDisposition
+	contentEncoding := getOut.Object.ContentEncoding
+	contentLanguage := getOut.Object.ContentLanguage
+	expires := getOut.Object.Expires
 	userMeta := getOut.Object.UserMetadata
 	if in.ReplaceMetadata {
 		contentType = in.ContentType
+		cacheControl = in.CacheControl
+		contentDisposition = in.ContentDisposition
+		contentEncoding = in.ContentEncoding
+		contentLanguage = in.ContentLanguage
+		expires = in.Expires
 		userMeta = in.UserMetadata
 	}
 
+	var tags map[string]string
+	if replaceTags {
+		tags = in.Tags
+	} else if getOut.Object.TagCount > 0 {
+		tagOut, tagErr := srcB.GetObjectTagging(ctx, GetObjectTaggingInput{
+			Bucket:    in.SourceBucket,
+			Key:       in.SourceKey,
+			VersionID: in.SourceVersionID,
+		})
+		if tagErr != nil {
+			return Object{}, tagErr
+		}
+		tags = tagOut.Tags
+	}
+
 	return dstB.PutObject(ctx, PutObjectInput{
-		Bucket:        in.DestBucket,
-		Key:           in.DestKey,
-		ContentLength: getOut.Object.Size,
-		Body:          getOut.Body,
-		ContentType:   contentType,
-		UserMetadata:  userMeta,
-		Preconditions: in.DestPreconditions,
+		Bucket:             in.DestBucket,
+		Key:                in.DestKey,
+		ContentLength:      getOut.Object.Size,
+		Body:               getOut.Body,
+		ContentType:        contentType,
+		CacheControl:       cacheControl,
+		ContentDisposition: contentDisposition,
+		ContentEncoding:    contentEncoding,
+		ContentLanguage:    contentLanguage,
+		Expires:            expires,
+		UserMetadata:       userMeta,
+		Tags:               tags,
+		Preconditions:      in.DestPreconditions,
 	})
 }
 
@@ -494,4 +543,58 @@ func (s *Store) ListParts(ctx context.Context, in ListPartsInput) (ListPartsOutp
 		return ListPartsOutput{}, err
 	}
 	return b.ListParts(ctx, in)
+}
+
+// GetObjectTagging routes object tag lookup to the bucket's backend.
+func (s *Store) GetObjectTagging(ctx context.Context, in GetObjectTaggingInput) (ObjectTaggingOutput, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return ObjectTaggingOutput{}, err
+	}
+	return b.GetObjectTagging(ctx, in)
+}
+
+// PutObjectTagging routes object tag replacement to the bucket's backend.
+func (s *Store) PutObjectTagging(ctx context.Context, in PutObjectTaggingInput) (ObjectTaggingOutput, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return ObjectTaggingOutput{}, err
+	}
+	return b.PutObjectTagging(ctx, in)
+}
+
+// DeleteObjectTagging routes object tag deletion to the bucket's backend.
+func (s *Store) DeleteObjectTagging(ctx context.Context, in DeleteObjectTaggingInput) (ObjectTaggingOutput, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return ObjectTaggingOutput{}, err
+	}
+	return b.DeleteObjectTagging(ctx, in)
+}
+
+// GetBucketTagging routes bucket tag lookup to the bucket's backend.
+func (s *Store) GetBucketTagging(ctx context.Context, bucket string) (map[string]string, error) {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return nil, err
+	}
+	return b.GetBucketTagging(ctx, bucket)
+}
+
+// PutBucketTagging routes bucket tag replacement to the bucket's backend.
+func (s *Store) PutBucketTagging(ctx context.Context, bucket string, tags map[string]string) error {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.PutBucketTagging(ctx, bucket, tags)
+}
+
+// DeleteBucketTagging routes bucket tag deletion to the bucket's backend.
+func (s *Store) DeleteBucketTagging(ctx context.Context, bucket string) error {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.DeleteBucketTagging(ctx, bucket)
 }

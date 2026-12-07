@@ -30,6 +30,10 @@ var (
 	ErrBadDigest           = errors.New("the Content-MD5 or checksum you specified did not match what we received")
 	ErrInvalidDigest       = errors.New("the Content-MD5 or checksum you specified is not valid")
 	ErrInvalidArgument     = errors.New("invalid argument")
+	ErrInvalidTag          = errors.New("the tag provided was not a valid tag")
+	ErrNoSuchTagSet        = errors.New("the TagSet does not exist")
+	ErrMethodNotAllowed    = errors.New("the specified method is not allowed against this resource")
+	ErrNoSuchVersion       = errors.New("the specified version does not exist")
 )
 
 type errorMapping struct {
@@ -61,6 +65,10 @@ var errorMappings = []errorMapping{
 	{sentinel: ErrBadDigest, httpStatus: http.StatusBadRequest, code: "BadDigest"},
 	{sentinel: ErrInvalidDigest, httpStatus: http.StatusBadRequest, code: "InvalidDigest"},
 	{sentinel: ErrInvalidArgument, httpStatus: http.StatusBadRequest, code: "InvalidArgument"},
+	{sentinel: ErrInvalidTag, httpStatus: http.StatusBadRequest, code: "InvalidTag"},
+	{sentinel: ErrNoSuchTagSet, httpStatus: http.StatusNotFound, code: "NoSuchTagSet"},
+	{sentinel: ErrMethodNotAllowed, httpStatus: http.StatusMethodNotAllowed, code: "MethodNotAllowed"},
+	{sentinel: ErrNoSuchVersion, httpStatus: http.StatusNotFound, code: "NoSuchVersion"},
 }
 
 // S3Error carries an S3 protocol HTTP status, error code, message, and optional underlying sentinel.

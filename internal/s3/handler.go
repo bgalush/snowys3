@@ -87,6 +87,9 @@ func buildRouteTable() map[routeKey]routeEntry {
 		{targetBucket, http.MethodGet, subLocation}:             {metrics.S3OpGetBucketLocation, (*requestContext).handleGetBucketLocation},
 		{targetBucket, http.MethodGet, subVersioning}:           {metrics.S3OpGetBucketVersioning, (*requestContext).handleGetBucketVersioning},
 		{targetBucket, http.MethodPut, subVersioning}:           {metrics.S3OpUnknown, handleNotImplemented},
+		{targetBucket, http.MethodGet, subTagging}:              {metrics.S3OpGetBucketTagging, (*requestContext).handleGetBucketTagging},
+		{targetBucket, http.MethodPut, subTagging}:              {metrics.S3OpPutBucketTagging, (*requestContext).handlePutBucketTagging},
+		{targetBucket, http.MethodDelete, subTagging}:           {metrics.S3OpDeleteBucketTagging, (*requestContext).handleDeleteBucketTagging},
 		{targetBucket, http.MethodGet, subPolicy}:               {metrics.S3OpGetBucketPolicy, (*requestContext).handleGetBucketPolicy},
 		{targetBucket, http.MethodPut, subPolicy}:               {metrics.S3OpPutBucketPolicy, (*requestContext).handlePutBucketPolicy},
 		{targetBucket, http.MethodDelete, subPolicy}:            {metrics.S3OpDeleteBucketPolicy, (*requestContext).handleDeleteBucketPolicy},
@@ -106,6 +109,9 @@ func buildRouteTable() map[routeKey]routeEntry {
 		{targetObject, http.MethodGet, subNone}:         {metrics.S3OpGetObject, (*requestContext).handleGetObject},
 		{targetObject, http.MethodHead, subNone}:        {metrics.S3OpHeadObject, (*requestContext).handleHeadObject},
 		{targetObject, http.MethodDelete, subNone}:      {metrics.S3OpDeleteObject, (*requestContext).handleDeleteObject},
+		{targetObject, http.MethodGet, subTagging}:      {metrics.S3OpGetObjectTagging, (*requestContext).handleGetObjectTagging},
+		{targetObject, http.MethodPut, subTagging}:      {metrics.S3OpPutObjectTagging, (*requestContext).handlePutObjectTagging},
+		{targetObject, http.MethodDelete, subTagging}:   {metrics.S3OpDeleteObjectTagging, (*requestContext).handleDeleteObjectTagging},
 		{targetObject, http.MethodPut, subRenameObject}: {metrics.S3OpRenameObject, (*requestContext).handleRenameObject},
 		{targetObject, http.MethodGet, subACL}:          {metrics.S3OpUnknown, (*requestContext).handleGetObjectACL},
 		{targetObject, http.MethodPut, subACL}:          {metrics.S3OpUnknown, (*requestContext).handlePutObjectACL},
@@ -211,7 +217,7 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 		return sub == subNone
 	case targetBucket:
 		switch sub {
-		case subNone, subListType, subUploads, subLocation, subVersioning,
+		case subNone, subListType, subUploads, subLocation, subVersioning, subTagging,
 			subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
 			return true
 		case subUploadID, subPartNumberUploadID, subRenameObject:
@@ -221,7 +227,7 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 		}
 	case targetObject:
 		switch sub {
-		case subNone, subUploads, subACL, subUploadID, subPartNumberUploadID, subRenameObject:
+		case subNone, subUploads, subTagging, subACL, subUploadID, subPartNumberUploadID, subRenameObject:
 			return true
 		case subListType, subLocation, subVersioning, subPolicy, subCORS, subDelete, subOwnershipControls:
 			return false
@@ -392,6 +398,20 @@ func (rc *requestContext) resolveBucketOwnerXML(bkt *storage.Bucket) *Owner {
 		return &Owner{ID: idStr}
 	}
 	return &Owner{ID: idStr, DisplayName: u.Username}
+}
+
+func (rc *requestContext) isStreamingUpload() bool {
+	if rc.verified == nil {
+		return false
+	}
+	switch rc.verified.PayloadMode {
+	case sigv4.PayloadStreamingSigned, sigv4.PayloadStreamingSignedTrailer, sigv4.PayloadStreamingUnsignedTrailer:
+		return true
+	case sigv4.PayloadUnsigned, sigv4.PayloadHexSHA256:
+		return false
+	default:
+		return false
+	}
 }
 
 func (rc *requestContext) resolvedUploadContentLength() int64 {

@@ -489,6 +489,35 @@ func TestAuthorizeCapabilityMatrixAndFilterListBuckets(t *testing.T) {
 		t.Fatalf("unscoped wildcard write grant should allow CanCreateBucket: %v", err)
 	}
 
+	// CanManageBucketConfig checks (admin or bucket owner only; never collaborators or auditors).
+	if err := s3auth.CanManageBucketConfig(ctx, adminInherit, &sharedBucket); err != nil {
+		t.Fatalf("admin CanManageBucketConfig: %v", err)
+	}
+	if err := s3auth.CanManageBucketConfig(ctx, memberInherit, &ownedBucket); err != nil {
+		t.Fatalf("owner CanManageBucketConfig: %v", err)
+	}
+	if err := s3auth.CanManageBucketConfig(ctx, memberInherit, &sharedBucket); !errors.Is(err, s3auth.ErrAccessDenied) {
+		t.Fatalf("non-owner collaborator CanManageBucketConfig err = %v, want ErrAccessDenied", err)
+	}
+	if err := s3auth.CanManageBucketConfig(ctx, auditorInherit, &sharedBucket); !errors.Is(err, s3auth.ErrAccessDenied) {
+		t.Fatalf("auditor CanManageBucketConfig err = %v, want ErrAccessDenied", err)
+	}
+	if err := s3auth.CanManageBucketConfig(ctx, prefixWildcardCred, &backupsBucket); !errors.Is(err, s3auth.ErrAccessDenied) {
+		t.Fatalf("prefix-scoped cred CanManageBucketConfig err = %v, want ErrAccessDenied", err)
+	}
+	if err := s3auth.CanManageBucketConfig(ctx, unscopedDeleteCred, &backupsBucket); !errors.Is(err, s3auth.ErrAccessDenied) {
+		t.Fatalf("delete-only cred CanManageBucketConfig err = %v, want ErrAccessDenied", err)
+	}
+	unscopedManageCred := s3auth.NewCredential(models.S3Credential{
+		UserID: admin.ID,
+		Grants: models.CredentialGrants{Rules: []models.CredentialGrant{
+			{Bucket: "backups", KeyPrefix: "", Actions: []models.GrantPermission{models.PermManage}},
+		}},
+	}, admin, codec)
+	if err := s3auth.CanManageBucketConfig(ctx, unscopedManageCred, &backupsBucket); err != nil {
+		t.Fatalf("unscoped manage cred CanManageBucketConfig: %v", err)
+	}
+
 	// FilterListBuckets checks.
 	allBuckets := []storage.Bucket{ownedBucket, sharedBucket, publicBucket, backupsBucket}
 	adminVisible, err := s3auth.FilterListBuckets(ctx, resticCred, allBuckets)

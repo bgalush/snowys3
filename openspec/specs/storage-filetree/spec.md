@@ -66,3 +66,10 @@ On `filetree` `CompleteMultipartUpload`, the backend MUST stream-concatenate `.s
 #### Scenario: File versus directory path collision returns 409 Conflict
 - **WHEN** regular file `a` exists in a `filetree` bucket and a client uploads `a/b`
 - **THEN** the server rejects the upload with `409 Conflict` and leaves file `a` intact
+
+### Requirement: Filetree Object Tags and HTTP Header Persistence
+For `filetree` buckets, object tags (`tags_json`) and persisted HTTP headers (`Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`) SHALL be stored exclusively in SQLite metadata rows with zero per-object sidecar files on disk, preserving the plain POSIX `buckets/{bucket}/{key}` directory tree.
+
+#### Scenario: Tagging a filetree object creates no sidecar files on disk
+- **WHEN** a client uploads `photos/trip.jpg` with `Cache-Control: max-age=60` and calls `PutObjectTagging` on a `filetree` bucket
+- **THEN** `HeadObject` and `GetObjectTagging` return the persisted header and tags while `buckets/photos/` contains only `trip.jpg` and zero sidecar files

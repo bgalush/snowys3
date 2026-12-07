@@ -25,6 +25,7 @@ const (
 	subUploads
 	subLocation
 	subVersioning
+	subTagging
 	subPolicy
 	subCORS
 	subDelete
@@ -244,6 +245,7 @@ var allowedSubresourceParams = map[string]subresourceKind{
 	"uploads":           subUploads,
 	"location":          subLocation,
 	"versioning":        subVersioning,
+	"tagging":           subTagging,
 	"policy":            subPolicy,
 	"cors":              subCORS,
 	"delete":            subDelete,

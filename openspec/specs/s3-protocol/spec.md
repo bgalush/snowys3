@@ -7,7 +7,7 @@ Defines SnowyS3's S3 HTTP protocol surface, strict subresource routing safety, p
 ## Requirements
 
 ### Requirement: Closed Subresource Routing Allowlist
-S3 dispatchers MUST allowlist only implemented subresources (`list-type`, `uploads`, `location`, `versioning`, `policy`, `cors`, `delete`, `ownershipControls`, `acl`, `uploadId`, `partNumber`, `renameObject`), listing params (`prefix`, `delimiter`, `marker`, `continuation-token`, `start-after`, `fetch-owner`, `*-marker`, `max-*`, `encoding-type`), `response-*`, `X-Amz-*`, and `x-id`, returning `501 NotImplemented` for unrecognized subresources.
+S3 dispatchers MUST allowlist only implemented subresources (`list-type`, `uploads`, `location`, `versioning`, `tagging`, `policy`, `cors`, `delete`, `ownershipControls`, `acl`, `uploadId`, `partNumber`, `renameObject`), listing params (`prefix`, `delimiter`, `marker`, `continuation-token`, `start-after`, `fetch-owner`, `*-marker`, `max-*`, `encoding-type`), `response-*`, `X-Amz-*`, and `x-id`, returning `501 NotImplemented` for unrecognized subresources.
 
 #### Scenario: Unsupported bucket subresource delete does not delete bucket
 - **WHEN** an S3 client sends `DELETE /{bucket}?encryption` or `DELETE /{bucket}?lifecycle`
@@ -62,3 +62,48 @@ The HTTP entrypoint MUST dispatch S3 requests without Go `http.ServeMux` path cl
 #### Scenario: POST upload missing policy before file part fails without buffering file
 - **WHEN** a client submits `multipart/form-data` `POST /{bucket}` with the `file` part appearing before `policy` or `X-Amz-Signature`
 - **THEN** the server rejects the request with `400 InvalidPolicyDocument` before staging the `file` payload
+
+### Requirement: S3 Object HTTP Header Persistence
+The S3 data plane SHALL persist `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, and `Expires` across `PutObject`, `CreateMultipartUpload`/`CompleteMultipartUpload`, and `CopyObject` (`x-amz-metadata-directive` `COPY` default or `REPLACE`) across all three bucket kinds, returning them on `HeadObject` and `GetObject` with `response-*` query overrides taking precedence on `GetObject`.
+
+#### Scenario: PutObject and CompleteMultipartUpload persist standard HTTP headers
+- **WHEN** a client uploads an object with `Cache-Control: max-age=3600`, `Content-Disposition: attachment; filename="a.bin"`, `Content-Encoding: gzip`, `Content-Language: en-US`, and `Expires`
+- **THEN** subsequent `HeadObject` and `GetObject` responses return those exact HTTP header values
+
+#### Scenario: CopyObject respects MetadataDirective COPY and REPLACE for HTTP headers
+- **WHEN** a client copies an object with `x-amz-metadata-directive: COPY` versus `REPLACE`
+- **THEN** `COPY` preserves the source object's persisted HTTP headers while `REPLACE` applies only the HTTP headers supplied on the `CopyObject` request
+
+#### Scenario: GetObject response query parameters override persisted HTTP headers
+- **WHEN** a client calls `GetObject` with `response-cache-control=no-store` on an object whose persisted `Cache-Control` is `max-age=3600`
+- **THEN** the `GetObject` response emits `Cache-Control: no-store` while leaving the stored `Cache-Control` unchanged
+
+### Requirement: Object Tagging API and Header Semantics
+The S3 data plane SHALL implement `Get/Put/DeleteObjectTagging` (`?tagging`), `x-amz-tagging` on `PutObject`, `CreateMultipartUpload`, `CopyObject`, and `POST`, `x-amz-tagging-directive` (`COPY`|`REPLACE`), and `x-amz-tagging-count` on `Get`/`HeadObject` when tags exist. Object tags MUST enforce at most 10 unique keys (`1..128` chars, value `0..256`, S3 charset; `400 InvalidTag`), requiring `read` to get and `write` to put or delete.
+
+#### Scenario: PutObject with x-amz-tagging returns x-amz-tagging-count on HeadObject
+- **WHEN** a client uploads an object with `x-amz-tagging: env=prod&team=ml`
+- **THEN** `GetObjectTagging` returns both tags and `HeadObject`/`GetObject` include `x-amz-tagging-count: 2`
+
+#### Scenario: Invalid or excess object tags rejected with 400 InvalidTag
+- **WHEN** a client sends `PutObjectTagging` with 11 tags, duplicate keys, a key longer than 128 characters, or disallowed characters
+- **THEN** the server rejects the request with `400 InvalidTag` and leaves existing tags unchanged
+
+#### Scenario: CopyObject respects x-amz-tagging-directive COPY and REPLACE
+- **WHEN** a client calls `CopyObject` with default/`COPY` versus `x-amz-tagging-directive: REPLACE`
+- **THEN** `COPY` copies the source object's tags onto the destination while `REPLACE` sets only the tags from the copy request's `x-amz-tagging` header
+
+### Requirement: Bucket Tagging API
+The S3 data plane SHALL implement `GetBucketTagging` (returning `404 NoSuchTagSet` when no tags exist), `PutBucketTagging`, and `DeleteBucketTagging` (`/{bucket}?tagging`) across all three bucket kinds, enforcing at most 50 unique tags (key `1..128`, value `0..256`, S3 charset; `400 InvalidTag`) and restricting all bucket tagging operations to `admin` and the bucket owner (`403 AccessDenied`).
+
+#### Scenario: Bucket owner sets, reads, and deletes bucket tags
+- **WHEN** a bucket owner calls `PutBucketTagging`, then `GetBucketTagging`, then `DeleteBucketTagging`, and calls `GetBucketTagging` again
+- **THEN** the first `GetBucketTagging` returns the stored tag set, `DeleteBucketTagging` returns `204 No Content`, and the final `GetBucketTagging` returns `404 NoSuchTagSet`
+
+#### Scenario: Non-owner caller denied bucket tagging access
+- **WHEN** a non-admin user who is not the bucket owner calls `GetBucketTagging` or `PutBucketTagging`
+- **THEN** the server responds with `403 AccessDenied`
+
+#### Scenario: Bucket tagging rejects more than 50 tags
+- **WHEN** a bucket owner calls `PutBucketTagging` with 51 tags
+- **THEN** the server rejects the request with `400 InvalidTag` and leaves existing bucket tags unchanged

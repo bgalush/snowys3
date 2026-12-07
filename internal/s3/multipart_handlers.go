@@ -60,12 +60,26 @@ func (rc *requestContext) handleCreateMultipartUpload() error {
 	if err != nil {
 		return err
 	}
+	httpHdrs, err := ExtractObjectHTTPHeaders(rc.r.Header, false)
+	if err != nil {
+		return err
+	}
+	tags, err := ParseObjectTaggingHeader(rc.r.Header)
+	if err != nil {
+		return err
+	}
 
 	u, err := rc.svc.Store.CreateMultipartUpload(rc.ctx(), storage.CreateMultipartUploadInput{
-		Bucket:       bkt.Name,
-		Key:          rc.target.Key,
-		ContentType:  rc.r.Header.Get("Content-Type"),
-		UserMetadata: userMeta,
+		Bucket:             bkt.Name,
+		Key:                rc.target.Key,
+		ContentType:        rc.r.Header.Get("Content-Type"),
+		CacheControl:       httpHdrs.CacheControl,
+		ContentDisposition: httpHdrs.ContentDisposition,
+		ContentEncoding:    httpHdrs.ContentEncoding,
+		ContentLanguage:    httpHdrs.ContentLanguage,
+		Expires:            httpHdrs.Expires,
+		UserMetadata:       userMeta,
+		Tags:               tags,
 	})
 	if err != nil {
 		return err
