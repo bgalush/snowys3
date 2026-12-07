@@ -72,7 +72,7 @@ func parseOptionalHTTPRange(h http.Header) (*storage.ByteRange, error) {
 	return &br, nil
 }
 
-func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange *storage.ResolvedRange, ov responseHeaderOverrides, includeTagCount bool) int {
+func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange *storage.ResolvedRange, ov responseHeaderOverrides, includeTagCount, includeChecksum bool) int {
 	h := w.Header()
 
 	contentType := storage.NormalizeContentType(obj.ContentType)
@@ -89,6 +89,9 @@ func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange
 	writeUserMetadataHeaders(h, obj.UserMetadata)
 	if includeTagCount && obj.TagCount > 0 {
 		h.Set("x-amz-tagging-count", strconv.Itoa(obj.TagCount))
+	}
+	if includeChecksum {
+		emitComputedChecksumHeader(w, obj.Checksum)
 	}
 
 	if resolvedRange != nil {
@@ -278,6 +281,10 @@ func (rc *requestContext) handleGetObject() error {
 	if err != nil {
 		return err
 	}
+	includeChecksum, err := ParseChecksumModeHeader(rc.r.Header)
+	if err != nil {
+		return err
+	}
 
 	out, err := rc.svc.Store.GetObject(rc.ctx(), storage.GetObjectInput{
 		Bucket:        bkt.Name,
@@ -293,7 +300,7 @@ func (rc *requestContext) handleGetObject() error {
 		defer func() { _ = out.Body.Close() }()
 	}
 
-	status := writeObjectHeaders(rc.w, out.Object, out.ContentRange, ov, rc.verified != nil)
+	status := writeObjectHeaders(rc.w, out.Object, out.ContentRange, ov, rc.verified != nil, includeChecksum)
 	setReadVersionHeader(rc.w, bkt, out.Object.VersionID)
 	rc.w.WriteHeader(status)
 
@@ -330,6 +337,10 @@ func (rc *requestContext) handleHeadObject() error {
 	if err != nil {
 		return err
 	}
+	includeChecksum, err := ParseChecksumModeHeader(rc.r.Header)
+	if err != nil {
+		return err
+	}
 
 	obj, err := rc.svc.Store.HeadObject(rc.ctx(), storage.HeadObjectInput{
 		Bucket:        bkt.Name,
@@ -350,7 +361,7 @@ func (rc *requestContext) handleHeadObject() error {
 		resolvedRange = &rr
 	}
 
-	status := writeObjectHeaders(rc.w, obj, resolvedRange, ov, rc.verified != nil)
+	status := writeObjectHeaders(rc.w, obj, resolvedRange, ov, rc.verified != nil, includeChecksum)
 	setReadVersionHeader(rc.w, bkt, obj.VersionID)
 	rc.w.WriteHeader(status)
 	return nil
@@ -419,6 +430,10 @@ func (rc *requestContext) handleCopyObject() error {
 	if err != nil {
 		return err
 	}
+	checksumAlg, err := ParseCopyChecksumAlgorithmHeader(rc.r.Header)
+	if err != nil {
+		return err
+	}
 
 	dstBkt, err := rc.loadBucket(rc.target.Bucket)
 	if err != nil {
@@ -443,7 +458,7 @@ func (rc *requestContext) handleCopyObject() error {
 	}
 	if srcBkt.Name == dstBkt.Name && src.Key == rc.target.Key &&
 		src.VersionID == "" && dstBkt.VersioningStatus != storage.VersioningEnabled &&
-		!replaceMeta && !replaceTags {
+		!replaceMeta && !replaceTags && checksumAlg == storage.ChecksumNone {
 		return WrapError(
 			http.StatusBadRequest,
 			"InvalidRequest",
@@ -478,6 +493,7 @@ func (rc *requestContext) handleCopyObject() error {
 		ReplaceMetadata:     replaceMeta,
 		Tags:                tags,
 		TaggingDirective:    taggingDirective,
+		ChecksumAlgorithm:   checksumAlg,
 		SourcePreconditions: srcCond,
 		DestPreconditions:   dstCond,
 	})

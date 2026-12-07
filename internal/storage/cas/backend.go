@@ -1276,6 +1276,33 @@ func (b *Backend) prepareCopyObjectChecksum(ctx context.Context, in storage.Copy
 	}, false, nil
 }
 
+func resolveCopyObjectMetadata(
+	srcObj storage.Object,
+	in storage.CopyObjectInput,
+	replaceContentType, replaceMetaJSON string,
+) (string, string, objectHTTPHeaders, error) {
+	if in.ReplaceMetadata {
+		return replaceContentType, replaceMetaJSON, objectHTTPHeaders{
+			cacheControl:       in.CacheControl,
+			contentDisposition: in.ContentDisposition,
+			contentEncoding:    in.ContentEncoding,
+			contentLanguage:    in.ContentLanguage,
+			expires:            in.Expires,
+		}, nil
+	}
+	metaJSON, err := encodeUserMetadata(srcObj.UserMetadata)
+	if err != nil {
+		return "", "", objectHTTPHeaders{}, err
+	}
+	return srcObj.ContentType, metaJSON, objectHTTPHeaders{
+		cacheControl:       srcObj.CacheControl,
+		contentDisposition: srcObj.ContentDisposition,
+		contentEncoding:    srcObj.ContentEncoding,
+		contentLanguage:    srcObj.ContentLanguage,
+		expires:            srcObj.Expires,
+	}, nil
+}
+
 func copyObjectTx(
 	txCtx context.Context,
 	in storage.CopyObjectInput,
@@ -1339,28 +1366,9 @@ func copyObjectTx(
 		return copyObjectResult{}, storage.ErrQuotaExceeded
 	}
 
-	contentType := srcObj.ContentType
-	metaJSON, err := encodeUserMetadata(srcObj.UserMetadata)
+	contentType, metaJSON, hdrs, err := resolveCopyObjectMetadata(srcObj, in, replaceContentType, replaceMetaJSON)
 	if err != nil {
 		return copyObjectResult{}, err
-	}
-	hdrs := objectHTTPHeaders{
-		cacheControl:       srcObj.CacheControl,
-		contentDisposition: srcObj.ContentDisposition,
-		contentEncoding:    srcObj.ContentEncoding,
-		contentLanguage:    srcObj.ContentLanguage,
-		expires:            srcObj.Expires,
-	}
-	if in.ReplaceMetadata {
-		contentType = replaceContentType
-		metaJSON = replaceMetaJSON
-		hdrs = objectHTTPHeaders{
-			cacheControl:       in.CacheControl,
-			contentDisposition: in.ContentDisposition,
-			contentEncoding:    in.ContentEncoding,
-			contentLanguage:    in.ContentLanguage,
-			expires:            in.Expires,
-		}
 	}
 
 	tagsJSON := replaceTagsJSON

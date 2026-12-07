@@ -68,6 +68,10 @@ func (rc *requestContext) handleCreateMultipartUpload() error {
 	if err != nil {
 		return err
 	}
+	checksumAlg, checksumType, err := ParseMultipartCreateChecksumHeaders(rc.r.Header)
+	if err != nil {
+		return err
+	}
 
 	u, err := rc.svc.Store.CreateMultipartUpload(rc.ctx(), storage.CreateMultipartUploadInput{
 		Bucket:             bkt.Name,
@@ -80,9 +84,17 @@ func (rc *requestContext) handleCreateMultipartUpload() error {
 		Expires:            httpHdrs.Expires,
 		UserMetadata:       userMeta,
 		Tags:               tags,
+		ChecksumAlgorithm:  checksumAlg,
+		ChecksumType:       checksumType,
 	})
 	if err != nil {
 		return err
+	}
+	if u.ChecksumAlgorithm.Valid() {
+		rc.w.Header().Set("x-amz-checksum-algorithm", string(u.ChecksumAlgorithm))
+	}
+	if u.ChecksumType.Valid() {
+		rc.w.Header().Set("x-amz-checksum-type", string(u.ChecksumType))
 	}
 	return rc.writeXML(http.StatusOK, BuildInitiateMultipartUploadResult(u))
 }
@@ -244,6 +256,10 @@ func (rc *requestContext) handleCompleteMultipartUpload() error {
 	if err != nil {
 		return err
 	}
+	expCSAlg, expCSVal, expCSType, err := ParseCompleteMultipartChecksumHeaders(rc.r.Header)
+	if err != nil {
+		return err
+	}
 
 	data, err := rc.readAndVerifyBody(MaxBulkXMLBytes, ErrMalformedXML, false)
 	if err != nil {
@@ -255,11 +271,14 @@ func (rc *requestContext) handleCompleteMultipartUpload() error {
 	}
 
 	obj, err := rc.svc.Store.CompleteMultipartUpload(rc.ctx(), storage.CompleteMultipartUploadInput{
-		Bucket:                   bkt.Name,
-		Key:                      rc.target.Key,
-		UploadID:                 uploadID,
-		Parts:                    parts,
-		DestinationPreconditions: dstCond,
+		Bucket:                    bkt.Name,
+		Key:                       rc.target.Key,
+		UploadID:                  uploadID,
+		Parts:                     parts,
+		ExpectedChecksumAlgorithm: expCSAlg,
+		ExpectedChecksum:          expCSVal,
+		ExpectedChecksumType:      expCSType,
+		DestinationPreconditions:  dstCond,
 	})
 	if err != nil {
 		return err

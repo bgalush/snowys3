@@ -692,6 +692,9 @@ func emitComputedChecksumHeader(w http.ResponseWriter, cs storage.ChecksumValues
 	if hdr := ChecksumHeaderName(cs.Algorithm); hdr != "" {
 		w.Header().Set(hdr, cs.Value)
 	}
+	if cs.Type.Valid() {
+		w.Header().Set("x-amz-checksum-type", string(cs.Type))
+	}
 }
 
 func drainOptionalCreateBucketBody(rc *requestContext) error {

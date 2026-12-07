@@ -173,3 +173,22 @@ The S3 data plane SHALL implement `Get/Put/DeleteBucketLifecycleConfiguration` (
 #### Scenario: Invalid filter and action combinations rejected with 400 MalformedXML
 - **WHEN** a client calls `PutBucketLifecycleConfiguration` combining `ExpiredObjectDeleteMarker` with `Days`/`Date` or with tag/size filters, combining `AbortIncompleteMultipartUpload` with tag/size filters, or supplying duplicate rule IDs or more than 1,000 rules
 - **THEN** the server rejects the request with `400 MalformedXML` (or `400 InvalidArgument`) without saving the configuration
+
+### Requirement: Persisted Flexible S3 Additional Checksums
+The S3 data plane SHALL persist `CRC32`, `CRC32C`, `SHA1`, `SHA256`, and `CRC64NVME` checksums (`FULL_OBJECT` and `COMPOSITE`) across `PutObject`, `CopyObject`, and multipart uploads (`CreateMultipartUpload`, `UploadPart`, `UploadPartCopy`, `ListParts`, `CompleteMultipartUpload`) on `cas`, `filetree`, and `memory`. `GetObject` and `HeadObject` MUST emit `x-amz-checksum-<alg>` and `x-amz-checksum-type` strictly when `x-amz-checksum-mode: ENABLED` is supplied.
+
+#### Scenario: Single-part upload persists checksum and returns it only under ChecksumMode ENABLED
+- **WHEN** a client uploads an object with `x-amz-checksum-algorithm: CRC32C` (or via `aws-chunked` trailers) and sends `HeadObject` without and with `x-amz-checksum-mode: ENABLED`
+- **THEN** the first `HeadObject` omits `x-amz-checksum-crc32c` and `x-amz-checksum-type`, while the second returns `x-amz-checksum-crc32c` and `x-amz-checksum-type: FULL_OBJECT`
+
+#### Scenario: CopyObject preserves source checksum or computes explicitly requested algorithm
+- **WHEN** a client calls `CopyObject` without `x-amz-checksum-algorithm` versus with an explicit `x-amz-checksum-algorithm: SHA256`
+- **THEN** an unmodified copy preserves the source's stored checksum metadata, while an explicit target algorithm computes and persists the requested checksum on the destination
+
+#### Scenario: Multipart upload enforces algorithm and checksum-type compatibility
+- **WHEN** a client initiates a `CRC64NVME` multipart upload with `x-amz-checksum-type: COMPOSITE` or a `SHA1`/`SHA256` upload with `x-amz-checksum-type: FULL_OBJECT`
+- **THEN** `CreateMultipartUpload` rejects the request with `400 InvalidRequest`, while valid `COMPOSITE` (`<base64(alg(concat(raw_part_digests)))>-<N>`) and `FULL_OBJECT` (`CRC32`, `CRC32C`, `CRC64NVME`) uploads persist matching checksums across `ListParts`, `CompleteMultipartUpload`, and `GetObject`/`HeadObject` under `x-amz-checksum-mode: ENABLED`
+
+#### Scenario: CompleteMultipartUpload rejects mismatched part or top-level checksum
+- **WHEN** a client submits a `<Part><Checksum*>` value or top-level `x-amz-checksum-<alg>` header on `CompleteMultipartUpload` that does not match stored part digests
+- **THEN** the server rejects completion with `400 InvalidDigest` (or `400 BadDigest`) without committing the object
