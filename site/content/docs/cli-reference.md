@@ -79,8 +79,8 @@ All remote commands resolve settings in strict order:
 | `snowy bucket versioning get <bucket>` | Show the bucket's Object Versioning status (`Unversioned`, `Enabled`, or `Suspended`). |
 | `snowy bucket versioning enable <bucket>` | Enable Object Versioning on a `cas` or `memory` bucket (rejected with `400 InvalidBucketState` on `filetree`). |
 | `snowy bucket versioning suspend <bucket>` | Suspend Object Versioning on a `cas` or `memory` bucket. |
-| `snowy bucket lifecycle get <bucket>` | Display the bucket's current S3 Lifecycle configuration (`table`, `json`, or `yaml`). |
-| `snowy bucket lifecycle set <bucket> --file <path\|->` | Upload an S3 Lifecycle XML configuration from a local file or `stdin` (`-`). |
+| `snowy bucket lifecycle get <bucket>` | Display the bucket's current S3 Lifecycle configuration (`table`, `json`, `yaml`, or `xml`). |
+| `snowy bucket lifecycle set <bucket> -f/--file <path\|->` | Upload an S3 Lifecycle XML configuration from a local file or `stdin` (`-`). |
 | `snowy bucket lifecycle delete <bucket> [-y]` | Remove the bucket's S3 Lifecycle configuration. |
 | `snowy bucket lifecycle run <bucket> [--dry-run]` | Trigger on-demand lifecycle evaluation via the Control Plane (`--dry-run` previews candidate expirations without mutating data). |
 | `snowy bucket grants <bucket>` | List collaborator grants on a bucket. |
@@ -126,7 +126,7 @@ All remote commands resolve settings in strict order:
 `snowy s3` is strictly explicit:
 - It **never** reads `~/.aws/credentials`, `~/.aws/config`, or EC2 IMDS.
 - It **never** auto-mints hidden S3 keys in the background.
-- Credentials resolve strictly from: `SNOWY_ACCESS_KEY_ID` / `SNOWY_SECRET_ACCESS_KEY` / `SNOWY_SESSION_TOKEN` -> `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` -> active profile in `profiles.yaml`.
+- Credentials resolve strictly from: `--access-key` / `--secret-key` CLI flags -> `SNOWY_ACCESS_KEY_ID` / `SNOWY_SECRET_ACCESS_KEY` / `SNOWY_SESSION_TOKEN` -> `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` -> active profile in `profiles.yaml`.
 - If credentials are missing, `snowy s3` exits with a hint to run `snowy key create --save` or set `SNOWY_ACCESS_KEY_ID` and `SNOWY_SECRET_ACCESS_KEY`.
 
 ### Commands
