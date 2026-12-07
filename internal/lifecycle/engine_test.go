@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1030,5 +1031,105 @@ func TestEngineBoundedPaginationMaxActionsAndRunAll(t *testing.T) {
 		if _, err := h.store.HeadObject(h.ctx(), storage.HeadObjectInput{Bucket: b, Key: "keep.txt"}); err != nil {
 			t.Fatalf("%s/keep.txt should still exist: %v", b, err)
 		}
+	}
+}
+
+type interceptingLifecycleStore struct {
+	*storage.Store
+	onAfterPage func(ctx context.Context) error
+	fired       bool
+}
+
+func (s *interceptingLifecycleStore) ListLifecycleObjectPage(ctx context.Context, in storage.ListLifecycleObjectPageInput) (storage.ListLifecycleObjectPageOutput, error) {
+	out, err := s.Store.ListLifecycleObjectPage(ctx, in)
+	if err != nil {
+		return out, err
+	}
+	if !s.fired && s.onAfterPage != nil {
+		s.fired = true
+		if hookErr := s.onAfterPage(ctx); hookErr != nil {
+			return out, hookErr
+		}
+	}
+	return out, nil
+}
+
+func TestEngineCurrentExpirationSkipsConcurrentlyOverwrittenObject(t *testing.T) {
+	t0 := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name      string
+		kind      storage.StorageType
+		versioned bool
+	}{
+		{name: "cas-versioned", kind: storage.StorageCAS, versioned: true},
+		{name: "filetree-unversioned", kind: storage.StorageFiletree, versioned: false},
+		{name: "memory-versioned", kind: storage.StorageMemory, versioned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newEngineHarness(t, t0)
+			bucket := "race-" + tc.name
+			if _, err := h.store.CreateBucket(h.ctx(), storage.CreateBucketInput{
+				Name:        bucket,
+				StorageType: tc.kind,
+			}); err != nil {
+				t.Fatalf("CreateBucket: %v", err)
+			}
+			if tc.versioned {
+				if err := h.store.SetBucketVersioning(h.ctx(), bucket, storage.VersioningEnabled); err != nil {
+					t.Fatalf("SetBucketVersioning: %v", err)
+				}
+			}
+
+			h.mustPutObject(t, bucket, "hot.txt", []byte("stale-payload"), nil)
+			h.mustPutLifecycle(t, bucket, lifecycle.Configuration{
+				Rules: []lifecycle.Rule{
+					{
+						ID:         "expire-1d",
+						Status:     lifecycle.StatusEnabled,
+						Expiration: &lifecycle.Expiration{Days: intPtr(1)},
+					},
+				},
+			})
+
+			// Advance past expiration threshold.
+			h.client.Travel(2 * 24 * time.Hour)
+
+			wrapper := &interceptingLifecycleStore{
+				Store: h.store,
+				onAfterPage: func(ctx context.Context) error {
+					_, err := h.store.PutObject(ctx, storage.PutObjectInput{
+						Bucket:        bucket,
+						Key:           "hot.txt",
+						ContentLength: int64(len("fresh-payload")),
+						Body:          bytes.NewReader([]byte("fresh-payload")),
+					})
+					return err
+				},
+			}
+
+			eng := &lifecycle.Engine{Store: wrapper}
+			res, err := eng.RunBucket(h.ctx(), bucket, lifecycle.RunOptions{})
+			if err != nil {
+				t.Fatalf("RunBucket: %v", err)
+			}
+			if res.ExpiredObjects != 0 || res.BytesReclaimed != 0 {
+				t.Fatalf("RunBucket result = %+v, want ExpiredObjects=0 BytesReclaimed=0 after concurrent overwrite", res)
+			}
+
+			// Verify the freshly overwritten object is still live and readable.
+			getOut, err := h.store.GetObject(h.ctx(), storage.GetObjectInput{Bucket: bucket, Key: "hot.txt"})
+			if err != nil {
+				t.Fatalf("GetObject hot.txt after sweep: %v", err)
+			}
+			defer func() { _ = getOut.Body.Close() }()
+			gotBody, err := io.ReadAll(getOut.Body)
+			if err != nil {
+				t.Fatalf("ReadAll hot.txt: %v", err)
+			}
+			if string(gotBody) != "fresh-payload" {
+				t.Fatalf("hot.txt body = %q, want %q", string(gotBody), "fresh-payload")
+			}
+		})
 	}
 }

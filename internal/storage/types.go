@@ -374,10 +374,38 @@ type HeadObjectInput struct {
 	Preconditions Preconditions
 }
 
-type DeleteObjectInput struct {
-	Bucket    string
-	Key       string
+// CurrentObjectMatch specifies an optional atomic precondition on unversioned
+// DeleteObject calls so background sweeps (such as bucket lifecycle expiration)
+// do not delete or mask an object version that was overwritten after scanning.
+type CurrentObjectMatch struct {
 	VersionID string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+	ETag      string
+}
+
+// Matches reports whether a live current object version still matches this precondition.
+func (m *CurrentObjectMatch) Matches(versionID string, createdAt, updatedAt time.Time, etag string) bool {
+	if m == nil {
+		return true
+	}
+	if m.VersionID != versionID || m.ETag != etag {
+		return false
+	}
+	if !m.CreatedAt.IsZero() && !createdAt.Equal(m.CreatedAt) {
+		return false
+	}
+	if !m.UpdatedAt.IsZero() && !updatedAt.Equal(m.UpdatedAt) {
+		return false
+	}
+	return true
+}
+
+type DeleteObjectInput struct {
+	Bucket         string
+	Key            string
+	VersionID      string
+	IfCurrentMatch *CurrentObjectMatch
 }
 
 type DeleteObjectOutput struct {
@@ -666,7 +694,9 @@ type LifecycleObjectVersion struct {
 	IsLatest        bool
 	IsDeleteMarker  bool
 	Size            int64
+	ETag            string
 	CreatedAt       time.Time
+	UpdatedAt       time.Time
 	NoncurrentSince *time.Time
 	Tags            map[string]string
 }

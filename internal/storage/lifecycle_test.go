@@ -353,7 +353,8 @@ func TestStoreListLifecycleObjectPageBoundedPagination(t *testing.T) {
 	}
 }
 
-func TestStoreListMultipartUploadsIncludeExpired(t *testing.T) {
+func newLifecycleTimeStore(t *testing.T, t0 time.Time) (*laraveltest.Client, *storage.Store) {
+	t.Helper()
 	base := t.TempDir()
 	dirs, err := layout.Resolve(layout.Options{DataDir: base})
 	if err != nil {
@@ -389,8 +390,12 @@ func TestStoreListMultipartUploadsIncludeExpired(t *testing.T) {
 	}
 	memB := memory.New(gate, qm)
 	store := storage.NewStore(casB, ftB, memB)
+	client.TravelTo(t0)
+	return client, store
+}
 
-	client.TravelTo(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+func TestStoreListMultipartUploadsIncludeExpired(t *testing.T) {
+	client, store := newLifecycleTimeStore(t, time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageFiletree, storage.StorageMemory} {
 		bucket := "mpu-exp-" + string(kind)
@@ -436,6 +441,208 @@ func TestStoreListMultipartUploadsIncludeExpired(t *testing.T) {
 			}
 			if len(incOut.Uploads) != 1 || incOut.Uploads[0].Key != "stale.bin" {
 				t.Fatalf("ListMultipartUploads(IncludeExpired) = %+v, want [stale.bin]", incOut.Uploads)
+			}
+		})
+	}
+}
+
+func TestDeleteObjectIfCurrentMatchAllBackends(t *testing.T) {
+	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	// Unversioned buckets across cas, filetree, and memory: verify ETag and UpdatedAt mismatch guard.
+	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageFiletree, storage.StorageMemory} {
+		t.Run("unversioned-"+string(kind), func(t *testing.T) {
+			client, store := newLifecycleTimeStore(t, t0)
+			bucket := "match-unv-" + string(kind)
+			if _, err := store.CreateBucket(client.Context(), storage.CreateBucketInput{
+				Name:        bucket,
+				StorageType: kind,
+			}); err != nil {
+				t.Fatalf("CreateBucket: %v", err)
+			}
+
+			orig, err := store.PutObject(client.Context(), storage.PutObjectInput{
+				Bucket:        bucket,
+				Key:           "doc.txt",
+				ContentLength: 3,
+				Body:          bytes.NewReader([]byte("old")),
+			})
+			if err != nil {
+				t.Fatalf("PutObject orig: %v", err)
+			}
+			origMatch := &storage.CurrentObjectMatch{
+				VersionID: orig.VersionID,
+				CreatedAt: orig.CreatedAt,
+				UpdatedAt: orig.UpdatedAt,
+				ETag:      orig.ETag,
+			}
+
+			// Overwrite with identical content at a later timestamp -> UpdatedAt changes.
+			client.Travel(time.Hour)
+			reput, err := store.PutObject(client.Context(), storage.PutObjectInput{
+				Bucket:        bucket,
+				Key:           "doc.txt",
+				ContentLength: 3,
+				Body:          bytes.NewReader([]byte("old")),
+			})
+			if err != nil {
+				t.Fatalf("PutObject reput: %v", err)
+			}
+
+			// Stale match from before overwrite must be a no-op.
+			delOut, err := store.DeleteObject(client.Context(), storage.DeleteObjectInput{
+				Bucket:         bucket,
+				Key:            "doc.txt",
+				IfCurrentMatch: origMatch,
+			})
+			if err != nil {
+				t.Fatalf("DeleteObject stale UpdatedAt: %v", err)
+			}
+			if delOut.Deleted || delOut.DeleteMarker {
+				t.Fatalf("stale DeleteObject = %+v, want no-op", delOut)
+			}
+
+			// Mismatched ETag must also be a no-op.
+			delOut, err = store.DeleteObject(client.Context(), storage.DeleteObjectInput{
+				Bucket: bucket,
+				Key:    "doc.txt",
+				IfCurrentMatch: &storage.CurrentObjectMatch{
+					VersionID: reput.VersionID,
+					CreatedAt: reput.CreatedAt,
+					UpdatedAt: reput.UpdatedAt,
+					ETag:      "00000000000000000000000000000000",
+				},
+			})
+			if err != nil {
+				t.Fatalf("DeleteObject stale ETag: %v", err)
+			}
+			if delOut.Deleted || delOut.DeleteMarker {
+				t.Fatalf("mismatched ETag DeleteObject = %+v, want no-op", delOut)
+			}
+
+			// Object must still exist intact.
+			if _, err := store.HeadObject(client.Context(), storage.HeadObjectInput{Bucket: bucket, Key: "doc.txt"}); err != nil {
+				t.Fatalf("HeadObject after guarded no-ops: %v", err)
+			}
+
+			// Exact match deletes the object.
+			delOut, err = store.DeleteObject(client.Context(), storage.DeleteObjectInput{
+				Bucket: bucket,
+				Key:    "doc.txt",
+				IfCurrentMatch: &storage.CurrentObjectMatch{
+					VersionID: reput.VersionID,
+					CreatedAt: reput.CreatedAt,
+					UpdatedAt: reput.UpdatedAt,
+					ETag:      reput.ETag,
+				},
+			})
+			if err != nil {
+				t.Fatalf("DeleteObject matching: %v", err)
+			}
+			if !delOut.Deleted {
+				t.Fatalf("matching DeleteObject = %+v, want Deleted=true", delOut)
+			}
+			if _, err := store.HeadObject(client.Context(), storage.HeadObjectInput{Bucket: bucket, Key: "doc.txt"}); !errors.Is(err, storage.ErrNoSuchKey) {
+				t.Fatalf("HeadObject after delete = %v, want ErrNoSuchKey", err)
+			}
+		})
+	}
+
+	// Versioned buckets across cas and memory: verify stale VersionID does not insert a delete marker over a newer version.
+	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {
+		t.Run("versioned-"+string(kind), func(t *testing.T) {
+			client, store := newLifecycleTimeStore(t, t0)
+			bucket := "match-ver-" + string(kind)
+			if _, err := store.CreateBucket(client.Context(), storage.CreateBucketInput{
+				Name:        bucket,
+				StorageType: kind,
+			}); err != nil {
+				t.Fatalf("CreateBucket: %v", err)
+			}
+			if err := store.SetBucketVersioning(client.Context(), bucket, storage.VersioningEnabled); err != nil {
+				t.Fatalf("SetBucketVersioning: %v", err)
+			}
+
+			v1, err := store.PutObject(client.Context(), storage.PutObjectInput{
+				Bucket:        bucket,
+				Key:           "doc.txt",
+				ContentLength: 2,
+				Body:          bytes.NewReader([]byte("v1")),
+			})
+			if err != nil {
+				t.Fatalf("PutObject v1: %v", err)
+			}
+			client.Travel(time.Minute)
+			v2, err := store.PutObject(client.Context(), storage.PutObjectInput{
+				Bucket:        bucket,
+				Key:           "doc.txt",
+				ContentLength: 2,
+				Body:          bytes.NewReader([]byte("v2")),
+			})
+			if err != nil {
+				t.Fatalf("PutObject v2: %v", err)
+			}
+
+			// Attempt conditional current delete matching stale v1 -> must not insert delete marker.
+			delOut, err := store.DeleteObject(client.Context(), storage.DeleteObjectInput{
+				Bucket: bucket,
+				Key:    "doc.txt",
+				IfCurrentMatch: &storage.CurrentObjectMatch{
+					VersionID: v1.VersionID,
+					CreatedAt: v1.CreatedAt,
+					UpdatedAt: v1.UpdatedAt,
+					ETag:      v1.ETag,
+				},
+			})
+			if err != nil {
+				t.Fatalf("DeleteObject stale v1: %v", err)
+			}
+			if delOut.Deleted || delOut.DeleteMarker {
+				t.Fatalf("stale versioned DeleteObject = %+v, want no-op", delOut)
+			}
+
+			head, err := store.HeadObject(client.Context(), storage.HeadObjectInput{Bucket: bucket, Key: "doc.txt"})
+			if err != nil {
+				t.Fatalf("HeadObject after stale delete: %v", err)
+			}
+			if head.VersionID != v2.VersionID {
+				t.Fatalf("current VersionID = %q, want %q", head.VersionID, v2.VersionID)
+			}
+
+			// Exact match on v2 inserts a delete marker.
+			delOut, err = store.DeleteObject(client.Context(), storage.DeleteObjectInput{
+				Bucket: bucket,
+				Key:    "doc.txt",
+				IfCurrentMatch: &storage.CurrentObjectMatch{
+					VersionID: v2.VersionID,
+					CreatedAt: v2.CreatedAt,
+					UpdatedAt: v2.UpdatedAt,
+					ETag:      v2.ETag,
+				},
+			})
+			if err != nil {
+				t.Fatalf("DeleteObject matching v2: %v", err)
+			}
+			if !delOut.DeleteMarker || !delOut.Deleted {
+				t.Fatalf("matching versioned DeleteObject = %+v, want DeleteMarker=true Deleted=true", delOut)
+			}
+
+			// Repeating with v2 match when current row is now a delete marker must be a no-op.
+			delOut, err = store.DeleteObject(client.Context(), storage.DeleteObjectInput{
+				Bucket: bucket,
+				Key:    "doc.txt",
+				IfCurrentMatch: &storage.CurrentObjectMatch{
+					VersionID: v2.VersionID,
+					CreatedAt: v2.CreatedAt,
+					UpdatedAt: v2.UpdatedAt,
+					ETag:      v2.ETag,
+				},
+			})
+			if err != nil {
+				t.Fatalf("DeleteObject on delete marker: %v", err)
+			}
+			if delOut.Deleted || delOut.DeleteMarker {
+				t.Fatalf("delete on delete marker = %+v, want no-op", delOut)
 			}
 		})
 	}

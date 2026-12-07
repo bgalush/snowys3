@@ -2,6 +2,8 @@ package feature_test
 
 import (
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -197,5 +199,77 @@ func TestControlPlaneLifecycleRunRBACDryRunTimeTravelAndMetrics(t *testing.T) {
 	metricsPruned := scrapeMetrics()
 	if strings.Contains(metricsPruned, `bucket="lc-cas"`) {
 		t.Fatalf("deleted bucket lc-cas still present in lifecycle metrics:\n%s", metricsPruned)
+	}
+}
+
+func TestControlPlaneLifecycleRunRecordsPartialMetricsOnError(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	svc := services.From(ctx)
+	if svc == nil || svc.Store == nil || svc.Dirs.BucketsDir == "" {
+		t.Fatal("services not initialized")
+	}
+
+	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "lc-part-admin" })
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{
+		"name":         "lc-partial",
+		"storage_type": "filetree",
+	}).AssertCreated()
+
+	days1 := 1
+	rawCfg, err := lifecycle.EncodeConfigurationJSON(lifecycle.Configuration{
+		Rules: []lifecycle.Rule{
+			{
+				ID:         "expire-1d",
+				Status:     lifecycle.StatusEnabled,
+				Expiration: &lifecycle.Expiration{Days: &days1},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeConfigurationJSON: %v", err)
+	}
+	if err := svc.Store.PutBucketLifecycle(ctx, "lc-partial", rawCfg); err != nil {
+		t.Fatalf("PutBucketLifecycle: %v", err)
+	}
+
+	for _, key := range []string{"a.txt", "b.txt"} {
+		if _, err := svc.Store.PutObject(ctx, storage.PutObjectInput{
+			Bucket:        "lc-partial",
+			Key:           key,
+			ContentLength: 4,
+			Body:          strings.NewReader("data"),
+		}); err != nil {
+			t.Fatalf("PutObject(%s): %v", key, err)
+		}
+	}
+
+	// Replace b.txt on disk with a directory so DeleteObject("b.txt") returns ErrConflict
+	// AFTER a.txt has already been expired in the same lifecycle pass.
+	bPath := filepath.Join(svc.Dirs.BucketsDir, "lc-partial", "b.txt")
+	if err := os.Remove(bPath); err != nil {
+		t.Fatalf("remove b.txt: %v", err)
+	}
+	if err := os.Mkdir(bPath, 0o750); err != nil {
+		t.Fatalf("mkdir b.txt: %v", err)
+	}
+
+	client.Travel(2 * 24 * time.Hour)
+
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-partial/lifecycle/run?dry_run=false", nil).
+		AssertStatus(http.StatusInternalServerError)
+
+	rec := doMetricsRequest(client, metricshandler.Handler(true, svc.Metrics), http.MethodGet, "127.0.0.1:9000", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /snowy/metrics = %d, want 200", rec.Code)
+	}
+	metricsBody := rec.Body.String()
+	for _, want := range []string{
+		`snowy_lifecycle_runs_total{outcome="error"} 1`,
+		`snowy_lifecycle_expired_objects_total{bucket="lc-partial"} 1`,
+	} {
+		if !strings.Contains(metricsBody, want) {
+			t.Fatalf("missing partial-run metric %q:\n%s", want, metricsBody)
+		}
 	}
 }

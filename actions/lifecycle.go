@@ -39,13 +39,13 @@ func RunBucketLifecycle(ctx context.Context, bucketName string, dryRun bool) (li
 			svc.Metrics.RecordLifecycleRun(metrics.LifecycleOutcomeError)
 		} else {
 			svc.Metrics.RecordLifecycleRun(metrics.LifecycleOutcomeSuccess)
-			svc.Metrics.RecordLifecycleBucketResult(
-				res.Bucket,
-				res.ExpiredObjects+res.ExpiredDeleteMarkers,
-				res.ExpiredNoncurrentVersions,
-				res.AbortedMultiparts,
-			)
 		}
+		svc.Metrics.RecordLifecycleBucketResult(
+			res.Bucket,
+			res.ExpiredObjects+res.ExpiredDeleteMarkers,
+			res.ExpiredNoncurrentVersions,
+			res.AbortedMultiparts,
+		)
 	}
 	if runErr != nil {
 		return lifecycle.BucketRunResult{}, mapBucketStorageError(runErr)

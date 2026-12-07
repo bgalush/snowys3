@@ -642,6 +642,15 @@ func (b *Backend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput
 			out, refs, err := deleteObjectByVersionTx(txCtx, bucket.ID, in.Key, in.VersionID, now)
 			return deleteResult{out: out, oldBlobs: refs}, err
 		}
+		if in.IfCurrentMatch != nil {
+			current, err := selectLatestObjectOptional(txCtx, bucket.ID, in.Key)
+			if err != nil {
+				return deleteResult{}, err
+			}
+			if current == nil || current.IsDeleteMarker || !in.IfCurrentMatch.Matches(current.VersionID, current.CreatedAt, current.UpdatedAt, current.ETag) {
+				return deleteResult{}, nil
+			}
+		}
 
 		switch bucket.VersioningStatus {
 		case storage.VersioningEnabled:
@@ -2683,12 +2692,14 @@ func (b *Backend) ListLifecycleObjectPage(ctx context.Context, in storage.ListLi
 		IsDeleteMarker  bool       `db:"is_delete_marker"`
 		NoncurrentSince *time.Time `db:"noncurrent_since"`
 		Size            int64      `db:"size"`
+		ETag            string     `db:"etag"`
 		TagsJSON        string     `db:"tags_json"`
 		CreatedAt       time.Time  `db:"created_at"`
+		UpdatedAt       time.Time  `db:"updated_at"`
 	}
 
 	rows, err := db.Select[lifecycleRow](ctx, `
-		SELECT key, version_id, is_latest, is_delete_marker, noncurrent_since, size, tags_json, created_at
+		SELECT key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, tags_json, created_at, updated_at
 		FROM objects
 		WHERE bucket_id = ? AND key >= ? COLLATE BINARY AND key <= ? COLLATE BINARY
 		ORDER BY key COLLATE BINARY ASC, created_at DESC, id DESC
@@ -2709,7 +2720,9 @@ func (b *Backend) ListLifecycleObjectPage(ctx context.Context, in storage.ListLi
 			IsLatest:        r.IsLatest,
 			IsDeleteMarker:  r.IsDeleteMarker,
 			Size:            r.Size,
+			ETag:            r.ETag,
 			CreatedAt:       r.CreatedAt,
+			UpdatedAt:       r.UpdatedAt,
 			NoncurrentSince: r.NoncurrentSince,
 			Tags:            tags,
 		}

@@ -875,6 +875,9 @@ func (fb *FiletreeBackend) DeleteObject(ctx context.Context, in storage.DeleteOb
 		if existing == nil {
 			return false, nil
 		}
+		if in.VersionID == "" && in.IfCurrentMatch != nil && (existing.IsDeleteMarker || !in.IfCurrentMatch.Matches(existing.VersionID, existing.CreatedAt, existing.UpdatedAt, existing.ETag)) {
+			return false, nil
+		}
 		if _, err := db.Exec(txCtx, "DELETE FROM objects WHERE id = ?", existing.ID); err != nil {
 			return false, err
 		}
@@ -2793,8 +2796,10 @@ func (fb *FiletreeBackend) ListLifecycleObjectPage(ctx context.Context, in stora
 		IsDeleteMarker  bool       `db:"is_delete_marker"`
 		NoncurrentSince *time.Time `db:"noncurrent_since"`
 		Size            int64      `db:"size"`
+		ETag            string     `db:"etag"`
 		TagsJSON        string     `db:"tags_json"`
 		CreatedAt       time.Time  `db:"created_at"`
+		UpdatedAt       time.Time  `db:"updated_at"`
 	}
 
 	var (
@@ -2803,7 +2808,7 @@ func (fb *FiletreeBackend) ListLifecycleObjectPage(ctx context.Context, in stora
 	)
 	if in.AfterKey == "" {
 		query = `
-			SELECT key, version_id, is_latest, is_delete_marker, noncurrent_since, size, tags_json, created_at
+			SELECT key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, tags_json, created_at, updated_at
 			FROM objects
 			WHERE bucket_id = ? AND is_latest = 1 AND is_delete_marker = 0
 			ORDER BY key COLLATE BINARY ASC
@@ -2811,7 +2816,7 @@ func (fb *FiletreeBackend) ListLifecycleObjectPage(ctx context.Context, in stora
 		args = []any{b.ID, limit + 1}
 	} else {
 		query = `
-			SELECT key, version_id, is_latest, is_delete_marker, noncurrent_since, size, tags_json, created_at
+			SELECT key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, tags_json, created_at, updated_at
 			FROM objects
 			WHERE bucket_id = ? AND is_latest = 1 AND is_delete_marker = 0 AND key > ? COLLATE BINARY
 			ORDER BY key COLLATE BINARY ASC
@@ -2847,7 +2852,9 @@ func (fb *FiletreeBackend) ListLifecycleObjectPage(ctx context.Context, in stora
 					IsLatest:        r.IsLatest,
 					IsDeleteMarker:  r.IsDeleteMarker,
 					Size:            r.Size,
+					ETag:            r.ETag,
 					CreatedAt:       r.CreatedAt,
+					UpdatedAt:       r.UpdatedAt,
 					NoncurrentSince: r.NoncurrentSince,
 					Tags:            tags,
 				},

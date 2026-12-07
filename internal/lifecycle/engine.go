@@ -16,10 +16,20 @@ import (
 // uploads) fetched per bounded page during a lifecycle evaluation pass.
 const DefaultBatchSize = 256
 
+// Store is the subset of storage.Store operations required by the lifecycle Engine.
+type Store interface {
+	ListBuckets(ctx context.Context) ([]storage.Bucket, error)
+	GetBucket(ctx context.Context, name string) (storage.Bucket, error)
+	ListLifecycleObjectPage(ctx context.Context, in storage.ListLifecycleObjectPageInput) (storage.ListLifecycleObjectPageOutput, error)
+	DeleteObject(ctx context.Context, in storage.DeleteObjectInput) (storage.DeleteObjectOutput, error)
+	ListMultipartUploads(ctx context.Context, in storage.ListMultipartUploadsInput) (storage.ListMultipartUploadsOutput, error)
+	AbortMultipartUpload(ctx context.Context, in storage.AbortMultipartUploadInput) error
+}
+
 // Engine evaluates S3 bucket lifecycle configurations in bounded batches against
-// a storage.Store without holding database write locks across pagination.
+// a Store without holding database write locks across pagination.
 type Engine struct {
-	Store               *storage.Store
+	Store               Store
 	Now                 func() time.Time
 	BatchSize           int
 	MaxActionsPerBucket int
@@ -419,6 +429,12 @@ func (e *Engine) evaluateCurrent(
 		delOut, err := e.Store.DeleteObject(ctx, storage.DeleteObjectInput{
 			Bucket: bkt.Name,
 			Key:    latest.Key,
+			IfCurrentMatch: &storage.CurrentObjectMatch{
+				VersionID: latest.VersionID,
+				CreatedAt: latest.CreatedAt,
+				UpdatedAt: latest.UpdatedAt,
+				ETag:      latest.ETag,
+			},
 		})
 		if err != nil {
 			if errors.Is(err, storage.ErrNoSuchKey) {

@@ -781,6 +781,12 @@ func (b *Backend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput
 	if in.VersionID != "" {
 		return b.deleteMemObjectByVersionLocked(mb, in.Key, in.VersionID), nil
 	}
+	if in.IfCurrentMatch != nil {
+		versions := mb.objects[in.Key]
+		if len(versions) == 0 || versions[0].obj.IsDeleteMarker || !in.IfCurrentMatch.Matches(versions[0].obj.VersionID, versions[0].obj.CreatedAt, versions[0].obj.UpdatedAt, versions[0].obj.ETag) {
+			return storage.DeleteObjectOutput{}, nil
+		}
+	}
 
 	switch mb.bucket.VersioningStatus {
 	case storage.VersioningEnabled:
@@ -2493,7 +2499,9 @@ func (b *Backend) ListLifecycleObjectPage(ctx context.Context, in storage.ListLi
 				IsLatest:        mo.obj.IsLatest,
 				IsDeleteMarker:  mo.obj.IsDeleteMarker,
 				Size:            mo.obj.Size,
+				ETag:            mo.obj.ETag,
 				CreatedAt:       mo.obj.CreatedAt,
+				UpdatedAt:       mo.obj.UpdatedAt,
 				NoncurrentSince: cloneTimePtr(mo.obj.NoncurrentSince),
 				Tags:            cloneMap(mo.tags),
 			})
