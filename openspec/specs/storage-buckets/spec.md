@@ -14,11 +14,11 @@ The system SHALL support three bucket kinds—`cas` (persistent content-addressa
 - **THEN** the system rejects the request with a validation error and leaves `storage_type` unchanged
 
 ### Requirement: Pure In-RAM State for Memory Buckets
-For `memory` buckets, the system SHALL persist only the `buckets` row in SQLite (ownership, grants, `versioning_status`, `object_lock_*`, `tags_json`, `lifecycle_json`), storing all object versions, delete markers, tags, HTTP headers, Object Lock state, persisted checksums, `object_parts`, manifests, multipart uploads, and deduplicated blobs exclusively in Go RAM bounded by `memory_max_bytes`, rejecting excess writes with `403 QuotaExceeded` without eviction.
+For `memory` buckets, the system SHALL persist only the `buckets` row in SQLite (ownership, grants, `versioning_status`, `object_lock_*`, `default_sse_algorithm`, `tags_json`, `lifecycle_json`), storing all object versions, delete markers, tags, HTTP headers, lock/SSE metadata, checksums, `object_parts`, manifests, multiparts, and blobs (`raw`/`aes256gcm-v1`) in Go RAM bounded by `memory_max_bytes` (`403 QuotaExceeded` without eviction).
 
 #### Scenario: Memory bucket uploads perform zero disk writes and reset on restart
-- **WHEN** versioned, Object Lock-protected, checksummed, or multipart objects are uploaded to a `memory` bucket and the server later restarts
-- **THEN** uploads perform zero disk or SQLite object-row writes, and after restart the `memory` bucket row (with its versioning, Object Lock configuration, bucket tags, and lifecycle settings) remains in SQLite with zero objects
+- **WHEN** versioned, Object Lock-protected, encrypted (`SSE-S3` or `SSE-C`), checksummed, or multipart objects are uploaded to a `memory` bucket and the server later restarts
+- **THEN** uploads perform zero disk or SQLite object-row writes, and after restart the `memory` bucket row (with its versioning, Object Lock, default encryption, bucket tags, and lifecycle settings) remains in SQLite with zero objects
 
 #### Scenario: Exceeding memory_max_bytes rejects new uploads without eviction
 - **WHEN** `memory_max_bytes` is reached by committed blobs, active multipart parts, and in-flight reservations
@@ -39,9 +39,9 @@ Across all surfaces, the server default bucket kind SHALL be `cas` (`memory` und
 - **THEN** `photos` is created as `filetree` and `cache` is created as `memory`
 
 ### Requirement: Concrete Split-Volume Data Directory Layout
-Under `SNOWY_SERVER_DATA_DIR` (with overrides `SNOWY_SERVER_DB_DIR`, `SNOWY_SERVER_CAS_DIR`, `SNOWY_SERVER_BUCKETS_DIR`, `SNOWY_SERVER_BACKUP_DIR` resolved via `filepath.Abs`), paths MUST follow:
-- `db/snowy.sqlite` (plus `-wal`, `-shm`, `db/snowy.lock`)
-- `cas/blobs/{aa}/{sha256}` (256 hex dirs `00`..`ff`, mode `0444`) and `cas/staging/put-{uuid}.tmp`
+Under `SNOWY_SERVER_DATA_DIR` (or `DB_DIR`/`CAS_DIR`/`BUCKETS_DIR`/`BACKUP_DIR` via `filepath.Abs`), paths MUST follow:
+- `db/snowy.sqlite` (`-wal`, `-shm`, `db/snowy.lock`)
+- `cas/blobs/{aa}/{sha256}` (`00`..`ff`, `0444`; plaintext SHA-256 for `'raw'`, ciphertext SHA-256 for `'aes256gcm-v1'`) and `cas/staging/put-{uuid}.tmp`
 - `buckets/{bucket}/{key...}` and `buckets/{bucket}/.snowy-staging/`
 - `backups/snowy-{YYYYMMDDTHHMMSSZ}.sqlite`
 
@@ -80,7 +80,7 @@ Unversioned `PutObject` with `If-None-Match: *` or `If-Match: "<etag>"` MUST exe
 - **THEN** the server responds with `304 Not Modified` and no payload body
 
 ### Requirement: Canonical Storage Metadata Schema and Object Metadata Limits
-SQLite storage tables (`buckets`, `objects`, `object_segments`, `object_parts`, `blobs`, `multipart_uploads`, `multipart_parts`) SHALL enforce foreign keys, default `Content-Type` to `application/octet-stream`, cap `x-amz-meta-*` at 2 KiB (`400 MetadataTooLarge`), reject invalid `X-Snowy-Storage-Type` (`400 InvalidArgument`), and persist versioning, Object Lock columns, tags, lifecycle, HTTP headers, checksums, and `object_parts` via additive migrations.
+SQLite storage tables (`buckets`, `objects`, `object_segments`, `object_parts`, `blobs`, `multipart_uploads`, `multipart_parts`) SHALL enforce foreign keys, default `Content-Type` to `application/octet-stream`, cap `x-amz-meta-*` at 2 KiB (`400 MetadataTooLarge`), reject invalid `X-Snowy-Storage-Type` (`400 InvalidArgument`), and persist versioning, Object Lock, SSE/envelope encryption, tags, lifecycle, HTTP headers, checksums, and `object_parts` via additive migrations.
 
 #### Scenario: Invalid X-Snowy-Storage-Type rejected on CreateBucket
 - **WHEN** a client calls `CreateBucket` with `X-Snowy-Storage-Type: invalid`
@@ -97,3 +97,7 @@ SQLite storage tables (`buckets`, `objects`, `object_segments`, `object_parts`, 
 #### Scenario: Forward additive migration 0006 preserves existing v0.3.0 databases
 - **WHEN** an existing `v0.3.0` SQLite database (`0001..0005`) upgrades through migration `0006`
 - **THEN** `buckets` gains `object_lock_enabled` (`DEFAULT 0`) and nullable `object_lock_default_mode` (`GOVERNANCE`|`COMPLIANCE`), `object_lock_default_days` (`> 0`), and `object_lock_default_years` (`> 0`); `objects` gains nullable `retention_mode` (`GOVERNANCE`|`COMPLIANCE`), `retain_until_date`, and `legal_hold_status` (`ON`|`OFF`); and `multipart_uploads` gains nullable `retention_mode`, `retain_until_date`, and `legal_hold_status`, preserving all pre-existing rows without data loss
+
+#### Scenario: Forward additive migration 0007 preserves existing v0.4.0 databases
+- **WHEN** an existing `v0.4.0` SQLite database (`0001..0006`) upgrades through migration `0007`
+- **THEN** `buckets` gains nullable `default_sse_algorithm` (`AES256`); `blobs` gains nullable `wrapped_dek`, `chunk_size` (`NOT NULL DEFAULT 0`, `>= 0`), nullable `nonce_prefix`, and nullable `sse_customer_key_md5`; `objects` and `multipart_uploads` gain nullable `sse_algorithm` (`AES256`), `sse_customer_algorithm` (`AES256`), and `sse_customer_key_md5`, preserving all pre-existing rows without data loss
