@@ -242,15 +242,27 @@ func (rc *requestContext) handlePutObject() error {
 	return nil
 }
 
+func (rc *requestContext) authorizeObjectRead(bkt *storage.Bucket) error {
+	req := s3auth.AuthzRequest{
+		Action: models.PermRead,
+		Key:    rc.target.Key,
+	}
+	if rc.target.Query.Has("versionId") {
+		cred, err := requireAuthenticated(rc.svc, rc.verified)
+		if err != nil {
+			return err
+		}
+		return s3auth.Authorize(rc.ctx(), cred, bkt, req)
+	}
+	return authorizeWithAnonymous(rc.ctx(), rc.svc, rc.verified, bkt, storage.AccessDownload, req)
+}
+
 func (rc *requestContext) handleGetObject() error {
 	bkt, err := rc.loadBucket(rc.target.Bucket)
 	if err != nil {
 		return err
 	}
-	if err := authorizeWithAnonymous(rc.ctx(), rc.svc, rc.verified, &bkt, storage.AccessDownload, s3auth.AuthzRequest{
-		Action: models.PermRead,
-		Key:    rc.target.Key,
-	}); err != nil {
+	if err := rc.authorizeObjectRead(&bkt); err != nil {
 		return err
 	}
 
@@ -302,10 +314,7 @@ func (rc *requestContext) handleHeadObject() error {
 	if err != nil {
 		return err
 	}
-	if err := authorizeWithAnonymous(rc.ctx(), rc.svc, rc.verified, &bkt, storage.AccessDownload, s3auth.AuthzRequest{
-		Action: models.PermRead,
-		Key:    rc.target.Key,
-	}); err != nil {
+	if err := rc.authorizeObjectRead(&bkt); err != nil {
 		return err
 	}
 

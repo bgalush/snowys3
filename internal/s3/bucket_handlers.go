@@ -156,7 +156,7 @@ func (rc *requestContext) handleGetBucketVersioning() error {
 	if err != nil {
 		return err
 	}
-	if err := authorizeAnyAction(rc.ctx(), cred, &bkt, "", false, models.PermManage, models.PermList, models.PermRead); err != nil {
+	if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
 		return err
 	}
 	xmlStatus, err := normalizeVersioningStatusForXML(bkt.VersioningStatus)
@@ -200,6 +200,10 @@ func (rc *requestContext) handlePutBucketVersioning() error {
 }
 
 func (rc *requestContext) handleListObjectVersions() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
 	bkt, err := rc.loadBucket(rc.target.Bucket)
 	if err != nil {
 		return err
@@ -207,7 +211,7 @@ func (rc *requestContext) handleListObjectVersions() error {
 
 	q := rc.target.Query
 	prefix := q.Get("prefix")
-	if err := authorizeWithAnonymous(rc.ctx(), rc.svc, rc.verified, &bkt, storage.AccessPublic, s3auth.AuthzRequest{
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{
 		Action: models.PermList,
 		Key:    prefix,
 		IsList: true,

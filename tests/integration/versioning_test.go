@@ -511,6 +511,11 @@ func TestS3VersioningFiletreeRejectedAndPostAndRBAC(t *testing.T) {
 	env.createBucketCP(ownerTok, rbacBucket, storage.StorageCAS)
 	env.upsertBucketGrant(ownerTok, rbacBucket, "ver-collab", []string{"read", "write", "delete", "list", "manage"})
 
+	_, err = collabClient.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{
+		Bucket: aws.String(rbacBucket),
+	})
+	assertS3Error(t, err, http.StatusForbidden, "AccessDenied")
+
 	_, err = collabClient.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
 		Bucket: aws.String(rbacBucket),
 		VersioningConfiguration: &types.VersioningConfiguration{
@@ -571,5 +576,82 @@ func TestS3VersioningFiletreeRejectedAndPostAndRBAC(t *testing.T) {
 	postVerID := resp.Header.Get("x-amz-version-id")
 	if postVerID == "" || postVerID == "null" {
 		t.Fatalf("POST x-amz-version-id = %q, want opaque version ID", postVerID)
+	}
+
+	// 4. Anonymous caller on a public versioned bucket:
+	// - GET /{bucket}?versions -> 403 AccessDenied
+	// - GET/HEAD /{bucket}/{key}?versionId=... -> 403 AccessDenied
+	// - Unversioned GET/HEAD /{bucket}/{key} -> 200 OK (current object only)
+	const pubVerBucket = "ver-public-anon"
+	env.doControlJSON(http.MethodPost, "/snowy/api/v1/buckets", env.adminToken, map[string]any{
+		"name":             pubVerBucket,
+		"storage_type":     string(storage.StorageCAS),
+		"anonymous_access": "public",
+	}, http.StatusCreated, nil)
+	if _, err := adminClient.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
+		Bucket: aws.String(pubVerBucket),
+		VersioningConfiguration: &types.VersioningConfiguration{
+			Status: types.BucketVersioningStatusEnabled,
+		},
+	}); err != nil {
+		t.Fatalf("PutBucketVersioning pubVerBucket: %v", err)
+	}
+	pubV1, err := adminClient.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(pubVerBucket),
+		Key:    aws.String("pub.txt"),
+		Body:   strings.NewReader("old-secret-v1"),
+	})
+	if err != nil {
+		t.Fatalf("PutObject pubV1: %v", err)
+	}
+	if _, err := adminClient.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(pubVerBucket),
+		Key:    aws.String("pub.txt"),
+		Body:   strings.NewReader("current-public-v2"),
+	}); err != nil {
+		t.Fatalf("PutObject pubV2: %v", err)
+	}
+
+	anonDeniedURLs := []struct {
+		method string
+		url    string
+	}{
+		{http.MethodGet, env.baseURL + "/" + pubVerBucket + "?versions"},
+		{http.MethodGet, env.baseURL + "/" + pubVerBucket + "/pub.txt?versionId=" + aws.ToString(pubV1.VersionId)},
+		{http.MethodHead, env.baseURL + "/" + pubVerBucket + "/pub.txt?versionId=" + aws.ToString(pubV1.VersionId)},
+	}
+	for _, tc := range anonDeniedURLs {
+		r, reqErr := http.NewRequestWithContext(ctx, tc.method, tc.url, nil)
+		if reqErr != nil {
+			t.Fatalf("new anon req %s %s: %v", tc.method, tc.url, reqErr)
+		}
+		anonResp, doErr := env.httpClient.Do(r)
+		if doErr != nil {
+			t.Fatalf("anon %s %s: %v", tc.method, tc.url, doErr)
+		}
+		_ = readAllClose(t, anonResp.Body)
+		_ = anonResp.Body.Close()
+		if anonResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("anon %s %s status = %d, want 403", tc.method, tc.url, anonResp.StatusCode)
+		}
+	}
+
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		r, reqErr := http.NewRequestWithContext(ctx, method, env.baseURL+"/"+pubVerBucket+"/pub.txt", nil)
+		if reqErr != nil {
+			t.Fatalf("new anon current %s: %v", method, reqErr)
+		}
+		anonResp, doErr := env.httpClient.Do(r)
+		if doErr != nil {
+			t.Fatalf("anon current %s: %v", method, doErr)
+		}
+		body := readAllClose(t, anonResp.Body)
+		_ = anonResp.Body.Close()
+		if anonResp.StatusCode != http.StatusOK {
+			t.Fatalf("anon current %s status = %d, want 200", method, anonResp.StatusCode)
+		}
+		if method == http.MethodGet && string(body) != "current-public-v2" {
+			t.Fatalf("anon current GET body = %q, want current-public-v2", string(body))
+		}
 	}
 }
