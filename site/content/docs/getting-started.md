@@ -24,12 +24,12 @@ Or add SnowyS3 to `~/.config/mise/config.toml`:
 
 ### Prebuilt Binaries & Packages
 
-Download the latest release archive or Linux package (`.deb` / `.rpm`) from [GitHub Releases](https://github.com/bgalush/snowys3/releases) for Linux, macOS, or Windows (`amd64` and `arm64`).
+Download the latest release archive or Linux package (`.deb`, `.rpm`, `.apk`, `archlinux`) from [GitHub Releases](https://github.com/bgalush/snowys3/releases) for Linux, macOS, and Windows (`amd64` and `arm64`, including `windows/arm64`), accompanied by SHA-256 `checksums.txt` and Sigstore build provenance attestations.
 
 Linux packages install:
 - `/usr/bin/snowy`
-- `/usr/lib/systemd/system/snowy.service`
-- `/etc/snowy/snowy.env`
+- `/etc/systemd/system/snowy.service`
+- `/etc/snowy/snowy.env` (mode `0640`)
 - Bash, Zsh, and Fish shell completions
 
 Verify any binary installation with `snowy --version` (`-v`) or `snowy version`:
@@ -40,23 +40,19 @@ snowy --version
 
 ### Container Image (OCI / Docker)
 
-Multi-architecture (`linux/amd64`, `linux/arm64`) distroless images are published to GitHub Container Registry (`ghcr.io/bgalush/snowys3`):
+Multi-architecture (`linux/amd64`, `linux/arm64`) distroless images with Sigstore build provenance attestations are published to GitHub Container Registry (`ghcr.io/bgalush/snowys3`):
 
 ```sh
-# Persistent startup with a mounted data volume
+# Persistent startup with a mounted data volume (defaults to: serve --data-dir /data)
 docker run --rm -p 9000:9000 -v snowy-data:/data ghcr.io/bgalush/snowys3:latest
-```
 
-To run the container in ephemeral `--dev` mode, clear the image's default `SNOWY_SERVER_DATA_DIR=/data` so SnowyS3 allocates a temporary directory:
-
-```sh
-docker run --rm -p 9000:9000 -e SNOWY_SERVER_DATA_DIR= \
-  ghcr.io/bgalush/snowys3:latest serve --dev
+# Ephemeral --dev mode works directly out of the box (no env overrides required)
+docker run --rm -p 9000:9000 ghcr.io/bgalush/snowys3:latest serve --dev
 ```
 
 ### Build from Source
 
-Requires Go 1.27+:
+Requires Go 1.27+ (root `mise.toml` is Go-only; Hugo documentation tooling lives separately in `site/mise.toml` so building `snowy` or running `mise run check` never requires Hugo):
 
 ```sh
 CGO_ENABLED=0 go build -o target/snowy ./cmd/snowy

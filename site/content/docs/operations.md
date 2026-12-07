@@ -148,7 +148,7 @@ Standard Go runtime metrics (`go_info`, `go_goroutines`, `go_threads`, `go_memst
 
 ### systemd (Linux)
 
-The `.deb`/`.rpm` packages install `/usr/lib/systemd/system/snowy.service` and `/etc/snowy/snowy.env` with strict systemd hardening (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `ReadWritePaths=/var/lib/snowy`).
+The `.deb`, `.rpm`, `.apk`, and `archlinux` packages install `/etc/systemd/system/snowy.service` and `/etc/snowy/snowy.env` (mode `0640` to protect secrets such as `SNOWY_SERVER_SECRET_KEY`) with strict systemd hardening (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `ReadWritePaths=/var/lib/snowy`).
 
 ```sh
 # Edit environment configuration

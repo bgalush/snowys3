@@ -134,22 +134,30 @@ All remote commands resolve settings in strict order:
 | Command | Description |
 | :--- | :--- |
 | `snowy s3 ls [s3://bucket[/prefix]] [-r/--recursive] [--versions]` | List buckets (no arg), current objects/common prefixes (`-r` omits `/` delimiter), or all object versions and delete markers (`--versions` via `ListObjectVersions`). |
-| `snowy s3 cp <src> <dst> [-r/--recursive] [--version-id <id>] [--tags k1=v1[,k2=v2]]` | Copy local ↔ S3, S3 ↔ S3, or stream stdin/stdout using `-`. `--version-id` targets a specific S3 source version; `--tags` attaches `x-amz-tagging` on upload or copy. |
+| `snowy s3 cp <src> <dst> [-r/--recursive] [--version-id <id>] [--tags k1=v1[,k2=v2]] [--checksum-algorithm CRC32\|CRC32C\|SHA1\|SHA256\|CRC64NVME]` | Copy local ↔ S3, S3 ↔ S3, or stream stdin/stdout using `-`. `--version-id` targets a specific S3 source version; `--tags` attaches `x-amz-tagging` on upload or copy; `--checksum-algorithm` computes, verifies, and persists the requested S3 Additional Checksum on uploads (including multipart stdin). |
 | `snowy s3 mv <src> <dst> [-r/--recursive]` | Move objects: uses atomic `RenameObject` for same-bucket S3→S3 moves on unversioned buckets (zero payload copy), automatically falls back to `CopyObject` + `DeleteObject` across buckets or when `RenameObject` returns `400 InvalidBucketState` on versioned/suspended buckets, and streams + deletes source for local ↔ S3 moves. |
-| `snowy s3 stat s3://<bucket>/<key> [--version-id <id>]` | Display object metadata (`HeadObject`: size, ETag, Content-Type, Last-Modified, `VersionId`, `TagCount`, and user metadata) for the latest or targeted version. |
+| `snowy s3 stat s3://<bucket>/<key> [--version-id <id>]` | Display object metadata (`HeadObject` with `x-amz-checksum-mode: ENABLED`: size, ETag, Content-Type, Last-Modified, `VersionId`, `TagCount`, persisted checksum algorithm/type/value, multipart `PartsCount` / `parts_count`, and user metadata) for the latest or targeted version in `table`, `json`, or `yaml`. |
 | `snowy s3 rm s3://<bucket>[/<key>] [-r/--recursive] [--version-id <id>] [--all-versions] [-y/--yes]` | Delete a single object (inserts a delete marker on versioned buckets), permanently delete a specific version or delete marker (`--version-id`), or permanently delete all versions and delete markers (`--all-versions`, requires confirmation or `-y`). |
 | `snowy s3 tag get s3://<bucket>/<key> [--version-id <id>]` | Display object tags (`GetObjectTagging`) in `table`, `json`, or `yaml`. |
 | `snowy s3 tag set s3://<bucket>/<key> <k1=v1> [k2=v2 ...] [--version-id <id>]` | Replace object tags (`PutObjectTagging`) on the latest or targeted version. |
 | `snowy s3 tag rm s3://<bucket>/<key> [--version-id <id>]` | Delete all object tags (`DeleteObjectTagging`) from the latest or targeted version. |
 | `snowy s3 presign s3://<bucket>/<key> [--ttl 15m] [--method GET\|PUT]` | Generate a SigV4 presigned URL (default `15m`, `GET`). |
 
-### Streaming, Versioning, Tagging & Lifecycle Examples
+### Streaming, Checksums, Versioning, Tagging & Lifecycle Examples
 
 `snowy s3 cp - s3://...` streams directly via multipart upload chunks without buffering the entire input into RAM:
 
 ```sh
-# Stream a compressed tarball directly into S3 with object tags
-tar czf - ./project | snowy s3 cp - s3://backups/project.tar.gz --tags env=prod,app=web
+# Stream a compressed tarball directly into S3 with object tags and CRC32C checksum verification
+tar czf - ./project | snowy s3 cp - s3://backups/project.tar.gz \
+  --tags env=prod,app=web \
+  --checksum-algorithm CRC32C
+
+# Inspect persisted checksum metadata (ChecksumMode=ENABLED) and multipart parts_count
+snowy s3 stat s3://backups/project.tar.gz -o json
+
+# Upload a local file with CRC64NVME checksum persistence
+snowy s3 cp ./release.tar.gz s3://artifacts/release.tar.gz --checksum-algorithm CRC64NVME
 
 # Stream an object to stdout
 snowy s3 cp s3://backups/project.tar.gz - | tar tzf -

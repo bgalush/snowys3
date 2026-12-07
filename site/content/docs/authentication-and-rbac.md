@@ -115,7 +115,7 @@ snowy key create team-a-ro --grants 'shared/team-a/:read,list'
 
 | S3 Operation | Required Capability |
 | :--- | :--- |
-| `GetObject`, `HeadObject`, `GetObjectTagging` | `read` on key |
+| `GetObject`, `HeadObject`, `GetObjectAttributes`, `GetObjectTagging` | `read` on key (`?versionId=` on `GetObjectAttributes` requires authentication) |
 | `PutObject`, `PutObjectTagging`, `DeleteObjectTagging`, `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `POST` upload | `write` on key (allows create and overwrite without `delete`) |
 | `DeleteObject`, `DeleteObjects` | `delete` per key (`DeleteObjects` returns partial-failure XML) |
 | `CopyObject`, `UploadPartCopy` | `read` on source key **and** `write` on destination key |

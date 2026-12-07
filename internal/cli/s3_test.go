@@ -613,6 +613,9 @@ func TestS3CLICpStdinMultipartAndRecursive(t *testing.T) {
 	if !strings.HasSuffix(st.ETag, "-2") {
 		t.Fatalf("expected 2-part multipart ETag ending in -2, got %q", st.ETag)
 	}
+	if st.PartsCount != 2 {
+		t.Fatalf("large.bin PartsCount = %d, want 2", st.PartsCount)
+	}
 
 	// Stream back to stdout `-` and verify exact byte equality.
 	dlOut, _, err := execS3Cmd(nil, "cp", "s3://streams/large.bin", "-")

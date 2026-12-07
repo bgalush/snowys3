@@ -41,18 +41,21 @@ func (c *httpClientCloser) Close() {
 }
 
 type s3TransferOptions struct {
-	recursive bool
-	move      bool
-	versionID string
-	tags      []string
-	hasTags   bool
+	recursive      bool
+	move           bool
+	versionID      string
+	tags           []string
+	hasTags        bool
+	checksumAlg    string
+	hasChecksumAlg bool
 }
 
 func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 	var (
-		recursive bool
-		versionID string
-		tags      []string
+		recursive   bool
+		versionID   string
+		tags        []string
+		checksumAlg string
 	)
 
 	cmd := &cobra.Command{
@@ -62,16 +65,22 @@ func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 		ValidArgsFunction: rt.completeS3OrLocal(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runS3Transfer(cmd, rt, args[0], args[1], s3TransferOptions{
-				recursive: recursive,
-				versionID: strings.TrimSpace(versionID),
-				tags:      tags,
-				hasTags:   cmd.Flags().Changed("tags"),
+				recursive:      recursive,
+				versionID:      strings.TrimSpace(versionID),
+				tags:           tags,
+				hasTags:        cmd.Flags().Changed("tags"),
+				checksumAlg:    checksumAlg,
+				hasChecksumAlg: cmd.Flags().Changed("checksum-algorithm"),
 			})
 		},
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "Recursively copy directories or S3 prefixes")
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Download or copy a specific S3 object version ID")
 	cmd.Flags().StringSliceVar(&tags, "tags", nil, "Attach S3 object tags on upload or copy (k1=v1[,k2=v2], repeatable)")
+	cmd.Flags().StringVar(&checksumAlg, "checksum-algorithm", "", "Compute and persist an S3 checksum on upload or copy (CRC32, CRC32C, SHA1, SHA256, CRC64NVME)")
+	_ = cmd.RegisterFlagCompletionFunc("checksum-algorithm", func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
+		return []string{"CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"}, cobra.ShellCompDirectiveNoFileComp
+	})
 	return cmd
 }
 
@@ -105,7 +114,25 @@ type s3TransferContext struct {
 	versionID         string
 	tagging           string
 	hasTags           bool
+	checksumAlgorithm types.ChecksumAlgorithm
 	renameUnsupported bool
+}
+
+func parseS3ChecksumAlgorithm(raw string) (types.ChecksumAlgorithm, error) {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "CRC32":
+		return types.ChecksumAlgorithmCrc32, nil
+	case "CRC32C":
+		return types.ChecksumAlgorithmCrc32c, nil
+	case "SHA1":
+		return types.ChecksumAlgorithmSha1, nil
+	case "SHA256":
+		return types.ChecksumAlgorithmSha256, nil
+	case "CRC64NVME":
+		return types.ChecksumAlgorithmCrc64nvme, nil
+	default:
+		return "", fmt.Errorf("invalid --checksum-algorithm %q: expected CRC32, CRC32C, SHA1, SHA256, or CRC64NVME", raw)
+	}
 }
 
 func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3TransferOptions) error {
@@ -141,6 +168,18 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 		taggingHeader = encodeTaggingHeader(parsedTags)
 	}
 
+	var checksumAlg types.ChecksumAlgorithm
+	if opts.hasChecksumAlg {
+		if !dstIsS3 {
+			return errors.New("--checksum-algorithm requires an s3:// destination URI")
+		}
+		parsedAlg, err := parseS3ChecksumAlgorithm(opts.checksumAlg)
+		if err != nil {
+			return err
+		}
+		checksumAlg = parsedAlg
+	}
+
 	cfg, client, hc, err := rt.connectWithHTTP(cmd)
 	if err != nil {
 		return err
@@ -148,16 +187,17 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 	defer hc.Close()
 
 	tc := &s3TransferContext{
-		ctx:       cmd.Context(),
-		cfg:       cfg,
-		client:    client,
-		httpCli:   hc.client,
-		in:        cmd.InOrStdin(),
-		out:       cmd.OutOrStdout(),
-		deleteSrc: opts.move,
-		versionID: opts.versionID,
-		tagging:   taggingHeader,
-		hasTags:   opts.hasTags,
+		ctx:               cmd.Context(),
+		cfg:               cfg,
+		client:            client,
+		httpCli:           hc.client,
+		in:                cmd.InOrStdin(),
+		out:               cmd.OutOrStdout(),
+		deleteSrc:         opts.move,
+		versionID:         opts.versionID,
+		tagging:           taggingHeader,
+		hasTags:           opts.hasTags,
+		checksumAlgorithm: checksumAlg,
 	}
 
 	switch {
@@ -291,6 +331,9 @@ func (tc *s3TransferContext) uploadOpenedFile(f *os.File, displayPath string, ds
 	if tc.hasTags {
 		input.Tagging = aws.String(tc.tagging)
 	}
+	if tc.checksumAlgorithm != "" {
+		input.ChecksumAlgorithm = tc.checksumAlgorithm
+	}
 	if _, err := tc.client.PutObject(tc.ctx, input); err != nil {
 		return formatS3ErrorValue(err)
 	}
@@ -337,6 +380,9 @@ func (tc *s3TransferContext) putBytes(dst S3URI, data []byte) error {
 	if tc.hasTags {
 		input.Tagging = aws.String(tc.tagging)
 	}
+	if tc.checksumAlgorithm != "" {
+		input.ChecksumAlgorithm = tc.checksumAlgorithm
+	}
 	if _, err := tc.client.PutObject(tc.ctx, input); err != nil {
 		return formatS3ErrorValue(err)
 	}
@@ -350,6 +396,12 @@ func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk
 	}
 	if tc.hasTags {
 		createInput.Tagging = aws.String(tc.tagging)
+	}
+	if tc.checksumAlgorithm != "" {
+		createInput.ChecksumAlgorithm = tc.checksumAlgorithm
+		if tc.checksumAlgorithm == types.ChecksumAlgorithmCrc64nvme {
+			createInput.ChecksumType = types.ChecksumTypeFullObject
+		}
 	}
 	createResp, err := tc.client.CreateMultipartUpload(tc.ctx, createInput)
 	if err != nil {
@@ -369,20 +421,29 @@ func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk
 
 	var completed []types.CompletedPart
 	uploadPart := func(partNum int32, payload []byte) error {
-		resp, err := tc.client.UploadPart(tc.ctx, &s3.UploadPartInput{
+		partInput := &s3.UploadPartInput{
 			Bucket:        aws.String(dst.Bucket),
 			Key:           aws.String(dst.Key),
 			UploadId:      aws.String(uploadID),
 			PartNumber:    aws.Int32(partNum),
 			Body:          bytes.NewReader(payload),
 			ContentLength: aws.Int64(int64(len(payload))),
-		})
+		}
+		if tc.checksumAlgorithm != "" {
+			partInput.ChecksumAlgorithm = tc.checksumAlgorithm
+		}
+		resp, err := tc.client.UploadPart(tc.ctx, partInput)
 		if err != nil {
 			return formatS3ErrorValue(err)
 		}
 		completed = append(completed, types.CompletedPart{
-			ETag:       resp.ETag,
-			PartNumber: aws.Int32(partNum),
+			ETag:              resp.ETag,
+			PartNumber:        aws.Int32(partNum),
+			ChecksumCRC32:     resp.ChecksumCRC32,
+			ChecksumCRC32C:    resp.ChecksumCRC32C,
+			ChecksumSHA1:      resp.ChecksumSHA1,
+			ChecksumSHA256:    resp.ChecksumSHA256,
+			ChecksumCRC64NVME: resp.ChecksumCRC64NVME,
 		})
 		return nil
 	}
@@ -417,14 +478,18 @@ func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk
 		}
 	}
 
-	if _, err := tc.client.CompleteMultipartUpload(tc.ctx, &s3.CompleteMultipartUploadInput{
+	completeInput := &s3.CompleteMultipartUploadInput{
 		Bucket:   aws.String(dst.Bucket),
 		Key:      aws.String(dst.Key),
 		UploadId: aws.String(uploadID),
 		MultipartUpload: &types.CompletedMultipartUpload{
 			Parts: completed,
 		},
-	}); err != nil {
+	}
+	if tc.checksumAlgorithm != "" && createResp.ChecksumType != "" {
+		completeInput.ChecksumType = createResp.ChecksumType
+	}
+	if _, err := tc.client.CompleteMultipartUpload(tc.ctx, completeInput); err != nil {
 		abort()
 		return formatS3ErrorValue(err)
 	}
@@ -759,6 +824,9 @@ func (tc *s3TransferContext) copyS3Object(src, dst S3URI) error {
 	if tc.hasTags {
 		input.Tagging = aws.String(tc.tagging)
 		input.TaggingDirective = types.TaggingDirectiveReplace
+	}
+	if tc.checksumAlgorithm != "" {
+		input.ChecksumAlgorithm = tc.checksumAlgorithm
 	}
 	if _, err := tc.client.CopyObject(tc.ctx, input); err != nil {
 		return formatS3ErrorValue(err)

@@ -144,15 +144,19 @@ type s3VersionListItem struct {
 }
 
 type s3StatResult struct {
-	Bucket       string            `json:"bucket" yaml:"bucket"`
-	Key          string            `json:"key" yaml:"key"`
-	VersionID    string            `json:"version_id,omitempty" yaml:"version_id,omitempty"`
-	Size         int64             `json:"size" yaml:"size"`
-	ETag         string            `json:"etag" yaml:"etag"`
-	ContentType  string            `json:"content_type" yaml:"content_type"`
-	LastModified string            `json:"last_modified" yaml:"last_modified"`
-	TagCount     int32             `json:"tag_count,omitempty" yaml:"tag_count,omitempty"`
-	Metadata     map[string]string `json:"metadata,omitempty" yaml:"metadata,omitempty"`
+	Bucket            string            `json:"bucket" yaml:"bucket"`
+	Key               string            `json:"key" yaml:"key"`
+	VersionID         string            `json:"version_id,omitempty" yaml:"version_id,omitempty"`
+	Size              int64             `json:"size" yaml:"size"`
+	ETag              string            `json:"etag" yaml:"etag"`
+	ContentType       string            `json:"content_type" yaml:"content_type"`
+	LastModified      string            `json:"last_modified" yaml:"last_modified"`
+	ChecksumAlgorithm string            `json:"checksum_algorithm,omitempty" yaml:"checksum_algorithm,omitempty"`
+	ChecksumType      string            `json:"checksum_type,omitempty" yaml:"checksum_type,omitempty"`
+	ChecksumValue     string            `json:"checksum_value,omitempty" yaml:"checksum_value,omitempty"`
+	PartsCount        int32             `json:"parts_count,omitempty" yaml:"parts_count,omitempty"`
+	TagCount          int32             `json:"tag_count,omitempty" yaml:"tag_count,omitempty"`
+	Metadata          map[string]string `json:"metadata,omitempty" yaml:"metadata,omitempty"`
 }
 
 func newS3LsCmd(rt *s3Runtime) *cobra.Command {
@@ -420,11 +424,12 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 			defer cleanup()
 
 			input := &s3.HeadObjectInput{
-				Bucket: aws.String(uri.Bucket),
-				Key:    aws.String(uri.Key),
+				Bucket:       aws.String(uri.Bucket),
+				Key:          aws.String(uri.Key),
+				ChecksumMode: types.ChecksumModeEnabled,
 			}
-			if strings.TrimSpace(versionID) != "" {
-				input.VersionId = aws.String(versionID)
+			if trimmedVID := strings.TrimSpace(versionID); trimmedVID != "" {
+				input.VersionId = aws.String(trimmedVID)
 			}
 
 			resp, err := client.HeadObject(cmd.Context(), input)
@@ -436,16 +441,24 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 			if resp.LastModified != nil {
 				lastMod = resp.LastModified.UTC().Format(time.RFC3339)
 			}
+			etag := strings.Trim(aws.ToString(resp.ETag), "\"")
+			csAlg, csType, csVal := extractHeadObjectChecksum(resp)
+			partsCount := resolveStatPartsCount(cmd.Context(), client, uri, input.VersionId, resp, etag, csType)
+
 			res := s3StatResult{
-				Bucket:       uri.Bucket,
-				Key:          uri.Key,
-				VersionID:    aws.ToString(resp.VersionId),
-				Size:         aws.ToInt64(resp.ContentLength),
-				ETag:         strings.Trim(aws.ToString(resp.ETag), "\""),
-				ContentType:  aws.ToString(resp.ContentType),
-				LastModified: lastMod,
-				TagCount:     aws.ToInt32(resp.TagCount),
-				Metadata:     resp.Metadata,
+				Bucket:            uri.Bucket,
+				Key:               uri.Key,
+				VersionID:         aws.ToString(resp.VersionId),
+				Size:              aws.ToInt64(resp.ContentLength),
+				ETag:              etag,
+				ContentType:       aws.ToString(resp.ContentType),
+				LastModified:      lastMod,
+				ChecksumAlgorithm: csAlg,
+				ChecksumType:      csType,
+				ChecksumValue:     csVal,
+				PartsCount:        partsCount,
+				TagCount:          aws.ToInt32(resp.TagCount),
+				Metadata:          resp.Metadata,
 			}
 
 			if format != "table" {
@@ -459,6 +472,71 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 	return cmd
 }
 
+func extractHeadObjectChecksum(resp *s3.HeadObjectOutput) (alg, checksumType, value string) {
+	if resp == nil {
+		return "", "", ""
+	}
+	switch {
+	case aws.ToString(resp.ChecksumCRC32) != "":
+		alg, value = string(types.ChecksumAlgorithmCrc32), aws.ToString(resp.ChecksumCRC32)
+	case aws.ToString(resp.ChecksumCRC32C) != "":
+		alg, value = string(types.ChecksumAlgorithmCrc32c), aws.ToString(resp.ChecksumCRC32C)
+	case aws.ToString(resp.ChecksumSHA1) != "":
+		alg, value = string(types.ChecksumAlgorithmSha1), aws.ToString(resp.ChecksumSHA1)
+	case aws.ToString(resp.ChecksumSHA256) != "":
+		alg, value = string(types.ChecksumAlgorithmSha256), aws.ToString(resp.ChecksumSHA256)
+	case aws.ToString(resp.ChecksumCRC64NVME) != "":
+		alg, value = string(types.ChecksumAlgorithmCrc64nvme), aws.ToString(resp.ChecksumCRC64NVME)
+	}
+	if alg != "" {
+		checksumType = string(resp.ChecksumType)
+	}
+	return alg, checksumType, value
+}
+
+func shouldProbePartsCount(etag, checksumType string) bool {
+	if checksumType == string(types.ChecksumTypeComposite) {
+		return true
+	}
+	_, suffix, ok := strings.Cut(etag, "-")
+	if !ok || suffix == "" {
+		return false
+	}
+	n, err := strconv.Atoi(suffix)
+	return err == nil && n > 0
+}
+
+func resolveStatPartsCount(
+	ctx context.Context,
+	client *s3.Client,
+	uri S3URI,
+	requestedVersionID *string,
+	headResp *s3.HeadObjectOutput,
+	etag, checksumType string,
+) int32 {
+	if n := aws.ToInt32(headResp.PartsCount); n > 0 {
+		return n
+	}
+	if !shouldProbePartsCount(etag, checksumType) {
+		return 0
+	}
+	partInput := &s3.HeadObjectInput{
+		Bucket:     aws.String(uri.Bucket),
+		Key:        aws.String(uri.Key),
+		PartNumber: aws.Int32(1),
+	}
+	if requestedVersionID != nil {
+		partInput.VersionId = requestedVersionID
+	} else if aws.ToString(headResp.VersionId) != "" {
+		partInput.VersionId = headResp.VersionId
+	}
+	partResp, err := client.HeadObject(ctx, partInput)
+	if err != nil {
+		return 0
+	}
+	return aws.ToInt32(partResp.PartsCount)
+}
+
 func writeS3StatTable(out io.Writer, res s3StatResult) error {
 	tw := newS3TabWriter(out)
 	_, _ = fmt.Fprintf(tw, "Bucket:\t%s\n", sanitizeDisplayText(res.Bucket))
@@ -470,6 +548,18 @@ func writeS3StatTable(out io.Writer, res s3StatResult) error {
 	_, _ = fmt.Fprintf(tw, "ETag:\t%s\n", sanitizeDisplayText(res.ETag))
 	_, _ = fmt.Fprintf(tw, "Content-Type:\t%s\n", sanitizeDisplayText(res.ContentType))
 	_, _ = fmt.Fprintf(tw, "Last-Modified:\t%s\n", sanitizeDisplayText(res.LastModified))
+	if res.ChecksumAlgorithm != "" {
+		_, _ = fmt.Fprintf(tw, "ChecksumAlgorithm:\t%s\n", sanitizeDisplayText(res.ChecksumAlgorithm))
+	}
+	if res.ChecksumType != "" {
+		_, _ = fmt.Fprintf(tw, "ChecksumType:\t%s\n", sanitizeDisplayText(res.ChecksumType))
+	}
+	if res.ChecksumValue != "" {
+		_, _ = fmt.Fprintf(tw, "ChecksumValue:\t%s\n", sanitizeDisplayText(res.ChecksumValue))
+	}
+	if res.PartsCount > 0 {
+		_, _ = fmt.Fprintf(tw, "PartsCount:\t%d\n", res.PartsCount)
+	}
 	if res.TagCount > 0 {
 		_, _ = fmt.Fprintf(tw, "TagCount:\t%d\n", res.TagCount)
 	}

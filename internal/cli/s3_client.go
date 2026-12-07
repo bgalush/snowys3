@@ -247,6 +247,9 @@ func newS3Client(ctx context.Context, cfg S3ClientConfig) (*s3.Client, *http.Cli
 	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(cfg.Addr)
 		o.UsePathStyle = true
+		// Only calculate request checksums when explicitly requested (e.g. --checksum-algorithm)
+		// or required by the S3 operation, so plain uploads do not persist unsolicited checksums.
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 	})
 	return client, hc, nil

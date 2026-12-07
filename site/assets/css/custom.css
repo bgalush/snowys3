@@ -147,7 +147,7 @@ html.dark .hextra-nav-container-blur {
 }
 
 .hextra-nav-container nav > a:first-child::after {
-  content: "v0.2.0";
+  content: "v0.3.0";
   display: inline-flex;
   align-items: center;
   padding: 0.175rem 0.5rem;

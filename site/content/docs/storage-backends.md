@@ -7,11 +7,11 @@ SnowyS3 lets you mix three storage backends on the same server, chosen per bucke
 
 ## Backend Comparison
 
-| Backend | Persistence | On-Disk Layout | Deduplication | Object Versioning | Tagging & Lifecycle | Zero-Copy Multipart & Copy | External Disk Access (`scan` / `--watch`) | Best For |
+| Backend | Persistence | On-Disk Layout | Deduplication | Object Versioning | Checksums, `object_parts`, Tagging & Lifecycle | Zero-Copy Multipart & Copy | External Disk Access (`scan` / `--watch`) | Best For |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`cas`** *(default)* | Persistent | `cas/blobs/{aa}/{sha256}` (`0444`) | Cross-bucket SHA-256 | Yes (`Enabled` / `Suspended`) | Yes | Yes (Part-Manifest) | No (managed exclusively by SnowyS3) | General object storage, versioned backups, AI/ML weights, high-concurrency `Range` GETs |
-| **`filetree`** | Persistent | `buckets/{bucket}/{key}` | None (plain files) | No (`400 InvalidBucketState`) | Yes (SQLite metadata, zero sidecars) | No (streamed) | Yes (`snowy bucket scan`, `--watch`) | Homelab/NAS shares, Samba/NFS/rsync coexistence, direct browsing |
-| **`memory`** | Ephemeral RAM | In-process RAM blobs | Cross-bucket SHA-256 | Yes (`Enabled` / `Suspended`) | Yes | Yes (Part-Manifest) | No | CI/testing, `--dev` mode, ephemeral scratch caches |
+| **`cas`** *(default)* | Persistent | `cas/blobs/{aa}/{sha256}` (`0444`) | Cross-bucket SHA-256 | Yes (`Enabled` / `Suspended`) | Yes (SQLite metadata + GF(2) `FULL_OBJECT` CRC-combine) | Yes (Part-Manifest) | No (managed exclusively by SnowyS3) | General object storage, versioned backups, AI/ML weights, high-concurrency `Range` GETs |
+| **`filetree`** | Persistent | `buckets/{bucket}/{key}` | None (plain files) | No (`400 InvalidBucketState`) | Yes (SQLite metadata, zero on-disk sidecars) | No (streamed) | Yes (`snowy bucket scan`, `--watch`) | Homelab/NAS shares, Samba/NFS/rsync coexistence, direct browsing |
+| **`memory`** | Ephemeral RAM | In-process RAM blobs | Cross-bucket SHA-256 | Yes (`Enabled` / `Suspended`) | Yes (in-RAM metadata + GF(2) `FULL_OBJECT` CRC-combine) | Yes (Part-Manifest) | No | CI/testing, `--dev` mode, ephemeral scratch caches |
 
 ---
 
@@ -23,8 +23,8 @@ SnowyS3 lets you mix three storage backends on the same server, chosen per bucke
 
 - **Immutable Blobs:** Every single-part `PutObject` and `UploadPart` streams its payload into `cas/staging/put-{uuid}.tmp`, computes `SHA-256` (and `MD5` when needed for `ETag`), `fsync`s the file and directory (outside `--dev`), and commits it as an immutable `0444` blob at `cas/blobs/{aa}/{sha256}`.
 - **Cross-Bucket Deduplication:** Identical payloads uploaded to different `cas` buckets share one physical blob on disk while maintaining independent `objects`, `object_segments`, and logical bucket quota accounting.
-- **Zero-Copy Part-Manifest:** `CompleteMultipartUpload` commits ordered `object_segments` rows referencing each part's immutable blob without re-reading, concatenating, or re-hashing part bytes. Intra-store `CopyObject` and `UploadPartCopy` (CAS-to-CAS or memory-to-memory) clone segment slices zero-copy.
-- **Lock-Free Range Reads:** `GetObject` and HTTP `Range` GETs resolve segments via a read-only SQLite query and stream directly from `BlobStore.OpenRange` with zero SQLite writes—including ranges spanning multipart segment boundaries.
+- **Zero-Copy Part-Manifest & Algebraic `FULL_OBJECT` Checksums:** `CompleteMultipartUpload` commits ordered `object_segments` and unified `object_parts` rows referencing each part's immutable blob without re-reading, concatenating, or re-hashing part bytes. For `FULL_OBJECT` multipart checksums (`CRC32`, `CRC32C`, `CRC64NVME`), SnowyS3 computes the exact full-object digest in O(1) per part using GF(2) algebraic CRC-combine over stored `(partCRC, partLen)`—keeping `CompleteMultipartUpload` 100% zero-copy. Intra-store `CopyObject` and `UploadPartCopy` (CAS-to-CAS or memory-to-memory) clone segment slices (and multipart `object_parts` and checksums) zero-copy.
+- **Lock-Free Range & Part Reads:** `GetObject`, HTTP `Range` GETs, and completed-object `GET`/`HEAD ?partNumber=N` resolve segments and exact part `(byte_offset, size)` boundaries via read-only SQLite queries (`object_parts` + `object_segments`) and stream directly from `BlobStore.OpenRange` with zero SQLite writes—including ranges and `UploadPartCopy` parts spanning multiple underlying blobs.
 - **Zero-Byte Objects:** 0-byte objects reference the canonical empty SHA-256 blob (`e3b0c442...855`), returning `200 OK` on `GetObject` and `416 InvalidRange` on any `Range` request.
 - **Reference-Counted Eager Unlink:** When deleting, overwriting, or aborting leaves a blob with zero references in `object_segments` and active multipart parts, SnowyS3 eagerly removes the `blobs` row and unlinks the file under per-digest synchronization.
 - **Self-Healing Corrupted Blobs:** If a blob is flagged `corrupted_at` by the bit-rot scrubber and a client re-uploads valid bytes with the same SHA-256 digest, `CasBackend` atomically replaces the corrupted file on disk and clears `corrupted_at`.
@@ -41,6 +41,7 @@ SnowyS3 lets you mix three storage backends on the same server, chosen per bucke
 - **Path Containment (`SafePath` + `os.Root`):** Every S3 key passes through `SafePath` (rejecting `..`, null bytes, `.snowy` path segments, and invalid separators with `400 InvalidKey`) and executes through a kernel-enforced `os.Root` handle anchored at `buckets/{bucket}` to block symlink-swap TOCTOU escapes.
 - **File vs. Directory Collisions:** Attempting to create key `a/b` when regular file `a` exists (or vice versa) fails with `409 Conflict` without disturbing existing data.
 - **Conditional Writes & Atomic Rename:** `If-Match`, `If-None-Match`, and `RenameObject` hold a per-`(bucket, key)` lock across `os.Rename` and SQLite commit.
+- **Zero-Sidecar Checksums & `object_parts`:** Persisted checksum metadata (`checksum_algorithm`, `checksum_type`, `checksum_value`) and multipart `object_parts` boundaries live exclusively in SQLite with zero on-disk sidecars. Completed-object `GET`/`HEAD ?partNumber=N` and `GetObjectAttributes` serve exact part slices and checksums directly from `buckets/{bucket}/{key}` through `os.Root`.
 - **Opt-In Discovery:** On default `snowy serve` startup, untracked directories or files copied directly onto disk are **not** automatically exposed until explicitly imported via `snowy bucket scan` or `--watch`.
 
 ### Online Bucket Scan (`snowy bucket scan`)
@@ -63,6 +64,7 @@ snowy bucket scan photos --no-wait
 
 - **API endpoints:** `POST /snowy/api/v1/buckets/{bucket}/scan` (`200 OK` for `dry_run: true`, `202 Accepted` with `run_id` for durable execution, `409 Conflict` including the active `run_id` if already running) and `GET /snowy/api/v1/buckets/{bucket}/scan/{run_id}`.
 - **RBAC:** Allowed for `admin` and the bucket's `owner_id` (`403 Forbidden` for `auditor` and collaborators; `422 Unprocessable Entity` for `cas` or `memory` buckets).
+- **Stale Metadata Invalidation on Out-of-Band Edits:** Whenever `snowy bucket scan` or `--watch` detects and re-hashes a file modified outside S3, SnowyS3 deletes its stale `object_parts` rows and clears its `checksum_algorithm`, `checksum_type`, and `checksum_value` columns so `HeadObject`, `?partNumber=N`, and `GetObjectAttributes` never serve stale part or checksum metadata.
 - **Over-Quota Behavior:** If out-of-band files push a `filetree` bucket above its `max_bytes` or `max_objects` quota, they are still indexed so S3 clients can read or delete them, while new S3 writes fail with `403 QuotaExceeded` until usage drops back within limits.
 
 ### Live Filesystem Watcher (`--watch`)
@@ -80,13 +82,13 @@ snowy serve --data-dir /var/lib/snowy --watch photos,media
 Behavior:
 - Fails fast before binding the listener if any explicitly named bucket does not exist or is not a `filetree` bucket.
 - Runs an initial catch-up scan on all in-scope buckets at startup.
-- Recursively watches subdirectories via `fsnotify`, skipping symlinks and `.snowy*` paths, debouncing events (~500 ms per path), skipping re-hashing when `size` and `mtime` match SQLite, and automatically running a catch-up scan if the OS watch event queue overflows.
+- Recursively watches subdirectories via `fsnotify`, skipping symlinks and `.snowy*` paths, debouncing events (~500 ms per path), skipping re-hashing when `size` and `mtime` match SQLite, clearing stale `object_parts` and `checksum_*` metadata whenever an out-of-band edit is re-hashed, and automatically running a catch-up scan if the OS watch event queue overflows.
 
 ---
 
 ## `memory` (In-RAM Ephemeral Storage)
 
-`memory` buckets use the same content-addressed Part-Manifest engine as `cas`, storing blobs in process memory under `--memory-max-bytes` (default `512MiB`).
+`memory` buckets use the same content-addressed Part-Manifest engine as `cas`, storing blobs, persisted checksum metadata, and `object_parts` boundaries in process memory under `--memory-max-bytes` (default `512MiB`) with zero-copy algebraic `FULL_OBJECT` CRC-combine, `?partNumber=N`, and `GetObjectAttributes` support.
 
 - Ideal for `--dev` mode, CI pipelines, and ephemeral scratch workloads.
 - Object payloads are lost when the server stops; on `snowy restore`, `memory` bucket definitions are preserved with `logical_bytes` and `object_count` reset to `0`.
@@ -125,11 +127,11 @@ snowy serve \
 
 ---
 
-## Object Versioning, Tagging & Lifecycle Matrix
+## Object Versioning, Checksums, `object_parts`, Tagging & Lifecycle Matrix
 
 - **Object Versioning (`cas` and `memory` only):** Buckets start `Unversioned` and may transition `Unversioned` → `Enabled` ↔ `Suspended` via `PutBucketVersioning` (or `snowy bucket versioning enable|suspend`). While `Enabled`, uploads generate unique, URL-safe opaque `version_id` tokens; while `Suspended`, uploads write literal `"null"` (overwriting any existing `"null"` version while keeping older noncurrent versions intact).
 - **Why `filetree` Rejects Versioning:** Calling `PutBucketVersioning` on a `filetree` bucket intentionally returns S3 XML `400 InvalidBucketState` (`filetree buckets do not support object versioning`). Keeping `filetree` strictly unversioned preserves its pure POSIX `buckets/{bucket}/{key}` directory tree with zero hidden `.snowy-versions/` sidecars or conflicts with `--watch` and `snowy bucket scan`.
-- **Tagging, HTTP Headers & Lifecycle Across All Backends:** Object Tagging (up to 10 tags), Bucket Tagging (up to 50 tags), persisted HTTP response headers (`Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`), and Bucket Lifecycle rules work uniformly across `cas`, `filetree`, and `memory`. On `filetree` buckets, tags and headers live exclusively in SQLite with zero sidecar files on disk (and are preserved across in-place `bucket scan` / `--watch` updates).
+- **Unified `object_parts`, Checksums, Tagging, HTTP Headers & Lifecycle Across All Backends:** Persisted Flexible S3 Checksums (`COMPOSITE` and `FULL_OBJECT`), unified `object_parts` metadata (for completed-object `GET`/`HEAD ?partNumber=N` and `GetObjectAttributes`), Object Tagging (up to 10 tags), Bucket Tagging (up to 50 tags), persisted HTTP response headers (`Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`), and Bucket Lifecycle rules work uniformly across `cas`, `filetree`, and `memory`. On `filetree` buckets, all of this metadata lives exclusively in SQLite with zero sidecar files on disk (tags and HTTP headers are preserved across in-place `bucket scan` / `--watch` updates, while stale `object_parts` and `checksum_*` fields are cleared when out-of-band file modifications are re-hashed).
 - **`RenameObject` Under Versioning:** Atomic `PUT /{bucket}/{dst}?renameObject` is rejected with `400 InvalidBucketState` on `Enabled` and `Suspended` buckets because renaming a key with multi-version history and delete markers breaks single-key atomic rename semantics. `snowy s3 mv` automatically falls back to `CopyObject` + `DeleteObject` when moving objects in a versioned bucket.
 
 ---

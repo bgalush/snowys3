@@ -23,10 +23,10 @@
 
 ## 4. PR 5D — CLI Checksum Polish, Conformance Ratchet & Documentation
 
-- [ ] 4.1 Add `--checksum-algorithm <CRC32|CRC32C|SHA1|SHA256|CRC64NVME>` to `snowy s3 cp` uploads (including multipart stdin) and update `snowy s3 stat` to send `x-amz-checksum-mode: ENABLED` and output checksum algorithm/type/value and multipart `parts_count` across `table`/`json`/`yaml`; verify with `tests/cli/` `.txtar` tests using isolated `HOME`/`XDG_CONFIG_HOME`.
-- [ ] 4.2 Un-exclude flexible checksums, completed-object `?partNumber`, `GetObjectAttributes`, `ListBuckets` pagination, and the three conformance edge cases in `tests/conformance/ceph_s3_tests_exclusions.txt`, ratchet `tests/conformance/tigris_passlist.txt` upward, and dispatch live `s3-tests.yml` across `cas` and `filetree` verifying 100% green runs.
-- [ ] 4.3 Update `README.md` and Hugo docs (`site/content/docs/s3-compatibility.md`, `cli-reference.md`, `storage-backends.md`, `getting-started.md`); verify with `mise run docs:build` (via `site/mise.toml`).
-- [ ] 4.4 Sync remaining PR 5D CLI and conformance requirements into canonical `openspec/specs/{cli-and-config,s3-protocol}/spec.md` and verify full repo checks (`mise run check`).
+- [x] 4.1 Add `--checksum-algorithm <CRC32|CRC32C|SHA1|SHA256|CRC64NVME>` to `snowy s3 cp` uploads (including multipart stdin) and update `snowy s3 stat` to send `x-amz-checksum-mode: ENABLED` and output checksum algorithm/type/value and multipart `parts_count` across `table`/`json`/`yaml`; verify with `tests/cli/` `.txtar` tests using isolated `HOME`/`XDG_CONFIG_HOME`.
+- [x] 4.2 Un-exclude flexible checksums, completed-object `?partNumber`, `GetObjectAttributes`, `ListBuckets` pagination, and the three conformance edge cases in `tests/conformance/ceph_s3_tests_exclusions.txt`, ratchet `tests/conformance/tigris_passlist.txt` upward, and dispatch live `s3-tests.yml` across `cas` and `filetree` verifying 100% green runs.
+- [x] 4.3 Update `README.md` and Hugo docs (`site/content/docs/s3-compatibility.md`, `cli-reference.md`, `storage-backends.md`, `getting-started.md`); verify with `mise run docs:build` (via `site/mise.toml`).
+- [x] 4.4 Sync remaining PR 5D CLI and conformance requirements into canonical `openspec/specs/{cli-and-config,s3-protocol}/spec.md` and verify full repo checks (`mise run check`).
 
 ## Workflow follow-up
 
