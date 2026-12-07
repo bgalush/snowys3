@@ -18,7 +18,7 @@ For `memory` buckets, the system SHALL persist only the `buckets` row in SQLite 
 
 #### Scenario: Memory bucket uploads perform zero disk writes and reset on restart
 - **WHEN** versioned or tagged objects are uploaded to a `memory` bucket and the server later restarts
-- **THEN** uploads perform zero disk or SQLite object-row writes, and after restart the `memory` bucket row (with its versioning and bucket tags) remains in SQLite with zero objects
+- **THEN** uploads perform zero disk or SQLite object-row writes, and after restart the `memory` bucket row (with its versioning, bucket tags, and lifecycle settings) remains in SQLite with zero objects
 
 #### Scenario: Exceeding memory_max_bytes rejects new uploads without eviction
 - **WHEN** `memory_max_bytes` is reached by committed blobs, active multipart parts, and in-flight reservations

@@ -7,15 +7,19 @@ Defines SnowyS3's S3 HTTP protocol surface, strict subresource routing safety, p
 ## Requirements
 
 ### Requirement: Closed Subresource Routing Allowlist
-S3 dispatchers MUST allowlist only implemented subresources (`list-type`, `uploads`, `location`, `versioning`, `versions`, `versionId`, `tagging`, `policy`, `cors`, `delete`, `ownershipControls`, `acl`, `uploadId`, `partNumber`, `renameObject`), listing params (`prefix`, `delimiter`, `marker`, `continuation-token`, `start-after`, `fetch-owner`, `*-marker`, `max-*`, `encoding-type`), `response-*`, `X-Amz-*`, and `x-id`, returning `501 NotImplemented` for unrecognized subresources.
+S3 dispatchers MUST allowlist only implemented subresources (`list-type`, `uploads`, `location`, `versioning`, `versions`, `versionId`, `tagging`, `lifecycle`, `policy`, `cors`, `delete`, `ownershipControls`, `acl`, `uploadId`, `partNumber`, `renameObject`), listing params (`prefix`, `delimiter`, `marker`, `continuation-token`, `start-after`, `fetch-owner`, `*-marker`, `max-*`, `encoding-type`), `response-*`, `X-Amz-*`, and `x-id`, returning `501 NotImplemented` for unrecognized subresources.
 
 #### Scenario: Unsupported bucket subresource delete does not delete bucket
-- **WHEN** an S3 client sends `DELETE /{bucket}?encryption` or `DELETE /{bucket}?lifecycle`
+- **WHEN** an S3 client sends `DELETE /{bucket}?encryption` or `DELETE /{bucket}?replication`
 - **THEN** the server responds with `501 NotImplemented` and leaves `{bucket}` and its objects completely intact
 
 #### Scenario: Unsupported bucket subresource GET does not return ListBucketResult
 - **WHEN** an S3 client sends `GET /{bucket}?accelerate` or `GET /{bucket}?requestPayment`
 - **THEN** the server responds with `501 NotImplemented` and never falls through to `ListObjects`
+
+#### Scenario: Tagging, versions, and lifecycle subresources dispatch cleanly
+- **WHEN** an authorized client sends requests using `?tagging`, `?versions`, `?versionId=...`, or `?lifecycle`
+- **THEN** the S3 dispatcher routes them to their respective handlers rather than returning `501 NotImplemented`
 
 ### Requirement: Path-Style and Virtual-Hosted-Style Addressing
 The S3 router SHALL always accept path-style requests (`/{bucket}/{key}`) and, when `SNOWY_SERVER_S3_DOMAIN` (`--s3-domain`) is configured, SHALL strip optional `:port` from `Host`, extract `<bucket>` by matching the `.<s3-domain>` suffix (supporting dotted bucket names), route virtual-hosted `GET /` to `ListObjects` on `<bucket>`, and verify SigV4 `host` against the raw `Host` header.
@@ -138,3 +142,18 @@ On `cas` and `memory` buckets, the S3 data plane SHALL implement `Get/PutBucketV
 #### Scenario: ListObjectsV2 hides noncurrent versions and delete markers
 - **WHEN** a versioned bucket contains multiple versions and keys whose latest entry is a delete marker
 - **THEN** `ListObjects` and `ListObjectsV2` return only current non-delete-marker object versions
+
+### Requirement: Bucket Lifecycle Configuration API
+The S3 data plane SHALL implement `Get/Put/DeleteBucketLifecycleConfiguration` (`/{bucket}?lifecycle`, `admin`/owner only; `404 NoSuchLifecycleConfiguration` when unset) across all three bucket kinds. Validation MUST allow up to 1,000 rules (`Filter` `Prefix`/`Tag`/`And`/size bounds, `Expiration`, `NoncurrentVersionExpiration`, `AbortIncompleteMultipartUpload`) and MUST reject `Transition` or `NoncurrentVersionTransition` with `501 NotImplemented`.
+
+#### Scenario: Owner configures, reads, and deletes a valid lifecycle policy
+- **WHEN** a bucket owner submits valid v2 lifecycle XML via `PutBucketLifecycleConfiguration`, fetches it via `GetBucketLifecycleConfiguration`, and deletes it via `DeleteBucketLifecycle`
+- **THEN** the stored rules round-trip cleanly and a subsequent `GetBucketLifecycleConfiguration` returns `404 NoSuchLifecycleConfiguration`
+
+#### Scenario: Storage-class transitions rejected with 501 NotImplemented
+- **WHEN** a client calls `PutBucketLifecycleConfiguration` containing a `Transition` or `NoncurrentVersionTransition` action
+- **THEN** the server responds with `501 NotImplemented` without modifying the bucket's lifecycle configuration
+
+#### Scenario: Invalid filter and action combinations rejected with 400 MalformedXML
+- **WHEN** a client calls `PutBucketLifecycleConfiguration` combining `ExpiredObjectDeleteMarker` with `Days`/`Date` or with tag/size filters, combining `AbortIncompleteMultipartUpload` with tag/size filters, or supplying duplicate rule IDs or more than 1,000 rules
+- **THEN** the server rejects the request with `400 MalformedXML` (or `400 InvalidArgument`) without saving the configuration

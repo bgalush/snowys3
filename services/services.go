@@ -51,6 +51,7 @@ type Options struct {
 	ScrubberBudgetBytesPerSec float64
 	BackupInterval            time.Duration
 	BackupRetention           int
+	LifecycleInterval         time.Duration
 	Sweeper                   *maintenance.Sweeper
 	Scrubber                  *maintenance.Scrubber
 	Backups                   *backups.Manager
@@ -83,6 +84,7 @@ type Services struct {
 	ScrubberBudgetBytesPerSec float64
 	BackupInterval            time.Duration
 	BackupRetention           int
+	LifecycleInterval         time.Duration
 	Sweeper                   *maintenance.Sweeper
 	Scrubber                  *maintenance.Scrubber
 	Backups                   *backups.Manager
@@ -143,6 +145,7 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			ScrubberBudgetBytesPerSec: opts.ScrubberBudgetBytesPerSec,
 			BackupInterval:            opts.BackupInterval,
 			BackupRetention:           opts.BackupRetention,
+			LifecycleInterval:         opts.LifecycleInterval,
 			Sweeper:                   sweeper,
 			Scrubber:                  scrubber,
 			Backups:                   backupMgr,

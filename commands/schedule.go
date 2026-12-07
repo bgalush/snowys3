@@ -28,6 +28,9 @@ func Schedule(ctx context.Context, s *schedule.Schedule) {
 	if svc.BackupInterval > 0 {
 		scheduleInterval(s.Job(jobs.CreateSQLiteBackup{}), svc.BackupInterval)
 	}
+	if svc.LifecycleInterval > 0 {
+		scheduleInterval(s.Job(jobs.EvaluateBucketLifecycle{}), svc.LifecycleInterval)
+	}
 }
 
 func scheduleInterval(task *schedule.Task, interval time.Duration) {

@@ -166,12 +166,14 @@ var errorMappings = []errorMapping{
 	{sentinel: storage.ErrNoSuchVersion, status: http.StatusNotFound, code: "NoSuchVersion", message: "The specified version does not exist."},
 	{sentinel: storage.ErrInvalidBucketState, status: http.StatusBadRequest, code: "InvalidBucketState", message: "The request is not valid with the current state of the bucket."},
 	{sentinel: storage.ErrDeleteMarker, status: http.StatusMethodNotAllowed, code: "MethodNotAllowed", message: "The specified method is not allowed against this resource."},
+	{sentinel: storage.ErrNoSuchLifecycleConfiguration, status: http.StatusNotFound, code: "NoSuchLifecycleConfiguration", message: "The lifecycle configuration does not exist."},
 
 	// s3 protocol sentinel mappings
 	{sentinel: ErrMalformedXML, status: http.StatusBadRequest, code: "MalformedXML", message: "The XML you provided was not well-formed or did not validate against our published schema."},
 	{sentinel: ErrMalformedPolicy, status: http.StatusBadRequest, code: "MalformedPolicy", message: "Policy has invalid syntax or unsupported statement."},
 	{sentinel: ErrNoSuchBucketPolicy, status: http.StatusNotFound, code: "NoSuchBucketPolicy", message: "The bucket policy does not exist."},
 	{sentinel: ErrNoSuchCORSConfiguration, status: http.StatusNotFound, code: "NoSuchCORSConfiguration", message: "The CORS configuration does not exist."},
+	{sentinel: ErrNoSuchLifecycleConfiguration, status: http.StatusNotFound, code: "NoSuchLifecycleConfiguration", message: "The lifecycle configuration does not exist."},
 	{sentinel: ErrAccessControlListNotSupported, status: http.StatusBadRequest, code: "AccessControlListNotSupported", message: "The bucket does not allow ACLs."},
 	{sentinel: ErrInvalidTag, status: http.StatusBadRequest, code: "InvalidTag", message: "The tag provided was not a valid tag."},
 	{sentinel: ErrNoSuchTagSet, status: http.StatusNotFound, code: "NoSuchTagSet", message: "The TagSet does not exist."},

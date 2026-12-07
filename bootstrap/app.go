@@ -77,6 +77,7 @@ type Config struct {
 	ScrubberBudgetBytesPerSec float64
 	BackupInterval            time.Duration
 	BackupRetention           int
+	LifecycleInterval         time.Duration
 	WatchSpec                 watch.Spec
 	WatchDebounce             time.Duration
 	MetricsPublic             bool
@@ -107,6 +108,7 @@ func OptionsForTesting(dataDir string) laravel.Options {
 			ScrubberInterval:        24 * time.Hour,
 			BackupInterval:          24 * time.Hour,
 			BackupRetention:         7,
+			LifecycleInterval:       time.Hour,
 		},
 	)
 }
@@ -310,6 +312,7 @@ func New(cfg Config) (*laravel.App, error) {
 		ScrubberBudgetBytesPerSec: cfg.ScrubberBudgetBytesPerSec,
 		BackupInterval:            cfg.BackupInterval,
 		BackupRetention:           cfg.BackupRetention,
+		LifecycleInterval:         cfg.LifecycleInterval,
 		Sweeper:                   sweeper,
 		Scrubber:                  scrubber,
 		Backups:                   backupMgr,

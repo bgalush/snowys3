@@ -16,10 +16,11 @@ import (
 func TestScheduleHonorsConfiguredAndDisabledIntervals(t *testing.T) {
 	t.Run("disabled when intervals are zero", func(t *testing.T) {
 		app, err := bootstrap.New(bootstrap.Config{
-			DataDir:          t.TempDir(),
-			Dev:              true,
-			ScrubberInterval: 0,
-			BackupInterval:   0,
+			DataDir:           t.TempDir(),
+			Dev:               true,
+			ScrubberInterval:  0,
+			BackupInterval:    0,
+			LifecycleInterval: 0,
 		})
 		if err != nil {
 			t.Fatalf("bootstrap.New: %v", err)
@@ -45,6 +46,7 @@ func TestScheduleHonorsConfiguredAndDisabledIntervals(t *testing.T) {
 		for _, forbidden := range []string{
 			"jobs.ScrubStorageIntegrity",
 			"jobs.CreateSQLiteBackup",
+			"jobs.EvaluateBucketLifecycle",
 		} {
 			if slices.Contains(names, forbidden) {
 				t.Errorf("expected disabled task %q to be absent from schedule, got %v", forbidden, names)
@@ -54,27 +56,32 @@ func TestScheduleHonorsConfiguredAndDisabledIntervals(t *testing.T) {
 
 	t.Run("enabled intervals map to valid schedules", func(t *testing.T) {
 		cases := []struct {
-			name     string
-			scrubber time.Duration
-			backup   time.Duration
-			wantCron map[string]string
+			name      string
+			scrubber  time.Duration
+			backup    time.Duration
+			lifecycle time.Duration
+			wantCron  map[string]string
 		}{
 			{
-				name:     "daily defaults",
-				scrubber: 24 * time.Hour,
-				backup:   24 * time.Hour,
+				name:      "daily defaults and hourly lifecycle",
+				scrubber:  24 * time.Hour,
+				backup:    24 * time.Hour,
+				lifecycle: time.Hour,
 				wantCron: map[string]string{
-					"jobs.ScrubStorageIntegrity": "0 0 * * *",
-					"jobs.CreateSQLiteBackup":    "0 0 * * *",
+					"jobs.ScrubStorageIntegrity":   "0 0 * * *",
+					"jobs.CreateSQLiteBackup":      "0 0 * * *",
+					"jobs.EvaluateBucketLifecycle": "0 * * * *",
 				},
 			},
 			{
-				name:     "divisor minutes and hours",
-				scrubber: 15 * time.Minute,
-				backup:   6 * time.Hour,
+				name:      "divisor minutes and hours",
+				scrubber:  15 * time.Minute,
+				backup:    6 * time.Hour,
+				lifecycle: 30 * time.Minute,
 				wantCron: map[string]string{
-					"jobs.ScrubStorageIntegrity": "*/15 * * * *",
-					"jobs.CreateSQLiteBackup":    "0 */6 * * *",
+					"jobs.ScrubStorageIntegrity":   "*/15 * * * *",
+					"jobs.CreateSQLiteBackup":      "0 */6 * * *",
+					"jobs.EvaluateBucketLifecycle": "*/30 * * * *",
 				},
 			},
 			{
@@ -100,10 +107,11 @@ func TestScheduleHonorsConfiguredAndDisabledIntervals(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				app, err := bootstrap.New(bootstrap.Config{
-					DataDir:          t.TempDir(),
-					Dev:              true,
-					ScrubberInterval: tc.scrubber,
-					BackupInterval:   tc.backup,
+					DataDir:           t.TempDir(),
+					Dev:               true,
+					ScrubberInterval:  tc.scrubber,
+					BackupInterval:    tc.backup,
+					LifecycleInterval: tc.lifecycle,
 				})
 				if err != nil {
 					t.Fatalf("bootstrap.New: %v", err)

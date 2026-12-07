@@ -1552,6 +1552,73 @@
         }
       }
     },
+    "/snowy/api/v1/buckets/{bucket}/lifecycle/run": {
+      "post": {
+        "operationId": "runBucketLifecycle",
+        "summary": "Evaluate enabled S3 lifecycle rules for a bucket on demand (owner or admin only)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Target bucket name",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "required": false,
+            "description": "When true, compute candidate expirations and aborts without mutating storage or metrics",
+            "schema": { "type": "boolean", "default": false }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lifecycle evaluation summary",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/LifecycleRunResult" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (caller is neither admin nor bucket owner)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "Unprocessable Entity (invalid dry_run query parameter)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/snowy/api/v1/buckets/{bucket}/scan": {
       "post": {
         "operationId": "scanBucket",
@@ -2379,6 +2446,29 @@
         "properties": {
           "message": { "type": "string" },
           "run_id": { "type": "string" }
+        }
+      },
+      "LifecycleRunResult": {
+        "type": "object",
+        "required": [
+          "bucket",
+          "dry_run",
+          "rules_evaluated",
+          "expired_objects",
+          "expired_delete_markers",
+          "expired_noncurrent_versions",
+          "aborted_multiparts",
+          "bytes_reclaimed"
+        ],
+        "properties": {
+          "bucket": { "type": "string" },
+          "dry_run": { "type": "boolean" },
+          "rules_evaluated": { "type": "integer" },
+          "expired_objects": { "type": "integer", "format": "int64" },
+          "expired_delete_markers": { "type": "integer", "format": "int64" },
+          "expired_noncurrent_versions": { "type": "integer", "format": "int64" },
+          "aborted_multiparts": { "type": "integer", "format": "int64" },
+          "bytes_reclaimed": { "type": "integer", "format": "int64" }
         }
       }
     }
