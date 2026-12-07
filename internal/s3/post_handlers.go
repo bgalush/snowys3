@@ -74,6 +74,10 @@ func (rc *requestContext) handlePostObject() error {
 	if err != nil {
 		return err
 	}
+	retention, legalHold, err := extractPostObjectLock(upload)
+	if err != nil {
+		return err
+	}
 
 	obj, err := rc.svc.Store.PutObject(rc.ctx(), storage.PutObjectInput{
 		Bucket:             bkt.Name,
@@ -88,6 +92,8 @@ func (rc *requestContext) handlePostObject() error {
 		Expires:            httpHdrs.Expires,
 		UserMetadata:       upload.UserMetadata,
 		Tags:               tags,
+		Retention:          retention,
+		LegalHold:          legalHold,
 	})
 	if err != nil {
 		return err
@@ -146,6 +152,22 @@ func extractPostObjectTags(upload *sigv4.PostUpload) (map[string]string, error) 
 		return nil, err
 	}
 	return tags, nil
+}
+
+func extractPostObjectLock(upload *sigv4.PostUpload) (*storage.ObjectRetention, string, error) {
+	if upload == nil || len(upload.Fields) == 0 {
+		return nil, "", nil
+	}
+	hdrs := make(http.Header)
+	for _, key := range []string{HeaderObjectLockMode, HeaderObjectLockRetainUntilDate, HeaderObjectLockLegalHold} {
+		if val, ok := upload.Fields[key]; ok {
+			hdrs.Add(key, val)
+		}
+	}
+	if len(hdrs) == 0 {
+		return nil, "", nil
+	}
+	return parseObjectLockWriteInput(hdrs)
 }
 
 func remainingPostBucketQuota(bkt storage.Bucket, qm *quota.Manager) int64 {

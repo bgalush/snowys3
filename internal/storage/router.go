@@ -153,26 +153,31 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 	}
 
 	type bucketRow struct {
-		ID               int64     `db:"id"`
-		Name             string    `db:"name"`
-		StorageType      string    `db:"storage_type"`
-		OwnerID          *int64    `db:"owner_id"`
-		AnonymousAccess  string    `db:"anonymous_access"`
-		CORSRules        *string   `db:"cors_rules"`
-		VersioningStatus string    `db:"versioning_status"`
-		LifecycleJSON    *string   `db:"lifecycle_json"`
-		MaxBytes         int64     `db:"max_bytes"`
-		MaxObjects       int64     `db:"max_objects"`
-		LogicalBytes     int64     `db:"logical_bytes"`
-		ObjectCount      int64     `db:"object_count"`
-		DirtyScan        bool      `db:"dirty_scan"`
-		CreatedAt        time.Time `db:"created_at"`
-		UpdatedAt        time.Time `db:"updated_at"`
+		ID                     int64     `db:"id"`
+		Name                   string    `db:"name"`
+		StorageType            string    `db:"storage_type"`
+		OwnerID                *int64    `db:"owner_id"`
+		AnonymousAccess        string    `db:"anonymous_access"`
+		CORSRules              *string   `db:"cors_rules"`
+		VersioningStatus       string    `db:"versioning_status"`
+		ObjectLockEnabled      bool      `db:"object_lock_enabled"`
+		ObjectLockDefaultMode  *string   `db:"object_lock_default_mode"`
+		ObjectLockDefaultDays  *int      `db:"object_lock_default_days"`
+		ObjectLockDefaultYears *int      `db:"object_lock_default_years"`
+		LifecycleJSON          *string   `db:"lifecycle_json"`
+		MaxBytes               int64     `db:"max_bytes"`
+		MaxObjects             int64     `db:"max_objects"`
+		LogicalBytes           int64     `db:"logical_bytes"`
+		ObjectCount            int64     `db:"object_count"`
+		DirtyScan              bool      `db:"dirty_scan"`
+		CreatedAt              time.Time `db:"created_at"`
+		UpdatedAt              time.Time `db:"updated_at"`
 	}
 
 	rows, err := db.Select[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
-		       versioning_status, lifecycle_json,
+		       versioning_status, object_lock_enabled, object_lock_default_mode,
+		       object_lock_default_days, object_lock_default_years, lifecycle_json,
 		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
@@ -193,21 +198,23 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 			lifecycle = *r.LifecycleJSON
 		}
 		bkt := Bucket{
-			ID:               r.ID,
-			Name:             r.Name,
-			StorageType:      StorageType(r.StorageType),
-			OwnerID:          r.OwnerID,
-			AnonymousAccess:  AnonymousAccess(r.AnonymousAccess),
-			CORSRules:        cors,
-			VersioningStatus: r.VersioningStatus,
-			LifecycleJSON:    lifecycle,
-			MaxBytes:         r.MaxBytes,
-			MaxObjects:       r.MaxObjects,
-			LogicalBytes:     r.LogicalBytes,
-			ObjectCount:      r.ObjectCount,
-			DirtyScan:        r.DirtyScan,
-			CreatedAt:        r.CreatedAt,
-			UpdatedAt:        r.UpdatedAt,
+			ID:                r.ID,
+			Name:              r.Name,
+			StorageType:       StorageType(r.StorageType),
+			OwnerID:           r.OwnerID,
+			AnonymousAccess:   AnonymousAccess(r.AnonymousAccess),
+			CORSRules:         cors,
+			VersioningStatus:  r.VersioningStatus,
+			ObjectLockEnabled: r.ObjectLockEnabled,
+			ObjectLockDefault: ObjectLockDefaultFromColumns(r.ObjectLockDefaultMode, r.ObjectLockDefaultDays, r.ObjectLockDefaultYears),
+			LifecycleJSON:     lifecycle,
+			MaxBytes:          r.MaxBytes,
+			MaxObjects:        r.MaxObjects,
+			LogicalBytes:      r.LogicalBytes,
+			ObjectCount:       r.ObjectCount,
+			DirtyScan:         r.DirtyScan,
+			CreatedAt:         r.CreatedAt,
+			UpdatedAt:         r.UpdatedAt,
 		}
 		if bkt.StorageType == StorageMemory && s.memory != nil {
 			if live, liveErr := s.memory.GetBucket(ctx, bkt.Name); liveErr == nil {
@@ -252,6 +259,26 @@ func (s *Store) ReapExpiredMultipartUploads(ctx context.Context) (int, error) {
 }
 
 // DeleteBucket resolves the bucket's storage backend and deletes the empty bucket.
+type bucketPurger interface {
+	PurgeBucket(ctx context.Context, name string, bypassGovernance bool) error
+}
+
+// TryAtomicPurgeBucket atomically validates Object Lock immutability and purges
+// all objects, multipart uploads, and the bucket row when the bucket's backend
+// supports atomic lock-checked purging (cas, memory). Returns handled=false when
+// the backend (such as filetree) requires paginated object deletion.
+func (s *Store) TryAtomicPurgeBucket(ctx context.Context, name string, bypassGovernance bool) (bool, error) {
+	b, err := s.resolveBucketBackend(ctx, name)
+	if err != nil {
+		return false, err
+	}
+	purger, ok := b.(bucketPurger)
+	if !ok {
+		return false, nil
+	}
+	return true, purger.PurgeBucket(ctx, name, bypassGovernance)
+}
+
 func (s *Store) DeleteBucket(ctx context.Context, name string) error {
 	b, err := s.resolveBucketBackend(ctx, name)
 	if err != nil {
@@ -451,6 +478,8 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 		Tags:               tags,
 		Preconditions:      in.DestPreconditions,
 		Checksum:           ChecksumSpec{Algorithm: targetChecksumAlg},
+		Retention:          in.Retention,
+		LegalHold:          in.LegalHold,
 	})
 	if err != nil {
 		return Object{}, err
@@ -697,4 +726,61 @@ func (s *Store) ListLifecycleObjectPage(ctx context.Context, in ListLifecycleObj
 		return ListLifecycleObjectPageOutput{}, err
 	}
 	return b.ListLifecycleObjectPage(ctx, in)
+}
+
+// GetObjectLockConfiguration routes bucket Object Lock configuration lookup to the bucket's backend.
+func (s *Store) GetObjectLockConfiguration(ctx context.Context, bucket string) (ObjectLockConfig, error) {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return ObjectLockConfig{}, err
+	}
+	return b.GetObjectLockConfiguration(ctx, bucket)
+}
+
+// PutObjectLockConfiguration routes bucket Object Lock configuration updates to the bucket's backend.
+func (s *Store) PutObjectLockConfiguration(ctx context.Context, bucket string, cfg ObjectLockConfig) error {
+	if err := ValidateObjectLockConfig(cfg); err != nil {
+		return err
+	}
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.PutObjectLockConfiguration(ctx, bucket, cfg)
+}
+
+// GetObjectRetention routes object retention lookup to the bucket's backend.
+func (s *Store) GetObjectRetention(ctx context.Context, in GetObjectRetentionInput) (ObjectRetention, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return ObjectRetention{}, err
+	}
+	return b.GetObjectRetention(ctx, in)
+}
+
+// PutObjectRetention routes object retention updates to the bucket's backend.
+func (s *Store) PutObjectRetention(ctx context.Context, in PutObjectRetentionInput) error {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return err
+	}
+	return b.PutObjectRetention(ctx, in)
+}
+
+// GetObjectLegalHold routes object legal hold lookup to the bucket's backend.
+func (s *Store) GetObjectLegalHold(ctx context.Context, in GetObjectLegalHoldInput) (ObjectLegalHold, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return ObjectLegalHold{}, err
+	}
+	return b.GetObjectLegalHold(ctx, in)
+}
+
+// PutObjectLegalHold routes object legal hold updates to the bucket's backend.
+func (s *Store) PutObjectLegalHold(ctx context.Context, in PutObjectLegalHoldInput) error {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return err
+	}
+	return b.PutObjectLegalHold(ctx, in)
 }

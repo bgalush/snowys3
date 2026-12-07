@@ -14,7 +14,7 @@ In `cas` and `memory` buckets, a single-part `PutObject` SHALL store its payload
 - **THEN** only one physical blob file is stored in `cas/blobs/{aa}/{sha256}` and each bucket holds independent `objects` and `object_segments` rows
 
 ### Requirement: Zero-Copy Part-Manifest Multipart Uploads and Copies
-Each `UploadPart` in `cas` and `memory` SHALL write an immutable blob, and `CompleteMultipartUpload` MUST commit ordered `object_segments` and `object_parts` rows without re-reading or copying part bytes—computing `FULL_OBJECT` CRC checksums (`CRC32`, `CRC32C`, `CRC64NVME`) via GF(2) CRC-combine over stored `(partCRC, partLen)`. Intra-store `CopyObject` (`?versionId=`) and `UploadPartCopy` MUST clone slices (and multipart `object_parts`) zero-copy; cross-kind copies stream.
+Each `UploadPart` in `cas`/`memory` SHALL write an immutable blob, and `CompleteMultipartUpload` MUST commit `object_segments`, `object_parts`, and staged or `<DefaultRetention>` Object Lock metadata without copying bytes, computing `FULL_OBJECT` CRCs via GF(2) CRC-combine. Intra-store `CopyObject` (`?versionId=`) and `UploadPartCopy` MUST clone slices/parts zero-copy without inheriting source Object Lock state; cross-kind copies stream.
 
 #### Scenario: Zero-copy CompleteMultipartUpload
 - **WHEN** a client uploads three parts via `UploadPart` to a `cas` bucket and calls `CompleteMultipartUpload`
@@ -26,7 +26,7 @@ Each `UploadPart` in `cas` and `memory` SHALL write an immutable blob, and `Comp
 
 #### Scenario: Zero-copy CopyObject within same CAS store
 - **WHEN** `CopyObject` copies an object (or a noncurrent `?versionId=` version) between two `cas` buckets (or between two `memory` buckets)
-- **THEN** the system inserts new `objects`, `object_segments`, and applicable `object_parts` rows referencing the same `blob_id`s without reading blob payloads
+- **THEN** the system inserts new `objects`, `object_segments`, and applicable `object_parts` rows referencing the same `blob_id`s without reading blob payloads and without copying source Object Lock retention or legal-hold fields
 
 ### Requirement: Lock-Free Range Reads and Encryption-Ready Blob Seams
 Each `blobs` record SHALL store `size` (logical plaintext bytes), `stored_size` (physical bytes), `encoding` (`'raw'` in v1), and `storage_key`. All reads (`GetObject`, HTTP `Range` GETs, `UploadPartCopy`) MUST read exclusively through `BlobStore.OpenRange(ctx, blob, offset, length)` with zero SQLite writes.
@@ -40,7 +40,7 @@ Each `blobs` record SHALL store `size` (logical plaintext bytes), `stored_size` 
 - **THEN** the system streams the exact requested byte range seamlessly across the corresponding slices of both part blobs
 
 ### Requirement: Reference-Counted Eager Unlink
-Live references to a CAS blob SHALL be derived from committed `object_segments` rows (across both current and noncurrent object versions) and active staged multipart part rows; delete markers hold zero blob references. When any delete, overwrite, or abort leaves a blob with zero references, the system MUST eagerly delete the `blobs` row and unlink the file (clearing read-only attributes on Windows) under per-digest synchronization shared with upload commits.
+Live references to a CAS blob SHALL derive from committed `object_segments` (current, noncurrent, and Object Lock-protected versions) and staged multipart parts; delete markers hold zero references. When any delete, overwrite, or abort leaves zero references, the system MUST eagerly delete the `blobs` row and unlink the file under per-digest synchronization; rejected deletes on locked versions MUST leave segments and blobs untouched.
 
 #### Scenario: Deleting one tenant's copy preserves shared blob
 - **WHEN** Bucket A and Bucket B both reference blob `d` and Bucket A deletes its object
@@ -110,3 +110,18 @@ In `cas` and `memory` buckets, persisted checksum metadata (`checksum_algorithm`
 #### Scenario: Multi-segment UploadPartCopy preserves exact logical part boundaries
 - **WHEN** a client builds part 1 via `UploadPartCopy` from a multi-segment source object on a `cas` bucket and calls `GET /{bucket}/{key}?partNumber=1`
 - **THEN** `object_parts` maps part 1 to its exact combined byte offset and size across its underlying `object_segments`, and `GET ?partNumber=1` streams the complete part through `BlobStore.OpenRange` without SQLite writes
+
+### Requirement: CAS and Memory Object Lock Enforcement and Lifecycle Protection
+In `cas` and `memory` buckets, the storage engine SHALL atomically enforce Object Lock inside metadata transactions: persisting bucket lock config, stamping commit-time `<DefaultRetention>` (`Days` or `Years` UTC), enforcing `COMPLIANCE`/`GOVERNANCE`/`LegalHold` on deletes, retention updates, and force bucket deletes, and skipping actively locked noncurrent versions during Lifecycle `NoncurrentVersionExpiration` while incrementing `SkippedLockedVersions`.
+
+#### Scenario: Commit-time DefaultRetention computes RetainUntilDate from commit timestamp
+- **WHEN** a client uploads an object via `PutObject` or `CompleteMultipartUpload` without explicit retention headers into a `cas` or `memory` bucket configured with `<DefaultRetention>` (`COMPLIANCE`, `365` days)
+- **THEN** the storage engine stamps `retention_mode = 'COMPLIANCE'` and `retain_until_date = commitTime.UTC().AddDate(0, 0, 365)` atomically on the committed `objects` row
+
+#### Scenario: Atomic delete rejects locked version and leaves CAS blob intact
+- **WHEN** a permanent delete targets a `cas` or `memory` object version under active `COMPLIANCE` retention, active `GOVERNANCE` retention without bypass, or `LegalHold: ON`
+- **THEN** the storage transaction rejects the deletion with an access-denied lock error and leaves the `objects` row, `object_segments`, quota counters, and CAS blob untouched
+
+#### Scenario: Lifecycle NoncurrentVersionExpiration skips locked noncurrent versions and increments SkippedLockedVersions
+- **WHEN** the Lifecycle evaluator runs (dry-run or live) on an Object Lock-enabled `cas` or `memory` bucket with aged noncurrent versions where one is unlocked and two are locked by active retention or `LegalHold: ON`
+- **THEN** live execution permanently deletes only the unlocked noncurrent version, preserves both locked versions and their CAS blobs, completes the bucket sweep without error, and reports `SkippedLockedVersions = 2` (in both dry-run and live results)

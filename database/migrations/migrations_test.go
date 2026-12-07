@@ -98,6 +98,8 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"cors_rules", "max_bytes", "max_objects", "logical_bytes",
 			"object_count", "dirty_scan", "last_scanned_at", "created_at", "updated_at",
 			"versioning_status", "tags_json", "lifecycle_json",
+			"object_lock_enabled", "object_lock_default_mode",
+			"object_lock_default_days", "object_lock_default_years",
 		},
 		"blobs": {
 			"id", "sha256", "size", "stored_size", "encoding", "storage_key",
@@ -111,6 +113,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"cache_control", "content_disposition", "content_encoding",
 			"content_language", "expires_at_http",
 			"checksum_algorithm", "checksum_type", "checksum_value",
+			"retention_mode", "retain_until_date", "legal_hold_status",
 		},
 		"object_segments": {
 			"id", "object_id", "seq", "byte_offset", "blob_offset", "size", "blob_id",
@@ -124,6 +127,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"tags_json", "cache_control", "content_disposition",
 			"content_encoding", "content_language", "expires_at_http",
 			"checksum_algorithm", "checksum_type",
+			"retention_mode", "retain_until_date", "legal_hold_status",
 		},
 		"multipart_parts": {
 			"id", "multipart_upload_id", "part_number", "size", "etag",
@@ -428,6 +432,30 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			},
 		},
 		{
+			name: "buckets invalid object_lock_default_mode",
+			fn: func() error {
+				return db.Table("buckets").Insert(ctx, db.Values{
+					"name": "bad-b6", "storage_type": "cas", "object_lock_default_mode": "STRICT", "created_at": now, "updated_at": now,
+				})
+			},
+		},
+		{
+			name: "buckets non-positive object_lock_default_days",
+			fn: func() error {
+				return db.Table("buckets").Insert(ctx, db.Values{
+					"name": "bad-b7", "storage_type": "cas", "object_lock_default_days": 0, "created_at": now, "updated_at": now,
+				})
+			},
+		},
+		{
+			name: "buckets non-positive object_lock_default_years",
+			fn: func() error {
+				return db.Table("buckets").Insert(ctx, db.Values{
+					"name": "bad-b8", "storage_type": "cas", "object_lock_default_years": -1, "created_at": now, "updated_at": now,
+				})
+			},
+		},
+		{
 			name: "blobs negative size",
 			fn: func() error {
 				return db.Table("blobs").Insert(ctx, db.Values{
@@ -441,6 +469,22 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			fn: func() error {
 				return db.Table("objects").Insert(ctx, db.Values{
 					"bucket_id": bucketID, "key": "neg", "size": -1, "etag": "e", "created_at": now, "updated_at": now,
+				})
+			},
+		},
+		{
+			name: "objects invalid retention_mode",
+			fn: func() error {
+				return db.Table("objects").Insert(ctx, db.Values{
+					"bucket_id": bucketID, "key": "bad-ret", "size": 0, "etag": "e", "retention_mode": "IMMUTABLE", "created_at": now, "updated_at": now,
+				})
+			},
+		},
+		{
+			name: "objects invalid legal_hold_status",
+			fn: func() error {
+				return db.Table("objects").Insert(ctx, db.Values{
+					"bucket_id": bucketID, "key": "bad-lh", "size": 0, "etag": "e", "legal_hold_status": "YES", "created_at": now, "updated_at": now,
 				})
 			},
 		},
@@ -489,6 +533,22 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			fn: func() error {
 				return db.Table("multipart_uploads").Insert(ctx, db.Values{
 					"upload_id": "bad-up", "bucket_id": bucketID, "key": "k", "staged_bytes": -1, "expires_at": expires, "created_at": now, "updated_at": now,
+				})
+			},
+		},
+		{
+			name: "multipart_uploads invalid retention_mode",
+			fn: func() error {
+				return db.Table("multipart_uploads").Insert(ctx, db.Values{
+					"upload_id": "bad-up-ret", "bucket_id": bucketID, "key": "k", "retention_mode": "BAD", "expires_at": expires, "created_at": now, "updated_at": now,
+				})
+			},
+		},
+		{
+			name: "multipart_uploads invalid legal_hold_status",
+			fn: func() error {
+				return db.Table("multipart_uploads").Insert(ctx, db.Values{
+					"upload_id": "bad-up-lh", "bucket_id": bucketID, "key": "k", "legal_hold_status": "MAYBE", "expires_at": expires, "created_at": now, "updated_at": now,
 				})
 			},
 		},
@@ -606,6 +666,9 @@ func TestStorageMigrationsRoundTripAndFresh(t *testing.T) {
 		t.Fatalf("initial Migrate: %v", err)
 	}
 
+	if err := dropObjectLock(ctx); err != nil {
+		t.Fatalf("dropObjectLock: %v", err)
+	}
 	if err := dropChecksumsAndObjectParts(ctx); err != nil {
 		t.Fatalf("dropChecksumsAndObjectParts: %v", err)
 	}
@@ -1028,9 +1091,9 @@ func TestMigration0005UpgradeFromV020AndRoundTrip(t *testing.T) {
 		t.Fatalf("insert v0.2.0 multipart_part: %v", err)
 	}
 
-	// Step 2: Run full Migrator (applies 0005 cleanly with existing rows and active FKs).
-	fullMigrator := db.Migrator{DB: conn, Migrations: All}
-	ran, err = fullMigrator.Migrate(ctx)
+	// Step 2: Run 0005 migrator (applies 0005 cleanly with existing rows and active FKs).
+	v030Migrator := db.Migrator{DB: conn, Migrations: All[:5]}
+	ran, err = v030Migrator.Migrate(ctx)
 	if err != nil {
 		t.Fatalf("upgrade Migrate 0005: %v", err)
 	}
@@ -1151,5 +1214,243 @@ func TestMigration0005UpgradeFromV020AndRoundTrip(t *testing.T) {
 	hasCol, err := conn.Schema().HasColumn(ctx, "objects", "checksum_value")
 	if err != nil || !hasCol {
 		t.Fatalf("objects.checksum_value missing after re-up: has=%v err=%v", hasCol, err)
+	}
+}
+
+func TestMigration0006UpgradeFromV030AndRoundTrip(t *testing.T) {
+	conn, ctx := openMigrationTestDB(t)
+
+	// Step 1: Migrate only 0001..0005 to simulate a live v0.3.0 SQLite database.
+	v030Migrator := db.Migrator{DB: conn, Migrations: All[:5]}
+	ran, err := v030Migrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("v0.3.0 Migrate: %v", err)
+	}
+	if ran != 5 {
+		t.Fatalf("v0.3.0 Migrate ran = %d, want 5", ran)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	expires := now.Add(24 * time.Hour)
+	sha := "3333333333333333333333333333333333333333333333333333333333333333"
+
+	bucketID, err := db.Table("buckets").InsertGetID(ctx, db.Values{
+		"name":              "v030-bucket",
+		"storage_type":      "cas",
+		"anonymous_access":  "private",
+		"versioning_status": "enabled",
+		"created_at":        now,
+		"updated_at":        now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.3.0 bucket: %v", err)
+	}
+	blobID, err := db.Table("blobs").InsertGetID(ctx, db.Values{
+		"sha256":      sha,
+		"size":        64,
+		"stored_size": 64,
+		"encoding":    "raw",
+		"storage_key": "33/" + sha,
+		"created_at":  now,
+		"updated_at":  now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.3.0 blob: %v", err)
+	}
+	objID, err := db.Table("objects").InsertGetID(ctx, db.Values{
+		"bucket_id":  bucketID,
+		"key":        "v030.bin",
+		"size":       64,
+		"etag":       "0123456789abcdef0123456789abcdef",
+		"sha256":     sha,
+		"created_at": now,
+		"updated_at": now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.3.0 object: %v", err)
+	}
+	if err := db.Table("object_segments").Insert(ctx, db.Values{
+		"object_id":   objID,
+		"seq":         0,
+		"byte_offset": 0,
+		"blob_offset": 0,
+		"size":        64,
+		"blob_id":     blobID,
+	}); err != nil {
+		t.Fatalf("insert v0.3.0 object_segment: %v", err)
+	}
+	uploadID, err := db.Table("multipart_uploads").InsertGetID(ctx, db.Values{
+		"upload_id":    "v030-upload",
+		"bucket_id":    bucketID,
+		"key":          "v030-mp.bin",
+		"staged_bytes": 0,
+		"expires_at":   expires,
+		"created_at":   now,
+		"updated_at":   now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.3.0 multipart_upload: %v", err)
+	}
+
+	// Step 2: Run full Migrator (applies 0006 cleanly with existing rows and active FKs).
+	fullMigrator := db.Migrator{DB: conn, Migrations: All}
+	ran, err = fullMigrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("upgrade Migrate 0006: %v", err)
+	}
+	if ran != 1 {
+		t.Fatalf("upgrade Migrate 0006 ran = %d, want 1", ran)
+	}
+
+	// Step 3: Verify pre-existing rows got exact defaults.
+	type bktLockCols struct {
+		Enabled bool    `db:"object_lock_enabled"`
+		Mode    *string `db:"object_lock_default_mode"`
+		Days    *int    `db:"object_lock_default_days"`
+		Years   *int    `db:"object_lock_default_years"`
+	}
+	bl, err := db.SelectOne[bktLockCols](ctx, `
+		SELECT object_lock_enabled, object_lock_default_mode,
+		       object_lock_default_days, object_lock_default_years
+		FROM buckets WHERE id = ?`, bucketID)
+	if err != nil {
+		t.Fatalf("select upgraded bucket lock cols: %v", err)
+	}
+	if bl.Enabled || bl.Mode != nil || bl.Days != nil || bl.Years != nil {
+		t.Fatalf("upgraded bucket lock cols = %+v, want false/nil/nil/nil", bl)
+	}
+
+	type objLockCols struct {
+		Mode        *string    `db:"retention_mode"`
+		RetainUntil *time.Time `db:"retain_until_date"`
+		LegalHold   *string    `db:"legal_hold_status"`
+	}
+	ol, err := db.SelectOne[objLockCols](ctx, `
+		SELECT retention_mode, retain_until_date, legal_hold_status
+		FROM objects WHERE id = ?`, objID)
+	if err != nil {
+		t.Fatalf("select upgraded object lock cols: %v", err)
+	}
+	if ol.Mode != nil || ol.RetainUntil != nil || ol.LegalHold != nil {
+		t.Fatalf("upgraded object lock cols = %+v, want all nil", ol)
+	}
+
+	ml, err := db.SelectOne[objLockCols](ctx, `
+		SELECT retention_mode, retain_until_date, legal_hold_status
+		FROM multipart_uploads WHERE id = ?`, uploadID)
+	if err != nil {
+		t.Fatalf("select upgraded multipart_upload lock cols: %v", err)
+	}
+	if ml.Mode != nil || ml.RetainUntil != nil || ml.LegalHold != nil {
+		t.Fatalf("upgraded multipart_upload lock cols = %+v, want all nil", ml)
+	}
+
+	// Step 4: Verify round-trip writes and CHECK constraints on the upgraded tables.
+	retainUntil := now.Add(30 * 24 * time.Hour)
+	if _, err := db.Exec(ctx, `
+		UPDATE buckets
+		SET object_lock_enabled = 1, object_lock_default_mode = 'COMPLIANCE', object_lock_default_days = 30
+		WHERE id = ?`, bucketID); err != nil {
+		t.Fatalf("update bucket object lock cols: %v", err)
+	}
+	if _, err := db.Exec(ctx, `
+		UPDATE objects
+		SET retention_mode = 'GOVERNANCE', retain_until_date = ?, legal_hold_status = 'ON'
+		WHERE id = ?`, retainUntil, objID); err != nil {
+		t.Fatalf("update object lock cols: %v", err)
+	}
+	if _, err := db.Exec(ctx, `
+		UPDATE multipart_uploads
+		SET retention_mode = 'COMPLIANCE', retain_until_date = ?, legal_hold_status = 'OFF'
+		WHERE id = ?`, retainUntil, uploadID); err != nil {
+		t.Fatalf("update multipart_upload lock cols: %v", err)
+	}
+
+	blUpdated, err := db.SelectOne[bktLockCols](ctx, `
+		SELECT object_lock_enabled, object_lock_default_mode,
+		       object_lock_default_days, object_lock_default_years
+		FROM buckets WHERE id = ?`, bucketID)
+	if err != nil {
+		t.Fatalf("select updated bucket lock cols: %v", err)
+	}
+	if !blUpdated.Enabled || blUpdated.Mode == nil || *blUpdated.Mode != "COMPLIANCE" || blUpdated.Days == nil || *blUpdated.Days != 30 || blUpdated.Years != nil {
+		t.Fatalf("updated bucket lock cols = %+v, want enabled=true mode=COMPLIANCE days=30 years=nil", blUpdated)
+	}
+
+	olUpdated, err := db.SelectOne[objLockCols](ctx, `
+		SELECT retention_mode, retain_until_date, legal_hold_status
+		FROM objects WHERE id = ?`, objID)
+	if err != nil {
+		t.Fatalf("select updated object lock cols: %v", err)
+	}
+	if olUpdated.Mode == nil || *olUpdated.Mode != "GOVERNANCE" ||
+		olUpdated.RetainUntil == nil || !olUpdated.RetainUntil.UTC().Equal(retainUntil) ||
+		olUpdated.LegalHold == nil || *olUpdated.LegalHold != "ON" {
+		t.Fatalf("updated object lock cols = %+v, want GOVERNANCE/%v/ON", olUpdated, retainUntil)
+	}
+
+	mlUpdated, err := db.SelectOne[objLockCols](ctx, `
+		SELECT retention_mode, retain_until_date, legal_hold_status
+		FROM multipart_uploads WHERE id = ?`, uploadID)
+	if err != nil {
+		t.Fatalf("select updated multipart_upload lock cols: %v", err)
+	}
+	if mlUpdated.Mode == nil || *mlUpdated.Mode != "COMPLIANCE" ||
+		mlUpdated.RetainUntil == nil || !mlUpdated.RetainUntil.UTC().Equal(retainUntil) ||
+		mlUpdated.LegalHold == nil || *mlUpdated.LegalHold != "OFF" {
+		t.Fatalf("updated multipart_upload lock cols = %+v, want COMPLIANCE/%v/OFF", mlUpdated, retainUntil)
+	}
+
+	// Invalid enum / bounds must hit CHECK constraints.
+	if _, err := db.Exec(ctx, "UPDATE buckets SET object_lock_default_days = 0 WHERE id = ?", bucketID); db.FailureOf(err) != db.CheckViolation {
+		t.Fatalf("update object_lock_default_days=0: err=%v (failure=%v), want CheckViolation", err, db.FailureOf(err))
+	}
+	if _, err := db.Exec(ctx, "UPDATE objects SET retention_mode = 'INVALID' WHERE id = ?", objID); db.FailureOf(err) != db.CheckViolation {
+		t.Fatalf("update retention_mode=INVALID: err=%v (failure=%v), want CheckViolation", err, db.FailureOf(err))
+	}
+	if _, err := db.Exec(ctx, "UPDATE objects SET legal_hold_status = 'TRUE' WHERE id = ?", objID); db.FailureOf(err) != db.CheckViolation {
+		t.Fatalf("update legal_hold_status=TRUE: err=%v (failure=%v), want CheckViolation", err, db.FailureOf(err))
+	}
+
+	// Step 5: Verify Down -> Up round-trip of migration 0006.
+	if err := dropObjectLock(ctx); err != nil {
+		t.Fatalf("dropObjectLock: %v", err)
+	}
+	for _, check := range []struct{ table, col string }{
+		{"buckets", "object_lock_enabled"},
+		{"buckets", "object_lock_default_mode"},
+		{"buckets", "object_lock_default_days"},
+		{"buckets", "object_lock_default_years"},
+		{"objects", "retention_mode"},
+		{"objects", "retain_until_date"},
+		{"objects", "legal_hold_status"},
+		{"multipart_uploads", "retention_mode"},
+		{"multipart_uploads", "retain_until_date"},
+		{"multipart_uploads", "legal_hold_status"},
+	} {
+		has, hErr := conn.Schema().HasColumn(ctx, check.table, check.col)
+		if hErr != nil {
+			t.Fatalf("HasColumn(%s.%s): %v", check.table, check.col, hErr)
+		}
+		if has {
+			t.Fatalf("column %s.%s still exists after dropObjectLock", check.table, check.col)
+		}
+	}
+
+	if err := addObjectLock(ctx); err != nil {
+		t.Fatalf("addObjectLock (Up after Down): %v", err)
+	}
+	for _, check := range []struct{ table, col string }{
+		{"buckets", "object_lock_enabled"},
+		{"buckets", "object_lock_default_mode"},
+		{"objects", "retention_mode"},
+		{"objects", "retain_until_date"},
+		{"objects", "legal_hold_status"},
+		{"multipart_uploads", "retention_mode"},
+	} {
+		has, hErr := conn.Schema().HasColumn(ctx, check.table, check.col)
+		if hErr != nil || !has {
+			t.Fatalf("column %s.%s missing after re-up: has=%v err=%v", check.table, check.col, has, hErr)
+		}
 	}
 }

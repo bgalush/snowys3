@@ -72,6 +72,10 @@ func (rc *requestContext) handleCreateMultipartUpload() error {
 	if err != nil {
 		return err
 	}
+	retention, legalHold, err := parseObjectLockWriteInput(rc.r.Header)
+	if err != nil {
+		return err
+	}
 
 	u, err := rc.svc.Store.CreateMultipartUpload(rc.ctx(), storage.CreateMultipartUploadInput{
 		Bucket:             bkt.Name,
@@ -86,6 +90,8 @@ func (rc *requestContext) handleCreateMultipartUpload() error {
 		Tags:               tags,
 		ChecksumAlgorithm:  checksumAlg,
 		ChecksumType:       checksumType,
+		Retention:          retention,
+		LegalHold:          legalHold,
 	})
 	if err != nil {
 		return err

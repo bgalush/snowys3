@@ -9,6 +9,7 @@ import (
 
 	"github.com/bgalush/snowys3/internal/s3"
 	"github.com/bgalush/snowys3/internal/sigv4"
+	"github.com/bgalush/snowys3/internal/storage"
 )
 
 func TestMapErrorSigV4Sentinels(t *testing.T) {
@@ -58,6 +59,29 @@ func TestMapErrorSigV4Sentinels(t *testing.T) {
 			}
 			if doc.Code != tc.wantCode || doc.Resource != "/bucket/key" || doc.RequestID != "REQ123" {
 				t.Fatalf("unexpected ErrorResponse: %+v", doc)
+			}
+		})
+	}
+}
+
+func TestMapErrorObjectLockSentinels(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{"ObjectLockConfigurationNotFoundError", storage.ErrObjectLockConfigurationNotFound, http.StatusNotFound, "ObjectLockConfigurationNotFoundError"},
+		{"NoSuchObjectLockConfiguration", storage.ErrNoSuchObjectLockConfiguration, http.StatusNotFound, "NoSuchObjectLockConfiguration"},
+		{"ObjectLocked", storage.ErrObjectLocked, http.StatusForbidden, "AccessDenied"},
+		{"InvalidRetentionDate", storage.ErrInvalidRetentionDate, http.StatusBadRequest, "InvalidArgument"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := s3.MapError(fmt.Errorf("wrapped: %w", tc.err))
+			if got == nil || got.Status != tc.wantStatus || got.Code != tc.wantCode {
+				t.Fatalf("MapError(%s) = %+v, want (%d, %q)", tc.name, got, tc.wantStatus, tc.wantCode)
 			}
 		})
 	}

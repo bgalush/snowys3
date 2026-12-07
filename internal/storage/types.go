@@ -66,21 +66,23 @@ const (
 )
 
 type Bucket struct {
-	ID               int64
-	Name             string
-	StorageType      StorageType
-	OwnerID          *int64
-	AnonymousAccess  AnonymousAccess
-	CORSRules        string
-	VersioningStatus string // "unversioned" | "enabled" | "suspended"
-	LifecycleJSON    string
-	MaxBytes         int64
-	MaxObjects       int64
-	LogicalBytes     int64
-	ObjectCount      int64
-	DirtyScan        bool
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
+	ID                int64
+	Name              string
+	StorageType       StorageType
+	OwnerID           *int64
+	AnonymousAccess   AnonymousAccess
+	CORSRules         string
+	VersioningStatus  string // "unversioned" | "enabled" | "suspended"
+	ObjectLockEnabled bool
+	ObjectLockDefault *ObjectLockDefaultRetention
+	LifecycleJSON     string
+	MaxBytes          int64
+	MaxObjects        int64
+	LogicalBytes      int64
+	ObjectCount       int64
+	DirtyScan         bool
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 }
 
 type Object struct {
@@ -106,10 +108,12 @@ type Object struct {
 	CorruptedAt         *time.Time
 	LastVerifiedAt      *time.Time
 	Checksum            ChecksumValues
-	PartsCount          int            // 0 for single-part objects; N >= 1 for completed multipart objects
-	PartChecksumValue   string         // populated when HeadObject/GetObject specifies PartNumber > 0
-	PartRange           *ResolvedRange // populated when HeadObject/GetObject specifies PartNumber > 0 for non-empty slices
-	CopySourceVersionID string         // populated by CopyObject when source bucket is versioned or suspended
+	PartsCount          int              // 0 for single-part objects; N >= 1 for completed multipart objects
+	PartChecksumValue   string           // populated when HeadObject/GetObject specifies PartNumber > 0
+	PartRange           *ResolvedRange   // populated when HeadObject/GetObject specifies PartNumber > 0 for non-empty slices
+	CopySourceVersionID string           // populated by CopyObject when source bucket is versioned or suspended
+	Retention           *ObjectRetention // nil when unset
+	LegalHold           string           // "" | "ON" | "OFF"
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
 }
@@ -329,13 +333,14 @@ func parseNonNegDigits(s string) (int64, error) {
 }
 
 type CreateBucketInput struct {
-	Name            string
-	StorageType     StorageType
-	OwnerID         *int64
-	AnonymousAccess AnonymousAccess
-	CORSRules       string
-	MaxBytes        int64
-	MaxObjects      int64
+	Name              string
+	StorageType       StorageType
+	OwnerID           *int64
+	AnonymousAccess   AnonymousAccess
+	CORSRules         string
+	MaxBytes          int64
+	MaxObjects        int64
+	ObjectLockEnabled bool
 }
 
 type UpdateBucketInput struct {
@@ -349,20 +354,23 @@ type UpdateBucketInput struct {
 }
 
 type PutObjectInput struct {
-	Bucket             string
-	Key                string
-	ContentLength      int64 // >= 0 if known, < 0 if unknown/chunked
-	Body               io.Reader
-	ContentType        string
-	CacheControl       string
-	ContentDisposition string
-	ContentEncoding    string
-	ContentLanguage    string
-	Expires            string
-	UserMetadata       map[string]string
-	Tags               map[string]string
-	Preconditions      Preconditions
-	Checksum           ChecksumSpec
+	Bucket                                    string
+	Key                                       string
+	ContentLength                             int64 // >= 0 if known, < 0 if unknown/chunked
+	Body                                      io.Reader
+	ContentType                               string
+	CacheControl                              string
+	ContentDisposition                        string
+	ContentEncoding                           string
+	ContentLanguage                           string
+	Expires                                   string
+	UserMetadata                              map[string]string
+	Tags                                      map[string]string
+	Preconditions                             Preconditions
+	Checksum                                  ChecksumSpec
+	Retention                                 *ObjectRetention
+	LegalHold                                 string // "" | "ON" | "OFF"
+	RequireIntegrityHeaderForDefaultRetention bool
 }
 
 type GetObjectInput struct {
@@ -442,10 +450,11 @@ func (m *CurrentObjectMatch) Matches(versionID string, createdAt, updatedAt time
 }
 
 type DeleteObjectInput struct {
-	Bucket         string
-	Key            string
-	VersionID      string
-	IfCurrentMatch *CurrentObjectMatch
+	Bucket                    string
+	Key                       string
+	VersionID                 string
+	IfCurrentMatch            *CurrentObjectMatch
+	BypassGovernanceRetention bool
 }
 
 type DeleteObjectOutput struct {
@@ -498,6 +507,8 @@ type ObjectVersion struct {
 	Size         int64
 	ETag         string
 	LastModified time.Time
+	Retention    *ObjectRetention
+	LegalHold    string
 }
 
 type DeleteMarkerEntry struct {
@@ -550,6 +561,8 @@ type CopyObjectInput struct {
 	ChecksumAlgorithm   ChecksumAlgorithm
 	SourcePreconditions Preconditions
 	DestPreconditions   Preconditions
+	Retention           *ObjectRetention
+	LegalHold           string // "" | "ON" | "OFF"
 }
 
 type RenameObjectInput struct {
@@ -575,6 +588,8 @@ type CreateMultipartUploadInput struct {
 	Tags               map[string]string
 	ChecksumAlgorithm  ChecksumAlgorithm
 	ChecksumType       ChecksumType
+	Retention          *ObjectRetention
+	LegalHold          string // "" | "ON" | "OFF"
 }
 
 type MultipartUpload struct {
@@ -593,6 +608,8 @@ type MultipartUpload struct {
 	Tags               map[string]string
 	ChecksumAlgorithm  ChecksumAlgorithm
 	ChecksumType       ChecksumType
+	Retention          *ObjectRetention
+	LegalHold          string // "" | "ON" | "OFF"
 	StagedBytes        int64
 	ExpiresAt          time.Time
 	CreatedAt          time.Time
@@ -751,6 +768,9 @@ type LifecycleObjectVersion struct {
 	UpdatedAt       time.Time
 	NoncurrentSince *time.Time
 	Tags            map[string]string
+	RetentionMode   string
+	RetainUntilDate *time.Time
+	LegalHoldStatus string
 }
 
 // LifecycleKeyGroup groups all versions and delete markers for a single object key

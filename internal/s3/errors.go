@@ -159,6 +159,7 @@ var errorMappings = []errorMapping{
 	{sentinel: storage.ErrCorruptedObject, status: http.StatusInternalServerError, code: "InternalError", message: "We encountered an internal error. Please try again."},
 	{sentinel: storage.ErrBadDigest, status: http.StatusBadRequest, code: "BadDigest", message: "The Content-MD5 or checksum you specified did not match what we received."},
 	{sentinel: storage.ErrInvalidDigest, status: http.StatusBadRequest, code: "InvalidDigest", message: "The Content-MD5 or checksum you specified is not valid."},
+	{sentinel: storage.ErrInvalidRetentionDate, status: http.StatusBadRequest, code: "InvalidArgument", message: "The retain until date must be in the future!"},
 	{sentinel: storage.ErrInvalidArgument, status: http.StatusBadRequest, code: "InvalidArgument", message: "Invalid Argument"},
 	{sentinel: storage.ErrInvalidRequest, status: http.StatusBadRequest, code: "InvalidRequest", message: "Invalid Request"},
 	{sentinel: storage.ErrInvalidTag, status: http.StatusBadRequest, code: "InvalidTag", message: "The tag provided was not a valid tag."},
@@ -168,6 +169,9 @@ var errorMappings = []errorMapping{
 	{sentinel: storage.ErrInvalidBucketState, status: http.StatusBadRequest, code: "InvalidBucketState", message: "The request is not valid with the current state of the bucket."},
 	{sentinel: storage.ErrDeleteMarker, status: http.StatusMethodNotAllowed, code: "MethodNotAllowed", message: "The specified method is not allowed against this resource."},
 	{sentinel: storage.ErrNoSuchLifecycleConfiguration, status: http.StatusNotFound, code: "NoSuchLifecycleConfiguration", message: "The lifecycle configuration does not exist."},
+	{sentinel: storage.ErrObjectLockConfigurationNotFound, status: http.StatusNotFound, code: "ObjectLockConfigurationNotFoundError", message: "Object Lock configuration does not exist for this bucket"},
+	{sentinel: storage.ErrNoSuchObjectLockConfiguration, status: http.StatusNotFound, code: "NoSuchObjectLockConfiguration", message: "The specified object does not have an Object Lock configuration."},
+	{sentinel: storage.ErrObjectLocked, status: http.StatusForbidden, code: "AccessDenied", message: "Access Denied"},
 
 	// s3 protocol sentinel mappings
 	{sentinel: ErrMalformedXML, status: http.StatusBadRequest, code: "MalformedXML", message: "The XML you provided was not well-formed or did not validate against our published schema."},

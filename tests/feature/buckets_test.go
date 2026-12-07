@@ -677,3 +677,164 @@ func TestBucketsForceDeleteWithExpiredMultipartUpload(t *testing.T) {
 	client.AssertDatabaseMissing("buckets", db.Values{"name": "expired-mp-cas"})
 	client.AssertDatabaseCount("multipart_uploads", 0)
 }
+
+func TestBucketsObjectLockCreateFieldsAndForceDeleteGuardrails(t *testing.T) {
+	client := newBucketsTestClient(t)
+	ctx := client.Context()
+	svc := services.From(ctx)
+	if svc == nil || svc.Store == nil {
+		t.Fatal("services not initialized")
+	}
+
+	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "ol-cp-admin" })
+	owner := client.Create(factories.User, func(u *models.User) { u.Username = "ol-cp-owner" })
+	collab := client.Create(factories.User, func(u *models.User) { u.Username = "ol-cp-collab" })
+
+	// 1. filetree rejects object_lock_enabled=true with 422 Unprocessable Entity.
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{
+		"name":                "ol-ft-nope",
+		"storage_type":        "filetree",
+		"object_lock_enabled": true,
+	}).AssertUnprocessable().AssertInvalid("object_lock_enabled")
+
+	// Also rejected when storage_type is omitted and server default is filetree.
+	origDefault := svc.DefaultBucketType
+	svc.DefaultBucketType = storage.StorageFiletree
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{
+		"name":                "ol-ft-default-nope",
+		"object_lock_enabled": true,
+	}).AssertUnprocessable().AssertInvalid("object_lock_enabled")
+	svc.DefaultBucketType = origDefault
+
+	// 2. cas & memory create with object_lock_enabled=true -> auto-enables versioning_status="enabled".
+	for _, kind := range []string{"cas", "memory"} {
+		name := "ol-cp-" + kind
+		client.ActingAs(&owner).PostJSON("/snowy/api/v1/buckets", map[string]any{
+			"name":                name,
+			"storage_type":        kind,
+			"object_lock_enabled": true,
+		}).
+			AssertCreated().
+			AssertJSONPath("name", name).
+			AssertJSONPath("object_lock_enabled", true).
+			AssertJSONPath("versioning_status", "enabled")
+
+		client.ActingAs(&owner).GetJSON("/snowy/api/v1/buckets/"+name).
+			AssertOK().
+			AssertJSONPath("object_lock_enabled", true).
+			AssertJSONPath("versioning_status", "enabled")
+	}
+
+	// GET /buckets list includes object_lock_enabled and versioning_status.
+	client.ActingAs(&owner).GetJSON("/snowy/api/v1/buckets").
+		AssertOK().
+		AssertJSONCount("", 2).
+		AssertJSONPath("0.object_lock_enabled", true).
+		AssertJSONPath("0.versioning_status", "enabled").
+		AssertJSONPath("1.object_lock_enabled", true).
+		AssertJSONPath("1.versioning_status", "enabled")
+
+	// Grant collab full permissions including manage -> still 403 on DELETE.
+	client.ActingAs(&owner).PutJSON("/snowy/api/v1/buckets/ol-cp-cas/grants/ol-cp-collab", map[string]any{
+		"permissions": []string{"read", "write", "delete", "list", "manage"},
+	}).AssertOK()
+
+	// 3. Strict bypass_governance query parameter validation (422).
+	for _, query := range []string{
+		"?bypass_governance=true",
+		"?force=false&bypass_governance=true",
+		"?force=true&bypass_governance=yes",
+		"?force=true&bypass_governance=1",
+		"?force=true&bypass_governance=true&bypass_governance=false",
+	} {
+		client.ActingAs(&owner).DeleteJSON("/snowy/api/v1/buckets/ol-cp-cas" + query).
+			AssertUnprocessable().AssertInvalid("bypass_governance")
+	}
+
+	// 4. Seed GOVERNANCE object + unlocked sibling in ol-cp-cas.
+	govUntil := time.Now().UTC().Add(24 * time.Hour)
+	if _, err := svc.Store.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "ol-cp-cas",
+		Key:           "sibling.txt",
+		ContentLength: 7,
+		Body:          bytes.NewReader([]byte("sibling")),
+	}); err != nil {
+		t.Fatalf("PutObject sibling: %v", err)
+	}
+	if _, err := svc.Store.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "ol-cp-cas",
+		Key:           "gov.txt",
+		ContentLength: 3,
+		Body:          bytes.NewReader([]byte("gov")),
+		Retention:     &storage.ObjectRetention{Mode: storage.RetentionModeGovernance, RetainUntilDate: govUntil},
+	}); err != nil {
+		t.Fatalf("PutObject gov: %v", err)
+	}
+
+	// Collaborator denied 403 even with manage grant.
+	client.ActingAs(&collab).DeleteJSON("/snowy/api/v1/buckets/ol-cp-cas?force=true&bypass_governance=true").AssertForbidden()
+
+	// Plain ?force=true refuses active GOVERNANCE with 409 Conflict and preserves sibling.txt (no partial delete!).
+	client.ActingAs(&owner).DeleteJSON("/snowy/api/v1/buckets/ol-cp-cas?force=true").AssertConflict()
+	if _, err := svc.Store.HeadObject(ctx, storage.HeadObjectInput{Bucket: "ol-cp-cas", Key: "sibling.txt"}); err != nil {
+		t.Fatalf("sibling.txt should remain intact after 409 pre-check refusal: %v", err)
+	}
+
+	// ?force=true&bypass_governance=true succeeds for owner and purges GOVERNANCE bucket.
+	client.ActingAs(&owner).DeleteJSON("/snowy/api/v1/buckets/ol-cp-cas?force=true&bypass_governance=true").AssertNoContent()
+	client.AssertDatabaseMissing("buckets", db.Values{"name": "ol-cp-cas"})
+
+	// 5. Seed COMPLIANCE + LegalHold ON + unlocked sibling in ol-cp-memory.
+	compUntil := time.Now().UTC().Add(48 * time.Hour)
+	if _, err := svc.Store.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "ol-cp-memory",
+		Key:           "mem-sibling.txt",
+		ContentLength: 7,
+		Body:          bytes.NewReader([]byte("sibling")),
+	}); err != nil {
+		t.Fatalf("PutObject mem-sibling: %v", err)
+	}
+	compObj, err := svc.Store.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "ol-cp-memory",
+		Key:           "comp.txt",
+		ContentLength: 4,
+		Body:          bytes.NewReader([]byte("comp")),
+		Retention:     &storage.ObjectRetention{Mode: storage.RetentionModeCompliance, RetainUntilDate: compUntil},
+	})
+	if err != nil {
+		t.Fatalf("PutObject comp: %v", err)
+	}
+	lhObj, err := svc.Store.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "ol-cp-memory",
+		Key:           "hold.txt",
+		ContentLength: 4,
+		Body:          bytes.NewReader([]byte("hold")),
+		LegalHold:     storage.LegalHoldOn,
+	})
+	if err != nil {
+		t.Fatalf("PutObject hold: %v", err)
+	}
+
+	// Even admin with ?force=true&bypass_governance=true gets 409 Conflict while COMPLIANCE or LegalHold ON is active!
+	client.ActingAs(&admin).DeleteJSON("/snowy/api/v1/buckets/ol-cp-memory?force=true&bypass_governance=true").AssertConflict()
+	if _, err := svc.Store.HeadObject(ctx, storage.HeadObjectInput{Bucket: "ol-cp-memory", Key: "mem-sibling.txt"}); err != nil {
+		t.Fatalf("mem-sibling.txt should remain intact after 409 refusal: %v", err)
+	}
+
+	// Travel past COMPLIANCE expiration -> LegalHold ON STILL blocks ?force=true&bypass_governance=true!
+	client.Travel(72 * time.Hour)
+	client.ActingAs(&admin).DeleteJSON("/snowy/api/v1/buckets/ol-cp-memory?force=true&bypass_governance=true").AssertConflict()
+
+	// Lift LegalHold OFF (COMPLIANCE has already elapsed) -> plain ?force=true now succeeds (204)!
+	if err := svc.Store.PutObjectLegalHold(client.Context(), storage.PutObjectLegalHoldInput{
+		Bucket:    "ol-cp-memory",
+		Key:       "hold.txt",
+		VersionID: lhObj.VersionID,
+		Status:    storage.LegalHoldOff,
+	}); err != nil {
+		t.Fatalf("PutObjectLegalHold OFF: %v", err)
+	}
+	_ = compObj
+	client.ActingAs(&admin).DeleteJSON("/snowy/api/v1/buckets/ol-cp-memory?force=true").AssertNoContent()
+	client.AssertDatabaseMissing("buckets", db.Values{"name": "ol-cp-memory"})
+}

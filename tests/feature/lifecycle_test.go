@@ -273,3 +273,116 @@ func TestControlPlaneLifecycleRunRecordsPartialMetricsOnError(t *testing.T) {
 		}
 	}
 }
+
+func TestControlPlaneLifecycleRunSkipsLockedVersionsWithTimeTravel(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	svc := services.From(ctx)
+	if svc == nil || svc.Store == nil {
+		t.Fatal("services not initialized")
+	}
+
+	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "lc-ol-admin" })
+
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{
+		"name":                "lc-worm",
+		"storage_type":        "cas",
+		"object_lock_enabled": true,
+	}).AssertCreated()
+
+	ncDays := 3
+	rawCfg, err := lifecycle.EncodeConfigurationJSON(lifecycle.Configuration{
+		Rules: []lifecycle.Rule{
+			{
+				ID:     "expire-noncurrent-3d",
+				Status: lifecycle.StatusEnabled,
+				Filter: lifecycle.Filter{Prefix: "hist/"},
+				NoncurrentVersionExpiration: &lifecycle.NoncurrentVersionExpiration{
+					NoncurrentDays: ncDays,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeConfigurationJSON: %v", err)
+	}
+	if err := svc.Store.PutBucketLifecycle(ctx, "lc-worm", rawCfg); err != nil {
+		t.Fatalf("PutBucketLifecycle: %v", err)
+	}
+
+	now := time.Now().UTC()
+	// v1: unlocked noncurrent (will expire at +5d)
+	v1, err := svc.Store.PutObject(ctx, storage.PutObjectInput{
+		Bucket: "lc-worm", Key: "hist/doc.txt", ContentLength: 2, Body: strings.NewReader("v1"),
+	})
+	if err != nil {
+		t.Fatalf("PutObject v1: %v", err)
+	}
+	// v2: GOVERNANCE locked for 10 days (skipped at +5d, expired at +20d)
+	v2, err := svc.Store.PutObject(ctx, storage.PutObjectInput{
+		Bucket: "lc-worm", Key: "hist/doc.txt", ContentLength: 2, Body: strings.NewReader("v2"),
+		Retention: &storage.ObjectRetention{Mode: storage.RetentionModeGovernance, RetainUntilDate: now.Add(10 * 24 * time.Hour)},
+	})
+	if err != nil {
+		t.Fatalf("PutObject v2: %v", err)
+	}
+	// v3: COMPLIANCE locked for 15 days (skipped at +5d, expired at +20d)
+	v3, err := svc.Store.PutObject(ctx, storage.PutObjectInput{
+		Bucket: "lc-worm", Key: "hist/doc.txt", ContentLength: 2, Body: strings.NewReader("v3"),
+		Retention: &storage.ObjectRetention{Mode: storage.RetentionModeCompliance, RetainUntilDate: now.Add(15 * 24 * time.Hour)},
+	})
+	if err != nil {
+		t.Fatalf("PutObject v3: %v", err)
+	}
+	// v4: LegalHold ON (always skipped!)
+	v4, err := svc.Store.PutObject(ctx, storage.PutObjectInput{
+		Bucket: "lc-worm", Key: "hist/doc.txt", ContentLength: 2, Body: strings.NewReader("v4"),
+		LegalHold: storage.LegalHoldOn,
+	})
+	if err != nil {
+		t.Fatalf("PutObject v4: %v", err)
+	}
+	// v5: current latest version (makes v1..v4 noncurrent)
+	if _, err := svc.Store.PutObject(ctx, storage.PutObjectInput{
+		Bucket: "lc-worm", Key: "hist/doc.txt", ContentLength: 2, Body: strings.NewReader("v5"),
+	}); err != nil {
+		t.Fatalf("PutObject v5: %v", err)
+	}
+
+	// Travel +5 days: noncurrent age (5d) >= 3d, so v1 is eligible and v2,v3,v4 are actively locked.
+	client.Travel(5 * 24 * time.Hour)
+
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-worm/lifecycle/run?dry_run=true", nil).
+		AssertOK().
+		AssertJSONPath("dry_run", true).
+		AssertJSONPath("expired_noncurrent_versions", 1).
+		AssertJSONPath("skipped_locked_versions", 3)
+
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-worm/lifecycle/run", nil).
+		AssertOK().
+		AssertJSONPath("dry_run", false).
+		AssertJSONPath("expired_noncurrent_versions", 1).
+		AssertJSONPath("skipped_locked_versions", 3)
+
+	// v1 gone; v2, v3, v4 intact.
+	if _, err := svc.Store.HeadObject(client.Context(), storage.HeadObjectInput{Bucket: "lc-worm", Key: "hist/doc.txt", VersionID: v1.VersionID}); err == nil {
+		t.Fatal("expected unlocked noncurrent v1 to be expired")
+	}
+	for _, vid := range []string{v2.VersionID, v3.VersionID, v4.VersionID} {
+		if _, err := svc.Store.HeadObject(client.Context(), storage.HeadObjectInput{Bucket: "lc-worm", Key: "hist/doc.txt", VersionID: vid}); err != nil {
+			t.Fatalf("locked version %s should still exist: %v", vid, err)
+		}
+	}
+
+	// Travel +20 days (total +25d): v2 (10d) and v3 (15d) retention expired; v4 LegalHold ON STILL skipped!
+	client.Travel(20 * 24 * time.Hour)
+
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-worm/lifecycle/run", nil).
+		AssertOK().
+		AssertJSONPath("expired_noncurrent_versions", 2).
+		AssertJSONPath("skipped_locked_versions", 1)
+
+	if _, err := svc.Store.HeadObject(client.Context(), storage.HeadObjectInput{Bucket: "lc-worm", Key: "hist/doc.txt", VersionID: v4.VersionID}); err != nil {
+		t.Fatalf("LegalHold ON version %s must never be expired by lifecycle: %v", v4.VersionID, err)
+	}
+}

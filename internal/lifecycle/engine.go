@@ -48,6 +48,7 @@ type BucketRunResult struct {
 	ExpiredObjects            int64  `json:"expired_objects"`
 	ExpiredDeleteMarkers      int64  `json:"expired_delete_markers"`
 	ExpiredNoncurrentVersions int64  `json:"expired_noncurrent_versions"`
+	SkippedLockedVersions     int64  `json:"skipped_locked_versions"`
 	AbortedMultiparts         int64  `json:"aborted_multiparts"`
 	BytesReclaimed            int64  `json:"bytes_reclaimed"`
 }
@@ -335,6 +336,10 @@ func (e *Engine) evaluateNoncurrent(
 		if e.reachedActionCap(*res) {
 			break
 		}
+		if storage.IsObjectLockedAt(v.IsDeleteMarker, v.RetainUntilDate, v.LegalHoldStatus, now) {
+			res.SkippedLockedVersions++
+			continue
+		}
 		if !opts.DryRun {
 			delOut, err := e.Store.DeleteObject(ctx, storage.DeleteObjectInput{
 				Bucket:    bucketName,
@@ -343,6 +348,10 @@ func (e *Engine) evaluateNoncurrent(
 			})
 			if err != nil {
 				if errors.Is(err, storage.ErrNoSuchKey) || errors.Is(err, storage.ErrNoSuchVersion) {
+					continue
+				}
+				if errors.Is(err, storage.ErrObjectLocked) {
+					res.SkippedLockedVersions++
 					continue
 				}
 				return deleted, err

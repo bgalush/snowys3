@@ -52,4 +52,11 @@ type Backend interface {
 	PutBucketLifecycle(ctx context.Context, bucket string, lifecycleJSON string) error
 	DeleteBucketLifecycle(ctx context.Context, bucket string) error
 	ListLifecycleObjectPage(ctx context.Context, in ListLifecycleObjectPageInput) (ListLifecycleObjectPageOutput, error)
+
+	GetObjectLockConfiguration(ctx context.Context, bucket string) (ObjectLockConfig, error)
+	PutObjectLockConfiguration(ctx context.Context, bucket string, cfg ObjectLockConfig) error
+	GetObjectRetention(ctx context.Context, in GetObjectRetentionInput) (ObjectRetention, error)
+	PutObjectRetention(ctx context.Context, in PutObjectRetentionInput) error
+	GetObjectLegalHold(ctx context.Context, in GetObjectLegalHoldInput) (ObjectLegalHold, error)
+	PutObjectLegalHold(ctx context.Context, in PutObjectLegalHoldInput) error
 }
