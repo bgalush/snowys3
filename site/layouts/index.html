@@ -74,17 +74,21 @@
               <span id="hl-copy-label">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
               </span>
-              <span id="hl-copy-done" class="hl-copy-done hl-is-hidden" aria-live="polite">
+              <span id="hl-copy-done" class="hl-copy-done hl-is-hidden">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
               </span>
             </button>
+            <span id="hl-copy-status" class="hx:sr-only" role="status" aria-live="polite"></span>
 
             <pre id="hl-snippet-compose" class="hl-pre">services:
   snowys3:
     image: ghcr.io/bgalush/snowys3:latest
     ports: ["9000:9000"]
     volumes:
-      - snowy-data:/data</pre>
+      - snowy-data:/data
+
+volumes:
+  snowy-data:</pre>
           </div>
         </div>
       </div>
@@ -107,7 +111,7 @@
             <svg class="hl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
           </div>
           <p class="hl-body">
-            Efficient, deduplicated blobs on disk. Zero-copy operations, object versioning, lock-free reads. Highest performance and great for power users.
+            Efficient, deduplicated blobs on disk. Zero-copy operations, integrity-verified storage, and lock-free reads. Highest performance and great for power users.
           </p>
         </div>
 
@@ -131,21 +135,32 @@
     var copyBtn = document.getElementById('hl-copy-btn');
     var copyLabel = document.getElementById('hl-copy-label');
     var copyDone = document.getElementById('hl-copy-done');
+    var copyStatus = document.getElementById('hl-copy-status');
     var resetTimer = null;
 
     if (copyBtn && copyLabel && copyDone && snippet) {
       copyBtn.addEventListener('click', function () {
         var text = snippet.textContent.trim();
-        if (navigator.clipboard && text) {
-          navigator.clipboard.writeText(text).catch(function () {});
+        if (!navigator.clipboard || !navigator.clipboard.writeText || !text) {
+          return;
         }
-        copyLabel.classList.add('hl-is-hidden');
-        copyDone.classList.remove('hl-is-hidden');
-        clearTimeout(resetTimer);
-        resetTimer = setTimeout(function () {
-          copyDone.classList.add('hl-is-hidden');
-          copyLabel.classList.remove('hl-is-hidden');
-        }, 2000);
+        navigator.clipboard.writeText(text).then(function () {
+          copyLabel.classList.add('hl-is-hidden');
+          copyDone.classList.remove('hl-is-hidden');
+          copyBtn.setAttribute('aria-label', 'Copied snippet');
+          if (copyStatus) {
+            copyStatus.textContent = 'Copied snippet to clipboard.';
+          }
+          clearTimeout(resetTimer);
+          resetTimer = setTimeout(function () {
+            copyDone.classList.add('hl-is-hidden');
+            copyLabel.classList.remove('hl-is-hidden');
+            copyBtn.setAttribute('aria-label', 'Copy snippet');
+            if (copyStatus) {
+              copyStatus.textContent = '';
+            }
+          }, 2000);
+        }).catch(function () {});
       });
     }
     var themeBtn = document.getElementById('hl-theme-btn');

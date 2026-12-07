@@ -41,7 +41,6 @@ params:
     displayLogo: false
 
   footer:
-    enable: true
     displayCopyright: false
     displayPoweredBy: false
 
