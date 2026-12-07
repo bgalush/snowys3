@@ -64,7 +64,7 @@ func (rc *requestContext) handleListBuckets() error {
 		ID:          strconv.FormatInt(cred.Owner.ID, 10),
 		DisplayName: cred.Owner.Username,
 	}
-	return rc.writeXML(http.StatusOK, BuildListAllMyBucketsResultPage(owner, filtered, nextToken, q.Prefix))
+	return rc.writeXML(http.StatusOK, BuildListAllMyBucketsResultPage(owner, filtered, nextToken, q.Prefix, q.HasPrefix))
 }
 
 func (rc *requestContext) handleCreateBucket() error {

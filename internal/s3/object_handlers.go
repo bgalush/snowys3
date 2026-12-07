@@ -124,7 +124,7 @@ func emitReadChecksumHeader(w http.ResponseWriter, obj storage.Object, partNumbe
 		if hdr := ChecksumHeaderName(obj.Checksum.Algorithm); hdr != "" {
 			w.Header().Set(hdr, obj.PartChecksumValue)
 		}
-		if obj.PartsCount == 0 && obj.Checksum.Type.Valid() {
+		if obj.Checksum.Type.Valid() {
 			w.Header().Set("x-amz-checksum-type", string(obj.Checksum.Type))
 		}
 		return
@@ -153,7 +153,7 @@ func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange
 	if partNumber > 0 && obj.PartsCount > 0 {
 		h.Set("x-amz-mp-parts-count", strconv.Itoa(obj.PartsCount))
 	}
-	if includeChecksum {
+	if includeChecksum && (partNumber > 0 || resolvedRange == nil) {
 		emitReadChecksumHeader(w, obj, partNumber)
 	}
 

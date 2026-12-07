@@ -415,17 +415,17 @@ type ListAllMyBucketsResult struct {
 	Owner             Owner       `xml:"Owner"`
 	Buckets           BucketsList `xml:"Buckets"`
 	ContinuationToken string      `xml:"ContinuationToken,omitempty"`
-	Prefix            string      `xml:"Prefix,omitempty"`
+	Prefix            *string     `xml:"Prefix,omitempty"`
 }
 
 // BuildListAllMyBucketsResult builds a namespaced ListAllMyBucketsResult from storage buckets.
 func BuildListAllMyBucketsResult(owner Owner, buckets []storage.Bucket) ListAllMyBucketsResult {
-	return BuildListAllMyBucketsResultPage(owner, buckets, "", "")
+	return BuildListAllMyBucketsResultPage(owner, buckets, "", "", false)
 }
 
 // BuildListAllMyBucketsResultPage builds a namespaced ListAllMyBucketsResult with
 // optional pagination ContinuationToken and Prefix filter values.
-func BuildListAllMyBucketsResultPage(owner Owner, buckets []storage.Bucket, continuationToken, prefix string) ListAllMyBucketsResult {
+func BuildListAllMyBucketsResultPage(owner Owner, buckets []storage.Bucket, continuationToken, prefix string, hasPrefix bool) ListAllMyBucketsResult {
 	items := make([]BucketSummary, 0, len(buckets))
 	for _, b := range buckets {
 		items = append(items, BucketSummary{
@@ -433,13 +433,17 @@ func BuildListAllMyBucketsResultPage(owner Owner, buckets []storage.Bucket, cont
 			CreationDate: FormatS3Timestamp(b.CreatedAt),
 		})
 	}
-	return ListAllMyBucketsResult{
+	res := ListAllMyBucketsResult{
 		XMLNS:             S3XMLNamespace,
 		Owner:             owner,
 		Buckets:           BucketsList{Bucket: items},
 		ContinuationToken: continuationToken,
-		Prefix:            prefix,
 	}
+	if hasPrefix || prefix != "" {
+		p := prefix
+		res.Prefix = &p
+	}
+	return res
 }
 
 // CommonPrefixXML represents a <CommonPrefixes><Prefix>...</Prefix></CommonPrefixes> element.

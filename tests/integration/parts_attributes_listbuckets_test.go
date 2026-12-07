@@ -238,6 +238,9 @@ func verifyMultipartPartReads(t *testing.T, ctx context.Context, client *s3.Clie
 		if gotCS := extractHeadPartChecksum(hd, fx.checksumAlg); gotCS != fx.partChecksums[i] {
 			t.Fatalf("HeadObject part=%d checksum = %q, want %q", partNum, gotCS, fx.partChecksums[i])
 		}
+		if hd.ChecksumType != fx.sdkChecksumType {
+			t.Fatalf("HeadObject part=%d ChecksumType = %q, want %q", partNum, hd.ChecksumType, fx.sdkChecksumType)
+		}
 
 		// GetObject with ChecksumMode=ENABLED also triggers aws-sdk-go-v2's live response checksum validation.
 		got, getErr := client.GetObject(ctx, &s3.GetObjectInput{
@@ -262,9 +265,28 @@ func verifyMultipartPartReads(t *testing.T, ctx context.Context, client *s3.Clie
 		if gotCS := extractGetPartChecksum(got, fx.checksumAlg); gotCS != fx.partChecksums[i] {
 			t.Fatalf("GetObject part=%d checksum = %q, want %q", partNum, gotCS, fx.partChecksums[i])
 		}
+		if got.ChecksumType != fx.sdkChecksumType {
+			t.Fatalf("GetObject part=%d ChecksumType = %q, want %q", partNum, got.ChecksumType, fx.sdkChecksumType)
+		}
 
 		offset += int64(len(partBytes))
 	}
+
+	// Byte-range GetObject with ChecksumMode=ENABLED MUST omit checksum headers (avoids SDK/botocore FlexibleChecksumError).
+	rangedOut, err := client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket:       aws.String(bucket),
+		Key:          aws.String(fx.key),
+		Range:        aws.String("bytes=0-15"),
+		ChecksumMode: types.ChecksumModeEnabled,
+	})
+	if err != nil {
+		t.Fatalf("ranged GetObject(%s/%s) with ChecksumMode=ENABLED: %v", bucket, fx.key, err)
+	}
+	rangedBody := readAllClose(t, rangedOut.Body)
+	if !bytes.Equal(rangedBody, fx.parts[0][:16]) {
+		t.Fatalf("ranged GetObject body mismatch")
+	}
+	assertNoGetChecksum(t, rangedOut, "ranged GetObject "+fx.key)
 
 	// Out-of-bounds partNumber returns 416 InvalidRange.
 	_, err = client.GetObject(ctx, &s3.GetObjectInput{

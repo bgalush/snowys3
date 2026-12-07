@@ -572,6 +572,8 @@ func TestListBucketsTokenRoundTripAndErrors(t *testing.T) {
 		{name: "standard base64 without version prefix", raw: base64.RawURLEncoding.EncodeToString([]byte("app-a"))},
 		{name: "plain base64 word", raw: "Zm9v"},
 		{name: "non-canonical trailing bits", raw: nonCanonical},
+		{name: "embedded LF in base64", raw: canonical[:4] + "\n" + canonical[4:]},
+		{name: "embedded CRLF in base64", raw: canonical[:4] + "\r\n" + canonical[4:]},
 		{name: "version prefix with empty bucket", raw: base64.RawURLEncoding.EncodeToString([]byte("v1:"))},
 		{name: "version prefix with short bucket", raw: base64.RawURLEncoding.EncodeToString([]byte("v1:ab"))},
 		{name: "version prefix with reserved snowy", raw: base64.RawURLEncoding.EncodeToString([]byte("v1:snowy"))},
@@ -623,6 +625,7 @@ func TestParseListBucketsQuery(t *testing.T) {
 				HasMaxBuckets:     true,
 				ContinuationToken: "app-b",
 				Prefix:            "app-",
+				HasPrefix:         true,
 			},
 		},
 		{
@@ -636,6 +639,19 @@ func TestParseListBucketsQuery(t *testing.T) {
 				HasMaxBuckets:     false,
 				ContinuationToken: "",
 				Prefix:            "logs",
+				HasPrefix:         true,
+			},
+		},
+		{
+			name: "empty prefix preserves HasPrefix",
+			q: url.Values{
+				"prefix": {""},
+			},
+			want: s3.ListBucketsQuery{
+				MaxBuckets:    10000,
+				HasMaxBuckets: false,
+				Prefix:        "",
+				HasPrefix:     true,
 			},
 		},
 	}

@@ -338,6 +338,7 @@ type ListBucketsQuery struct {
 	HasMaxBuckets     bool
 	ContinuationToken string
 	Prefix            string
+	HasPrefix         bool
 }
 
 // EncodeListBucketsToken encodes lastBucketName into an opaque URL-safe base64url
@@ -353,11 +354,11 @@ func EncodeListBucketsToken(lastBucketName string) string {
 // token into the last bucket name cursor. Malformed, oversized, non-canonical, or
 // invalid-bucket-name tokens return 400 InvalidArgument.
 func DecodeListBucketsToken(raw string) (string, error) {
-	if raw == "" || len(raw) > MaxListBucketsContinuationTokenBytes {
+	if raw == "" || len(raw) > MaxListBucketsContinuationTokenBytes || strings.ContainsAny(raw, "\r\n") {
 		return "", invalidArgError("Invalid continuation-token.")
 	}
 	decoded, err := base64.RawURLEncoding.Strict().DecodeString(raw)
-	if err != nil {
+	if err != nil || base64.RawURLEncoding.EncodeToString(decoded) != raw {
 		return "", invalidArgError("Invalid continuation-token.")
 	}
 	name, ok := strings.CutPrefix(string(decoded), listBucketsTokenPrefix)
@@ -408,6 +409,7 @@ func ParseListBucketsQuery(q url.Values) (ListBucketsQuery, error) {
 			return ListBucketsQuery{}, invalidArgError("prefix contains invalid characters.")
 		}
 		out.Prefix = vals[0]
+		out.HasPrefix = true
 	}
 
 	return out, nil

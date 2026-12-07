@@ -252,11 +252,35 @@ func TestCompletedObjectPartNumberUnitEdgeCases(t *testing.T) {
 		if got := part2Rec.Header().Get("x-amz-checksum-crc32c"); got != partCS[1] {
 			t.Fatalf("x-amz-checksum-crc32c = %q, want %q", got, partCS[1])
 		}
-		if got := part2Rec.Header().Get("x-amz-checksum-type"); got != "" {
-			t.Fatalf("x-amz-checksum-type = %q, want empty on multipart part slice", got)
+		if got := part2Rec.Header().Get("x-amz-checksum-type"); got != "COMPOSITE" {
+			t.Fatalf("x-amz-checksum-type = %q, want COMPOSITE on multipart part slice", got)
 		}
 		if !bytes.Equal(part2Rec.Body.Bytes(), part2) {
 			t.Fatalf("part 2 body = %q, want %q", part2Rec.Body.String(), string(part2))
+		}
+
+		// Byte-range GET/HEAD with ChecksumMode=ENABLED MUST omit checksum headers per AWS S3.
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			rangeRec := env.do(env.newSignedReq(method, "/part-bkt/single.txt", "", nil, cred, "", map[string]string{
+				"Range":               "bytes=0-3",
+				"x-amz-checksum-mode": "ENABLED",
+			}))
+			if rangeRec.Code != http.StatusPartialContent {
+				t.Fatalf("ranged %s = %d %s, want 206", method, rangeRec.Code, rangeRec.Body.String())
+			}
+			if rangeRec.Header().Get("x-amz-checksum-crc32c") != "" || rangeRec.Header().Get("x-amz-checksum-type") != "" {
+				t.Fatalf("ranged %s unexpectedly emitted checksum headers: crc32c=%q type=%q",
+					method, rangeRec.Header().Get("x-amz-checksum-crc32c"), rangeRec.Header().Get("x-amz-checksum-type"))
+			}
+		}
+
+		// Whole-object GET with ChecksumMode=ENABLED emits checksum and type headers.
+		wholeRec := env.do(env.newSignedReq(http.MethodGet, "/part-bkt/single.txt", "", nil, cred, "", map[string]string{
+			"x-amz-checksum-mode": "ENABLED",
+		}))
+		if wholeRec.Code != http.StatusOK || wholeRec.Header().Get("x-amz-checksum-crc32c") == "" || wholeRec.Header().Get("x-amz-checksum-type") != "FULL_OBJECT" {
+			t.Fatalf("whole GET = %d crc32c=%q type=%q, want 200 + FULL_OBJECT",
+				wholeRec.Code, wholeRec.Header().Get("x-amz-checksum-crc32c"), wholeRec.Header().Get("x-amz-checksum-type"))
 		}
 
 		// Without ChecksumMode=ENABLED, checksum header is omitted.
@@ -403,8 +427,8 @@ func TestListBucketsPaginationPrefixAndErrorsUnit(t *testing.T) {
 		t.Fatalf("unmarshal page 1: %v", err)
 	}
 	got1 := bucketNames(p1.Buckets.Bucket)
-	if !slices.Equal(got1, []string{"app-a", "app-b"}) || p1.Prefix != "app-" || p1.ContinuationToken == "" {
-		t.Fatalf("page 1 = names=%v prefix=%q token=%q", got1, p1.Prefix, p1.ContinuationToken)
+	if !slices.Equal(got1, []string{"app-a", "app-b"}) || p1.Prefix == nil || *p1.Prefix != "app-" || p1.ContinuationToken == "" {
+		t.Fatalf("page 1 = names=%v prefix=%v token=%q", got1, p1.Prefix, p1.ContinuationToken)
 	}
 
 	p2Target := "/?prefix=app-&max-buckets=2&continuation-token=" + url.QueryEscape(p1.ContinuationToken)
@@ -417,8 +441,18 @@ func TestListBucketsPaginationPrefixAndErrorsUnit(t *testing.T) {
 		t.Fatalf("unmarshal page 2: %v", err)
 	}
 	got2 := bucketNames(p2.Buckets.Bucket)
-	if !slices.Equal(got2, []string{"app-c"}) || p2.Prefix != "app-" || p2.ContinuationToken != "" {
-		t.Fatalf("page 2 = names=%v prefix=%q token=%q", got2, p2.Prefix, p2.ContinuationToken)
+	if !slices.Equal(got2, []string{"app-c"}) || p2.Prefix == nil || *p2.Prefix != "app-" || p2.ContinuationToken != "" {
+		t.Fatalf("page 2 = names=%v prefix=%v token=%q", got2, p2.Prefix, p2.ContinuationToken)
+	}
+
+	// Explicit empty ?prefix= echoes <Prefix></Prefix>; omitting prefix omits <Prefix>.
+	emptyPrefixRec := env.do(env.newSignedReq(http.MethodGet, "/?prefix=", "", nil, cred, "", nil))
+	if emptyPrefixRec.Code != http.StatusOK || !strings.Contains(emptyPrefixRec.Body.String(), "<Prefix></Prefix>") {
+		t.Fatalf("GET /?prefix= = %d %s, want <Prefix></Prefix>", emptyPrefixRec.Code, emptyPrefixRec.Body.String())
+	}
+	noPrefixRec := env.do(env.newSignedReq(http.MethodGet, "/", "", nil, cred, "", nil))
+	if noPrefixRec.Code != http.StatusOK || strings.Contains(noPrefixRec.Body.String(), "<Prefix>") {
+		t.Fatalf("GET / = %d %s, want <Prefix> omitted", noPrefixRec.Code, noPrefixRec.Body.String())
 	}
 }
 
