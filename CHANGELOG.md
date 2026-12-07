@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0](https://github.com/bgalush/snowys3/compare/v0.3.0...v0.4.0) (2026-12-07)
+
+
+### Features
+
+* **cli:** add Object Lock CLI, conformance ratchet, docs, and archive Phase 6 ([#34](https://github.com/bgalush/snowys3/issues/34)) ([478c103](https://github.com/bgalush/snowys3/commit/478c103c7fe7b08c49fc1948a69a990cab8d2d024c10e96496d79652d5a1b386))
+* **s3:** implement S3 Object Lock WORM server vertical slice ([#32](https://github.com/bgalush/snowys3/issues/32)) ([7930cdb](https://github.com/bgalush/snowys3/commit/7930cdbaad8436bead04fcffbd8d33c804759b99caa3da5c74f3a7c7ed220d67))
+
 ## [0.3.0](https://github.com/bgalush/snowys3/compare/v0.2.0...v0.3.0) (2026-12-07)
 
 
