@@ -2,7 +2,6 @@
 go = "1.27"
 golangci-lint = "2.15.0"
 lefthook = "2.3.1"
-hugo-extended = "0.166.0"
 
 [tasks.build]
 description = "Build static snowy binary into target/snowy"
@@ -48,13 +47,11 @@ run = "openspec validate --all --strict"
 
 [tasks."docs:build"]
 description = "Build Hugo documentation site"
-dir = "site"
-run = "hugo --gc --minify"
+run = "mise -C site exec -- hugo --gc --minify"
 
 [tasks."docs:dev"]
 description = "Serve Hugo documentation site locally with live reload"
-dir = "site"
-run = "hugo server --buildDrafts"
+run = "mise -C site exec -- hugo server --buildDrafts"
 
 [tasks.check]
 description = "Run all formatting, static analysis, lint, spec, test, and build checks"
@@ -62,4 +59,4 @@ depends = ["fmt:check", "vet", "lint", "spec:validate", "test", "build"]
 
 [tasks.clean]
 description = "Remove build artifacts"
-run = "rm -rf target snowy site/public site/resources"
+run = "rm -rf target snowy site/public site/resources site/.hugo_build.lock"

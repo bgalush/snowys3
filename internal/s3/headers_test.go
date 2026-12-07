@@ -30,7 +30,7 @@ func TestExtractObjectHTTPHeaders(t *testing.T) {
 		}
 	})
 
-	t.Run("strips aws-chunked framing token on streaming uploads", func(t *testing.T) {
+	t.Run("strips aws-chunked framing token", func(t *testing.T) {
 		cases := []struct {
 			name string
 			vals []string
@@ -40,6 +40,7 @@ func TestExtractObjectHTTPHeaders(t *testing.T) {
 			{"case-insensitive aws-chunked", []string{"AWS-CHUNKED"}, ""},
 			{"aws-chunked then gzip", []string{"aws-chunked, gzip"}, "gzip"},
 			{"gzip then aws-chunked", []string{"gzip, aws-chunked"}, "gzip"},
+			{"deflate and gzip preserved", []string{"deflate, gzip"}, "deflate, gzip"},
 			{"multi-header aws-chunked and br", []string{"aws-chunked", "br"}, "br"},
 			{"multiple encodings preserved", []string{"aws-chunked, gzip, br"}, "gzip, br"},
 		}

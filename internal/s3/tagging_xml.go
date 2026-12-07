@@ -143,10 +143,11 @@ func MarshalTaggingXML(tags map[string]string) ([]byte, error) {
 }
 
 // ParseTaggingHeader parses a URL-query-encoded x-amz-tagging header value
-// ("key1=val1&key2=val2"). An empty string returns an empty non-nil map.
-// Malformed percent-encoding, control characters, empty segments, and missing '='
-// are rejected with 400 InvalidArgument; empty or duplicate tag keys are rejected
-// with 400 InvalidTag (wrapping ErrInvalidTag).
+// ("key1=val1&key2=val2" or bare keys like "foo=bar&bar" where a segment without '='
+// represents an empty value ""). An empty string returns an empty non-nil map.
+// Malformed percent-encoding, control characters, and empty segments are rejected
+// with 400 InvalidArgument; empty or duplicate tag keys are rejected with
+// 400 InvalidTag (wrapping ErrInvalidTag).
 func ParseTaggingHeader(raw string) (map[string]string, error) {
 	if raw == "" {
 		return map[string]string{}, nil
@@ -163,10 +164,7 @@ func ParseTaggingHeader(raw string) (map[string]string, error) {
 		if part == "" {
 			return nil, invalidArgError("x-amz-tagging header contains an empty tag entry.")
 		}
-		rawKey, rawVal, hasEq := strings.Cut(part, "=")
-		if !hasEq {
-			return nil, invalidArgError("Each x-amz-tagging entry must be formatted as key=value.")
-		}
+		rawKey, rawVal, _ := strings.Cut(part, "=")
 		key, err := url.QueryUnescape(rawKey)
 		if err != nil || !utf8.ValidString(key) {
 			return nil, invalidArgError("x-amz-tagging header contains invalid URL encoding in tag key.")

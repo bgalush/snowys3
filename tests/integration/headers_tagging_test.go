@@ -782,3 +782,90 @@ func assertTagSetEqual(t *testing.T, got []types.Tag, want map[string]string) {
 		}
 	}
 }
+
+func TestS3NonStreamingAWSChunkedAndBareTagKeysAllBackends(t *testing.T) {
+	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
+	ctx := context.Background()
+
+	var lastPayloadHeader string
+	inspectRT := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPut {
+			lastPayloadHeader = r.Header.Get("X-Amz-Content-Sha256")
+		}
+		return env.httpClient.Transport.RoundTrip(r)
+	})
+	nonStreamingClient := env.s3ClientWithTransport(env.adminKey, inspectRT, func(o *s3.Options) {
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+	})
+
+	for _, kind := range allStorageTypes {
+		t.Run(string(kind), func(t *testing.T) {
+			bucket := fmt.Sprintf("bkt-edge5a-%s", kind)
+			env.createBucketCP(env.adminToken, bucket, kind)
+
+			// 1. Non-streaming PutObject with Content-Encoding: aws-chunked strips aws-chunked.
+			if _, err := nonStreamingClient.PutObject(ctx, &s3.PutObjectInput{
+				Bucket:          aws.String(bucket),
+				Key:             aws.String("ce-only.txt"),
+				Body:            strings.NewReader("payload-1"),
+				ContentEncoding: aws.String("aws-chunked"),
+			}); err != nil {
+				t.Fatalf("PutObject aws-chunked: %v", err)
+			}
+			if strings.HasPrefix(lastPayloadHeader, "STREAMING-") {
+				t.Fatalf("expected non-streaming PutObject, got X-Amz-Content-Sha256=%q", lastPayloadHeader)
+			}
+			headOnly, err := nonStreamingClient.HeadObject(ctx, &s3.HeadObjectInput{
+				Bucket: aws.String(bucket),
+				Key:    aws.String("ce-only.txt"),
+			})
+			if err != nil {
+				t.Fatalf("HeadObject ce-only.txt: %v", err)
+			}
+			if aws.ToString(headOnly.ContentEncoding) != "" {
+				t.Fatalf("ce-only ContentEncoding = %q, want empty", aws.ToString(headOnly.ContentEncoding))
+			}
+
+			// 2. Non-streaming PutObject with Content-Encoding: aws-chunked, gzip preserves gzip.
+			if _, err := nonStreamingClient.PutObject(ctx, &s3.PutObjectInput{
+				Bucket:          aws.String(bucket),
+				Key:             aws.String("ce-gzip.txt"),
+				Body:            strings.NewReader("payload-2"),
+				ContentEncoding: aws.String("aws-chunked, gzip"),
+			}); err != nil {
+				t.Fatalf("PutObject aws-chunked, gzip: %v", err)
+			}
+			if strings.HasPrefix(lastPayloadHeader, "STREAMING-") {
+				t.Fatalf("expected non-streaming PutObject, got X-Amz-Content-Sha256=%q", lastPayloadHeader)
+			}
+			headGzip, err := nonStreamingClient.HeadObject(ctx, &s3.HeadObjectInput{
+				Bucket: aws.String(bucket),
+				Key:    aws.String("ce-gzip.txt"),
+			})
+			if err != nil {
+				t.Fatalf("HeadObject ce-gzip.txt: %v", err)
+			}
+			if aws.ToString(headGzip.ContentEncoding) != "gzip" {
+				t.Fatalf("ce-gzip ContentEncoding = %q, want gzip", aws.ToString(headGzip.ContentEncoding))
+			}
+
+			// 3. Bare keys without '=' in x-amz-tagging header persist with empty values.
+			if _, err := nonStreamingClient.PutObject(ctx, &s3.PutObjectInput{
+				Bucket:  aws.String(bucket),
+				Key:     aws.String("bare-tags.txt"),
+				Body:    strings.NewReader("tagged"),
+				Tagging: aws.String("foo=bar&bare"),
+			}); err != nil {
+				t.Fatalf("PutObject bare tags: %v", err)
+			}
+			gotTags, err := nonStreamingClient.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
+				Bucket: aws.String(bucket),
+				Key:    aws.String("bare-tags.txt"),
+			})
+			if err != nil {
+				t.Fatalf("GetObjectTagging bare-tags.txt: %v", err)
+			}
+			assertTagSetEqual(t, gotTags.TagSet, map[string]string{"foo": "bar", "bare": ""})
+		})
+	}
+}

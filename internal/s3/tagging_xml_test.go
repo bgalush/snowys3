@@ -336,6 +336,26 @@ func TestParseTaggingHeader(t *testing.T) {
 			want: map[string]string{"flag": ""},
 		},
 		{
+			name: "bare key without equals",
+			raw:  "bar",
+			want: map[string]string{"bar": ""},
+		},
+		{
+			name: "pair and bare key without equals",
+			raw:  "foo=bar&bar",
+			want: map[string]string{"foo": "bar", "bar": ""},
+		},
+		{
+			name: "url encoded bare key",
+			raw:  "key+one&key%20two=val",
+			want: map[string]string{"key one": "", "key two": "val"},
+		},
+		{
+			name: "whitespace bare key",
+			raw:  "   ",
+			want: map[string]string{"   ": ""},
+		},
+		{
 			name: "value containing unencoded equals",
 			raw:  "expr=a=b",
 			want: map[string]string{"expr": "a=b"},
@@ -373,23 +393,27 @@ func TestParseTaggingHeader(t *testing.T) {
 		wantCode   string
 		wantTarget error
 	}{
-		{"missing equals", "keyonly", "InvalidArgument", s3.ErrInvalidArgument},
-		{"whitespace only missing equals", "   ", "InvalidArgument", s3.ErrInvalidArgument},
-		{"second pair missing equals", "a=1&b", "InvalidArgument", s3.ErrInvalidArgument},
 		{"leading ampersand", "&a=1", "InvalidArgument", s3.ErrInvalidArgument},
 		{"trailing ampersand", "a=1&", "InvalidArgument", s3.ErrInvalidArgument},
 		{"double ampersand", "a=1&&b=2", "InvalidArgument", s3.ErrInvalidArgument},
+		{"bad percent in bare key", "%ZZ", "InvalidArgument", s3.ErrInvalidArgument},
 		{"bad percent in key", "%ZZ=1", "InvalidArgument", s3.ErrInvalidArgument},
 		{"bad percent in value", "a=%2", "InvalidArgument", s3.ErrInvalidArgument},
 		{"invalid utf-8 raw", "a=\xff", "InvalidArgument", s3.ErrInvalidArgument},
 		{"invalid utf-8 percent decoded", "a=%FF%FE", "InvalidArgument", s3.ErrInvalidArgument},
+		{"invalid utf-8 percent decoded bare key", "%FF%FE", "InvalidArgument", s3.ErrInvalidArgument},
 		{"control char crlf", "a=1\r\nInject: 1", "InvalidArgument", s3.ErrInvalidArgument},
+		{"control char crlf bare key", "bar\r\n", "InvalidArgument", s3.ErrInvalidArgument},
 		{"control char nul", "a=1\x00", "InvalidArgument", s3.ErrInvalidArgument},
 		{"oversized header", "k=" + strings.Repeat("v", int(s3.MaxConfigXMLBytes)+16), "InvalidArgument", s3.ErrInvalidArgument},
 		{"empty key", "=val", "InvalidTag", s3.ErrInvalidTag},
 		{"empty key in second pair", "a=1&=2", "InvalidTag", s3.ErrInvalidTag},
 		{"duplicate key", "a=1&a=2", "InvalidTag", s3.ErrInvalidTag},
+		{"duplicate pair and bare key", "bar=1&bar", "InvalidTag", s3.ErrInvalidTag},
+		{"duplicate bare key and pair", "bar&bar=1", "InvalidTag", s3.ErrInvalidTag},
+		{"duplicate bare keys", "bar&bar", "InvalidTag", s3.ErrInvalidTag},
 		{"duplicate key via percent/plus equivalence", "a%20b=1&a+b=2", "InvalidTag", s3.ErrInvalidTag},
+		{"duplicate bare key via percent/plus equivalence", "a%20b&a+b", "InvalidTag", s3.ErrInvalidTag},
 	}
 
 	for _, tc := range errorCases {

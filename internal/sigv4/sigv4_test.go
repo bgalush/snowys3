@@ -1567,22 +1567,32 @@ func TestVerifyHeaderAWSChunkedContentEncodingValidation(t *testing.T) {
 		})
 	}
 
-	// Non-streaming modes carrying Content-Encoding: aws-chunked must be rejected.
+	// Non-streaming modes carrying Content-Encoding: aws-chunked must be accepted
+	// as non-streaming requests so S3 handlers can strip aws-chunked from metadata.
 	emptySHA := sha256Hex(nil)
 	for _, tc := range []struct {
-		name    string
-		payload string
+		name     string
+		payload  string
+		encoding string
+		wantMode PayloadMode
 	}{
-		{"unsigned with aws-chunked", UnsignedPayload},
-		{"hex sha256 with aws-chunked", emptySHA},
+		{"unsigned with aws-chunked", UnsignedPayload, "aws-chunked", PayloadUnsigned},
+		{"hex sha256 with aws-chunked", emptySHA, "aws-chunked", PayloadHexSHA256},
+		{"hex sha256 with aws-chunked and gzip", emptySHA, "aws-chunked, gzip", PayloadHexSHA256},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPut, "http://s3.local/bucket/obj.bin", nil)
-			req.Header.Set("Content-Encoding", "aws-chunked")
+			req.Header.Set("Content-Encoding", tc.encoding)
 			signTestRequest(t, req, cred.Model.AccessKeyID, secret, awsTestRegion, now, tc.payload,
 				[]string{"content-encoding", "host", "x-amz-content-sha256", "x-amz-date"})
-			if _, err := VerifyHeader(context.Background(), req, resolver, VerifyOptions{Now: now}); !errors.Is(err, ErrInvalidArgument) {
-				t.Fatalf("VerifyHeader(%s) = %v, want ErrInvalidArgument", tc.name, err)
+			vr, err := VerifyHeader(context.Background(), req, resolver, VerifyOptions{Now: now})
+			if err != nil {
+				t.Fatalf("VerifyHeader(%s) = %v, want nil", tc.name, err)
+			}
+			defer vr.Close()
+			if vr.PayloadMode != tc.wantMode || vr.DecodedContentLength != -1 {
+				t.Fatalf("VerifyHeader(%s) mode=%v decodedLen=%d, want mode=%v decodedLen=-1",
+					tc.name, vr.PayloadMode, vr.DecodedContentLength, tc.wantMode)
 			}
 		})
 	}

@@ -750,3 +750,62 @@ func TestS3VersioningFiletreeRejectedAndPostAndRBAC(t *testing.T) {
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestS3BucketVersioningMfaDeleteHandling(t *testing.T) {
+	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
+	ctx := context.Background()
+	adminClient := env.s3Client(env.adminKey)
+
+	const bucket = "ver-mfadelete-bkt"
+	env.createBucketCP(env.adminToken, bucket, storage.StorageCAS)
+
+	// <MfaDelete>Disabled</MfaDelete> with Enabled succeeds.
+	if _, err := adminClient.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
+		Bucket: aws.String(bucket),
+		VersioningConfiguration: &types.VersioningConfiguration{
+			Status:    types.BucketVersioningStatusEnabled,
+			MFADelete: types.MFADeleteDisabled,
+		},
+	}); err != nil {
+		t.Fatalf("PutBucketVersioning Enabled+MfaDelete=Disabled: %v", err)
+	}
+	vCfg, err := adminClient.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{
+		Bucket: aws.String(bucket),
+	})
+	if err != nil {
+		t.Fatalf("GetBucketVersioning after Enabled: %v", err)
+	}
+	if vCfg.Status != types.BucketVersioningStatusEnabled {
+		t.Fatalf("Status = %q, want Enabled", vCfg.Status)
+	}
+
+	// <MfaDelete>Disabled</MfaDelete> with Suspended succeeds.
+	if _, err := adminClient.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
+		Bucket: aws.String(bucket),
+		VersioningConfiguration: &types.VersioningConfiguration{
+			Status:    types.BucketVersioningStatusSuspended,
+			MFADelete: types.MFADeleteDisabled,
+		},
+	}); err != nil {
+		t.Fatalf("PutBucketVersioning Suspended+MfaDelete=Disabled: %v", err)
+	}
+	vCfg, err = adminClient.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{
+		Bucket: aws.String(bucket),
+	})
+	if err != nil {
+		t.Fatalf("GetBucketVersioning after Suspended: %v", err)
+	}
+	if vCfg.Status != types.BucketVersioningStatusSuspended {
+		t.Fatalf("Status = %q, want Suspended", vCfg.Status)
+	}
+
+	// <MfaDelete>Enabled</MfaDelete> is still rejected with 501 NotImplemented.
+	_, err = adminClient.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
+		Bucket: aws.String(bucket),
+		VersioningConfiguration: &types.VersioningConfiguration{
+			Status:    types.BucketVersioningStatusEnabled,
+			MFADelete: types.MFADeleteEnabled,
+		},
+	})
+	assertS3Error(t, err, http.StatusNotImplemented, "NotImplemented")
+}

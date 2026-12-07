@@ -192,7 +192,7 @@ func (rc *requestContext) handlePutObject() error {
 	if err != nil {
 		return err
 	}
-	httpHdrs, err := ExtractObjectHTTPHeaders(rc.r.Header, rc.isStreamingUpload())
+	httpHdrs, err := ExtractObjectHTTPHeaders(rc.r.Header, true)
 	if err != nil {
 		return err
 	}
