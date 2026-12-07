@@ -28,10 +28,23 @@ jobs:
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
         (contains(github.event.comment.body, '/oc') || contains(github.event.comment.body, '/opencode')))
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Configure headless OpenCode permissions
+        run: |
+          mkdir -p ~/.config/opencode
+          cat <<'EOF' > ~/.config/opencode/opencode.json
+          {
+            "$schema": "https://opencode.ai/config.json",
+            "permission": {
+              "external_directory": "deny"
+            }
+          }
+          EOF
 
       - name: Run OpenCode Auto Review
         if: github.event_name == 'pull_request'
