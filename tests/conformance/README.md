@@ -4,19 +4,19 @@ SnowyS3 verifies S3 protocol compatibility through two automated conformance gat
 
 1. **Tigris S3 API Compatibility Ratchet (PR CI — `.github/workflows/ci.yml`)**
    - Runner: `tests/conformance/run_tigris.sh`
-   - Ratchet manifest: `tests/conformance/tigris_passlist.txt` (75 required passing operations in `v0.2.0`, including Object Versioning, Object & Bucket Tagging, and Bucket Lifecycle)
+   - Ratchet manifest: `tests/conformance/tigris_passlist.txt` (`75 / 75` pass-listed operations passing out of `124` upstream tests in `v0.3.0`, covering all in-scope S3 operations including Object Versioning, Object & Bucket Tagging, Bucket Lifecycle, and SHA-256 checksums; the remaining 49 upstream tests cover out-of-scope features such as SSE/encryption, storage classes, Glacier restore, Deny bucket policies, accelerate, request payment, ownership controls, notifications, Object Lock, STS federation, and `RenameObject_SourceIsLiteralKey`)
    - Runs on every pull request against `snowy serve --dev` with `SNOWY_SERVER_DEFAULT_BUCKET_TYPE=cas`. Any regression in a pass-listed operation fails CI.
 
 2. **Ceph `s3-tests` Conformance Suite (Weekly + Manual — `.github/workflows/s3-tests.yml`)**
    - Runner: `tests/conformance/run_ceph_s3tests.sh`
    - Teardown plugin: `tests/conformance/snowy_s3tests_plugin.py` (version-aware `snowy_nuke_bucket` paginating `ListObjectVersions` to remove all versions and delete markers, aborting active multipart uploads, and deleting buckets without Object Lock `BypassGovernanceRetention`)
    - Exclusion manifest: `tests/conformance/ceph_s3_tests_exclusions.txt`
-   - Runs pinned `ceph/s3-tests` (`s3tests/functional`, commit `5b3987116eca0b4b8fa57d6b10f3db57bab196b6`) against both `cas` and `filetree` storage backends. Any unexcluded test failure (or zero-executed-tests filter error) fails the job.
+   - Runs pinned `ceph/s3-tests` (`s3tests/functional`, commit `5b3987116eca0b4b8fa57d6b10f3db57bab196b6`) against both `cas` (`265` executed tests, `1` upstream-skipped `test_bucket_get_location`) and `filetree` (`227` executed tests, `1` upstream-skipped `test_bucket_get_location`) storage backends. Any unexcluded test failure (or zero-executed-tests filter error) fails the job.
 
-## `v0.2.0` Backend Coverage Matrix
+## `v0.3.0` Backend Coverage Matrix
 
-- **`cas` backend:** Runs core S3 operations, **Object Versioning** (`Put/GetBucketVersioning`, `ListObjectVersions`, version-aware `Get/Head/Put/Copy/Delete/DeleteObjects`, delete markers, multipart versioning), **Object & Bucket Tagging**, **Bucket Lifecycle Configuration** CRUD & validation, and persisted `Cache-Control`/`Expires` object HTTP headers.
-- **`filetree` backend:** Runs core S3 operations, **Object & Bucket Tagging**, **Bucket Lifecycle Configuration** CRUD & validation, and persisted `Cache-Control`/`Expires` object HTTP headers. Because `filetree` buckets preserve a plain POSIX `buckets/{bucket}/{key}` layout with zero sidecars and intentionally reject `PutBucketVersioning` with `400 InvalidBucketState`, `run_ceph_s3tests.sh` automatically appends versioning exclusion tokens (plus POSIX file-vs-directory collision deselections) when `STORAGE_BACKEND=filetree`.
+- **`cas` backend (`265` executed / `266` selected):** Runs core S3 operations, **Object Versioning** (`Put/GetBucketVersioning` including `MFADelete=Disabled`, `ListObjectVersions`, version-aware `Get/Head/Put/Copy/Delete/DeleteObjects`, delete markers, multipart versioning, versioned `GetObjectAttributes`), **Object & Bucket Tagging** (including bare `x-amz-tagging` keys), **Bucket Lifecycle Configuration** CRUD & validation, persisted `Cache-Control`/`Expires`/`Content-Encoding` (`aws-chunked` stripping) HTTP headers, **Flexible S3 Checksums** (`CRC32`, `CRC32C`, `SHA1`, `SHA256`, `CRC64NVME` — `COMPOSITE` and algebraic `FULL_OBJECT`), **Completed-Object `GET`/`HEAD ?partNumber=N`**, **`GetObjectAttributes` (`?attributes`)**, and **`ListBuckets` pagination**.
+- **`filetree` backend (`227` executed / `228` selected):** Runs core S3 operations, **Object & Bucket Tagging**, **Bucket Lifecycle Configuration** CRUD & validation, persisted HTTP headers, **Flexible S3 Checksums**, **Completed-Object `GET`/`HEAD ?partNumber=N`**, **`GetObjectAttributes` (`?attributes`)**, and **`ListBuckets` pagination**. Because `filetree` buckets preserve a plain POSIX `buckets/{bucket}/{key}` layout with zero sidecars and intentionally reject `PutBucketVersioning` with `400 InvalidBucketState`, `run_ceph_s3tests.sh` automatically appends versioning exclusion tokens (plus POSIX file-vs-directory collision deselections) when `STORAGE_BACKEND=filetree`.
 
 ## Running Locally
 
@@ -44,7 +44,7 @@ STORAGE_BACKEND=filetree ./tests/conformance/run_ceph_s3tests.sh
 Useful local flags and overrides:
 
 - `--bootstrap-only` — boots `snowy serve --dev`, mints `main`, `alt`, and `tenant` credentials via the `snowy` CLI, verifies the default bucket backend override, generates and validates `s3tests.conf`, and parses the exclusion manifest without requiring network access.
-- `--print-exclusions` — validates `ceph_s3_tests_exclusions.txt` against supported sentinel nodeids (core S3, versioning, tagging, lifecycle, and persisted HTTP headers) and prints the generated `pytest -k` expression for the active `STORAGE_BACKEND` (`cas` or `filetree`).
+- `--print-exclusions` — validates `ceph_s3_tests_exclusions.txt` against supported sentinel nodeids (core S3, versioning, tagging, lifecycle, persisted HTTP headers, flexible checksums, completed-object `?partNumber=N`, `GetObjectAttributes`, and `ListBuckets` pagination) and prints the generated `pytest -k` expression for the active `STORAGE_BACKEND` (`cas` or `filetree`).
 - `CEPH_S3TESTS_DIR=/path/to/s3-tests` — reuse an existing local clone instead of fetching from GitHub.
 - `SNOWY_BIN=/path/to/snowy` — override the `snowy` binary path.
 

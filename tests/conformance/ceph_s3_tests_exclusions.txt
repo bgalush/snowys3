@@ -1,4 +1,4 @@
-# SnowyS3 v0.2.0 Ceph s3-tests exclusion manifest.
+# SnowyS3 v0.3.0 Ceph s3-tests exclusion manifest.
 #
 # Upstream suite: https://github.com/ceph/s3-tests (s3tests/functional)
 # Pinned commit:  5b3987116eca0b4b8fa57d6b10f3db57bab196b6
@@ -21,27 +21,27 @@
 #   (buckets, objects, ranges, preconditions, multipart, copy, delete-objects,
 #   listing v1/v2, CORS, presigned URLs, SigV4 POST, Content-MD5/SHA256,
 #   object versioning on cas, object/bucket tagging, bucket lifecycle config,
-#   persisted Cache-Control/Expires HTTP headers).
+#   persisted Cache-Control/Expires HTTP headers, flexible S3 checksums
+#   (CRC32/CRC32C/SHA1/SHA256/CRC64NVME COMPOSITE & FULL_OBJECT),
+#   completed-object GET/HEAD ?partNumber=N, GetObjectAttributes (?attributes),
+#   and ListBuckets pagination).
 # - Remove exclusion patterns as SnowyS3 implements additional S3 subresources
 #   in future releases.
 
 # -----------------------------------------------------------------------------
-# 1. MFA Delete (Object Versioning itself is SUPPORTED on cas in v0.2.0)
-# Object Versioning (PutBucketVersioning Enabled/Suspended, ?versions,
-# ?versionId=, delete markers, versioned copy/multipart/delete) is active on
-# cas (and deselected on unversioned filetree by run_ceph_s3tests.sh).
-# MFA Delete remains out of scope (501 NotImplemented):
+# 1. MFA Delete (Object Versioning itself is SUPPORTED on cas)
+# Object Versioning (PutBucketVersioning Enabled/Suspended, including
+# MFADelete=Disabled, ?versions, ?versionId=, delete markers, versioned
+# copy/multipart/delete) is active on cas (and deselected on unversioned
+# filetree by run_ceph_s3tests.sh).
+# MFA Delete (MFADelete=Enabled) remains out of scope (501 NotImplemented):
 # - mfa_delete: explicit MFA Delete tests.
-# - test_versioning_obj_create_read_remove / _head: send MFADelete='Disabled'
-#   in PutBucketVersioning XML, which SnowyS3 rejects with 501 NotImplemented.
 # - test_delete_marker_nonversioned: Ceph RGW-specific assertion expecting
 #   `x-amz-delete-marker: false` on a 404 HeadObject of an unversioned bucket
 #   (AWS S3 omits the header; test_delete_marker_versioned and
 #   test_delete_marker_suspended stay active).
 # -----------------------------------------------------------------------------
 mfa_delete
-s3tests/functional/test_s3.py::test_versioning_obj_create_read_remove
-s3tests/functional/test_s3.py::test_versioning_obj_create_read_remove_head
 s3tests/functional/test_s3.py::test_delete_marker_nonversioned
 
 # -----------------------------------------------------------------------------
@@ -86,7 +86,6 @@ iam_account
 account_
 test_multipart_upload_on_a_bucket_with_policy
 test_head_object_404_with_policy_prefix
-test_list_buckets_paginated
 s3tests/functional/test_s3.py::test_delete_tags_obj_public
 
 # -----------------------------------------------------------------------------
@@ -184,14 +183,14 @@ ownership
 intelligent_tiering
 
 # -----------------------------------------------------------------------------
-# 10. S3 Select, BitTorrent, Append, Object Attributes & Directory Buckets
+# 10. S3 Select, BitTorrent, Append & Directory Buckets
 # Not in the closed subresource allowlist (returns 501 NotImplemented).
+# (GetObjectAttributes / ?attributes is supported and active in v0.3.0.)
 # -----------------------------------------------------------------------------
 s3select
 select_object
 torrent
 append
-object_attributes
 directory_bucket
 
 # -----------------------------------------------------------------------------
@@ -223,20 +222,7 @@ reshard
 dedup
 
 # -----------------------------------------------------------------------------
-# 13. Flexible S3 Checksum Retrieval / Multipart Checksum XML & ?partNumber=N GET
-# SnowyS3 validates upfront/trailing checksums on single-part PutObject and
-# UploadPart without persisting per-object/multipart checksum metadata for
-# ChecksumMode=ENABLED GET or ListParts/CompleteMultipartUpload checksum XML,
-# and does not implement completed-object GET ?partNumber=N.
-# -----------------------------------------------------------------------------
-test_object_checksum_
-test_multipart_checksum_
-test_multipart_reupload_checksum_and_etag
-test_multipart_use_cksum_helper_
-_get_part
-
-# -----------------------------------------------------------------------------
-# 14. Documented Upstream Suite, Botocore & Go net/http Behavioral Differences
+# 13. Documented Upstream Suite, Botocore & Go net/http Behavioral Differences
 # - bad_expect_mismatch: Go net/http enforces RFC 9110 417 Expectation Failed
 #   on unsupported Expect headers.
 # - test_bucket_list_prefix_unreadable: botocore v1 decode_list_object omits
@@ -248,20 +234,27 @@ _get_part
 #   BucketAlreadyExists on duplicate CreateBucket rather than legacy us-east-1
 #   200 OK recreate (and upstream test_bucket_create_exists has an
 #   AttributeError `e.status` bug on any ClientError); nonowner test stays active.
-# - test_multipart_upload / test_multipart_upload_small: upstream sends a second
+# - test_multipart_upload / test_multipart_upload_small /
+#   test_multipart_reupload_checksum_and_etag: upstream sends a second
 #   duplicate CompleteMultipartUpload expecting idempotent 200 after deletion;
-#   all other 11 test_multipart_upload_* tests stay active.
+#   all other multipart upload & checksum tests stay active.
 # - test_multipart_resend_first_finishes_last: upstream passes duplicate
 #   PartNumber=1 twice in CompleteMultipartUpload, rejected with InvalidPartOrder.
+# - test_multipart_get_part / test_multipart_single_get_part /
+#   test_non_multipart_get_part: all valid HEAD/GET ?partNumber=1..N assertions
+#   pass, but upstream asserts Ceph RGW's 400 InvalidPart for out-of-range
+#   partNumber whereas SnowyS3 follows AWS S3 (416 InvalidRange per spec);
+#   completed-object GET ?partNumber=1..3 stays active via the 5
+#   test_multipart_use_cksum_helper_* tests.
+# - test_object_checksum_sha256 / test_object_checksum_crc64nvme /
+#   test_multipart_checksum_sha256: all positive checksum assertions pass, but
+#   upstream sends malformed 3-char 'bad' checksum headers asserting Ceph RGW's
+#   400 BadDigest whereas SnowyS3 returns 400 InvalidDigest for malformed digest
+#   syntax and 400 BadDigest for valid-syntax digest mismatches; all 5 checksum
+#   algorithms (CRC32, CRC32C, SHA1, SHA256, CRC64NVME) stay active via
+#   test_multipart_use_cksum_helper_* and test_get_*checksum_object_attributes.
 # - test_object_raw_put_authenticated_expired: negative X-Amz-Expires=-1000
 #   returns 400 AuthorizationQueryParametersError rather than 403.
-# - test_object_content_encoding_aws_chunked: persisted Cache-Control, Expires,
-#   and standard Content-Encoding (`gzip`, `deflate, gzip`) are active, while
-#   stripping `aws-chunked` from non-streaming Content-Encoding headers is not
-#   implemented.
-# - test_put_obj_with_tags: sends a bare key without `=` (`foo=bar&bar`) in
-#   `x-amz-tagging`; SnowyS3 requires `key=value` pairs (all other object and
-#   bucket tagging tests remain active).
 # -----------------------------------------------------------------------------
 bad_expect_mismatch
 test_bucket_list_prefix_unreadable
@@ -271,7 +264,12 @@ s3tests/functional/test_s3.py::test_bucket_list_return_data_versioning
 s3tests/functional/test_s3.py::test_versioning_concurrent_multi_object_delete
 s3tests/functional/test_s3.py::test_multipart_upload
 test_multipart_upload_small
+s3tests/functional/test_s3.py::test_multipart_reupload_checksum_and_etag
 test_multipart_resend_first_finishes_last
+s3tests/functional/test_s3.py::test_multipart_get_part
+s3tests/functional/test_s3.py::test_multipart_single_get_part
+s3tests/functional/test_s3.py::test_non_multipart_get_part
+s3tests/functional/test_s3.py::test_object_checksum_sha256
+s3tests/functional/test_s3.py::test_object_checksum_crc64nvme
+s3tests/functional/test_s3.py::test_multipart_checksum_sha256
 test_object_raw_put_authenticated_expired
-s3tests/functional/test_s3.py::test_object_content_encoding_aws_chunked
-s3tests/functional/test_s3.py::test_put_obj_with_tags

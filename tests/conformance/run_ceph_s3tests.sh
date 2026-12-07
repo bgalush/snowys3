@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Runs the pinned Ceph `s3-tests` (s3tests/functional) conformance suite
 # against an ephemeral `snowy serve --dev` instance configured with either the
-# `cas` or `filetree` default bucket backend, enforcing the committed v0.2.0
+# `cas` or `filetree` default bucket backend, enforcing the committed v0.3.0
 # exclusion manifest as a ratchet (any unexcluded test failure fails the run).
 # Versioning tests run on `cas` and are automatically excluded on `filetree`
 # (which intentionally rejects PutBucketVersioning with 400 InvalidBucketState).
@@ -73,13 +73,30 @@ base_sentinels = (
     "s3tests/functional/test_s3.py::test_lifecycle_delete",
     "s3tests/functional/test_s3.py::test_lifecycle_set_filter",
     "s3tests/functional/test_s3.py::test_lifecycle_set_multipart",
+    "s3tests/functional/test_s3.py::test_multipart_use_cksum_helper_crc32",
+    "s3tests/functional/test_s3.py::test_multipart_use_cksum_helper_crc32c",
+    "s3tests/functional/test_s3.py::test_multipart_use_cksum_helper_sha1",
+    "s3tests/functional/test_s3.py::test_multipart_use_cksum_helper_sha256",
+    "s3tests/functional/test_s3.py::test_multipart_use_cksum_helper_crc64nvme",
+    "s3tests/functional/test_s3.py::test_get_object_attributes",
+    "s3tests/functional/test_s3.py::test_get_multipart_object_attributes",
+    "s3tests/functional/test_s3.py::test_get_single_multipart_object_attributes",
+    "s3tests/functional/test_s3.py::test_get_checksum_object_attributes",
+    "s3tests/functional/test_s3.py::test_get_multipart_checksum_object_attributes",
+    "s3tests/functional/test_s3.py::test_get_paginated_multipart_object_attributes",
+    "s3tests/functional/test_s3.py::test_list_buckets_paginated",
+    "s3tests/functional/test_s3.py::test_object_content_encoding_aws_chunked",
+    "s3tests/functional/test_s3.py::test_put_obj_with_tags",
 )
 versioning_sentinels = (
     "s3tests/functional/test_s3.py::test_versioning_bucket_create_suspend",
+    "s3tests/functional/test_s3.py::test_versioning_obj_create_read_remove",
+    "s3tests/functional/test_s3.py::test_versioning_obj_create_read_remove_head",
     "s3tests/functional/test_s3.py::test_versioning_obj_create_versions_remove_all",
     "s3tests/functional/test_s3.py::test_versioning_multi_object_delete",
     "s3tests/functional/test_s3.py::test_delete_marker_versioned",
     "s3tests/functional/test_s3.py::test_object_copy_versioned_bucket",
+    "s3tests/functional/test_s3.py::test_get_versioned_object_attributes",
 )
 all_sentinels = base_sentinels + versioning_sentinels
 filetree_unversioned_tokens = (
