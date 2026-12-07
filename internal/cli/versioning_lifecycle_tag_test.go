@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/spf13/pflag"
@@ -635,5 +639,151 @@ func TestS3VersioningTaggingAndMvFallback(t *testing.T) {
 		if _, _, err := execS3Cmd(nil, badArgs...); err == nil {
 			t.Errorf("s3 %v unexpectedly succeeded", badArgs)
 		}
+	}
+}
+
+func TestRunS3RmAllVersionsRelistsFromStartAcrossPages(t *testing.T) {
+	type verEntry struct {
+		Key       string
+		VersionID string
+		IsMarker  bool
+	}
+
+	var (
+		mu             sync.Mutex
+		listCalls      int
+		seenKeyMarkers []string
+		seenVIDMarkers []string
+		entries        = []verEntry{
+			{Key: "big.txt", VersionID: "v3"},
+			{Key: "big.txt", VersionID: "v2", IsMarker: true},
+			{Key: "big.txt", VersionID: "v1"},
+			{Key: "big.txt.keep", VersionID: "k1"},
+		}
+		stalledDelete bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		q := r.URL.Query()
+		if r.Method == http.MethodGet && q.Has("versions") {
+			listCalls++
+			seenKeyMarkers = append(seenKeyMarkers, q.Get("key-marker"))
+			seenVIDMarkers = append(seenVIDMarkers, q.Get("version-id-marker"))
+
+			// Simulate a 2-entry page cap so big.txt spans multiple ListObjectVersions pages.
+			const pageLimit = 2
+			pageEntries := entries
+			isTruncated := false
+			nextKey := ""
+			nextVID := ""
+			if len(pageEntries) > pageLimit {
+				pageEntries = pageEntries[:pageLimit]
+				isTruncated = true
+				last := pageEntries[len(pageEntries)-1]
+				nextKey = last.Key
+				nextVID = last.VersionID
+			}
+
+			var sb strings.Builder
+			sb.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bkt</Name>`)
+			fmt.Fprintf(&sb, "<IsTruncated>%t</IsTruncated>", isTruncated)
+			if isTruncated {
+				fmt.Fprintf(&sb, "<NextKeyMarker>%s</NextKeyMarker><NextVersionIdMarker>%s</NextVersionIdMarker>", nextKey, nextVID)
+			}
+			for _, e := range pageEntries {
+				if e.IsMarker {
+					fmt.Fprintf(&sb, "<DeleteMarker><Key>%s</Key><VersionId>%s</VersionId><IsLatest>false</IsLatest><LastModified>2026-12-07T00:00:00Z</LastModified></DeleteMarker>", e.Key, e.VersionID)
+				} else {
+					fmt.Fprintf(&sb, "<Version><Key>%s</Key><VersionId>%s</VersionId><IsLatest>false</IsLatest><LastModified>2026-12-07T00:00:00Z</LastModified><ETag>\"abc\"</ETag><Size>3</Size></Version>", e.Key, e.VersionID)
+				}
+			}
+			sb.WriteString(`</ListVersionsResult>`)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(sb.String()))
+			return
+		}
+
+		if r.Method == http.MethodPost && q.Has("delete") {
+			var req struct {
+				Objects []struct {
+					Key       string `xml:"Key"`
+					VersionID string `xml:"VersionId"`
+				} `xml:"Object"`
+			}
+			if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var sb strings.Builder
+			sb.WriteString(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+			if !stalledDelete {
+				for _, obj := range req.Objects {
+					for i := 0; i < len(entries); i++ {
+						if entries[i].Key == obj.Key && entries[i].VersionID == obj.VersionID {
+							entries = append(entries[:i], entries[i+1:]...)
+							fmt.Fprintf(&sb, "<Deleted><Key>%s</Key><VersionId>%s</VersionId></Deleted>", obj.Key, obj.VersionID)
+							break
+						}
+					}
+				}
+			}
+			sb.WriteString(`</DeleteResult>`)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(sb.String()))
+			return
+		}
+
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	client, hc, err := newS3Client(context.Background(), S3ClientConfig{
+		Addr:            srv.URL,
+		AccessKeyID:     "test-ak",
+		SecretAccessKey: "test-sk",
+	})
+	if err != nil {
+		t.Fatalf("newS3Client: %v", err)
+	}
+	defer hc.CloseIdleConnections()
+
+	var out bytes.Buffer
+	if err := runS3RmAllVersions(context.Background(), client, S3URI{Bucket: "bkt", Key: "big.txt"}, false, &out); err != nil {
+		t.Fatalf("runS3RmAllVersions: %v", err)
+	}
+
+	mu.Lock()
+	gotListCalls := listCalls
+	gotRemaining := append([]verEntry(nil), entries...)
+	gotKeyMarkers := append([]string(nil), seenKeyMarkers...)
+	gotVIDMarkers := append([]string(nil), seenVIDMarkers...)
+	mu.Unlock()
+
+	if gotListCalls != 2 {
+		t.Fatalf("ListObjectVersions calls = %d, want 2", gotListCalls)
+	}
+	for i := range gotKeyMarkers {
+		if gotKeyMarkers[i] != "" || gotVIDMarkers[i] != "" {
+			t.Fatalf("call %d passed stale markers (key=%q, vid=%q), want empty markers on re-list", i, gotKeyMarkers[i], gotVIDMarkers[i])
+		}
+	}
+	if len(gotRemaining) != 1 || gotRemaining[0].Key != "big.txt.keep" {
+		t.Fatalf("remaining entries = %+v, want only big.txt.keep", gotRemaining)
+	}
+	for _, want := range []string{"(version v3)", "(version v2)", "(version v1)"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("output missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// Verify progress guard fails cleanly instead of looping forever if DeleteObjects deletes nothing.
+	mu.Lock()
+	stalledDelete = true
+	mu.Unlock()
+	if err := runS3RmAllVersions(context.Background(), client, S3URI{Bucket: "bkt", Key: "big.txt.keep"}, false, &out); err == nil || !strings.Contains(err.Error(), "progress") {
+		t.Fatalf("stalled delete err = %v, want progress-guard error", err)
 	}
 }

@@ -613,88 +613,98 @@ func runS3RmAllVersionsCmd(cmd *cobra.Command, rt *s3Runtime, rawURI string, rec
 }
 
 func runS3RmAllVersions(ctx context.Context, client *s3.Client, uri S3URI, recursive bool, out io.Writer) error {
-	input := &s3.ListObjectVersionsInput{
-		Bucket: aws.String(uri.Bucket),
-	}
+	var prefix *string
 	if uri.Key != "" {
-		input.Prefix = aws.String(uri.Key)
+		prefix = aws.String(uri.Key)
 	}
 
-	batch := make([]types.ObjectIdentifier, 0, s3DeleteBatchSize)
 	totalDeleted := 0
-	flushBatch := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		resp, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+	// Re-list from the start after deleting each page instead of passing deleted
+	// (NextKeyMarker, NextVersionIdMarker) values, which can be invalidated when
+	// a single key spans >1,000 versions across pages.
+	for {
+		page, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
 			Bucket: aws.String(uri.Bucket),
-			Delete: &types.Delete{
-				Objects: batch,
-				Quiet:   aws.Bool(false),
-			},
+			Prefix: prefix,
 		})
 		if err != nil {
 			return formatS3ErrorValue(err)
 		}
+
+		matches := collectMatchingVersionIDs(page, uri.Key, recursive)
+		// With Prefix=uri.Key, exact key matches always sort before any suffixed keys;
+		// zero matches from the start means no target versions remain.
+		if len(matches) == 0 {
+			break
+		}
+
+		deletedThisPage, err := deleteS3VersionBatches(ctx, client, uri.Bucket, matches, out)
+		totalDeleted += deletedThisPage
+		if err != nil {
+			return err
+		}
+		if deletedThisPage == 0 {
+			return fmt.Errorf("failed to make progress deleting object versions for %s", uri.String())
+		}
+		if !aws.ToBool(page.IsTruncated) {
+			break
+		}
+	}
+
+	if totalDeleted == 0 {
+		_, _ = fmt.Fprintf(out, "deleted 0 object versions for %s\n", sanitizeDisplayText(uri.String()))
+	}
+	return nil
+}
+
+func collectMatchingVersionIDs(page *s3.ListObjectVersionsOutput, targetKey string, recursive bool) []types.ObjectIdentifier {
+	matches := make([]types.ObjectIdentifier, 0, len(page.Versions)+len(page.DeleteMarkers))
+	for _, v := range page.Versions {
+		if recursive || aws.ToString(v.Key) == targetKey {
+			matches = append(matches, types.ObjectIdentifier{Key: v.Key, VersionId: v.VersionId})
+		}
+	}
+	for _, dm := range page.DeleteMarkers {
+		if recursive || aws.ToString(dm.Key) == targetKey {
+			matches = append(matches, types.ObjectIdentifier{Key: dm.Key, VersionId: dm.VersionId})
+		}
+	}
+	return matches
+}
+
+func deleteS3VersionBatches(ctx context.Context, client *s3.Client, bucket string, objects []types.ObjectIdentifier, out io.Writer) (int, error) {
+	deletedTotal := 0
+	for start := 0; start < len(objects); start += s3DeleteBatchSize {
+		end := min(start+s3DeleteBatchSize, len(objects))
+		resp, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(bucket),
+			Delete: &types.Delete{
+				Objects: objects[start:end],
+				Quiet:   aws.Bool(false),
+			},
+		})
+		if err != nil {
+			return deletedTotal, formatS3ErrorValue(err)
+		}
 		for _, del := range resp.Deleted {
-			totalDeleted++
+			deletedTotal++
 			vid := aws.ToString(del.VersionId)
 			if vid != "" {
-				_, _ = fmt.Fprintf(out, "deleted s3://%s/%s (version %s)\n", sanitizeDisplayText(uri.Bucket), sanitizeDisplayText(aws.ToString(del.Key)), sanitizeDisplayText(vid))
+				_, _ = fmt.Fprintf(out, "deleted s3://%s/%s (version %s)\n", sanitizeDisplayText(bucket), sanitizeDisplayText(aws.ToString(del.Key)), sanitizeDisplayText(vid))
 			} else {
-				_, _ = fmt.Fprintf(out, "deleted s3://%s/%s\n", sanitizeDisplayText(uri.Bucket), sanitizeDisplayText(aws.ToString(del.Key)))
+				_, _ = fmt.Fprintf(out, "deleted s3://%s/%s\n", sanitizeDisplayText(bucket), sanitizeDisplayText(aws.ToString(del.Key)))
 			}
 		}
 		if len(resp.Errors) > 0 {
 			first := resp.Errors[0]
-			return fmt.Errorf("S3 error (%s) deleting %s: %s",
+			return deletedTotal, fmt.Errorf("S3 error (%s) deleting %s: %s",
 				aws.ToString(first.Code),
 				aws.ToString(first.Key),
 				ensureSentence(collapseWhitespace(aws.ToString(first.Message))),
 			)
 		}
-		batch = batch[:0]
-		return nil
 	}
-
-	appendEntry := func(key, vid *string) error {
-		if !recursive && aws.ToString(key) != uri.Key {
-			return nil
-		}
-		batch = append(batch, types.ObjectIdentifier{
-			Key:       key,
-			VersionId: vid,
-		})
-		if len(batch) >= s3DeleteBatchSize {
-			return flushBatch()
-		}
-		return nil
-	}
-
-	paginator := s3.NewListObjectVersionsPaginator(client, input)
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return formatS3ErrorValue(err)
-		}
-		for _, v := range page.Versions {
-			if err := appendEntry(v.Key, v.VersionId); err != nil {
-				return err
-			}
-		}
-		for _, dm := range page.DeleteMarkers {
-			if err := appendEntry(dm.Key, dm.VersionId); err != nil {
-				return err
-			}
-		}
-	}
-	if err := flushBatch(); err != nil {
-		return err
-	}
-	if totalDeleted == 0 {
-		_, _ = fmt.Fprintf(out, "deleted 0 object versions for %s\n", sanitizeDisplayText(uri.String()))
-	}
-	return nil
+	return deletedTotal, nil
 }
 
 func runS3RmRecursive(ctx context.Context, client *s3.Client, uri S3URI, out io.Writer) error {

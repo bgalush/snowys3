@@ -76,16 +76,15 @@ def _delete_all_objects_v2(client: Any, bucket: str) -> None:
 
 
 def _delete_all_object_versions(client: Any, bucket: str) -> None:
-    key_marker: str | None = None
-    version_id_marker: str | None = None
+    prev_sig: tuple[tuple[str, str], ...] | None = None
     while True:
-        kwargs: dict[str, Any] = {"Bucket": bucket, "MaxKeys": _DELETE_BATCH_SIZE}
-        if key_marker:
-            kwargs["KeyMarker"] = key_marker
-        if version_id_marker:
-            kwargs["VersionIdMarker"] = version_id_marker
+        # Always re-list from the start after deleting a page instead of passing
+        # NextKeyMarker/NextVersionIdMarker for already-deleted entries, which
+        # can skip remaining versions when a single key spans >1,000 versions.
         try:
-            listing = client.list_object_versions(**kwargs)
+            listing = client.list_object_versions(
+                Bucket=bucket, MaxKeys=_DELETE_BATCH_SIZE
+            )
         except ClientError as exc:
             code = _error_code(exc)
             if code == "NoSuchBucket":
@@ -105,14 +104,19 @@ def _delete_all_object_versions(client: Any, bucket: str) -> None:
                 item["VersionId"] = version_id
             objects.append(item)
 
-        if objects:
-            _delete_batch(client, bucket, objects)
+        if not objects:
+            return
+
+        page_sig = tuple((o["Key"], o.get("VersionId", "")) for o in objects)
+        if page_sig == prev_sig:
+            raise RuntimeError(
+                f"snowy_nuke_bucket({bucket}) made no progress deleting object versions"
+            )
+        prev_sig = page_sig
+
+        _delete_batch(client, bucket, objects)
 
         if not listing.get("IsTruncated"):
-            return
-        key_marker = listing.get("NextKeyMarker")
-        version_id_marker = listing.get("NextVersionIdMarker")
-        if not key_marker and not version_id_marker:
             return
 
 
