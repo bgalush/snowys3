@@ -19,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/spf13/cobra"
 )
 
@@ -41,21 +42,30 @@ func (c *httpClientCloser) Close() {
 }
 
 type s3TransferOptions struct {
-	recursive      bool
-	move           bool
-	versionID      string
-	tags           []string
-	hasTags        bool
-	checksumAlg    string
-	hasChecksumAlg bool
+	recursive          bool
+	move               bool
+	versionID          string
+	tags               []string
+	hasTags            bool
+	checksumAlg        string
+	hasChecksumAlg     bool
+	lockMode           string
+	hasLockMode        bool
+	lockRetainUntil    string
+	hasLockRetainUntil bool
+	lockLegalHold      string
+	hasLockLegalHold   bool
 }
 
 func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 	var (
-		recursive   bool
-		versionID   string
-		tags        []string
-		checksumAlg string
+		recursive       bool
+		versionID       string
+		tags            []string
+		checksumAlg     string
+		lockMode        string
+		lockRetainUntil string
+		lockLegalHold   string
 	)
 
 	cmd := &cobra.Command{
@@ -65,12 +75,18 @@ func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 		ValidArgsFunction: rt.completeS3OrLocal(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runS3Transfer(cmd, rt, args[0], args[1], s3TransferOptions{
-				recursive:      recursive,
-				versionID:      strings.TrimSpace(versionID),
-				tags:           tags,
-				hasTags:        cmd.Flags().Changed("tags"),
-				checksumAlg:    checksumAlg,
-				hasChecksumAlg: cmd.Flags().Changed("checksum-algorithm"),
+				recursive:          recursive,
+				versionID:          strings.TrimSpace(versionID),
+				tags:               tags,
+				hasTags:            cmd.Flags().Changed("tags"),
+				checksumAlg:        checksumAlg,
+				hasChecksumAlg:     cmd.Flags().Changed("checksum-algorithm"),
+				lockMode:           lockMode,
+				hasLockMode:        cmd.Flags().Changed("lock-mode"),
+				lockRetainUntil:    lockRetainUntil,
+				hasLockRetainUntil: cmd.Flags().Changed("lock-retain-until"),
+				lockLegalHold:      lockLegalHold,
+				hasLockLegalHold:   cmd.Flags().Changed("lock-legal-hold"),
 			})
 		},
 	}
@@ -78,9 +94,14 @@ func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Download or copy a specific S3 object version ID")
 	cmd.Flags().StringSliceVar(&tags, "tags", nil, "Attach S3 object tags on upload or copy (k1=v1[,k2=v2], repeatable)")
 	cmd.Flags().StringVar(&checksumAlg, "checksum-algorithm", "", "Compute and persist an S3 checksum on upload or copy (CRC32, CRC32C, SHA1, SHA256, CRC64NVME)")
+	cmd.Flags().StringVar(&lockMode, "lock-mode", "", "Object Lock retention mode on upload or copy: GOVERNANCE or COMPLIANCE")
+	cmd.Flags().StringVar(&lockRetainUntil, "lock-retain-until", "", "Object Lock retention expiration timestamp in RFC3339 format (UTC)")
+	cmd.Flags().StringVar(&lockLegalHold, "lock-legal-hold", "", "Object Lock legal hold status on upload or copy: ON or OFF")
 	_ = cmd.RegisterFlagCompletionFunc("checksum-algorithm", func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
 		return []string{"CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"}, cobra.ShellCompDirectiveNoFileComp
 	})
+	_ = cmd.RegisterFlagCompletionFunc("lock-mode", completeObjectLockModes)
+	_ = cmd.RegisterFlagCompletionFunc("lock-legal-hold", completeLegalHoldStatuses)
 	return cmd
 }
 
@@ -104,18 +125,98 @@ func newS3MvCmd(rt *s3Runtime) *cobra.Command {
 }
 
 type s3TransferContext struct {
-	ctx               context.Context
-	cfg               S3ClientConfig
-	client            *s3.Client
-	httpCli           *http.Client
-	in                io.Reader
-	out               io.Writer
-	deleteSrc         bool
-	versionID         string
-	tagging           string
-	hasTags           bool
-	checksumAlgorithm types.ChecksumAlgorithm
-	renameUnsupported bool
+	ctx                context.Context
+	cfg                S3ClientConfig
+	client             *s3.Client
+	httpCli            *http.Client
+	in                 io.Reader
+	out                io.Writer
+	deleteSrc          bool
+	versionID          string
+	tagging            string
+	hasTags            bool
+	checksumAlgorithm  types.ChecksumAlgorithm
+	lockMode           types.ObjectLockMode
+	lockRetainUntil    *time.Time
+	lockLegalHold      types.ObjectLockLegalHoldStatus
+	requirePutChecksum bool
+	renameUnsupported  bool
+}
+
+type parsedTransferLock struct {
+	mode        types.ObjectLockMode
+	retainUntil *time.Time
+	legalHold   types.ObjectLockLegalHoldStatus
+}
+
+func validateS3TransferLockOptions(opts s3TransferOptions, dstIsS3 bool) (parsedTransferLock, error) {
+	if !opts.hasLockMode && !opts.hasLockRetainUntil && !opts.hasLockLegalHold {
+		return parsedTransferLock{}, nil
+	}
+	if !dstIsS3 {
+		return parsedTransferLock{}, errors.New("--lock-* flags require an s3:// destination URI")
+	}
+	if opts.hasLockMode != opts.hasLockRetainUntil {
+		return parsedTransferLock{}, errors.New("--lock-mode and --lock-retain-until must be specified together")
+	}
+	var out parsedTransferLock
+	if opts.hasLockMode {
+		mode, err := parseObjectLockMode("--lock-mode", opts.lockMode)
+		if err != nil {
+			return parsedTransferLock{}, err
+		}
+		retainUntil, err := parseObjectLockRetainUntil("--lock-retain-until", opts.lockRetainUntil)
+		if err != nil {
+			return parsedTransferLock{}, err
+		}
+		out.mode = mode
+		out.retainUntil = &retainUntil
+	}
+	if opts.hasLockLegalHold {
+		lh, err := parseObjectLockLegalHoldStatus("--lock-legal-hold", opts.lockLegalHold)
+		if err != nil {
+			return parsedTransferLock{}, err
+		}
+		out.legalHold = lh
+	}
+	return out, nil
+}
+
+func (tc *s3TransferContext) hasObjectLock() bool {
+	return tc.lockMode != "" || tc.lockRetainUntil != nil || tc.lockLegalHold != ""
+}
+
+func (tc *s3TransferContext) applyPutObjectOptions(input *s3.PutObjectInput) {
+	if tc.hasTags {
+		input.Tagging = aws.String(tc.tagging)
+	}
+	if tc.lockMode != "" {
+		input.ObjectLockMode = tc.lockMode
+	}
+	if tc.lockRetainUntil != nil {
+		input.ObjectLockRetainUntilDate = aws.Time(*tc.lockRetainUntil)
+	}
+	if tc.lockLegalHold != "" {
+		input.ObjectLockLegalHoldStatus = tc.lockLegalHold
+	}
+	switch {
+	case tc.checksumAlgorithm != "":
+		input.ChecksumAlgorithm = tc.checksumAlgorithm
+	case tc.hasObjectLock() || tc.requirePutChecksum:
+		input.ChecksumAlgorithm = types.ChecksumAlgorithmCrc32
+	}
+}
+
+func isMissingObjectLockChecksumError(err error) bool {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	if apiErr.ErrorCode() != "InvalidRequest" {
+		return false
+	}
+	msg := apiErr.ErrorMessage()
+	return strings.Contains(msg, "Content-MD5") || strings.Contains(msg, "x-amz-checksum-")
 }
 
 func parseS3ChecksumAlgorithm(raw string) (types.ChecksumAlgorithm, error) {
@@ -180,6 +281,11 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 		checksumAlg = parsedAlg
 	}
 
+	lockOpts, err := validateS3TransferLockOptions(opts, dstIsS3)
+	if err != nil {
+		return err
+	}
+
 	cfg, client, hc, err := rt.connectWithHTTP(cmd)
 	if err != nil {
 		return err
@@ -198,6 +304,9 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 		tagging:           taggingHeader,
 		hasTags:           opts.hasTags,
 		checksumAlgorithm: checksumAlg,
+		lockMode:          lockOpts.mode,
+		lockRetainUntil:   lockOpts.retainUntil,
+		lockLegalHold:     lockOpts.legalHold,
 	}
 
 	switch {
@@ -328,13 +437,18 @@ func (tc *s3TransferContext) uploadOpenedFile(f *os.File, displayPath string, ds
 		Body:          f,
 		ContentLength: aws.Int64(size),
 	}
-	if tc.hasTags {
-		input.Tagging = aws.String(tc.tagging)
-	}
-	if tc.checksumAlgorithm != "" {
-		input.ChecksumAlgorithm = tc.checksumAlgorithm
-	}
+	tc.applyPutObjectOptions(input)
 	if _, err := tc.client.PutObject(tc.ctx, input); err != nil {
+		if input.ChecksumAlgorithm == "" && isMissingObjectLockChecksumError(err) {
+			if _, seekErr := f.Seek(0, io.SeekStart); seekErr == nil {
+				tc.requirePutChecksum = true
+				input.ChecksumAlgorithm = types.ChecksumAlgorithmCrc32
+				if _, retryErr := tc.client.PutObject(tc.ctx, input); retryErr != nil {
+					return formatS3ErrorValue(retryErr)
+				}
+				return nil
+			}
+		}
 		return formatS3ErrorValue(err)
 	}
 	return nil
@@ -377,13 +491,17 @@ func (tc *s3TransferContext) putBytes(dst S3URI, data []byte) error {
 		Body:          bytes.NewReader(data),
 		ContentLength: aws.Int64(int64(len(data))),
 	}
-	if tc.hasTags {
-		input.Tagging = aws.String(tc.tagging)
-	}
-	if tc.checksumAlgorithm != "" {
-		input.ChecksumAlgorithm = tc.checksumAlgorithm
-	}
+	tc.applyPutObjectOptions(input)
 	if _, err := tc.client.PutObject(tc.ctx, input); err != nil {
+		if input.ChecksumAlgorithm == "" && isMissingObjectLockChecksumError(err) {
+			tc.requirePutChecksum = true
+			input.Body = bytes.NewReader(data)
+			input.ChecksumAlgorithm = types.ChecksumAlgorithmCrc32
+			if _, retryErr := tc.client.PutObject(tc.ctx, input); retryErr != nil {
+				return formatS3ErrorValue(retryErr)
+			}
+			return nil
+		}
 		return formatS3ErrorValue(err)
 	}
 	return nil
@@ -396,6 +514,15 @@ func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk
 	}
 	if tc.hasTags {
 		createInput.Tagging = aws.String(tc.tagging)
+	}
+	if tc.lockMode != "" {
+		createInput.ObjectLockMode = tc.lockMode
+	}
+	if tc.lockRetainUntil != nil {
+		createInput.ObjectLockRetainUntilDate = aws.Time(*tc.lockRetainUntil)
+	}
+	if tc.lockLegalHold != "" {
+		createInput.ObjectLockLegalHoldStatus = tc.lockLegalHold
 	}
 	if tc.checksumAlgorithm != "" {
 		createInput.ChecksumAlgorithm = tc.checksumAlgorithm
@@ -827,6 +954,15 @@ func (tc *s3TransferContext) copyS3Object(src, dst S3URI) error {
 	}
 	if tc.checksumAlgorithm != "" {
 		input.ChecksumAlgorithm = tc.checksumAlgorithm
+	}
+	if tc.lockMode != "" {
+		input.ObjectLockMode = tc.lockMode
+	}
+	if tc.lockRetainUntil != nil {
+		input.ObjectLockRetainUntilDate = aws.Time(*tc.lockRetainUntil)
+	}
+	if tc.lockLegalHold != "" {
+		input.ObjectLockLegalHoldStatus = tc.lockLegalHold
 	}
 	if _, err := tc.client.CopyObject(tc.ctx, input); err != nil {
 		return formatS3ErrorValue(err)

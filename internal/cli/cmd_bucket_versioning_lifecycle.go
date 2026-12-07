@@ -40,6 +40,7 @@ type apiLifecycleRunResult struct {
 	ExpiredObjects            int64  `json:"expired_objects" yaml:"expired_objects"`
 	ExpiredDeleteMarkers      int64  `json:"expired_delete_markers" yaml:"expired_delete_markers"`
 	ExpiredNoncurrentVersions int64  `json:"expired_noncurrent_versions" yaml:"expired_noncurrent_versions"`
+	SkippedLockedVersions     int64  `json:"skipped_locked_versions" yaml:"skipped_locked_versions"`
 	AbortedMultiparts         int64  `json:"aborted_multiparts" yaml:"aborted_multiparts"`
 	BytesReclaimed            int64  `json:"bytes_reclaimed" yaml:"bytes_reclaimed"`
 }
@@ -390,6 +391,7 @@ func newBucketLifecycleRunCmd() *cobra.Command {
 				{"EXPIRED_OBJECTS", strconv.FormatInt(res.ExpiredObjects, 10)},
 				{"EXPIRED_DELETE_MARKERS", strconv.FormatInt(res.ExpiredDeleteMarkers, 10)},
 				{"EXPIRED_NONCURRENT_VERSIONS", strconv.FormatInt(res.ExpiredNoncurrentVersions, 10)},
+				{"SKIPPED_LOCKED_VERSIONS", strconv.FormatInt(res.SkippedLockedVersions, 10)},
 				{"ABORTED_MULTIPARTS", strconv.FormatInt(res.AbortedMultiparts, 10)},
 				{"BYTES_RECLAIMED", FormatIECBytes(res.BytesReclaimed)},
 			})

@@ -751,7 +751,7 @@ func TestRunS3RmAllVersionsRelistsFromStartAcrossPages(t *testing.T) {
 	defer hc.CloseIdleConnections()
 
 	var out bytes.Buffer
-	if err := runS3RmAllVersions(context.Background(), client, S3URI{Bucket: "bkt", Key: "big.txt"}, false, &out); err != nil {
+	if err := runS3RmAllVersions(context.Background(), client, S3URI{Bucket: "bkt", Key: "big.txt"}, false, false, &out); err != nil {
 		t.Fatalf("runS3RmAllVersions: %v", err)
 	}
 
@@ -783,7 +783,7 @@ func TestRunS3RmAllVersionsRelistsFromStartAcrossPages(t *testing.T) {
 	mu.Lock()
 	stalledDelete = true
 	mu.Unlock()
-	if err := runS3RmAllVersions(context.Background(), client, S3URI{Bucket: "bkt", Key: "big.txt.keep"}, false, &out); err == nil || !strings.Contains(err.Error(), "progress") {
+	if err := runS3RmAllVersions(context.Background(), client, S3URI{Bucket: "bkt", Key: "big.txt.keep"}, false, false, &out); err == nil || !strings.Contains(err.Error(), "progress") {
 		t.Fatalf("stalled delete err = %v, want progress-guard error", err)
 	}
 }
