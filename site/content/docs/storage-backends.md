@@ -7,11 +7,11 @@ SnowyS3 lets you mix three storage backends on the same server, chosen per bucke
 
 ## Backend Comparison
 
-| Backend | Persistence | On-Disk Layout | Deduplication | Zero-Copy Multipart & Copy | External Disk Access (`scan` / `--watch`) | Best For |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`cas`** *(default)* | Persistent | `cas/blobs/{aa}/{sha256}` (`0444`) | Cross-bucket SHA-256 | Yes (Part-Manifest) | No (managed exclusively by SnowyS3) | General object storage, backups, AI/ML weights, high-concurrency `Range` GETs |
-| **`filetree`** | Persistent | `buckets/{bucket}/{key}` | None (plain files) | No (streamed) | Yes (`snowy bucket scan`, `--watch`) | Homelab/NAS shares, Samba/NFS/rsync coexistence, direct browsing |
-| **`memory`** | Ephemeral RAM | In-process RAM blobs | Cross-bucket SHA-256 | Yes (Part-Manifest) | No | CI/testing, `--dev` mode, ephemeral scratch caches |
+| Backend | Persistence | On-Disk Layout | Deduplication | Object Versioning | Tagging & Lifecycle | Zero-Copy Multipart & Copy | External Disk Access (`scan` / `--watch`) | Best For |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`cas`** *(default)* | Persistent | `cas/blobs/{aa}/{sha256}` (`0444`) | Cross-bucket SHA-256 | Yes (`Enabled` / `Suspended`) | Yes | Yes (Part-Manifest) | No (managed exclusively by SnowyS3) | General object storage, versioned backups, AI/ML weights, high-concurrency `Range` GETs |
+| **`filetree`** | Persistent | `buckets/{bucket}/{key}` | None (plain files) | No (`400 InvalidBucketState`) | Yes (SQLite metadata, zero sidecars) | No (streamed) | Yes (`snowy bucket scan`, `--watch`) | Homelab/NAS shares, Samba/NFS/rsync coexistence, direct browsing |
+| **`memory`** | Ephemeral RAM | In-process RAM blobs | Cross-bucket SHA-256 | Yes (`Enabled` / `Suspended`) | Yes | Yes (Part-Manifest) | No | CI/testing, `--dev` mode, ephemeral scratch caches |
 
 ---
 
@@ -125,9 +125,20 @@ snowy serve \
 
 ---
 
+## Object Versioning, Tagging & Lifecycle Matrix
+
+- **Object Versioning (`cas` and `memory` only):** Buckets start `Unversioned` and may transition `Unversioned` → `Enabled` ↔ `Suspended` via `PutBucketVersioning` (or `snowy bucket versioning enable|suspend`). While `Enabled`, uploads generate unique, URL-safe opaque `version_id` tokens; while `Suspended`, uploads write literal `"null"` (overwriting any existing `"null"` version while keeping older noncurrent versions intact).
+- **Why `filetree` Rejects Versioning:** Calling `PutBucketVersioning` on a `filetree` bucket intentionally returns S3 XML `400 InvalidBucketState` (`filetree buckets do not support object versioning`). Keeping `filetree` strictly unversioned preserves its pure POSIX `buckets/{bucket}/{key}` directory tree with zero hidden `.snowy-versions/` sidecars or conflicts with `--watch` and `snowy bucket scan`.
+- **Tagging, HTTP Headers & Lifecycle Across All Backends:** Object Tagging (up to 10 tags), Bucket Tagging (up to 50 tags), persisted HTTP response headers (`Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`), and Bucket Lifecycle rules work uniformly across `cas`, `filetree`, and `memory`. On `filetree` buckets, tags and headers live exclusively in SQLite with zero sidecar files on disk (and are preserved across in-place `bucket scan` / `--watch` updates).
+- **`RenameObject` Under Versioning:** Atomic `PUT /{bucket}/{dst}?renameObject` is rejected with `400 InvalidBucketState` on `Enabled` and `Suspended` buckets because renaming a key with multi-version history and delete markers breaks single-key atomic rename semantics. `snowy s3 mv` automatically falls back to `CopyObject` + `DeleteObject` when moving objects in a versioned bucket.
+
+---
+
 ## Quotas, Reservations & Durability
 
-- **Per-Bucket Quotas:** Optional `max_bytes` (logical bytes including active staged multipart parts, unaffected by cross-bucket CAS dedup) and `max_objects` (committed objects only). In-flight reservations are acquired before streaming so concurrent uploads cannot race past `max_bytes`; streaming uploads without an upfront length abort mid-stream with `403 QuotaExceeded` if they exceed remaining allowance. Overwrites and `RenameObject` succeed even at the `max_objects` ceiling.
+- **Per-Bucket Quotas:** Optional `max_bytes` (logical bytes across current versions, noncurrent versions, and active staged multipart parts, unaffected by cross-bucket CAS dedup) and `max_objects` (committed object versions and delete markers). In-flight reservations are acquired before streaming so concurrent uploads cannot race past `max_bytes`; streaming uploads without an upfront length abort mid-stream with `403 QuotaExceeded` if they exceed remaining allowance.
+  - **Version-Aware Accounting:** Noncurrent object versions count toward both `logical_bytes` and `object_count` (closing the quota-bypass loophole of repeatedly overwriting one key). Delete markers count as `0` bytes toward `logical_bytes` and **`1`** toward `object_count` (preventing unbounded delete-marker spam under `max_objects`). Overwrites and `RenameObject` succeed at the `max_objects` ceiling on unversioned buckets; creating a new version or delete marker on a versioned bucket increments `object_count`.
+  - **Non-Empty Bucket Deletion:** Standard S3 `DeleteBucket` and non-force Control-Plane `DELETE` reject buckets that still contain any current version, noncurrent version, delete marker, or active multipart upload (`409 BucketNotEmpty` / `409 Conflict`). Control-Plane `DELETE /snowy/api/v1/buckets/{bucket}?force=true` (`snowy bucket delete <bucket> --force`) atomically aborts active multipart uploads and purges all versions, delete markers, and tags.
 - **Global Safety Floors:** `--memory-max-bytes` caps RAM buckets, `--disk-max-bytes` optionally caps persistent storage, and `--disk-min-free-bytes` (default `1GiB`) checks both `DBDir` and the target storage/backup volume so writes return `507 InsufficientStorage` before `ENOSPC` can starve SQLite WAL operations.
-- **Multipart Upload Bounds & TTL:** Multipart uploads validate part numbers `1..10000`, reject non-final parts smaller than `5 MiB` at `CompleteMultipartUpload` (`400 EntityTooSmall`), and are automatically reaped after `--multipart-ttl` (default `168h`).
+- **Multipart Upload Bounds & TTL:** Multipart uploads validate part numbers `1..10000`, reject non-final parts smaller than `5 MiB` at `CompleteMultipartUpload` (`400 EntityTooSmall`), and are automatically reaped after `--multipart-ttl` (default `168h`) or earlier via a bucket's `AbortIncompleteMultipartUpload` lifecycle rule.
 - **Write Durability:** Outside `--dev` mode, every persistent file write `fsync`s both the file and its parent directory before committing metadata in SQLite.
