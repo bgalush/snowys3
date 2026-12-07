@@ -45,16 +45,20 @@ var s3ProfileLoader = loadProfileForS3
 var s3YAMLMarshaler = yaml.Marshal
 
 type s3FlagValues struct {
-	addr     string
-	profile  string
-	caCert   string
-	insecure bool
-	output   string
+	addr      string
+	profile   string
+	accessKey string
+	secretKey string
+	caCert    string
+	insecure  bool
+	output    string
 }
 
 func (f *s3FlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.addr, "addr", "", "SnowyS3 server URL (SNOWY_ADDR)")
 	fs.StringVar(&f.profile, "profile", "", "Profile name to use (SNOWY_PROFILE)")
+	fs.StringVar(&f.accessKey, "access-key", "", "S3 access key ID (SNOWY_ACCESS_KEY_ID)")
+	fs.StringVar(&f.secretKey, "secret-key", "", "S3 secret access key (SNOWY_SECRET_ACCESS_KEY)")
 	fs.StringVar(&f.caCert, "ca-cert", "", "Path to custom CA certificate PEM file (SNOWY_CA_CERT)")
 	fs.BoolVar(&f.insecure, "insecure", false, "Skip TLS certificate verification (SNOWY_INSECURE)")
 	fs.StringVarP(&f.output, "output", "o", "", "Output format: table, json, or yaml (SNOWY_OUTPUT)")
@@ -143,6 +147,12 @@ func overlayS3Flags(cfg *S3ClientConfig, fs *pflag.FlagSet, flags *s3FlagValues)
 	}
 	if fs.Changed("addr") {
 		cfg.Addr = strings.TrimSpace(flags.addr)
+	}
+	if fs.Changed("access-key") {
+		cfg.AccessKeyID = strings.TrimSpace(flags.accessKey)
+	}
+	if fs.Changed("secret-key") {
+		cfg.SecretAccessKey = strings.TrimSpace(flags.secretKey)
 	}
 	if fs.Changed("ca-cert") {
 		cfg.CACert = strings.TrimSpace(flags.caCert)
@@ -301,8 +311,41 @@ type s3XMLErrorBody struct {
 	Message string `xml:"Message"`
 }
 
+// s3RawHTTPError carries structured status/code metadata for direct SigV4 HTTP calls
+// (e.g. RenameObject and raw PutBucketLifecycleConfiguration) while formatting as a single sentence.
+type s3RawHTTPError struct {
+	StatusCode int
+	Code       string
+	Message    string
+}
+
+func (e *s3RawHTTPError) Error() string {
+	return e.Message
+}
+
 func formatRawS3HTTPError(status int, body []byte) error {
-	return errors.New(formatRawS3HTTPErrorMessage(status, body))
+	var code string
+	var xmlErr s3XMLErrorBody
+	if len(body) > 0 && xml.Unmarshal(body, &xmlErr) == nil {
+		code = collapseWhitespace(xmlErr.Code)
+	}
+	return &s3RawHTTPError{
+		StatusCode: status,
+		Code:       code,
+		Message:    formatRawS3HTTPErrorMessage(status, body),
+	}
+}
+
+func isInvalidBucketStateError(err error) bool {
+	var rawErr *s3RawHTTPError
+	if errors.As(err, &rawErr) {
+		return rawErr.StatusCode == http.StatusBadRequest && rawErr.Code == "InvalidBucketState"
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.ErrorCode() == "InvalidBucketState"
+	}
+	return false
 }
 
 func formatRawS3HTTPErrorMessage(status int, body []byte) string {

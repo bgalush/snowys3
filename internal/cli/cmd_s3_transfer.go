@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/spf13/cobra"
@@ -41,8 +40,20 @@ func (c *httpClientCloser) Close() {
 	}
 }
 
+type s3TransferOptions struct {
+	recursive bool
+	move      bool
+	versionID string
+	tags      []string
+	hasTags   bool
+}
+
 func newS3CpCmd(rt *s3Runtime) *cobra.Command {
-	var recursive bool
+	var (
+		recursive bool
+		versionID string
+		tags      []string
+	)
 
 	cmd := &cobra.Command{
 		Use:               "cp <src> <dst>",
@@ -50,10 +61,17 @@ func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 		Args:              cobra.ExactArgs(2),
 		ValidArgsFunction: rt.completeS3OrLocal(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runS3Transfer(cmd, rt, args[0], args[1], recursive, false)
+			return runS3Transfer(cmd, rt, args[0], args[1], s3TransferOptions{
+				recursive: recursive,
+				versionID: strings.TrimSpace(versionID),
+				tags:      tags,
+				hasTags:   cmd.Flags().Changed("tags"),
+			})
 		},
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "Recursively copy directories or S3 prefixes")
+	cmd.Flags().StringVar(&versionID, "version-id", "", "Download or copy a specific S3 object version ID")
+	cmd.Flags().StringSliceVar(&tags, "tags", nil, "Attach S3 object tags on upload or copy (k1=v1[,k2=v2], repeatable)")
 	return cmd
 }
 
@@ -62,11 +80,14 @@ func newS3MvCmd(rt *s3Runtime) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:               "mv <src> <dst>",
-		Short:             "Move files between local filesystem and S3 or between S3 URIs (uses atomic RenameObject within a bucket)",
+		Short:             "Move files between local filesystem and S3 or between S3 URIs (uses atomic RenameObject within a bucket, falling back to Copy+Delete on versioned buckets)",
 		Args:              cobra.ExactArgs(2),
 		ValidArgsFunction: rt.completeS3OrLocal(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runS3Transfer(cmd, rt, args[0], args[1], recursive, true)
+			return runS3Transfer(cmd, rt, args[0], args[1], s3TransferOptions{
+				recursive: recursive,
+				move:      true,
+			})
 		},
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "Recursively move directories or S3 prefixes")
@@ -74,26 +95,50 @@ func newS3MvCmd(rt *s3Runtime) *cobra.Command {
 }
 
 type s3TransferContext struct {
-	ctx       context.Context
-	cfg       S3ClientConfig
-	client    *s3.Client
-	httpCli   *http.Client
-	in        io.Reader
-	out       io.Writer
-	deleteSrc bool
+	ctx               context.Context
+	cfg               S3ClientConfig
+	client            *s3.Client
+	httpCli           *http.Client
+	in                io.Reader
+	out               io.Writer
+	deleteSrc         bool
+	versionID         string
+	tagging           string
+	hasTags           bool
+	renameUnsupported bool
 }
 
-func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, recursive, move bool) error {
+func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3TransferOptions) error {
 	srcIsS3 := IsS3URI(src)
 	dstIsS3 := IsS3URI(dst)
 	if !srcIsS3 && !dstIsS3 {
 		return errors.New("at least one of source or destination must be an s3:// URI")
 	}
-	if move && (src == "-" || dst == "-") {
+	if opts.move && (src == "-" || dst == "-") {
 		return errors.New("mv does not support stdin or stdout ('-')")
 	}
-	if recursive && (src == "-" || dst == "-") {
+	if opts.recursive && (src == "-" || dst == "-") {
 		return errors.New("--recursive cannot be used with stdin or stdout ('-')")
+	}
+	if opts.versionID != "" {
+		if opts.recursive {
+			return errors.New("--version-id cannot be combined with --recursive")
+		}
+		if !srcIsS3 {
+			return errors.New("--version-id requires an s3:// source URI")
+		}
+	}
+
+	var taggingHeader string
+	if opts.hasTags {
+		if !dstIsS3 {
+			return errors.New("--tags requires an s3:// destination URI")
+		}
+		parsedTags, err := parseTagPairs(opts.tags)
+		if err != nil {
+			return err
+		}
+		taggingHeader = encodeTaggingHeader(parsedTags)
 	}
 
 	cfg, client, hc, err := rt.connectWithHTTP(cmd)
@@ -109,16 +154,19 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, recursive
 		httpCli:   hc.client,
 		in:        cmd.InOrStdin(),
 		out:       cmd.OutOrStdout(),
-		deleteSrc: move,
+		deleteSrc: opts.move,
+		versionID: opts.versionID,
+		tagging:   taggingHeader,
+		hasTags:   opts.hasTags,
 	}
 
 	switch {
 	case srcIsS3 && dstIsS3:
-		return tc.transferS3ToS3(src, dst, recursive)
+		return tc.transferS3ToS3(src, dst, opts.recursive)
 	case !srcIsS3 && dstIsS3:
-		return tc.transferLocalToS3(src, dst, recursive)
+		return tc.transferLocalToS3(src, dst, opts.recursive)
 	default:
-		return tc.transferS3ToLocal(src, dst, recursive)
+		return tc.transferS3ToLocal(src, dst, opts.recursive)
 	}
 }
 
@@ -234,13 +282,16 @@ func (tc *s3TransferContext) uploadOpenedFile(f *os.File, displayPath string, ds
 	}
 	size := info.Size()
 
-	_, err = tc.client.PutObject(tc.ctx, &s3.PutObjectInput{
+	input := &s3.PutObjectInput{
 		Bucket:        aws.String(dst.Bucket),
 		Key:           aws.String(dst.Key),
 		Body:          f,
 		ContentLength: aws.Int64(size),
-	})
-	if err != nil {
+	}
+	if tc.hasTags {
+		input.Tagging = aws.String(tc.tagging)
+	}
+	if _, err := tc.client.PutObject(tc.ctx, input); err != nil {
 		return formatS3ErrorValue(err)
 	}
 	return nil
@@ -277,23 +328,30 @@ func (tc *s3TransferContext) uploadStdinStream(dst S3URI) error {
 }
 
 func (tc *s3TransferContext) putBytes(dst S3URI, data []byte) error {
-	_, err := tc.client.PutObject(tc.ctx, &s3.PutObjectInput{
+	input := &s3.PutObjectInput{
 		Bucket:        aws.String(dst.Bucket),
 		Key:           aws.String(dst.Key),
 		Body:          bytes.NewReader(data),
 		ContentLength: aws.Int64(int64(len(data))),
-	})
-	if err != nil {
+	}
+	if tc.hasTags {
+		input.Tagging = aws.String(tc.tagging)
+	}
+	if _, err := tc.client.PutObject(tc.ctx, input); err != nil {
 		return formatS3ErrorValue(err)
 	}
 	return nil
 }
 
 func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk, pending []byte) error {
-	createResp, err := tc.client.CreateMultipartUpload(tc.ctx, &s3.CreateMultipartUploadInput{
+	createInput := &s3.CreateMultipartUploadInput{
 		Bucket: aws.String(dst.Bucket),
 		Key:    aws.String(dst.Key),
-	})
+	}
+	if tc.hasTags {
+		createInput.Tagging = aws.String(tc.tagging)
+	}
+	createResp, err := tc.client.CreateMultipartUpload(tc.ctx, createInput)
 	if err != nil {
 		return formatS3ErrorValue(err)
 	}
@@ -534,10 +592,14 @@ func createRootTempFile(root *os.Root, parentRel string) (*os.File, string, erro
 }
 
 func (tc *s3TransferContext) downloadToWriter(src S3URI, w io.Writer) error {
-	resp, err := tc.client.GetObject(tc.ctx, &s3.GetObjectInput{
+	input := &s3.GetObjectInput{
 		Bucket: aws.String(src.Bucket),
 		Key:    aws.String(src.Key),
-	})
+	}
+	if tc.versionID != "" {
+		input.VersionId = aws.String(tc.versionID)
+	}
+	resp, err := tc.client.GetObject(tc.ctx, input)
 	if err != nil {
 		return formatS3ErrorValue(err)
 	}
@@ -555,10 +617,14 @@ func (tc *s3TransferContext) downloadToLocalFile(src S3URI, dstPath string) erro
 		return fmt.Errorf("create parent directory %s: %w", parent, err)
 	}
 
-	resp, err := tc.client.GetObject(tc.ctx, &s3.GetObjectInput{
+	input := &s3.GetObjectInput{
 		Bucket: aws.String(src.Bucket),
 		Key:    aws.String(src.Key),
-	})
+	}
+	if tc.versionID != "" {
+		input.VersionId = aws.String(tc.versionID)
+	}
+	resp, err := tc.client.GetObject(tc.ctx, input)
 	if err != nil {
 		return formatS3ErrorValue(err)
 	}
@@ -661,8 +727,15 @@ func (tc *s3TransferContext) transferS3PrefixToS3(srcURI, dstURI S3URI) error {
 }
 
 func (tc *s3TransferContext) transferSingleS3Object(src, dst S3URI) error {
-	if tc.deleteSrc && src.Bucket == dst.Bucket {
-		return tc.renameS3Object(src.Bucket, src.Key, dst.Key)
+	if tc.deleteSrc && src.Bucket == dst.Bucket && !tc.renameUnsupported {
+		err := tc.renameS3Object(src.Bucket, src.Key, dst.Key)
+		if err == nil {
+			return nil
+		}
+		if !isInvalidBucketStateError(err) {
+			return err
+		}
+		tc.renameUnsupported = true
 	}
 	if err := tc.copyS3Object(src, dst); err != nil {
 		return err
@@ -674,12 +747,20 @@ func (tc *s3TransferContext) transferSingleS3Object(src, dst S3URI) error {
 }
 
 func (tc *s3TransferContext) copyS3Object(src, dst S3URI) error {
-	_, err := tc.client.CopyObject(tc.ctx, &s3.CopyObjectInput{
+	copySrc := encodeCopySource(src.Bucket, src.Key)
+	if tc.versionID != "" {
+		copySrc += "?versionId=" + encodeS3Segment(tc.versionID)
+	}
+	input := &s3.CopyObjectInput{
 		Bucket:     aws.String(dst.Bucket),
 		Key:        aws.String(dst.Key),
-		CopySource: aws.String(encodeCopySource(src.Bucket, src.Key)),
-	})
-	if err != nil {
+		CopySource: aws.String(copySrc),
+	}
+	if tc.hasTags {
+		input.Tagging = aws.String(tc.tagging)
+		input.TaggingDirective = types.TaggingDirectiveReplace
+	}
+	if _, err := tc.client.CopyObject(tc.ctx, input); err != nil {
 		return formatS3ErrorValue(err)
 	}
 	return nil
@@ -710,24 +791,7 @@ func (tc *s3TransferContext) renameS3Object(bucket, srcKey, dstKey string) error
 	req.Header.Set("x-amz-rename-source", encodeS3Path(srcKey))
 	req.Header.Set("x-amz-content-sha256", emptyPayloadSHA256)
 
-	signer := v4.NewSigner()
-	creds := aws.Credentials{
-		AccessKeyID:     tc.cfg.AccessKeyID,
-		SecretAccessKey: tc.cfg.SecretAccessKey,
-		SessionToken:    tc.cfg.SessionToken,
-	}
-	if err := signer.SignHTTP(
-		tc.ctx,
-		creds,
-		req,
-		emptyPayloadSHA256,
-		"s3",
-		defaultS3Region,
-		time.Now().UTC(),
-		func(o *v4.SignerOptions) {
-			o.DisableURIPathEscaping = true
-		},
-	); err != nil {
+	if err := signS3HTTPRequest(tc.ctx, tc.cfg, req, emptyPayloadSHA256); err != nil {
 		return fmt.Errorf("sign rename request: %w", err)
 	}
 

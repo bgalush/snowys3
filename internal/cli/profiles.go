@@ -274,6 +274,12 @@ func ResolveProfileForS3(flags *pflag.FlagSet, lookupEnv func(string) (string, b
 	accessKeyID = pickEnvPair(lookupEnv, "SNOWY_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID", prof.AccessKeyID)
 	secretAccessKey = pickEnvPair(lookupEnv, "SNOWY_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY", prof.SecretAccessKey)
 	sessionToken = pickEnvPair(lookupEnv, "SNOWY_SESSION_TOKEN", "AWS_SESSION_TOKEN", prof.SessionToken)
+	if flags != nil && flags.Changed("access-key") {
+		accessKeyID = strings.TrimSpace(flagStringValue(flags, "access-key"))
+	}
+	if flags != nil && flags.Changed("secret-key") {
+		secretAccessKey = strings.TrimSpace(flagStringValue(flags, "secret-key"))
+	}
 
 	return addr, accessKeyID, secretAccessKey, sessionToken, caCert, insecure, nil
 }

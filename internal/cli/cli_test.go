@@ -222,10 +222,10 @@ func TestServeConfigValidationFailures(t *testing.T) {
 func TestHostCommandsDoNotAdvertiseClientFlags(t *testing.T) {
 	root := cli.NewRootCmd(strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
 
-	forbidden := []string{"addr", "token", "profile", "ca-cert", "insecure", "output"}
-	for _, flagName := range forbidden {
+	forbidden := []string{"addr", "token", "profile", "access-key", "ca-cert", "insecure", "output", "version"}
+	for _, flagName := range append(slices.Clone(forbidden), "secret-key") {
 		if f := root.PersistentFlags().Lookup(flagName); f != nil {
-			t.Errorf("root command must not bind client persistent flag --%s", flagName)
+			t.Errorf("root command must not bind persistent flag --%s", flagName)
 		}
 	}
 
@@ -238,6 +238,9 @@ func TestHostCommandsDoNotAdvertiseClientFlags(t *testing.T) {
 			if f := cmd.InheritedFlags().Lookup(flagName); f != nil {
 				t.Errorf("host command %q must not inherit client flag --%s", cmdName, flagName)
 			}
+		}
+		if f := cmd.InheritedFlags().Lookup("secret-key"); f != nil {
+			t.Errorf("host command %q must not inherit --secret-key", cmdName)
 		}
 	}
 
@@ -266,6 +269,30 @@ func TestCompletionCommand(t *testing.T) {
 	var out, errOut bytes.Buffer
 	if code := cli.Execute([]string{"completion", "powershell"}, strings.NewReader(""), &out, &errOut); code == 0 {
 		t.Fatal("expected non-zero exit code for unsupported shell")
+	}
+}
+
+func TestRootVersionFlagMatchesVersionSubcommand(t *testing.T) {
+	var subOut, subErr bytes.Buffer
+	if code := cli.Execute([]string{"version"}, strings.NewReader(""), &subOut, &subErr); code != 0 {
+		t.Fatalf("snowy version exited %d (stderr=%q)", code, subErr.String())
+	}
+	want := subOut.String()
+	if !strings.HasPrefix(want, "snowy ") {
+		t.Fatalf("unexpected snowy version output: %q", want)
+	}
+
+	for _, args := range [][]string{{"--version"}, {"-v"}} {
+		var out, errOut bytes.Buffer
+		if code := cli.Execute(args, strings.NewReader(""), &out, &errOut); code != 0 {
+			t.Fatalf("snowy %v exited %d (stderr=%q)", args, code, errOut.String())
+		}
+		if out.String() != want {
+			t.Fatalf("snowy %v stdout = %q, want %q", args, out.String(), want)
+		}
+		if errOut.Len() != 0 {
+			t.Fatalf("snowy %v unexpected stderr = %q", args, errOut.String())
+		}
 	}
 }
 
