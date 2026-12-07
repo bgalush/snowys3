@@ -78,7 +78,7 @@ All remote commands resolve settings in strict order:
 | `snowy bucket scan <bucket> [--dry-run] [--prune] [--no-wait] [-y]` | Scan a `filetree` bucket for out-of-band disk changes. |
 | `snowy bucket versioning get <bucket>` | Show the bucket's Object Versioning status (`Unversioned`, `Enabled`, or `Suspended`). |
 | `snowy bucket versioning enable <bucket>` | Enable Object Versioning on a `cas` or `memory` bucket (rejected with `400 InvalidBucketState` on `filetree`). |
-| `snowy bucket versioning suspend <bucket>` | Suspend Object Versioning on a `cas` or `memory` bucket (rejected with `400 InvalidBucketState` once Object Lock is enabled). |
+| `snowy bucket versioning suspend <bucket>` | Suspend Object Versioning on a `cas` or `memory` bucket (rejected with `409 InvalidBucketState` once Object Lock is enabled). |
 | `snowy bucket lock get <bucket>` | Show the bucket's S3 Object Lock configuration and `<DefaultRetention>` (`table`, `json`, or `yaml`). |
 | `snowy bucket lock enable <bucket>` | Enable S3 Object Lock on an existing `Enabled` versioned `cas` or `memory` bucket (`PutObjectLockConfiguration`). |
 | `snowy bucket lock set-default <bucket> --mode GOVERNANCE\|COMPLIANCE (--days N \| --years N)` | Configure or update the bucket's `<DefaultRetention>` rule (`Days` and `Years` are mutually exclusive positive integers). |
@@ -145,7 +145,7 @@ All remote commands resolve settings in strict order:
 | `snowy s3 tag set s3://<bucket>/<key> <k1=v1> [k2=v2 ...] [--version-id <id>]` | Replace object tags (`PutObjectTagging`) on the latest or targeted version. |
 | `snowy s3 tag rm s3://<bucket>/<key> [--version-id <id>]` | Delete all object tags (`DeleteObjectTagging`) from the latest or targeted version. |
 | `snowy s3 lock get s3://<bucket>/<key> [--version-id <id>]` | Inspect an object version's retention (`GetObjectRetention`) and legal hold (`GetObjectLegalHold`) state in `table`, `json`, or `yaml`. |
-| `snowy s3 lock set-retention s3://<bucket>/<key> --mode GOVERNANCE\|COMPLIANCE --retain-until <rfc3339> [--version-id <id>] [--bypass-governance]` | Set or update an object version's retention (`PutObjectRetention`). `--bypass-governance` (`admin`/owner only) allows shortening `GOVERNANCE` retention. |
+| `snowy s3 lock set-retention s3://<bucket>/<key> [--mode GOVERNANCE\|COMPLIANCE --retain-until <rfc3339> \| --clear] [--version-id <id>] [--bypass-governance]` | Set, update, or clear (`--clear`) an object version's retention (`PutObjectRetention`). `--bypass-governance` (`admin`/owner only) is required to shorten, clear, or upgrade active `GOVERNANCE` retention to `COMPLIANCE`. |
 | `snowy s3 lock set-legal-hold s3://<bucket>/<key> --status ON\|OFF [--version-id <id>]` | Enable or lift an object version's legal hold (`PutObjectLegalHold`, `admin`/owner only). |
 | `snowy s3 presign s3://<bucket>/<key> [--ttl 15m] [--method GET\|PUT]` | Generate a SigV4 presigned URL (default `15m`, `GET`). |
 
