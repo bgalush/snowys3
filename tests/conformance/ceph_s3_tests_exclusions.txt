@@ -147,6 +147,7 @@ directory_bucket
 # -----------------------------------------------------------------------------
 sigv2
 s3v2
+aws2
 subdomain
 virtual_host
 dns_name

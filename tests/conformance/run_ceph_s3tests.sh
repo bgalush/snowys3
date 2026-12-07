@@ -193,6 +193,12 @@ if [[ ! -f "$EXCLUSIONS_FILE" ]]; then
 	exit 1
 fi
 
+PLUGIN_FILE="${SCRIPT_DIR}/snowy_s3tests_plugin.py"
+if [[ ! -f "$PLUGIN_FILE" ]]; then
+	echo "ERROR: pytest unversioned teardown plugin not found: $PLUGIN_FILE" >&2
+	exit 1
+fi
+
 EXCLUSION_EXPR="$(build_exclusion_expr "$EXCLUSIONS_FILE")"
 
 SNOWY_HOST="${SNOWY_LISTEN_ADDR%:*}"
@@ -481,10 +487,11 @@ echo "Running Ceph s3-tests (${TEST_TARGET}, backend=${STORAGE_BACKEND}) against
 		-u AWS_SHARED_CREDENTIALS_FILE \
 		HOME="$ISOLATED_HOME" \
 		XDG_CONFIG_HOME="$ISOLATED_XDG" \
-		PYTHONPATH="$SUITE_DIR" \
+		PYTHONPATH="${SCRIPT_DIR}:${SUITE_DIR}" \
 		S3_USE_SIGV4=1 \
 		S3TEST_CONF="$S3TEST_CONF" \
 		"${VENV_DIR}/bin/python" -m pytest \
+			-p snowy_s3tests_plugin \
 			"$TEST_TARGET" \
 			-m "not fails_on_aws" \
 			-k "$EXCLUSION_EXPR" \
