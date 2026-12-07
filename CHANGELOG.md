@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0](https://github.com/bgalush/snowys3/compare/v0.1.0...v0.2.0) (2026-12-07)
+
+
+### Features
+
+* **cli:** add versioning/lifecycle/tagging CLI, conformance ratchet, docs, and archive Phase 4 specs ([#26](https://github.com/bgalush/snowys3/issues/26)) ([45eb781](https://github.com/bgalush/snowys3/commit/45eb781a0ed532cb8ae2ead1f128667649e8b839bc51329bf970d1ffc33a4cbe))
+* **lifecycle:** add S3 bucket lifecycle rules, scheduled sweep, and on-demand dry-run API ([#25](https://github.com/bgalush/snowys3/issues/25)) ([d41e5e8](https://github.com/bgalush/snowys3/commit/d41e5e83bfcff6a6e69991015f1a3c700f7c817e71bd30dc8b69d03a58214c19))
+* **s3:** add migration 0004, object HTTP header persistence, and object/bucket tagging ([#23](https://github.com/bgalush/snowys3/issues/23)) ([208b94a](https://github.com/bgalush/snowys3/commit/208b94a80c1b496653823de1484bb1c44ebf5dafbdd92b07541a072559edf31c))
+* **s3:** add object versioning for cas and memory buckets ([#24](https://github.com/bgalush/snowys3/issues/24)) ([8fd3cab](https://github.com/bgalush/snowys3/commit/8fd3cab806ad079924f086a5806bc41423fb7bf4985afe146b9ef79872eef2e0))
+* **site:** adopt Hollow Ledger design system and landing page ([#21](https://github.com/bgalush/snowys3/issues/21)) ([e4829f3](https://github.com/bgalush/snowys3/commit/e4829f364e097d5b6b3e507502a1b95dbaa8cbe324daf0519f2b19242e13c207))
+
 ## [0.1.0](https://github.com/bgalush/snowys3/compare/v0.0.4...v0.1.0) (2026-12-07)
 
 
