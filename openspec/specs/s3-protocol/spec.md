@@ -76,11 +76,15 @@ The HTTP entrypoint MUST dispatch S3 requests without Go `http.ServeMux` path cl
 - **THEN** the server rejects the request with `400 InvalidPolicyDocument` before staging the `file` payload
 
 ### Requirement: S3 Object HTTP Header Persistence
-The S3 data plane SHALL persist `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, and `Expires` across `PutObject`, `CreateMultipartUpload`/`CompleteMultipartUpload`, and `CopyObject` (`x-amz-metadata-directive` `COPY` default or `REPLACE`) across all three bucket kinds, returning them on `HeadObject` and `GetObject` with `response-*` query overrides taking precedence on `GetObject`.
+The S3 data plane SHALL persist `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, and `Expires` across `PutObject`, multipart uploads, and `CopyObject` (`MetadataDirective` `COPY`|`REPLACE`) across all three bucket kinds—stripping `aws-chunked` from persisted `Content-Encoding` on streaming and non-streaming `PutObject`—and return them on `HeadObject`/`GetObject` (`response-*` overrides win on `GetObject`).
 
 #### Scenario: PutObject and CompleteMultipartUpload persist standard HTTP headers
 - **WHEN** a client uploads an object with `Cache-Control: max-age=3600`, `Content-Disposition: attachment; filename="a.bin"`, `Content-Encoding: gzip`, `Content-Language: en-US`, and `Expires`
 - **THEN** subsequent `HeadObject` and `GetObject` responses return those exact HTTP header values
+
+#### Scenario: Non-streaming PutObject strips aws-chunked from persisted Content-Encoding
+- **WHEN** a client sends a non-streaming `PutObject` with `Content-Encoding: aws-chunked, gzip` or `Content-Encoding: aws-chunked`
+- **THEN** the server strips `aws-chunked` before persisting `Content-Encoding`, returning `gzip` (or omitting `Content-Encoding` when empty) on subsequent `HeadObject` and `GetObject` calls
 
 #### Scenario: CopyObject respects MetadataDirective COPY and REPLACE for HTTP headers
 - **WHEN** a client copies an object with `x-amz-metadata-directive: COPY` versus `REPLACE`
@@ -91,11 +95,15 @@ The S3 data plane SHALL persist `Cache-Control`, `Content-Disposition`, `Content
 - **THEN** the `GetObject` response emits `Cache-Control: no-store` while leaving the stored `Cache-Control` unchanged
 
 ### Requirement: Object Tagging API and Header Semantics
-The S3 data plane SHALL implement `Get/Put/DeleteObjectTagging` (`?tagging`, version-aware via `?versionId=`), `x-amz-tagging` on `PutObject`, `CreateMultipartUpload`, `CopyObject`, and `POST`, `x-amz-tagging-directive` (`COPY`|`REPLACE`), and `x-amz-tagging-count` on `Get`/`HeadObject` when tags exist. Object tags MUST enforce at most 10 unique keys (`1..128` chars, value `0..256`, S3 charset; `400 InvalidTag`), requiring `read` to get and `write` to put or delete.
+The S3 data plane SHALL implement `Get/Put/DeleteObjectTagging` (`?tagging`, `?versionId=`), `x-amz-tagging` on `PutObject`, `CreateMultipartUpload`, `CopyObject`, and `POST` (accepting bare keys without `=` as empty values), `x-amz-tagging-directive` (`COPY`|`REPLACE`), and `x-amz-tagging-count` on `Get`/`HeadObject` when tagged. Tags MUST enforce max 10 unique keys (`1..128`, value `0..256`, S3 charset; `400 InvalidTag`) with `read`/`write` RBAC.
 
 #### Scenario: PutObject with x-amz-tagging returns x-amz-tagging-count on HeadObject
 - **WHEN** a client uploads an object with `x-amz-tagging: env=prod&team=ml`
 - **THEN** `GetObjectTagging` returns both tags and `HeadObject`/`GetObject` include `x-amz-tagging-count: 2`
+
+#### Scenario: PutObject x-amz-tagging accepts bare key without equals sign
+- **WHEN** a client uploads an object with `x-amz-tagging: foo=bar&bar`
+- **THEN** the server persists `foo` as `"bar"` and `bar` as `""` and `GetObjectTagging` returns both tags
 
 #### Scenario: Invalid or excess object tags rejected with 400 InvalidTag
 - **WHEN** a client sends `PutObjectTagging` with 11 tags, duplicate keys, a key longer than 128 characters, or disallowed characters
@@ -125,11 +133,15 @@ The S3 data plane SHALL implement `GetBucketTagging` (returning `404 NoSuchTagSe
 - **THEN** the server rejects the request with `400 InvalidTag` and leaves existing bucket tags unchanged
 
 ### Requirement: Object Versioning Protocol Semantics
-On `cas` and `memory` buckets, the S3 data plane SHALL implement `Get/PutBucketVersioning` (`Enabled`|`Suspended`, `admin`/owner only), `ListObjectVersions` (`?versions`, newest-first per key), and version-aware object operations. Unversioned `DeleteObject` on `Enabled`/`Suspended` buckets MUST insert a delete marker (`x-amz-delete-marker: true`); reading a delete marker returns `404` without `?versionId=` and `405 MethodNotAllowed` with `?versionId=`.
+On `cas` and `memory` buckets, the S3 data plane SHALL implement `Get/PutBucketVersioning` (`Enabled`|`Suspended`, `admin`/owner only; accepting `<MfaDelete>Disabled</MfaDelete>` while rejecting `Enabled` with `501 NotImplemented`), `ListObjectVersions` (`?versions`), and version-aware operations. Unversioned `DeleteObject` MUST insert a delete marker (`x-amz-delete-marker: true`); reading one returns `404` without `?versionId=` and `405` with `?versionId=`.
 
 #### Scenario: Overwriting and deleting an object on an Enabled bucket preserves history
 - **WHEN** a client enables versioning on a `cas` bucket, uploads `doc.txt` twice, and calls `DeleteObject` without `?versionId=`
 - **THEN** each `PutObject` returns a distinct `x-amz-version-id`, `DeleteObject` returns `x-amz-delete-marker: true` with a marker `x-amz-version-id`, `GetObject` without `?versionId=` returns `404 NoSuchKey` with `x-amz-delete-marker: true`, and `GetObject` with an earlier `?versionId=` still returns that version's payload
+
+#### Scenario: PutBucketVersioning accepts MfaDelete Disabled and rejects Enabled
+- **WHEN** a bucket owner calls `PutBucketVersioning` with `<Status>Enabled</Status><MfaDelete>Disabled</MfaDelete>` versus `<MfaDelete>Enabled</MfaDelete>`
+- **THEN** `<MfaDelete>Disabled</MfaDelete>` succeeds with `200 OK` while `<MfaDelete>Enabled</MfaDelete>` fails with `501 NotImplemented`
 
 #### Scenario: Targeting a delete marker with versionId returns 405 MethodNotAllowed
 - **WHEN** a client sends `GetObject` or `HeadObject` with `?versionId=<markerId>` targeting a delete marker
