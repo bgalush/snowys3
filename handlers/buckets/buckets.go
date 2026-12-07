@@ -19,13 +19,14 @@ import (
 
 // StoreBucket validates POST /snowy/api/v1/buckets input.
 type StoreBucket struct {
-	Name            string                      `json:"name"`
-	StorageType     *storage.StorageType        `json:"storage_type"`
-	AnonymousAccess *storage.AnonymousAccess    `json:"anonymous_access"`
-	CORSRules       *string                     `json:"cors_rules"`
-	MaxBytes        validation.Sometimes[int64] `json:"max_bytes"`
-	MaxObjects      validation.Sometimes[int64] `json:"max_objects"`
-	Owner           string                      `json:"owner"`
+	Name              string                      `json:"name"`
+	StorageType       *storage.StorageType        `json:"storage_type"`
+	AnonymousAccess   *storage.AnonymousAccess    `json:"anonymous_access"`
+	CORSRules         *string                     `json:"cors_rules"`
+	ObjectLockEnabled bool                        `json:"object_lock_enabled"`
+	MaxBytes          validation.Sometimes[int64] `json:"max_bytes"`
+	MaxObjects        validation.Sometimes[int64] `json:"max_objects"`
+	Owner             string                      `json:"owner"`
 }
 
 func (StoreBucket) Authorize(r *web.Request) error {
@@ -138,15 +139,16 @@ func Store(r *web.Request) *web.Response {
 	}
 
 	bucket, err := actions.CreateBucket(r, actions.CreateBucketInput{
-		Name:            form.Name,
-		StorageType:     form.StorageType,
-		AnonymousAccess: form.AnonymousAccess,
-		CORSRules:       form.CORSRules,
-		SetMaxBytes:     form.MaxBytes.Present,
-		MaxBytes:        form.MaxBytes.Value,
-		SetMaxObjects:   form.MaxObjects.Present,
-		MaxObjects:      form.MaxObjects.Value,
-		Owner:           form.Owner,
+		Name:              form.Name,
+		StorageType:       form.StorageType,
+		AnonymousAccess:   form.AnonymousAccess,
+		CORSRules:         form.CORSRules,
+		ObjectLockEnabled: form.ObjectLockEnabled,
+		SetMaxBytes:       form.MaxBytes.Present,
+		MaxBytes:          form.MaxBytes.Value,
+		SetMaxObjects:     form.MaxObjects.Present,
+		MaxObjects:        form.MaxObjects.Value,
+		Owner:             form.Owner,
 	})
 	if err != nil {
 		return web.Fail(err)
@@ -192,15 +194,28 @@ func Update(r *web.Request) *web.Response {
 	return web.JSON(bucket)
 }
 
-// Destroy handles DELETE /snowy/api/v1/buckets/{bucket} (with optional ?force=true).
+// Destroy handles DELETE /snowy/api/v1/buckets/{bucket} (with optional ?force=true&bypass_governance=true).
 func Destroy(r *web.Request) *web.Response {
-	force, err := parseDestroyForceParam(r)
+	force, err := parseDestroyBoolParam(r, "force", "The force query parameter must be true or false.")
 	if err != nil {
 		return web.Fail(err)
 	}
+	bypassGovernance, err := parseDestroyBoolParam(r, "bypass_governance", "The bypass_governance query parameter must be true or false.")
+	if err != nil {
+		return web.Fail(err)
+	}
+	if bypassGovernance && !force {
+		return web.Fail(&web.InputError{
+			Fields: validation.Errors{{
+				Field:    "bypass_governance",
+				Messages: []string{"The bypass_governance query parameter requires force=true."},
+			}},
+		})
+	}
 
 	if err := actions.DeleteBucketWithOptions(r, r.PathValue("bucket"), actions.DeleteBucketOptions{
-		Force: force,
+		Force:            force,
+		BypassGovernance: bypassGovernance,
 	}); err != nil {
 		return web.Fail(err)
 	}
@@ -208,13 +223,13 @@ func Destroy(r *web.Request) *web.Response {
 	return web.NoContent()
 }
 
-func parseDestroyForceParam(r *web.Request) (bool, error) {
-	vals, ok := r.URL.Query()["force"]
+func parseDestroyBoolParam(r *web.Request, name, errMsg string) (bool, error) {
+	vals, ok := r.URL.Query()[name]
 	if !ok {
 		return false, nil
 	}
 	if len(vals) != 1 {
-		return false, invalidForceQueryError()
+		return false, invalidDestroyQueryError(name, errMsg)
 	}
 	switch vals[0] {
 	case "true":
@@ -222,15 +237,15 @@ func parseDestroyForceParam(r *web.Request) (bool, error) {
 	case "false":
 		return false, nil
 	default:
-		return false, invalidForceQueryError()
+		return false, invalidDestroyQueryError(name, errMsg)
 	}
 }
 
-func invalidForceQueryError() error {
+func invalidDestroyQueryError(field, msg string) error {
 	return &web.InputError{
 		Fields: validation.Errors{{
-			Field:    "force",
-			Messages: []string{"The force query parameter must be true or false."},
+			Field:    field,
+			Messages: []string{msg},
 		}},
 	}
 }

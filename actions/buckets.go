@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.laravel.com/auth"
+	"go.laravel.com/date"
 	"go.laravel.com/model"
 
 	"github.com/bgalush/snowys3/internal/naming"
@@ -28,32 +29,35 @@ type BucketMetricsPruner interface {
 
 // Bucket is the Control-Plane JSON representation of a storage bucket.
 type Bucket struct {
-	Name            string                  `json:"name"`
-	StorageType     storage.StorageType     `json:"storage_type"`
-	OwnerID         *int64                  `json:"owner_id"`
-	Owner           *string                 `json:"owner"`
-	AnonymousAccess storage.AnonymousAccess `json:"anonymous_access"`
-	CORSRules       *string                 `json:"cors_rules"`
-	MaxBytes        int64                   `json:"max_bytes"`
-	MaxObjects      int64                   `json:"max_objects"`
-	LogicalBytes    int64                   `json:"logical_bytes"`
-	ObjectCount     int64                   `json:"object_count"`
-	DirtyScan       bool                    `json:"dirty_scan"`
-	CreatedAt       time.Time               `json:"created_at"`
-	UpdatedAt       time.Time               `json:"updated_at"`
+	Name              string                  `json:"name"`
+	StorageType       storage.StorageType     `json:"storage_type"`
+	OwnerID           *int64                  `json:"owner_id"`
+	Owner             *string                 `json:"owner"`
+	AnonymousAccess   storage.AnonymousAccess `json:"anonymous_access"`
+	CORSRules         *string                 `json:"cors_rules"`
+	VersioningStatus  string                  `json:"versioning_status"`
+	ObjectLockEnabled bool                    `json:"object_lock_enabled"`
+	MaxBytes          int64                   `json:"max_bytes"`
+	MaxObjects        int64                   `json:"max_objects"`
+	LogicalBytes      int64                   `json:"logical_bytes"`
+	ObjectCount       int64                   `json:"object_count"`
+	DirtyScan         bool                    `json:"dirty_scan"`
+	CreatedAt         time.Time               `json:"created_at"`
+	UpdatedAt         time.Time               `json:"updated_at"`
 }
 
 // CreateBucketInput carries fields for POST /buckets.
 type CreateBucketInput struct {
-	Name            string
-	StorageType     *storage.StorageType
-	AnonymousAccess *storage.AnonymousAccess
-	CORSRules       *string
-	SetMaxBytes     bool
-	MaxBytes        int64
-	SetMaxObjects   bool
-	MaxObjects      int64
-	Owner           string
+	Name              string
+	StorageType       *storage.StorageType
+	AnonymousAccess   *storage.AnonymousAccess
+	CORSRules         *string
+	ObjectLockEnabled bool
+	SetMaxBytes       bool
+	MaxBytes          int64
+	SetMaxObjects     bool
+	MaxObjects        int64
+	Owner             string
 }
 
 // UpdateBucketInput carries mutable fields for PATCH /buckets/{bucket}.
@@ -247,7 +251,8 @@ func UpdateBucket(ctx context.Context, name string, in UpdateBucketInput) (Bucke
 
 // DeleteBucketOptions configures optional destructive behavior for DeleteBucketWithOptions.
 type DeleteBucketOptions struct {
-	Force bool
+	Force            bool
+	BypassGovernance bool
 }
 
 // DeleteBucket deletes an empty bucket (returning 409 Conflict when non-empty)
@@ -256,12 +261,18 @@ func DeleteBucket(ctx context.Context, name string) error {
 	return DeleteBucketWithOptions(ctx, name, DeleteBucketOptions{})
 }
 
-// DeleteBucketWithOptions deletes a bucket. When opts.Force is true, all active
-// multipart uploads are aborted and all objects are deleted in cursor-paginated
-// batches via storage.Store before deleting the bucket and pruning metrics/watches.
+// DeleteBucketWithOptions deletes a bucket. When opts.Force is true, all object
+// versions are pre-checked for WORM immutability (refusing active GOVERNANCE
+// unless opts.BypassGovernance is true, and always refusing active COMPLIANCE
+// or LegalHold ON with 409 Conflict), then active multipart uploads are aborted
+// and all objects are deleted in cursor-paginated batches before deleting the
+// bucket and pruning metrics/watches.
 func DeleteBucketWithOptions(ctx context.Context, name string, opts DeleteBucketOptions) error {
 	if models.CurrentUser(ctx) == nil {
 		return auth.ErrUnauthenticated
+	}
+	if opts.BypassGovernance && !opts.Force {
+		return invalidField("bypass_governance", "The bypass_governance query parameter requires force=true.")
 	}
 	svc, err := requireStorageServices(ctx)
 	if err != nil {
@@ -277,13 +288,16 @@ func DeleteBucketWithOptions(ctx context.Context, name string, opts DeleteBucket
 	}
 
 	if opts.Force {
+		if err := ensureBucketVersionsDeletable(ctx, svc.Store, bkt.Name, opts.BypassGovernance); err != nil {
+			return mapBucketStorageError(err)
+		}
 		if _, err := svc.Store.ReapExpiredMultipartUploads(ctx); err != nil {
 			return mapBucketStorageError(err)
 		}
 		if err := abortAllBucketMultipartUploads(ctx, svc.Store, bkt.Name); err != nil {
 			return mapBucketStorageError(err)
 		}
-		if err := deleteAllBucketObjects(ctx, svc.Store, bkt.Name); err != nil {
+		if err := deleteAllBucketObjects(ctx, svc.Store, bkt.Name, opts.BypassGovernance); err != nil {
 			return mapBucketStorageError(err)
 		}
 	}
@@ -293,6 +307,40 @@ func DeleteBucketWithOptions(ctx context.Context, name string, opts DeleteBucket
 	}
 	notifyBucketDeleted(svc, bkt.Name)
 	return nil
+}
+
+func ensureBucketVersionsDeletable(ctx context.Context, store *storage.Store, bucketName string, bypassGovernance bool) error {
+	maxKeys := 1000
+	now := date.Now(ctx).UTC()
+	var keyMarker, versionIDMarker string
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := store.ListObjectVersions(ctx, storage.ListObjectVersionsInput{
+			Bucket:          bucketName,
+			KeyMarker:       keyMarker,
+			VersionIDMarker: versionIDMarker,
+			MaxKeys:         &maxKeys,
+		})
+		if err != nil {
+			return err
+		}
+		for _, v := range page.Versions {
+			if err := storage.CheckObjectDeletable(storage.Object{
+				IsDeleteMarker: false,
+				Retention:      v.Retention,
+				LegalHold:      v.LegalHold,
+			}, bypassGovernance, now); err != nil {
+				return err
+			}
+		}
+		if !page.IsTruncated || (page.NextKeyMarker == "" && page.NextVersionIDMarker == "") {
+			return nil
+		}
+		keyMarker = page.NextKeyMarker
+		versionIDMarker = page.NextVersionIDMarker
+	}
 }
 
 func abortAllBucketMultipartUploads(ctx context.Context, store *storage.Store, bucketName string) error {
@@ -331,7 +379,7 @@ func abortAllBucketMultipartUploads(ctx context.Context, store *storage.Store, b
 	}
 }
 
-func deleteAllBucketObjects(ctx context.Context, store *storage.Store, bucketName string) error {
+func deleteAllBucketObjects(ctx context.Context, store *storage.Store, bucketName string, bypassGovernance bool) error {
 	maxKeys := 1000
 	for {
 		if err := ctx.Err(); err != nil {
@@ -358,9 +406,10 @@ func deleteAllBucketObjects(ctx context.Context, store *storage.Store, bucketNam
 				return err
 			}
 			out, err := store.DeleteObject(ctx, storage.DeleteObjectInput{
-				Bucket:    bucketName,
-				Key:       v.Key,
-				VersionID: v.VersionID,
+				Bucket:                    bucketName,
+				Key:                       v.Key,
+				VersionID:                 v.VersionID,
+				BypassGovernanceRetention: bypassGovernance,
 			})
 			if err != nil && !errors.Is(err, storage.ErrNoSuchKey) && !errors.Is(err, storage.ErrNoSuchVersion) {
 				return err
@@ -435,6 +484,10 @@ func buildCreateBucketInput(ctx context.Context, svc *services.Services, in Crea
 		storageType = *in.StorageType
 	}
 
+	if in.ObjectLockEnabled && storageType == storage.StorageFiletree {
+		return storage.CreateBucketInput{}, invalidField("object_lock_enabled", "Object Lock is not supported for filetree buckets.")
+	}
+
 	anonAccess := storage.AccessPrivate
 	if in.AnonymousAccess != nil && *in.AnonymousAccess != "" {
 		if !in.AnonymousAccess.Valid() {
@@ -461,12 +514,13 @@ func buildCreateBucketInput(ctx context.Context, svc *services.Services, in Crea
 	}
 
 	return storage.CreateBucketInput{
-		Name:            in.Name,
-		StorageType:     storageType,
-		AnonymousAccess: anonAccess,
-		CORSRules:       corsRules,
-		MaxBytes:        maxBytes,
-		MaxObjects:      maxObjects,
+		Name:              in.Name,
+		StorageType:       storageType,
+		AnonymousAccess:   anonAccess,
+		CORSRules:         corsRules,
+		ObjectLockEnabled: in.ObjectLockEnabled,
+		MaxBytes:          maxBytes,
+		MaxObjects:        maxObjects,
 	}, nil
 }
 
@@ -580,6 +634,10 @@ func mapBucketStorageError(err error) error {
 		return conflictErr("Bucket already exists.")
 	case errors.Is(err, storage.ErrBucketNotEmpty):
 		return conflictErr("Bucket is not empty.")
+	case errors.Is(err, storage.ErrObjectLocked):
+		return conflictErr("Bucket contains locked object versions that cannot be deleted.")
+	case errors.Is(err, storage.ErrInvalidBucketState):
+		return conflictErr(err.Error())
 	case errors.Is(err, storage.ErrNoSuchBucket):
 		return notFoundErr("Bucket not found.")
 	case errors.Is(err, storage.ErrInvalidBucketName):
@@ -640,20 +698,26 @@ func bucketToView(b storage.Bucket, ownerName *string) Bucket {
 	if b.CORSRules != "" {
 		corsPtr = new(b.CORSRules)
 	}
+	versioningStatus := b.VersioningStatus
+	if versioningStatus == "" {
+		versioningStatus = storage.VersioningUnversioned
+	}
 	return Bucket{
-		Name:            b.Name,
-		StorageType:     b.StorageType,
-		OwnerID:         b.OwnerID,
-		Owner:           ownerName,
-		AnonymousAccess: b.AnonymousAccess,
-		CORSRules:       corsPtr,
-		MaxBytes:        b.MaxBytes,
-		MaxObjects:      b.MaxObjects,
-		LogicalBytes:    b.LogicalBytes,
-		ObjectCount:     b.ObjectCount,
-		DirtyScan:       b.DirtyScan,
-		CreatedAt:       b.CreatedAt,
-		UpdatedAt:       b.UpdatedAt,
+		Name:              b.Name,
+		StorageType:       b.StorageType,
+		OwnerID:           b.OwnerID,
+		Owner:             ownerName,
+		AnonymousAccess:   b.AnonymousAccess,
+		CORSRules:         corsPtr,
+		VersioningStatus:  versioningStatus,
+		ObjectLockEnabled: b.ObjectLockEnabled,
+		MaxBytes:          b.MaxBytes,
+		MaxObjects:        b.MaxObjects,
+		LogicalBytes:      b.LogicalBytes,
+		ObjectCount:       b.ObjectCount,
+		DirtyScan:         b.DirtyScan,
+		CreatedAt:         b.CreatedAt,
+		UpdatedAt:         b.UpdatedAt,
 	}
 }
 

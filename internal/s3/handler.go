@@ -94,6 +94,8 @@ func buildRouteTable() map[routeKey]routeEntry {
 		{targetBucket, http.MethodGet, subLifecycle}:            {metrics.S3OpGetBucketLifecycle, (*requestContext).handleGetBucketLifecycle},
 		{targetBucket, http.MethodPut, subLifecycle}:            {metrics.S3OpPutBucketLifecycle, (*requestContext).handlePutBucketLifecycle},
 		{targetBucket, http.MethodDelete, subLifecycle}:         {metrics.S3OpDeleteBucketLifecycle, (*requestContext).handleDeleteBucketLifecycle},
+		{targetBucket, http.MethodGet, subObjectLock}:           {metrics.S3OpGetObjectLockConfiguration, (*requestContext).handleGetObjectLockConfiguration},
+		{targetBucket, http.MethodPut, subObjectLock}:           {metrics.S3OpPutObjectLockConfiguration, (*requestContext).handlePutObjectLockConfiguration},
 		{targetBucket, http.MethodGet, subPolicy}:               {metrics.S3OpGetBucketPolicy, (*requestContext).handleGetBucketPolicy},
 		{targetBucket, http.MethodPut, subPolicy}:               {metrics.S3OpPutBucketPolicy, (*requestContext).handlePutBucketPolicy},
 		{targetBucket, http.MethodDelete, subPolicy}:            {metrics.S3OpDeleteBucketPolicy, (*requestContext).handleDeleteBucketPolicy},
@@ -119,6 +121,10 @@ func buildRouteTable() map[routeKey]routeEntry {
 		{targetObject, http.MethodGet, subTagging}:      {metrics.S3OpGetObjectTagging, (*requestContext).handleGetObjectTagging},
 		{targetObject, http.MethodPut, subTagging}:      {metrics.S3OpPutObjectTagging, (*requestContext).handlePutObjectTagging},
 		{targetObject, http.MethodDelete, subTagging}:   {metrics.S3OpDeleteObjectTagging, (*requestContext).handleDeleteObjectTagging},
+		{targetObject, http.MethodGet, subRetention}:    {metrics.S3OpGetObjectRetention, (*requestContext).handleGetObjectRetention},
+		{targetObject, http.MethodPut, subRetention}:    {metrics.S3OpPutObjectRetention, (*requestContext).handlePutObjectRetention},
+		{targetObject, http.MethodGet, subLegalHold}:    {metrics.S3OpGetObjectLegalHold, (*requestContext).handleGetObjectLegalHold},
+		{targetObject, http.MethodPut, subLegalHold}:    {metrics.S3OpPutObjectLegalHold, (*requestContext).handlePutObjectLegalHold},
 		{targetObject, http.MethodPut, subRenameObject}: {metrics.S3OpRenameObject, (*requestContext).handleRenameObject},
 		{targetObject, http.MethodGet, subACL}:          {metrics.S3OpUnknown, (*requestContext).handleGetObjectACL},
 		{targetObject, http.MethodPut, subACL}:          {metrics.S3OpUnknown, (*requestContext).handlePutObjectACL},
@@ -231,18 +237,18 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 	case targetBucket:
 		switch sub {
 		case subNone, subListType, subUploads, subLocation, subVersioning, subVersions, subTagging, subLifecycle,
-			subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
+			subObjectLock, subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
 			return true
-		case subUploadID, subPartNumber, subPartNumberUploadID, subAttributes, subRenameObject:
+		case subRetention, subLegalHold, subUploadID, subPartNumber, subPartNumberUploadID, subAttributes, subRenameObject:
 			return false
 		default:
 			return false
 		}
 	case targetObject:
 		switch sub {
-		case subNone, subUploads, subTagging, subACL, subUploadID, subPartNumber, subPartNumberUploadID, subAttributes, subRenameObject:
+		case subNone, subUploads, subTagging, subRetention, subLegalHold, subACL, subUploadID, subPartNumber, subPartNumberUploadID, subAttributes, subRenameObject:
 			return true
-		case subListType, subLocation, subVersioning, subVersions, subLifecycle, subPolicy, subCORS, subDelete, subOwnershipControls:
+		case subListType, subLocation, subVersioning, subVersions, subLifecycle, subObjectLock, subPolicy, subCORS, subDelete, subOwnershipControls:
 			return false
 		default:
 			return false
@@ -274,10 +280,10 @@ func validateVersionIDParam(target requestTarget, method string) error {
 			return invalidArgError("partNumber query parameter requires uploadId.")
 		}
 		return nil
-	case subTagging, subACL, subAttributes:
+	case subTagging, subRetention, subLegalHold, subACL, subAttributes:
 		return nil
 	case subListType, subUploads, subLocation, subVersioning, subVersions, subLifecycle,
-		subPolicy, subCORS, subDelete, subOwnershipControls,
+		subObjectLock, subPolicy, subCORS, subDelete, subOwnershipControls,
 		subUploadID, subPartNumberUploadID, subRenameObject:
 		return invalidArgError("versionId query parameter is not valid for this subresource.")
 	default:
@@ -408,6 +414,18 @@ func (rc *requestContext) writeXML(status int, doc any) error {
 	return WriteXML(rc.w, rc.r, status, doc)
 }
 
+func (rc *requestContext) writeXMLBytes(status int, body []byte) error {
+	rc.w.Header().Set("Content-Type", "application/xml")
+	if rc.r != nil && rc.r.Method == http.MethodHead {
+		rc.w.WriteHeader(status)
+		return nil
+	}
+	rc.w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	rc.w.WriteHeader(status)
+	_, err := rc.w.Write(body)
+	return err
+}
+
 func (rc *requestContext) objectLocationForKey(key string) string {
 	base := rc.resolveExternalBaseURL()
 	encodedKey := EncodeS3URL(key)
@@ -474,9 +492,23 @@ func (rc *requestContext) wrapRequestBody() (io.ReadCloser, func() (storage.Chec
 // and verifies optional Content-MD5 (and optional S3 additional checksum headers when
 // verifyAdditionalChecksums is true).
 func (rc *requestContext) readAndVerifyBody(maxBytes int64, tooLargeErr error, verifyAdditionalChecksums bool) ([]byte, error) {
+	return rc.readAndVerifyBodyOpts(maxBytes, tooLargeErr, verifyAdditionalChecksums, "")
+}
+
+// readAndVerifyBodyRequiredChecksum reads a bounded request body requiring either
+// Content-MD5 or an S3 additional checksum header/trailer, returning 400 InvalidRequest
+// with missingChecksumMsg when neither is provided.
+func (rc *requestContext) readAndVerifyBodyRequiredChecksum(maxBytes int64, tooLargeErr error, missingChecksumMsg string) ([]byte, error) {
+	return rc.readAndVerifyBodyOpts(maxBytes, tooLargeErr, true, missingChecksumMsg)
+}
+
+func (rc *requestContext) readAndVerifyBodyOpts(maxBytes int64, tooLargeErr error, verifyAdditionalChecksums bool, missingChecksumMsg string) ([]byte, error) {
 	spec, err := parseBodyChecksumSpec(rc.r.Header, verifyAdditionalChecksums)
 	if err != nil {
 		return nil, err
+	}
+	if missingChecksumMsg != "" && !hasIntegrityChecksum(spec) {
+		return nil, WrapError(http.StatusBadRequest, "InvalidRequest", missingChecksumMsg, ErrInvalidRequest)
 	}
 
 	bodyReader, resolveTrailer, idleR, err := rc.wrapRequestBody()
@@ -509,6 +541,10 @@ func (rc *requestContext) readAndVerifyBody(maxBytes int64, tooLargeErr error, v
 		return nil, err
 	}
 	return data, nil
+}
+
+func hasIntegrityChecksum(spec storage.ChecksumSpec) bool {
+	return spec.ContentMD5 != "" || spec.Algorithm != storage.ChecksumNone
 }
 
 func parseBodyChecksumSpec(h http.Header, verifyAdditional bool) (storage.ChecksumSpec, error) {

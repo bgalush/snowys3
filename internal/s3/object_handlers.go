@@ -132,7 +132,7 @@ func emitReadChecksumHeader(w http.ResponseWriter, obj storage.Object, partNumbe
 	emitComputedChecksumHeader(w, obj.Checksum)
 }
 
-func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange *storage.ResolvedRange, ov responseHeaderOverrides, partNumber int, includeTagCount, includeChecksum bool) int {
+func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange *storage.ResolvedRange, ov responseHeaderOverrides, partNumber int, authenticated, includeChecksum bool) int {
 	h := w.Header()
 
 	contentType := storage.NormalizeContentType(obj.ContentType)
@@ -147,8 +147,11 @@ func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange
 	writePersistedObjectHTTPHeaders(h, obj)
 	applyResponseHeaderOverrides(h, ov)
 	writeUserMetadataHeaders(h, obj.UserMetadata)
-	if includeTagCount && obj.TagCount > 0 {
-		h.Set("x-amz-tagging-count", strconv.Itoa(obj.TagCount))
+	if authenticated {
+		if obj.TagCount > 0 {
+			h.Set("x-amz-tagging-count", strconv.Itoa(obj.TagCount))
+		}
+		writeObjectLockHeaders(h, obj)
 	}
 	if partNumber > 0 && obj.PartsCount > 0 {
 		h.Set("x-amz-mp-parts-count", strconv.Itoa(obj.PartsCount))
@@ -270,9 +273,19 @@ func (rc *requestContext) handlePutObject() error {
 	if err != nil {
 		return err
 	}
+	retention, legalHold, err := parseObjectLockWriteInput(rc.r.Header)
+	if err != nil {
+		return err
+	}
 	checksumSpec, err := ParseChecksumHeaders(rc.r.Header)
 	if err != nil {
 		return err
+	}
+	if !bkt.ObjectLockEnabled && (retention != nil || legalHold != "") {
+		return storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+	}
+	if (retention != nil || legalHold != "" || bkt.ObjectLockDefault != nil) && !hasIntegrityChecksum(checksumSpec) {
+		return WrapError(http.StatusBadRequest, "InvalidRequest", errMsgMissingPutObjectLockChecksum, ErrInvalidRequest)
 	}
 
 	bodyReader, resolveTrailer, idleR, err := rc.wrapRequestBody()
@@ -300,6 +313,8 @@ func (rc *requestContext) handlePutObject() error {
 		Tags:               tags,
 		Preconditions:      cond,
 		Checksum:           checksumSpec,
+		Retention:          retention,
+		LegalHold:          legalHold,
 	})
 	if err != nil {
 		return err
@@ -533,11 +548,21 @@ func (rc *requestContext) handleDeleteObject() error {
 	}); err != nil {
 		return err
 	}
+	bypass, err := parseOptionalBypassGovernanceHeader(rc.r.Header)
+	if err != nil {
+		return err
+	}
+	if bypass {
+		if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
+			return err
+		}
+	}
 
 	out, err := rc.svc.Store.DeleteObject(rc.ctx(), storage.DeleteObjectInput{
-		Bucket:    bkt.Name,
-		Key:       rc.target.Key,
-		VersionID: rc.target.Query.Get("versionId"),
+		Bucket:                    bkt.Name,
+		Key:                       rc.target.Key,
+		VersionID:                 rc.target.Query.Get("versionId"),
+		BypassGovernanceRetention: bypass,
 	})
 	if err != nil {
 		return err
@@ -585,6 +610,10 @@ func (rc *requestContext) handleCopyObject() error {
 	if err != nil {
 		return err
 	}
+	retention, legalHold, err := parseObjectLockWriteInput(rc.r.Header)
+	if err != nil {
+		return err
+	}
 
 	dstBkt, err := rc.loadBucket(rc.target.Bucket)
 	if err != nil {
@@ -609,7 +638,8 @@ func (rc *requestContext) handleCopyObject() error {
 	}
 	if srcBkt.Name == dstBkt.Name && src.Key == rc.target.Key &&
 		src.VersionID == "" && dstBkt.VersioningStatus != storage.VersioningEnabled &&
-		!replaceMeta && !replaceTags && checksumAlg == storage.ChecksumNone {
+		!replaceMeta && !replaceTags && checksumAlg == storage.ChecksumNone &&
+		retention == nil && legalHold == "" {
 		return WrapError(
 			http.StatusBadRequest,
 			"InvalidRequest",
@@ -647,6 +677,8 @@ func (rc *requestContext) handleCopyObject() error {
 		ChecksumAlgorithm:   checksumAlg,
 		SourcePreconditions: srcCond,
 		DestPreconditions:   dstCond,
+		Retention:           retention,
+		LegalHold:           legalHold,
 	})
 	if err != nil {
 		return err

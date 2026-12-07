@@ -28,6 +28,9 @@ const (
 	subVersions
 	subTagging
 	subLifecycle
+	subObjectLock
+	subRetention
+	subLegalHold
 	subPolicy
 	subCORS
 	subDelete
@@ -252,6 +255,9 @@ var allowedSubresourceParams = map[string]subresourceKind{
 	"versions":          subVersions,
 	"tagging":           subTagging,
 	"lifecycle":         subLifecycle,
+	"object-lock":       subObjectLock,
+	"retention":         subRetention,
+	"legal-hold":        subLegalHold,
 	"policy":            subPolicy,
 	"cors":              subCORS,
 	"delete":            subDelete,

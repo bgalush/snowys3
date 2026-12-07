@@ -1317,7 +1317,14 @@
             "name": "force",
             "in": "query",
             "required": false,
-            "description": "When true, aborts active multipart uploads and deletes all objects before deleting the bucket",
+            "description": "When true, aborts active multipart uploads and deletes all unlocked object versions before deleting the bucket",
+            "schema": { "type": "boolean", "default": false }
+          },
+          {
+            "name": "bypass_governance",
+            "in": "query",
+            "required": false,
+            "description": "When true alongside force=true, bypasses active GOVERNANCE retention while still refusing COMPLIANCE retention and LegalHold ON",
             "schema": { "type": "boolean", "default": false }
           }
         ],
@@ -1350,7 +1357,7 @@
             }
           },
           "409": {
-            "description": "Bucket is not empty",
+            "description": "Bucket is not empty or contains locked object versions",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ErrorResponse" }
@@ -1358,7 +1365,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (invalid force query parameter)",
+            "description": "Validation failed (invalid force or bypass_governance query parameter)",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ErrorResponse" }
@@ -2022,6 +2029,10 @@
         "type": "string",
         "enum": ["private", "download", "public"]
       },
+      "VersioningStatus": {
+        "type": "string",
+        "enum": ["unversioned", "enabled", "suspended"]
+      },
       "ScrubberSummary": {
         "type": "object",
         "required": ["state", "last_run_at", "last_verified_at"],
@@ -2239,6 +2250,8 @@
           "owner",
           "anonymous_access",
           "cors_rules",
+          "versioning_status",
+          "object_lock_enabled",
           "max_bytes",
           "max_objects",
           "logical_bytes",
@@ -2254,6 +2267,8 @@
           "owner": { "type": ["string", "null"] },
           "anonymous_access": { "$ref": "#/components/schemas/AnonymousAccess" },
           "cors_rules": { "type": ["string", "null"] },
+          "versioning_status": { "$ref": "#/components/schemas/VersioningStatus" },
+          "object_lock_enabled": { "type": "boolean" },
           "max_bytes": { "type": "integer", "format": "int64" },
           "max_objects": { "type": "integer", "format": "int64" },
           "logical_bytes": { "type": "integer", "format": "int64" },
@@ -2281,6 +2296,7 @@
             ]
           },
           "cors_rules": { "type": ["string", "null"] },
+          "object_lock_enabled": { "type": "boolean", "default": false },
           "max_bytes": { "type": "integer", "format": "int64", "minimum": 0 },
           "max_objects": { "type": "integer", "format": "int64", "minimum": 0 },
           "owner": { "type": "string" }
@@ -2457,6 +2473,7 @@
           "expired_objects",
           "expired_delete_markers",
           "expired_noncurrent_versions",
+          "skipped_locked_versions",
           "aborted_multiparts",
           "bytes_reclaimed"
         ],
@@ -2467,6 +2484,7 @@
           "expired_objects": { "type": "integer", "format": "int64" },
           "expired_delete_markers": { "type": "integer", "format": "int64" },
           "expired_noncurrent_versions": { "type": "integer", "format": "int64" },
+          "skipped_locked_versions": { "type": "integer", "format": "int64" },
           "aborted_multiparts": { "type": "integer", "format": "int64" },
           "bytes_reclaimed": { "type": "integer", "format": "int64" }
         }

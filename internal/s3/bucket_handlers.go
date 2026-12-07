@@ -86,18 +86,23 @@ func (rc *requestContext) handleCreateBucket() error {
 	if err != nil {
 		return err
 	}
+	objectLockEnabled, err := parseOptionalBucketObjectLockHeader(rc.r.Header)
+	if err != nil {
+		return err
+	}
 	if err := drainOptionalCreateBucketBody(rc); err != nil {
 		return err
 	}
 
 	ownerID := cred.Owner.ID
 	created, err := rc.svc.Store.CreateBucket(rc.ctx(), storage.CreateBucketInput{
-		Name:            rc.target.Bucket,
-		StorageType:     storageType,
-		OwnerID:         &ownerID,
-		AnonymousAccess: storage.AccessPrivate,
-		MaxBytes:        rc.svc.DefaultBucketMaxBytes,
-		MaxObjects:      rc.svc.DefaultBucketMaxObjects,
+		Name:              rc.target.Bucket,
+		StorageType:       storageType,
+		OwnerID:           &ownerID,
+		AnonymousAccess:   storage.AccessPrivate,
+		ObjectLockEnabled: objectLockEnabled,
+		MaxBytes:          rc.svc.DefaultBucketMaxBytes,
+		MaxObjects:        rc.svc.DefaultBucketMaxObjects,
 	})
 	if err != nil {
 		return err
@@ -932,6 +937,15 @@ func (rc *requestContext) handleDeleteObjects() error {
 	if err != nil {
 		return err
 	}
+	bypass, err := parseOptionalBypassGovernanceHeader(rc.r.Header)
+	if err != nil {
+		return err
+	}
+	if bypass {
+		if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
+			return err
+		}
+	}
 
 	data, err := rc.readAndVerifyBody(MaxBulkXMLBytes, ErrMalformedXML, true)
 	if err != nil {
@@ -948,7 +962,7 @@ func (rc *requestContext) handleDeleteObjects() error {
 	)
 
 	for _, item := range delReq.Objects {
-		delObj, delErr := rc.deleteSingleBatchItem(cred, &bkt, item)
+		delObj, delErr := rc.deleteSingleBatchItem(cred, &bkt, item, bypass)
 		if delErr != nil {
 			errs = append(errs, *delErr)
 			continue
@@ -961,7 +975,7 @@ func (rc *requestContext) handleDeleteObjects() error {
 	return rc.writeXML(http.StatusOK, BuildDeleteResult(deleted, errs))
 }
 
-func (rc *requestContext) deleteSingleBatchItem(cred *s3auth.Credential, bkt *storage.Bucket, item DeleteObjectIdentifier) (DeletedObject, *DeleteError) {
+func (rc *requestContext) deleteSingleBatchItem(cred *s3auth.Credential, bkt *storage.Bucket, item DeleteObjectIdentifier, bypassGovernance bool) (DeletedObject, *DeleteError) {
 	if err := s3auth.Authorize(rc.ctx(), cred, bkt, s3auth.AuthzRequest{
 		Action: models.PermDelete,
 		Key:    item.Key,
@@ -975,9 +989,10 @@ func (rc *requestContext) deleteSingleBatchItem(cred *s3auth.Credential, bkt *st
 		}
 	}
 	out, err := rc.svc.Store.DeleteObject(rc.ctx(), storage.DeleteObjectInput{
-		Bucket:    bkt.Name,
-		Key:       item.Key,
-		VersionID: item.VersionID,
+		Bucket:                    bkt.Name,
+		Key:                       item.Key,
+		VersionID:                 item.VersionID,
+		BypassGovernanceRetention: bypassGovernance,
 	})
 	if err != nil {
 		apiErr := MapError(err)
