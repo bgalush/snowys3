@@ -354,22 +354,23 @@ type UpdateBucketInput struct {
 }
 
 type PutObjectInput struct {
-	Bucket             string
-	Key                string
-	ContentLength      int64 // >= 0 if known, < 0 if unknown/chunked
-	Body               io.Reader
-	ContentType        string
-	CacheControl       string
-	ContentDisposition string
-	ContentEncoding    string
-	ContentLanguage    string
-	Expires            string
-	UserMetadata       map[string]string
-	Tags               map[string]string
-	Preconditions      Preconditions
-	Checksum           ChecksumSpec
-	Retention          *ObjectRetention
-	LegalHold          string // "" | "ON" | "OFF"
+	Bucket                                    string
+	Key                                       string
+	ContentLength                             int64 // >= 0 if known, < 0 if unknown/chunked
+	Body                                      io.Reader
+	ContentType                               string
+	CacheControl                              string
+	ContentDisposition                        string
+	ContentEncoding                           string
+	ContentLanguage                           string
+	Expires                                   string
+	UserMetadata                              map[string]string
+	Tags                                      map[string]string
+	Preconditions                             Preconditions
+	Checksum                                  ChecksumSpec
+	Retention                                 *ObjectRetention
+	LegalHold                                 string // "" | "ON" | "OFF"
+	RequireIntegrityHeaderForDefaultRetention bool
 }
 
 type GetObjectInput struct {

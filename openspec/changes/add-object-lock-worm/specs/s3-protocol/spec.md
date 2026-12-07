@@ -45,7 +45,7 @@ Protocol compatibility SHALL be verified continuously against the pure-Go Tigris
 - **THEN** Object Lock, retention, legal hold, and governance-bypass tests pass on `cas` (and are automatically excluded on `filetree` alongside versioning), and teardown clears legal holds and passes `BypassGovernanceRetention=True` to purge locked test buckets cleanly
 
 ### Requirement: Object Versioning Protocol Semantics
-On `cas` and `memory` buckets, the S3 data plane SHALL implement `Get/PutBucketVersioning` (`Enabled`|`Suspended`, `admin`/owner only; `<MfaDelete>Disabled</MfaDelete>` accepted, `Enabled` `501`; `Suspended` `400 InvalidBucketState` once Object Lock is enabled), `ListObjectVersions` (`?versions`), and version-aware ops. Unversioned `DeleteObject` MUST insert a delete marker; reading one returns `404` without `?versionId=` and `405` with `?versionId=`.
+On `cas` and `memory` buckets, the S3 data plane SHALL implement `Get/PutBucketVersioning` (`Enabled`|`Suspended`, `admin`/owner only; `<MfaDelete>Disabled</MfaDelete>` accepted, `Enabled` `501`; `Suspended` `409 InvalidBucketState` once Object Lock is enabled), `ListObjectVersions` (`?versions`), and version-aware ops. Unversioned `DeleteObject` MUST insert a delete marker; reading one returns `404` without `?versionId=` and `405` with `?versionId=`.
 
 #### Scenario: Overwriting and deleting an object on an Enabled bucket preserves history
 - **WHEN** a client enables versioning on a `cas` bucket, uploads `doc.txt` twice, and calls `DeleteObject` without `?versionId=`
@@ -57,7 +57,7 @@ On `cas` and `memory` buckets, the S3 data plane SHALL implement `Get/PutBucketV
 
 #### Scenario: Suspending versioning rejected once Object Lock is enabled
 - **WHEN** a bucket owner calls `PutBucketVersioning` with `<Status>Suspended</Status>` on a `cas` or `memory` bucket that has Object Lock enabled
-- **THEN** the server rejects the request with `400 InvalidBucketState` and leaves versioning `Enabled`
+- **THEN** the server rejects the request with `409 InvalidBucketState` and leaves versioning `Enabled`
 
 #### Scenario: Targeting a delete marker with versionId returns 405 MethodNotAllowed
 - **WHEN** a client sends `GetObject` or `HeadObject` with `?versionId=<markerId>` targeting a delete marker
@@ -117,7 +117,7 @@ On `cas` and `memory` buckets, S3 SHALL enable Object Lock at creation (`CreateB
 
 #### Scenario: DefaultRetention rejects simultaneous Days and Years or non-positive values
 - **WHEN** a bucket owner submits `PutObjectLockConfiguration` specifying both `<Days>` and `<Years>`, a non-positive value, or an invalid `<Mode>`
-- **THEN** the server rejects the request with `400 MalformedXML` (or `400 InvalidArgument`) without modifying bucket configuration
+- **THEN** the server rejects the request with `400 MalformedXML` or `400 InvalidRetentionPeriod` (for non-positive `Days`/`Years`) without modifying bucket configuration
 
 ### Requirement: Object Lock Write-Time Headers and Default Retention
 On Object Lock-enabled `cas` and `memory` buckets, `PutObject`, `CopyObject`, `CreateMultipartUpload` -> `CompleteMultipartUpload`, and browser `POST` SHALL validate `x-amz-object-lock-mode`, `x-amz-object-lock-retain-until-date`, and `x-amz-object-lock-legal-hold`, and apply bucket `<DefaultRetention>` at commit time when explicit retention headers are omitted. `CopyObject` MUST NOT implicitly copy source lock state; authenticated `GetObject`/`HeadObject` emit lock headers.
@@ -137,9 +137,9 @@ On Object Lock-enabled buckets, S3 SHALL implement `Get/PutObjectRetention` (`?r
 - **WHEN** an object version is locked with `COMPLIANCE` retention expiring in the future and even an `admin` sends `DeleteObject` with `?versionId=` and `x-amz-bypass-governance-retention: true`, or sends `PutObjectRetention` attempting to shorten `RetainUntilDate` or switch to `GOVERNANCE`
 - **THEN** every such request fails with `403 AccessDenied` and the version remains immutable, whereas extending `RetainUntilDate` further into the future succeeds
 
-#### Scenario: GOVERNANCE retention enforces bypass header for deletion or shortening
-- **WHEN** an object version is locked with active `GOVERNANCE` retention and the bucket owner attempts `DeleteObject` with `?versionId=` or `PutObjectRetention` shortening `RetainUntilDate` without versus with `x-amz-bypass-governance-retention: true`
-- **THEN** the request without the bypass header fails with `403 AccessDenied`, while the authorized request with `x-amz-bypass-governance-retention: true` succeeds (and extending `RetainUntilDate` forward or upgrading to `COMPLIANCE` succeeds without bypass)
+#### Scenario: GOVERNANCE retention enforces bypass header for deletion, shortening, or mode change
+- **WHEN** an object version is locked with active `GOVERNANCE` retention and the bucket owner attempts `DeleteObject` with `?versionId=` or `PutObjectRetention` shortening `RetainUntilDate` or changing mode to `COMPLIANCE` without versus with `x-amz-bypass-governance-retention: true`
+- **THEN** the request without the bypass header fails with `403 AccessDenied`, while the authorized request with `x-amz-bypass-governance-retention: true` succeeds (and extending `RetainUntilDate` forward in `GOVERNANCE` mode succeeds without bypass)
 
 #### Scenario: LegalHold ON blocks permanent deletion independently of retention and bypass headers
 - **WHEN** an object version has `LegalHold: ON` and an `admin` sends `DeleteObject` with `?versionId=` and `x-amz-bypass-governance-retention: true`

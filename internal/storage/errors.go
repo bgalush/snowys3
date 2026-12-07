@@ -95,6 +95,20 @@ type S3Error struct {
 	Err        error
 }
 
+// NewConflictBucketStateError builds a 409 Conflict InvalidBucketState *S3Error
+// wrapping ErrInvalidBucketState (used by Object Lock bucket-state conflicts per AWS S3).
+func NewConflictBucketStateError(message string) *S3Error {
+	if message == "" {
+		message = ErrInvalidBucketState.Error()
+	}
+	return &S3Error{
+		HTTPStatus: http.StatusConflict,
+		Code:       "InvalidBucketState",
+		Message:    message,
+		Err:        ErrInvalidBucketState,
+	}
+}
+
 // NewS3Error wraps a storage sentinel error with an explicit message and canonical S3 metadata.
 func NewS3Error(sentinel error, message string) *S3Error {
 	status := http.StatusInternalServerError

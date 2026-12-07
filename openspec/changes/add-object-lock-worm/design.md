@@ -31,15 +31,15 @@ See `proposal.md` for motivation. SnowyS3 `v0.3.0` already supports S3 Object Ve
 2. **Storage Backend Boundary (`cas` & `memory` Only) and Modern Dual-Path Enablement:**
    - Reject Object Lock on `filetree` across every entrypoint: S3 `CreateBucket` (`x-amz-bucket-object-lock-enabled: true`) -> `400 InvalidBucketState`, Control-Plane `POST /snowy/api/v1/buckets` (`"object_lock_enabled": true`) -> `422 Unprocessable Entity`, and S3 `PutObjectLockConfiguration` -> `400 InvalidBucketState` (`"filetree buckets do not support object lock"`).
    - Enable Object Lock on `cas`/`memory` via two paths: (1) creation-time (`CreateBucket` with case-insensitive `x-amz-bucket-object-lock-enabled: true` or Control-Plane `"object_lock_enabled": true`) atomically sets `versioning_status = 'enabled'` and `object_lock_enabled = true`; (2) post-creation `PutObjectLockConfiguration` on an existing `Enabled` versioned bucket sets `object_lock_enabled = true` (and optional `<DefaultRetention>`), rejecting unversioned or `Suspended` buckets with `InvalidBucketState` (`400` or `409`).
-   - Once `object_lock_enabled == true`, `SetBucketVersioning(Suspended)` MUST fail atomically with `400 InvalidBucketState` (`"A bucket with Object Lock enabled cannot have versioning suspended"`).
+   - Once `object_lock_enabled == true`, `SetBucketVersioning(Suspended)` MUST fail atomically with `409 InvalidBucketState` (`"A bucket with Object Lock enabled cannot have versioning suspended"`).
    - *Alternative rejected:* Creation-only Object Lock enablement (legacy pre-2023 AWS behavior). Modern AWS S3, Ceph `s3-tests`, and operators expect `PutObjectLockConfiguration` to work on existing `Enabled` versioned buckets without recreating buckets.
 
 3. **Backup-Safe RBAC Threat Model (`s3auth.CanManageBucketConfig`):**
    - Partition Object Lock permissions explicitly to neutralize compromised backup credentials (e.g., `restic`/`kopia` keys holding `read,write,delete` bucket grants):
      - `GetObjectLockConfiguration`, `PutObjectLockConfiguration`: `admin` and bucket owner ONLY (`CanManageBucketConfig`).
      - `GetObjectRetention`, `GetObjectLegalHold`: authenticated bucket `PermRead` (anonymous callers receive `403 AccessDenied`, and anonymous `GetObject`/`HeadObject` omit `x-amz-object-lock-*` headers).
-     - `PutObjectRetention` without `x-amz-bypass-governance-retention: true` (initial set, forward extension, `GOVERNANCE` -> `COMPLIANCE` upgrade): authenticated bucket `PermWrite`.
-     - `PutObjectRetention`, `DeleteObject`, `DeleteObjects` WITH `x-amz-bypass-governance-retention: true`, plus `PutObjectLegalHold` (`ON` or `OFF`): `admin` and bucket owner ONLY (`CanManageBucketConfig`).
+     - `PutObjectRetention` without `x-amz-bypass-governance-retention: true` (initial set or forward extension in the same mode): authenticated bucket `PermWrite`.
+     - `PutObjectRetention` (shortening, clearing, or changing active `GOVERNANCE` mode to `COMPLIANCE`), `DeleteObject`, `DeleteObjects` WITH `x-amz-bypass-governance-retention: true`, plus `PutObjectLegalHold` (`ON` or `OFF`): `admin` and bucket owner ONLY (`CanManageBucketConfig`).
    - *Alternative rejected:* Allowing delegated `delete` or `write` keys to pass `x-amz-bypass-governance-retention: true` or call `PutObjectLegalHold(OFF)`. That would let ransomware holding a backup key trivially defeat `GOVERNANCE` retention and legal holds.
 
 4. **Write-Time Headers, Commit-Time `<DefaultRetention>`, and AWS Integrity Header Enforcement:**

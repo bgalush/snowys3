@@ -229,7 +229,7 @@ func parseRetentionPeriodInt(raw, field string) (int, error) {
 		return 0, malformedXMLError(fmt.Sprintf("DefaultRetention %s must be a valid 32-bit integer.", field))
 	}
 	if v <= 0 {
-		return 0, invalidArgError(fmt.Sprintf("Default retention period %s must be a positive integer value.", field))
+		return 0, WrapError(http.StatusBadRequest, "InvalidRetentionPeriod", "Default retention period must be a positive integer value", ErrInvalidArgument)
 	}
 	return int(v), nil
 }

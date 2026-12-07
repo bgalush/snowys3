@@ -3,6 +3,7 @@ package s3
 import (
 	"bytes"
 	"net/http"
+	"slices"
 
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/storage"
@@ -128,7 +129,7 @@ func (rc *requestContext) handlePutObjectRetention() error {
 		return err
 	}
 
-	bypass, err := parseOptionalBypassGovernanceHeader(rc.r.Header)
+	bypass, err := rc.parseBypassGovernanceHeader()
 	if err != nil {
 		return err
 	}
@@ -250,12 +251,22 @@ func parseOptionalBucketObjectLockHeader(h http.Header) (bool, error) {
 	return ParseBucketObjectLockHeader(raw)
 }
 
-func parseOptionalBypassGovernanceHeader(h http.Header) (bool, error) {
-	raw, err := singleOptionalHeader(h, HeaderBypassGovernanceRetention, ErrInvalidArgument)
+func (rc *requestContext) parseBypassGovernanceHeader() (bool, error) {
+	raw, err := singleOptionalHeader(rc.r.Header, HeaderBypassGovernanceRetention, ErrInvalidArgument)
 	if err != nil {
 		return false, err
 	}
-	return ParseBypassGovernanceHeader(raw)
+	bypass, err := ParseBypassGovernanceHeader(raw)
+	if err != nil || !bypass {
+		return bypass, err
+	}
+	// Require x-amz-bypass-governance-retention to be cryptographically signed in SigV4
+	// SignedHeaders so an unsigned bypass header appended to a signed or presigned request
+	// is never honored.
+	if rc.verified == nil || !slices.Contains(rc.verified.SignedHeaders, HeaderBypassGovernanceRetention) {
+		return false, s3auth.ErrAccessDenied
+	}
+	return true, nil
 }
 
 func parseObjectLockWriteInput(h http.Header) (*storage.ObjectRetention, string, error) {

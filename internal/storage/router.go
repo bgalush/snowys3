@@ -259,6 +259,26 @@ func (s *Store) ReapExpiredMultipartUploads(ctx context.Context) (int, error) {
 }
 
 // DeleteBucket resolves the bucket's storage backend and deletes the empty bucket.
+type bucketPurger interface {
+	PurgeBucket(ctx context.Context, name string, bypassGovernance bool) error
+}
+
+// TryAtomicPurgeBucket atomically validates Object Lock immutability and purges
+// all objects, multipart uploads, and the bucket row when the bucket's backend
+// supports atomic lock-checked purging (cas, memory). Returns handled=false when
+// the backend (such as filetree) requires paginated object deletion.
+func (s *Store) TryAtomicPurgeBucket(ctx context.Context, name string, bypassGovernance bool) (bool, error) {
+	b, err := s.resolveBucketBackend(ctx, name)
+	if err != nil {
+		return false, err
+	}
+	purger, ok := b.(bucketPurger)
+	if !ok {
+		return false, nil
+	}
+	return true, purger.PurgeBucket(ctx, name, bypassGovernance)
+}
+
 func (s *Store) DeleteBucket(ctx context.Context, name string) error {
 	b, err := s.resolveBucketBackend(ctx, name)
 	if err != nil {

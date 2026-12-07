@@ -284,7 +284,8 @@ func (rc *requestContext) handlePutObject() error {
 	if !bkt.ObjectLockEnabled && (retention != nil || legalHold != "") {
 		return storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
 	}
-	if (retention != nil || legalHold != "" || bkt.ObjectLockDefault != nil) && !hasIntegrityChecksum(checksumSpec) {
+	hasIntegrity := rc.hasIntegrityChecksum(checksumSpec)
+	if (retention != nil || legalHold != "" || bkt.ObjectLockDefault != nil) && !hasIntegrity {
 		return WrapError(http.StatusBadRequest, "InvalidRequest", errMsgMissingPutObjectLockChecksum, ErrInvalidRequest)
 	}
 
@@ -315,6 +316,7 @@ func (rc *requestContext) handlePutObject() error {
 		Checksum:           checksumSpec,
 		Retention:          retention,
 		LegalHold:          legalHold,
+		RequireIntegrityHeaderForDefaultRetention: !hasIntegrity,
 	})
 	if err != nil {
 		return err
@@ -548,7 +550,7 @@ func (rc *requestContext) handleDeleteObject() error {
 	}); err != nil {
 		return err
 	}
-	bypass, err := parseOptionalBypassGovernanceHeader(rc.r.Header)
+	bypass, err := rc.parseBypassGovernanceHeader()
 	if err != nil {
 		return err
 	}

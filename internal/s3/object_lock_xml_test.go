@@ -40,7 +40,7 @@ func assertObjectLockFuzzError(t *testing.T, err error, allowInvalidArg bool) {
 	if mapped == nil || mapped.Status != http.StatusBadRequest {
 		t.Fatalf("expected 400 error, got %+v (err=%v)", mapped, err)
 	}
-	okCode := mapped.Code == "MalformedXML" || (allowInvalidArg && mapped.Code == "InvalidArgument")
+	okCode := mapped.Code == "MalformedXML" || (allowInvalidArg && (mapped.Code == "InvalidArgument" || mapped.Code == "InvalidRetentionPeriod"))
 	if !okCode {
 		t.Fatalf("unexpected error code %q (err=%v)", mapped.Code, err)
 	}
@@ -170,10 +170,10 @@ func TestParseObjectLockConfigurationXMLErrors(t *testing.T) {
 		{name: "non-integer Days", raw: `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>ten</Days></DefaultRetention></Rule></ObjectLockConfiguration>`, wantCode: "MalformedXML", wantTarget: s3.ErrMalformedXML},
 		{name: "empty Days", raw: `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days></Days></DefaultRetention></Rule></ObjectLockConfiguration>`, wantCode: "MalformedXML", wantTarget: s3.ErrMalformedXML},
 		{name: "overflow int32 Days", raw: `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>2147483648</Days></DefaultRetention></Rule></ObjectLockConfiguration>`, wantCode: "MalformedXML", wantTarget: s3.ErrMalformedXML},
-		{name: "zero Days", raw: `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>0</Days></DefaultRetention></Rule></ObjectLockConfiguration>`, wantCode: "InvalidArgument", wantTarget: s3.ErrInvalidArgument},
-		{name: "negative Days", raw: `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>-5</Days></DefaultRetention></Rule></ObjectLockConfiguration>`, wantCode: "InvalidArgument", wantTarget: s3.ErrInvalidArgument},
-		{name: "zero Years", raw: `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>0</Years></DefaultRetention></Rule></ObjectLockConfiguration>`, wantCode: "InvalidArgument", wantTarget: s3.ErrInvalidArgument},
-		{name: "negative Years", raw: `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>-1</Years></DefaultRetention></Rule></ObjectLockConfiguration>`, wantCode: "InvalidArgument", wantTarget: s3.ErrInvalidArgument},
+		{name: "zero Days", raw: `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>0</Days></DefaultRetention></Rule></ObjectLockConfiguration>`, wantCode: "InvalidRetentionPeriod", wantTarget: s3.ErrInvalidArgument},
+		{name: "negative Days", raw: `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>-5</Days></DefaultRetention></Rule></ObjectLockConfiguration>`, wantCode: "InvalidRetentionPeriod", wantTarget: s3.ErrInvalidArgument},
+		{name: "zero Years", raw: `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>0</Years></DefaultRetention></Rule></ObjectLockConfiguration>`, wantCode: "InvalidRetentionPeriod", wantTarget: s3.ErrInvalidArgument},
+		{name: "negative Years", raw: `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>-1</Years></DefaultRetention></Rule></ObjectLockConfiguration>`, wantCode: "InvalidRetentionPeriod", wantTarget: s3.ErrInvalidArgument},
 	}
 
 	for _, tc := range cases {

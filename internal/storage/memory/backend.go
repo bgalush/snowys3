@@ -488,6 +488,65 @@ func (b *Backend) DeleteBucket(ctx context.Context, name string) error {
 	return nil
 }
 
+// PurgeBucket atomically validates Object Lock immutability across all versions in a
+// `memory` bucket and removes all objects, multipart uploads, and the bucket itself
+// while preserving strict WriterGate -> b.mu lock ordering.
+func (b *Backend) PurgeBucket(ctx context.Context, name string, bypassGovernance bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if name == "" {
+		return storage.ErrInvalidBucketName
+	}
+	if _, err := b.ensureBucket(ctx, name); err != nil {
+		return err
+	}
+
+	purgeLocked := func(now time.Time, onBeforeEvict func() error) error {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+
+		mb, exists := b.buckets[name]
+		if !exists || mb.deleting {
+			return storage.ErrNoSuchBucket
+		}
+		for _, versions := range mb.objects {
+			for _, mo := range versions {
+				if err := storage.CheckObjectDeletable(mo.obj, bypassGovernance, now); err != nil {
+					return err
+				}
+			}
+		}
+		if onBeforeEvict != nil {
+			if err := onBeforeEvict(); err != nil {
+				return err
+			}
+		}
+		for _, versions := range mb.objects {
+			for _, mo := range versions {
+				b.releaseSegmentsLocked(mo.segments)
+			}
+		}
+		for _, up := range mb.uploads {
+			for _, part := range up.parts {
+				b.releaseSegmentsLocked(part.segments)
+			}
+		}
+		delete(b.buckets, name)
+		return nil
+	}
+
+	if b.gate != nil {
+		return b.gate.Write(ctx, func(txCtx context.Context) error {
+			return purgeLocked(date.Now(txCtx).UTC(), func() error {
+				_, delErr := db.Table("buckets").WhereEq("name", name).WhereEq("storage_type", string(storage.StorageMemory)).Delete(txCtx)
+				return delErr
+			})
+		})
+	}
+	return purgeLocked(nowUTC(ctx), nil)
+}
+
 // SetBucketVersioning transitions a `memory` bucket's versioning status to "enabled" or "suspended",
 // persisting the updated status to SQLite when attached.
 func (b *Backend) SetBucketVersioning(ctx context.Context, bucket string, status string) error {
@@ -511,7 +570,7 @@ func (b *Backend) SetBucketVersioning(ctx context.Context, bucket string, status
 			return storage.ErrNoSuchBucket
 		}
 		if mb.bucket.ObjectLockEnabled && status == storage.VersioningSuspended {
-			return storage.NewS3Error(storage.ErrInvalidBucketState, "A bucket with Object Lock enabled cannot have versioning suspended")
+			return storage.NewConflictBucketStateError("A bucket with Object Lock enabled cannot have versioning suspended")
 		}
 		mb.bucket.VersioningStatus = status
 		mb.bucket.UpdatedAt = now
@@ -530,7 +589,7 @@ func (b *Backend) SetBucketVersioning(ctx context.Context, bucket string, status
 				return err
 			}
 			if locked && status == storage.VersioningSuspended {
-				return storage.NewS3Error(storage.ErrInvalidBucketState, "A bucket with Object Lock enabled cannot have versioning suspended")
+				return storage.NewConflictBucketStateError("A bucket with Object Lock enabled cannot have versioning suspended")
 			}
 			n, err := db.Table("buckets").
 				WhereEq("name", bucket).
@@ -689,7 +748,7 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 		}
 
 		now := nowUTC(ctx)
-		if err := storage.ValidateWriteObjectLock(bkt.bucket.ObjectLockEnabled, in.Retention, in.LegalHold, now); err != nil {
+		if err := validateMemPutLockLocked(bkt, in, now); err != nil {
 			return err
 		}
 		blob := b.acquireBlobLocked(shaHex, data, newSize)
@@ -737,6 +796,16 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 		return storage.Object{}, err
 	}
 	return committed, nil
+}
+
+func validateMemPutLockLocked(bkt *memBucket, in storage.PutObjectInput, now time.Time) error {
+	if err := storage.ValidateWriteObjectLock(bkt.bucket.ObjectLockEnabled, in.Retention, in.LegalHold, now); err != nil {
+		return err
+	}
+	if in.RequireIntegrityHeaderForDefaultRetention && bkt.bucket.ObjectLockDefault != nil {
+		return storage.NewS3Error(storage.ErrInvalidRequest, "Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters")
+	}
+	return nil
 }
 
 // GetObject retrieves object metadata and a zero-copy range reader without locking during reads.
@@ -2769,7 +2838,7 @@ func (b *Backend) PutObjectLockConfiguration(ctx context.Context, bucket string,
 			return storage.ErrNoSuchBucket
 		}
 		if mb.bucket.VersioningStatus != storage.VersioningEnabled {
-			return storage.NewS3Error(storage.ErrInvalidBucketState, "Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration")
+			return storage.NewConflictBucketStateError("Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration")
 		}
 		mb.bucket.ObjectLockEnabled = true
 		mb.bucket.ObjectLockDefault = storage.CloneObjectLockDefault(cfg.DefaultRetention)
@@ -2790,7 +2859,7 @@ func (b *Backend) PutObjectLockConfiguration(ctx context.Context, bucket string,
 				return err
 			}
 			if verStatus != storage.VersioningEnabled {
-				return storage.NewS3Error(storage.ErrInvalidBucketState, "Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration")
+				return storage.NewConflictBucketStateError("Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration")
 			}
 			n, err := db.Table("buckets").
 				WhereEq("name", bucket).

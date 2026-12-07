@@ -507,7 +507,7 @@ func (rc *requestContext) readAndVerifyBodyOpts(maxBytes int64, tooLargeErr erro
 	if err != nil {
 		return nil, err
 	}
-	if missingChecksumMsg != "" && !hasIntegrityChecksum(spec) {
+	if missingChecksumMsg != "" && !rc.hasIntegrityChecksum(spec) {
 		return nil, WrapError(http.StatusBadRequest, "InvalidRequest", missingChecksumMsg, ErrInvalidRequest)
 	}
 
@@ -543,8 +543,11 @@ func (rc *requestContext) readAndVerifyBodyOpts(maxBytes int64, tooLargeErr erro
 	return data, nil
 }
 
-func hasIntegrityChecksum(spec storage.ChecksumSpec) bool {
-	return spec.ContentMD5 != "" || spec.Algorithm != storage.ChecksumNone
+func (rc *requestContext) hasIntegrityChecksum(spec storage.ChecksumSpec) bool {
+	if spec.ContentMD5 != "" || spec.Expected != "" {
+		return true
+	}
+	return rc.verified != nil && rc.verified.TrailerAlgorithm != storage.ChecksumNone
 }
 
 func parseBodyChecksumSpec(h http.Header, verifyAdditional bool) (storage.ChecksumSpec, error) {

@@ -281,6 +281,88 @@ func (b *Backend) DeleteBucket(ctx context.Context, name string) error {
 	})
 }
 
+// PurgeBucket atomically validates Object Lock immutability across all object
+// versions in the bucket, removes all multipart uploads, objects, and the bucket
+// row inside a single WriterGate transaction, and unlinks orphaned blobs after
+// releasing the write gate.
+func (b *Backend) PurgeBucket(ctx context.Context, name string, bypassGovernance bool) error {
+	refs, err := sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) ([]blobRef, error) {
+		bucket, err := selectCASBucketByName(txCtx, name)
+		if err != nil {
+			return nil, err
+		}
+
+		now := date.Now(txCtx).UTC()
+		type lockRow struct {
+			RetentionMode   *string    `db:"retention_mode"`
+			RetainUntilDate *time.Time `db:"retain_until_date"`
+			LegalHoldStatus *string    `db:"legal_hold_status"`
+		}
+		lockedRows, err := db.Select[lockRow](txCtx, `
+			SELECT retention_mode, retain_until_date, legal_hold_status
+			FROM objects
+			WHERE bucket_id = ?
+			  AND is_delete_marker = 0
+			  AND (legal_hold_status = 'ON' OR retain_until_date IS NOT NULL)
+		`, bucket.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range lockedRows {
+			if err := storage.CheckObjectDeletable(storage.Object{
+				IsDeleteMarker: false,
+				Retention:      storage.ObjectRetentionFromColumns(r.RetentionMode, r.RetainUntilDate),
+				LegalHold:      derefString(r.LegalHoldStatus),
+			}, bypassGovernance, now); err != nil {
+				return nil, err
+			}
+		}
+
+		blobRefs, err := db.Select[blobRef](txCtx, `
+			SELECT DISTINCT b.id, b.sha256, b.storage_key
+			FROM blobs b
+			WHERE b.id IN (
+				SELECT os.blob_id
+				FROM object_segments os
+				JOIN objects o ON o.id = os.object_id
+				WHERE o.bucket_id = ?
+				UNION
+				SELECT mp.blob_id
+				FROM multipart_parts mp
+				JOIN multipart_uploads mu ON mu.id = mp.multipart_upload_id
+				WHERE mu.bucket_id = ? AND mp.blob_id IS NOT NULL
+				UNION
+				SELECT mps.blob_id
+				FROM multipart_part_segments mps
+				JOIN multipart_parts mp ON mp.id = mps.multipart_part_id
+				JOIN multipart_uploads mu ON mu.id = mp.multipart_upload_id
+				WHERE mu.bucket_id = ?
+			)
+		`, bucket.ID, bucket.ID, bucket.ID)
+		if err != nil {
+			return nil, err
+		}
+
+		if _, err := db.Exec(txCtx, "DELETE FROM multipart_uploads WHERE bucket_id = ?", bucket.ID); err != nil {
+			return nil, err
+		}
+		if _, err := db.Exec(txCtx, "DELETE FROM objects WHERE bucket_id = ?", bucket.ID); err != nil {
+			return nil, err
+		}
+		if _, err := db.Exec(txCtx, "DELETE FROM buckets WHERE id = ?", bucket.ID); err != nil {
+			return nil, err
+		}
+		return blobRefs, nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(refs) > 0 {
+		return b.eagerUnlinkBlobs(context.WithoutCancel(ctx), refs)
+	}
+	return nil
+}
+
 // SetBucketVersioning transitions a `cas` bucket's versioning status to "enabled" or "suspended".
 func (b *Backend) SetBucketVersioning(ctx context.Context, bucket string, status string) error {
 	if err := storage.ValidateVersioningStatus(status); err != nil {
@@ -292,7 +374,7 @@ func (b *Backend) SetBucketVersioning(ctx context.Context, bucket string, status
 			return err
 		}
 		if bkt.ObjectLockEnabled && status == storage.VersioningSuspended {
-			return storage.NewS3Error(storage.ErrInvalidBucketState, "A bucket with Object Lock enabled cannot have versioning suspended")
+			return storage.NewConflictBucketStateError("A bucket with Object Lock enabled cannot have versioning suspended")
 		}
 		_, err = db.Exec(txCtx, "UPDATE buckets SET versioning_status = ?, updated_at = ? WHERE id = ?", status, date.Now(txCtx).UTC(), bkt.ID)
 		return err
@@ -380,8 +462,9 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	}
 
 	obj, oldBlobs, err := b.commitPutObjectUnderDigestLock(ctx, res, &staged, bucket.ID, in.Key, contentType, metaJSON, tagsJSON, hdrs, in.Preconditions, objectWriteLock{
-		retention: in.Retention,
-		legalHold: in.LegalHold,
+		retention:                  in.Retention,
+		legalHold:                  in.LegalHold,
+		requireIntegrityForDefault: in.RequireIntegrityHeaderForDefaultRetention,
 	})
 	if err != nil {
 		return storage.Object{}, err
@@ -404,8 +487,9 @@ type objectHTTPHeaders struct {
 }
 
 type objectWriteLock struct {
-	retention *storage.ObjectRetention
-	legalHold string
+	retention                  *storage.ObjectRetention
+	legalHold                  string
+	requireIntegrityForDefault bool
 }
 
 func (b *Backend) commitPutObjectUnderDigestLock(
@@ -445,6 +529,9 @@ func (b *Backend) commitPutObjectUnderDigestLock(
 		now := date.Now(txCtx).UTC()
 		if err := storage.ValidateWriteObjectLock(bucket.ObjectLockEnabled, lock.retention, lock.legalHold, now); err != nil {
 			return err
+		}
+		if lock.requireIntegrityForDefault && bucket.ObjectLockDefault != nil {
+			return storage.NewS3Error(storage.ErrInvalidRequest, "Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters")
 		}
 		blobID, err := upsertBlobRow(txCtx, staged.sha256Hex, staged.size, staged.storageKey, now)
 		if err != nil {
@@ -3307,7 +3394,7 @@ func (b *Backend) PutObjectLockConfiguration(ctx context.Context, bucket string,
 			return err
 		}
 		if bkt.VersioningStatus != storage.VersioningEnabled {
-			return storage.NewS3Error(storage.ErrInvalidBucketState, "Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration")
+			return storage.NewConflictBucketStateError("Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration")
 		}
 		mode, days, years := storage.DefaultRetentionColumns(cfg.DefaultRetention)
 		_, err = db.Exec(txCtx, `

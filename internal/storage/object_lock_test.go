@@ -225,10 +225,10 @@ func TestStoreObjectLockBucketCreationEnableAndVersioningBlock(t *testing.T) {
 				t.Fatalf("ListBuckets missing %q", bktCreated.Name)
 			}
 
-			// Suspending versioning on an Object Lock bucket must fail with 400 InvalidBucketState.
+			// Suspending versioning on an Object Lock bucket must fail with 409 InvalidBucketState.
 			err = h.store.SetBucketVersioning(h.ctx(), bktCreated.Name, storage.VersioningSuspended)
-			if !errors.Is(err, storage.ErrInvalidBucketState) || storage.StatusCode(err) != http.StatusBadRequest {
-				t.Fatalf("SetBucketVersioning(Suspended) on locked bucket err = %v, want 400 ErrInvalidBucketState", err)
+			if !errors.Is(err, storage.ErrInvalidBucketState) || storage.StatusCode(err) != http.StatusConflict {
+				t.Fatalf("SetBucketVersioning(Suspended) on locked bucket err = %v, want 409 ErrInvalidBucketState", err)
 			}
 			if !strings.Contains(err.Error(), "Object Lock") {
 				t.Fatalf("SetBucketVersioning(Suspended) message = %q, want mention of Object Lock", err.Error())
@@ -476,6 +476,17 @@ func TestStoreObjectLockDefaultRetentionAndWriteTimeHeaders(t *testing.T) {
 				t.Fatalf("mpDone lock = (%+v, %q), want COMPLIANCE %v + ON", mpDone.Retention, mpDone.LegalHold, mpUntil)
 			}
 
+			// Commit-time DefaultRetention integrity check: RequireIntegrityHeaderForDefaultRetention rejects unchecksummed PutObject.
+			if _, err := h.store.PutObject(h.ctx(), storage.PutObjectInput{
+				Bucket:        lockedBkt,
+				Key:           "missing-integrity.txt",
+				ContentLength: 4,
+				Body:          bytes.NewReader([]byte("nope")),
+				RequireIntegrityHeaderForDefaultRetention: true,
+			}); !errors.Is(err, storage.ErrInvalidRequest) {
+				t.Fatalf("PutObject(RequireIntegrityHeaderForDefaultRetention) err = %v, want ErrInvalidRequest", err)
+			}
+
 			// Multipart upload without explicit retention -> stamps bucket DefaultRetention at CompleteMultipartUpload time!
 			upDef, err := h.store.CreateMultipartUpload(h.ctx(), storage.CreateMultipartUploadInput{
 				Bucket: lockedBkt,
@@ -693,7 +704,8 @@ func TestStoreObjectLockWORMTransitionsLegalHoldAndDeleteEnforcement(t *testing.
 				t.Fatalf("GetObjectRetention after clear err = %v, want ErrNoSuchObjectLockConfiguration", err)
 			}
 
-			// Set GOVERNANCE again, then upgrade GOVERNANCE -> COMPLIANCE (same date, no bypass) -> succeeds.
+			// Set GOVERNANCE again: upgrading active GOVERNANCE -> COMPLIANCE without bypass fails (403 AccessDenied),
+			// while upgrading with BypassGovernanceRetention=true succeeds.
 			if err := h.store.PutObjectRetention(h.ctx(), storage.PutObjectRetentionInput{
 				Bucket:    bucket,
 				Key:       "rec.txt",
@@ -707,8 +719,17 @@ func TestStoreObjectLockWORMTransitionsLegalHoldAndDeleteEnforcement(t *testing.
 				Key:       "rec.txt",
 				VersionID: obj.VersionID,
 				Retention: &storage.ObjectRetention{Mode: storage.RetentionModeCompliance, RetainUntilDate: d10},
+			}); !errors.Is(err, storage.ErrObjectLocked) || storage.StatusCode(err) != http.StatusForbidden {
+				t.Fatalf("upgrade GOVERNANCE -> COMPLIANCE without bypass err = %v, want 403 ErrObjectLocked", err)
+			}
+			if err := h.store.PutObjectRetention(h.ctx(), storage.PutObjectRetentionInput{
+				Bucket:                    bucket,
+				Key:                       "rec.txt",
+				VersionID:                 obj.VersionID,
+				Retention:                 &storage.ObjectRetention{Mode: storage.RetentionModeCompliance, RetainUntilDate: d10},
+				BypassGovernanceRetention: true,
 			}); err != nil {
-				t.Fatalf("upgrade GOVERNANCE -> COMPLIANCE: %v", err)
+				t.Fatalf("upgrade GOVERNANCE -> COMPLIANCE with bypass: %v", err)
 			}
 
 			// Active COMPLIANCE: NEVER allow clearing, downgrading, or shortening even WITH BypassGovernanceRetention=true!

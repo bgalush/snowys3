@@ -14,7 +14,7 @@ For `memory` buckets, the system SHALL persist only the `buckets` row in SQLite 
 - **THEN** a subsequent upload is rejected with `403 QuotaExceeded` and all previously committed `memory` objects remain intact
 
 ### Requirement: Bucket Versioning Lifecycle Across Storage Kinds
-Buckets SHALL initialize as `Unversioned`, except `cas`/`memory` buckets created with Object Lock which initialize `Enabled`. Without Object Lock, `PutBucketVersioning` transitions `Unversioned` to `Enabled` and toggles `Enabled`/`Suspended` (never back to `Unversioned`); once Object Lock is enabled, `PutBucketVersioning(Suspended)` MUST fail with `400 InvalidBucketState`. On `filetree`, `PutBucketVersioning` and Object Lock MUST fail with `400 InvalidBucketState`.
+Buckets SHALL initialize as `Unversioned`, except `cas`/`memory` buckets created with Object Lock which initialize `Enabled`. Without Object Lock, `PutBucketVersioning` transitions `Unversioned` to `Enabled` and toggles `Enabled`/`Suspended` (never back to `Unversioned`); once Object Lock is enabled, `PutBucketVersioning(Suspended)` MUST fail with `409 InvalidBucketState`. On `filetree`, `PutBucketVersioning` and Object Lock MUST fail with `400 InvalidBucketState`.
 
 #### Scenario: Enabling and suspending versioning on a CAS or memory bucket
 - **WHEN** a bucket owner calls `PutBucketVersioning` with `Status=Enabled` followed by `Status=Suspended` on a `cas` or `memory` bucket without Object Lock enabled
@@ -22,7 +22,7 @@ Buckets SHALL initialize as `Unversioned`, except `cas`/`memory` buckets created
 
 #### Scenario: Suspending versioning rejected on Object Lock-enabled bucket
 - **WHEN** a bucket owner calls `PutBucketVersioning` with `Status=Suspended` on a `cas` or `memory` bucket with `object_lock_enabled = true`
-- **THEN** the server rejects the request with `400 InvalidBucketState` and leaves `versioning_status = 'enabled'`
+- **THEN** the server rejects the request with `409 InvalidBucketState` and leaves `versioning_status = 'enabled'`
 
 #### Scenario: PutBucketVersioning rejected on filetree buckets
 - **WHEN** an owner or admin calls `PutBucketVersioning` with `Status=Enabled` or `Status=Suspended` on a `filetree` bucket

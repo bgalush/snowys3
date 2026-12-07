@@ -63,14 +63,14 @@ func TestS3ObjectLockCoreLifecycleAndBackends(t *testing.T) {
 				t.Fatalf("unexpected initial ObjectLockConfiguration: %+v", lockCfg.ObjectLockConfiguration)
 			}
 
-			// Suspending versioning on an Object Lock bucket MUST fail with 400 InvalidBucketState.
+			// Suspending versioning on an Object Lock bucket MUST fail with 409 InvalidBucketState.
 			_, err = adminClient.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
 				Bucket: aws.String(lockedBucket),
 				VersioningConfiguration: &types.VersioningConfiguration{
 					Status: types.BucketVersioningStatusSuspended,
 				},
 			})
-			assertS3Error(t, err, http.StatusBadRequest, "InvalidBucketState")
+			assertS3Error(t, err, http.StatusConflict, "InvalidBucketState")
 
 			// 2. Existing bucket dual-path enablement.
 			existingBucket := fmt.Sprintf("ol-exist-%s", kind)
@@ -81,16 +81,16 @@ func TestS3ObjectLockCoreLifecycleAndBackends(t *testing.T) {
 			})
 			assertS3Error(t, err, http.StatusNotFound, "ObjectLockConfigurationNotFoundError")
 
-			// PutObjectLockConfiguration on unversioned bucket -> 400 InvalidBucketState.
+			// PutObjectLockConfiguration on unversioned bucket -> 409 InvalidBucketState.
 			_, err = adminClient.PutObjectLockConfiguration(ctx, &s3.PutObjectLockConfigurationInput{
 				Bucket: aws.String(existingBucket),
 				ObjectLockConfiguration: &types.ObjectLockConfiguration{
 					ObjectLockEnabled: types.ObjectLockEnabledEnabled,
 				},
 			})
-			assertS3Error(t, err, http.StatusBadRequest, "InvalidBucketState")
+			assertS3Error(t, err, http.StatusConflict, "InvalidBucketState")
 
-			// Enable versioning, then enable Object Lock with DefaultRetention (GOVERNANCE, 30 days).
+			// Enable versioning, reject Days <= 0 with 400 InvalidRetentionPeriod, then enable Object Lock with DefaultRetention (GOVERNANCE, 30 days).
 			if _, err := adminClient.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
 				Bucket: aws.String(existingBucket),
 				VersioningConfiguration: &types.VersioningConfiguration{
@@ -99,6 +99,20 @@ func TestS3ObjectLockCoreLifecycleAndBackends(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("PutBucketVersioning Enabled: %v", err)
 			}
+
+			_, err = adminClient.PutObjectLockConfiguration(ctx, &s3.PutObjectLockConfigurationInput{
+				Bucket: aws.String(existingBucket),
+				ObjectLockConfiguration: &types.ObjectLockConfiguration{
+					ObjectLockEnabled: types.ObjectLockEnabledEnabled,
+					Rule: &types.ObjectLockRule{
+						DefaultRetention: &types.DefaultRetention{
+							Mode: types.ObjectLockRetentionModeGovernance,
+							Days: aws.Int32(0),
+						},
+					},
+				},
+			})
+			assertS3Error(t, err, http.StatusBadRequest, "InvalidRetentionPeriod")
 
 			if _, err := adminClient.PutObjectLockConfiguration(ctx, &s3.PutObjectLockConfigurationInput{
 				Bucket: aws.String(existingBucket),
@@ -332,6 +346,18 @@ func TestS3ObjectLockCoreLifecycleAndBackends(t *testing.T) {
 				t.Fatalf("PutObject free: %v", err)
 			}
 			freeVerID := aws.ToString(putFree.VersionId)
+
+			// Active GOVERNANCE -> COMPLIANCE without bypass returns 403 AccessDenied.
+			_, err = adminClient.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{
+				Bucket:    aws.String(lockedBucket),
+				Key:       aws.String("gov.bin"),
+				VersionId: aws.String(govVerID),
+				Retention: &types.ObjectLockRetention{
+					Mode:            types.ObjectLockRetentionModeCompliance,
+					RetainUntilDate: aws.Time(future4h),
+				},
+			})
+			assertS3Error(t, err, http.StatusForbidden, "AccessDenied")
 
 			// DeleteObjects without bypass deletes free.bin and returns AccessDenied for gov.bin.
 			batchOut, err := adminClient.DeleteObjects(ctx, &s3.DeleteObjectsInput{
@@ -699,6 +725,14 @@ func TestS3ObjectLockIntegrityHeaderEnforcement(t *testing.T) {
 		t.Fatalf("PutObjectLockConfiguration without checksum = (%d, %s), want 400 InvalidRequest", status, body)
 	}
 
+	// Algorithm-only header (no digest value and no streaming trailer) MUST still be rejected with 400 InvalidRequest.
+	status, body = env.doSignedRawS3(t, http.MethodPut, "/"+bucket+"?object-lock", lockXML, map[string]string{
+		"x-amz-checksum-algorithm": "SHA256",
+	})
+	if status != http.StatusBadRequest || !strings.Contains(body, "<Code>InvalidRequest</Code>") {
+		t.Fatalf("PutObjectLockConfiguration algorithm-only header = (%d, %s), want 400 InvalidRequest", status, body)
+	}
+
 	// Bad digest -> 400 BadDigest.
 	status, body = env.doSignedRawS3(t, http.MethodPut, "/"+bucket+"?object-lock", lockXML, map[string]string{
 		"Content-MD5": computeMD5B64([]byte("wrong-payload")),
@@ -752,6 +786,15 @@ func TestS3ObjectLockIntegrityHeaderEnforcement(t *testing.T) {
 	})
 	if status != http.StatusBadRequest || !strings.Contains(body, "<Code>InvalidRequest</Code>") {
 		t.Fatalf("PutObject explicit lock without checksum = (%d, %s), want 400 InvalidRequest", status, body)
+	}
+
+	status, body = env.doSignedRawS3(t, http.MethodPut, "/"+noDefBucket+"/explicit.txt", payload, map[string]string{
+		"x-amz-object-lock-mode":              "GOVERNANCE",
+		"x-amz-object-lock-retain-until-date": futureISO,
+		"x-amz-checksum-algorithm":            "SHA256",
+	})
+	if status != http.StatusBadRequest || !strings.Contains(body, "<Code>InvalidRequest</Code>") {
+		t.Fatalf("PutObject explicit lock algorithm-only header = (%d, %s), want 400 InvalidRequest", status, body)
 	}
 
 	status, body = env.doSignedRawS3(t, http.MethodPut, "/"+noDefBucket+"/explicit.txt", payload, map[string]string{
@@ -846,8 +889,49 @@ func TestS3ObjectLockIntegrityHeaderEnforcement(t *testing.T) {
 		t.Fatalf("POST object lock = (mode=%q, lh=%q), want (GOVERNANCE, ON)", headPost.ObjectLockMode, headPost.ObjectLockLegalHoldStatus)
 	}
 
-	// Clearing GOVERNANCE retention via empty <Retention/> with BypassGovernanceRetention=true succeeds.
+	// Clearing GOVERNANCE retention via empty <Retention/> WITHOUT bypass returns 403 AccessDenied.
 	clearXML := []byte(`<Retention xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`)
+	status, body = env.doSignedRawS3(t, http.MethodPut, "/"+noDefBucket+"/post-locked.txt?retention", clearXML, map[string]string{
+		"Content-MD5": computeMD5B64(clearXML),
+	})
+	if status != http.StatusForbidden || !strings.Contains(body, "<Code>AccessDenied</Code>") {
+		t.Fatalf("clear GOVERNANCE retention without bypass = (%d, %s), want 403 AccessDenied", status, body)
+	}
+
+	// Appending an UNSIGNED x-amz-bypass-governance-retention: true header after SigV4 signing MUST be rejected (403 AccessDenied).
+	unsignedBypassReq, err := http.NewRequestWithContext(ctx, http.MethodPut, env.baseURL+"/"+noDefBucket+"/post-locked.txt?retention", bytes.NewReader(clearXML))
+	if err != nil {
+		t.Fatalf("new unsigned bypass request: %v", err)
+	}
+	unsignedBypassReq.ContentLength = int64(len(clearXML))
+	unsignedBypassReq.Header.Set("Content-MD5", computeMD5B64(clearXML))
+	clearSum := sha256.Sum256(clearXML)
+	clearHash := hex.EncodeToString(clearSum[:])
+	unsignedBypassReq.Header.Set("X-Amz-Content-Sha256", clearHash)
+	if err := v4.NewSigner().SignHTTP(
+		ctx,
+		aws.Credentials{AccessKeyID: env.adminKey.AccessKeyID, SecretAccessKey: env.adminKey.SecretAccessKey},
+		unsignedBypassReq,
+		clearHash,
+		"s3",
+		testRegion,
+		time.Now().UTC(),
+		func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true },
+	); err != nil {
+		t.Fatalf("SignHTTP unsigned bypass test: %v", err)
+	}
+	unsignedBypassReq.Header.Set("x-amz-bypass-governance-retention", "true")
+	ubResp, err := env.httpClient.Do(unsignedBypassReq)
+	if err != nil {
+		t.Fatalf("do unsigned bypass request: %v", err)
+	}
+	ubBody, _ := io.ReadAll(ubResp.Body)
+	_ = ubResp.Body.Close()
+	if ubResp.StatusCode != http.StatusForbidden || !strings.Contains(string(ubBody), "<Code>AccessDenied</Code>") {
+		t.Fatalf("unsigned bypass header = (%d, %s), want 403 AccessDenied", ubResp.StatusCode, string(ubBody))
+	}
+
+	// Clearing GOVERNANCE retention via empty <Retention/> with SIGNED BypassGovernanceRetention=true succeeds.
 	status, body = env.doSignedRawS3(t, http.MethodPut, "/"+noDefBucket+"/post-locked.txt?retention", clearXML, map[string]string{
 		"Content-MD5":                       computeMD5B64(clearXML),
 		"x-amz-bypass-governance-retention": "true",
@@ -860,6 +944,14 @@ func TestS3ObjectLockIntegrityHeaderEnforcement(t *testing.T) {
 		Key:    aws.String("post-locked.txt"),
 	})
 	assertS3Error(t, err, http.StatusNotFound, "NoSuchObjectLockConfiguration")
+
+	// Empty <Retention/> clear on an object with NO retention set without bypass still returns 403 AccessDenied.
+	status, body = env.doSignedRawS3(t, http.MethodPut, "/"+noDefBucket+"/post-locked.txt?retention", clearXML, map[string]string{
+		"Content-MD5": computeMD5B64(clearXML),
+	})
+	if status != http.StatusForbidden || !strings.Contains(body, "<Code>AccessDenied</Code>") {
+		t.Fatalf("clear unset retention without bypass = (%d, %s), want 403 AccessDenied", status, body)
+	}
 
 	// Write-time header validation:
 	// - Unpaired x-amz-object-lock-mode -> 400 InvalidArgument

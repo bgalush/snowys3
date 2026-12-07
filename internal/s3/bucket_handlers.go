@@ -937,7 +937,7 @@ func (rc *requestContext) handleDeleteObjects() error {
 	if err != nil {
 		return err
 	}
-	bypass, err := parseOptionalBypassGovernanceHeader(rc.r.Header)
+	bypass, err := rc.parseBypassGovernanceHeader()
 	if err != nil {
 		return err
 	}

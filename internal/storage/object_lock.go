@@ -2,6 +2,7 @@ package storage
 
 import (
 	"fmt"
+	"net/http"
 	"time"
 )
 
@@ -132,7 +133,12 @@ func ValidateObjectLockConfig(cfg ObjectLockConfig) error {
 		return err
 	}
 	if cfg.DefaultRetention.Days < 0 || cfg.DefaultRetention.Years < 0 {
-		return NewS3Error(ErrInvalidArgument, "Default retention period must be a positive integer")
+		return &S3Error{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       "InvalidRetentionPeriod",
+			Message:    "Default retention period must be a positive integer value",
+			Err:        ErrInvalidArgument,
+		}
 	}
 	hasDays := cfg.DefaultRetention.Days > 0
 	hasYears := cfg.DefaultRetention.Years > 0
@@ -140,7 +146,12 @@ func ValidateObjectLockConfig(cfg ObjectLockConfig) error {
 		return NewS3Error(ErrInvalidArgument, "Default retention period cannot specify both Days and Years")
 	}
 	if !hasDays && !hasYears {
-		return NewS3Error(ErrInvalidArgument, "Default retention period must specify either Days or Years")
+		return &S3Error{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       "InvalidRetentionPeriod",
+			Message:    "Default retention period must be a positive integer value",
+			Err:        ErrInvalidArgument,
+		}
 	}
 	return nil
 }
@@ -216,10 +227,10 @@ func ResolveWriteRetention(bucketDefault *ObjectLockDefaultRetention, explicit *
 //   - Active COMPLIANCE retention can NEVER be cleared, downgraded to GOVERNANCE, or shortened
 //     even when bypassGovernance is true; only extending RetainUntilDate forward (or keeping it
 //     unchanged) in COMPLIANCE mode is permitted.
-//   - Active GOVERNANCE retention cannot be cleared or shortened without bypassGovernance;
-//     extending RetainUntilDate forward (in GOVERNANCE or upgrading to COMPLIANCE) is permitted
+//   - Active GOVERNANCE retention cannot be cleared, shortened, or changed to COMPLIANCE
+//     without bypassGovernance; extending RetainUntilDate forward in GOVERNANCE mode is permitted
 //     without bypassGovernance. With bypassGovernance, clearing (next == nil), shortening to a
-//     future timestamp, or changing mode is permitted.
+//     future timestamp, or changing mode (including GOVERNANCE -> COMPLIANCE) is permitted.
 //   - Any non-nil next retention must specify a valid mode and a RetainUntilDate strictly after now.
 func ValidateRetentionTransition(existing *ObjectRetention, next *ObjectRetention, bypassGovernance bool, now time.Time) (*ObjectRetention, error) {
 	nowUTC := now.UTC()
@@ -229,11 +240,8 @@ func ValidateRetentionTransition(existing *ObjectRetention, next *ObjectRetentio
 		if existingActive && existing.Mode == RetentionModeCompliance {
 			return nil, NewS3Error(ErrObjectLocked, "Access Denied")
 		}
-		if existingActive && !bypassGovernance {
-			return nil, NewS3Error(ErrObjectLocked, "Access Denied")
-		}
 		if !bypassGovernance {
-			return nil, NewS3Error(ErrInvalidRetentionDate, "The retain until date must be in the future!")
+			return nil, NewS3Error(ErrObjectLocked, "Access Denied")
 		}
 		return nil, nil
 	}
@@ -255,7 +263,7 @@ func ValidateRetentionTransition(existing *ObjectRetention, next *ObjectRetentio
 			if next.Mode != RetentionModeCompliance || nextUntil.Before(existingUntil) {
 				return nil, NewS3Error(ErrObjectLocked, "Access Denied")
 			}
-		} else if !bypassGovernance && nextUntil.Before(existingUntil) {
+		} else if !bypassGovernance && (next.Mode != existing.Mode || nextUntil.Before(existingUntil)) {
 			return nil, NewS3Error(ErrObjectLocked, "Access Denied")
 		}
 	}

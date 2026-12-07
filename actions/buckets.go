@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"go.laravel.com/auth"
-	"go.laravel.com/date"
 	"go.laravel.com/model"
 
 	"github.com/bgalush/snowys3/internal/naming"
@@ -288,8 +287,13 @@ func DeleteBucketWithOptions(ctx context.Context, name string, opts DeleteBucket
 	}
 
 	if opts.Force {
-		if err := ensureBucketVersionsDeletable(ctx, svc.Store, bkt.Name, opts.BypassGovernance); err != nil {
+		handled, err := svc.Store.TryAtomicPurgeBucket(ctx, bkt.Name, opts.BypassGovernance)
+		if err != nil {
 			return mapBucketStorageError(err)
+		}
+		if handled {
+			notifyBucketDeleted(svc, bkt.Name)
+			return nil
 		}
 		if _, err := svc.Store.ReapExpiredMultipartUploads(ctx); err != nil {
 			return mapBucketStorageError(err)
@@ -307,40 +311,6 @@ func DeleteBucketWithOptions(ctx context.Context, name string, opts DeleteBucket
 	}
 	notifyBucketDeleted(svc, bkt.Name)
 	return nil
-}
-
-func ensureBucketVersionsDeletable(ctx context.Context, store *storage.Store, bucketName string, bypassGovernance bool) error {
-	maxKeys := 1000
-	now := date.Now(ctx).UTC()
-	var keyMarker, versionIDMarker string
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		page, err := store.ListObjectVersions(ctx, storage.ListObjectVersionsInput{
-			Bucket:          bucketName,
-			KeyMarker:       keyMarker,
-			VersionIDMarker: versionIDMarker,
-			MaxKeys:         &maxKeys,
-		})
-		if err != nil {
-			return err
-		}
-		for _, v := range page.Versions {
-			if err := storage.CheckObjectDeletable(storage.Object{
-				IsDeleteMarker: false,
-				Retention:      v.Retention,
-				LegalHold:      v.LegalHold,
-			}, bypassGovernance, now); err != nil {
-				return err
-			}
-		}
-		if !page.IsTruncated || (page.NextKeyMarker == "" && page.NextVersionIDMarker == "") {
-			return nil
-		}
-		keyMarker = page.NextKeyMarker
-		versionIDMarker = page.NextVersionIDMarker
-	}
 }
 
 func abortAllBucketMultipartUploads(ctx context.Context, store *storage.Store, bucketName string) error {
