@@ -187,6 +187,20 @@ func (r ByteRange) Resolve(objectSize int64) (ResolvedRange, error) {
 	}, nil
 }
 
+// ResolveCopyRange strictly validates and resolves a closed copy-source ByteRange
+// ("bytes=start-end") against objectSize without clamping End to objectSize-1.
+func (r ByteRange) ResolveCopyRange(objectSize int64) (ResolvedRange, error) {
+	if objectSize <= 0 || r.Suffix != 0 || r.Start < 0 || r.End < r.Start || r.End >= objectSize {
+		return ResolvedRange{}, ErrInvalidRange
+	}
+	return ResolvedRange{
+		Start:  r.Start,
+		End:    r.End,
+		Length: r.End - r.Start + 1,
+		Total:  objectSize,
+	}, nil
+}
+
 // ParseByteRange parses a range string ("bytes=start-end", "bytes=start-", "bytes=-N", or the
 // bare range spec without the "bytes=" prefix) and resolves it against objectSize.
 func ParseByteRange(spec string, objectSize int64) (ResolvedRange, error) {
@@ -220,7 +234,7 @@ func ParseCopySourceRange(header string) (ByteRange, error) {
 	if err != nil {
 		return ByteRange{}, err
 	}
-	if br.Suffix > 0 || br.End < 0 {
+	if br.Suffix != 0 || br.End < 0 {
 		return ByteRange{}, ErrInvalidRange
 	}
 	return br, nil
@@ -352,6 +366,7 @@ type ListObjectsOutput struct {
 	Prefix                string
 	Delimiter             string
 	ContinuationToken     string
+	HasContinuationToken  bool
 	NextContinuationToken string
 	StartAfter            string
 	MaxKeys               int

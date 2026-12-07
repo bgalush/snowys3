@@ -723,7 +723,7 @@ func (b *Backend) ListObjectsV2(ctx context.Context, in storage.ListObjectsInput
 			rest := strings.TrimPrefix(row.Key, in.Prefix)
 			if idx := strings.Index(rest, in.Delimiter); idx >= 0 {
 				cp := in.Prefix + rest[:idx+len(in.Delimiter)]
-				if cp == activeCP {
+				if cp <= cursor || cp == activeCP {
 					lastKey = row.Key
 					continue
 				}
@@ -1387,7 +1387,7 @@ func validateUploadPartCopyInput(in storage.UploadPartCopyInput) error {
 	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
 		return fmt.Errorf("%w: versioned copy is not supported in v1", storage.ErrInvalidArgument)
 	}
-	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix > 0 || in.CopySourceRange.End < 0) {
+	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix != 0 || in.CopySourceRange.End < 0) {
 		return storage.ErrInvalidRange
 	}
 	return nil
@@ -1440,7 +1440,7 @@ func resolveCopyPartRange(copyRange *storage.ByteRange, objSize int64) (int64, i
 	if copyRange == nil {
 		return 0, objSize, nil
 	}
-	resolved, err := copyRange.Resolve(objSize)
+	resolved, err := copyRange.ResolveCopyRange(objSize)
 	if err != nil {
 		return 0, 0, err
 	}

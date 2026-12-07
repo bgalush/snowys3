@@ -86,9 +86,12 @@ func ComputeMultipartETag(partETags []string) (string, error) {
 // If-Match -> If-Unmodified-Since -> If-None-Match -> If-Modified-Since.
 //
 // When isWrite is true (PutObject, CopyObject source/dest, UploadPartCopy source,
-// CompleteMultipartUpload, RenameObject), If-None-Match and If-Modified-Since failures
-// return ErrPreconditionFailed (412); when isWrite is false (GetObject, HeadObject),
-// they return ErrNotModified (304).
+// CompleteMultipartUpload, RenameObject), If-Match against a missing target returns
+// ErrNoSuchKey (404 per AWS S3 conditional writes), If-Match mismatch returns
+// ErrPreconditionFailed (412), and If-None-Match / If-Modified-Since failures return
+// ErrPreconditionFailed (412). When isWrite is false (GetObject, HeadObject),
+// If-None-Match / If-Modified-Since failures return *NotModifiedError wrapping
+// ErrNotModified (304) with the object's ETag and LastModified.
 func EvaluatePreconditions(obj *Object, cond Preconditions, isWrite bool) error {
 	var objMod time.Time
 	if obj != nil {
@@ -96,7 +99,13 @@ func EvaluatePreconditions(obj *Object, cond Preconditions, isWrite bool) error 
 	}
 
 	if cond.IfMatch != "" {
-		if obj == nil || !etagMatchesStrong(cond.IfMatch, obj.ETag) {
+		if obj == nil {
+			if isWrite {
+				return ErrNoSuchKey
+			}
+			return ErrPreconditionFailed
+		}
+		if !etagMatchesStrong(cond.IfMatch, obj.ETag) {
 			return ErrPreconditionFailed
 		}
 	} else if cond.IfUnmodifiedSince != nil && obj != nil {
@@ -111,7 +120,7 @@ func EvaluatePreconditions(obj *Object, cond Preconditions, isWrite bool) error 
 			if isWrite {
 				return ErrPreconditionFailed
 			}
-			return ErrNotModified
+			return &NotModifiedError{ETag: obj.ETag, LastModified: obj.UpdatedAt}
 		}
 	} else if cond.IfModifiedSince != nil && obj != nil {
 		ims := cond.IfModifiedSince.UTC().Truncate(time.Second)
@@ -119,7 +128,7 @@ func EvaluatePreconditions(obj *Object, cond Preconditions, isWrite bool) error 
 			if isWrite {
 				return ErrPreconditionFailed
 			}
-			return ErrNotModified
+			return &NotModifiedError{ETag: obj.ETag, LastModified: obj.UpdatedAt}
 		}
 	}
 

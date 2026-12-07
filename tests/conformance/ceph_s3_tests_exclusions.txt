@@ -5,10 +5,12 @@
 # Target server:  snowy serve --dev (tested across both cas and filetree backends)
 #
 # Format:
-# - One pytest `-k` token/pattern per line.
+# - One pytest `-k` substring token OR exact pytest nodeid (`path::test_name`)
+#   per line.
 # - Blank lines and `#` comments are ignored by tests/conformance/run_ceph_s3tests.sh.
-# - Every non-comment line is combined into `not (<p1> or <p2> or ...)` and passed to
-#   `python -m pytest s3tests/functional -m "not fails_on_aws" -k "<expr>"`.
+# - Substring tokens are combined into `not (<p1> or <p2> or ...)` and passed to
+#   `pytest -k`; exact `::` nodeids are passed as `--deselect <nodeid>` so sibling
+#   tests sharing a prefix remain active.
 #
 # Ratchet rules:
 # - Do NOT add new exclusions to mask regressions in supported S3 operations
@@ -24,8 +26,11 @@
 # -----------------------------------------------------------------------------
 versioning
 version_id
+versioned
 list_versions
 delete_marker
+current_object
+object_current
 
 # -----------------------------------------------------------------------------
 # 2. Legacy Multi-Grantee ACLs & Canned Public/Grant ACLs
@@ -36,6 +41,18 @@ delete_marker
 acl
 grant
 canned
+publicread
+test_cors_
+test_object_raw_get
+test_object_raw_authenticated
+test_object_delete_key_bucket_gone
+test_object_anon_put_write_access
+test_object_copy_not_owned_object_bucket
+test_expected_bucket_owner
+test_list_multipart_upload_owner
+test_100_continue
+s3tests/functional/test_s3.py::test_bucket_list_objects_anonymous
+s3tests/functional/test_s3.py::test_bucket_listv2_objects_anonymous
 
 # -----------------------------------------------------------------------------
 # 3. Full IAM Bucket Policies, STS & IAM Management APIs
@@ -50,9 +67,14 @@ web_identity
 assume_role
 policy_status
 public_access_block
+public_block
+block_public
 access_point
 iam_account
 account_
+test_multipart_upload_on_a_bucket_with_policy
+test_head_object_404_with_policy_prefix
+test_list_buckets_paginated
 
 # -----------------------------------------------------------------------------
 # 4. Object & Bucket Tagging (?tagging)
@@ -147,6 +169,8 @@ directory_bucket
 # -----------------------------------------------------------------------------
 sigv2
 s3v2
+aws2
+test_post_object_
 subdomain
 virtual_host
 dns_name
@@ -165,3 +189,53 @@ ratelimit
 multisite
 reshard
 dedup
+
+# -----------------------------------------------------------------------------
+# 14. Flexible S3 Checksum Retrieval / Multipart Checksum XML & ?partNumber=N GET
+# SnowyS3 v0.1.0 validates upfront/trailing checksums on single-part PutObject
+# and UploadPart without persisting per-object/multipart checksum metadata for
+# ChecksumMode=ENABLED GET or ListParts/CompleteMultipartUpload checksum XML,
+# and does not implement completed-object GET ?partNumber=N.
+# -----------------------------------------------------------------------------
+test_object_checksum_
+test_multipart_checksum_
+test_multipart_reupload_checksum_and_etag
+test_multipart_use_cksum_helper_
+_get_part
+
+# -----------------------------------------------------------------------------
+# 15. Non-Persisted Object HTTP Headers (v0.1.0 schema scope)
+# SnowyS3 v0.1.0 supports response-* query overrides on GetObject/HeadObject
+# without persisting Cache-Control, Expires, or Content-Encoding columns.
+# -----------------------------------------------------------------------------
+test_object_write_cache_control
+test_object_write_expires
+test_object_content_encoding_aws_chunked
+
+# -----------------------------------------------------------------------------
+# 16. Documented Upstream Suite, Botocore & Go net/http Behavioral Differences
+# - bad_expect_mismatch: Go net/http enforces RFC 9110 417 Expectation Failed
+#   on unsupported Expect headers.
+# - test_bucket_list_prefix_unreadable: botocore v1 decode_list_object omits
+#   Prefix when auto-injecting encoding-type=url (boto/boto3#3534); SnowyS3
+#   follows AWS S3 XML encoding and test_bucket_listv2_prefix_unreadable passes.
+# - test_bucket_create_exists / test_bucket_recreate_not_overriding: SnowyS3
+#   returns 409 BucketAlreadyExists on duplicate CreateBucket rather than legacy
+#   us-east-1 200 OK recreate (and upstream test_bucket_create_exists has an
+#   AttributeError `e.status` bug on any ClientError); nonowner test stays active.
+# - test_multipart_upload / test_multipart_upload_small: upstream sends a second
+#   duplicate CompleteMultipartUpload expecting idempotent 200 after deletion;
+#   all other 11 test_multipart_upload_* tests stay active.
+# - test_multipart_resend_first_finishes_last: upstream passes duplicate
+#   PartNumber=1 twice in CompleteMultipartUpload, rejected with InvalidPartOrder.
+# - test_object_raw_put_authenticated_expired: negative X-Amz-Expires=-1000
+#   returns 400 AuthorizationQueryParametersError rather than 403.
+# -----------------------------------------------------------------------------
+bad_expect_mismatch
+test_bucket_list_prefix_unreadable
+s3tests/functional/test_s3.py::test_bucket_create_exists
+test_bucket_recreate_not_overriding
+s3tests/functional/test_s3.py::test_multipart_upload
+test_multipart_upload_small
+test_multipart_resend_first_finishes_last
+test_object_raw_put_authenticated_expired

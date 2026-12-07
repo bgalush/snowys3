@@ -880,6 +880,20 @@ func TestRenameObjectAndListingPagination(t *testing.T) {
 		t.Fatalf("unexpected p3 = %+v", p3)
 	}
 
+	// StartAfter equal to a CommonPrefix ("a/") must skip all keys under "a/" and advance to "a0".
+	pAfterCP, err := listBkt.ListObjectsV2(ctx, storage.ListObjectsInput{
+		Bucket:     "list-bkt",
+		Delimiter:  "/",
+		StartAfter: "a/",
+		MaxKeys:    &maxOne,
+	})
+	if err != nil {
+		t.Fatalf("ListObjectsV2 StartAfter=a/: %v", err)
+	}
+	if !pAfterCP.IsTruncated || len(pAfterCP.CommonPrefixes) != 0 || len(pAfterCP.Contents) != 1 || pAfterCP.Contents[0].Key != "a0" {
+		t.Fatalf("StartAfter=a/ got %+v, want [a0]", pAfterCP)
+	}
+
 	zero := 0
 	p0, err := listBkt.ListObjectsV2(ctx, storage.ListObjectsInput{
 		Bucket:  "list-bkt",

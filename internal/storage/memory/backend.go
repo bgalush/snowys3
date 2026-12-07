@@ -774,13 +774,7 @@ func (b *Backend) ListObjectsV2(ctx context.Context, in storage.ListObjectsInput
 		return storage.ListObjectsOutput{}, storage.ErrNoSuchBucket
 	}
 
-	keys := make([]string, 0, len(mb.objects))
-	for k := range mb.objects {
-		if strings.HasPrefix(k, in.Prefix) && k > marker {
-			keys = append(keys, k)
-		}
-	}
-	slices.Sort(keys)
+	keys := collectSortedKeysAfter(mb.objects, in.Prefix, marker)
 
 	seenPrefixes := make(map[string]struct{})
 	var lastEmittedKey string
@@ -796,18 +790,15 @@ func (b *Backend) ListObjectsV2(ctx context.Context, in storage.ListObjectsInput
 
 		if out.KeyCount >= maxKeys {
 			out.IsTruncated = true
-			if activeCPLastKey != "" {
-				out.NextContinuationToken = activeCPLastKey
-			} else {
-				out.NextContinuationToken = lastEmittedKey
-			}
+			out.NextContinuationToken = firstNonEmpty(activeCPLastKey, lastEmittedKey)
 			break
 		}
 
 		if in.Delimiter != "" {
-			rest := k[len(in.Prefix):]
-			if idx := strings.Index(rest, in.Delimiter); idx >= 0 {
-				cp := in.Prefix + rest[:idx+len(in.Delimiter)]
+			if cp, matched := matchCommonPrefix(k, in.Prefix, in.Delimiter); matched {
+				if cp <= marker {
+					continue
+				}
 				if _, seen := seenPrefixes[cp]; seen {
 					activeCPLastKey = k
 					continue
@@ -829,6 +820,33 @@ func (b *Backend) ListObjectsV2(ctx context.Context, in storage.ListObjectsInput
 	}
 
 	return out, nil
+}
+
+func collectSortedKeysAfter(objs map[string]*memObject, prefix, marker string) []string {
+	keys := make([]string, 0, len(objs))
+	for k := range objs {
+		if strings.HasPrefix(k, prefix) && k > marker {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func matchCommonPrefix(key, prefix, delimiter string) (string, bool) {
+	rest := key[len(prefix):]
+	idx := strings.Index(rest, delimiter)
+	if idx < 0 {
+		return "", false
+	}
+	return prefix + rest[:idx+len(delimiter)], true
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 // CopyObject performs zero-copy cloning of segment references between memory buckets.
@@ -1238,7 +1256,7 @@ func (b *Backend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyI
 	if in.PartNumber < 1 || in.PartNumber > storage.MaxMultipartPartNumber {
 		return storage.MultipartPart{}, fmt.Errorf("%w: part number %d must be between 1 and %d", storage.ErrInvalidPart, in.PartNumber, storage.MaxMultipartPartNumber)
 	}
-	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix > 0 || in.CopySourceRange.End < 0) {
+	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix != 0 || in.CopySourceRange.End < 0) {
 		return storage.MultipartPart{}, storage.ErrInvalidRange
 	}
 
@@ -1280,7 +1298,7 @@ func (b *Backend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyI
 
 		var rangeStart, rangeLen int64
 		if in.CopySourceRange != nil {
-			resolved, err := in.CopySourceRange.Resolve(srcObj.obj.Size)
+			resolved, err := in.CopySourceRange.ResolveCopyRange(srcObj.obj.Size)
 			if err != nil {
 				return err
 			}

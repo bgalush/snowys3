@@ -457,6 +457,29 @@ func TestStoreCrossKindUploadPartCopyAndCompleteMultipart(t *testing.T) {
 		t.Fatalf("UploadPartCopy suffix range err = %v, want ErrInvalidRange", err)
 	}
 	if _, err := h.store.UploadPartCopy(h.ctx, storage.UploadPartCopyInput{
+		SourceBucket:    "mp-src-cas",
+		SourceKey:       "big-part.bin",
+		DestBucket:      "mp-dst-ft",
+		DestKey:         "assembled.bin",
+		UploadID:        up.UploadID,
+		PartNumber:      1,
+		CopySourceRange: &storage.ByteRange{Suffix: -1, Start: 0, End: 0},
+	}); !errors.Is(err, storage.ErrInvalidRange) {
+		t.Fatalf("UploadPartCopy negative suffix range err = %v, want ErrInvalidRange", err)
+	}
+	// Out-of-bounds CopySourceRange (End >= srcSize) must reject without clamping.
+	if _, err := h.store.UploadPartCopy(h.ctx, storage.UploadPartCopyInput{
+		SourceBucket:    "mp-src-cas",
+		SourceKey:       "big-part.bin",
+		DestBucket:      "mp-dst-ft",
+		DestKey:         "assembled.bin",
+		UploadID:        up.UploadID,
+		PartNumber:      1,
+		CopySourceRange: &storage.ByteRange{Start: 0, End: src1.Size + 10},
+	}); !errors.Is(err, storage.ErrInvalidRange) {
+		t.Fatalf("UploadPartCopy out-of-bounds range err = %v, want ErrInvalidRange", err)
+	}
+	if _, err := h.store.UploadPartCopy(h.ctx, storage.UploadPartCopyInput{
 		SourceBucket: "mp-src-cas",
 		SourceKey:    "big-part.bin",
 		DestBucket:   "mp-dst-ft",
