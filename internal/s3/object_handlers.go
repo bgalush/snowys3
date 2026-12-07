@@ -72,7 +72,7 @@ func parseOptionalHTTPRange(h http.Header) (*storage.ByteRange, error) {
 	return &br, nil
 }
 
-func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange *storage.ResolvedRange, ov responseHeaderOverrides) int {
+func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange *storage.ResolvedRange, ov responseHeaderOverrides, includeTagCount bool) int {
 	h := w.Header()
 
 	contentType := storage.NormalizeContentType(obj.ContentType)
@@ -87,7 +87,7 @@ func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange
 	writePersistedObjectHTTPHeaders(h, obj)
 	applyResponseHeaderOverrides(h, ov)
 	writeUserMetadataHeaders(h, obj.UserMetadata)
-	if obj.TagCount > 0 {
+	if includeTagCount && obj.TagCount > 0 {
 		h.Set("x-amz-tagging-count", strconv.Itoa(obj.TagCount))
 	}
 
@@ -267,7 +267,7 @@ func (rc *requestContext) handleGetObject() error {
 		defer func() { _ = out.Body.Close() }()
 	}
 
-	status := writeObjectHeaders(rc.w, out.Object, out.ContentRange, ov)
+	status := writeObjectHeaders(rc.w, out.Object, out.ContentRange, ov, rc.verified != nil)
 	rc.w.WriteHeader(status)
 
 	if out.Body != nil {
@@ -325,7 +325,7 @@ func (rc *requestContext) handleHeadObject() error {
 		resolvedRange = &rr
 	}
 
-	status := writeObjectHeaders(rc.w, obj, resolvedRange, ov)
+	status := writeObjectHeaders(rc.w, obj, resolvedRange, ov, rc.verified != nil)
 	rc.w.WriteHeader(status)
 	return nil
 }
@@ -476,11 +476,15 @@ func extractCopyMetadataAndTags(h http.Header, replaceMeta, replaceTags bool) (m
 }
 
 func (rc *requestContext) handleGetObjectTagging() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
 	bkt, err := rc.loadBucket(rc.target.Bucket)
 	if err != nil {
 		return err
 	}
-	if err := authorizeWithAnonymous(rc.ctx(), rc.svc, rc.verified, &bkt, storage.AccessDownload, s3auth.AuthzRequest{
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{
 		Action: models.PermRead,
 		Key:    rc.target.Key,
 	}); err != nil {

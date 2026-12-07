@@ -703,6 +703,68 @@ func TestS3TaggingRBAC(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("anon GetObjectTagging status = %d, want 403", resp.StatusCode)
 	}
+
+	// Anonymous access on a download/public bucket:
+	// - Anonymous GetObjectTagging MUST still return 403 AccessDenied.
+	// - Anonymous HeadObject and GetObject succeed (200) and MUST omit x-amz-tagging-count.
+	// - Authenticated HeadObject and GetObject on the same object still emit x-amz-tagging-count.
+	const pubBucket = "rbac-public-tagging-bkt"
+	env.doControlJSON(http.MethodPost, "/snowy/api/v1/buckets", env.adminToken, map[string]any{
+		"name":             pubBucket,
+		"storage_type":     string(storage.StorageCAS),
+		"anonymous_access": "public",
+	}, http.StatusCreated, nil)
+	if _, err := adminClient.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:  aws.String(pubBucket),
+		Key:     aws.String("pub-doc.txt"),
+		Body:    strings.NewReader("public-content"),
+		Tagging: aws.String("env=public&team=core"),
+	}); err != nil {
+		t.Fatalf("PutObject pub-doc.txt: %v", err)
+	}
+
+	pubTagReq, err := http.NewRequestWithContext(ctx, http.MethodGet, env.baseURL+"/"+pubBucket+"/pub-doc.txt?tagging", nil)
+	if err != nil {
+		t.Fatalf("new anon public tagging req: %v", err)
+	}
+	pubTagResp, err := env.httpClient.Do(pubTagReq)
+	if err != nil {
+		t.Fatalf("anon public GetObjectTagging: %v", err)
+	}
+	defer func() { _ = pubTagResp.Body.Close() }()
+	if pubTagResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("anon public GetObjectTagging status = %d, want 403", pubTagResp.StatusCode)
+	}
+
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		anonReq, err := http.NewRequestWithContext(ctx, method, env.baseURL+"/"+pubBucket+"/pub-doc.txt", nil)
+		if err != nil {
+			t.Fatalf("new anon %s req: %v", method, err)
+		}
+		anonResp, err := env.httpClient.Do(anonReq)
+		if err != nil {
+			t.Fatalf("anon %s pub-doc.txt: %v", method, err)
+		}
+		bodyBytes := readAllClose(t, anonResp.Body)
+		_ = anonResp.Body.Close()
+		if anonResp.StatusCode != http.StatusOK {
+			t.Fatalf("anon %s status = %d, want 200 (body=%q)", method, anonResp.StatusCode, string(bodyBytes))
+		}
+		if got := anonResp.Header.Get("x-amz-tagging-count"); got != "" {
+			t.Fatalf("anon %s emitted x-amz-tagging-count=%q, want omitted", method, got)
+		}
+	}
+
+	authHeadPub, err := adminClient.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(pubBucket),
+		Key:    aws.String("pub-doc.txt"),
+	})
+	if err != nil {
+		t.Fatalf("auth HeadObject pub-doc.txt: %v", err)
+	}
+	if aws.ToInt32(authHeadPub.TagCount) != 2 {
+		t.Fatalf("auth HeadObject pub-doc.txt TagCount = %v, want 2", authHeadPub.TagCount)
+	}
 }
 
 func assertTagSetEqual(t *testing.T, got []types.Tag, want map[string]string) {

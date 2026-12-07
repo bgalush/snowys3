@@ -98,7 +98,10 @@ func ParseTaggingQuery(raw string) (map[string]string, error) {
 		if part == "" {
 			return nil, fmt.Errorf("%w: empty tag entry in tagging header", ErrInvalidTag)
 		}
-		rawKey, rawVal, _ := strings.Cut(part, "=")
+		rawKey, rawVal, hasEq := strings.Cut(part, "=")
+		if !hasEq {
+			return nil, fmt.Errorf("%w: missing '=' in tagging entry", ErrInvalidTag)
+		}
 		key, err := url.QueryUnescape(rawKey)
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid URL encoding in tag key: %w", ErrInvalidTag, err)
