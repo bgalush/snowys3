@@ -410,14 +410,22 @@ type BucketsList struct {
 
 // ListAllMyBucketsResult is the XML response for S3 ListBuckets (GET /).
 type ListAllMyBucketsResult struct {
-	XMLName xml.Name    `xml:"ListAllMyBucketsResult"`
-	XMLNS   string      `xml:"xmlns,attr"`
-	Owner   Owner       `xml:"Owner"`
-	Buckets BucketsList `xml:"Buckets"`
+	XMLName           xml.Name    `xml:"ListAllMyBucketsResult"`
+	XMLNS             string      `xml:"xmlns,attr"`
+	Owner             Owner       `xml:"Owner"`
+	Buckets           BucketsList `xml:"Buckets"`
+	ContinuationToken string      `xml:"ContinuationToken,omitempty"`
+	Prefix            string      `xml:"Prefix,omitempty"`
 }
 
 // BuildListAllMyBucketsResult builds a namespaced ListAllMyBucketsResult from storage buckets.
 func BuildListAllMyBucketsResult(owner Owner, buckets []storage.Bucket) ListAllMyBucketsResult {
+	return BuildListAllMyBucketsResultPage(owner, buckets, "", "")
+}
+
+// BuildListAllMyBucketsResultPage builds a namespaced ListAllMyBucketsResult with
+// optional pagination ContinuationToken and Prefix filter values.
+func BuildListAllMyBucketsResultPage(owner Owner, buckets []storage.Bucket, continuationToken, prefix string) ListAllMyBucketsResult {
 	items := make([]BucketSummary, 0, len(buckets))
 	for _, b := range buckets {
 		items = append(items, BucketSummary{
@@ -426,9 +434,11 @@ func BuildListAllMyBucketsResult(owner Owner, buckets []storage.Bucket) ListAllM
 		})
 	}
 	return ListAllMyBucketsResult{
-		XMLNS:   S3XMLNamespace,
-		Owner:   owner,
-		Buckets: BucketsList{Bucket: items},
+		XMLNS:             S3XMLNamespace,
+		Owner:             owner,
+		Buckets:           BucketsList{Bucket: items},
+		ContinuationToken: continuationToken,
+		Prefix:            prefix,
 	}
 }
 

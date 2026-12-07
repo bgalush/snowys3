@@ -65,6 +65,7 @@ const (
 	S3OpPostObject                 = "PostObject"
 	S3OpGetObject                  = "GetObject"
 	S3OpHeadObject                 = "HeadObject"
+	S3OpGetObjectAttributes        = "GetObjectAttributes"
 	S3OpDeleteObject               = "DeleteObject"
 	S3OpDeleteObjects              = "DeleteObjects"
 	S3OpCopyObject                 = "CopyObject"
@@ -172,6 +173,7 @@ var allowedS3Operations = map[string]struct{}{
 	S3OpPostObject:                 {},
 	S3OpGetObject:                  {},
 	S3OpHeadObject:                 {},
+	S3OpGetObjectAttributes:        {},
 	S3OpDeleteObject:               {},
 	S3OpDeleteObjects:              {},
 	S3OpCopyObject:                 {},

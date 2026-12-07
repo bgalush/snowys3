@@ -72,7 +72,67 @@ func parseOptionalHTTPRange(h http.Header) (*storage.ByteRange, error) {
 	return &br, nil
 }
 
-func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange *storage.ResolvedRange, ov responseHeaderOverrides, includeTagCount, includeChecksum bool) int {
+func parseOptionalPartNumber(q url.Values) (int, error) {
+	vals, ok := q["partNumber"]
+	if !ok {
+		return 0, nil
+	}
+	if len(vals) != 1 {
+		return 0, invalidArgError("Multiple partNumber query parameters are not allowed.")
+	}
+	n, err := parseStrictASCIIInt(vals[0], "partNumber")
+	if err != nil || n < 1 || n > storage.MaxMultipartPartNumber {
+		return 0, invalidArgError("Part number must be an integer between 1 and 10000.")
+	}
+	return n, nil
+}
+
+func hasNonEmptyRangeHeader(h http.Header) bool {
+	for _, raw := range headerValuesCI(h, "Range") {
+		if strings.TrimSpace(raw) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func parseOptionalPartNumberAndRange(q url.Values, h http.Header) (int, *storage.ByteRange, error) {
+	partNumber, err := parseOptionalPartNumber(q)
+	if err != nil {
+		return 0, nil, err
+	}
+	if partNumber > 0 && hasNonEmptyRangeHeader(h) {
+		return 0, nil, WrapError(
+			http.StatusBadRequest,
+			"InvalidRequest",
+			"Cannot specify both Range header and partNumber query parameter.",
+			ErrInvalidRequest,
+		)
+	}
+	byteRange, err := parseOptionalHTTPRange(h)
+	if err != nil {
+		return 0, nil, err
+	}
+	return partNumber, byteRange, nil
+}
+
+func emitReadChecksumHeader(w http.ResponseWriter, obj storage.Object, partNumber int) {
+	if partNumber > 0 {
+		if !obj.Checksum.Algorithm.Valid() || obj.PartChecksumValue == "" {
+			return
+		}
+		if hdr := ChecksumHeaderName(obj.Checksum.Algorithm); hdr != "" {
+			w.Header().Set(hdr, obj.PartChecksumValue)
+		}
+		if obj.PartsCount == 0 && obj.Checksum.Type.Valid() {
+			w.Header().Set("x-amz-checksum-type", string(obj.Checksum.Type))
+		}
+		return
+	}
+	emitComputedChecksumHeader(w, obj.Checksum)
+}
+
+func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange *storage.ResolvedRange, ov responseHeaderOverrides, partNumber int, includeTagCount, includeChecksum bool) int {
 	h := w.Header()
 
 	contentType := storage.NormalizeContentType(obj.ContentType)
@@ -90,14 +150,21 @@ func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange
 	if includeTagCount && obj.TagCount > 0 {
 		h.Set("x-amz-tagging-count", strconv.Itoa(obj.TagCount))
 	}
+	if partNumber > 0 && obj.PartsCount > 0 {
+		h.Set("x-amz-mp-parts-count", strconv.Itoa(obj.PartsCount))
+	}
 	if includeChecksum {
-		emitComputedChecksumHeader(w, obj.Checksum)
+		emitReadChecksumHeader(w, obj, partNumber)
 	}
 
 	if resolvedRange != nil {
 		h.Set("Content-Range", resolvedRange.ContentRangeHeader())
 		h.Set("Content-Length", strconv.FormatInt(resolvedRange.Length, 10))
 		return http.StatusPartialContent
+	}
+	if partNumber > 0 {
+		h.Set("Content-Length", "0")
+		return http.StatusOK
 	}
 	h.Set("Content-Length", strconv.FormatInt(obj.Size, 10))
 	return http.StatusOK
@@ -277,7 +344,7 @@ func (rc *requestContext) handleGetObject() error {
 	if err != nil {
 		return err
 	}
-	byteRange, err := parseOptionalHTTPRange(rc.r.Header)
+	partNumber, byteRange, err := parseOptionalPartNumberAndRange(rc.target.Query, rc.r.Header)
 	if err != nil {
 		return err
 	}
@@ -291,6 +358,7 @@ func (rc *requestContext) handleGetObject() error {
 		Key:           rc.target.Key,
 		VersionID:     rc.target.Query.Get("versionId"),
 		Range:         byteRange,
+		PartNumber:    partNumber,
 		Preconditions: cond,
 	})
 	if err != nil {
@@ -300,7 +368,7 @@ func (rc *requestContext) handleGetObject() error {
 		defer func() { _ = out.Body.Close() }()
 	}
 
-	status := writeObjectHeaders(rc.w, out.Object, out.ContentRange, ov, rc.verified != nil, includeChecksum)
+	status := writeObjectHeaders(rc.w, out.Object, out.ContentRange, ov, partNumber, rc.verified != nil, includeChecksum)
 	setReadVersionHeader(rc.w, bkt, out.Object.VersionID)
 	rc.w.WriteHeader(status)
 
@@ -333,7 +401,7 @@ func (rc *requestContext) handleHeadObject() error {
 	if err != nil {
 		return err
 	}
-	byteRange, err := parseOptionalHTTPRange(rc.r.Header)
+	partNumber, byteRange, err := parseOptionalPartNumberAndRange(rc.target.Query, rc.r.Header)
 	if err != nil {
 		return err
 	}
@@ -346,6 +414,7 @@ func (rc *requestContext) handleHeadObject() error {
 		Bucket:        bkt.Name,
 		Key:           rc.target.Key,
 		VersionID:     rc.target.Query.Get("versionId"),
+		PartNumber:    partNumber,
 		Preconditions: cond,
 	})
 	if err != nil {
@@ -353,7 +422,9 @@ func (rc *requestContext) handleHeadObject() error {
 	}
 
 	var resolvedRange *storage.ResolvedRange
-	if byteRange != nil {
+	if partNumber > 0 {
+		resolvedRange = obj.PartRange
+	} else if byteRange != nil {
 		rr, rangeErr := byteRange.Resolve(obj.Size)
 		if rangeErr != nil {
 			return rangeErr
@@ -361,10 +432,90 @@ func (rc *requestContext) handleHeadObject() error {
 		resolvedRange = &rr
 	}
 
-	status := writeObjectHeaders(rc.w, obj, resolvedRange, ov, rc.verified != nil, includeChecksum)
+	status := writeObjectHeaders(rc.w, obj, resolvedRange, ov, partNumber, rc.verified != nil, includeChecksum)
 	setReadVersionHeader(rc.w, bkt, obj.VersionID)
 	rc.w.WriteHeader(status)
 	return nil
+}
+
+func (rc *requestContext) handleGetObjectAttributes() error {
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := rc.authorizeObjectRead(&bkt); err != nil {
+		return err
+	}
+
+	attrs, err := ParseObjectAttributesHeader(headerValuesCI(rc.r.Header, "x-amz-object-attributes"))
+	if err != nil {
+		return err
+	}
+	maxPartsRaw, err := singleOptionalHeader(rc.r.Header, "x-amz-max-parts", ErrInvalidArgument)
+	if err != nil {
+		return err
+	}
+	markerRaw, err := singleOptionalHeader(rc.r.Header, "x-amz-part-number-marker", ErrInvalidArgument)
+	if err != nil {
+		return err
+	}
+	maxParts, partMarker, err := ParseObjectAttributesPartsHeaders(maxPartsRaw, markerRaw)
+	if err != nil {
+		return err
+	}
+
+	listMax := 1
+	listMarker := 0
+	if attrs.ObjectParts {
+		listMax = maxParts
+		listMarker = partMarker
+	}
+
+	out, err := rc.svc.Store.ListObjectParts(rc.ctx(), storage.ListObjectPartsInput{
+		Bucket:           bkt.Name,
+		Key:              rc.target.Key,
+		VersionID:        rc.target.Query.Get("versionId"),
+		MaxParts:         listMax,
+		PartNumberMarker: listMarker,
+	})
+	if err != nil {
+		return err
+	}
+
+	obj := out.Object
+	var checksumXML *GetObjectAttributesChecksumXML
+	if attrs.Checksum {
+		checksumXML = BuildGetObjectAttributesChecksumXML(obj.Checksum.Algorithm, obj.Checksum.Value, string(obj.Checksum.Type))
+	}
+
+	var partsXML *GetObjectAttributesPartsXML
+	if attrs.ObjectParts && out.TotalPartsCount > 0 {
+		items := make([]ObjectAttributePartXML, 0, len(out.Parts))
+		for _, p := range out.Parts {
+			items = append(items, BuildObjectAttributePartXML(p.PartNumber, p.Size, obj.Checksum.Algorithm, p.ChecksumValue))
+		}
+		partsXML = &GetObjectAttributesPartsXML{
+			TotalPartsCount:      out.TotalPartsCount,
+			PartNumberMarker:     out.PartNumberMarker,
+			NextPartNumberMarker: out.NextPartNumberMarker,
+			MaxParts:             out.MaxParts,
+			IsTruncated:          out.IsTruncated,
+			Parts:                items,
+		}
+	}
+
+	size := obj.Size
+	doc := BuildGetObjectAttributesXML(GetObjectAttributesOutputXML{
+		ETag:         obj.ETag,
+		Checksum:     checksumXML,
+		ObjectParts:  partsXML,
+		StorageClass: DefaultStorageClass,
+		ObjectSize:   &size,
+	}, attrs)
+
+	rc.w.Header().Set("Last-Modified", obj.UpdatedAt.UTC().Format(http.TimeFormat))
+	setReadVersionHeader(rc.w, bkt, obj.VersionID)
+	return rc.writeXML(http.StatusOK, doc)
 }
 
 func (rc *requestContext) handleDeleteObject() error {

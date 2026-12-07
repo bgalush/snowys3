@@ -34,7 +34,9 @@ const (
 	subOwnershipControls
 	subACL
 	subUploadID
+	subPartNumber
 	subPartNumberUploadID
+	subAttributes
 	subRenameObject
 )
 
@@ -256,6 +258,7 @@ var allowedSubresourceParams = map[string]subresourceKind{
 	"ownershipControls": subOwnershipControls,
 	"acl":               subACL,
 	"uploadId":          subUploadID,
+	"attributes":        subAttributes,
 	"renameObject":      subRenameObject,
 }
 
@@ -271,6 +274,7 @@ var allowedListingParams = map[string]struct{}{
 	"version-id-marker":  {},
 	"upload-id-marker":   {},
 	"part-number-marker": {},
+	"max-buckets":        {},
 	"max-keys":           {},
 	"max-uploads":        {},
 	"max-parts":          {},
@@ -326,10 +330,16 @@ func validateAndResolveSubresource(q url.Values) (subresourceKind, error) {
 	}
 
 	if hasPartNumber {
-		if !hasUploadID || active != subUploadID {
-			return subNone, invalidArgError("partNumber query parameter requires uploadId.")
+		if hasUploadID {
+			if active != subUploadID {
+				return subNone, invalidArgError("Conflicting subresource query parameters.")
+			}
+			return subPartNumberUploadID, nil
 		}
-		return subPartNumberUploadID, nil
+		if active != subNone {
+			return subNone, invalidArgError("Conflicting subresource query parameters.")
+		}
+		return subPartNumber, nil
 	}
 	return active, nil
 }
