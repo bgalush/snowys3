@@ -18,9 +18,14 @@ import (
 	"testing"
 	"time"
 
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/console"
+	"go.laravel.com/crypt"
 	"go.laravel.com/db"
+	"go.laravel.com/db/sqlite"
 
-	"github.com/bgalush/snowys3/bootstrap"
+	"github.com/bgalush/snowys3/database/migrations"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/cas"
@@ -40,20 +45,35 @@ func newTestEnv(t *testing.T, devMode bool, quotaCfg *quota.Config) *testEnv {
 	t.Helper()
 
 	dataDir := t.TempDir()
-	app, err := bootstrap.New(bootstrap.Config{DataDir: dataDir, Dev: true})
+	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
 	if err != nil {
-		t.Fatalf("bootstrap.New: %v", err)
+		t.Fatalf("layout.Resolve: %v", err)
+	}
+	if err := dirs.Ensure(); err != nil {
+		t.Fatalf("dirs.Ensure: %v", err)
+	}
+
+	lcfg := config.Default()
+	lcfg.App.Env = config.Local
+	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
+	lcfg.App.BasePath = dirs.DataDir
+	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
+	lcfg.Cache.Store = "memory"
+
+	app, err := laravel.New(laravel.Options{
+		Env:        config.NewEnv(nil),
+		Config:     lcfg,
+		Drivers:    []db.Driver{sqlite.Driver},
+		Migrations: migrations.All,
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
 	}
 	t.Cleanup(func() { _ = app.Close() })
 
 	ctx := app.Context(context.Background())
-	if err := bootstrap.Migrate(ctx, app); err != nil {
-		t.Fatalf("bootstrap.Migrate: %v", err)
-	}
-
-	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
-	if err != nil {
-		t.Fatalf("layout.Resolve: %v", err)
+	if err := app.Call(ctx, console.New(nil, io.Discard, io.Discard), "migrate", "--force"); err != nil {
+		t.Fatalf("migrate: %v", err)
 	}
 	gate := sqlitex.NewWriterGate()
 
@@ -229,7 +249,7 @@ func TestBucketLifecycleStagingRegistryAndErrors(t *testing.T) {
 	}
 
 	// Delete object, then create multipart upload -> DeleteBucket still returns ErrBucketNotEmpty.
-	if err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{Bucket: "alpha", Key: "file.txt"}); err != nil {
+	if _, err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{Bucket: "alpha", Key: "file.txt"}); err != nil {
 		t.Fatalf("DeleteObject: %v", err)
 	}
 	up, err := env.backend.CreateMultipartUpload(env.ctx, storage.CreateMultipartUploadInput{
@@ -316,7 +336,7 @@ func TestPutGetDedup0444AndEagerUnlink(t *testing.T) {
 	}
 
 	// Delete bucket-a object -> blob must remain intact on disk for bucket-b.
-	if err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{Bucket: "bucket-a", Key: "dir/hello.txt"}); err != nil {
+	if _, err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{Bucket: "bucket-a", Key: "dir/hello.txt"}); err != nil {
 		t.Fatalf("DeleteObject A: %v", err)
 	}
 	if _, err := env.backend.GetObject(env.ctx, storage.GetObjectInput{Bucket: "bucket-a", Key: "dir/hello.txt"}); !errors.Is(err, storage.ErrNoSuchKey) {
@@ -368,7 +388,7 @@ func TestPutGetDedup0444AndEagerUnlink(t *testing.T) {
 	}
 
 	// Delete final reference -> 0 blobs on disk and in SQLite.
-	if err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{Bucket: "bucket-b", Key: "copy.txt"}); err != nil {
+	if _, err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{Bucket: "bucket-b", Key: "copy.txt"}); err != nil {
 		t.Fatalf("DeleteObject B: %v", err)
 	}
 	if len(countDiskBlobs(t, env.dirs.CASBlobsDir())) != 0 {
@@ -1212,7 +1232,7 @@ func TestConcurrentDedupVsEagerUnlinkAndPreconditions(t *testing.T) {
 					return
 				}
 				if iter%3 == 0 {
-					if err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{
+					if _, err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{
 						Bucket: bucket,
 						Key:    key,
 					}); err != nil {
@@ -1232,7 +1252,7 @@ func TestConcurrentDedupVsEagerUnlinkAndPreconditions(t *testing.T) {
 			t.Fatalf("ListObjectsV2(%s): %v", bName, err)
 		}
 		for _, obj := range list.Contents {
-			if err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{Bucket: bName, Key: obj.Key}); err != nil {
+			if _, err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{Bucket: bName, Key: obj.Key}); err != nil {
 				t.Fatalf("cleanup DeleteObject(%s/%s): %v", bName, obj.Key, err)
 			}
 		}
@@ -1333,7 +1353,7 @@ func TestQuotaAndDiskFloorIntegration(t *testing.T) {
 	}); !errors.Is(err, storage.ErrInsufficientStorage) {
 		t.Fatalf("PutObject below disk floor err = %v, want ErrInsufficientStorage", err)
 	}
-	if err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{Bucket: "q-bucket", Key: "k1"}); err != nil {
+	if _, err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{Bucket: "q-bucket", Key: "k1"}); err != nil {
 		t.Fatalf("DeleteObject below disk floor should succeed, got %v", err)
 	}
 }
@@ -1811,7 +1831,7 @@ func TestCASMultiSegmentReaderPinnedAcrossConcurrentDelete(t *testing.T) {
 	}
 
 	// Delete the object while the multi-segment reader is mid-stream.
-	if err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{
+	if _, err := env.backend.DeleteObject(env.ctx, storage.DeleteObjectInput{
 		Bucket: "pin-b",
 		Key:    "multi.bin",
 	}); err != nil {

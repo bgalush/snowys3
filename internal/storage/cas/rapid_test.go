@@ -14,10 +14,15 @@ import (
 	"strings"
 	"testing"
 
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/console"
+	"go.laravel.com/crypt"
 	"go.laravel.com/db"
+	"go.laravel.com/db/sqlite"
 	"pgregory.net/rapid"
 
-	"github.com/bgalush/snowys3/bootstrap"
+	"github.com/bgalush/snowys3/database/migrations"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/cas"
@@ -75,24 +80,39 @@ func newCasMachine(t *rapid.T) *casMachine {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
 
-	app, err := bootstrap.New(bootstrap.Config{DataDir: dataDir, Dev: true})
+	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
 	if err != nil {
 		_ = os.RemoveAll(dataDir)
-		t.Fatalf("bootstrap.New: %v", err)
+		t.Fatalf("layout.Resolve: %v", err)
+	}
+	if err := dirs.Ensure(); err != nil {
+		_ = os.RemoveAll(dataDir)
+		t.Fatalf("dirs.Ensure: %v", err)
+	}
+
+	lcfg := config.Default()
+	lcfg.App.Env = config.Local
+	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
+	lcfg.App.BasePath = dirs.DataDir
+	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
+	lcfg.Cache.Store = "memory"
+
+	app, err := laravel.New(laravel.Options{
+		Env:        config.NewEnv(nil),
+		Config:     lcfg,
+		Drivers:    []db.Driver{sqlite.Driver},
+		Migrations: migrations.All,
+	})
+	if err != nil {
+		_ = os.RemoveAll(dataDir)
+		t.Fatalf("laravel.New: %v", err)
 	}
 
 	ctx := app.Context(context.Background())
-	if err := bootstrap.Migrate(ctx, app); err != nil {
+	if err := app.Call(ctx, console.New(nil, io.Discard, io.Discard), "migrate", "--force"); err != nil {
 		_ = app.Close()
 		_ = os.RemoveAll(dataDir)
-		t.Fatalf("bootstrap.Migrate: %v", err)
-	}
-
-	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
-	if err != nil {
-		_ = app.Close()
-		_ = os.RemoveAll(dataDir)
-		t.Fatalf("layout.Resolve: %v", err)
+		t.Fatalf("migrate: %v", err)
 	}
 
 	gate := sqlitex.NewWriterGate()
@@ -312,7 +332,7 @@ func (m *casMachine) DeleteObject(t *rapid.T) {
 	bucket := genBucket(m).Draw(t, "bucket")
 	key := genKey().Draw(t, "key")
 
-	if err := m.backend.DeleteObject(m.ctx, storage.DeleteObjectInput{Bucket: bucket, Key: key}); err != nil {
+	if _, err := m.backend.DeleteObject(m.ctx, storage.DeleteObjectInput{Bucket: bucket, Key: key}); err != nil {
 		t.Fatalf("DeleteObject(%s/%s): %v", bucket, key, err)
 	}
 	delete(m.objects[bucket], key)

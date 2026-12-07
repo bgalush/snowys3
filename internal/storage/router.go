@@ -260,6 +260,18 @@ func (s *Store) DeleteBucket(ctx context.Context, name string) error {
 	return b.DeleteBucket(ctx, name)
 }
 
+// SetBucketVersioning validates status and routes bucket versioning state updates to the bucket's backend.
+func (s *Store) SetBucketVersioning(ctx context.Context, bucket string, status string) error {
+	if err := ValidateVersioningStatus(status); err != nil {
+		return err
+	}
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.SetBucketVersioning(ctx, bucket, status)
+}
+
 // PutObject routes object creation/overwrite to the bucket's backend.
 func (s *Store) PutObject(ctx context.Context, in PutObjectInput) (Object, error) {
 	b, err := s.resolveBucketBackend(ctx, in.Bucket)
@@ -288,10 +300,10 @@ func (s *Store) HeadObject(ctx context.Context, in HeadObjectInput) (Object, err
 }
 
 // DeleteObject routes object deletion to the bucket's backend.
-func (s *Store) DeleteObject(ctx context.Context, in DeleteObjectInput) error {
+func (s *Store) DeleteObject(ctx context.Context, in DeleteObjectInput) (DeleteObjectOutput, error) {
 	b, err := s.resolveBucketBackend(ctx, in.Bucket)
 	if err != nil {
-		return err
+		return DeleteObjectOutput{}, err
 	}
 	return b.DeleteObject(ctx, in)
 }
@@ -305,12 +317,18 @@ func (s *Store) ListObjectsV2(ctx context.Context, in ListObjectsInput) (ListObj
 	return b.ListObjectsV2(ctx, in)
 }
 
+// ListObjectVersions routes versioned object listing to the bucket's backend.
+func (s *Store) ListObjectVersions(ctx context.Context, in ListObjectVersionsInput) (ListObjectVersionsOutput, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return ListObjectVersionsOutput{}, err
+	}
+	return b.ListObjectVersions(ctx, in)
+}
+
 // CopyObject dispatches intra-cas and intra-memory copies zero-copy, and streams cross-kind
 // and filetree->filetree copies from source GetObject into destination PutObject.
 func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, error) {
-	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
-		return Object{}, fmt.Errorf("%w: versioned copy is not supported in v1", ErrInvalidArgument)
-	}
 	replaceTags, err := ParseTaggingDirective(in.TaggingDirective)
 	if err != nil {
 		return Object{}, err
@@ -343,9 +361,15 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 		}
 	}
 
+	srcBucket, err := srcB.GetBucket(ctx, in.SourceBucket)
+	if err != nil {
+		return Object{}, err
+	}
+
 	getOut, err := srcB.GetObject(ctx, GetObjectInput{
 		Bucket:        in.SourceBucket,
 		Key:           in.SourceKey,
+		VersionID:     in.SourceVersionID,
 		Preconditions: in.SourcePreconditions,
 	})
 	if err != nil {
@@ -382,7 +406,7 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 		tagOut, tagErr := srcB.GetObjectTagging(ctx, GetObjectTaggingInput{
 			Bucket:    in.SourceBucket,
 			Key:       in.SourceKey,
-			VersionID: in.SourceVersionID,
+			VersionID: getOut.Object.VersionID,
 		})
 		if tagErr != nil {
 			return Object{}, tagErr
@@ -390,7 +414,7 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 		tags = tagOut.Tags
 	}
 
-	return dstB.PutObject(ctx, PutObjectInput{
+	dstObj, err := dstB.PutObject(ctx, PutObjectInput{
 		Bucket:             in.DestBucket,
 		Key:                in.DestKey,
 		ContentLength:      getOut.Object.Size,
@@ -405,6 +429,13 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 		Tags:               tags,
 		Preconditions:      in.DestPreconditions,
 	})
+	if err != nil {
+		return Object{}, err
+	}
+	if srcBucket.VersioningStatus != VersioningUnversioned {
+		dstObj.CopySourceVersionID = getOut.Object.VersionID
+	}
+	return dstObj, nil
 }
 
 // RenameObject enforces same-bucket rename semantics and delegates to the bucket's backend.
@@ -450,9 +481,6 @@ func (s *Store) UploadPart(ctx context.Context, in UploadPartInput) (MultipartPa
 // UploadPartCopy dispatches intra-cas and intra-memory part copies zero-copy, and streams
 // cross-kind and filetree->filetree part copies from source GetObject into destination UploadPart.
 func (s *Store) UploadPartCopy(ctx context.Context, in UploadPartCopyInput) (MultipartPart, error) {
-	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
-		return MultipartPart{}, fmt.Errorf("%w: versioned copy is not supported in v1", ErrInvalidArgument)
-	}
 	if in.PartNumber < 1 || in.PartNumber > MaxMultipartPartNumber {
 		return MultipartPart{}, fmt.Errorf("%w: part number %d must be between 1 and %d", ErrInvalidPart, in.PartNumber, MaxMultipartPartNumber)
 	}
@@ -473,9 +501,15 @@ func (s *Store) UploadPartCopy(ctx context.Context, in UploadPartCopyInput) (Mul
 		return srcB.UploadPartCopy(ctx, in)
 	}
 
+	srcBucket, err := srcB.GetBucket(ctx, in.SourceBucket)
+	if err != nil {
+		return MultipartPart{}, err
+	}
+
 	getOut, err := srcB.GetObject(ctx, GetObjectInput{
 		Bucket:        in.SourceBucket,
 		Key:           in.SourceKey,
+		VersionID:     in.SourceVersionID,
 		Range:         in.CopySourceRange,
 		Preconditions: in.SourcePreconditions,
 	})
@@ -499,7 +533,7 @@ func (s *Store) UploadPartCopy(ctx context.Context, in UploadPartCopyInput) (Mul
 		contentLen = getOut.ContentRange.Length
 	}
 
-	return dstB.UploadPart(ctx, UploadPartInput{
+	part, err := dstB.UploadPart(ctx, UploadPartInput{
 		Bucket:        in.DestBucket,
 		Key:           in.DestKey,
 		UploadID:      in.UploadID,
@@ -507,6 +541,13 @@ func (s *Store) UploadPartCopy(ctx context.Context, in UploadPartCopyInput) (Mul
 		ContentLength: contentLen,
 		Body:          getOut.Body,
 	})
+	if err != nil {
+		return MultipartPart{}, err
+	}
+	if srcBucket.VersioningStatus != VersioningUnversioned {
+		part.CopySourceVersionID = getOut.Object.VersionID
+	}
+	return part, nil
 }
 
 // CompleteMultipartUpload routes multipart completion to the bucket's backend.

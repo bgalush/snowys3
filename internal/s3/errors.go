@@ -164,6 +164,8 @@ var errorMappings = []errorMapping{
 	{sentinel: storage.ErrNoSuchTagSet, status: http.StatusNotFound, code: "NoSuchTagSet", message: "The TagSet does not exist."},
 	{sentinel: storage.ErrMethodNotAllowed, status: http.StatusMethodNotAllowed, code: "MethodNotAllowed", message: "The specified method is not allowed against this resource."},
 	{sentinel: storage.ErrNoSuchVersion, status: http.StatusNotFound, code: "NoSuchVersion", message: "The specified version does not exist."},
+	{sentinel: storage.ErrInvalidBucketState, status: http.StatusBadRequest, code: "InvalidBucketState", message: "The request is not valid with the current state of the bucket."},
+	{sentinel: storage.ErrDeleteMarker, status: http.StatusMethodNotAllowed, code: "MethodNotAllowed", message: "The specified method is not allowed against this resource."},
 
 	// s3 protocol sentinel mappings
 	{sentinel: ErrMalformedXML, status: http.StatusBadRequest, code: "MalformedXML", message: "The XML you provided was not well-formed or did not validate against our published schema."},
@@ -316,6 +318,20 @@ func WriteError(w http.ResponseWriter, r *http.Request, apiErr *APIError, reques
 	if normalized.Status == http.StatusNoContent {
 		w.WriteHeader(http.StatusNoContent)
 		return
+	}
+
+	var dmErr *storage.DeleteMarkerError
+	if errors.As(normalized.Err, &dmErr) {
+		w.Header().Set("x-amz-delete-marker", "true")
+		if dmErr.VersionID != "" {
+			w.Header().Set("x-amz-version-id", dmErr.VersionID)
+		}
+		if !dmErr.LastModified.IsZero() {
+			w.Header().Set("Last-Modified", dmErr.LastModified.UTC().Format(http.TimeFormat))
+		}
+		if dmErr.MethodNotAllowed {
+			w.Header().Set("Allow", "DELETE")
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/xml")

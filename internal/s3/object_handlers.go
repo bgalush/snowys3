@@ -153,6 +153,18 @@ func writeUserMetadataHeaders(h http.Header, meta map[string]string) {
 	}
 }
 
+func setWriteVersionHeader(w http.ResponseWriter, bkt storage.Bucket, versionID string) {
+	if bkt.VersioningStatus == storage.VersioningEnabled && versionID != "" && versionID != storage.NullVersionID {
+		w.Header().Set("x-amz-version-id", versionID)
+	}
+}
+
+func setReadVersionHeader(w http.ResponseWriter, bkt storage.Bucket, versionID string) {
+	if bkt.VersioningStatus != storage.VersioningUnversioned && versionID != "" {
+		w.Header().Set("x-amz-version-id", versionID)
+	}
+}
+
 func (rc *requestContext) handlePutObject() error {
 	cred, err := requireAuthenticated(rc.svc, rc.verified)
 	if err != nil {
@@ -224,9 +236,25 @@ func (rc *requestContext) handlePutObject() error {
 	}
 
 	rc.w.Header().Set("ETag", QuoteETag(obj.ETag))
+	setWriteVersionHeader(rc.w, bkt, obj.VersionID)
 	emitComputedChecksumHeader(rc.w, obj.Checksum)
 	rc.w.WriteHeader(http.StatusOK)
 	return nil
+}
+
+func (rc *requestContext) authorizeObjectRead(bkt *storage.Bucket) error {
+	req := s3auth.AuthzRequest{
+		Action: models.PermRead,
+		Key:    rc.target.Key,
+	}
+	if rc.target.Query.Has("versionId") {
+		cred, err := requireAuthenticated(rc.svc, rc.verified)
+		if err != nil {
+			return err
+		}
+		return s3auth.Authorize(rc.ctx(), cred, bkt, req)
+	}
+	return authorizeWithAnonymous(rc.ctx(), rc.svc, rc.verified, bkt, storage.AccessDownload, req)
 }
 
 func (rc *requestContext) handleGetObject() error {
@@ -234,10 +262,7 @@ func (rc *requestContext) handleGetObject() error {
 	if err != nil {
 		return err
 	}
-	if err := authorizeWithAnonymous(rc.ctx(), rc.svc, rc.verified, &bkt, storage.AccessDownload, s3auth.AuthzRequest{
-		Action: models.PermRead,
-		Key:    rc.target.Key,
-	}); err != nil {
+	if err := rc.authorizeObjectRead(&bkt); err != nil {
 		return err
 	}
 
@@ -257,6 +282,7 @@ func (rc *requestContext) handleGetObject() error {
 	out, err := rc.svc.Store.GetObject(rc.ctx(), storage.GetObjectInput{
 		Bucket:        bkt.Name,
 		Key:           rc.target.Key,
+		VersionID:     rc.target.Query.Get("versionId"),
 		Range:         byteRange,
 		Preconditions: cond,
 	})
@@ -268,6 +294,7 @@ func (rc *requestContext) handleGetObject() error {
 	}
 
 	status := writeObjectHeaders(rc.w, out.Object, out.ContentRange, ov, rc.verified != nil)
+	setReadVersionHeader(rc.w, bkt, out.Object.VersionID)
 	rc.w.WriteHeader(status)
 
 	if out.Body != nil {
@@ -287,10 +314,7 @@ func (rc *requestContext) handleHeadObject() error {
 	if err != nil {
 		return err
 	}
-	if err := authorizeWithAnonymous(rc.ctx(), rc.svc, rc.verified, &bkt, storage.AccessDownload, s3auth.AuthzRequest{
-		Action: models.PermRead,
-		Key:    rc.target.Key,
-	}); err != nil {
+	if err := rc.authorizeObjectRead(&bkt); err != nil {
 		return err
 	}
 
@@ -310,6 +334,7 @@ func (rc *requestContext) handleHeadObject() error {
 	obj, err := rc.svc.Store.HeadObject(rc.ctx(), storage.HeadObjectInput{
 		Bucket:        bkt.Name,
 		Key:           rc.target.Key,
+		VersionID:     rc.target.Query.Get("versionId"),
 		Preconditions: cond,
 	})
 	if err != nil {
@@ -326,6 +351,7 @@ func (rc *requestContext) handleHeadObject() error {
 	}
 
 	status := writeObjectHeaders(rc.w, obj, resolvedRange, ov, rc.verified != nil)
+	setReadVersionHeader(rc.w, bkt, obj.VersionID)
 	rc.w.WriteHeader(status)
 	return nil
 }
@@ -346,11 +372,19 @@ func (rc *requestContext) handleDeleteObject() error {
 		return err
 	}
 
-	if err := rc.svc.Store.DeleteObject(rc.ctx(), storage.DeleteObjectInput{
-		Bucket: bkt.Name,
-		Key:    rc.target.Key,
-	}); err != nil {
+	out, err := rc.svc.Store.DeleteObject(rc.ctx(), storage.DeleteObjectInput{
+		Bucket:    bkt.Name,
+		Key:       rc.target.Key,
+		VersionID: rc.target.Query.Get("versionId"),
+	})
+	if err != nil {
 		return err
+	}
+	if out.DeleteMarker {
+		rc.w.Header().Set("x-amz-delete-marker", "true")
+	}
+	if out.VersionID != "" {
+		rc.w.Header().Set("x-amz-version-id", out.VersionID)
 	}
 	rc.w.WriteHeader(http.StatusNoContent)
 	return nil
@@ -407,7 +441,9 @@ func (rc *requestContext) handleCopyObject() error {
 	}); err != nil {
 		return err
 	}
-	if srcBkt.Name == dstBkt.Name && src.Key == rc.target.Key && !replaceMeta && !replaceTags {
+	if srcBkt.Name == dstBkt.Name && src.Key == rc.target.Key &&
+		src.VersionID == "" && dstBkt.VersioningStatus != storage.VersioningEnabled &&
+		!replaceMeta && !replaceTags {
 		return WrapError(
 			http.StatusBadRequest,
 			"InvalidRequest",
@@ -449,6 +485,10 @@ func (rc *requestContext) handleCopyObject() error {
 		return err
 	}
 
+	if obj.CopySourceVersionID != "" {
+		rc.w.Header().Set("x-amz-copy-source-version-id", obj.CopySourceVersionID)
+	}
+	setWriteVersionHeader(rc.w, dstBkt, obj.VersionID)
 	return rc.writeXML(http.StatusOK, BuildCopyObjectResult(obj))
 }
 
@@ -492,12 +532,14 @@ func (rc *requestContext) handleGetObjectTagging() error {
 	}
 
 	out, err := rc.svc.Store.GetObjectTagging(rc.ctx(), storage.GetObjectTaggingInput{
-		Bucket: bkt.Name,
-		Key:    rc.target.Key,
+		Bucket:    bkt.Name,
+		Key:       rc.target.Key,
+		VersionID: rc.target.Query.Get("versionId"),
 	})
 	if err != nil {
 		return err
 	}
+	setReadVersionHeader(rc.w, bkt, out.VersionID)
 	return rc.writeXML(http.StatusOK, BuildTaggingXML(out.Tags))
 }
 
@@ -529,13 +571,16 @@ func (rc *requestContext) handlePutObjectTagging() error {
 		return err
 	}
 
-	if _, err := rc.svc.Store.PutObjectTagging(rc.ctx(), storage.PutObjectTaggingInput{
-		Bucket: bkt.Name,
-		Key:    rc.target.Key,
-		Tags:   tags,
-	}); err != nil {
+	out, err := rc.svc.Store.PutObjectTagging(rc.ctx(), storage.PutObjectTaggingInput{
+		Bucket:    bkt.Name,
+		Key:       rc.target.Key,
+		VersionID: rc.target.Query.Get("versionId"),
+		Tags:      tags,
+	})
+	if err != nil {
 		return err
 	}
+	setReadVersionHeader(rc.w, bkt, out.VersionID)
 	rc.w.WriteHeader(http.StatusOK)
 	return nil
 }
@@ -556,12 +601,15 @@ func (rc *requestContext) handleDeleteObjectTagging() error {
 		return err
 	}
 
-	if _, err := rc.svc.Store.DeleteObjectTagging(rc.ctx(), storage.DeleteObjectTaggingInput{
-		Bucket: bkt.Name,
-		Key:    rc.target.Key,
-	}); err != nil {
+	out, err := rc.svc.Store.DeleteObjectTagging(rc.ctx(), storage.DeleteObjectTaggingInput{
+		Bucket:    bkt.Name,
+		Key:       rc.target.Key,
+		VersionID: rc.target.Query.Get("versionId"),
+	})
+	if err != nil {
 		return err
 	}
+	setReadVersionHeader(rc.w, bkt, out.VersionID)
 	rc.w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -631,12 +679,15 @@ func (rc *requestContext) handleGetObjectACL() error {
 	if err := authorizeAnyAction(rc.ctx(), cred, &bkt, rc.target.Key, false, models.PermRead, models.PermManage); err != nil {
 		return err
 	}
-	if _, err := rc.svc.Store.HeadObject(rc.ctx(), storage.HeadObjectInput{
-		Bucket: bkt.Name,
-		Key:    rc.target.Key,
-	}); err != nil {
+	obj, err := rc.svc.Store.HeadObject(rc.ctx(), storage.HeadObjectInput{
+		Bucket:    bkt.Name,
+		Key:       rc.target.Key,
+		VersionID: rc.target.Query.Get("versionId"),
+	})
+	if err != nil {
 		return err
 	}
+	setReadVersionHeader(rc.w, bkt, obj.VersionID)
 	return rc.writeXML(http.StatusOK, buildOwnerOnlyACL(rc.resolveBucketOwnerXML(&bkt)))
 }
 
@@ -655,12 +706,15 @@ func (rc *requestContext) handlePutObjectACL() error {
 	if err := validatePutACLRequest(rc); err != nil {
 		return err
 	}
-	if _, err := rc.svc.Store.HeadObject(rc.ctx(), storage.HeadObjectInput{
-		Bucket: bkt.Name,
-		Key:    rc.target.Key,
-	}); err != nil {
+	obj, err := rc.svc.Store.HeadObject(rc.ctx(), storage.HeadObjectInput{
+		Bucket:    bkt.Name,
+		Key:       rc.target.Key,
+		VersionID: rc.target.Query.Get("versionId"),
+	})
+	if err != nil {
 		return err
 	}
+	setReadVersionHeader(rc.w, bkt, obj.VersionID)
 	rc.w.WriteHeader(http.StatusOK)
 	return nil
 }

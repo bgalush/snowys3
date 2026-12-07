@@ -363,6 +363,16 @@ func (fb *FiletreeBackend) DeleteBucket(ctx context.Context, name string) error 
 	return nil
 }
 
+func (fb *FiletreeBackend) SetBucketVersioning(ctx context.Context, bucket string, status string) error {
+	if err := storage.ValidateVersioningStatus(status); err != nil {
+		return err
+	}
+	if _, err := fb.getBucket(ctx, bucket); err != nil {
+		return err
+	}
+	return storage.NewS3Error(storage.ErrInvalidBucketState, "filetree buckets do not support object versioning")
+}
+
 func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectInput) (storage.Object, error) {
 	key, err := SafePath(in.Key)
 	if err != nil {
@@ -689,9 +699,15 @@ func (fb *FiletreeBackend) GetObject(ctx context.Context, in storage.GetObjectIn
 	if err != nil {
 		return storage.GetObjectOutput{}, err
 	}
+	if in.VersionID != "" && in.VersionID != storage.NullVersionID {
+		return storage.GetObjectOutput{}, storage.ErrNoSuchVersion
+	}
 
 	obj, err := selectObject(ctx, b.ID, key)
 	if err != nil {
+		if in.VersionID != "" && errors.Is(err, storage.ErrNoSuchKey) {
+			return storage.GetObjectOutput{}, storage.ErrNoSuchVersion
+		}
 		return storage.GetObjectOutput{}, err
 	}
 	if obj.CorruptedAt != nil {
@@ -778,9 +794,15 @@ func (fb *FiletreeBackend) HeadObject(ctx context.Context, in storage.HeadObject
 	if err != nil {
 		return storage.Object{}, err
 	}
+	if in.VersionID != "" && in.VersionID != storage.NullVersionID {
+		return storage.Object{}, storage.ErrNoSuchVersion
+	}
 
 	obj, err := selectObject(ctx, b.ID, key)
 	if err != nil {
+		if in.VersionID != "" && errors.Is(err, storage.ErrNoSuchKey) {
+			return storage.Object{}, storage.ErrNoSuchVersion
+		}
 		return storage.Object{}, err
 	}
 	if obj.CorruptedAt != nil {
@@ -812,14 +834,17 @@ func (fb *FiletreeBackend) HeadObject(ctx context.Context, in storage.HeadObject
 	return obj, nil
 }
 
-func (fb *FiletreeBackend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput) error {
+func (fb *FiletreeBackend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput) (storage.DeleteObjectOutput, error) {
 	key, err := SafePath(in.Key)
 	if err != nil {
-		return err
+		return storage.DeleteObjectOutput{}, err
 	}
 	b, err := fb.getBucket(ctx, in.Bucket)
 	if err != nil {
-		return err
+		return storage.DeleteObjectOutput{}, err
+	}
+	if in.VersionID != "" && in.VersionID != storage.NullVersionID {
+		return storage.DeleteObjectOutput{}, nil
 	}
 
 	unlockKey := fb.keyLock.Lock(keyLockID{bucketID: b.ID, key: key})
@@ -828,17 +853,17 @@ func (fb *FiletreeBackend) DeleteObject(ctx context.Context, in storage.DeleteOb
 	root, err := fb.openBucketRoot(b.Name)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			return err
+			return storage.DeleteObjectOutput{}, err
 		}
 		root = nil
 	} else {
 		defer func() { _ = root.Close() }()
 		if info, statErr := root.Stat(key); statErr == nil {
 			if info.IsDir() {
-				return storage.ErrConflict
+				return storage.DeleteObjectOutput{}, storage.ErrConflict
 			}
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return mapFSError(statErr)
+			return storage.DeleteObjectOutput{}, mapFSError(statErr)
 		}
 	}
 
@@ -855,7 +880,7 @@ func (fb *FiletreeBackend) DeleteObject(ctx context.Context, in storage.DeleteOb
 		}
 		if _, err := db.Exec(txCtx, `
 			UPDATE buckets
-			SET logical_bytes = logical_bytes - ?, object_count = object_count - 1, updated_at = ?
+			SET logical_bytes = MAX(0, logical_bytes - ?), object_count = MAX(0, object_count - 1), updated_at = ?
 			WHERE id = ?`,
 			existing.Size, nowUTC(txCtx), b.ID,
 		); err != nil {
@@ -864,21 +889,28 @@ func (fb *FiletreeBackend) DeleteObject(ctx context.Context, in storage.DeleteOb
 		return true, nil
 	})
 	if err != nil {
-		return err
+		return storage.DeleteObjectOutput{}, err
 	}
-	if !existed || root == nil {
-		return nil
+	if !existed {
+		return storage.DeleteObjectOutput{}, nil
+	}
+	out := storage.DeleteObjectOutput{
+		VersionID: in.VersionID,
+		Deleted:   true,
+	}
+	if root == nil {
+		return out, nil
 	}
 
 	if err := root.Remove(key); err != nil && !errors.Is(err, os.ErrNotExist) {
 		fb.markDirtyScan(ctx, b.ID)
-		return mapFSError(err)
+		return storage.DeleteObjectOutput{}, mapFSError(err)
 	}
 	fb.pruneEmptyParents(root, key)
 	if !fb.devMode {
 		_ = layout.SyncRootDir(root, rootParentDir(key))
 	}
-	return nil
+	return out, nil
 }
 
 func (fb *FiletreeBackend) ListObjectsV2(ctx context.Context, in storage.ListObjectsInput) (storage.ListObjectsOutput, error) {
@@ -970,9 +1002,133 @@ func (fb *FiletreeBackend) ListObjectsV2(ctx context.Context, in storage.ListObj
 	return out, nil
 }
 
+func (fb *FiletreeBackend) ListObjectVersions(ctx context.Context, in storage.ListObjectVersionsInput) (storage.ListObjectVersionsOutput, error) {
+	if in.VersionIDMarker != "" && in.KeyMarker == "" {
+		return storage.ListObjectVersionsOutput{}, fmt.Errorf("%w: version-id-marker requires key-marker", storage.ErrInvalidArgument)
+	}
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return storage.ListObjectVersionsOutput{}, err
+	}
+	maxKeys, err := normalizeListLimit(in.MaxKeys)
+	if err != nil {
+		return storage.ListObjectVersionsOutput{}, err
+	}
+
+	out := storage.ListObjectVersionsOutput{
+		Name:            b.Name,
+		Prefix:          in.Prefix,
+		Delimiter:       in.Delimiter,
+		KeyMarker:       in.KeyMarker,
+		VersionIDMarker: in.VersionIDMarker,
+		MaxKeys:         maxKeys,
+		Versions:        []storage.ObjectVersion{},
+		DeleteMarkers:   []storage.DeleteMarkerEntry{},
+		CommonPrefixes:  []storage.CommonPrefix{},
+	}
+	if maxKeys == 0 {
+		return out, nil
+	}
+
+	batchCur := in.KeyMarker
+	acc := &ftVersionListAcc{
+		in:      in,
+		maxKeys: maxKeys,
+		out:     &out,
+	}
+
+	for {
+		rows, err := selectObjectPage(ctx, b.ID, in.Prefix, batchCur, listBatchSize)
+		if err != nil {
+			return storage.ListObjectVersionsOutput{}, err
+		}
+		if len(rows) == 0 {
+			break
+		}
+
+		for _, row := range rows {
+			if acc.add(row) {
+				return out, nil
+			}
+		}
+
+		batchCur = rows[len(rows)-1].Key
+		if len(rows) < listBatchSize {
+			break
+		}
+	}
+
+	return out, nil
+}
+
+type ftVersionListAcc struct {
+	in            storage.ListObjectVersionsInput
+	maxKeys       int
+	out           *storage.ListObjectVersionsOutput
+	slotCount     int
+	activeCP      string
+	lastKey       string
+	lastWasPrefix bool
+}
+
+func (a *ftVersionListAcc) truncate() bool {
+	a.out.IsTruncated = true
+	a.out.NextKeyMarker = a.lastKey
+	if !a.lastWasPrefix {
+		a.out.NextVersionIDMarker = storage.NullVersionID
+	}
+	return true
+}
+
+func (a *ftVersionListAcc) add(row objectRow) bool {
+	if a.in.Delimiter != "" {
+		rest := strings.TrimPrefix(row.Key, a.in.Prefix)
+		if idx := strings.Index(rest, a.in.Delimiter); idx >= 0 {
+			cp := a.in.Prefix + rest[:idx+len(a.in.Delimiter)]
+			if (a.in.KeyMarker != "" && cp <= a.in.KeyMarker) || cp == a.activeCP {
+				a.lastKey = row.Key
+				if cp == a.activeCP {
+					a.lastWasPrefix = true
+				}
+				return false
+			}
+			if a.slotCount >= a.maxKeys {
+				return a.truncate()
+			}
+			a.out.CommonPrefixes = append(a.out.CommonPrefixes, storage.CommonPrefix{Prefix: cp})
+			a.slotCount++
+			a.activeCP = cp
+			a.lastKey = row.Key
+			a.lastWasPrefix = true
+			return false
+		}
+	}
+
+	a.activeCP = ""
+	if a.slotCount >= a.maxKeys {
+		return a.truncate()
+	}
+	ver := storage.ObjectVersion{
+		Key:          row.Key,
+		VersionID:    storage.NullVersionID,
+		IsLatest:     true,
+		Size:         row.Size,
+		ETag:         row.ETag,
+		LastModified: row.UpdatedAt,
+	}
+	a.out.Versions = append(a.out.Versions, ver)
+	a.out.Entries = append(a.out.Entries, storage.ListVersionEntry{
+		Version: ver,
+	})
+	a.slotCount++
+	a.lastKey = row.Key
+	a.lastWasPrefix = false
+	return false
+}
+
 func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (storage.Object, error) {
-	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
-		return storage.Object{}, fmt.Errorf("%w: copy source versionId is not supported", storage.ErrInvalidArgument)
+	if in.SourceVersionID != "" && in.SourceVersionID != storage.NullVersionID {
+		return storage.Object{}, storage.ErrNoSuchVersion
 	}
 	replaceTags, err := storage.ParseTaggingDirective(in.TaggingDirective)
 	if err != nil {
@@ -1014,6 +1170,9 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 
 	srcObj, err := selectObject(ctx, srcBucket.ID, srcKey)
 	if err != nil {
+		if in.SourceVersionID != "" && errors.Is(err, storage.ErrNoSuchKey) {
+			return storage.Object{}, storage.ErrNoSuchVersion
+		}
 		return storage.Object{}, err
 	}
 	if srcObj.CorruptedAt != nil {
@@ -1545,8 +1704,8 @@ func (fb *FiletreeBackend) UploadPartCopy(ctx context.Context, in storage.Upload
 	if in.PartNumber < 1 || in.PartNumber > storage.MaxMultipartPartNumber {
 		return storage.MultipartPart{}, fmt.Errorf("%w: part number %d out of range 1..%d", storage.ErrInvalidPart, in.PartNumber, storage.MaxMultipartPartNumber)
 	}
-	if in.SourceVersionID != "" && in.SourceVersionID != "null" {
-		return storage.MultipartPart{}, fmt.Errorf("%w: copy source versionId is not supported", storage.ErrInvalidArgument)
+	if in.SourceVersionID != "" && in.SourceVersionID != storage.NullVersionID {
+		return storage.MultipartPart{}, storage.ErrNoSuchVersion
 	}
 	if in.CopySourceRange != nil && (in.CopySourceRange.Suffix != 0 || in.CopySourceRange.End < 0) {
 		return storage.MultipartPart{}, storage.ErrInvalidRange
@@ -1604,6 +1763,9 @@ func (fb *FiletreeBackend) stagePartCopyFromSource(
 
 	srcObj, err := selectObject(ctx, srcBucket.ID, srcKey)
 	if err != nil {
+		if in.SourceVersionID != "" && errors.Is(err, storage.ErrNoSuchKey) {
+			return stagedPartFile{}, nil, storage.ErrNoSuchVersion
+		}
 		return stagedPartFile{}, nil, err
 	}
 	if srcObj.CorruptedAt != nil {
@@ -3071,7 +3233,12 @@ func selectObjectRowForTagging(ctx context.Context, bucketID int64, key, version
 		}
 	}
 	if row.IsDeleteMarker {
-		return objectRow{}, storage.ErrMethodNotAllowed
+		return objectRow{}, &storage.DeleteMarkerError{
+			VersionID:        row.VersionID,
+			LastModified:     row.UpdatedAt,
+			IsLatest:         row.IsLatest,
+			MethodNotAllowed: true,
+		}
 	}
 	return row, nil
 }
@@ -3093,7 +3260,7 @@ func selectObjectPage(ctx context.Context, bucketID int64, prefix, afterKey stri
 	sb.WriteString(`
 		SELECT ` + objectSelectColumns + `
 		FROM objects
-		WHERE bucket_id = ? AND is_latest = 1`)
+		WHERE bucket_id = ? AND is_latest = 1 AND is_delete_marker = 0`)
 	args = append(args, bucketID)
 
 	if prefix != "" {

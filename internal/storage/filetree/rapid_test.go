@@ -257,7 +257,7 @@ func (sm *filetreeSM) GetAndRangeObject(t *rapid.T) {
 
 func (sm *filetreeSM) DeleteObject(t *rapid.T) {
 	key := sm.pickKey(t)
-	err := sm.fb.DeleteObject(sm.ctx, storage.DeleteObjectInput{Bucket: sm.bucket, Key: key})
+	_, err := sm.fb.DeleteObject(sm.ctx, storage.DeleteObjectInput{Bucket: sm.bucket, Key: key})
 	if hasPathConflict(sm.objects, key) {
 		if !errors.Is(err, storage.ErrConflict) {
 			t.Fatalf("DeleteObject(%q) conflict err = %v, want ErrConflict", key, err)

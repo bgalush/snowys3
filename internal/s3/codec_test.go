@@ -610,6 +610,7 @@ func TestCopyAndRenameSourceParsers(t *testing.T) {
 		{"src-bucket/dir/file.txt", "src-bucket", "dir/file.txt", ""},
 		{"/src-bucket/dir/my%20file%2B1%3Fq.txt", "src-bucket", "dir/my file+1?q.txt", ""},
 		{"/src-bucket/key.bin?versionId=null", "src-bucket", "key.bin", "null"},
+		{"src-bucket/key?versionId=v1", "src-bucket", "key", "v1"},
 		{"src.bucket/a//b/雪.parquet", "src.bucket", "a//b/雪.parquet", ""},
 	} {
 		got, err := s3.ParseCopySource(tc.raw)
@@ -631,8 +632,8 @@ func TestCopyAndRenameSourceParsers(t *testing.T) {
 		"snowy/key",
 		"../etc/passwd",
 		"a%2Fb/key",
-		"src-bucket/key?versionId=v1",
 		"src-bucket/key?versionId=",
+		"src-bucket/key?versionId=v%001",
 		"src-bucket/key?versionId=null&versionId=null",
 		"src-bucket/key?other=1",
 		"src-bucket/key?",

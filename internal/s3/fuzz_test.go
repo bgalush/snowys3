@@ -107,8 +107,8 @@ func FuzzS3Headers(f *testing.F) {
 			if cs.Key == "" || len(cs.Key) > s3.MaxObjectKeyBytes || !utf8.ValidString(cs.Key) || strings.ContainsRune(cs.Key, 0) {
 				t.Fatalf("ParseCopySource accepted invalid key %q", cs.Key)
 			}
-			if cs.VersionID != "" && cs.VersionID != "null" {
-				t.Fatalf("ParseCopySource accepted unsupported versionId %q", cs.VersionID)
+			if cs.VersionID != "" && (!utf8.ValidString(cs.VersionID) || len(cs.VersionID) > s3.MaxObjectKeyBytes || strings.ContainsRune(cs.VersionID, 0)) {
+				t.Fatalf("ParseCopySource accepted invalid versionId %q", cs.VersionID)
 			}
 		}
 

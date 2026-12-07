@@ -462,8 +462,16 @@ func TestBucketLifecyclePrecedenceACLVersioningAndMetricsPruning(t *testing.T) {
 	}
 
 	rec = env.do(env.newSignedReq(http.MethodPut, "/bkt-cas?versioning", "", []byte(`<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>`), adminCred, "", nil))
-	if rec.Code != http.StatusNotImplemented || decodeErrorXML(t, rec.Body.Bytes()).Code != "NotImplemented" {
-		t.Fatalf("PutBucketVersioning = %d %s, want 501 NotImplemented", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PutBucketVersioning cas = %d %s, want 200 OK", rec.Code, rec.Body.String())
+	}
+	rec = env.do(env.newSignedReq(http.MethodGet, "/bkt-cas?versioning", "", nil, adminCred, "", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<Status>Enabled</Status>") {
+		t.Fatalf("GetBucketVersioning cas after enable = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = env.do(env.newSignedReq(http.MethodPut, "/bkt-ft?versioning", "", []byte(`<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>`), adminCred, "", nil))
+	if rec.Code != http.StatusBadRequest || decodeErrorXML(t, rec.Body.Bytes()).Code != "InvalidBucketState" {
+		t.Fatalf("PutBucketVersioning filetree = %d %s, want 400 InvalidBucketState", rec.Code, rec.Body.String())
 	}
 
 	rec = env.do(env.newSignedReq(http.MethodPut, "/bkt-cas?acl", "", nil, adminCred, "", map[string]string{
@@ -736,7 +744,6 @@ func TestPolicyAnonymousBoundaryCORSAndUnrecognizedSubresources(t *testing.T) {
 		{http.MethodGet, "/pub-bkt?accelerate"},
 		{http.MethodGet, "/pub-bkt?requestPayment"},
 		{http.MethodGet, "/pub-bkt?publicAccessBlock"},
-		{http.MethodGet, "/pub-bkt?versions"},
 		{http.MethodGet, "/pub-bkt/hello.txt?restore"},
 		{http.MethodGet, "/pub-bkt/hello.txt?location"},
 		{http.MethodDelete, "/pub-bkt/hello.txt?policy"},

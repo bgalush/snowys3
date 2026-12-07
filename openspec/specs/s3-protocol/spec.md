@@ -7,7 +7,7 @@ Defines SnowyS3's S3 HTTP protocol surface, strict subresource routing safety, p
 ## Requirements
 
 ### Requirement: Closed Subresource Routing Allowlist
-S3 dispatchers MUST allowlist only implemented subresources (`list-type`, `uploads`, `location`, `versioning`, `tagging`, `policy`, `cors`, `delete`, `ownershipControls`, `acl`, `uploadId`, `partNumber`, `renameObject`), listing params (`prefix`, `delimiter`, `marker`, `continuation-token`, `start-after`, `fetch-owner`, `*-marker`, `max-*`, `encoding-type`), `response-*`, `X-Amz-*`, and `x-id`, returning `501 NotImplemented` for unrecognized subresources.
+S3 dispatchers MUST allowlist only implemented subresources (`list-type`, `uploads`, `location`, `versioning`, `versions`, `versionId`, `tagging`, `policy`, `cors`, `delete`, `ownershipControls`, `acl`, `uploadId`, `partNumber`, `renameObject`), listing params (`prefix`, `delimiter`, `marker`, `continuation-token`, `start-after`, `fetch-owner`, `*-marker`, `max-*`, `encoding-type`), `response-*`, `X-Amz-*`, and `x-id`, returning `501 NotImplemented` for unrecognized subresources.
 
 #### Scenario: Unsupported bucket subresource delete does not delete bucket
 - **WHEN** an S3 client sends `DELETE /{bucket}?encryption` or `DELETE /{bucket}?lifecycle`
@@ -25,11 +25,15 @@ The S3 router SHALL always accept path-style requests (`/{bucket}/{key}`) and, w
 - **THEN** SigV4 verifies against `Host: xet-cache.s3.example.test` and the router serves key `models/weights.bin` from bucket `xet-cache`
 
 ### Requirement: Atomic RenameObject Operation
-The S3 data plane SHALL implement `PUT /{bucket}/{dstKey}?renameObject` with URL-decoded `x-amz-rename-source` (within the same bucket, rejecting cross-bucket or `?versionId=` sources, treating self-rename as a precondition-checked no-op) and source/destination `If-Match` / `If-None-Match` preconditions as an atomic key rename across `cas`, `filetree`, and `memory` buckets without copying payload bytes.
+The S3 data plane SHALL implement `PUT /{bucket}/{dstKey}?renameObject` with URL-decoded `x-amz-rename-source` (same bucket, rejecting cross-bucket or `?versionId=` sources, self-rename as a precondition-checked no-op) and `If-Match`/`If-None-Match` preconditions atomically without copying bytes across unversioned `cas`, `filetree`, and `memory` buckets, and MUST reject `RenameObject` on `Enabled` or `Suspended` buckets with `400 InvalidBucketState`.
 
 #### Scenario: RenameObject moves key atomically without copying blob
-- **WHEN** a client sends `PUT /data/final.parquet?renameObject` with `x-amz-rename-source: staging.parquet`
+- **WHEN** a client sends `PUT /data/final.parquet?renameObject` with `x-amz-rename-source: staging.parquet` on an unversioned bucket
 - **THEN** `final.parquet` points to the original object's payload/metadata, `HeadObject` on `staging.parquet` returns `404 NoSuchKey`, and zero payload bytes are duplicated
+
+#### Scenario: RenameObject rejected on versioned bucket
+- **WHEN** a client sends `PUT /versioned/dst?renameObject` with `x-amz-rename-source: src` on a bucket whose versioning status is `Enabled` or `Suspended`
+- **THEN** the server rejects the request with `400 InvalidBucketState` and leaves both keys unchanged
 
 ### Requirement: SigV4 Browser POST Object Uploads
 The S3 data plane SHALL support `POST /{bucket}` multipart/form-data uploads authenticated with SigV4 POST policies (`X-Amz-Algorithm=AWS4-HMAC-SHA256`, `policy`, `X-Amz-Signature`), enforcing policy expiration, content-length-range, and field conditions.
@@ -79,7 +83,7 @@ The S3 data plane SHALL persist `Cache-Control`, `Content-Disposition`, `Content
 - **THEN** the `GetObject` response emits `Cache-Control: no-store` while leaving the stored `Cache-Control` unchanged
 
 ### Requirement: Object Tagging API and Header Semantics
-The S3 data plane SHALL implement `Get/Put/DeleteObjectTagging` (`?tagging`), `x-amz-tagging` on `PutObject`, `CreateMultipartUpload`, `CopyObject`, and `POST`, `x-amz-tagging-directive` (`COPY`|`REPLACE`), and `x-amz-tagging-count` on `Get`/`HeadObject` when tags exist. Object tags MUST enforce at most 10 unique keys (`1..128` chars, value `0..256`, S3 charset; `400 InvalidTag`), requiring `read` to get and `write` to put or delete.
+The S3 data plane SHALL implement `Get/Put/DeleteObjectTagging` (`?tagging`, version-aware via `?versionId=`), `x-amz-tagging` on `PutObject`, `CreateMultipartUpload`, `CopyObject`, and `POST`, `x-amz-tagging-directive` (`COPY`|`REPLACE`), and `x-amz-tagging-count` on `Get`/`HeadObject` when tags exist. Object tags MUST enforce at most 10 unique keys (`1..128` chars, value `0..256`, S3 charset; `400 InvalidTag`), requiring `read` to get and `write` to put or delete.
 
 #### Scenario: PutObject with x-amz-tagging returns x-amz-tagging-count on HeadObject
 - **WHEN** a client uploads an object with `x-amz-tagging: env=prod&team=ml`
@@ -92,6 +96,10 @@ The S3 data plane SHALL implement `Get/Put/DeleteObjectTagging` (`?tagging`), `x
 #### Scenario: CopyObject respects x-amz-tagging-directive COPY and REPLACE
 - **WHEN** a client calls `CopyObject` with default/`COPY` versus `x-amz-tagging-directive: REPLACE`
 - **THEN** `COPY` copies the source object's tags onto the destination while `REPLACE` sets only the tags from the copy request's `x-amz-tagging` header
+
+#### Scenario: Object tagging on a delete marker returns 405 MethodNotAllowed
+- **WHEN** a client calls `GetObjectTagging`, `PutObjectTagging`, or `DeleteObjectTagging` targeting a delete marker version
+- **THEN** the server responds with `405 MethodNotAllowed` and includes `x-amz-delete-marker: true`
 
 ### Requirement: Bucket Tagging API
 The S3 data plane SHALL implement `GetBucketTagging` (returning `404 NoSuchTagSet` when no tags exist), `PutBucketTagging`, and `DeleteBucketTagging` (`/{bucket}?tagging`) across all three bucket kinds, enforcing at most 50 unique tags (key `1..128`, value `0..256`, S3 charset; `400 InvalidTag`) and restricting all bucket tagging operations to `admin` and the bucket owner (`403 AccessDenied`).
@@ -107,3 +115,26 @@ The S3 data plane SHALL implement `GetBucketTagging` (returning `404 NoSuchTagSe
 #### Scenario: Bucket tagging rejects more than 50 tags
 - **WHEN** a bucket owner calls `PutBucketTagging` with 51 tags
 - **THEN** the server rejects the request with `400 InvalidTag` and leaves existing bucket tags unchanged
+
+### Requirement: Object Versioning Protocol Semantics
+On `cas` and `memory` buckets, the S3 data plane SHALL implement `Get/PutBucketVersioning` (`Enabled`|`Suspended`, `admin`/owner only), `ListObjectVersions` (`?versions`, newest-first per key), and version-aware object operations. Unversioned `DeleteObject` on `Enabled`/`Suspended` buckets MUST insert a delete marker (`x-amz-delete-marker: true`); reading a delete marker returns `404` without `?versionId=` and `405 MethodNotAllowed` with `?versionId=`.
+
+#### Scenario: Overwriting and deleting an object on an Enabled bucket preserves history
+- **WHEN** a client enables versioning on a `cas` bucket, uploads `doc.txt` twice, and calls `DeleteObject` without `?versionId=`
+- **THEN** each `PutObject` returns a distinct `x-amz-version-id`, `DeleteObject` returns `x-amz-delete-marker: true` with a marker `x-amz-version-id`, `GetObject` without `?versionId=` returns `404 NoSuchKey` with `x-amz-delete-marker: true`, and `GetObject` with an earlier `?versionId=` still returns that version's payload
+
+#### Scenario: Targeting a delete marker with versionId returns 405 MethodNotAllowed
+- **WHEN** a client sends `GetObject` or `HeadObject` with `?versionId=<markerId>` targeting a delete marker
+- **THEN** the server responds with `405 MethodNotAllowed`, `x-amz-delete-marker: true`, and `x-amz-version-id: <markerId>`
+
+#### Scenario: Permanent delete of latest version promotes the next newest version
+- **WHEN** a client sends `DeleteObject` with `?versionId=<latestId>` (or deletes a latest delete marker)
+- **THEN** that specific version row is permanently removed and the next newest remaining version for that key becomes current
+
+#### Scenario: ListObjectVersions returns versions and delete markers newest-first per key
+- **WHEN** a client calls `GET /{bucket}?versions` with optional `prefix`, `delimiter`, `key-marker`, `version-id-marker`, `max-keys`, and `encoding-type=url`
+- **THEN** the response lists all versions and delete markers ordered by key ascending and newest-first within each key, with accurate `IsLatest` flags and pagination markers
+
+#### Scenario: ListObjectsV2 hides noncurrent versions and delete markers
+- **WHEN** a versioned bucket contains multiple versions and keys whose latest entry is a delete marker
+- **THEN** `ListObjects` and `ListObjectsV2` return only current non-delete-marker object versions

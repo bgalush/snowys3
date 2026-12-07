@@ -985,3 +985,115 @@ func TestRestoreSecurityContainmentAndQuotedPath(t *testing.T) {
 		}
 	})
 }
+
+func TestRestoreReconcilesVersionedCASQuotasAndPromotesLatest(t *testing.T) {
+	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("layout.Resolve: %v", err)
+	}
+	app, ctx, store := setupMigratedStore(t, dirs)
+
+	if _, err := store.CreateBucket(ctx, storage.CreateBucketInput{
+		Name:        "ver-cas",
+		StorageType: storage.StorageCAS,
+	}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	if err := store.SetBucketVersioning(ctx, "ver-cas", storage.VersioningEnabled); err != nil {
+		t.Fatalf("SetBucketVersioning: %v", err)
+	}
+
+	// Put v1 (5 bytes) and v2 (7 bytes) for doc.txt, plus a delete marker for gone.txt (0 bytes).
+	v1, err := store.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "ver-cas",
+		Key:           "doc.txt",
+		ContentLength: 5,
+		Body:          strings.NewReader("hello"),
+	})
+	if err != nil {
+		t.Fatalf("PutObject v1: %v", err)
+	}
+	v2, err := store.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "ver-cas",
+		Key:           "doc.txt",
+		ContentLength: 7,
+		Body:          strings.NewReader("world!!"),
+	})
+	if err != nil {
+		t.Fatalf("PutObject v2: %v", err)
+	}
+	if _, err := store.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "ver-cas",
+		Key:           "gone.txt",
+		ContentLength: 4,
+		Body:          strings.NewReader("temp"),
+	}); err != nil {
+		t.Fatalf("PutObject gone.txt: %v", err)
+	}
+	if _, err := store.DeleteObject(ctx, storage.DeleteObjectInput{
+		Bucket: "ver-cas",
+		Key:    "gone.txt",
+	}); err != nil {
+		t.Fatalf("DeleteObject gone.txt: %v", err)
+	}
+
+	// Snapshot, then remove v2's CAS blob file from disk to test pruning + promotion of v1!
+	mgr, err := backups.New(backups.Config{Dirs: dirs, DevMode: true})
+	if err != nil {
+		t.Fatalf("backups.New: %v", err)
+	}
+	snap, err := mgr.Create(ctx)
+	if err != nil {
+		t.Fatalf("mgr.Create: %v", err)
+	}
+
+	v2StorageKey, err := db.SelectOne[string](ctx, `
+		SELECT b.storage_key
+		FROM blobs b
+		JOIN object_segments os ON os.blob_id = b.id
+		JOIN objects o ON o.id = os.object_id
+		WHERE o.version_id = ?
+	`, v2.VersionID)
+	if err != nil {
+		t.Fatalf("lookup v2 blob storage_key: %v", err)
+	}
+	_ = app.Close()
+
+	if err := os.Remove(filepath.Join(dirs.CASBlobsDir(), v2StorageKey)); err != nil {
+		t.Fatalf("remove v2 CAS blob: %v", err)
+	}
+
+	summary, err := restore.Run(context.Background(), restore.Options{
+		SnapshotFile: filepath.Join(dirs.BackupDir, snap.Name),
+		Dirs:         dirs,
+	})
+	if err != nil {
+		t.Fatalf("restore.Run: %v", err)
+	}
+	if summary.PrunedObjects != 1 {
+		t.Fatalf("PrunedObjects = %d, want 1 (missing v2)", summary.PrunedObjects)
+	}
+
+	// Re-open store and verify:
+	// 1. v1 was promoted to is_latest=1 (GetObject without versionId returns "hello").
+	// 2. Bucket counters count ALL remaining rows: doc.txt(v1: 5B) + gone.txt(v1: 4B) + gone.txt(dm: 0B) = 9B, 3 objects!
+	app2, ctx2, store2 := setupMigratedStore(t, dirs)
+	defer func() { _ = app2.Close() }()
+
+	gotDoc, err := store2.GetObject(ctx2, storage.GetObjectInput{Bucket: "ver-cas", Key: "doc.txt"})
+	if err != nil {
+		t.Fatalf("GetObject doc.txt after restore promotion: %v", err)
+	}
+	_ = gotDoc.Body.Close()
+	if gotDoc.Object.VersionID != v1.VersionID || !gotDoc.Object.IsLatest {
+		t.Fatalf("promoted doc.txt = (version=%q isLatest=%v), want (%q true)", gotDoc.Object.VersionID, gotDoc.Object.IsLatest, v1.VersionID)
+	}
+
+	bkt, err := store2.GetBucket(ctx2, "ver-cas")
+	if err != nil {
+		t.Fatalf("GetBucket ver-cas: %v", err)
+	}
+	if bkt.LogicalBytes != 9 || bkt.ObjectCount != 3 {
+		t.Fatalf("reconciled ver-cas counters = (bytes=%d count=%d), want (9, 3)", bkt.LogicalBytes, bkt.ObjectCount)
+	}
+}

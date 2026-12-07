@@ -34,6 +34,8 @@ var (
 	ErrNoSuchTagSet        = errors.New("the TagSet does not exist")
 	ErrMethodNotAllowed    = errors.New("the specified method is not allowed against this resource")
 	ErrNoSuchVersion       = errors.New("the specified version does not exist")
+	ErrInvalidBucketState  = errors.New("the request is not valid with the current state of the bucket")
+	ErrDeleteMarker        = errors.New("the specified version is a delete marker")
 )
 
 type errorMapping struct {
@@ -69,6 +71,8 @@ var errorMappings = []errorMapping{
 	{sentinel: ErrNoSuchTagSet, httpStatus: http.StatusNotFound, code: "NoSuchTagSet"},
 	{sentinel: ErrMethodNotAllowed, httpStatus: http.StatusMethodNotAllowed, code: "MethodNotAllowed"},
 	{sentinel: ErrNoSuchVersion, httpStatus: http.StatusNotFound, code: "NoSuchVersion"},
+	{sentinel: ErrInvalidBucketState, httpStatus: http.StatusBadRequest, code: "InvalidBucketState"},
+	{sentinel: ErrDeleteMarker, httpStatus: http.StatusMethodNotAllowed, code: "MethodNotAllowed"},
 }
 
 // S3Error carries an S3 protocol HTTP status, error code, message, and optional underlying sentinel.
@@ -175,4 +179,30 @@ func (e *NotModifiedError) Error() string {
 
 func (e *NotModifiedError) Unwrap() error {
 	return ErrNotModified
+}
+
+// DeleteMarkerError wraps ErrDeleteMarker with the delete marker's VersionID,
+// LastModified timestamp, and latest flag.
+//
+// When MethodNotAllowed is false (unversioned GetObject/HeadObject hitting a current
+// delete marker), errors.Is matches both ErrDeleteMarker and ErrNoSuchKey (404 NoSuchKey).
+// When MethodNotAllowed is true (explicit ?versionId= GetObject/HeadObject or any
+// Get/Put/DeleteObjectTagging targeting a delete marker), errors.Is matches both
+// ErrDeleteMarker and ErrMethodNotAllowed (405 MethodNotAllowed).
+type DeleteMarkerError struct {
+	VersionID        string
+	LastModified     time.Time
+	IsLatest         bool
+	MethodNotAllowed bool
+}
+
+func (e *DeleteMarkerError) Error() string {
+	return ErrDeleteMarker.Error()
+}
+
+func (e *DeleteMarkerError) Unwrap() []error {
+	if e != nil && e.MethodNotAllowed {
+		return []error{ErrDeleteMarker, ErrMethodNotAllowed}
+	}
+	return []error{ErrDeleteMarker, ErrNoSuchKey}
 }

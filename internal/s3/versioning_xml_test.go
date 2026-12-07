@@ -468,3 +468,53 @@ func FuzzParseVersioningConfigurationXML(f *testing.F) {
 		}
 	})
 }
+
+func TestMarshalListVersionsResultXMLPreservesInterleavedOrder(t *testing.T) {
+	doc := s3.ListVersionsResultXML{
+		Name:    "ver-bkt",
+		MaxKeys: 1000,
+		Items: []s3.ListVersionItemXML{
+			{
+				Version: s3.ObjectVersionXML{
+					Key:          "doc.txt",
+					VersionID:    "v2",
+					IsLatest:     true,
+					LastModified: "2026-12-06T23:00:02.000Z",
+					ETag:         "bbbb",
+					Size:         10,
+				},
+			},
+			{
+				IsDeleteMarker: true,
+				DeleteMarker: s3.DeleteMarkerXML{
+					Key:          "doc.txt",
+					VersionID:    "dm1",
+					IsLatest:     false,
+					LastModified: "2026-12-06T23:00:01.000Z",
+				},
+			},
+			{
+				Version: s3.ObjectVersionXML{
+					Key:          "doc.txt",
+					VersionID:    "v1",
+					IsLatest:     false,
+					LastModified: "2026-12-06T23:00:00.000Z",
+					ETag:         "aaaa",
+					Size:         5,
+				},
+			},
+		},
+	}
+
+	raw, err := s3.MarshalListVersionsResultXML(doc)
+	if err != nil {
+		t.Fatalf("MarshalListVersionsResultXML: %v", err)
+	}
+	xmlStr := string(raw)
+	idxV2 := strings.Index(xmlStr, "<VersionId>v2</VersionId>")
+	idxDM := strings.Index(xmlStr, "<DeleteMarker><Key>doc.txt</Key><VersionId>dm1</VersionId>")
+	idxV1 := strings.Index(xmlStr, "<VersionId>v1</VersionId>")
+	if idxV2 < 0 || idxDM < 0 || idxV1 < 0 || idxV2 >= idxDM || idxDM >= idxV1 {
+		t.Fatalf("expected interleaved <Version>(v2) < <DeleteMarker>(dm1) < <Version>(v1), got:\n%s", xmlStr)
+	}
+}

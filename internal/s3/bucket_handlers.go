@@ -156,10 +156,171 @@ func (rc *requestContext) handleGetBucketVersioning() error {
 	if err != nil {
 		return err
 	}
-	if err := authorizeAnyAction(rc.ctx(), cred, &bkt, "", false, models.PermManage, models.PermList, models.PermRead); err != nil {
+	if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
 		return err
 	}
-	return rc.writeXML(http.StatusOK, BuildVersioningConfiguration(""))
+	xmlStatus, err := normalizeVersioningStatusForXML(bkt.VersioningStatus)
+	if err != nil {
+		return err
+	}
+	return rc.writeXML(http.StatusOK, BuildVersioningConfiguration(xmlStatus))
+}
+
+func (rc *requestContext) handlePutBucketVersioning() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
+		return err
+	}
+
+	data, err := rc.readAndVerifyBody(MaxConfigXMLBytes, ErrMalformedXML, true)
+	if err != nil {
+		return err
+	}
+	status, err := ParseVersioningConfigurationXML(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+
+	storageStatus := storage.VersioningEnabled
+	if status == VersioningStatusSuspended {
+		storageStatus = storage.VersioningSuspended
+	}
+	if err := rc.svc.Store.SetBucketVersioning(rc.ctx(), bkt.Name, storageStatus); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+func (rc *requestContext) handleListObjectVersions() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+
+	q := rc.target.Query
+	prefix := q.Get("prefix")
+	if err := s3auth.Authorize(rc.ctx(), cred, &bkt, s3auth.AuthzRequest{
+		Action: models.PermList,
+		Key:    prefix,
+		IsList: true,
+	}); err != nil {
+		return err
+	}
+
+	encodingType, err := ValidateEncodingType(q.Get("encoding-type"))
+	if err != nil {
+		return err
+	}
+	maxKeys, err := parseOptionalNonNegIntParam(q.Get("max-keys"), "max-keys")
+	if err != nil {
+		return err
+	}
+
+	keyMarker := q.Get("key-marker")
+	versionIDMarker := q.Get("version-id-marker")
+	if versionIDMarker != "" && keyMarker == "" {
+		return invalidArgError("A version-id marker cannot be specified without a key marker.")
+	}
+
+	out, err := rc.svc.Store.ListObjectVersions(rc.ctx(), storage.ListObjectVersionsInput{
+		Bucket:          bkt.Name,
+		Prefix:          prefix,
+		Delimiter:       q.Get("delimiter"),
+		KeyMarker:       keyMarker,
+		VersionIDMarker: versionIDMarker,
+		MaxKeys:         maxKeys,
+	})
+	if err != nil {
+		return err
+	}
+
+	owner := rc.resolveBucketOwnerXML(&bkt)
+	versions := make([]ObjectVersionXML, 0, len(out.Versions))
+	for _, v := range out.Versions {
+		versions = append(versions, ObjectVersionXML{
+			Key:          v.Key,
+			VersionID:    v.VersionID,
+			IsLatest:     v.IsLatest,
+			LastModified: FormatS3Timestamp(v.LastModified),
+			ETag:         v.ETag,
+			Size:         v.Size,
+			Owner:        owner,
+		})
+	}
+	markers := make([]DeleteMarkerXML, 0, len(out.DeleteMarkers))
+	for _, dm := range out.DeleteMarkers {
+		markers = append(markers, DeleteMarkerXML{
+			Key:          dm.Key,
+			VersionID:    dm.VersionID,
+			IsLatest:     dm.IsLatest,
+			LastModified: FormatS3Timestamp(dm.LastModified),
+			Owner:        owner,
+		})
+	}
+	items := make([]ListVersionItemXML, 0, len(out.Entries))
+	for _, entry := range out.Entries {
+		if entry.IsDeleteMarker {
+			items = append(items, ListVersionItemXML{
+				IsDeleteMarker: true,
+				DeleteMarker: DeleteMarkerXML{
+					Key:          entry.DeleteMarker.Key,
+					VersionID:    entry.DeleteMarker.VersionID,
+					IsLatest:     entry.DeleteMarker.IsLatest,
+					LastModified: FormatS3Timestamp(entry.DeleteMarker.LastModified),
+					Owner:        owner,
+				},
+			})
+		} else {
+			items = append(items, ListVersionItemXML{
+				Version: ObjectVersionXML{
+					Key:          entry.Version.Key,
+					VersionID:    entry.Version.VersionID,
+					IsLatest:     entry.Version.IsLatest,
+					LastModified: FormatS3Timestamp(entry.Version.LastModified),
+					ETag:         entry.Version.ETag,
+					Size:         entry.Version.Size,
+					Owner:        owner,
+				},
+			})
+		}
+	}
+	prefixes := make([]CommonPrefixXML, 0, len(out.CommonPrefixes))
+	for _, cp := range out.CommonPrefixes {
+		prefixes = append(prefixes, CommonPrefixXML{Prefix: cp.Prefix})
+	}
+
+	doc, err := BuildListVersionsResultXML(ListVersionsResultXML{
+		Name:                out.Name,
+		Prefix:              out.Prefix,
+		KeyMarker:           out.KeyMarker,
+		VersionIDMarker:     out.VersionIDMarker,
+		NextKeyMarker:       out.NextKeyMarker,
+		NextVersionIDMarker: out.NextVersionIDMarker,
+		MaxKeys:             out.MaxKeys,
+		Delimiter:           out.Delimiter,
+		EncodingType:        encodingType,
+		IsTruncated:         out.IsTruncated,
+		Versions:            versions,
+		DeleteMarkers:       markers,
+		Items:               items,
+		CommonPrefixes:      prefixes,
+	})
+	if err != nil {
+		return err
+	}
+	return rc.writeXML(http.StatusOK, doc)
 }
 
 func (rc *requestContext) handleGetBucketTagging() error {
@@ -678,53 +839,53 @@ func (rc *requestContext) handleDeleteObjects() error {
 	)
 
 	for _, item := range delReq.Objects {
-		if delErr := rc.deleteSingleBatchItem(cred, &bkt, item); delErr != nil {
+		delObj, delErr := rc.deleteSingleBatchItem(cred, &bkt, item)
+		if delErr != nil {
 			errs = append(errs, *delErr)
 			continue
 		}
 		if !delReq.Quiet {
-			deleted = append(deleted, DeletedObject{
-				Key:       item.Key,
-				VersionID: item.VersionID,
-			})
+			deleted = append(deleted, delObj)
 		}
 	}
 
 	return rc.writeXML(http.StatusOK, BuildDeleteResult(deleted, errs))
 }
 
-func (rc *requestContext) deleteSingleBatchItem(cred *s3auth.Credential, bkt *storage.Bucket, item DeleteObjectIdentifier) *DeleteError {
-	if item.VersionID != "" && item.VersionID != "null" {
-		return &DeleteError{
-			Key:       item.Key,
-			VersionID: item.VersionID,
-			Code:      "InvalidArgument",
-			Message:   "VersionId is not supported on unversioned buckets.",
-		}
-	}
+func (rc *requestContext) deleteSingleBatchItem(cred *s3auth.Credential, bkt *storage.Bucket, item DeleteObjectIdentifier) (DeletedObject, *DeleteError) {
 	if err := s3auth.Authorize(rc.ctx(), cred, bkt, s3auth.AuthzRequest{
 		Action: models.PermDelete,
 		Key:    item.Key,
 	}); err != nil {
 		apiErr := MapError(err)
-		return &DeleteError{
+		return DeletedObject{}, &DeleteError{
 			Key:       item.Key,
 			VersionID: item.VersionID,
 			Code:      apiErr.Code,
 			Message:   apiErr.Message,
 		}
 	}
-	if err := rc.svc.Store.DeleteObject(rc.ctx(), storage.DeleteObjectInput{
-		Bucket: bkt.Name,
-		Key:    item.Key,
-	}); err != nil {
+	out, err := rc.svc.Store.DeleteObject(rc.ctx(), storage.DeleteObjectInput{
+		Bucket:    bkt.Name,
+		Key:       item.Key,
+		VersionID: item.VersionID,
+	})
+	if err != nil {
 		apiErr := MapError(err)
-		return &DeleteError{
+		return DeletedObject{}, &DeleteError{
 			Key:       item.Key,
 			VersionID: item.VersionID,
 			Code:      apiErr.Code,
 			Message:   apiErr.Message,
 		}
 	}
-	return nil
+	delObj := DeletedObject{
+		Key:       item.Key,
+		VersionID: item.VersionID,
+	}
+	if out.DeleteMarker {
+		delObj.DeleteMarker = true
+		delObj.DeleteMarkerVersionID = out.VersionID
+	}
+	return delObj, nil
 }

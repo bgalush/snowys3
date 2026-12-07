@@ -600,11 +600,8 @@ func TestS3ExpiredTokenAndUnsupportedSubresources(t *testing.T) {
 	})
 	assertS3Error(t, err, http.StatusNotImplemented, "NotImplemented")
 
-	_, err = adminClient.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
+	_, err = adminClient.GetBucketReplication(ctx, &s3.GetBucketReplicationInput{
 		Bucket: aws.String(bucket),
-		VersioningConfiguration: &types.VersioningConfiguration{
-			Status: types.BucketVersioningStatusEnabled,
-		},
 	})
 	assertS3Error(t, err, http.StatusNotImplemented, "NotImplemented")
 

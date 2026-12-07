@@ -420,7 +420,7 @@ func TestListProcessPruneAndReconcileLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrQuotaExceeded on over-quota bucket, got %v", putErr)
 	}
 
-	if err := h.fb.DeleteObject(h.ctx, storage.DeleteObjectInput{Bucket: bkt.Name, Key: "oob/bigfile"}); err != nil {
+	if _, err := h.fb.DeleteObject(h.ctx, storage.DeleteObjectInput{Bucket: bkt.Name, Key: "oob/bigfile"}); err != nil {
 		t.Fatalf("DeleteObject over-quota file: %v", err)
 	}
 }
@@ -644,7 +644,7 @@ func TestCommitHashedCandidatesOptimisticGuardPreventsClobberAndResurrection(t *
 	if err != nil || preDeleted == nil {
 		t.Fatalf("select preDeleted: (%v, %v)", preDeleted, err)
 	}
-	if err := h.fb.DeleteObject(h.ctx, storage.DeleteObjectInput{
+	if _, err := h.fb.DeleteObject(h.ctx, storage.DeleteObjectInput{
 		Bucket: bkt.Name,
 		Key:    "deleted.txt",
 	}); err != nil {

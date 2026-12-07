@@ -243,7 +243,7 @@ func TestMetricsBucketGaugesDeletedPruningAndIntegrity(t *testing.T) {
 	}
 
 	// Delete gamma-mem and verify both PruneBucket and live scrape remove its series completely.
-	if err := svc.Store.DeleteObject(ctx, storage.DeleteObjectInput{Bucket: "gamma-mem", Key: "ephemeral/mem-key.bin"}); err != nil {
+	if _, err := svc.Store.DeleteObject(ctx, storage.DeleteObjectInput{Bucket: "gamma-mem", Key: "ephemeral/mem-key.bin"}); err != nil {
 		t.Fatalf("DeleteObject gamma-mem: %v", err)
 	}
 	if err := svc.Store.DeleteBucket(ctx, "gamma-mem"); err != nil {

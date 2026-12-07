@@ -19,12 +19,14 @@ type Backend interface {
 	ListBuckets(ctx context.Context) ([]Bucket, error)
 	UpdateBucket(ctx context.Context, in UpdateBucketInput) (Bucket, error)
 	DeleteBucket(ctx context.Context, name string) error
+	SetBucketVersioning(ctx context.Context, bucket string, status string) error
 
 	PutObject(ctx context.Context, in PutObjectInput) (Object, error)
 	GetObject(ctx context.Context, in GetObjectInput) (GetObjectOutput, error)
 	HeadObject(ctx context.Context, in HeadObjectInput) (Object, error)
-	DeleteObject(ctx context.Context, in DeleteObjectInput) error
+	DeleteObject(ctx context.Context, in DeleteObjectInput) (DeleteObjectOutput, error)
 	ListObjectsV2(ctx context.Context, in ListObjectsInput) (ListObjectsOutput, error)
+	ListObjectVersions(ctx context.Context, in ListObjectVersionsInput) (ListObjectVersionsOutput, error)
 
 	CopyObject(ctx context.Context, in CopyObjectInput) (Object, error)
 	RenameObject(ctx context.Context, in RenameObjectInput) (Object, error)

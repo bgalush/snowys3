@@ -86,7 +86,8 @@ func buildRouteTable() map[routeKey]routeEntry {
 		{targetBucket, http.MethodGet, subListType}:             {metrics.S3OpListObjectsV2, (*requestContext).handleListObjectsV2},
 		{targetBucket, http.MethodGet, subLocation}:             {metrics.S3OpGetBucketLocation, (*requestContext).handleGetBucketLocation},
 		{targetBucket, http.MethodGet, subVersioning}:           {metrics.S3OpGetBucketVersioning, (*requestContext).handleGetBucketVersioning},
-		{targetBucket, http.MethodPut, subVersioning}:           {metrics.S3OpUnknown, handleNotImplemented},
+		{targetBucket, http.MethodPut, subVersioning}:           {metrics.S3OpPutBucketVersioning, (*requestContext).handlePutBucketVersioning},
+		{targetBucket, http.MethodGet, subVersions}:             {metrics.S3OpListObjectVersions, (*requestContext).handleListObjectVersions},
 		{targetBucket, http.MethodGet, subTagging}:              {metrics.S3OpGetBucketTagging, (*requestContext).handleGetBucketTagging},
 		{targetBucket, http.MethodPut, subTagging}:              {metrics.S3OpPutBucketTagging, (*requestContext).handlePutBucketTagging},
 		{targetBucket, http.MethodDelete, subTagging}:           {metrics.S3OpDeleteBucketTagging, (*requestContext).handleDeleteBucketTagging},
@@ -186,6 +187,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) resolveRoute(target requestTarget, r *http.Request) (routeEntry, error) {
+	if err := validateVersionIDParam(target, r.Method); err != nil {
+		return routeEntry{}, err
+	}
 	if target.Kind == targetObject && r.Method == http.MethodPut {
 		if target.Subresource == subNone {
 			if r.Header.Get("X-Amz-Copy-Source") != "" {
@@ -217,7 +221,7 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 		return sub == subNone
 	case targetBucket:
 		switch sub {
-		case subNone, subListType, subUploads, subLocation, subVersioning, subTagging,
+		case subNone, subListType, subUploads, subLocation, subVersioning, subVersions, subTagging,
 			subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
 			return true
 		case subUploadID, subPartNumberUploadID, subRenameObject:
@@ -229,13 +233,41 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 		switch sub {
 		case subNone, subUploads, subTagging, subACL, subUploadID, subPartNumberUploadID, subRenameObject:
 			return true
-		case subListType, subLocation, subVersioning, subPolicy, subCORS, subDelete, subOwnershipControls:
+		case subListType, subLocation, subVersioning, subVersions, subPolicy, subCORS, subDelete, subOwnershipControls:
 			return false
 		default:
 			return false
 		}
 	default:
 		return false
+	}
+}
+
+func validateVersionIDParam(target requestTarget, method string) error {
+	if !target.Query.Has("versionId") {
+		return nil
+	}
+	if target.Kind != targetObject {
+		return invalidArgError("versionId query parameter is only valid on object operations.")
+	}
+	vid := target.Query.Get("versionId")
+	if hasHeaderControlChar(vid) || len(vid) > MaxObjectKeyBytes {
+		return invalidArgError("Invalid versionId query parameter.")
+	}
+	switch target.Subresource {
+	case subNone:
+		if method == http.MethodPut {
+			return invalidArgError("versionId query parameter is not valid on PutObject or CopyObject.")
+		}
+		return nil
+	case subTagging, subACL:
+		return nil
+	case subListType, subUploads, subLocation, subVersioning, subVersions,
+		subPolicy, subCORS, subDelete, subOwnershipControls,
+		subUploadID, subPartNumberUploadID, subRenameObject:
+		return invalidArgError("versionId query parameter is not valid for this subresource.")
+	default:
+		return invalidArgError("versionId query parameter is not valid for this subresource.")
 	}
 }
 

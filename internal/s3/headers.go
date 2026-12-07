@@ -24,8 +24,8 @@ type CopySource struct {
 }
 
 // ParseCopySource strictly parses an S3 x-amz-copy-source header value
-// ("[/]<bucket>/<url-encoded-key>[?versionId=null]").
-// Non-"null" versionId values, extra query parameters, invalid percent-encoding,
+// ("[/]<bucket>/<url-encoded-key>[?versionId=<id>]").
+// Extra query parameters, invalid percent-encoding, control characters,
 // invalid bucket names, invalid UTF-8, NUL bytes, and keys > 1024 bytes are rejected.
 func ParseCopySource(raw string) (CopySource, error) {
 	if raw == "" {
@@ -84,8 +84,8 @@ func parseCopySourceQuery(queryPart string) (string, error) {
 			return "", invalidArgError("x-amz-copy-source only supports a single versionId query parameter.")
 		}
 		decoded, err := url.PathUnescape(v)
-		if err != nil || decoded != "null" {
-			return "", invalidArgError("versionId is not supported on copy source unless set to 'null'.")
+		if err != nil || decoded == "" || !utf8.ValidString(decoded) || hasHeaderControlChar(decoded) || len(decoded) > MaxObjectKeyBytes {
+			return "", invalidArgError("x-amz-copy-source specifies an invalid versionId.")
 		}
 		versionID = decoded
 		found = true
