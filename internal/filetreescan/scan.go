@@ -1077,10 +1077,14 @@ func commitHashedCandidates(
 				if _, err := db.Exec(txCtx, `
 					UPDATE objects
 					SET is_latest = 1, size = ?, etag = ?, sha256 = ?, file_mtime_ns = ?,
+					    checksum_algorithm = NULL, checksum_type = NULL, checksum_value = NULL,
 					    corrupted_at = NULL, last_verified_at = ?, updated_at = ?
 					WHERE id = ?
 				`, item.Size, item.MD5Hex, item.SHA256Hex, item.MtimeNs, now, now, existing.ID); err != nil {
 					return BatchResult{}, fmt.Errorf("update scanned object %q: %w", item.Key, err)
+				}
+				if _, err := db.Exec(txCtx, `DELETE FROM object_parts WHERE object_id = ?`, existing.ID); err != nil {
+					return BatchResult{}, fmt.Errorf("clear stale object_parts for scanned object %q: %w", item.Key, err)
 				}
 				byteDelta += item.Size - existing.Size
 				res.Modified++

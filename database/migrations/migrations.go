@@ -7,4 +7,5 @@ var All = []db.Migration{
 	{Name: "0002_01_01_000000_create_storage_tables", Run: createStorageTables},
 	{Name: "0003_01_01_000000_create_auth_tables", Run: createAuthTables},
 	{Name: "0004_01_01_000000_add_versioning_tagging_lifecycle", Run: addVersioningTaggingLifecycle},
+	{Name: "0005_01_01_000000_add_checksums_and_object_parts", Run: addChecksumsAndObjectParts},
 }

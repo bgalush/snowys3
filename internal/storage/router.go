@@ -299,6 +299,15 @@ func (s *Store) HeadObject(ctx context.Context, in HeadObjectInput) (Object, err
 	return b.HeadObject(ctx, in)
 }
 
+// ListObjectParts routes completed-object part metadata queries to the bucket's backend.
+func (s *Store) ListObjectParts(ctx context.Context, in ListObjectPartsInput) (ListObjectPartsOutput, error) {
+	b, err := s.resolveBucketBackend(ctx, in.Bucket)
+	if err != nil {
+		return ListObjectPartsOutput{}, err
+	}
+	return b.ListObjectParts(ctx, in)
+}
+
 // DeleteObject routes object deletion to the bucket's backend.
 func (s *Store) DeleteObject(ctx context.Context, in DeleteObjectInput) (DeleteObjectOutput, error) {
 	b, err := s.resolveBucketBackend(ctx, in.Bucket)
@@ -346,6 +355,14 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 	dstB, err := s.resolveBucketBackend(ctx, in.DestBucket)
 	if err != nil {
 		return Object{}, err
+	}
+
+	if in.ChecksumAlgorithm != ChecksumNone {
+		parsedAlg, parseErr := ParseChecksumAlgorithm(string(in.ChecksumAlgorithm))
+		if parseErr != nil {
+			return Object{}, parseErr
+		}
+		in.ChecksumAlgorithm = parsedAlg
 	}
 
 	if srcB.Kind() == dstB.Kind() && (srcB.Kind() == StorageCAS || srcB.Kind() == StorageMemory) {
@@ -414,6 +431,11 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 		tags = tagOut.Tags
 	}
 
+	targetChecksumAlg := in.ChecksumAlgorithm
+	if targetChecksumAlg == ChecksumNone && getOut.Object.Checksum.Algorithm.Valid() {
+		targetChecksumAlg = getOut.Object.Checksum.Algorithm
+	}
+
 	dstObj, err := dstB.PutObject(ctx, PutObjectInput{
 		Bucket:             in.DestBucket,
 		Key:                in.DestKey,
@@ -428,6 +450,7 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 		UserMetadata:       userMeta,
 		Tags:               tags,
 		Preconditions:      in.DestPreconditions,
+		Checksum:           ChecksumSpec{Algorithm: targetChecksumAlg},
 	})
 	if err != nil {
 		return Object{}, err

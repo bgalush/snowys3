@@ -914,3 +914,141 @@ func TestListCandidateKeysPageExactASCIIOrderAndBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestOutOfBandModificationClearsStaleChecksumsAndObjectParts(t *testing.T) {
+	for _, mode := range []string{"scan", "watch-single"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newScanHarness(t)
+
+			bkt, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{
+				Name:        "oob-inval-" + mode,
+				StorageType: storage.StorageFiletree,
+			})
+			if err != nil {
+				t.Fatalf("CreateBucket: %v", err)
+			}
+
+			// Complete a 2-part checksummed multipart upload with tags and HTTP headers.
+			up, err := h.fb.CreateMultipartUpload(h.ctx, storage.CreateMultipartUploadInput{
+				Bucket:            bkt.Name,
+				Key:               "mp-edited.bin",
+				ContentType:       "application/octet-stream",
+				CacheControl:      "max-age=600",
+				Tags:              map[string]string{"env": "prod"},
+				ChecksumAlgorithm: storage.ChecksumCRC64NVME,
+			})
+			if err != nil {
+				t.Fatalf("CreateMultipartUpload: %v", err)
+			}
+
+			p1Data := bytes.Repeat([]byte("P"), storage.MinMultipartPartSize)
+			p2Data := []byte("tail-data")
+			p1, err := h.fb.UploadPart(h.ctx, storage.UploadPartInput{
+				Bucket:        bkt.Name,
+				Key:           "mp-edited.bin",
+				UploadID:      up.UploadID,
+				PartNumber:    1,
+				ContentLength: int64(len(p1Data)),
+				Body:          bytes.NewReader(p1Data),
+			})
+			if err != nil {
+				t.Fatalf("UploadPart 1: %v", err)
+			}
+			p2, err := h.fb.UploadPart(h.ctx, storage.UploadPartInput{
+				Bucket:        bkt.Name,
+				Key:           "mp-edited.bin",
+				UploadID:      up.UploadID,
+				PartNumber:    2,
+				ContentLength: int64(len(p2Data)),
+				Body:          bytes.NewReader(p2Data),
+			})
+			if err != nil {
+				t.Fatalf("UploadPart 2: %v", err)
+			}
+			completed, err := h.fb.CompleteMultipartUpload(h.ctx, storage.CompleteMultipartUploadInput{
+				Bucket:   bkt.Name,
+				Key:      "mp-edited.bin",
+				UploadID: up.UploadID,
+				Parts: []storage.CompletePart{
+					{PartNumber: 1, ETag: p1.ETag},
+					{PartNumber: 2, ETag: p2.ETag},
+				},
+			})
+			if err != nil {
+				t.Fatalf("CompleteMultipartUpload: %v", err)
+			}
+			if completed.PartsCount != 2 || !completed.Checksum.Algorithm.Valid() {
+				t.Fatalf("completed multipart = parts:%d checksum:%+v, want 2 parts and checksum", completed.PartsCount, completed.Checksum)
+			}
+
+			// Modify the underlying POSIX file out-of-band on disk with new content and future mtime.
+			newContent := []byte("edited-out-of-band-content")
+			fullPath := filepath.Join(h.dirs.BucketsDir, bkt.Name, "mp-edited.bin")
+			if err := os.WriteFile(fullPath, newContent, 0o600); err != nil {
+				t.Fatalf("out-of-band WriteFile: %v", err)
+			}
+			future := time.Now().UTC().Add(2 * time.Minute)
+			if err := os.Chtimes(fullPath, future, future); err != nil {
+				t.Fatalf("Chtimes: %v", err)
+			}
+
+			if mode == "scan" {
+				res, sErr := ScanBucket(h.ctx, h.dirs, h.gate, bkt.ID, bkt.Name, false)
+				if sErr != nil {
+					t.Fatalf("ScanBucket: %v", sErr)
+				}
+				if res.Modified != 1 {
+					t.Fatalf("ScanBucket.Modified = %d, want 1", res.Modified)
+				}
+			} else {
+				res, iErr := IndexSingleFile(h.ctx, h.dirs, h.gate, bkt.ID, bkt.Name, "mp-edited.bin")
+				if iErr != nil {
+					t.Fatalf("IndexSingleFile: %v", iErr)
+				}
+				if res.Action != FileActionModified {
+					t.Fatalf("IndexSingleFile.Action = %q, want modified", res.Action)
+				}
+			}
+
+			// Verify stale checksum_* columns and object_parts rows were cleared while tags/headers were preserved!
+			headAfter, err := h.fb.HeadObject(h.ctx, storage.HeadObjectInput{Bucket: bkt.Name, Key: "mp-edited.bin"})
+			if err != nil {
+				t.Fatalf("HeadObject after oob edit: %v", err)
+			}
+			if headAfter.Checksum != (storage.ChecksumValues{}) {
+				t.Fatalf("HeadObject checksum after oob edit = %+v, want empty", headAfter.Checksum)
+			}
+			if headAfter.PartsCount != 0 {
+				t.Fatalf("HeadObject PartsCount after oob edit = %d, want 0", headAfter.PartsCount)
+			}
+			if headAfter.Size != int64(len(newContent)) || headAfter.ETag != md5Hex(newContent) {
+				t.Fatalf("HeadObject size/etag = (%d, %q), want (%d, %q)", headAfter.Size, headAfter.ETag, len(newContent), md5Hex(newContent))
+			}
+			if headAfter.CacheControl != "max-age=600" || headAfter.TagCount != 1 {
+				t.Fatalf("expected HTTP headers and tags preserved, got cacheControl=%q tagCount=%d", headAfter.CacheControl, headAfter.TagCount)
+			}
+
+			partsAfter, err := h.fb.ListObjectParts(h.ctx, storage.ListObjectPartsInput{Bucket: bkt.Name, Key: "mp-edited.bin"})
+			if err != nil {
+				t.Fatalf("ListObjectParts after oob edit: %v", err)
+			}
+			if partsAfter.TotalPartsCount != 0 || len(partsAfter.Parts) != 0 {
+				t.Fatalf("ListObjectParts after oob edit = %+v, want 0 parts", partsAfter)
+			}
+
+			// Part 2 must now fail with ErrInvalidRange (no stale part boundary served!).
+			if _, err := h.fb.GetObject(h.ctx, storage.GetObjectInput{Bucket: bkt.Name, Key: "mp-edited.bin", PartNumber: 2}); !errors.Is(err, storage.ErrInvalidRange) {
+				t.Fatalf("GetObject(partNumber=2) after oob edit err = %v, want ErrInvalidRange", err)
+			}
+
+			// SQLite table check: 0 rows in object_parts for this object.
+			partRowCount, err := db.SelectOne[int](h.ctx, "SELECT COUNT(*) FROM object_parts WHERE object_id = ?", headAfter.ID)
+			if err != nil {
+				t.Fatalf("count object_parts: %v", err)
+			}
+			if partRowCount != 0 {
+				t.Fatalf("SQLite object_parts count = %d, want 0", partRowCount)
+			}
+		})
+	}
+}

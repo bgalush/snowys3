@@ -24,6 +24,7 @@ type Backend interface {
 	PutObject(ctx context.Context, in PutObjectInput) (Object, error)
 	GetObject(ctx context.Context, in GetObjectInput) (GetObjectOutput, error)
 	HeadObject(ctx context.Context, in HeadObjectInput) (Object, error)
+	ListObjectParts(ctx context.Context, in ListObjectPartsInput) (ListObjectPartsOutput, error)
 	DeleteObject(ctx context.Context, in DeleteObjectInput) (DeleteObjectOutput, error)
 	ListObjectsV2(ctx context.Context, in ListObjectsInput) (ListObjectsOutput, error)
 	ListObjectVersions(ctx context.Context, in ListObjectVersionsInput) (ListObjectVersionsOutput, error)

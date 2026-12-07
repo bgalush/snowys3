@@ -473,12 +473,14 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 		_ = root.Remove(tmpRel)
 		return storage.Object{}, fmt.Errorf("%w: content length mismatch (got %d, want %d)", storage.ErrInvalidArgument, writtenSize, contentLength)
 	}
+	if checksumVals.Algorithm.Valid() {
+		checksumVals.Type = storage.ChecksumTypeFullObject
+	}
 
-	obj, err := fb.commitPutStagedObject(ctx, root, b.ID, key, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, tagsJSON, hdrs, in.Preconditions, res)
+	obj, err := fb.commitPutStagedObject(ctx, root, b.ID, key, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, tagsJSON, hdrs, checksumVals, in.Preconditions, res)
 	if err != nil {
 		return storage.Object{}, err
 	}
-	obj.Checksum = checksumVals
 	return obj, nil
 }
 
@@ -498,6 +500,7 @@ func (fb *FiletreeBackend) commitPutStagedObject(
 	writtenSize int64,
 	etag, sha256Hex, contentType, metaJSON, tagsJSON string,
 	hdrs objectHTTPHeaders,
+	checksum storage.ChecksumValues,
 	cond storage.Preconditions,
 	res *quota.Reservation,
 ) (storage.Object, error) {
@@ -518,7 +521,7 @@ func (fb *FiletreeBackend) commitPutStagedObject(
 		return storage.Object{}, err
 	}
 
-	return fb.commitStagedObjectWithRoot(ctx, root, bucketID, key, tmpRel, writtenSize, etag, sha256Hex, contentType, metaJSON, tagsJSON, hdrs, res)
+	return fb.commitStagedObjectWithRoot(ctx, root, bucketID, key, tmpRel, writtenSize, etag, sha256Hex, contentType, metaJSON, tagsJSON, hdrs, checksum, res)
 }
 
 func (fb *FiletreeBackend) commitStagedObjectWithRoot(
@@ -529,6 +532,7 @@ func (fb *FiletreeBackend) commitStagedObjectWithRoot(
 	writtenSize int64,
 	etag, sha256Hex, contentType, metaJSON, tagsJSON string,
 	hdrs objectHTTPHeaders,
+	checksum storage.ChecksumValues,
 	res *quota.Reservation,
 ) (storage.Object, error) {
 	var backupRel string
@@ -609,13 +613,18 @@ func (fb *FiletreeBackend) commitStagedObjectWithRoot(
 				UPDATE objects
 				SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
 				    tags_json = ?, cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
+				    checksum_algorithm = ?, checksum_type = ?, checksum_value = ?,
 				    file_mtime_ns = ?, corrupted_at = NULL, last_verified_at = ?, updated_at = ?
 				WHERE id = ?`,
 				writtenSize, etag, sha256Hex, contentType, metaJSON,
 				tagsJSON, optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
 				optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+				optionalStringPtr(string(checksum.Algorithm)), optionalStringPtr(string(checksum.Type)), optionalStringPtr(checksum.Value),
 				mtimeNs, now, now, existing.ID,
 			); err != nil {
+				return err
+			}
+			if _, err := db.Exec(txCtx, "DELETE FROM object_parts WHERE object_id = ?", existing.ID); err != nil {
 				return err
 			}
 		} else {
@@ -628,12 +637,14 @@ func (fb *FiletreeBackend) commitStagedObjectWithRoot(
 					bucket_id, key, version_id, is_latest, size, etag, sha256,
 					content_type, user_metadata, tags_json,
 					cache_control, content_disposition, content_encoding, content_language, expires_at_http,
+					checksum_algorithm, checksum_type, checksum_value,
 					file_mtime_ns, corrupted_at, last_verified_at, created_at, updated_at
-				) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+				) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
 				RETURNING id`,
 				bucketID, key, writtenSize, etag, sha256Hex, contentType, metaJSON, tagsJSON,
 				optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
 				optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+				optionalStringPtr(string(checksum.Algorithm)), optionalStringPtr(string(checksum.Type)), optionalStringPtr(checksum.Value),
 				mtimeNs, now, now, now,
 			); err != nil {
 				return err
@@ -695,6 +706,9 @@ func (fb *FiletreeBackend) GetObject(ctx context.Context, in storage.GetObjectIn
 	if err != nil {
 		return storage.GetObjectOutput{}, err
 	}
+	if err := storage.ValidatePartNumber(in.PartNumber, in.Range != nil); err != nil {
+		return storage.GetObjectOutput{}, err
+	}
 	b, err := fb.getBucket(ctx, in.Bucket)
 	if err != nil {
 		return storage.GetObjectOutput{}, err
@@ -717,13 +731,9 @@ func (fb *FiletreeBackend) GetObject(ctx context.Context, in storage.GetObjectIn
 		return storage.GetObjectOutput{}, err
 	}
 
-	var resolvedRange *storage.ResolvedRange
-	if in.Range != nil {
-		rr, rErr := in.Range.Resolve(obj.Size)
-		if rErr != nil {
-			return storage.GetObjectOutput{}, rErr
-		}
-		resolvedRange = &rr
+	resolvedRange, statusCode, emptySlice, err := resolveFiletreeGetSlice(ctx, &obj, in)
+	if err != nil {
+		return storage.GetObjectOutput{}, err
 	}
 
 	root, err := fb.openBucketRoot(b.Name)
@@ -752,6 +762,15 @@ func (fb *FiletreeBackend) GetObject(ctx context.Context, in storage.GetObjectIn
 		return storage.GetObjectOutput{}, storage.ErrConflict
 	}
 
+	if emptySlice {
+		_ = f.Close()
+		return storage.GetObjectOutput{
+			Object:     obj,
+			Body:       io.NopCloser(bytes.NewReader(nil)),
+			StatusCode: statusCode,
+		}, nil
+	}
+
 	if resolvedRange != nil {
 		if _, err := f.Seek(resolvedRange.Start, io.SeekStart); err != nil {
 			_ = f.Close()
@@ -761,7 +780,7 @@ func (fb *FiletreeBackend) GetObject(ctx context.Context, in storage.GetObjectIn
 			Object:       obj,
 			Body:         &rangeReadCloser{r: io.LimitReader(f, resolvedRange.Length), f: f},
 			ContentRange: resolvedRange,
-			StatusCode:   http.StatusPartialContent,
+			StatusCode:   statusCode,
 		}, nil
 	}
 
@@ -770,6 +789,36 @@ func (fb *FiletreeBackend) GetObject(ctx context.Context, in storage.GetObjectIn
 		Body:       f,
 		StatusCode: http.StatusOK,
 	}, nil
+}
+
+func resolveFiletreeGetSlice(ctx context.Context, obj *storage.Object, in storage.GetObjectInput) (*storage.ResolvedRange, int, bool, error) {
+	if in.PartNumber > 0 {
+		parts, pErr := selectObjectParts(ctx, obj.ID)
+		if pErr != nil {
+			return nil, 0, false, pErr
+		}
+		obj.PartsCount = len(parts)
+		sc, pr, partCS, rErr := storage.ResolveObjectPartSlice(*obj, parts, in.PartNumber)
+		if rErr != nil {
+			return nil, 0, false, rErr
+		}
+		obj.PartChecksumValue = partCS
+		obj.PartRange = pr
+		return pr, sc, pr == nil, nil
+	}
+	partsCount, cErr := countObjectParts(ctx, obj.ID)
+	if cErr != nil {
+		return nil, 0, false, cErr
+	}
+	obj.PartsCount = partsCount
+	if in.Range != nil {
+		rr, rErr := in.Range.Resolve(obj.Size)
+		if rErr != nil {
+			return nil, 0, false, rErr
+		}
+		return &rr, http.StatusPartialContent, false, nil
+	}
+	return nil, http.StatusOK, false, nil
 }
 
 type rangeReadCloser struct {
@@ -788,6 +837,9 @@ func (rc *rangeReadCloser) Close() error {
 func (fb *FiletreeBackend) HeadObject(ctx context.Context, in storage.HeadObjectInput) (storage.Object, error) {
 	key, err := SafePath(in.Key)
 	if err != nil {
+		return storage.Object{}, err
+	}
+	if err := storage.ValidatePartNumber(in.PartNumber, false); err != nil {
 		return storage.Object{}, err
 	}
 	b, err := fb.getBucket(ctx, in.Bucket)
@@ -831,7 +883,104 @@ func (fb *FiletreeBackend) HeadObject(ctx context.Context, in storage.HeadObject
 	if err := storage.EvaluatePreconditions(&obj, in.Preconditions, false); err != nil {
 		return storage.Object{}, err
 	}
+
+	if in.PartNumber > 0 {
+		parts, pErr := selectObjectParts(ctx, obj.ID)
+		if pErr != nil {
+			return storage.Object{}, pErr
+		}
+		obj.PartsCount = len(parts)
+		_, pr, partCS, rErr := storage.ResolveObjectPartSlice(obj, parts, in.PartNumber)
+		if rErr != nil {
+			return storage.Object{}, rErr
+		}
+		obj.PartChecksumValue = partCS
+		obj.PartRange = pr
+		return obj, nil
+	}
+
+	partsCount, cErr := countObjectParts(ctx, obj.ID)
+	if cErr != nil {
+		return storage.Object{}, cErr
+	}
+	obj.PartsCount = partsCount
 	return obj, nil
+}
+
+func (fb *FiletreeBackend) ListObjectParts(ctx context.Context, in storage.ListObjectPartsInput) (storage.ListObjectPartsOutput, error) {
+	key, err := SafePath(in.Key)
+	if err != nil {
+		return storage.ListObjectPartsOutput{}, err
+	}
+	maxParts, marker, err := storage.NormalizeListObjectPartsInput(in)
+	if err != nil {
+		return storage.ListObjectPartsOutput{}, err
+	}
+	b, err := fb.getBucket(ctx, in.Bucket)
+	if err != nil {
+		return storage.ListObjectPartsOutput{}, err
+	}
+	if in.VersionID != "" && in.VersionID != storage.NullVersionID {
+		return storage.ListObjectPartsOutput{}, storage.ErrNoSuchVersion
+	}
+
+	obj, err := selectObject(ctx, b.ID, key)
+	if err != nil {
+		if in.VersionID != "" && errors.Is(err, storage.ErrNoSuchKey) {
+			return storage.ListObjectPartsOutput{}, storage.ErrNoSuchVersion
+		}
+		return storage.ListObjectPartsOutput{}, err
+	}
+	if obj.CorruptedAt != nil {
+		return storage.ListObjectPartsOutput{}, storage.ErrCorruptedObject
+	}
+
+	root, err := fb.openBucketRoot(b.Name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return storage.ListObjectPartsOutput{}, storage.ErrCorruptedObject
+		}
+		return storage.ListObjectPartsOutput{}, err
+	}
+	info, statErr := root.Stat(key)
+	_ = root.Close()
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return storage.ListObjectPartsOutput{}, storage.ErrCorruptedObject
+		}
+		return storage.ListObjectPartsOutput{}, mapFSError(statErr)
+	}
+	if info.IsDir() {
+		return storage.ListObjectPartsOutput{}, storage.ErrConflict
+	}
+
+	totalParts, err := countObjectParts(ctx, obj.ID)
+	if err != nil {
+		return storage.ListObjectPartsOutput{}, err
+	}
+	obj.PartsCount = totalParts
+
+	out := storage.ListObjectPartsOutput{
+		Object:           obj,
+		TotalPartsCount:  totalParts,
+		PartNumberMarker: marker,
+		MaxParts:         maxParts,
+	}
+	if totalParts == 0 {
+		return out, nil
+	}
+
+	parts, err := selectObjectPartsPage(ctx, obj.ID, marker, maxParts+1)
+	if err != nil {
+		return storage.ListObjectPartsOutput{}, err
+	}
+	if len(parts) > maxParts {
+		out.IsTruncated = true
+		parts = parts[:maxParts]
+		out.NextPartNumberMarker = parts[len(parts)-1].PartNumber
+	}
+	out.Parts = parts
+	return out, nil
 }
 
 func (fb *FiletreeBackend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput) (storage.DeleteObjectOutput, error) {
@@ -1133,6 +1282,13 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 	if in.SourceVersionID != "" && in.SourceVersionID != storage.NullVersionID {
 		return storage.Object{}, storage.ErrNoSuchVersion
 	}
+	if in.ChecksumAlgorithm != storage.ChecksumNone {
+		parsedAlg, err := storage.ParseChecksumAlgorithm(string(in.ChecksumAlgorithm))
+		if err != nil {
+			return storage.Object{}, err
+		}
+		in.ChecksumAlgorithm = parsedAlg
+	}
 	replaceTags, err := storage.ParseTaggingDirective(in.TaggingDirective)
 	if err != nil {
 		return storage.Object{}, err
@@ -1240,36 +1396,7 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 	defer func() { _ = srcRoot.Close() }()
 
 	if srcBucket.ID == dstBucket.ID && srcKey == dstKey {
-		info, statErr := srcRoot.Stat(srcKey)
-		if statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				return storage.Object{}, storage.ErrCorruptedObject
-			}
-			return storage.Object{}, mapFSError(statErr)
-		}
-		if info.IsDir() {
-			return storage.Object{}, storage.ErrConflict
-		}
-		if !in.ReplaceMetadata && !replaceTags {
-			return srcObj, nil
-		}
-		return sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (storage.Object, error) {
-			now := nowUTC(txCtx)
-			if _, err := db.Exec(txCtx, `
-				UPDATE objects
-				SET content_type = ?, user_metadata = ?, tags_json = ?,
-				    cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
-				    updated_at = ?
-				WHERE id = ?`,
-				contentType, metaJSON, tagsJSON,
-				optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
-				optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
-				now, srcObj.ID,
-			); err != nil {
-				return storage.Object{}, err
-			}
-			return selectObject(txCtx, dstBucket.ID, dstKey)
-		})
+		return fb.copySameKeyInPlace(ctx, srcRoot, srcObj, dstBucket.ID, srcKey, dstKey, in, replaceTags, contentType, metaJSON, tagsJSON, hdrs)
 	}
 
 	srcFile, openErr := srcRoot.Open(srcKey)
@@ -1318,8 +1445,20 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 	}
 	defer res.Release()
 
+	targetChecksumAlg := in.ChecksumAlgorithm
+	if targetChecksumAlg == storage.ChecksumNone && srcObj.Checksum.Algorithm.Valid() {
+		targetChecksumAlg = srcObj.Checksum.Algorithm
+	}
+	var copyValidator *storage.ChecksumValidator
+	if targetChecksumAlg.Valid() {
+		copyValidator, err = storage.NewChecksumValidator(storage.ChecksumSpec{Algorithm: targetChecksumAlg})
+		if err != nil {
+			return storage.Object{}, err
+		}
+	}
+
 	tmpRel := path.Join(stagingDirName, "put-"+uuid.NewString()+".tmp")
-	writtenSize, sha256Hex, md5Hex, _, err := fb.writeStagedFile(dstRoot, tmpRel, res.BoundedReader(srcFile), nil)
+	writtenSize, sha256Hex, md5Hex, copyChecksum, err := fb.writeStagedFile(dstRoot, tmpRel, res.BoundedReader(srcFile), copyValidator)
 	if err != nil {
 		return storage.Object{}, err
 	}
@@ -1327,8 +1466,112 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 		_ = dstRoot.Remove(tmpRel)
 		return storage.Object{}, storage.ErrCorruptedObject
 	}
+	if copyChecksum.Algorithm.Valid() {
+		copyChecksum.Type = storage.ChecksumTypeFullObject
+	}
 
-	return fb.commitStagedObjectWithRoot(ctx, dstRoot, dstBucket.ID, dstKey, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, tagsJSON, hdrs, res)
+	return fb.commitStagedObjectWithRoot(ctx, dstRoot, dstBucket.ID, dstKey, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, tagsJSON, hdrs, copyChecksum, res)
+}
+
+func (fb *FiletreeBackend) copySameKeyInPlace(
+	ctx context.Context,
+	srcRoot *os.Root,
+	srcObj storage.Object,
+	dstBucketID int64,
+	srcKey, dstKey string,
+	in storage.CopyObjectInput,
+	replaceTags bool,
+	contentType, metaJSON, tagsJSON string,
+	hdrs objectHTTPHeaders,
+) (storage.Object, error) {
+	info, statErr := srcRoot.Stat(srcKey)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return storage.Object{}, storage.ErrCorruptedObject
+		}
+		return storage.Object{}, mapFSError(statErr)
+	}
+	if info.IsDir() {
+		return storage.Object{}, storage.ErrConflict
+	}
+
+	dstChecksum, clearParts, checksumChanged, err := resolveFiletreeSameKeyChecksum(srcRoot, srcKey, srcObj, in.ChecksumAlgorithm)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if !in.ReplaceMetadata && !replaceTags && !checksumChanged {
+		partsCount, cErr := countObjectParts(ctx, srcObj.ID)
+		if cErr != nil {
+			return storage.Object{}, cErr
+		}
+		srcObj.PartsCount = partsCount
+		return srcObj, nil
+	}
+
+	return sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (storage.Object, error) {
+		now := nowUTC(txCtx)
+		if _, err := db.Exec(txCtx, `
+			UPDATE objects
+			SET content_type = ?, user_metadata = ?, tags_json = ?,
+			    cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
+			    checksum_algorithm = ?, checksum_type = ?, checksum_value = ?,
+			    updated_at = ?
+			WHERE id = ?`,
+			contentType, metaJSON, tagsJSON,
+			optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
+			optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+			optionalStringPtr(string(dstChecksum.Algorithm)), optionalStringPtr(string(dstChecksum.Type)), optionalStringPtr(dstChecksum.Value),
+			now, srcObj.ID,
+		); err != nil {
+			return storage.Object{}, err
+		}
+		if clearParts {
+			if _, err := db.Exec(txCtx, "DELETE FROM object_parts WHERE object_id = ?", srcObj.ID); err != nil {
+				return storage.Object{}, err
+			}
+		}
+		obj, err := selectObject(txCtx, dstBucketID, dstKey)
+		if err != nil {
+			return storage.Object{}, err
+		}
+		partsCount, cErr := countObjectParts(txCtx, obj.ID)
+		if cErr != nil {
+			return storage.Object{}, cErr
+		}
+		obj.PartsCount = partsCount
+		return obj, nil
+	})
+}
+
+func resolveFiletreeSameKeyChecksum(
+	srcRoot *os.Root,
+	srcKey string,
+	srcObj storage.Object,
+	reqAlg storage.ChecksumAlgorithm,
+) (storage.ChecksumValues, bool, bool, error) {
+	if !reqAlg.Valid() {
+		return srcObj.Checksum, false, false, nil
+	}
+	if srcObj.Checksum.Algorithm == reqAlg && srcObj.Checksum.Type == storage.ChecksumTypeFullObject && srcObj.Checksum.Value != "" {
+		return srcObj.Checksum, false, false, nil
+	}
+	f, openErr := srcRoot.Open(srcKey)
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return storage.ChecksumValues{}, false, false, storage.ErrCorruptedObject
+		}
+		return storage.ChecksumValues{}, false, false, mapFSError(openErr)
+	}
+	csVal, csErr := storage.ComputeChecksumReader(reqAlg, f)
+	_ = f.Close()
+	if csErr != nil {
+		return storage.ChecksumValues{}, false, false, csErr
+	}
+	return storage.ChecksumValues{
+		Algorithm: reqAlg,
+		Type:      storage.ChecksumTypeFullObject,
+		Value:     csVal,
+	}, srcObj.Checksum.Algorithm != reqAlg, true, nil
 }
 
 func (fb *FiletreeBackend) RenameObject(ctx context.Context, in storage.RenameObjectInput) (storage.Object, error) {
@@ -1553,6 +1796,14 @@ func (fb *FiletreeBackend) CreateMultipartUpload(ctx context.Context, in storage
 	if err != nil {
 		return storage.MultipartUpload{}, err
 	}
+	checksumAlg, err := storage.ParseChecksumAlgorithm(string(in.ChecksumAlgorithm))
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
+	checksumType, err := storage.ValidateMultipartChecksumConfig(checksumAlg, in.ChecksumType)
+	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
 	contentType := storage.NormalizeContentType(in.ContentType)
 	userMeta, err := storage.NormalizeAndValidateUserMetadata(in.UserMetadata)
 	if err != nil {
@@ -1600,12 +1851,14 @@ func (fb *FiletreeBackend) CreateMultipartUpload(ctx context.Context, in storage
 			INSERT INTO multipart_uploads (
 				upload_id, bucket_id, key, content_type, user_metadata, tags_json,
 				cache_control, content_disposition, content_encoding, content_language, expires_at_http,
+				checksum_algorithm, checksum_type,
 				staged_bytes, expires_at, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
 			RETURNING id`,
 			uploadID, b.ID, key, contentType, metaJSON, tagsJSON,
 			optionalStringPtr(in.CacheControl), optionalStringPtr(in.ContentDisposition),
 			optionalStringPtr(in.ContentEncoding), optionalStringPtr(in.ContentLanguage), optionalStringPtr(in.Expires),
+			optionalStringPtr(string(checksumAlg)), optionalStringPtr(string(checksumType)),
 			expiresAt, now, now,
 		)
 		if err != nil {
@@ -1625,6 +1878,8 @@ func (fb *FiletreeBackend) CreateMultipartUpload(ctx context.Context, in storage
 			Expires:            in.Expires,
 			UserMetadata:       userMeta,
 			Tags:               outTags,
+			ChecksumAlgorithm:  checksumAlg,
+			ChecksumType:       checksumType,
 			StagedBytes:        0,
 			ExpiresAt:          expiresAt,
 			CreatedAt:          now,
@@ -1644,10 +1899,6 @@ func (fb *FiletreeBackend) UploadPart(ctx context.Context, in storage.UploadPart
 	if in.Body == nil && in.ContentLength > 0 {
 		return storage.MultipartPart{}, fmt.Errorf("%w: nil body with positive content length", storage.ErrInvalidArgument)
 	}
-	validator, err := storage.NewChecksumValidator(in.Checksum)
-	if err != nil {
-		return storage.MultipartPart{}, err
-	}
 
 	b, err := fb.getBucket(ctx, in.Bucket)
 	if err != nil {
@@ -1658,6 +1909,15 @@ func (fb *FiletreeBackend) UploadPart(ctx context.Context, in storage.UploadPart
 	// part uploads (and overlapping retries on the same part number) stream in parallel
 	// without deadlocking on the per-upload lock.
 	upload, err := selectUpload(ctx, b.ID, key, in.UploadID)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+
+	effectiveSpec, err := storage.PrepareUploadPartChecksum(upload.ChecksumAlgorithm, in.Checksum)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	validator, err := storage.NewChecksumValidator(effectiveSpec)
 	if err != nil {
 		return storage.MultipartPart{}, err
 	}
@@ -1813,7 +2073,16 @@ func (fb *FiletreeBackend) stagePartCopyFromSource(
 		return stagedPartFile{}, nil, err
 	}
 
-	staged, err := fb.stagePartToTemp(ctx, dstRoot, dstBucket.ID, in.UploadID, dstKey, in.PartNumber, copyLen, res.BoundedReader(io.LimitReader(srcFile, copyLen)), nil)
+	var partValidator *storage.ChecksumValidator
+	if upload.ChecksumAlgorithm.Valid() {
+		partValidator, err = storage.NewChecksumValidator(storage.ChecksumSpec{Algorithm: upload.ChecksumAlgorithm})
+		if err != nil {
+			res.Release()
+			return stagedPartFile{}, nil, err
+		}
+	}
+
+	staged, err := fb.stagePartToTemp(ctx, dstRoot, dstBucket.ID, in.UploadID, dstKey, in.PartNumber, copyLen, res.BoundedReader(io.LimitReader(srcFile, copyLen)), partValidator)
 	if err != nil {
 		res.Release()
 		return stagedPartFile{}, nil, err
@@ -1934,7 +2203,7 @@ func (fb *FiletreeBackend) commitStagedPart(
 	var part storage.MultipartPart
 	err = fb.quota.WriteGateCommitWithInFlight(ctx, fb.gate, res, bucketID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
 		var txErr error
-		part, txErr = upsertFiletreePartTx(txCtx, bucketID, uploadRowID, uploadID, key, partNumber, staged.writtenSize, staged.md5Hex, otherInFlightBucketBytes)
+		part, txErr = upsertFiletreePartTx(txCtx, bucketID, uploadRowID, uploadID, key, partNumber, staged.writtenSize, staged.md5Hex, staged.checksumVals, otherInFlightBucketBytes)
 		return txErr
 	})
 	if err != nil {
@@ -1993,14 +2262,21 @@ func upsertFiletreePartTx(
 	partNumber int,
 	writtenSize int64,
 	md5Hex string,
+	checksumVals storage.ChecksumValues,
 	otherInFlightBucketBytes int64,
 ) (storage.MultipartPart, error) {
 	curBucket, bErr := selectBucketByID(txCtx, bucketID)
 	if bErr != nil {
 		return storage.MultipartPart{}, bErr
 	}
-	if _, uErr := selectUpload(txCtx, bucketID, key, uploadID); uErr != nil {
+	curUpload, uErr := selectUpload(txCtx, bucketID, key, uploadID)
+	if uErr != nil {
 		return storage.MultipartPart{}, uErr
+	}
+
+	var persistedPartCS *string
+	if curUpload.ChecksumAlgorithm.Valid() && checksumVals.Algorithm == curUpload.ChecksumAlgorithm {
+		persistedPartCS = optionalStringPtr(checksumVals.Value)
 	}
 
 	existingPart, pErr := selectPartOptional(txCtx, uploadRowID, partNumber)
@@ -2019,9 +2295,9 @@ func upsertFiletreePartTx(
 	if existingPart != nil {
 		if _, err := db.Exec(txCtx, `
 			UPDATE multipart_parts
-			SET size = ?, etag = ?, blob_id = NULL, blob_offset = 0, updated_at = ?
+			SET size = ?, etag = ?, blob_id = NULL, blob_offset = 0, checksum_value = ?, updated_at = ?
 			WHERE id = ?`,
-			writtenSize, md5Hex, now, existingPart.ID,
+			writtenSize, md5Hex, persistedPartCS, now, existingPart.ID,
 		); err != nil {
 			return storage.MultipartPart{}, err
 		}
@@ -2029,10 +2305,10 @@ func upsertFiletreePartTx(
 		if _, err := db.SelectOne[int64](txCtx, `
 			INSERT INTO multipart_parts (
 				multipart_upload_id, part_number, size, etag,
-				blob_id, blob_offset, created_at, updated_at
-			) VALUES (?, ?, ?, ?, NULL, 0, ?, ?)
+				blob_id, blob_offset, checksum_value, created_at, updated_at
+			) VALUES (?, ?, ?, ?, NULL, 0, ?, ?, ?)
 			RETURNING id`,
-			uploadRowID, partNumber, writtenSize, md5Hex, now, now,
+			uploadRowID, partNumber, writtenSize, md5Hex, persistedPartCS, now, now,
 		); err != nil {
 			return storage.MultipartPart{}, err
 		}
@@ -2088,7 +2364,26 @@ func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in stora
 	if err != nil {
 		return storage.Object{}, err
 	}
-	partNums, totalSize, finalETag, err := validateFiletreeCompleteParts(in.Parts, storedParts)
+	partNums, orderedParts, totalSize, finalETag, err := validateFiletreeCompleteParts(in.Parts, storedParts)
+	if err != nil {
+		return storage.Object{}, err
+	}
+
+	storedSummaries := make([]storage.StoredPartSummary, len(orderedParts))
+	for i, sp := range orderedParts {
+		storedSummaries[i] = storage.StoredPartSummary{
+			PartNumber:    sp.PartNumber,
+			Size:          sp.Size,
+			ChecksumValue: sp.Checksum.Value,
+		}
+	}
+	finalChecksum, err := storage.ResolveCompleteMultipartChecksum(
+		upload.ChecksumAlgorithm,
+		upload.ChecksumType,
+		in.Parts,
+		storedSummaries,
+		in,
+	)
 	if err != nil {
 		return storage.Object{}, err
 	}
@@ -2195,7 +2490,7 @@ func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in stora
 	err = fb.quota.WriteGateCommitWithInFlight(ctx, fb.gate, res, b.ID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
 		var txErr error
 		committed, txErr = commitFiletreeCompleteMultipartTx(
-			txCtx, b.ID, key, in.UploadID, upload.ContentType, metaJSON, tagsJSON, hdrs, totalSize, finalETag, sha256Hex, mtimeNs, otherInFlightBucketBytes,
+			txCtx, b.ID, key, in.UploadID, upload.ContentType, metaJSON, tagsJSON, hdrs, finalChecksum, orderedParts, totalSize, finalETag, sha256Hex, mtimeNs, otherInFlightBucketBytes,
 		)
 		return txErr
 	})
@@ -2211,50 +2506,52 @@ func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in stora
 	return committed, nil
 }
 
-func validateFiletreeCompleteParts(reqParts []storage.CompletePart, storedParts []storage.MultipartPart) ([]int, int64, string, error) {
+func validateFiletreeCompleteParts(reqParts []storage.CompletePart, storedParts []storage.MultipartPart) ([]int, []storage.MultipartPart, int64, string, error) {
 	partByNum := make(map[int]storage.MultipartPart, len(storedParts))
 	for _, sp := range storedParts {
 		partByNum[sp.PartNumber] = sp
 	}
 
 	partNums := make([]int, len(reqParts))
+	orderedParts := make([]storage.MultipartPart, len(reqParts))
 	partETags := make([]string, len(reqParts))
 	partSizes := make([]int64, len(reqParts))
 	var totalSize int64
 	prevNum := 0
 	for i, reqPart := range reqParts {
 		if reqPart.PartNumber < 1 || reqPart.PartNumber > storage.MaxMultipartPartNumber {
-			return nil, 0, "", storage.ErrInvalidPart
+			return nil, nil, 0, "", storage.ErrInvalidPart
 		}
 		if reqPart.PartNumber <= prevNum {
-			return nil, 0, "", storage.ErrInvalidPartOrder
+			return nil, nil, 0, "", storage.ErrInvalidPartOrder
 		}
 		prevNum = reqPart.PartNumber
 
 		sp, ok := partByNum[reqPart.PartNumber]
 		if !ok {
-			return nil, 0, "", storage.ErrInvalidPart
+			return nil, nil, 0, "", storage.ErrInvalidPart
 		}
 		if storage.NormalizeETag(reqPart.ETag) != storage.NormalizeETag(sp.ETag) {
-			return nil, 0, "", storage.ErrInvalidPart
+			return nil, nil, 0, "", storage.ErrInvalidPart
 		}
 
 		partNums[i] = reqPart.PartNumber
+		orderedParts[i] = sp
 		partETags[i] = sp.ETag
 		partSizes[i] = sp.Size
 		totalSize += sp.Size
 	}
 	for i := range len(reqParts) - 1 {
 		if partSizes[i] < storage.MinMultipartPartSize {
-			return nil, 0, "", storage.ErrEntityTooSmall
+			return nil, nil, 0, "", storage.ErrEntityTooSmall
 		}
 	}
 
 	finalETag, err := storage.ComputeMultipartETag(partETags)
 	if err != nil {
-		return nil, 0, "", err
+		return nil, nil, 0, "", err
 	}
-	return partNums, totalSize, finalETag, nil
+	return partNums, orderedParts, totalSize, finalETag, nil
 }
 
 func backupExistingObjectFile(root *os.Root, key, tmpRel string) (string, error) {
@@ -2284,6 +2581,8 @@ func commitFiletreeCompleteMultipartTx(
 	bucketID int64,
 	key, uploadID, contentType, metaJSON, tagsJSON string,
 	hdrs objectHTTPHeaders,
+	checksum storage.ChecksumValues,
+	orderedParts []storage.MultipartPart,
 	totalSize int64,
 	finalETag, sha256Hex string,
 	mtimeNs int64,
@@ -2312,20 +2611,29 @@ func commitFiletreeCompleteMultipartTx(
 	}
 
 	now := nowUTC(txCtx)
-	var countDelta int64
+	var (
+		countDelta int64
+		objID      int64
+	)
 	if curObj != nil {
 		oldObjSize = curObj.Size
+		objID = curObj.ID
 		if _, err := db.Exec(txCtx, `
 			UPDATE objects
 			SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
 			    tags_json = ?, cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
+			    checksum_algorithm = ?, checksum_type = ?, checksum_value = ?,
 			    file_mtime_ns = ?, corrupted_at = NULL, last_verified_at = ?, updated_at = ?
 			WHERE id = ?`,
 			totalSize, finalETag, sha256Hex, contentType, metaJSON,
 			tagsJSON, optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
 			optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+			optionalStringPtr(string(checksum.Algorithm)), optionalStringPtr(string(checksum.Type)), optionalStringPtr(checksum.Value),
 			mtimeNs, now, now, curObj.ID,
 		); err != nil {
+			return storage.Object{}, err
+		}
+		if _, err := db.Exec(txCtx, "DELETE FROM object_parts WHERE object_id = ?", curObj.ID); err != nil {
 			return storage.Object{}, err
 		}
 	} else {
@@ -2333,21 +2641,46 @@ func commitFiletreeCompleteMultipartTx(
 		if curBucket.MaxObjects > 0 && curBucket.ObjectCount+1 > curBucket.MaxObjects {
 			return storage.Object{}, storage.ErrQuotaExceeded
 		}
-		if _, err := db.SelectOne[int64](txCtx, `
+		var insErr error
+		objID, insErr = db.SelectOne[int64](txCtx, `
 			INSERT INTO objects (
 				bucket_id, key, version_id, is_latest, size, etag, sha256,
 				content_type, user_metadata, tags_json,
 				cache_control, content_disposition, content_encoding, content_language, expires_at_http,
+				checksum_algorithm, checksum_type, checksum_value,
 				file_mtime_ns, corrupted_at, last_verified_at, created_at, updated_at
-			) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+			) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
 			RETURNING id`,
 			bucketID, key, totalSize, finalETag, sha256Hex, contentType, metaJSON, tagsJSON,
 			optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
 			optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+			optionalStringPtr(string(checksum.Algorithm)), optionalStringPtr(string(checksum.Type)), optionalStringPtr(checksum.Value),
 			mtimeNs, now, now, now,
-		); err != nil {
-			return storage.Object{}, err
+		)
+		if insErr != nil {
+			return storage.Object{}, insErr
 		}
+	}
+
+	partRows := make([]db.Values, 0, len(orderedParts))
+	var partOffset int64
+	for idx, sp := range orderedParts {
+		var partCS *string
+		if curUpload.ChecksumAlgorithm.Valid() {
+			partCS = optionalStringPtr(sp.Checksum.Value)
+		}
+		partRows = append(partRows, db.Values{
+			"object_id":      objID,
+			"part_number":    idx + 1,
+			"byte_offset":    partOffset,
+			"size":           sp.Size,
+			"etag":           sp.ETag,
+			"checksum_value": partCS,
+		})
+		partOffset += sp.Size
+	}
+	if err := insertObjectPartsBatched(txCtx, partRows); err != nil {
+		return storage.Object{}, err
 	}
 
 	if _, err := db.Exec(txCtx, "DELETE FROM multipart_uploads WHERE id = ?", curUpload.ID); err != nil {
@@ -2364,7 +2697,12 @@ func commitFiletreeCompleteMultipartTx(
 		return storage.Object{}, err
 	}
 
-	return selectObject(txCtx, bucketID, key)
+	committed, err := selectObject(txCtx, bucketID, key)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	committed.PartsCount = len(orderedParts)
+	return committed, nil
 }
 
 func (fb *FiletreeBackend) AbortMultipartUpload(ctx context.Context, in storage.AbortMultipartUploadInput) error {
@@ -2558,19 +2896,21 @@ func (fb *FiletreeBackend) ListParts(ctx context.Context, in storage.ListPartsIn
 	}
 
 	out := storage.ListPartsOutput{
-		Bucket:           b.Name,
-		Key:              key,
-		UploadID:         in.UploadID,
-		PartNumberMarker: in.PartNumberMarker,
-		MaxParts:         maxParts,
-		Parts:            []storage.MultipartPart{},
+		Bucket:            b.Name,
+		Key:               key,
+		UploadID:          in.UploadID,
+		ChecksumAlgorithm: upload.ChecksumAlgorithm,
+		ChecksumType:      upload.ChecksumType,
+		PartNumberMarker:  in.PartNumberMarker,
+		MaxParts:          maxParts,
+		Parts:             []storage.MultipartPart{},
 	}
 	if maxParts == 0 {
 		return out, nil
 	}
 
 	rows, err := db.Select[partRow](ctx, `
-		SELECT id, multipart_upload_id, part_number, size, etag, blob_id, blob_offset, created_at, updated_at
+		SELECT id, multipart_upload_id, part_number, size, etag, blob_id, blob_offset, checksum_value, created_at, updated_at
 		FROM multipart_parts
 		WHERE multipart_upload_id = ? AND part_number > ?
 		ORDER BY part_number ASC
@@ -2586,7 +2926,11 @@ func (fb *FiletreeBackend) ListParts(ctx context.Context, in storage.ListPartsIn
 		rows = rows[:maxParts]
 	}
 	for _, r := range rows {
-		out.Parts = append(out.Parts, r.toStorage())
+		p := r.toStorage()
+		if upload.ChecksumAlgorithm.Valid() && p.Checksum.Value != "" {
+			p.Checksum.Algorithm = upload.ChecksumAlgorithm
+		}
+		out.Parts = append(out.Parts, p)
 	}
 	if out.IsTruncated && len(out.Parts) > 0 {
 		out.NextPartNumberMarker = out.Parts[len(out.Parts)-1].PartNumber
@@ -3273,6 +3617,9 @@ type objectRow struct {
 	FileMtimeNs        *int64     `db:"file_mtime_ns"`
 	CorruptedAt        *time.Time `db:"corrupted_at"`
 	LastVerifiedAt     *time.Time `db:"last_verified_at"`
+	ChecksumAlgorithm  *string    `db:"checksum_algorithm"`
+	ChecksumType       *string    `db:"checksum_type"`
+	ChecksumValue      *string    `db:"checksum_value"`
 	CreatedAt          time.Time  `db:"created_at"`
 	UpdatedAt          time.Time  `db:"updated_at"`
 }
@@ -3308,15 +3655,20 @@ func (r objectRow) toStorage() (storage.Object, error) {
 		FileMtimeNs:        r.FileMtimeNs,
 		CorruptedAt:        r.CorruptedAt,
 		LastVerifiedAt:     r.LastVerifiedAt,
-		CreatedAt:          r.CreatedAt,
-		UpdatedAt:          r.UpdatedAt,
+		Checksum: storage.ChecksumValues{
+			Algorithm: storage.ChecksumAlgorithm(derefString(r.ChecksumAlgorithm)),
+			Type:      storage.ChecksumType(derefString(r.ChecksumType)),
+			Value:     derefString(r.ChecksumValue),
+		},
+		CreatedAt: r.CreatedAt,
+		UpdatedAt: r.UpdatedAt,
 	}, nil
 }
 
 const objectSelectColumns = `id, bucket_id, key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, sha256,
 		       content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http,
 		       user_metadata, tags_json, file_mtime_ns, corrupted_at,
-		       last_verified_at, created_at, updated_at`
+		       last_verified_at, checksum_algorithm, checksum_type, checksum_value, created_at, updated_at`
 
 func selectObject(ctx context.Context, bucketID int64, key string) (storage.Object, error) {
 	row, err := db.SelectOne[objectRow](ctx, `
@@ -3433,6 +3785,8 @@ type uploadRow struct {
 	ExpiresAtHTTP      *string   `db:"expires_at_http"`
 	UserMetadata       string    `db:"user_metadata"`
 	TagsJSON           string    `db:"tags_json"`
+	ChecksumAlgorithm  *string   `db:"checksum_algorithm"`
+	ChecksumType       *string   `db:"checksum_type"`
 	StagedBytes        int64     `db:"staged_bytes"`
 	ExpiresAt          time.Time `db:"expires_at"`
 	CreatedAt          time.Time `db:"created_at"`
@@ -3462,6 +3816,8 @@ func (r uploadRow) toStorage(bucketName string) (storage.MultipartUpload, error)
 		Expires:            derefString(r.ExpiresAtHTTP),
 		UserMetadata:       meta,
 		Tags:               tags,
+		ChecksumAlgorithm:  storage.ChecksumAlgorithm(derefString(r.ChecksumAlgorithm)),
+		ChecksumType:       storage.ChecksumType(derefString(r.ChecksumType)),
 		StagedBytes:        r.StagedBytes,
 		ExpiresAt:          r.ExpiresAt,
 		CreatedAt:          r.CreatedAt,
@@ -3470,7 +3826,7 @@ func (r uploadRow) toStorage(bucketName string) (storage.MultipartUpload, error)
 }
 
 const uploadSelectColumns = `id, upload_id, bucket_id, key, content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http, user_metadata, tags_json,
-		       staged_bytes, expires_at, created_at, updated_at`
+		       checksum_algorithm, checksum_type, staged_bytes, expires_at, created_at, updated_at`
 
 func selectUploadForAbort(ctx context.Context, bucketID int64, key, uploadID string) (storage.MultipartUpload, error) {
 	row, err := db.SelectOne[uploadRow](ctx, `
@@ -3539,6 +3895,7 @@ type partRow struct {
 	ETag              string    `db:"etag"`
 	BlobID            *int64    `db:"blob_id"`
 	BlobOffset        int64     `db:"blob_offset"`
+	ChecksumValue     *string   `db:"checksum_value"`
 	CreatedAt         time.Time `db:"created_at"`
 	UpdatedAt         time.Time `db:"updated_at"`
 }
@@ -3552,14 +3909,17 @@ func (r partRow) toStorage() storage.MultipartPart {
 		ETag:              r.ETag,
 		BlobID:            r.BlobID,
 		BlobOffset:        r.BlobOffset,
-		CreatedAt:         r.CreatedAt,
-		UpdatedAt:         r.UpdatedAt,
+		Checksum: storage.ChecksumValues{
+			Value: derefString(r.ChecksumValue),
+		},
+		CreatedAt: r.CreatedAt,
+		UpdatedAt: r.UpdatedAt,
 	}
 }
 
 func selectPart(ctx context.Context, uploadRowID int64, partNumber int) (storage.MultipartPart, error) {
 	row, err := db.SelectOne[partRow](ctx, `
-		SELECT id, multipart_upload_id, part_number, size, etag, blob_id, blob_offset, created_at, updated_at
+		SELECT id, multipart_upload_id, part_number, size, etag, blob_id, blob_offset, checksum_value, created_at, updated_at
 		FROM multipart_parts
 		WHERE multipart_upload_id = ? AND part_number = ?`, uploadRowID, partNumber)
 	if err != nil {
@@ -3584,7 +3944,7 @@ func selectPartOptional(ctx context.Context, uploadRowID int64, partNumber int) 
 
 func selectAllParts(ctx context.Context, uploadRowID int64) ([]storage.MultipartPart, error) {
 	rows, err := db.Select[partRow](ctx, `
-		SELECT id, multipart_upload_id, part_number, size, etag, blob_id, blob_offset, created_at, updated_at
+		SELECT id, multipart_upload_id, part_number, size, etag, blob_id, blob_offset, checksum_value, created_at, updated_at
 		FROM multipart_parts
 		WHERE multipart_upload_id = ?
 		ORDER BY part_number ASC`, uploadRowID)
@@ -3596,6 +3956,72 @@ func selectAllParts(ctx context.Context, uploadRowID int64) ([]storage.Multipart
 		out[i] = r.toStorage()
 	}
 	return out, nil
+}
+
+type objectPartRow struct {
+	PartNumber    int     `db:"part_number"`
+	ByteOffset    int64   `db:"byte_offset"`
+	Size          int64   `db:"size"`
+	ETag          string  `db:"etag"`
+	ChecksumValue *string `db:"checksum_value"`
+}
+
+func (r objectPartRow) toStorage() storage.ObjectPart {
+	return storage.ObjectPart{
+		PartNumber:    r.PartNumber,
+		ByteOffset:    r.ByteOffset,
+		Size:          r.Size,
+		ETag:          r.ETag,
+		ChecksumValue: derefString(r.ChecksumValue),
+	}
+}
+
+func selectObjectParts(ctx context.Context, objectID int64) ([]storage.ObjectPart, error) {
+	rows, err := db.Select[objectPartRow](ctx, `
+		SELECT part_number, byte_offset, size, etag, checksum_value
+		FROM object_parts
+		WHERE object_id = ?
+		ORDER BY part_number ASC`, objectID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]storage.ObjectPart, len(rows))
+	for i, r := range rows {
+		out[i] = r.toStorage()
+	}
+	return out, nil
+}
+
+func selectObjectPartsPage(ctx context.Context, objectID int64, marker, limit int) ([]storage.ObjectPart, error) {
+	rows, err := db.Select[objectPartRow](ctx, `
+		SELECT part_number, byte_offset, size, etag, checksum_value
+		FROM object_parts
+		WHERE object_id = ? AND part_number > ?
+		ORDER BY part_number ASC
+		LIMIT ?`, objectID, marker, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]storage.ObjectPart, len(rows))
+	for i, r := range rows {
+		out[i] = r.toStorage()
+	}
+	return out, nil
+}
+
+func countObjectParts(ctx context.Context, objectID int64) (int, error) {
+	return db.SelectOne[int](ctx, "SELECT COUNT(*) FROM object_parts WHERE object_id = ?", objectID)
+}
+
+func insertObjectPartsBatched(ctx context.Context, rows []db.Values) error {
+	const batchSize = 1000
+	for start := 0; start < len(rows); start += batchSize {
+		end := min(start+batchSize, len(rows))
+		if err := db.Table("object_parts").Insert(ctx, rows[start:end]...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func normalizeListLimit(raw *int) (int, error) {
