@@ -115,15 +115,27 @@ snowy key create team-a-ro --grants 'shared/team-a/:read,list'
 
 | S3 Operation | Required Capability |
 | :--- | :--- |
-| `GetObject`, `HeadObject`, `GetObjectAttributes`, `GetObjectTagging` | `read` on key (`?versionId=` on `GetObjectAttributes` requires authentication) |
-| `PutObject`, `PutObjectTagging`, `DeleteObjectTagging`, `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `POST` upload | `write` on key (allows create and overwrite without `delete`) |
-| `DeleteObject`, `DeleteObjects` | `delete` per key (`DeleteObjects` returns partial-failure XML) |
+| `GetObject`, `HeadObject`, `GetObjectAttributes`, `GetObjectTagging` | `read` on key (`?versionId=` on `GetObjectAttributes` requires authentication; anonymous `GetObject`/`HeadObject` omit `x-amz-object-lock-*` headers) |
+| `GetObjectRetention`, `GetObjectLegalHold` | Authenticated `read` on key (`403 AccessDenied` for anonymous callers even on `download`/`public` buckets) |
+| `PutObject`, `PutObjectTagging`, `DeleteObjectTagging`, `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `POST` upload | `write` on key (allows create, overwrite, and write-time `x-amz-object-lock-*` headers without `delete`) |
+| `PutObjectRetention` *(without `x-amz-bypass-governance-retention: true`)* | Authenticated `write` on key (initial set, forward `RetainUntilDate` extension, or `GOVERNANCE` → `COMPLIANCE` upgrade) |
+| `DeleteObject`, `DeleteObjects` *(without `x-amz-bypass-governance-retention: true`)* | `delete` per key (`DeleteObjects` returns partial-failure XML) |
+| `PutObjectRetention`, `DeleteObject`, `DeleteObjects` *(with `x-amz-bypass-governance-retention: true`)* | `admin` or bucket owner (`owner_id`) **only** (`403 AccessDenied` for delegated collaborators and scoped backup keys) |
+| `PutObjectLegalHold` (`ON` or `OFF`) | `admin` or bucket owner (`owner_id`) **only** (`403 AccessDenied` for delegated collaborators) |
 | `CopyObject`, `UploadPartCopy` | `read` on source key **and** `write` on destination key |
 | `RenameObject` | `delete` on source key **and** `write` on destination key |
 | `ListObjects`, `ListObjectsV2`, `ListObjectVersions`, `HeadBucket`, `GetBucketLocation` | `list` matching requested `prefix` |
 | `ListBuckets` (`GET /`) | Returns `200 OK` filtered to buckets where the key has any effective action |
 | `PutBucketPolicy`, `PutBucketCors`, `ListBucketMultipartUploads`, `AbortMultipartUpload` | `manage` on bucket |
-| `Get/PutBucketVersioning`, `Get/Put/DeleteBucketTagging`, `Get/Put/DeleteBucketLifecycleConfiguration` | `admin` or bucket owner (`owner_id`) only (`403 AccessDenied` for collaborators) |
+| `Get/PutBucketVersioning`, `Get/PutObjectLockConfiguration`, `Get/Put/DeleteBucketTagging`, `Get/Put/DeleteBucketLifecycleConfiguration` | `admin` or bucket owner (`owner_id`) **only** (`403 AccessDenied` for collaborators) |
+
+### Backup-Safe Object Lock RBAC
+
+SnowyS3 intentionally separates **locking** from **unlocking** so backup tools (`restic`, `kopia`, `borg`) can write immutable backups without holding credentials capable of defeating them:
+
+- **Locking (`write` grant):** Any authenticated backup key with bucket `write` permission can upload objects with `x-amz-object-lock-*` headers and call `PutObjectRetention` without bypass to set initial retention, extend `RetainUntilDate` forward, or upgrade `GOVERNANCE` → `COMPLIANCE`.
+- **Bypassing & Legal Holds (`admin` or bucket owner only):** Passing `x-amz-bypass-governance-retention: true` (on `PutObjectRetention`, `DeleteObject`, or `DeleteObjects`), calling `PutObjectLegalHold` (`ON` or `OFF`), or modifying `Get/PutObjectLockConfiguration` is strictly restricted to `admin` and the bucket's `owner_id`. Even if a delegated backup key with `read,write,delete` grants is compromised, it can **never** shorten governance retention, delete locked versions, or lift a legal hold.
+- **Anonymous Read Privacy:** Anonymous callers on `download` or `public` Object Lock buckets receive `403 AccessDenied` from `GetObjectRetention` and `GetObjectLegalHold`, and `GetObject`/`HeadObject` omit `x-amz-object-lock-mode`, `x-amz-object-lock-retain-until-date`, and `x-amz-object-lock-legal-hold` response headers.
 
 ---
 

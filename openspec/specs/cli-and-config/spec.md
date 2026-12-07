@@ -28,7 +28,7 @@ Remote client commands SHALL resolve target server and credentials in order: (1)
 - **THEN** `snowy serve` reads only `SNOWY_SERVER_*` and `snowy status` reads only `SNOWY_ADDR` / `SNOWY_TOKEN` / `SNOWY_PROFILE`
 
 ### Requirement: Positional Target Grammar and Resource CRUD Surface
-Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), while flags supply attributes. Commands SHALL be: `serve`, `restore <snapshot>`, `init`, `login`, `logout`, `whoami`, `status`, `version` (plus `--version`/`-v`), `completion`, `user`, `bucket` (+ `scan`, `grant`, `ungrant`, `grants`, `versioning`, `lifecycle`), `key` (`create --save`), `token`, `backup` (`list|create|download|delete`), and `profile` (`list|get|use|update|delete`).
+Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), while flags supply attributes. Commands SHALL be: `serve`, `restore <snapshot>`, `init`, `login`, `logout`, `whoami`, `status`, `version` (`--version`/`-v`), `completion`, `user`, `bucket` (`create --object-lock`, `delete --force --bypass-governance`, `scan`, `grant`/`ungrant`/`grants`, `versioning`, `lifecycle`, `lock`), `key`, `token`, `backup`, and `profile`.
 
 #### Scenario: Resource updates use uniform positional subject and attribute flags
 - **WHEN** an admin changes user `alice`'s role and deletes S3 key `SNOWYABC123`
@@ -42,8 +42,12 @@ Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), w
 - **WHEN** a user runs `snowy --version`, `snowy bucket versioning enable artifacts`, and `snowy bucket lifecycle run artifacts --dry-run`
 - **THEN** `snowy --version` prints version metadata matching `snowy version`, `bucket versioning enable` activates versioning on `artifacts`, and `bucket lifecycle run --dry-run` reports candidate expirations without mutating data
 
+#### Scenario: Bucket Object Lock creation, enablement, default retention, and governance-bypass delete
+- **WHEN** an operator runs `snowy bucket create backups --object-lock`, `snowy bucket lock set-default backups --mode GOVERNANCE --days 30`, `snowy bucket lock get backups`, `snowy bucket lock enable existing-versioned`, and `snowy bucket delete backups --force --bypass-governance -y`
+- **THEN** `create --object-lock` provisions an Object Lock-enabled bucket, `lock set-default`/`get`/`enable` manage S3 Object Lock configuration, and `delete --force --bypass-governance` sends `?force=true&bypass_governance=true` to the Control Plane
+
 ### Requirement: Dedicated snowy s3 Data-Plane Command Group and Tab Completion
-The `snowy` CLI SHALL group S3 commands under `snowy s3`—`ls` (`--versions`), `cp` (local↔S3, `-`, S3→S3, `--recursive`, `--version-id`, `--tags`, `--checksum-algorithm`), `mv` (`RenameObject` with `CopyObject`+`DeleteObject` fallback on `400 InvalidBucketState`), `stat` (`--version-id`, checksum mode + `parts_count`), `rm` (`--recursive`, `--version-id`, `--all-versions`), `tag` (`get|set|rm`), and `presign` (`--ttl`, `--method`)—with `s3://` URIs and shell completion.
+The `snowy` CLI SHALL group S3 commands under `snowy s3`—`ls` (`--versions`), `cp` (local↔S3, `-`, S3→S3, `--recursive`, `--version-id`, `--tags`, `--checksum-algorithm`, `--lock-*`), `mv` (`RenameObject` with copy+delete fallback), `stat` (`--version-id`, checksums, `parts_count`, lock fields), `rm` (`--recursive`, `--version-id`, `--all-versions`, `--bypass-governance`), `tag`, `lock` (`get|set-retention|set-legal-hold`), and `presign`—with `s3://` URIs and tab completion.
 
 #### Scenario: Uploading and presigning an object via snowy s3
 - **WHEN** an operator runs `snowy s3 cp ./guide.pdf s3://docs/guide.pdf` followed by `snowy s3 presign s3://docs/guide.pdf --ttl 15m`
@@ -61,6 +65,10 @@ The `snowy` CLI SHALL group S3 commands under `snowy s3`—`ls` (`--versions`), 
 - **WHEN** an operator runs `snowy s3 ls --versions s3://versioned/`, `snowy s3 tag set s3://versioned/a.txt env=prod --version-id <id>`, and `snowy s3 stat s3://versioned/a.txt --version-id <id>`
 - **THEN** `ls --versions` displays version IDs, latest flags, and delete markers, `tag set` updates the targeted version's tags, and `stat` reports metadata for that version
 
+#### Scenario: snowy s3 cp, stat, lock, and rm manage Object Lock retention and legal holds
+- **WHEN** an operator uploads via `snowy s3 cp --lock-mode GOVERNANCE --lock-retain-until <rfc3339> --lock-legal-hold ON ./snap.tar s3://backups/snap.tar`, inspects it with `snowy s3 stat s3://backups/snap.tar -o json` and `snowy s3 lock get s3://backups/snap.tar`, updates it with `snowy s3 lock set-legal-hold` / `snowy s3 lock set-retention --bypass-governance`, and deletes a version via `snowy s3 rm --version-id <id> --bypass-governance`
+- **THEN** `stat` displays `object_lock_mode`, `object_lock_retain_until_date`, and `object_lock_legal_hold_status` across `table`/`json`/`yaml`, `lock` subcommands read and mutate retention and legal holds, and `rm --bypass-governance` passes `BypassGovernanceRetention` cleanly
+
 ### Requirement: Deterministic Table Columns and Explicit Structured Output
 Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANSI stripped when `!isatty` or `NO_COLOR`), including when stdout is piped, switching to `json` or `yaml` only via `-o json|yaml` or `SNOWY_OUTPUT` (supported on `list`, `get`, and mutations). `list` tables MUST place primary identifier first (`NAME`/`ACCESS_KEY`), state/kind second, IEC bytes (omitted for non-byte resources) in the middle, and UTC `RFC3339` `CREATED` last.
 
@@ -69,7 +77,7 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** the piped output remains plain tab-aligned `table` lines (not auto-JSON), and an empty `table` list writes `No buckets found.` to stderr with empty stdout (`-o json` emits `[]` on stdout)
 
 ### Requirement: Prompt versus Destructive Flag Separation
-`-y`/`--yes` SHALL answer stderr confirmation prompts (`user/bucket/key/token/backup/profile delete`, `bucket scan --prune`, `s3 rm --recursive`, `s3 rm --all-versions`, `restore`; non-TTY without `-y` exits non-zero), whereas `--force` enables destructive overrides (`bucket delete --force`). `snowy s3` MUST format SDK errors as single sentences while disabling `~/.aws/*` and EC2 IMDS.
+`-y`/`--yes` SHALL answer stderr confirmation prompts (`* delete`, `bucket scan --prune`, `s3 rm --recursive|--all-versions`, `restore`; non-TTY without `-y` exits non-zero), whereas `--force` and `--bypass-governance` enable explicit destructive overrides (`bucket delete --force --bypass-governance`, `s3 rm`/`s3 lock set-retention --bypass-governance`). `snowy s3` MUST format SDK errors as single sentences while disabling `~/.aws/*` and EC2 IMDS.
 
 #### Scenario: Non-TTY delete without -y fails immediately without hanging
 - **WHEN** a non-interactive script runs `snowy bucket delete logs` or `snowy s3 rm --all-versions s3://versioned/a.txt` without `-y`

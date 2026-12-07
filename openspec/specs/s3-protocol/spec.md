@@ -55,7 +55,7 @@ The S3 data plane SHALL support `POST /{bucket}` multipart/form-data uploads aut
 - **THEN** the server streams and commits the uploaded object and returns the configured success status (`204`, `201`, or redirect)
 
 ### Requirement: Dual S3 Conformance Verification Gates
-Protocol compatibility SHALL be verified continuously against the pure-Go Tigris S3 API compatibility suite on pull requests and against the Ceph `s3-tests` suite (`boto3`/`pytest`, covering versioning on `cas`, tagging, lifecycle, HTTP headers, flexible checksums, `?partNumber`, `GetObjectAttributes`, and `ListBuckets` pagination alongside documented exclusions) as the deep conformance suite.
+Protocol compatibility SHALL be verified continuously against the pure-Go Tigris S3 API compatibility suite on pull requests and against the Ceph `s3-tests` suite (`boto3`/`pytest`, covering versioning and Object Lock on `cas`, tagging, lifecycle, HTTP headers, flexible checksums, `?partNumber`, `GetObjectAttributes`, and `ListBuckets` pagination alongside documented exclusions) as the deep conformance suite.
 
 #### Scenario: Pull request CI catches S3 compatibility regressions
 - **WHEN** a pull request modifies S3 routing, authentication, or storage handlers
@@ -68,6 +68,10 @@ Protocol compatibility SHALL be verified continuously against the pure-Go Tigris
 #### Scenario: Ceph s3-tests verifies checksums, part retrieval, attributes, and pagination conformance
 - **WHEN** the Ceph `s3-tests` conformance workflow runs against `cas` and `filetree` backends
 - **THEN** flexible checksum, completed-object `?partNumber`, `GetObjectAttributes`, and `ListBuckets` pagination suites pass on both `cas` and `filetree`
+
+#### Scenario: Ceph s3-tests verifies Object Lock conformance on cas and cleans up locked buckets
+- **WHEN** the Ceph `s3-tests` conformance workflow runs against `cas` and `filetree` backends
+- **THEN** Object Lock, retention, legal hold, and governance-bypass tests pass on `cas` (and are automatically excluded on `filetree` alongside versioning), and teardown clears legal holds and passes `BypassGovernanceRetention=True` to purge locked test buckets cleanly
 
 ### Requirement: Raw Request Path Preservation and Reserved /snowy S3 Errors
 The HTTP entrypoint MUST dispatch S3 requests without Go `http.ServeMux` path cleaning so keys containing `//`, `.`, or `..` segments do not trigger `301` redirects and preserve exact SigV4 canonical URIs. Non-browser S3 methods (`PUT`, `DELETE`, `POST`), `HEAD` with S3/non-HTML semantics, or SigV4-authenticated requests targeting `/snowy` MUST return S3 XML `400 InvalidBucketName` (with empty body on `HEAD`).
