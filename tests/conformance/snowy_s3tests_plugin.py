@@ -1,52 +1,192 @@
 """Pytest plugin adapting Ceph s3-tests bucket teardown for SnowyS3.
 
-Ceph s3-tests' default ``nuke_bucket`` calls ``delete_objects(...,
-BypassGovernanceRetention=True)`` and queries ``get_object_retention`` for
-Object Lock handling, and does not abort active multipart uploads before
+Ceph s3-tests' default ``nuke_bucket`` unconditionally sends
+``BypassGovernanceRetention=True`` on every ``delete_objects`` call and does
+not abort active multipart uploads or clear Object Lock legal holds before
 ``delete_bucket``.
 
-SnowyS3 v0.2.0 implements ``ListObjectVersions`` (``GET /{bucket}?versions``)
-across all storage backends (``cas``, ``filetree``, ``memory``) while keeping
-Object Lock out of scope. This plugin replaces ``nuke_bucket`` with
-``snowy_nuke_bucket``, which:
+SnowyS3 implements ``ListObjectVersions`` (``GET /{bucket}?versions``) across
+all storage backends (``cas``, ``filetree``, ``memory``) and S3 Object Lock
+(WORM retention and Legal Hold) on ``cas`` and ``memory``. This plugin replaces
+``nuke_bucket`` with ``snowy_nuke_bucket``, which:
 
 1. Aborts all active multipart uploads.
 2. Paginates ``list_object_versions`` (collecting all ``Versions`` and
    ``DeleteMarkers`` with ``Key`` and ``VersionId``) and deletes them in
-   1000-entry ``delete_objects`` batches without ``BypassGovernanceRetention``.
+   1000-entry ``delete_objects`` batches without ``BypassGovernanceRetention``
+   on the fast path (zero extra round-trips for non-locked or ``filetree``
+   buckets). On ``AccessDenied`` errors:
+   - Retries denied entries with ``BypassGovernanceRetention=True``.
+   - Clears any active ``LegalHold: ON`` via ``put_object_legal_hold(...,
+     LegalHold={"Status": "OFF"})`` and retries deletion.
+   - Waits out short-lived ``COMPLIANCE`` retention windows (<= 60s, matching
+     upstream ``s3-tests`` teardown) and retries deletion.
    Falls back to ``list_objects_v2`` only if ``NotImplemented`` is returned.
 3. Calls ``delete_bucket``.
 """
 
 from __future__ import annotations
 
+import datetime
 import importlib
+import time
 from typing import Any
 
 from botocore.exceptions import ClientError
 
 _DELETE_BATCH_SIZE = 1000
+_MAX_COMPLIANCE_WAIT_SECONDS = 60.0
+_COMPLIANCE_WAIT_BUFFER_SECONDS = 0.25
 
 
 def _error_code(exc: ClientError) -> str:
     return str(exc.response.get("Error", {}).get("Code", ""))
 
 
+def _error_to_object(err: dict[str, Any]) -> dict[str, str]:
+    item: dict[str, str] = {"Key": str(err["Key"])}
+    version_id = err.get("VersionId")
+    if version_id is not None and version_id != "":
+        item["VersionId"] = str(version_id)
+    return item
+
+
+def _filter_delete_errors(resp: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        e
+        for e in (resp.get("Errors") or [])
+        if e.get("Code") not in ("NoSuchKey", "NoSuchVersion")
+    ]
+
+
+def _delete_objects_chunk(
+    client: Any,
+    bucket: str,
+    chunk: list[dict[str, str]],
+    *,
+    bypass_governance: bool = False,
+) -> list[dict[str, Any]]:
+    kwargs: dict[str, Any] = {
+        "Bucket": bucket,
+        "Delete": {"Objects": chunk, "Quiet": True},
+    }
+    if bypass_governance:
+        kwargs["BypassGovernanceRetention"] = True
+    resp = client.delete_objects(**kwargs)
+    return _filter_delete_errors(resp)
+
+
+def _clear_legal_holds(
+    client: Any, bucket: str, objects: list[dict[str, str]]
+) -> bool:
+    cleared_any = False
+    for obj in objects:
+        obj_kwargs: dict[str, Any] = {"Bucket": bucket, "Key": obj["Key"]}
+        version_id = obj.get("VersionId")
+        if version_id:
+            obj_kwargs["VersionId"] = version_id
+        try:
+            hold_resp = client.get_object_legal_hold(**obj_kwargs)
+        except ClientError:
+            continue
+        status = (hold_resp.get("LegalHold") or {}).get("Status")
+        if status != "ON":
+            continue
+        try:
+            client.put_object_legal_hold(
+                **obj_kwargs, LegalHold={"Status": "OFF"}
+            )
+            cleared_any = True
+        except ClientError as exc:
+            if _error_code(exc) not in ("NoSuchKey", "NoSuchVersion"):
+                raise
+    return cleared_any
+
+
+def _max_active_retain_until(
+    client: Any, bucket: str, objects: list[dict[str, str]]
+) -> datetime.datetime | None:
+    max_retain_date: datetime.datetime | None = None
+    for obj in objects:
+        obj_kwargs: dict[str, Any] = {"Bucket": bucket, "Key": obj["Key"]}
+        version_id = obj.get("VersionId")
+        if version_id:
+            obj_kwargs["VersionId"] = version_id
+        try:
+            ret_resp = client.get_object_retention(**obj_kwargs)
+        except ClientError:
+            continue
+        retain_date = (ret_resp.get("Retention") or {}).get("RetainUntilDate")
+        if not isinstance(retain_date, datetime.datetime):
+            continue
+        if retain_date.tzinfo is None:
+            retain_date = retain_date.replace(tzinfo=datetime.timezone.utc)
+        if max_retain_date is None or retain_date > max_retain_date:
+            max_retain_date = retain_date
+    return max_retain_date
+
+
 def _delete_batch(client: Any, bucket: str, objects: list[dict[str, str]]) -> None:
     for start in range(0, len(objects), _DELETE_BATCH_SIZE):
         chunk = objects[start : start + _DELETE_BATCH_SIZE]
-        resp = client.delete_objects(
-            Bucket=bucket,
-            Delete={"Objects": chunk, "Quiet": True},
-        )
-        errors = [
-            e
-            for e in (resp.get("Errors") or [])
-            if e.get("Code") not in ("NoSuchKey", "NoSuchVersion")
-        ]
-        if errors:
+        errors = _delete_objects_chunk(client, bucket, chunk, bypass_governance=False)
+        if not errors:
+            continue
+
+        denied = [e for e in errors if e.get("Code") == "AccessDenied"]
+        other = [e for e in errors if e.get("Code") != "AccessDenied"]
+
+        if denied:
+            # 1. Retry AccessDenied entries with BypassGovernanceRetention=True.
+            retry_objs = [_error_to_object(e) for e in denied]
+            retry_errors = _delete_objects_chunk(
+                client, bucket, retry_objs, bypass_governance=True
+            )
+            denied = [e for e in retry_errors if e.get("Code") == "AccessDenied"]
+            other.extend(e for e in retry_errors if e.get("Code") != "AccessDenied")
+
+        if denied:
+            # 2. Clear any active LegalHold: ON and retry with governance bypass.
+            retry_objs = [_error_to_object(e) for e in denied]
+            if _clear_legal_holds(client, bucket, retry_objs):
+                retry_errors = _delete_objects_chunk(
+                    client, bucket, retry_objs, bypass_governance=True
+                )
+                denied = [
+                    e for e in retry_errors if e.get("Code") == "AccessDenied"
+                ]
+                other.extend(
+                    e for e in retry_errors if e.get("Code") != "AccessDenied"
+                )
+
+        if denied:
+            # 3. Wait out short COMPLIANCE locks (<= 60s), matching upstream s3-tests.
+            retry_objs = [_error_to_object(e) for e in denied]
+            max_retain_date = _max_active_retain_until(client, bucket, retry_objs)
+            if max_retain_date is not None:
+                now = datetime.datetime.now(datetime.timezone.utc)
+                remaining = (max_retain_date - now).total_seconds()
+                if remaining > _MAX_COMPLIANCE_WAIT_SECONDS:
+                    raise RuntimeError(
+                        f"snowy_nuke_bucket({bucket}) still has objects locked "
+                        f"for {remaining:.1f} more seconds, not waiting for bucket cleanup"
+                    )
+                if remaining > 0:
+                    time.sleep(remaining + _COMPLIANCE_WAIT_BUFFER_SECONDS)
+                retry_errors = _delete_objects_chunk(
+                    client, bucket, retry_objs, bypass_governance=True
+                )
+                denied = [
+                    e for e in retry_errors if e.get("Code") == "AccessDenied"
+                ]
+                other.extend(
+                    e for e in retry_errors if e.get("Code") != "AccessDenied"
+                )
+
+        remaining_errors = other + denied
+        if remaining_errors:
             raise RuntimeError(
-                f"snowy_nuke_bucket({bucket}) failed to delete objects: {errors}"
+                f"snowy_nuke_bucket({bucket}) failed to delete objects: {remaining_errors}"
             )
 
 

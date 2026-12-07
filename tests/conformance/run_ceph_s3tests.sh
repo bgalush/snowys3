@@ -3,10 +3,11 @@ set -euo pipefail
 
 # Runs the pinned Ceph `s3-tests` (s3tests/functional) conformance suite
 # against an ephemeral `snowy serve --dev` instance configured with either the
-# `cas` or `filetree` default bucket backend, enforcing the committed v0.3.0
+# `cas` or `filetree` default bucket backend, enforcing the committed v0.4.0
 # exclusion manifest as a ratchet (any unexcluded test failure fails the run).
-# Versioning tests run on `cas` and are automatically excluded on `filetree`
-# (which intentionally rejects PutBucketVersioning with 400 InvalidBucketState).
+# Versioning and Object Lock tests run on `cas` and are automatically excluded
+# on `filetree` (which intentionally rejects PutBucketVersioning and Object
+# Lock with 400 InvalidBucketState).
 #
 # Usage:
 #   STORAGE_BACKEND=cas ./tests/conformance/run_ceph_s3tests.sh
@@ -98,7 +99,22 @@ versioning_sentinels = (
     "s3tests/functional/test_s3.py::test_object_copy_versioned_bucket",
     "s3tests/functional/test_s3.py::test_get_versioned_object_attributes",
 )
-all_sentinels = base_sentinels + versioning_sentinels
+object_lock_sentinels = (
+    "s3tests/functional/test_s3.py::test_object_lock_put_obj_lock",
+    "s3tests/functional/test_s3.py::test_object_lock_put_obj_lock_enable_after_create",
+    "s3tests/functional/test_s3.py::test_object_lock_get_obj_lock",
+    "s3tests/functional/test_s3.py::test_object_lock_suspend_versioning",
+    "s3tests/functional/test_s3.py::test_object_lock_put_obj_retention",
+    "s3tests/functional/test_s3.py::test_object_lock_get_obj_retention",
+    "s3tests/functional/test_s3.py::test_object_lock_put_obj_retention_shorten_period_bypass",
+    "s3tests/functional/test_s3.py::test_object_lock_delete_object_with_retention",
+    "s3tests/functional/test_s3.py::test_object_lock_multi_delete_object_with_retention",
+    "s3tests/functional/test_s3.py::test_object_lock_put_legal_hold",
+    "s3tests/functional/test_s3.py::test_object_lock_get_legal_hold",
+    "s3tests/functional/test_s3.py::test_object_lock_delete_object_with_legal_hold_on",
+    "s3tests/functional/test_s3.py::test_object_lock_uploading_obj",
+)
+all_sentinels = base_sentinels + versioning_sentinels + object_lock_sentinels
 filetree_unversioned_tokens = (
     "versioning",
     "version_id",
@@ -107,6 +123,10 @@ filetree_unversioned_tokens = (
     "delete_marker",
     "current_object",
     "object_current",
+    "object_lock",
+    "legal_hold",
+    "retention",
+    "bypass_governance",
 )
 patterns = []
 exact_deselects = []
@@ -147,9 +167,10 @@ with open(path, "r", encoding="utf-8") as fh:
             patterns.append(line)
 
 if backend == "filetree":
-    # POSIX filetree buckets intentionally remain unversioned (PutBucketVersioning
-    # returns 400 InvalidBucketState); exclude versioning tests only on filetree
-    # while preserving all tagging, lifecycle, and core S3 tests.
+    # POSIX filetree buckets intentionally remain unversioned and reject both
+    # PutBucketVersioning and Object Lock with 400 InvalidBucketState; exclude
+    # versioning and Object Lock tests only on filetree while preserving all
+    # tagging, lifecycle, and core S3 tests.
     for token in filetree_unversioned_tokens:
         for sentinel in base_sentinels:
             if token.lower() in sentinel.lower():

@@ -1,4 +1,4 @@
-# SnowyS3 v0.3.0 Ceph s3-tests exclusion manifest.
+# SnowyS3 v0.4.0 Ceph s3-tests exclusion manifest.
 #
 # Upstream suite: https://github.com/ceph/s3-tests (s3tests/functional)
 # Pinned commit:  5b3987116eca0b4b8fa57d6b10f3db57bab196b6
@@ -13,18 +13,19 @@
 #   (strict nodeid equality via snowy_s3tests_plugin, avoiding pytest `--deselect`
 #   prefix matching) so sibling tests sharing a prefix remain active.
 # - When STORAGE_BACKEND=filetree, run_ceph_s3tests.sh additionally excludes
-#   versioning tests because filetree buckets intentionally remain unversioned
-#   (rejecting PutBucketVersioning with 400 InvalidBucketState).
+#   versioning and Object Lock tests because filetree buckets intentionally
+#   remain unversioned (rejecting PutBucketVersioning and Object Lock with
+#   400 InvalidBucketState).
 #
 # Ratchet rules:
 # - Do NOT add new exclusions to mask regressions in supported S3 operations
 #   (buckets, objects, ranges, preconditions, multipart, copy, delete-objects,
 #   listing v1/v2, CORS, presigned URLs, SigV4 POST, Content-MD5/SHA256,
-#   object versioning on cas, object/bucket tagging, bucket lifecycle config,
-#   persisted Cache-Control/Expires HTTP headers, flexible S3 checksums
-#   (CRC32/CRC32C/SHA1/SHA256/CRC64NVME COMPOSITE & FULL_OBJECT),
-#   completed-object GET/HEAD ?partNumber=N, GetObjectAttributes (?attributes),
-#   and ListBuckets pagination).
+#   object versioning and Object Lock WORM/Legal Hold on cas, object/bucket
+#   tagging, bucket lifecycle config, persisted Cache-Control/Expires HTTP
+#   headers, flexible S3 checksums (CRC32/CRC32C/SHA1/SHA256/CRC64NVME
+#   COMPOSITE & FULL_OBJECT), completed-object GET/HEAD ?partNumber=N,
+#   GetObjectAttributes (?attributes), and ListBuckets pagination).
 # - Remove exclusion patterns as SnowyS3 implements additional S3 subresources
 #   in future releases.
 
@@ -126,12 +127,11 @@ s3tests/functional/test_s3.py::test_lifecycle_get_no_id
 
 # -----------------------------------------------------------------------------
 # 5. Object Lock, Legal Hold & Retention (?object-lock, ?retention, ?legal-hold)
-# WORM retention / Object Lock is out of scope (501 NotImplemented).
+# Object Lock (WORM GOVERNANCE/COMPLIANCE retention, DefaultRetention,
+# Legal Hold ON/OFF, BypassGovernanceRetention, and write-time lock headers)
+# is SUPPORTED and active on cas (and automatically excluded on unversioned
+# filetree by run_ceph_s3tests.sh).
 # -----------------------------------------------------------------------------
-object_lock
-legal_hold
-retention
-bypass_governance
 
 # -----------------------------------------------------------------------------
 # 6. Server-Side Encryption (SSE-S3, SSE-C, SSE-KMS, ?encryption)
