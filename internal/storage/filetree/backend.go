@@ -182,6 +182,9 @@ func (fb *FiletreeBackend) CreateBucket(ctx context.Context, in storage.CreateBu
 	if in.MaxBytes < 0 || in.MaxObjects < 0 {
 		return storage.Bucket{}, fmt.Errorf("%w: negative bucket quota", storage.ErrInvalidArgument)
 	}
+	if in.ObjectLockEnabled {
+		return storage.Bucket{}, storage.NewS3Error(storage.ErrInvalidBucketState, "filetree buckets do not support object lock")
+	}
 
 	now := nowUTC(ctx)
 	bucket, err := sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (storage.Bucket, error) {
@@ -397,6 +400,9 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 	if err := storage.ValidateObjectTags(in.Tags); err != nil {
 		return storage.Object{}, err
 	}
+	if err := storage.ValidateWriteObjectLockSyntax(in.Retention, in.LegalHold); err != nil {
+		return storage.Object{}, err
+	}
 	tagsJSON, err := storage.EncodeTagsJSON(in.Tags)
 	if err != nil {
 		return storage.Object{}, err
@@ -411,6 +417,9 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 
 	b, err := fb.getBucket(ctx, in.Bucket)
 	if err != nil {
+		return storage.Object{}, err
+	}
+	if err := storage.ValidateWriteObjectLock(false, in.Retention, in.LegalHold, nowUTC(ctx)); err != nil {
 		return storage.Object{}, err
 	}
 
@@ -1311,12 +1320,7 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 	if err != nil {
 		return storage.Object{}, err
 	}
-
-	srcBucket, err := fb.getBucket(ctx, in.SourceBucket)
-	if err != nil {
-		return storage.Object{}, err
-	}
-	dstBucket, err := fb.getBucket(ctx, in.DestBucket)
+	srcBucket, dstBucket, err := fb.resolveCopyBuckets(ctx, in)
 	if err != nil {
 		return storage.Object{}, err
 	}
@@ -1471,6 +1475,24 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 	}
 
 	return fb.commitStagedObjectWithRoot(ctx, dstRoot, dstBucket.ID, dstKey, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, tagsJSON, hdrs, copyChecksum, res)
+}
+
+func (fb *FiletreeBackend) resolveCopyBuckets(ctx context.Context, in storage.CopyObjectInput) (storage.Bucket, storage.Bucket, error) {
+	if err := storage.ValidateWriteObjectLockSyntax(in.Retention, in.LegalHold); err != nil {
+		return storage.Bucket{}, storage.Bucket{}, err
+	}
+	srcBucket, err := fb.getBucket(ctx, in.SourceBucket)
+	if err != nil {
+		return storage.Bucket{}, storage.Bucket{}, err
+	}
+	dstBucket, err := fb.getBucket(ctx, in.DestBucket)
+	if err != nil {
+		return storage.Bucket{}, storage.Bucket{}, err
+	}
+	if err := storage.ValidateWriteObjectLock(false, in.Retention, in.LegalHold, nowUTC(ctx)); err != nil {
+		return storage.Bucket{}, storage.Bucket{}, err
+	}
+	return srcBucket, dstBucket, nil
 }
 
 func (fb *FiletreeBackend) copySameKeyInPlace(
@@ -1800,6 +1822,9 @@ func (fb *FiletreeBackend) CreateMultipartUpload(ctx context.Context, in storage
 	if err != nil {
 		return storage.MultipartUpload{}, err
 	}
+	if err := storage.ValidateWriteObjectLockSyntax(in.Retention, in.LegalHold); err != nil {
+		return storage.MultipartUpload{}, err
+	}
 	checksumType, err := storage.ValidateMultipartChecksumConfig(checksumAlg, in.ChecksumType)
 	if err != nil {
 		return storage.MultipartUpload{}, err
@@ -1823,6 +1848,9 @@ func (fb *FiletreeBackend) CreateMultipartUpload(ctx context.Context, in storage
 
 	b, err := fb.getBucket(ctx, in.Bucket)
 	if err != nil {
+		return storage.MultipartUpload{}, err
+	}
+	if err := storage.ValidateWriteObjectLock(false, in.Retention, in.LegalHold, nowUTC(ctx)); err != nil {
 		return storage.MultipartUpload{}, err
 	}
 
@@ -3214,6 +3242,71 @@ func (fb *FiletreeBackend) ListLifecycleObjectPage(ctx context.Context, in stora
 		out.NextAfterKey = rows[len(rows)-1].Key
 	}
 	return out, nil
+}
+
+func (fb *FiletreeBackend) GetObjectLockConfiguration(ctx context.Context, bucket string) (storage.ObjectLockConfig, error) {
+	if _, err := fb.getBucket(ctx, bucket); err != nil {
+		return storage.ObjectLockConfig{}, err
+	}
+	return storage.ObjectLockConfig{}, storage.ErrObjectLockConfigurationNotFound
+}
+
+func (fb *FiletreeBackend) PutObjectLockConfiguration(ctx context.Context, bucket string, cfg storage.ObjectLockConfig) error {
+	if err := storage.ValidateObjectLockConfig(cfg); err != nil {
+		return err
+	}
+	if _, err := fb.getBucket(ctx, bucket); err != nil {
+		return err
+	}
+	return storage.NewS3Error(storage.ErrInvalidBucketState, "filetree buckets do not support object lock")
+}
+
+func (fb *FiletreeBackend) GetObjectRetention(ctx context.Context, in storage.GetObjectRetentionInput) (storage.ObjectRetention, error) {
+	if _, err := SafePath(in.Key); err != nil {
+		return storage.ObjectRetention{}, err
+	}
+	if _, err := fb.getBucket(ctx, in.Bucket); err != nil {
+		return storage.ObjectRetention{}, err
+	}
+	return storage.ObjectRetention{}, storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+}
+
+func (fb *FiletreeBackend) PutObjectRetention(ctx context.Context, in storage.PutObjectRetentionInput) error {
+	if _, err := SafePath(in.Key); err != nil {
+		return err
+	}
+	if in.Retention != nil {
+		if err := storage.ValidateWriteObjectLockSyntax(in.Retention, ""); err != nil {
+			return err
+		}
+	}
+	if _, err := fb.getBucket(ctx, in.Bucket); err != nil {
+		return err
+	}
+	return storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+}
+
+func (fb *FiletreeBackend) GetObjectLegalHold(ctx context.Context, in storage.GetObjectLegalHoldInput) (storage.ObjectLegalHold, error) {
+	if _, err := SafePath(in.Key); err != nil {
+		return storage.ObjectLegalHold{}, err
+	}
+	if _, err := fb.getBucket(ctx, in.Bucket); err != nil {
+		return storage.ObjectLegalHold{}, err
+	}
+	return storage.ObjectLegalHold{}, storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+}
+
+func (fb *FiletreeBackend) PutObjectLegalHold(ctx context.Context, in storage.PutObjectLegalHoldInput) error {
+	if _, err := SafePath(in.Key); err != nil {
+		return err
+	}
+	if err := storage.ValidateLegalHoldStatus(in.Status); err != nil {
+		return err
+	}
+	if _, err := fb.getBucket(ctx, in.Bucket); err != nil {
+		return err
+	}
+	return storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
 }
 
 func (fb *FiletreeBackend) bucketDir(bucketName string) string {

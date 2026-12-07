@@ -1133,3 +1133,284 @@ func TestEngineCurrentExpirationSkipsConcurrentlyOverwrittenObject(t *testing.T)
 		})
 	}
 }
+
+func TestEngineNoncurrentExpirationSkipsLockedVersionsAndExpiresAfterUnlock(t *testing.T) {
+	t0 := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+
+	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {
+		t.Run(string(kind), func(t *testing.T) {
+			h := newEngineHarness(t, t0)
+			bucket := "lock-lc-" + string(kind)
+			if _, err := h.store.CreateBucket(h.ctx(), storage.CreateBucketInput{
+				Name:              bucket,
+				StorageType:       kind,
+				ObjectLockEnabled: true,
+			}); err != nil {
+				t.Fatalf("CreateBucket: %v", err)
+			}
+
+			// v1: COMPLIANCE retention until Day 10
+			v1, err := h.store.PutObject(h.ctx(), storage.PutObjectInput{
+				Bucket:        bucket,
+				Key:           "doc.txt",
+				ContentLength: 10,
+				Body:          bytes.NewReader([]byte("0123456789")),
+				Retention: &storage.ObjectRetention{
+					Mode:            storage.RetentionModeCompliance,
+					RetainUntilDate: t0.Add(10 * 24 * time.Hour),
+				},
+			})
+			if err != nil {
+				t.Fatalf("PutObject v1: %v", err)
+			}
+
+			// v2: GOVERNANCE retention until Day 10
+			v2, err := h.store.PutObject(h.ctx(), storage.PutObjectInput{
+				Bucket:        bucket,
+				Key:           "doc.txt",
+				ContentLength: 8,
+				Body:          bytes.NewReader([]byte("gov-lock")),
+				Retention: &storage.ObjectRetention{
+					Mode:            storage.RetentionModeGovernance,
+					RetainUntilDate: t0.Add(10 * 24 * time.Hour),
+				},
+			})
+			if err != nil {
+				t.Fatalf("PutObject v2: %v", err)
+			}
+
+			// v3: LegalHold ON (no retention)
+			v3, err := h.store.PutObject(h.ctx(), storage.PutObjectInput{
+				Bucket:        bucket,
+				Key:           "doc.txt",
+				ContentLength: 6,
+				Body:          bytes.NewReader([]byte("lh-obj")),
+				LegalHold:     storage.LegalHoldOn,
+			})
+			if err != nil {
+				t.Fatalf("PutObject v3: %v", err)
+			}
+
+			// v4: Unlocked noncurrent version (should expire at Day 3)
+			v4, err := h.store.PutObject(h.ctx(), storage.PutObjectInput{
+				Bucket:        bucket,
+				Key:           "doc.txt",
+				ContentLength: 5,
+				Body:          bytes.NewReader([]byte("plain")),
+			})
+			if err != nil {
+				t.Fatalf("PutObject v4: %v", err)
+			}
+
+			// Delete current at Day 0 -> inserts delete marker, making v1..v4 all noncurrent.
+			if _, err := h.store.DeleteObject(h.ctx(), storage.DeleteObjectInput{
+				Bucket: bucket,
+				Key:    "doc.txt",
+			}); err != nil {
+				t.Fatalf("DeleteObject (insert delete marker): %v", err)
+			}
+
+			h.mustPutLifecycle(t, bucket, lifecycle.Configuration{
+				Rules: []lifecycle.Rule{
+					{
+						ID:     "expire-noncurrent-and-dm",
+						Status: lifecycle.StatusEnabled,
+						NoncurrentVersionExpiration: &lifecycle.NoncurrentVersionExpiration{
+							NoncurrentDays: 3,
+						},
+						Expiration: &lifecycle.Expiration{
+							ExpiredObjectDeleteMarker: boolPtr(true),
+						},
+					},
+				},
+			})
+
+			eng := &lifecycle.Engine{Store: h.store}
+
+			// Advance to Day 5: v1..v4 all exceed NoncurrentDays=3, but v1/v2/v3 are locked.
+			h.client.Travel(5 * 24 * time.Hour)
+
+			// DryRun reports SkippedLockedVersions=3 and ExpiredNoncurrentVersions=1, delete marker preserved.
+			dryRes, err := eng.RunBucket(h.ctx(), bucket, lifecycle.RunOptions{DryRun: true})
+			if err != nil {
+				t.Fatalf("RunBucket(day5 dry-run): %v", err)
+			}
+			if dryRes.SkippedLockedVersions != 3 || dryRes.ExpiredNoncurrentVersions != 1 || dryRes.ExpiredDeleteMarkers != 0 || dryRes.BytesReclaimed != 5 {
+				t.Fatalf("day5 dry-run = %+v, want SkippedLockedVersions=3 ExpiredNoncurrentVersions=1 ExpiredDeleteMarkers=0 BytesReclaimed=5", dryRes)
+			}
+
+			// Live run at Day 5: deletes v4 only; v1, v2, v3 and delete marker remain.
+			liveRes5, err := eng.RunBucket(h.ctx(), bucket, lifecycle.RunOptions{})
+			if err != nil {
+				t.Fatalf("RunBucket(day5 live): %v", err)
+			}
+			if liveRes5.SkippedLockedVersions != 3 || liveRes5.ExpiredNoncurrentVersions != 1 || liveRes5.ExpiredDeleteMarkers != 0 || liveRes5.BytesReclaimed != 5 {
+				t.Fatalf("day5 live = %+v, want SkippedLockedVersions=3 ExpiredNoncurrentVersions=1 ExpiredDeleteMarkers=0 BytesReclaimed=5", liveRes5)
+			}
+			if _, err := h.store.HeadObject(h.ctx(), storage.HeadObjectInput{Bucket: bucket, Key: "doc.txt", VersionID: v4.VersionID}); !errors.Is(err, storage.ErrNoSuchVersion) {
+				t.Fatalf("v4 HeadObject err = %v, want ErrNoSuchVersion", err)
+			}
+			for _, keepVID := range []string{v1.VersionID, v2.VersionID, v3.VersionID} {
+				if _, err := h.store.HeadObject(h.ctx(), storage.HeadObjectInput{Bucket: bucket, Key: "doc.txt", VersionID: keepVID}); err != nil {
+					t.Fatalf("locked version %s should still exist: %v", keepVID, err)
+				}
+			}
+
+			// Advance to Day 11: COMPLIANCE (v1) and GOVERNANCE (v2) retention expired; LegalHold (v3) still ON.
+			h.client.Travel(6 * 24 * time.Hour)
+			liveRes11, err := eng.RunBucket(h.ctx(), bucket, lifecycle.RunOptions{})
+			if err != nil {
+				t.Fatalf("RunBucket(day11 live): %v", err)
+			}
+			if liveRes11.SkippedLockedVersions != 1 || liveRes11.ExpiredNoncurrentVersions != 2 || liveRes11.ExpiredDeleteMarkers != 0 || liveRes11.BytesReclaimed != 18 {
+				t.Fatalf("day11 live = %+v, want SkippedLockedVersions=1 ExpiredNoncurrentVersions=2 ExpiredDeleteMarkers=0 BytesReclaimed=18", liveRes11)
+			}
+			for _, goneVID := range []string{v1.VersionID, v2.VersionID} {
+				if _, err := h.store.HeadObject(h.ctx(), storage.HeadObjectInput{Bucket: bucket, Key: "doc.txt", VersionID: goneVID}); !errors.Is(err, storage.ErrNoSuchVersion) {
+					t.Fatalf("expired version %s err = %v, want ErrNoSuchVersion", goneVID, err)
+				}
+			}
+			if _, err := h.store.HeadObject(h.ctx(), storage.HeadObjectInput{Bucket: bucket, Key: "doc.txt", VersionID: v3.VersionID}); err != nil {
+				t.Fatalf("legal-hold version v3 should still exist: %v", err)
+			}
+
+			// Lift LegalHold on v3 -> next sweep expires v3 AND removes the now-orphaned delete marker!
+			if err := h.store.PutObjectLegalHold(h.ctx(), storage.PutObjectLegalHoldInput{
+				Bucket:    bucket,
+				Key:       "doc.txt",
+				VersionID: v3.VersionID,
+				Status:    storage.LegalHoldOff,
+			}); err != nil {
+				t.Fatalf("PutObjectLegalHold(OFF): %v", err)
+			}
+			liveResFinal, err := eng.RunBucket(h.ctx(), bucket, lifecycle.RunOptions{})
+			if err != nil {
+				t.Fatalf("RunBucket(final): %v", err)
+			}
+			if liveResFinal.SkippedLockedVersions != 0 || liveResFinal.ExpiredNoncurrentVersions != 1 || liveResFinal.ExpiredDeleteMarkers != 1 || liveResFinal.BytesReclaimed != 6 {
+				t.Fatalf("final live = %+v, want SkippedLockedVersions=0 ExpiredNoncurrentVersions=1 ExpiredDeleteMarkers=1 BytesReclaimed=6", liveResFinal)
+			}
+		})
+	}
+}
+
+func TestEngineNoncurrentExpirationHandlesConcurrentLockRace(t *testing.T) {
+	t0 := time.Date(2026, 9, 15, 0, 0, 0, 0, time.UTC)
+
+	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {
+		t.Run(string(kind), func(t *testing.T) {
+			h := newEngineHarness(t, t0)
+			bucket := "lock-race-" + string(kind)
+			if _, err := h.store.CreateBucket(h.ctx(), storage.CreateBucketInput{
+				Name:              bucket,
+				StorageType:       kind,
+				ObjectLockEnabled: true,
+			}); err != nil {
+				t.Fatalf("CreateBucket: %v", err)
+			}
+
+			v1 := h.mustPutObject(t, bucket, "race.txt", []byte("v1-data"), nil)
+			_ = h.mustPutObject(t, bucket, "race.txt", []byte("v2-data"), nil)
+
+			h.mustPutLifecycle(t, bucket, lifecycle.Configuration{
+				Rules: []lifecycle.Rule{
+					{
+						ID:     "expire-nc-1d",
+						Status: lifecycle.StatusEnabled,
+						NoncurrentVersionExpiration: &lifecycle.NoncurrentVersionExpiration{
+							NoncurrentDays: 1,
+						},
+					},
+				},
+			})
+
+			h.client.Travel(2 * 24 * time.Hour)
+
+			// Lock v1 AFTER ListLifecycleObjectPage scans it as unlocked, right before DeleteObject runs.
+			wrapper := &interceptingLifecycleStore{
+				Store: h.store,
+				onAfterPage: func(ctx context.Context) error {
+					return h.store.PutObjectLegalHold(ctx, storage.PutObjectLegalHoldInput{
+						Bucket:    bucket,
+						Key:       "race.txt",
+						VersionID: v1.VersionID,
+						Status:    storage.LegalHoldOn,
+					})
+				},
+			}
+
+			eng := &lifecycle.Engine{Store: wrapper}
+			res, err := eng.RunBucket(h.ctx(), bucket, lifecycle.RunOptions{})
+			if err != nil {
+				t.Fatalf("RunBucket(race): %v", err)
+			}
+			if res.SkippedLockedVersions != 1 || res.ExpiredNoncurrentVersions != 0 || res.BytesReclaimed != 0 {
+				t.Fatalf("race result = %+v, want SkippedLockedVersions=1 ExpiredNoncurrentVersions=0", res)
+			}
+			if _, err := h.store.HeadObject(h.ctx(), storage.HeadObjectInput{Bucket: bucket, Key: "race.txt", VersionID: v1.VersionID}); err != nil {
+				t.Fatalf("concurrently locked v1 should still exist: %v", err)
+			}
+		})
+	}
+}
+
+func TestEngineCurrentExpirationOnLockedBucketInsertsDeleteMarker(t *testing.T) {
+	t0 := time.Date(2026, 9, 20, 0, 0, 0, 0, time.UTC)
+
+	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {
+		t.Run(string(kind), func(t *testing.T) {
+			h := newEngineHarness(t, t0)
+			bucket := "lock-cur-" + string(kind)
+			if _, err := h.store.CreateBucket(h.ctx(), storage.CreateBucketInput{
+				Name:              bucket,
+				StorageType:       kind,
+				ObjectLockEnabled: true,
+			}); err != nil {
+				t.Fatalf("CreateBucket: %v", err)
+			}
+
+			v1, err := h.store.PutObject(h.ctx(), storage.PutObjectInput{
+				Bucket:        bucket,
+				Key:           "cur.txt",
+				ContentLength: 4,
+				Body:          bytes.NewReader([]byte("worm")),
+				Retention: &storage.ObjectRetention{
+					Mode:            storage.RetentionModeCompliance,
+					RetainUntilDate: t0.Add(30 * 24 * time.Hour),
+				},
+				LegalHold: storage.LegalHoldOn,
+			})
+			if err != nil {
+				t.Fatalf("PutObject: %v", err)
+			}
+
+			h.mustPutLifecycle(t, bucket, lifecycle.Configuration{
+				Rules: []lifecycle.Rule{
+					{
+						ID:         "expire-cur-1d",
+						Status:     lifecycle.StatusEnabled,
+						Expiration: &lifecycle.Expiration{Days: intPtr(1)},
+					},
+				},
+			})
+
+			h.client.Travel(2 * 24 * time.Hour)
+			eng := &lifecycle.Engine{Store: h.store}
+			res, err := eng.RunBucket(h.ctx(), bucket, lifecycle.RunOptions{})
+			if err != nil {
+				t.Fatalf("RunBucket: %v", err)
+			}
+			if res.ExpiredObjects != 1 || res.BytesReclaimed != 0 || res.SkippedLockedVersions != 0 {
+				t.Fatalf("result = %+v, want ExpiredObjects=1 BytesReclaimed=0 SkippedLockedVersions=0", res)
+			}
+			// Latest read returns DeleteMarkerError, while locked v1 remains intact.
+			var dmErr *storage.DeleteMarkerError
+			if _, err := h.store.HeadObject(h.ctx(), storage.HeadObjectInput{Bucket: bucket, Key: "cur.txt"}); !errors.As(err, &dmErr) {
+				t.Fatalf("HeadObject latest err = %v, want DeleteMarkerError", err)
+			}
+			if _, err := h.store.HeadObject(h.ctx(), storage.HeadObjectInput{Bucket: bucket, Key: "cur.txt", VersionID: v1.VersionID}); err != nil {
+				t.Fatalf("locked v1 should still be readable by VersionID: %v", err)
+			}
+		})
+	}
+}

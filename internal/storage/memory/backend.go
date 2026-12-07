@@ -86,22 +86,26 @@ type memPart struct {
 }
 
 type bucketRow struct {
-	ID               int64     `db:"id"`
-	Name             string    `db:"name"`
-	StorageType      string    `db:"storage_type"`
-	OwnerID          *int64    `db:"owner_id"`
-	AnonymousAccess  string    `db:"anonymous_access"`
-	CORSRules        *string   `db:"cors_rules"`
-	VersioningStatus string    `db:"versioning_status"`
-	TagsJSON         string    `db:"tags_json"`
-	LifecycleJSON    *string   `db:"lifecycle_json"`
-	MaxBytes         int64     `db:"max_bytes"`
-	MaxObjects       int64     `db:"max_objects"`
-	LogicalBytes     int64     `db:"logical_bytes"`
-	ObjectCount      int64     `db:"object_count"`
-	DirtyScan        bool      `db:"dirty_scan"`
-	CreatedAt        time.Time `db:"created_at"`
-	UpdatedAt        time.Time `db:"updated_at"`
+	ID                     int64     `db:"id"`
+	Name                   string    `db:"name"`
+	StorageType            string    `db:"storage_type"`
+	OwnerID                *int64    `db:"owner_id"`
+	AnonymousAccess        string    `db:"anonymous_access"`
+	CORSRules              *string   `db:"cors_rules"`
+	VersioningStatus       string    `db:"versioning_status"`
+	ObjectLockEnabled      bool      `db:"object_lock_enabled"`
+	ObjectLockDefaultMode  *string   `db:"object_lock_default_mode"`
+	ObjectLockDefaultDays  *int      `db:"object_lock_default_days"`
+	ObjectLockDefaultYears *int      `db:"object_lock_default_years"`
+	TagsJSON               string    `db:"tags_json"`
+	LifecycleJSON          *string   `db:"lifecycle_json"`
+	MaxBytes               int64     `db:"max_bytes"`
+	MaxObjects             int64     `db:"max_objects"`
+	LogicalBytes           int64     `db:"logical_bytes"`
+	ObjectCount            int64     `db:"object_count"`
+	DirtyScan              bool      `db:"dirty_scan"`
+	CreatedAt              time.Time `db:"created_at"`
+	UpdatedAt              time.Time `db:"updated_at"`
 }
 
 // New constructs a MemoryBackend. If gate is nil, buckets are kept solely in RAM;
@@ -163,7 +167,11 @@ func (b *Backend) CreateBucket(ctx context.Context, in storage.CreateBucketInput
 		return storage.Bucket{}, fmt.Errorf("%w: bucket limits must be non-negative", storage.ErrInvalidArgument)
 	}
 
-	now := time.Now().UTC()
+	now := nowUTC(ctx)
+	versioningStatus := storage.VersioningUnversioned
+	if in.ObjectLockEnabled {
+		versioningStatus = storage.VersioningEnabled
+	}
 	var bucketID int64
 
 	if b.gate != nil {
@@ -174,18 +182,20 @@ func (b *Backend) CreateBucket(ctx context.Context, in storage.CreateBucketInput
 		}
 		id, err := sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) (int64, error) {
 			return db.Table("buckets").InsertGetID(txCtx, db.Values{
-				"name":             in.Name,
-				"storage_type":     string(storage.StorageMemory),
-				"owner_id":         in.OwnerID,
-				"anonymous_access": string(access),
-				"cors_rules":       corsPtr,
-				"max_bytes":        in.MaxBytes,
-				"max_objects":      in.MaxObjects,
-				"logical_bytes":    int64(0),
-				"object_count":     int64(0),
-				"dirty_scan":       false,
-				"created_at":       now,
-				"updated_at":       now,
+				"name":                in.Name,
+				"storage_type":        string(storage.StorageMemory),
+				"owner_id":            in.OwnerID,
+				"anonymous_access":    string(access),
+				"cors_rules":          corsPtr,
+				"versioning_status":   versioningStatus,
+				"object_lock_enabled": in.ObjectLockEnabled,
+				"max_bytes":           in.MaxBytes,
+				"max_objects":         in.MaxObjects,
+				"logical_bytes":       int64(0),
+				"object_count":        int64(0),
+				"dirty_scan":          false,
+				"created_at":          now,
+				"updated_at":          now,
 			})
 		})
 		if err != nil {
@@ -214,17 +224,18 @@ func (b *Backend) CreateBucket(ctx context.Context, in storage.CreateBucketInput
 	}
 
 	bkt := storage.Bucket{
-		ID:               bucketID,
-		Name:             in.Name,
-		StorageType:      storage.StorageMemory,
-		OwnerID:          cloneInt64Ptr(in.OwnerID),
-		AnonymousAccess:  access,
-		CORSRules:        in.CORSRules,
-		VersioningStatus: storage.VersioningUnversioned,
-		MaxBytes:         in.MaxBytes,
-		MaxObjects:       in.MaxObjects,
-		CreatedAt:        now,
-		UpdatedAt:        now,
+		ID:                bucketID,
+		Name:              in.Name,
+		StorageType:       storage.StorageMemory,
+		OwnerID:           cloneInt64Ptr(in.OwnerID),
+		AnonymousAccess:   access,
+		CORSRules:         in.CORSRules,
+		VersioningStatus:  versioningStatus,
+		ObjectLockEnabled: in.ObjectLockEnabled,
+		MaxBytes:          in.MaxBytes,
+		MaxObjects:        in.MaxObjects,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 	b.buckets[in.Name] = &memBucket{
 		bucket:  bkt,
@@ -300,7 +311,8 @@ func (b *Backend) ListBuckets(ctx context.Context) ([]storage.Bucket, error) {
 	if b.gate != nil {
 		rows, err := db.Select[bucketRow](ctx, `
 			SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
-			       versioning_status, tags_json, lifecycle_json,
+			       versioning_status, object_lock_enabled, object_lock_default_mode,
+			       object_lock_default_days, object_lock_default_years, tags_json, lifecycle_json,
 			       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 			       created_at, updated_at
 			FROM buckets
@@ -498,6 +510,9 @@ func (b *Backend) SetBucketVersioning(ctx context.Context, bucket string, status
 		if !exists || mb.deleting {
 			return storage.ErrNoSuchBucket
 		}
+		if mb.bucket.ObjectLockEnabled && status == storage.VersioningSuspended {
+			return storage.NewS3Error(storage.ErrInvalidBucketState, "A bucket with Object Lock enabled cannot have versioning suspended")
+		}
 		mb.bucket.VersioningStatus = status
 		mb.bucket.UpdatedAt = now
 		return nil
@@ -505,6 +520,18 @@ func (b *Backend) SetBucketVersioning(ctx context.Context, bucket string, status
 
 	if b.gate != nil {
 		return b.gate.Write(ctx, func(txCtx context.Context) error {
+			locked, err := db.SelectOne[bool](txCtx, `
+				SELECT object_lock_enabled FROM buckets WHERE name = ? AND storage_type = ?
+			`, bucket, string(storage.StorageMemory))
+			if err != nil {
+				if db.IsNotFound(err) {
+					return storage.ErrNoSuchBucket
+				}
+				return err
+			}
+			if locked && status == storage.VersioningSuspended {
+				return storage.NewS3Error(storage.ErrInvalidBucketState, "A bucket with Object Lock enabled cannot have versioning suspended")
+			}
 			n, err := db.Table("buckets").
 				WhereEq("name", bucket).
 				WhereEq("storage_type", string(storage.StorageMemory)).
@@ -525,31 +552,55 @@ func (b *Backend) SetBucketVersioning(ctx context.Context, bucket string, status
 	return updateMem()
 }
 
+type preparedMemPutInput struct {
+	validator   *storage.ChecksumValidator
+	contentType string
+	userMeta    map[string]string
+	tags        map[string]string
+}
+
+func prepareMemPutInput(in storage.PutObjectInput) (preparedMemPutInput, error) {
+	if err := validateKey(in.Key); err != nil {
+		return preparedMemPutInput{}, err
+	}
+	if in.ContentLength > 0 && in.Body == nil {
+		return preparedMemPutInput{}, fmt.Errorf("%w: nil body with positive content length", storage.ErrInvalidArgument)
+	}
+	validator, err := storage.NewChecksumValidator(in.Checksum)
+	if err != nil {
+		return preparedMemPutInput{}, err
+	}
+	userMeta, err := storage.NormalizeAndValidateUserMetadata(in.UserMetadata)
+	if err != nil {
+		return preparedMemPutInput{}, err
+	}
+	if err := storage.ValidateObjectTags(in.Tags); err != nil {
+		return preparedMemPutInput{}, err
+	}
+	if err := storage.ValidateWriteObjectLockSyntax(in.Retention, in.LegalHold); err != nil {
+		return preparedMemPutInput{}, err
+	}
+	return preparedMemPutInput{
+		validator:   validator,
+		contentType: storage.NormalizeContentType(in.ContentType),
+		userMeta:    userMeta,
+		tags:        cloneMap(in.Tags),
+	}, nil
+}
+
 // PutObject streams and commits an immutable object into RAM under QuotaManager reservations.
 func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (storage.Object, error) {
 	if err := ctx.Err(); err != nil {
 		return storage.Object{}, err
 	}
-	if err := validateKey(in.Key); err != nil {
-		return storage.Object{}, err
-	}
-	if in.ContentLength > 0 && in.Body == nil {
-		return storage.Object{}, fmt.Errorf("%w: nil body with positive content length", storage.ErrInvalidArgument)
-	}
-	validator, err := storage.NewChecksumValidator(in.Checksum)
+	prep, err := prepareMemPutInput(in)
 	if err != nil {
 		return storage.Object{}, err
 	}
-
-	contentType := storage.NormalizeContentType(in.ContentType)
-	userMeta, err := storage.NormalizeAndValidateUserMetadata(in.UserMetadata)
-	if err != nil {
-		return storage.Object{}, err
-	}
-	if err := storage.ValidateObjectTags(in.Tags); err != nil {
-		return storage.Object{}, err
-	}
-	tags := cloneMap(in.Tags)
+	validator := prep.validator
+	contentType := prep.contentType
+	userMeta := prep.userMeta
+	tags := prep.tags
 
 	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
 		return storage.Object{}, err
@@ -560,6 +611,10 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	if !exists || mb.deleting {
 		b.mu.Unlock()
 		return storage.Object{}, storage.ErrNoSuchBucket
+	}
+	if lockErr := storage.ValidateWriteObjectLock(mb.bucket.ObjectLockEnabled, in.Retention, in.LegalHold, nowUTC(ctx)); lockErr != nil {
+		b.mu.Unlock()
+		return storage.Object{}, lockErr
 	}
 	bucketID := mb.bucket.ID
 	existingMeta := liveLatestMemMetaLocked(mb, in.Key)
@@ -633,14 +688,18 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 			return storage.ErrQuotaExceeded
 		}
 
-		blob := b.acquireBlobLocked(shaHex, data, newSize)
 		now := nowUTC(ctx)
+		if err := storage.ValidateWriteObjectLock(bkt.bucket.ObjectLockEnabled, in.Retention, in.LegalHold, now); err != nil {
+			return err
+		}
+		blob := b.acquireBlobLocked(shaHex, data, newSize)
 		b.nextObjID++
 		shaCopy := shaHex
 		createdAt := now
 		if plan.preserveCreatedAt && plan.replacedObj != nil {
 			createdAt = plan.replacedObj.obj.CreatedAt
 		}
+		resolvedRetention := storage.ResolveWriteRetention(bkt.bucket.ObjectLockDefault, in.Retention, now)
 		obj := storage.Object{
 			ID:                 b.nextObjID,
 			BucketID:           bkt.bucket.ID,
@@ -659,6 +718,8 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 			UserMetadata:       cloneMap(userMeta),
 			TagCount:           len(tags),
 			Checksum:           checksumVals,
+			Retention:          resolvedRetention,
+			LegalHold:          in.LegalHold,
 			CreatedAt:          createdAt,
 			UpdatedAt:          now,
 		}
@@ -880,7 +941,7 @@ func (b *Backend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput
 
 	now := nowUTC(ctx)
 	if in.VersionID != "" {
-		return b.deleteMemObjectByVersionLocked(mb, in.Key, in.VersionID), nil
+		return b.deleteMemObjectByVersionLocked(mb, in.Key, in.VersionID, in.BypassGovernanceRetention, now)
 	}
 	if in.IfCurrentMatch != nil {
 		versions := mb.objects[in.Key]
@@ -1123,6 +1184,8 @@ func (a *memVersionListAcc) add(key string, v *memObject) bool {
 			Size:         v.obj.Size,
 			ETag:         v.obj.ETag,
 			LastModified: v.obj.UpdatedAt,
+			Retention:    storage.CloneObjectRetention(v.obj.Retention),
+			LegalHold:    v.obj.LegalHold,
 		}
 		a.out.Versions = append(a.out.Versions, ver)
 		a.out.Entries = append(a.out.Entries, storage.ListVersionEntry{
@@ -1227,6 +1290,9 @@ func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (s
 	if err := validateKey(in.DestKey); err != nil {
 		return storage.Object{}, err
 	}
+	if err := storage.ValidateWriteObjectLockSyntax(in.Retention, in.LegalHold); err != nil {
+		return storage.Object{}, err
+	}
 
 	var contentType string
 	var userMeta map[string]string
@@ -1285,12 +1351,16 @@ func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (s
 			return storage.ErrQuotaExceeded
 		}
 
+		now := nowUTC(ctx)
+		if err := storage.ValidateWriteObjectLock(dstBucket.bucket.ObjectLockEnabled, in.Retention, in.LegalHold, now); err != nil {
+			return err
+		}
+
 		newSegs := slices.Clone(srcObj.segments)
 		for _, seg := range newSegs {
 			seg.blob.refCount++
 		}
 
-		now := nowUTC(ctx)
 		b.nextObjID++
 		ct := srcObj.obj.ContentType
 		cc := srcObj.obj.CacheControl
@@ -1318,6 +1388,7 @@ func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (s
 			return err
 		}
 
+		resolvedRetention := storage.ResolveWriteRetention(dstBucket.bucket.ObjectLockDefault, in.Retention, now)
 		newObj := storage.Object{
 			ID:                 b.nextObjID,
 			BucketID:           dstBucket.bucket.ID,
@@ -1337,6 +1408,8 @@ func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (s
 			TagCount:           len(newTags),
 			Checksum:           dstChecksum,
 			PartsCount:         len(dstParts),
+			Retention:          resolvedRetention,
+			LegalHold:          in.LegalHold,
 			CreatedAt:          now,
 			UpdatedAt:          now,
 		}
@@ -1468,6 +1541,9 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 	if err := storage.ValidateObjectTags(in.Tags); err != nil {
 		return storage.MultipartUpload{}, err
 	}
+	if err := storage.ValidateWriteObjectLockSyntax(in.Retention, in.LegalHold); err != nil {
+		return storage.MultipartUpload{}, err
+	}
 
 	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
 		return storage.MultipartUpload{}, err
@@ -1487,6 +1563,9 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 	}
 
 	now := nowUTC(ctx)
+	if err := storage.ValidateWriteObjectLock(mb.bucket.ObjectLockEnabled, in.Retention, in.LegalHold, now); err != nil {
+		return storage.MultipartUpload{}, err
+	}
 	b.nextUploadID++
 	up := &memUpload{
 		upload: storage.MultipartUpload{
@@ -1505,6 +1584,8 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 			Tags:               cloneMap(in.Tags),
 			ChecksumAlgorithm:  checksumAlg,
 			ChecksumType:       checksumType,
+			Retention:          storage.CloneObjectRetention(in.Retention),
+			LegalHold:          in.LegalHold,
 			ExpiresAt:          now.Add(b.multipartTTL),
 			CreatedAt:          now,
 			UpdatedAt:          now,
@@ -1812,6 +1893,9 @@ func (b *Backend) CompleteMultipartUpload(ctx context.Context, in storage.Comple
 		if upErr != nil {
 			return upErr
 		}
+		if (up.upload.Retention != nil || up.upload.LegalHold != "") && !mb.bucket.ObjectLockEnabled {
+			return storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+		}
 
 		chosen, newSize, totalSegs, etag, finalChecksum, err := validateMemCompletePartsLocked(up, in)
 		if err != nil {
@@ -1856,6 +1940,7 @@ func (b *Backend) CompleteMultipartUpload(ctx context.Context, in storage.Comple
 		objParts := buildMemObjectParts(chosen, up.upload.ChecksumAlgorithm)
 
 		upTags := cloneMap(up.upload.Tags)
+		resolvedRetention := storage.ResolveWriteRetention(mb.bucket.ObjectLockDefault, up.upload.Retention, now)
 		obj := storage.Object{
 			ID:                 b.nextObjID,
 			BucketID:           mb.bucket.ID,
@@ -1875,6 +1960,8 @@ func (b *Backend) CompleteMultipartUpload(ctx context.Context, in storage.Comple
 			TagCount:           len(upTags),
 			Checksum:           finalChecksum,
 			PartsCount:         len(objParts),
+			Retention:          resolvedRetention,
+			LegalHold:          up.upload.LegalHold,
 			CreatedAt:          createdAt,
 			UpdatedAt:          now,
 		}
@@ -2602,6 +2689,15 @@ func (b *Backend) ListLifecycleObjectPage(ctx context.Context, in storage.ListLi
 		srcVersions := mb.objects[k]
 		versions := make([]storage.LifecycleObjectVersion, 0, len(srcVersions))
 		for _, mo := range srcVersions {
+			var (
+				retMode     string
+				retainUntil *time.Time
+			)
+			if mo.obj.Retention != nil {
+				retMode = mo.obj.Retention.Mode
+				t := mo.obj.Retention.RetainUntilDate.UTC()
+				retainUntil = &t
+			}
 			versions = append(versions, storage.LifecycleObjectVersion{
 				Key:             mo.obj.Key,
 				VersionID:       mo.obj.VersionID,
@@ -2613,6 +2709,9 @@ func (b *Backend) ListLifecycleObjectPage(ctx context.Context, in storage.ListLi
 				UpdatedAt:       mo.obj.UpdatedAt,
 				NoncurrentSince: cloneTimePtr(mo.obj.NoncurrentSince),
 				Tags:            cloneMap(mo.tags),
+				RetentionMode:   retMode,
+				RetainUntilDate: retainUntil,
+				LegalHoldStatus: mo.obj.LegalHold,
 			})
 		}
 		groups = append(groups, storage.LifecycleKeyGroup{
@@ -2629,6 +2728,229 @@ func (b *Backend) ListLifecycleObjectPage(ctx context.Context, in storage.ListLi
 		out.NextAfterKey = keys[len(keys)-1]
 	}
 	return out, nil
+}
+
+// GetObjectLockConfiguration returns the Object Lock configuration for a `memory` bucket,
+// or ErrObjectLockConfigurationNotFound if Object Lock is not enabled.
+func (b *Backend) GetObjectLockConfiguration(ctx context.Context, bucket string) (storage.ObjectLockConfig, error) {
+	bkt, err := b.GetBucket(ctx, bucket)
+	if err != nil {
+		return storage.ObjectLockConfig{}, err
+	}
+	if !bkt.ObjectLockEnabled {
+		return storage.ObjectLockConfig{}, storage.ErrObjectLockConfigurationNotFound
+	}
+	return storage.ObjectLockConfig{
+		Enabled:          true,
+		DefaultRetention: storage.CloneObjectLockDefault(bkt.ObjectLockDefault),
+	}, nil
+}
+
+// PutObjectLockConfiguration enables Object Lock (requiring VersioningEnabled) and
+// persists optional DefaultRetention on a `memory` bucket (and SQLite when attached).
+func (b *Backend) PutObjectLockConfiguration(ctx context.Context, bucket string, cfg storage.ObjectLockConfig) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := storage.ValidateObjectLockConfig(cfg); err != nil {
+		return err
+	}
+	if _, err := b.ensureBucket(ctx, bucket); err != nil {
+		return err
+	}
+
+	now := nowUTC(ctx)
+	updateMem := func() error {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+
+		mb, exists := b.buckets[bucket]
+		if !exists || mb.deleting {
+			return storage.ErrNoSuchBucket
+		}
+		if mb.bucket.VersioningStatus != storage.VersioningEnabled {
+			return storage.NewS3Error(storage.ErrInvalidBucketState, "Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration")
+		}
+		mb.bucket.ObjectLockEnabled = true
+		mb.bucket.ObjectLockDefault = storage.CloneObjectLockDefault(cfg.DefaultRetention)
+		mb.bucket.UpdatedAt = now
+		return nil
+	}
+
+	if b.gate != nil {
+		mode, days, years := storage.DefaultRetentionColumns(cfg.DefaultRetention)
+		return b.gate.Write(ctx, func(txCtx context.Context) error {
+			verStatus, err := db.SelectOne[string](txCtx, `
+				SELECT versioning_status FROM buckets WHERE name = ? AND storage_type = ?
+			`, bucket, string(storage.StorageMemory))
+			if err != nil {
+				if db.IsNotFound(err) {
+					return storage.ErrNoSuchBucket
+				}
+				return err
+			}
+			if verStatus != storage.VersioningEnabled {
+				return storage.NewS3Error(storage.ErrInvalidBucketState, "Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration")
+			}
+			n, err := db.Table("buckets").
+				WhereEq("name", bucket).
+				WhereEq("storage_type", string(storage.StorageMemory)).
+				Update(txCtx, db.Values{
+					"object_lock_enabled":       true,
+					"object_lock_default_mode":  mode,
+					"object_lock_default_days":  days,
+					"object_lock_default_years": years,
+					"updated_at":                now,
+				})
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return storage.ErrNoSuchBucket
+			}
+			return updateMem()
+		})
+	}
+
+	return updateMem()
+}
+
+// GetObjectRetention returns the retention configuration of an object version in a `memory` bucket.
+func (b *Backend) GetObjectRetention(ctx context.Context, in storage.GetObjectRetentionInput) (storage.ObjectRetention, error) {
+	if err := ctx.Err(); err != nil {
+		return storage.ObjectRetention{}, err
+	}
+	if err := validateKey(in.Key); err != nil {
+		return storage.ObjectRetention{}, err
+	}
+	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
+		return storage.ObjectRetention{}, err
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[in.Bucket]
+	if !exists || mb.deleting {
+		return storage.ObjectRetention{}, storage.ErrNoSuchBucket
+	}
+	if !mb.bucket.ObjectLockEnabled {
+		return storage.ObjectRetention{}, storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+	}
+	mo, err := lookupObjectForTaggingLocked(mb, in.Key, in.VersionID)
+	if err != nil {
+		return storage.ObjectRetention{}, err
+	}
+	if mo.obj.Retention == nil {
+		return storage.ObjectRetention{}, storage.ErrNoSuchObjectLockConfiguration
+	}
+	return *storage.CloneObjectRetention(mo.obj.Retention), nil
+}
+
+// PutObjectRetention atomically validates WORM transitions and updates retention on an object version
+// in a `memory` bucket without modifying LastModified.
+func (b *Backend) PutObjectRetention(ctx context.Context, in storage.PutObjectRetentionInput) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := validateKey(in.Key); err != nil {
+		return err
+	}
+	if in.Retention != nil {
+		if err := storage.ValidateWriteObjectLockSyntax(in.Retention, ""); err != nil {
+			return err
+		}
+	}
+	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
+		return err
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[in.Bucket]
+	if !exists || mb.deleting {
+		return storage.ErrNoSuchBucket
+	}
+	if !mb.bucket.ObjectLockEnabled {
+		return storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+	}
+	mo, err := lookupObjectForTaggingLocked(mb, in.Key, in.VersionID)
+	if err != nil {
+		return err
+	}
+	nextRet, err := storage.ValidateRetentionTransition(mo.obj.Retention, in.Retention, in.BypassGovernanceRetention, nowUTC(ctx))
+	if err != nil {
+		return err
+	}
+	mo.obj.Retention = nextRet
+	return nil
+}
+
+// GetObjectLegalHold returns the legal hold status of an object version in a `memory` bucket.
+func (b *Backend) GetObjectLegalHold(ctx context.Context, in storage.GetObjectLegalHoldInput) (storage.ObjectLegalHold, error) {
+	if err := ctx.Err(); err != nil {
+		return storage.ObjectLegalHold{}, err
+	}
+	if err := validateKey(in.Key); err != nil {
+		return storage.ObjectLegalHold{}, err
+	}
+	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
+		return storage.ObjectLegalHold{}, err
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[in.Bucket]
+	if !exists || mb.deleting {
+		return storage.ObjectLegalHold{}, storage.ErrNoSuchBucket
+	}
+	if !mb.bucket.ObjectLockEnabled {
+		return storage.ObjectLegalHold{}, storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+	}
+	mo, err := lookupObjectForTaggingLocked(mb, in.Key, in.VersionID)
+	if err != nil {
+		return storage.ObjectLegalHold{}, err
+	}
+	if mo.obj.LegalHold == "" {
+		return storage.ObjectLegalHold{}, storage.ErrNoSuchObjectLockConfiguration
+	}
+	return storage.ObjectLegalHold{Status: mo.obj.LegalHold}, nil
+}
+
+// PutObjectLegalHold sets the legal hold status ("ON" or "OFF") on an object version
+// in a `memory` bucket without modifying LastModified.
+func (b *Backend) PutObjectLegalHold(ctx context.Context, in storage.PutObjectLegalHoldInput) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := validateKey(in.Key); err != nil {
+		return err
+	}
+	if err := storage.ValidateLegalHoldStatus(in.Status); err != nil {
+		return err
+	}
+	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
+		return err
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	mb, exists := b.buckets[in.Bucket]
+	if !exists || mb.deleting {
+		return storage.ErrNoSuchBucket
+	}
+	if !mb.bucket.ObjectLockEnabled {
+		return storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+	}
+	mo, err := lookupObjectForTaggingLocked(mb, in.Key, in.VersionID)
+	if err != nil {
+		return err
+	}
+	mo.obj.LegalHold = in.Status
+	return nil
 }
 
 func (b *Backend) ensureBucket(ctx context.Context, name string) (*memBucket, error) {
@@ -2684,7 +3006,8 @@ func (b *Backend) selectBucketRow(ctx context.Context, name string) (bucketRow, 
 	row, err := db.SelectOne[bucketRow](
 		ctx,
 		`SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
-		        versioning_status, tags_json, lifecycle_json,
+		        versioning_status, object_lock_enabled, object_lock_default_mode,
+		        object_lock_default_days, object_lock_default_years, tags_json, lifecycle_json,
 		        max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		        created_at, updated_at
 		 FROM buckets WHERE name = ?`,
@@ -2990,13 +3313,16 @@ func (b *Backend) insertMemSuspendedDeleteMarkerLocked(mb *memBucket, key string
 	}
 }
 
-func (b *Backend) deleteMemObjectByVersionLocked(mb *memBucket, key, versionID string) storage.DeleteObjectOutput {
+func (b *Backend) deleteMemObjectByVersionLocked(mb *memBucket, key, versionID string, bypassGovernance bool, now time.Time) (storage.DeleteObjectOutput, error) {
 	versions := mb.objects[key]
 	idx := findMemVersionIdxLocked(versions, versionID)
 	if idx < 0 {
-		return storage.DeleteObjectOutput{}
+		return storage.DeleteObjectOutput{}, nil
 	}
 	target := versions[idx]
+	if err := storage.CheckObjectDeletable(target.obj, bypassGovernance, now); err != nil {
+		return storage.DeleteObjectOutput{}, err
+	}
 	b.releaseSegmentsLocked(target.segments)
 	mb.bucket.LogicalBytes = max(mb.bucket.LogicalBytes-target.obj.Size, 0)
 	mb.bucket.ObjectCount = max(mb.bucket.ObjectCount-1, 0)
@@ -3014,7 +3340,7 @@ func (b *Backend) deleteMemObjectByVersionLocked(mb *memBucket, key, versionID s
 		VersionID:    target.obj.VersionID,
 		DeleteMarker: target.obj.IsDeleteMarker,
 		Deleted:      true,
-	}
+	}, nil
 }
 
 func validateKey(key string) error {
@@ -3038,21 +3364,23 @@ func bucketFromRow(row bucketRow) storage.Bucket {
 		versioning = storage.VersioningUnversioned
 	}
 	return storage.Bucket{
-		ID:               row.ID,
-		Name:             row.Name,
-		StorageType:      storage.StorageType(row.StorageType),
-		OwnerID:          cloneInt64Ptr(row.OwnerID),
-		AnonymousAccess:  storage.AnonymousAccess(row.AnonymousAccess),
-		CORSRules:        cors,
-		VersioningStatus: versioning,
-		LifecycleJSON:    lifecycle,
-		MaxBytes:         row.MaxBytes,
-		MaxObjects:       row.MaxObjects,
-		LogicalBytes:     0,
-		ObjectCount:      0,
-		DirtyScan:        row.DirtyScan,
-		CreatedAt:        row.CreatedAt,
-		UpdatedAt:        row.UpdatedAt,
+		ID:                row.ID,
+		Name:              row.Name,
+		StorageType:       storage.StorageType(row.StorageType),
+		OwnerID:           cloneInt64Ptr(row.OwnerID),
+		AnonymousAccess:   storage.AnonymousAccess(row.AnonymousAccess),
+		CORSRules:         cors,
+		VersioningStatus:  versioning,
+		ObjectLockEnabled: row.ObjectLockEnabled,
+		ObjectLockDefault: storage.ObjectLockDefaultFromColumns(row.ObjectLockDefaultMode, row.ObjectLockDefaultDays, row.ObjectLockDefaultYears),
+		LifecycleJSON:     lifecycle,
+		MaxBytes:          row.MaxBytes,
+		MaxObjects:        row.MaxObjects,
+		LogicalBytes:      0,
+		ObjectCount:       0,
+		DirtyScan:         row.DirtyScan,
+		CreatedAt:         row.CreatedAt,
+		UpdatedAt:         row.UpdatedAt,
 	}
 }
 
@@ -3267,6 +3595,7 @@ func generateUploadID() (string, error) {
 
 func cloneBucket(bkt storage.Bucket) storage.Bucket {
 	bkt.OwnerID = cloneInt64Ptr(bkt.OwnerID)
+	bkt.ObjectLockDefault = storage.CloneObjectLockDefault(bkt.ObjectLockDefault)
 	return bkt
 }
 
@@ -3277,6 +3606,7 @@ func cloneObject(obj storage.Object) storage.Object {
 	obj.CorruptedAt = cloneTimePtr(obj.CorruptedAt)
 	obj.LastVerifiedAt = cloneTimePtr(obj.LastVerifiedAt)
 	obj.UserMetadata = cloneMap(obj.UserMetadata)
+	obj.Retention = storage.CloneObjectRetention(obj.Retention)
 	if obj.PartRange != nil {
 		pr := *obj.PartRange
 		obj.PartRange = &pr
@@ -3287,6 +3617,7 @@ func cloneObject(obj storage.Object) storage.Object {
 func cloneMultipartUpload(up storage.MultipartUpload) storage.MultipartUpload {
 	up.UserMetadata = cloneMap(up.UserMetadata)
 	up.Tags = cloneMap(up.Tags)
+	up.Retention = storage.CloneObjectRetention(up.Retention)
 	return up
 }
 

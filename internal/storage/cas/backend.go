@@ -160,19 +160,25 @@ func (b *Backend) CreateBucket(ctx context.Context, in storage.CreateBucketInput
 			cors := in.CORSRules
 			corsRules = &cors
 		}
+		versioningStatus := storage.VersioningUnversioned
+		if in.ObjectLockEnabled {
+			versioningStatus = storage.VersioningEnabled
+		}
 		id, err := db.Table("buckets").InsertGetID(txCtx, db.Values{
-			"name":             in.Name,
-			"storage_type":     string(storage.StorageCAS),
-			"owner_id":         in.OwnerID,
-			"anonymous_access": string(access),
-			"cors_rules":       corsRules,
-			"max_bytes":        in.MaxBytes,
-			"max_objects":      in.MaxObjects,
-			"logical_bytes":    int64(0),
-			"object_count":     int64(0),
-			"dirty_scan":       false,
-			"created_at":       now,
-			"updated_at":       now,
+			"name":                in.Name,
+			"storage_type":        string(storage.StorageCAS),
+			"owner_id":            in.OwnerID,
+			"anonymous_access":    string(access),
+			"cors_rules":          corsRules,
+			"versioning_status":   versioningStatus,
+			"object_lock_enabled": in.ObjectLockEnabled,
+			"max_bytes":           in.MaxBytes,
+			"max_objects":         in.MaxObjects,
+			"logical_bytes":       int64(0),
+			"object_count":        int64(0),
+			"dirty_scan":          false,
+			"created_at":          now,
+			"updated_at":          now,
 		})
 		if err != nil {
 			if db.IsUniqueViolation(err) {
@@ -193,7 +199,7 @@ func (b *Backend) GetBucket(ctx context.Context, name string) (storage.Bucket, e
 // ListBuckets returns all `cas` buckets ordered by name ASC.
 func (b *Backend) ListBuckets(ctx context.Context) ([]storage.Bucket, error) {
 	rows, err := db.Select[bucketRow](ctx, `
-		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules, versioning_status, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan, created_at, updated_at
+		SELECT `+bucketSelectColumns+`
 		FROM buckets
 		WHERE storage_type = ?
 		ORDER BY name COLLATE BINARY ASC
@@ -285,6 +291,9 @@ func (b *Backend) SetBucketVersioning(ctx context.Context, bucket string, status
 		if err != nil {
 			return err
 		}
+		if bkt.ObjectLockEnabled && status == storage.VersioningSuspended {
+			return storage.NewS3Error(storage.ErrInvalidBucketState, "A bucket with Object Lock enabled cannot have versioning suspended")
+		}
 		_, err = db.Exec(txCtx, "UPDATE buckets SET versioning_status = ?, updated_at = ? WHERE id = ?", status, date.Now(txCtx).UTC(), bkt.ID)
 		return err
 	})
@@ -333,6 +342,9 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	if err != nil {
 		return storage.Object{}, err
 	}
+	if err := storage.ValidateWriteObjectLock(bucket.ObjectLockEnabled, in.Retention, in.LegalHold, date.Now(ctx).UTC()); err != nil {
+		return storage.Object{}, err
+	}
 
 	existingObj, err := selectLatestObjectOptional(ctx, bucket.ID, in.Key)
 	if err != nil {
@@ -367,7 +379,10 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 		staged.checksum.Type = storage.ChecksumTypeFullObject
 	}
 
-	obj, oldBlobs, err := b.commitPutObjectUnderDigestLock(ctx, res, &staged, bucket.ID, in.Key, contentType, metaJSON, tagsJSON, hdrs, in.Preconditions)
+	obj, oldBlobs, err := b.commitPutObjectUnderDigestLock(ctx, res, &staged, bucket.ID, in.Key, contentType, metaJSON, tagsJSON, hdrs, in.Preconditions, objectWriteLock{
+		retention: in.Retention,
+		legalHold: in.LegalHold,
+	})
 	if err != nil {
 		return storage.Object{}, err
 	}
@@ -388,6 +403,11 @@ type objectHTTPHeaders struct {
 	expires            string
 }
 
+type objectWriteLock struct {
+	retention *storage.ObjectRetention
+	legalHold string
+}
+
 func (b *Backend) commitPutObjectUnderDigestLock(
 	ctx context.Context,
 	res *quota.Reservation,
@@ -399,6 +419,7 @@ func (b *Backend) commitPutObjectUnderDigestLock(
 	tagsJSON string,
 	hdrs objectHTTPHeaders,
 	cond storage.Preconditions,
+	lock objectWriteLock,
 ) (storage.Object, []blobRef, error) {
 	unlock := b.digestLock.Lock(staged.sha256Hex)
 	defer unlock()
@@ -422,6 +443,9 @@ func (b *Backend) commitPutObjectUnderDigestLock(
 		}
 
 		now := date.Now(txCtx).UTC()
+		if err := storage.ValidateWriteObjectLock(bucket.ObjectLockEnabled, lock.retention, lock.legalHold, now); err != nil {
+			return err
+		}
 		blobID, err := upsertBlobRow(txCtx, staged.sha256Hex, staged.size, staged.storageKey, now)
 		if err != nil {
 			return err
@@ -439,22 +463,17 @@ func (b *Backend) commitPutObjectUnderDigestLock(
 		if err != nil {
 			return err
 		}
-		if bucket.MaxBytes > 0 && bucket.LogicalBytes+otherInFlightBucketBytes-plan.oldSize+staged.size > bucket.MaxBytes {
-			return storage.ErrQuotaExceeded
-		}
-		if plan.deltaObjects > 0 && bucket.MaxObjects > 0 && bucket.ObjectCount+plan.deltaObjects > bucket.MaxObjects {
-			return storage.ErrQuotaExceeded
+		if err := checkBucketWriteQuota(bucket, otherInFlightBucketBytes, plan.oldSize, staged.size, plan.deltaObjects); err != nil {
+			return err
 		}
 
-		if plan.replacedObj != nil && !plan.replacedObj.IsDeleteMarker {
-			refs, err := selectObjectBlobRefs(txCtx, plan.replacedObj.ID)
-			if err != nil {
-				return err
-			}
-			oldBlobs = filterBlobRefsExcludingSHA(refs, staged.sha256Hex)
+		oldBlobs, err = collectReplacedObjectBlobsTx(txCtx, plan.replacedObj, staged.sha256Hex)
+		if err != nil {
+			return err
 		}
 
 		shaCopy := staged.sha256Hex
+		resolvedRetention := storage.ResolveWriteRetention(bucket.ObjectLockDefault, lock.retention, now)
 		objID, err := writeVersionedObjectRowTx(txCtx, bucket.ID, key, plan, versionedRowPayload{
 			size:        staged.size,
 			etag:        staged.md5Hex,
@@ -464,6 +483,8 @@ func (b *Backend) commitPutObjectUnderDigestLock(
 			tagsJSON:    tagsJSON,
 			hdrs:        hdrs,
 			checksum:    staged.checksum,
+			retention:   resolvedRetention,
+			legalHold:   lock.legalHold,
 		}, now)
 		if err != nil {
 			return err
@@ -499,6 +520,27 @@ func (b *Backend) commitPutObjectUnderDigestLock(
 	}
 
 	return committed, oldBlobs, nil
+}
+
+func checkBucketWriteQuota(bucket storage.Bucket, otherInFlightBucketBytes, oldSize, newSize, deltaObjects int64) error {
+	if bucket.MaxBytes > 0 && bucket.LogicalBytes+otherInFlightBucketBytes-oldSize+newSize > bucket.MaxBytes {
+		return storage.ErrQuotaExceeded
+	}
+	if deltaObjects > 0 && bucket.MaxObjects > 0 && bucket.ObjectCount+deltaObjects > bucket.MaxObjects {
+		return storage.ErrQuotaExceeded
+	}
+	return nil
+}
+
+func collectReplacedObjectBlobsTx(txCtx context.Context, replacedObj *storage.Object, keepSHA string) ([]blobRef, error) {
+	if replacedObj == nil || replacedObj.IsDeleteMarker {
+		return nil, nil
+	}
+	refs, err := selectObjectBlobRefs(txCtx, replacedObj.ID)
+	if err != nil {
+		return nil, err
+	}
+	return filterBlobRefsExcludingSHA(refs, keepSHA), nil
 }
 
 // GetObject loads object and segment metadata via read-only SQLite queries, enforces corruption
@@ -776,7 +818,7 @@ func (b *Backend) DeleteObject(ctx context.Context, in storage.DeleteObjectInput
 
 		now := date.Now(txCtx).UTC()
 		if in.VersionID != "" {
-			out, refs, err := deleteObjectByVersionTx(txCtx, bucket.ID, in.Key, in.VersionID, now)
+			out, refs, err := deleteObjectByVersionTx(txCtx, bucket.ID, in.Key, in.VersionID, in.BypassGovernanceRetention, now)
 			return deleteResult{out: out, oldBlobs: refs}, err
 		}
 		if in.IfCurrentMatch != nil {
@@ -1074,6 +1116,8 @@ func (a *casVersionListAcc) add(row objectRow) bool {
 			Size:         row.Size,
 			ETag:         row.ETag,
 			LastModified: row.UpdatedAt,
+			Retention:    storage.ObjectRetentionFromColumns(row.RetentionMode, row.RetainUntilDate),
+			LegalHold:    derefString(row.LegalHoldStatus),
 		}
 		a.out.Versions = append(a.out.Versions, ver)
 		a.out.Entries = append(a.out.Entries, storage.ListVersionEntry{
@@ -1144,8 +1188,14 @@ func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (s
 		}
 	}
 
+	if err := storage.ValidateWriteObjectLockSyntax(in.Retention, in.LegalHold); err != nil {
+		return storage.Object{}, err
+	}
 	dstBucketInit, err := selectCASBucketByName(ctx, in.DestBucket)
 	if err != nil {
+		return storage.Object{}, err
+	}
+	if err := storage.ValidateWriteObjectLock(dstBucketInit.ObjectLockEnabled, in.Retention, in.LegalHold, date.Now(ctx).UTC()); err != nil {
 		return storage.Object{}, err
 	}
 
@@ -1359,11 +1409,8 @@ func copyObjectTx(
 	if err != nil {
 		return copyObjectResult{}, err
 	}
-	if dstBucket.MaxBytes > 0 && dstBucket.LogicalBytes+otherInFlightBucketBytes-plan.oldSize+srcObj.Size > dstBucket.MaxBytes {
-		return copyObjectResult{}, storage.ErrQuotaExceeded
-	}
-	if plan.deltaObjects > 0 && dstBucket.MaxObjects > 0 && dstBucket.ObjectCount+plan.deltaObjects > dstBucket.MaxObjects {
-		return copyObjectResult{}, storage.ErrQuotaExceeded
+	if err := checkBucketWriteQuota(dstBucket, otherInFlightBucketBytes, plan.oldSize, srcObj.Size, plan.deltaObjects); err != nil {
+		return copyObjectResult{}, err
 	}
 
 	contentType, metaJSON, hdrs, err := resolveCopyObjectMetadata(srcObj, in, replaceContentType, replaceMetaJSON)
@@ -1385,6 +1432,9 @@ func copyObjectTx(
 	}
 
 	now := date.Now(txCtx).UTC()
+	if err := storage.ValidateWriteObjectLock(dstBucket.ObjectLockEnabled, in.Retention, in.LegalHold, now); err != nil {
+		return copyObjectResult{}, err
+	}
 	var oldBlobs []blobRef
 	if plan.replacedObj != nil && !plan.replacedObj.IsDeleteMarker {
 		refs, err := selectObjectBlobRefs(txCtx, plan.replacedObj.ID)
@@ -1394,6 +1444,7 @@ func copyObjectTx(
 		oldBlobs = filterBlobRefsExcludingIDs(refs, keepBlobIDs)
 	}
 
+	resolvedRetention := storage.ResolveWriteRetention(dstBucket.ObjectLockDefault, in.Retention, now)
 	dstObjID, err := writeVersionedObjectRowTx(txCtx, dstBucket.ID, in.DestKey, plan, versionedRowPayload{
 		size:        srcObj.Size,
 		etag:        srcObj.ETag,
@@ -1403,6 +1454,8 @@ func copyObjectTx(
 		tagsJSON:    tagsJSON,
 		hdrs:        hdrs,
 		checksum:    dstChecksum,
+		retention:   resolvedRetention,
+		legalHold:   in.LegalHold,
 	}, now)
 	if err != nil {
 		return copyObjectResult{}, err
@@ -1610,6 +1663,10 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 		return storage.MultipartUpload{}, err
 	}
 
+	if err := storage.ValidateWriteObjectLockSyntax(in.Retention, in.LegalHold); err != nil {
+		return storage.MultipartUpload{}, err
+	}
+
 	return sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) (storage.MultipartUpload, error) {
 		bucket, err := selectCASBucketByName(txCtx, in.Bucket)
 		if err != nil {
@@ -1617,8 +1674,12 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 		}
 
 		now := date.Now(txCtx).UTC()
+		if err := storage.ValidateWriteObjectLock(bucket.ObjectLockEnabled, in.Retention, in.LegalHold, now); err != nil {
+			return storage.MultipartUpload{}, err
+		}
 		expiresAt := now.Add(b.multipartTTL)
 		uploadID := uuid.NewString()
+		retMode, retainUntil := storage.RetentionColumns(in.Retention)
 
 		id, err := db.Table("multipart_uploads").InsertGetID(txCtx, db.Values{
 			"upload_id":           uploadID,
@@ -1634,6 +1695,9 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 			"expires_at_http":     optionalStringPtr(in.Expires),
 			"checksum_algorithm":  optionalStringPtr(string(checksumAlg)),
 			"checksum_type":       optionalStringPtr(string(checksumType)),
+			"retention_mode":      retMode,
+			"retain_until_date":   retainUntil,
+			"legal_hold_status":   optionalStringPtr(in.LegalHold),
 			"staged_bytes":        int64(0),
 			"expires_at":          expiresAt,
 			"created_at":          now,
@@ -2465,6 +2529,9 @@ func completeMultipartTx(
 	if err != nil {
 		return completeMultipartResult{}, err
 	}
+	if (upload.Retention != nil || upload.LegalHold != "") && !bucket.ObjectLockEnabled {
+		return completeMultipartResult{}, storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+	}
 
 	uploadedParts, err := selectAllMultipartParts(txCtx, upload.ID)
 	if err != nil {
@@ -2553,6 +2620,7 @@ func completeMultipartTx(
 	}
 	now := date.Now(txCtx).UTC()
 	var nilSHA *string
+	resolvedRetention := storage.ResolveWriteRetention(bucket.ObjectLockDefault, upload.Retention, now)
 
 	objID, err := writeVersionedObjectRowTx(txCtx, bucket.ID, in.Key, plan, versionedRowPayload{
 		size:        validated.totalSize,
@@ -2568,7 +2636,9 @@ func completeMultipartTx(
 			contentLanguage:    upload.ContentLanguage,
 			expires:            upload.Expires,
 		},
-		checksum: finalChecksum,
+		checksum:  finalChecksum,
+		retention: resolvedRetention,
+		legalHold: upload.LegalHold,
 	}, now)
 	if err != nil {
 		return completeMultipartResult{}, err
@@ -3145,12 +3215,16 @@ func (b *Backend) ListLifecycleObjectPage(ctx context.Context, in storage.ListLi
 		Size            int64      `db:"size"`
 		ETag            string     `db:"etag"`
 		TagsJSON        string     `db:"tags_json"`
+		RetentionMode   *string    `db:"retention_mode"`
+		RetainUntilDate *time.Time `db:"retain_until_date"`
+		LegalHoldStatus *string    `db:"legal_hold_status"`
 		CreatedAt       time.Time  `db:"created_at"`
 		UpdatedAt       time.Time  `db:"updated_at"`
 	}
 
 	rows, err := db.Select[lifecycleRow](ctx, `
-		SELECT key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, tags_json, created_at, updated_at
+		SELECT key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, tags_json,
+		       retention_mode, retain_until_date, legal_hold_status, created_at, updated_at
 		FROM objects
 		WHERE bucket_id = ? AND key >= ? COLLATE BINARY AND key <= ? COLLATE BINARY
 		ORDER BY key COLLATE BINARY ASC, created_at DESC, id DESC
@@ -3176,6 +3250,9 @@ func (b *Backend) ListLifecycleObjectPage(ctx context.Context, in storage.ListLi
 			UpdatedAt:       r.UpdatedAt,
 			NoncurrentSince: r.NoncurrentSince,
 			Tags:            tags,
+			RetentionMode:   derefString(r.RetentionMode),
+			RetainUntilDate: r.RetainUntilDate,
+			LegalHoldStatus: derefString(r.LegalHoldStatus),
 		}
 		if len(groups) == 0 || groups[len(groups)-1].Key != r.Key {
 			groups = append(groups, storage.LifecycleKeyGroup{
@@ -3200,6 +3277,159 @@ func (b *Backend) ListLifecycleObjectPage(ctx context.Context, in storage.ListLi
 		out.NextAfterKey = lastKey
 	}
 	return out, nil
+}
+
+// GetObjectLockConfiguration returns the Object Lock configuration for a `cas` bucket,
+// or ErrObjectLockConfigurationNotFound if Object Lock is not enabled.
+func (b *Backend) GetObjectLockConfiguration(ctx context.Context, bucket string) (storage.ObjectLockConfig, error) {
+	bkt, err := selectCASBucketByName(ctx, bucket)
+	if err != nil {
+		return storage.ObjectLockConfig{}, err
+	}
+	if !bkt.ObjectLockEnabled {
+		return storage.ObjectLockConfig{}, storage.ErrObjectLockConfigurationNotFound
+	}
+	return storage.ObjectLockConfig{
+		Enabled:          true,
+		DefaultRetention: storage.CloneObjectLockDefault(bkt.ObjectLockDefault),
+	}, nil
+}
+
+// PutObjectLockConfiguration enables Object Lock (requiring VersioningEnabled) and
+// persists optional DefaultRetention on a `cas` bucket.
+func (b *Backend) PutObjectLockConfiguration(ctx context.Context, bucket string, cfg storage.ObjectLockConfig) error {
+	if err := storage.ValidateObjectLockConfig(cfg); err != nil {
+		return err
+	}
+	return b.gate.Write(ctx, func(txCtx context.Context) error {
+		bkt, err := selectCASBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		if bkt.VersioningStatus != storage.VersioningEnabled {
+			return storage.NewS3Error(storage.ErrInvalidBucketState, "Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration")
+		}
+		mode, days, years := storage.DefaultRetentionColumns(cfg.DefaultRetention)
+		_, err = db.Exec(txCtx, `
+			UPDATE buckets
+			SET object_lock_enabled = 1,
+			    object_lock_default_mode = ?,
+			    object_lock_default_days = ?,
+			    object_lock_default_years = ?,
+			    updated_at = ?
+			WHERE id = ?
+		`, mode, days, years, date.Now(txCtx).UTC(), bkt.ID)
+		return err
+	})
+}
+
+// GetObjectRetention returns the retention configuration of an object version in a `cas` bucket.
+func (b *Backend) GetObjectRetention(ctx context.Context, in storage.GetObjectRetentionInput) (storage.ObjectRetention, error) {
+	if err := validateCASKey(in.Key); err != nil {
+		return storage.ObjectRetention{}, err
+	}
+	bkt, err := selectCASBucketByName(ctx, in.Bucket)
+	if err != nil {
+		return storage.ObjectRetention{}, err
+	}
+	if !bkt.ObjectLockEnabled {
+		return storage.ObjectRetention{}, storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+	}
+	row, err := selectObjectRowForTagging(ctx, bkt.ID, in.Key, in.VersionID)
+	if err != nil {
+		return storage.ObjectRetention{}, err
+	}
+	ret := storage.ObjectRetentionFromColumns(row.RetentionMode, row.RetainUntilDate)
+	if ret == nil {
+		return storage.ObjectRetention{}, storage.ErrNoSuchObjectLockConfiguration
+	}
+	return *ret, nil
+}
+
+// PutObjectRetention atomically validates WORM transitions and updates retention on an object version
+// in a `cas` bucket without modifying LastModified.
+func (b *Backend) PutObjectRetention(ctx context.Context, in storage.PutObjectRetentionInput) error {
+	if err := validateCASKey(in.Key); err != nil {
+		return err
+	}
+	if in.Retention != nil {
+		if err := storage.ValidateWriteObjectLockSyntax(in.Retention, ""); err != nil {
+			return err
+		}
+	}
+	return b.gate.Write(ctx, func(txCtx context.Context) error {
+		bkt, err := selectCASBucketByName(txCtx, in.Bucket)
+		if err != nil {
+			return err
+		}
+		if !bkt.ObjectLockEnabled {
+			return storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+		}
+		row, err := selectObjectRowForTagging(txCtx, bkt.ID, in.Key, in.VersionID)
+		if err != nil {
+			return err
+		}
+		existing := storage.ObjectRetentionFromColumns(row.RetentionMode, row.RetainUntilDate)
+		nextRet, err := storage.ValidateRetentionTransition(existing, in.Retention, in.BypassGovernanceRetention, date.Now(txCtx).UTC())
+		if err != nil {
+			return err
+		}
+		retMode, retainUntil := storage.RetentionColumns(nextRet)
+		_, err = db.Exec(txCtx, `
+			UPDATE objects
+			SET retention_mode = ?, retain_until_date = ?
+			WHERE id = ?
+		`, retMode, retainUntil, row.ID)
+		return err
+	})
+}
+
+// GetObjectLegalHold returns the legal hold status of an object version in a `cas` bucket.
+func (b *Backend) GetObjectLegalHold(ctx context.Context, in storage.GetObjectLegalHoldInput) (storage.ObjectLegalHold, error) {
+	if err := validateCASKey(in.Key); err != nil {
+		return storage.ObjectLegalHold{}, err
+	}
+	bkt, err := selectCASBucketByName(ctx, in.Bucket)
+	if err != nil {
+		return storage.ObjectLegalHold{}, err
+	}
+	if !bkt.ObjectLockEnabled {
+		return storage.ObjectLegalHold{}, storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+	}
+	row, err := selectObjectRowForTagging(ctx, bkt.ID, in.Key, in.VersionID)
+	if err != nil {
+		return storage.ObjectLegalHold{}, err
+	}
+	if row.LegalHoldStatus == nil || *row.LegalHoldStatus == "" {
+		return storage.ObjectLegalHold{}, storage.ErrNoSuchObjectLockConfiguration
+	}
+	return storage.ObjectLegalHold{Status: *row.LegalHoldStatus}, nil
+}
+
+// PutObjectLegalHold sets the legal hold status ("ON" or "OFF") on an object version
+// in a `cas` bucket without modifying LastModified.
+func (b *Backend) PutObjectLegalHold(ctx context.Context, in storage.PutObjectLegalHoldInput) error {
+	if err := validateCASKey(in.Key); err != nil {
+		return err
+	}
+	if err := storage.ValidateLegalHoldStatus(in.Status); err != nil {
+		return err
+	}
+	return b.gate.Write(ctx, func(txCtx context.Context) error {
+		bkt, err := selectCASBucketByName(txCtx, in.Bucket)
+		if err != nil {
+			return err
+		}
+		if !bkt.ObjectLockEnabled {
+			return storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+		}
+		row, err := selectObjectRowForTagging(txCtx, bkt.ID, in.Key, in.VersionID)
+		if err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE objects SET legal_hold_status = ? WHERE id = ?", in.Status, row.ID)
+		return err
+	})
 }
 
 // --- Staging, Disk Promotion, and Eager Unlink Helpers ---
@@ -3567,42 +3797,50 @@ func derefString(p *string) string {
 	return *p
 }
 
+const bucketSelectColumns = `id, name, storage_type, owner_id, anonymous_access, cors_rules, versioning_status, object_lock_enabled, object_lock_default_mode, object_lock_default_days, object_lock_default_years, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan, created_at, updated_at`
+
 type bucketRow struct {
-	ID               int64     `db:"id"`
-	Name             string    `db:"name"`
-	StorageType      string    `db:"storage_type"`
-	OwnerID          *int64    `db:"owner_id"`
-	AnonymousAccess  string    `db:"anonymous_access"`
-	CORSRules        *string   `db:"cors_rules"`
-	VersioningStatus string    `db:"versioning_status"`
-	TagsJSON         string    `db:"tags_json"`
-	LifecycleJSON    *string   `db:"lifecycle_json"`
-	MaxBytes         int64     `db:"max_bytes"`
-	MaxObjects       int64     `db:"max_objects"`
-	LogicalBytes     int64     `db:"logical_bytes"`
-	ObjectCount      int64     `db:"object_count"`
-	DirtyScan        bool      `db:"dirty_scan"`
-	CreatedAt        time.Time `db:"created_at"`
-	UpdatedAt        time.Time `db:"updated_at"`
+	ID                     int64     `db:"id"`
+	Name                   string    `db:"name"`
+	StorageType            string    `db:"storage_type"`
+	OwnerID                *int64    `db:"owner_id"`
+	AnonymousAccess        string    `db:"anonymous_access"`
+	CORSRules              *string   `db:"cors_rules"`
+	VersioningStatus       string    `db:"versioning_status"`
+	ObjectLockEnabled      bool      `db:"object_lock_enabled"`
+	ObjectLockDefaultMode  *string   `db:"object_lock_default_mode"`
+	ObjectLockDefaultDays  *int      `db:"object_lock_default_days"`
+	ObjectLockDefaultYears *int      `db:"object_lock_default_years"`
+	TagsJSON               string    `db:"tags_json"`
+	LifecycleJSON          *string   `db:"lifecycle_json"`
+	MaxBytes               int64     `db:"max_bytes"`
+	MaxObjects             int64     `db:"max_objects"`
+	LogicalBytes           int64     `db:"logical_bytes"`
+	ObjectCount            int64     `db:"object_count"`
+	DirtyScan              bool      `db:"dirty_scan"`
+	CreatedAt              time.Time `db:"created_at"`
+	UpdatedAt              time.Time `db:"updated_at"`
 }
 
 func (r bucketRow) toStorageBucket() storage.Bucket {
 	return storage.Bucket{
-		ID:               r.ID,
-		Name:             r.Name,
-		StorageType:      storage.StorageType(r.StorageType),
-		OwnerID:          r.OwnerID,
-		AnonymousAccess:  storage.AnonymousAccess(r.AnonymousAccess),
-		CORSRules:        derefString(r.CORSRules),
-		VersioningStatus: r.VersioningStatus,
-		LifecycleJSON:    derefString(r.LifecycleJSON),
-		MaxBytes:         r.MaxBytes,
-		MaxObjects:       r.MaxObjects,
-		LogicalBytes:     r.LogicalBytes,
-		ObjectCount:      r.ObjectCount,
-		DirtyScan:        r.DirtyScan,
-		CreatedAt:        r.CreatedAt,
-		UpdatedAt:        r.UpdatedAt,
+		ID:                r.ID,
+		Name:              r.Name,
+		StorageType:       storage.StorageType(r.StorageType),
+		OwnerID:           r.OwnerID,
+		AnonymousAccess:   storage.AnonymousAccess(r.AnonymousAccess),
+		CORSRules:         derefString(r.CORSRules),
+		VersioningStatus:  r.VersioningStatus,
+		ObjectLockEnabled: r.ObjectLockEnabled,
+		ObjectLockDefault: storage.ObjectLockDefaultFromColumns(r.ObjectLockDefaultMode, r.ObjectLockDefaultDays, r.ObjectLockDefaultYears),
+		LifecycleJSON:     derefString(r.LifecycleJSON),
+		MaxBytes:          r.MaxBytes,
+		MaxObjects:        r.MaxObjects,
+		LogicalBytes:      r.LogicalBytes,
+		ObjectCount:       r.ObjectCount,
+		DirtyScan:         r.DirtyScan,
+		CreatedAt:         r.CreatedAt,
+		UpdatedAt:         r.UpdatedAt,
 	}
 }
 
@@ -3631,6 +3869,9 @@ type objectRow struct {
 	ChecksumAlgorithm  *string    `db:"checksum_algorithm"`
 	ChecksumType       *string    `db:"checksum_type"`
 	ChecksumValue      *string    `db:"checksum_value"`
+	RetentionMode      *string    `db:"retention_mode"`
+	RetainUntilDate    *time.Time `db:"retain_until_date"`
+	LegalHoldStatus    *string    `db:"legal_hold_status"`
 	CreatedAt          time.Time  `db:"created_at"`
 	UpdatedAt          time.Time  `db:"updated_at"`
 }
@@ -3671,30 +3912,35 @@ func (r objectRow) toStorageObject() (storage.Object, error) {
 			Type:      storage.ChecksumType(derefString(r.ChecksumType)),
 			Value:     derefString(r.ChecksumValue),
 		},
+		Retention: storage.ObjectRetentionFromColumns(r.RetentionMode, r.RetainUntilDate),
+		LegalHold: derefString(r.LegalHoldStatus),
 		CreatedAt: r.CreatedAt,
 		UpdatedAt: r.UpdatedAt,
 	}, nil
 }
 
 type multipartUploadRow struct {
-	ID                 int64     `db:"id"`
-	UploadID           string    `db:"upload_id"`
-	BucketID           int64     `db:"bucket_id"`
-	Key                string    `db:"key"`
-	ContentType        string    `db:"content_type"`
-	CacheControl       *string   `db:"cache_control"`
-	ContentDisposition *string   `db:"content_disposition"`
-	ContentEncoding    *string   `db:"content_encoding"`
-	ContentLanguage    *string   `db:"content_language"`
-	ExpiresAtHTTP      *string   `db:"expires_at_http"`
-	UserMetadata       string    `db:"user_metadata"`
-	TagsJSON           string    `db:"tags_json"`
-	ChecksumAlgorithm  *string   `db:"checksum_algorithm"`
-	ChecksumType       *string   `db:"checksum_type"`
-	StagedBytes        int64     `db:"staged_bytes"`
-	ExpiresAt          time.Time `db:"expires_at"`
-	CreatedAt          time.Time `db:"created_at"`
-	UpdatedAt          time.Time `db:"updated_at"`
+	ID                 int64      `db:"id"`
+	UploadID           string     `db:"upload_id"`
+	BucketID           int64      `db:"bucket_id"`
+	Key                string     `db:"key"`
+	ContentType        string     `db:"content_type"`
+	CacheControl       *string    `db:"cache_control"`
+	ContentDisposition *string    `db:"content_disposition"`
+	ContentEncoding    *string    `db:"content_encoding"`
+	ContentLanguage    *string    `db:"content_language"`
+	ExpiresAtHTTP      *string    `db:"expires_at_http"`
+	UserMetadata       string     `db:"user_metadata"`
+	TagsJSON           string     `db:"tags_json"`
+	ChecksumAlgorithm  *string    `db:"checksum_algorithm"`
+	ChecksumType       *string    `db:"checksum_type"`
+	RetentionMode      *string    `db:"retention_mode"`
+	RetainUntilDate    *time.Time `db:"retain_until_date"`
+	LegalHoldStatus    *string    `db:"legal_hold_status"`
+	StagedBytes        int64      `db:"staged_bytes"`
+	ExpiresAt          time.Time  `db:"expires_at"`
+	CreatedAt          time.Time  `db:"created_at"`
+	UpdatedAt          time.Time  `db:"updated_at"`
 }
 
 func (r multipartUploadRow) toStorageUpload(bucketName string) (storage.MultipartUpload, error) {
@@ -3722,6 +3968,8 @@ func (r multipartUploadRow) toStorageUpload(bucketName string) (storage.Multipar
 		Tags:               tags,
 		ChecksumAlgorithm:  storage.ChecksumAlgorithm(derefString(r.ChecksumAlgorithm)),
 		ChecksumType:       storage.ChecksumType(derefString(r.ChecksumType)),
+		Retention:          storage.ObjectRetentionFromColumns(r.RetentionMode, r.RetainUntilDate),
+		LegalHold:          derefString(r.LegalHoldStatus),
 		StagedBytes:        r.StagedBytes,
 		ExpiresAt:          r.ExpiresAt,
 		CreatedAt:          r.CreatedAt,
@@ -3776,7 +4024,7 @@ type blobRef struct {
 
 func selectBucketByID(ctx context.Context, id int64) (storage.Bucket, error) {
 	row, err := db.SelectOne[bucketRow](ctx, `
-		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules, versioning_status, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan, created_at, updated_at
+		SELECT `+bucketSelectColumns+`
 		FROM buckets
 		WHERE id = ?
 	`, id)
@@ -3802,7 +4050,7 @@ func selectCASBucketByID(ctx context.Context, id int64) (storage.Bucket, error) 
 
 func selectCASBucketRowByName(ctx context.Context, name string) (bucketRow, error) {
 	row, err := db.SelectOne[bucketRow](ctx, `
-		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules, versioning_status, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan, created_at, updated_at
+		SELECT `+bucketSelectColumns+`
 		FROM buckets
 		WHERE name = ?
 	`, name)
@@ -3826,7 +4074,7 @@ func selectCASBucketByName(ctx context.Context, name string) (storage.Bucket, er
 	return row.toStorageBucket(), nil
 }
 
-const objectSelectColumns = `id, bucket_id, key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, sha256, content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http, user_metadata, tags_json, file_mtime_ns, corrupted_at, last_verified_at, checksum_algorithm, checksum_type, checksum_value, created_at, updated_at`
+const objectSelectColumns = `id, bucket_id, key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, sha256, content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http, user_metadata, tags_json, file_mtime_ns, corrupted_at, last_verified_at, checksum_algorithm, checksum_type, checksum_value, retention_mode, retain_until_date, legal_hold_status, created_at, updated_at`
 
 func selectLatestObjectOptional(ctx context.Context, bucketID int64, key string) (*storage.Object, error) {
 	row, err := db.SelectOne[objectRow](ctx, `
@@ -3933,6 +4181,8 @@ type versionedRowPayload struct {
 	tagsJSON    string
 	hdrs        objectHTTPHeaders
 	checksum    storage.ChecksumValues
+	retention   *storage.ObjectRetention
+	legalHold   string
 }
 
 func preflightWriteQuota(ctx context.Context, bucket storage.Bucket, key string, latestObj *storage.Object) (existingBytes int64, isNewObject bool, err error) {
@@ -4014,6 +4264,7 @@ func writeVersionedObjectRowTx(
 	p versionedRowPayload,
 	now time.Time,
 ) (int64, error) {
+	retMode, retainUntil := storage.RetentionColumns(p.retention)
 	if plan.replaceInPlace && plan.replacedObj != nil {
 		if _, err := db.Exec(txCtx, `
 			UPDATE objects
@@ -4021,12 +4272,14 @@ func writeVersionedObjectRowTx(
 			    size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
 			    tags_json = ?, cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
 			    checksum_algorithm = ?, checksum_type = ?, checksum_value = ?,
+			    retention_mode = ?, retain_until_date = ?, legal_hold_status = ?,
 			    corrupted_at = NULL, updated_at = ?
 			WHERE id = ?
 		`, p.size, p.etag, p.sha256, p.contentType, p.metaJSON,
 			p.tagsJSON, optionalStringPtr(p.hdrs.cacheControl), optionalStringPtr(p.hdrs.contentDisposition),
 			optionalStringPtr(p.hdrs.contentEncoding), optionalStringPtr(p.hdrs.contentLanguage), optionalStringPtr(p.hdrs.expires),
 			optionalStringPtr(string(p.checksum.Algorithm)), optionalStringPtr(string(p.checksum.Type)), optionalStringPtr(p.checksum.Value),
+			retMode, retainUntil, optionalStringPtr(p.legalHold),
 			now, plan.replacedObj.ID); err != nil {
 			return 0, err
 		}
@@ -4075,6 +4328,9 @@ func writeVersionedObjectRowTx(
 		"checksum_algorithm":  optionalStringPtr(string(p.checksum.Algorithm)),
 		"checksum_type":       optionalStringPtr(string(p.checksum.Type)),
 		"checksum_value":      optionalStringPtr(p.checksum.Value),
+		"retention_mode":      retMode,
+		"retain_until_date":   retainUntil,
+		"legal_hold_status":   optionalStringPtr(p.legalHold),
 		"created_at":          now,
 		"updated_at":          now,
 	})
@@ -4215,13 +4471,16 @@ func insertSuspendedDeleteMarkerTx(txCtx context.Context, bucketID int64, key st
 	}, refs, nil
 }
 
-func deleteObjectByVersionTx(txCtx context.Context, bucketID int64, key, versionID string, now time.Time) (storage.DeleteObjectOutput, []blobRef, error) {
+func deleteObjectByVersionTx(txCtx context.Context, bucketID int64, key, versionID string, bypassGovernance bool, now time.Time) (storage.DeleteObjectOutput, []blobRef, error) {
 	obj, err := selectObjectByVersionOptional(txCtx, bucketID, key, versionID)
 	if err != nil {
 		return storage.DeleteObjectOutput{}, nil, err
 	}
 	if obj == nil {
 		return storage.DeleteObjectOutput{}, nil, nil
+	}
+	if err := storage.CheckObjectDeletable(*obj, bypassGovernance, now); err != nil {
+		return storage.DeleteObjectOutput{}, nil, err
 	}
 
 	var refs []blobRef
@@ -4504,7 +4763,7 @@ func selectObjectVersionBatch(ctx context.Context, bucketID int64, prefix string
 	return append(out, nextRows...), nil
 }
 
-const multipartUploadSelectColumns = `id, upload_id, bucket_id, key, content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http, user_metadata, tags_json, checksum_algorithm, checksum_type, staged_bytes, expires_at, created_at, updated_at`
+const multipartUploadSelectColumns = `id, upload_id, bucket_id, key, content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http, user_metadata, tags_json, checksum_algorithm, checksum_type, retention_mode, retain_until_date, legal_hold_status, staged_bytes, expires_at, created_at, updated_at`
 
 func selectMultipartUploadListBatch(ctx context.Context, bucketID int64, prefix, keyMarker, uploadIDMarker string, limit int, includeExpired bool) ([]multipartUploadRow, error) {
 	where := "bucket_id = ?"

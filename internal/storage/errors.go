@@ -8,36 +8,40 @@ import (
 )
 
 var (
-	ErrNoSuchBucket                 = errors.New("the specified bucket does not exist")
-	ErrBucketAlreadyExists          = errors.New("the requested bucket name is not available")
-	ErrBucketNotEmpty               = errors.New("the bucket you tried to delete is not empty")
-	ErrInvalidBucketName            = errors.New("the specified bucket is not valid")
-	ErrInvalidStorageType           = errors.New("the specified storage type is not valid")
-	ErrNoSuchKey                    = errors.New("the specified key does not exist")
-	ErrInvalidKey                   = errors.New("the specified key is not valid")
-	ErrMetadataTooLarge             = errors.New("user-defined metadata exceeds maximum allowed size")
-	ErrInvalidRange                 = errors.New("the requested range is not satisfiable")
-	ErrPreconditionFailed           = errors.New("at least one pre-condition you specified did not hold")
-	ErrNotModified                  = errors.New("not modified")
-	ErrNoSuchUpload                 = errors.New("the specified upload does not exist")
-	ErrInvalidPart                  = errors.New("one or more of the specified parts could not be found or did not match")
-	ErrInvalidPartOrder             = errors.New("the list of parts was not in ascending order")
-	ErrEntityTooSmall               = errors.New("your proposed upload is smaller than the minimum allowed object size")
-	ErrQuotaExceeded                = errors.New("storage quota exceeded")
-	ErrInsufficientStorage          = errors.New("insufficient storage space available")
-	ErrConflict                     = errors.New("operation conflicts with current resource state")
-	ErrCorruptedObject              = errors.New("stored object integrity check failed or payload missing")
-	ErrBadDigest                    = errors.New("the Content-MD5 or checksum you specified did not match what we received")
-	ErrInvalidDigest                = errors.New("the Content-MD5 or checksum you specified is not valid")
-	ErrInvalidArgument              = errors.New("invalid argument")
-	ErrInvalidRequest               = errors.New("invalid request")
-	ErrInvalidTag                   = errors.New("the tag provided was not a valid tag")
-	ErrNoSuchTagSet                 = errors.New("the TagSet does not exist")
-	ErrMethodNotAllowed             = errors.New("the specified method is not allowed against this resource")
-	ErrNoSuchVersion                = errors.New("the specified version does not exist")
-	ErrInvalidBucketState           = errors.New("the request is not valid with the current state of the bucket")
-	ErrDeleteMarker                 = errors.New("the specified version is a delete marker")
-	ErrNoSuchLifecycleConfiguration = errors.New("the lifecycle configuration does not exist")
+	ErrNoSuchBucket                    = errors.New("the specified bucket does not exist")
+	ErrBucketAlreadyExists             = errors.New("the requested bucket name is not available")
+	ErrBucketNotEmpty                  = errors.New("the bucket you tried to delete is not empty")
+	ErrInvalidBucketName               = errors.New("the specified bucket is not valid")
+	ErrInvalidStorageType              = errors.New("the specified storage type is not valid")
+	ErrNoSuchKey                       = errors.New("the specified key does not exist")
+	ErrInvalidKey                      = errors.New("the specified key is not valid")
+	ErrMetadataTooLarge                = errors.New("user-defined metadata exceeds maximum allowed size")
+	ErrInvalidRange                    = errors.New("the requested range is not satisfiable")
+	ErrPreconditionFailed              = errors.New("at least one pre-condition you specified did not hold")
+	ErrNotModified                     = errors.New("not modified")
+	ErrNoSuchUpload                    = errors.New("the specified upload does not exist")
+	ErrInvalidPart                     = errors.New("one or more of the specified parts could not be found or did not match")
+	ErrInvalidPartOrder                = errors.New("the list of parts was not in ascending order")
+	ErrEntityTooSmall                  = errors.New("your proposed upload is smaller than the minimum allowed object size")
+	ErrQuotaExceeded                   = errors.New("storage quota exceeded")
+	ErrInsufficientStorage             = errors.New("insufficient storage space available")
+	ErrConflict                        = errors.New("operation conflicts with current resource state")
+	ErrCorruptedObject                 = errors.New("stored object integrity check failed or payload missing")
+	ErrBadDigest                       = errors.New("the Content-MD5 or checksum you specified did not match what we received")
+	ErrInvalidDigest                   = errors.New("the Content-MD5 or checksum you specified is not valid")
+	ErrInvalidArgument                 = errors.New("invalid argument")
+	ErrInvalidRequest                  = errors.New("invalid request")
+	ErrInvalidTag                      = errors.New("the tag provided was not a valid tag")
+	ErrNoSuchTagSet                    = errors.New("the TagSet does not exist")
+	ErrMethodNotAllowed                = errors.New("the specified method is not allowed against this resource")
+	ErrNoSuchVersion                   = errors.New("the specified version does not exist")
+	ErrInvalidBucketState              = errors.New("the request is not valid with the current state of the bucket")
+	ErrDeleteMarker                    = errors.New("the specified version is a delete marker")
+	ErrNoSuchLifecycleConfiguration    = errors.New("the lifecycle configuration does not exist")
+	ErrObjectLockConfigurationNotFound = errors.New("object lock configuration does not exist for this bucket")
+	ErrNoSuchObjectLockConfiguration   = errors.New("the specified object does not have an object lock configuration")
+	ErrObjectLocked                    = errors.New("access denied: object is locked by retention or legal hold")
+	ErrInvalidRetentionDate            = fmt.Errorf("%w: the retain until date must be in the future", ErrInvalidArgument)
 )
 
 type errorMapping struct {
@@ -77,6 +81,10 @@ var errorMappings = []errorMapping{
 	{sentinel: ErrInvalidBucketState, httpStatus: http.StatusBadRequest, code: "InvalidBucketState"},
 	{sentinel: ErrDeleteMarker, httpStatus: http.StatusMethodNotAllowed, code: "MethodNotAllowed"},
 	{sentinel: ErrNoSuchLifecycleConfiguration, httpStatus: http.StatusNotFound, code: "NoSuchLifecycleConfiguration"},
+	{sentinel: ErrObjectLockConfigurationNotFound, httpStatus: http.StatusNotFound, code: "ObjectLockConfigurationNotFoundError"},
+	{sentinel: ErrNoSuchObjectLockConfiguration, httpStatus: http.StatusNotFound, code: "NoSuchObjectLockConfiguration"},
+	{sentinel: ErrObjectLocked, httpStatus: http.StatusForbidden, code: "AccessDenied"},
+	{sentinel: ErrInvalidRetentionDate, httpStatus: http.StatusBadRequest, code: "InvalidArgument"},
 }
 
 // S3Error carries an S3 protocol HTTP status, error code, message, and optional underlying sentinel.
