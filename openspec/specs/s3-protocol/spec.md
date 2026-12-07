@@ -183,7 +183,7 @@ The S3 data plane SHALL persist `CRC32`, `CRC32C`, `SHA1`, `SHA256`, and `CRC64N
 
 #### Scenario: CopyObject preserves source checksum or computes explicitly requested algorithm
 - **WHEN** a client calls `CopyObject` without `x-amz-checksum-algorithm` versus with an explicit `x-amz-checksum-algorithm: SHA256`
-- **THEN** an unmodified copy preserves the source's stored checksum metadata, while an explicit target algorithm computes and persists the requested checksum on the destination
+- **THEN** zero-copy intra-store copies (`cas`/`memory` and `filetree` same-key) preserve the source's stored checksum metadata (`FULL_OBJECT` or `COMPOSITE`, plus `object_parts` when multipart), byte-copy single-part paths (`filetree` cross-key and cross-backend copies) preserve the source's checksum algorithm and persist a `FULL_OBJECT` digest over the copied single-part payload, and an explicit target algorithm computes and persists the requested `FULL_OBJECT` checksum on the destination
 
 #### Scenario: Multipart upload enforces algorithm and checksum-type compatibility
 - **WHEN** a client initiates a `CRC64NVME` multipart upload with `x-amz-checksum-type: COMPOSITE` or a `SHA1`/`SHA256` upload with `x-amz-checksum-type: FULL_OBJECT`
