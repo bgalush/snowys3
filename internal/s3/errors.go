@@ -293,8 +293,21 @@ func WriteError(w http.ResponseWriter, r *http.Request, apiErr *APIError, reques
 	}
 	w.Header().Set("x-amz-request-id", reqID)
 
-	if normalized.Status == http.StatusNotModified || normalized.Status == http.StatusNoContent {
-		w.WriteHeader(normalized.Status)
+	if normalized.Status == http.StatusNotModified {
+		var nmErr *storage.NotModifiedError
+		if errors.As(normalized.Err, &nmErr) {
+			if etag := QuoteETag(nmErr.ETag); etag != "" {
+				w.Header().Set("ETag", etag)
+			}
+			if !nmErr.LastModified.IsZero() {
+				w.Header().Set("Last-Modified", nmErr.LastModified.UTC().Format(http.TimeFormat))
+			}
+		}
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if normalized.Status == http.StatusNoContent {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 

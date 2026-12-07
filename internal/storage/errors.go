@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 var (
@@ -151,4 +152,19 @@ func ErrorCode(err error) string {
 		}
 	}
 	return "InternalError"
+}
+
+// NotModifiedError wraps ErrNotModified with the matched object's ETag and LastModified
+// so HTTP handlers can emit RFC 9110 / S3 validator headers on 304 Not Modified responses.
+type NotModifiedError struct {
+	ETag         string
+	LastModified time.Time
+}
+
+func (e *NotModifiedError) Error() string {
+	return ErrNotModified.Error()
+}
+
+func (e *NotModifiedError) Unwrap() error {
+	return ErrNotModified
 }

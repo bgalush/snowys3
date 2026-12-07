@@ -1,6 +1,7 @@
 package s3_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -856,7 +857,7 @@ func TestObjectOperationsChunkedChecksumsRangesPreconditionsCopyRename(t *testin
 
 	// HeadObject + GetObject ranges, preconditions, metadata, response-* overrides.
 	rec = env.do(env.newSignedReq(http.MethodHead, "/src-cas/item.txt", "", nil, cred, "", nil))
-	if rec.Code != http.StatusOK || rec.Body.Len() != 0 || rec.Header().Get("x-amz-meta-author") != "snowy" || rec.Header().Get("Accept-Ranges") != "bytes" {
+	if rec.Code != http.StatusOK || rec.Body.Len() != 0 || rawHeaderVal(rec.Header(), "x-amz-meta-author") != "snowy" || rec.Header().Get("Accept-Ranges") != "bytes" {
 		t.Fatalf("HeadObject = %d headers=%v bodyLen=%d", rec.Code, rec.Header(), rec.Body.Len())
 	}
 
@@ -878,12 +879,12 @@ func TestObjectOperationsChunkedChecksumsRangesPreconditionsCopyRename(t *testin
 		t.Fatalf("invalid range = %d, want 416", rec.Code)
 	}
 
-	// If-None-Match matching -> 304 Not Modified with empty body.
+	// If-None-Match matching -> 304 Not Modified with empty body and ETag validator header.
 	rec = env.do(env.newSignedReq(http.MethodGet, "/src-cas/item.txt", "", nil, cred, "", map[string]string{
 		"If-None-Match": etag,
 	}))
-	if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
-		t.Fatalf("If-None-Match = %d body=%q, want 304 empty", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 || rec.Header().Get("ETag") != etag {
+		t.Fatalf("If-None-Match = %d body=%q etag=%q, want 304 empty etag=%q", rec.Code, rec.Body.String(), rec.Header().Get("ETag"), etag)
 	}
 
 	// If-Match mismatch -> 412 PreconditionFailed.
@@ -947,7 +948,7 @@ func TestObjectOperationsChunkedChecksumsRangesPreconditionsCopyRename(t *testin
 		t.Fatalf("CopyObject = %d %s", rec.Code, rec.Body.String())
 	}
 	rec = env.do(env.newSignedReq(http.MethodHead, "/dst-ft/copied.txt", "", nil, cred, "", nil))
-	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "text/markdown" || rec.Header().Get("x-amz-meta-copied") != "yes" || rec.Header().Get("x-amz-meta-author") != "" {
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "text/markdown" || rawHeaderVal(rec.Header(), "x-amz-meta-copied") != "yes" || rawHeaderVal(rec.Header(), "x-amz-meta-author") != "" {
 		t.Fatalf("copied HeadObject = %d headers=%v", rec.Code, rec.Header())
 	}
 
@@ -1207,7 +1208,7 @@ func TestMultipartFullLifecycleAndAbortRBAC(t *testing.T) {
 
 	// Verify assembled object size & metadata.
 	rec = env.do(env.newSignedReq(http.MethodHead, "/mp-bkt/assembled.bin", "", nil, cred, "", nil))
-	if rec.Code != http.StatusOK || rec.Header().Get("Content-Length") != strconv.Itoa((5<<20)+len(part2Data)) || rec.Header().Get("x-amz-meta-kind") != "multipart" {
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Length") != strconv.Itoa((5<<20)+len(part2Data)) || rawHeaderVal(rec.Header(), "x-amz-meta-kind") != "multipart" {
 		t.Fatalf("assembled HeadObject = %d headers=%v", rec.Code, rec.Header())
 	}
 
@@ -1321,7 +1322,7 @@ func TestBrowserPostUploadStatusesRedirectAndBounds(t *testing.T) {
 		t.Fatalf("POST 201 = %d %s", rec.Code, rec.Body.String())
 	}
 	getRec := env.do(env.newSignedReq(http.MethodGet, "/uploads/inbox/photo.txt", "", nil, cred, "", nil))
-	if getRec.Code != http.StatusOK || getRec.Body.String() != "browser-body" || getRec.Header().Get("x-amz-meta-src") != "browser" {
+	if getRec.Code != http.StatusOK || getRec.Body.String() != "browser-body" || rawHeaderVal(getRec.Header(), "x-amz-meta-src") != "browser" {
 		t.Fatalf("GET posted object = %d %q headers=%v", getRec.Code, getRec.Body.String(), getRec.Header())
 	}
 
@@ -1562,4 +1563,270 @@ func TestBrowserPostRespectsInFlightRemainingBucketQuota(t *testing.T) {
 	if headRec.Code != http.StatusNotFound {
 		t.Fatalf("HEAD capped.bin after quota rejection = %d, want 404", headRec.Code)
 	}
+}
+
+func rawHeaderVal(h http.Header, exactKey string) string {
+	vals := h[exactKey]
+	if len(vals) == 0 {
+		return ""
+	}
+	return vals[0]
+}
+
+func TestS3ProtocolConformanceRegressions(t *testing.T) {
+	env := newTestEnv(t, s3.Config{})
+	admin := env.createUser("compat-admin", models.RoleAdmin)
+	cred := env.createCred(admin, "compat-key", "AKIACOMPAT1", "secret-compat-1", models.CredentialGrants{Inherit: true})
+
+	for _, b := range []struct {
+		name string
+		kind storage.StorageType
+	}{
+		{"compat-cas", storage.StorageCAS},
+		{"compat-ft", storage.StorageFiletree},
+	} {
+		if _, err := env.svc.Store.CreateBucket(env.ctx(), storage.CreateBucketInput{
+			Name:        b.name,
+			StorageType: b.kind,
+			OwnerID:     &admin.ID,
+		}); err != nil {
+			t.Fatalf("CreateBucket(%s): %v", b.name, err)
+		}
+	}
+
+	t.Run("x-amz-meta lowercase on HTTP wire", func(t *testing.T) {
+		putRec := env.do(env.newSignedReq(http.MethodPut, "/compat-cas/meta.txt", "", []byte("hello"), cred, "", map[string]string{
+			"X-Amz-Meta-Meta1": "mymeta",
+		}))
+		if putRec.Code != http.StatusOK {
+			t.Fatalf("PutObject = %d %s", putRec.Code, putRec.Body.String())
+		}
+
+		srv := httptest.NewServer(env.handler)
+		defer srv.Close()
+
+		req := env.newSignedReq(http.MethodGet, "/compat-cas/meta.txt", srv.Listener.Addr().String(), nil, cred, "", nil)
+
+		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatalf("net.Dial: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		if err := req.Write(conn); err != nil {
+			t.Fatalf("req.Write: %v", err)
+		}
+		br := bufio.NewReader(conn)
+		var rawHeaderLines []string
+		for {
+			line, rErr := br.ReadString('\n')
+			if rErr != nil {
+				t.Fatalf("ReadString: %v", rErr)
+			}
+			trimmed := strings.TrimRight(line, "\r\n")
+			if trimmed == "" {
+				break
+			}
+			rawHeaderLines = append(rawHeaderLines, trimmed)
+		}
+		joined := strings.Join(rawHeaderLines, "\n")
+		if !strings.Contains(joined, "x-amz-meta-meta1: mymeta") {
+			t.Fatalf("wire response missing exact lowercase x-amz-meta-meta1 header:\n%s", joined)
+		}
+		if strings.Contains(joined, "X-Amz-Meta-Meta1") {
+			t.Fatalf("wire response must not canonicalize x-amz-meta-meta1:\n%s", joined)
+		}
+	})
+
+	t.Run("ListObjects v1 NextMarker at CommonPrefix", func(t *testing.T) {
+		for _, k := range []string{"asdf", "boo/bar", "boo/baz/xyzzy", "cquux/bla", "cquux/thud"} {
+			rec := env.do(env.newSignedReq(http.MethodPut, "/compat-cas/"+k, "", []byte(k), cred, "", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("PutObject(%s) = %d", k, rec.Code)
+			}
+		}
+
+		assertV1Page := func(marker string, maxKeys int, wantTrunc bool, wantKeys, wantCPs []string, wantNext string) string {
+			t.Helper()
+			q := fmt.Sprintf("/compat-cas?delimiter=/&max-keys=%d", maxKeys)
+			if marker != "" {
+				q += "&marker=" + url.QueryEscape(marker)
+			}
+			rec := env.do(env.newSignedReq(http.MethodGet, q, "", nil, cred, "", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("ListObjects(%s) = %d %s", q, rec.Code, rec.Body.String())
+			}
+			var res s3.ListBucketResultV1
+			if err := xml.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+				t.Fatalf("unmarshal ListBucketResultV1: %v", err)
+			}
+			var gotKeys, gotCPs []string
+			for _, obj := range res.Contents {
+				gotKeys = append(gotKeys, obj.Key)
+			}
+			for _, cp := range res.CommonPrefixes {
+				gotCPs = append(gotCPs, cp.Prefix)
+			}
+			if res.IsTruncated != wantTrunc || res.NextMarker != wantNext || !slices.Equal(gotKeys, wantKeys) || !slices.Equal(gotCPs, wantCPs) {
+				t.Fatalf("page(marker=%q,max=%d) got trunc=%v next=%q keys=%v cps=%v; want trunc=%v next=%q keys=%v cps=%v",
+					marker, maxKeys, res.IsTruncated, res.NextMarker, gotKeys, gotCPs, wantTrunc, wantNext, wantKeys, wantCPs)
+			}
+			return res.NextMarker
+		}
+
+		// Filter out meta.txt created by earlier subtest by using a dedicated prefix bucket (compat-ft).
+		for _, k := range []string{"asdf", "boo/bar", "boo/baz/xyzzy", "cquux/bla", "cquux/thud"} {
+			rec := env.do(env.newSignedReq(http.MethodPut, "/compat-ft/"+k, "", []byte(k), cred, "", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("PutObject(ft/%s) = %d", k, rec.Code)
+			}
+		}
+		assertFTPage := func(marker string, maxKeys int, wantTrunc bool, wantKeys, wantCPs []string, wantNext string) string {
+			t.Helper()
+			q := fmt.Sprintf("/compat-ft?delimiter=/&max-keys=%d", maxKeys)
+			if marker != "" {
+				q += "&marker=" + url.QueryEscape(marker)
+			}
+			rec := env.do(env.newSignedReq(http.MethodGet, q, "", nil, cred, "", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("ListObjects(%s) = %d %s", q, rec.Code, rec.Body.String())
+			}
+			var res s3.ListBucketResultV1
+			if err := xml.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+				t.Fatalf("unmarshal ListBucketResultV1: %v", err)
+			}
+			var gotKeys, gotCPs []string
+			for _, obj := range res.Contents {
+				gotKeys = append(gotKeys, obj.Key)
+			}
+			for _, cp := range res.CommonPrefixes {
+				gotCPs = append(gotCPs, cp.Prefix)
+			}
+			if res.IsTruncated != wantTrunc || res.NextMarker != wantNext || !slices.Equal(gotKeys, wantKeys) || !slices.Equal(gotCPs, wantCPs) {
+				t.Fatalf("ft page(marker=%q,max=%d) got trunc=%v next=%q keys=%v cps=%v; want trunc=%v next=%q keys=%v cps=%v",
+					marker, maxKeys, res.IsTruncated, res.NextMarker, gotKeys, gotCPs, wantTrunc, wantNext, wantKeys, wantCPs)
+			}
+			return res.NextMarker
+		}
+
+		m := assertFTPage("", 1, true, []string{"asdf"}, nil, "asdf")
+		m = assertFTPage(m, 1, true, nil, []string{"boo/"}, "boo/")
+		assertFTPage(m, 1, false, nil, []string{"cquux/"}, "")
+
+		m2 := assertFTPage("", 2, true, []string{"asdf"}, []string{"boo/"}, "boo/")
+		assertFTPage(m2, 2, false, nil, []string{"cquux/"}, "")
+
+		// Also verify CAS stops at NextMarker="boo/" and advances cleanly to "cquux/".
+		mCas := assertV1Page("asdf", 1, true, nil, []string{"boo/"}, "boo/")
+		assertV1Page(mCas, 1, true, nil, []string{"cquux/"}, "cquux/")
+	})
+
+	t.Run("ListObjectsV2 empty continuation-token echoed", func(t *testing.T) {
+		rec := env.do(env.newSignedReq(http.MethodGet, "/compat-ft?list-type=2&continuation-token=", "", nil, cred, "", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ListObjectsV2 empty token = %d %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "<ContinuationToken></ContinuationToken>") {
+			t.Fatalf("ListObjectsV2 empty token XML missing <ContinuationToken></ContinuationToken>: %s", rec.Body.String())
+		}
+
+		recNoTok := env.do(env.newSignedReq(http.MethodGet, "/compat-ft?list-type=2", "", nil, cred, "", nil))
+		if recNoTok.Code != http.StatusOK || strings.Contains(recNoTok.Body.String(), "<ContinuationToken>") {
+			t.Fatalf("ListObjectsV2 without token should omit <ContinuationToken>: %d %s", recNoTok.Code, recNoTok.Body.String())
+		}
+	})
+
+	t.Run("304 Not Modified includes ETag and Last-Modified", func(t *testing.T) {
+		putRec := env.do(env.newSignedReq(http.MethodPut, "/compat-cas/cond.txt", "", []byte("bar"), cred, "", nil))
+		if putRec.Code != http.StatusOK {
+			t.Fatalf("PutObject = %d", putRec.Code)
+		}
+		etag := putRec.Header().Get("ETag")
+
+		recINM := env.do(env.newSignedReq(http.MethodGet, "/compat-cas/cond.txt", "", nil, cred, "", map[string]string{
+			"If-None-Match": etag,
+		}))
+		if recINM.Code != http.StatusNotModified || recINM.Header().Get("ETag") != etag || recINM.Header().Get("Last-Modified") == "" {
+			t.Fatalf("GET 304 If-None-Match = %d headers=%v, want ETag=%s", recINM.Code, recINM.Header(), etag)
+		}
+
+		future := time.Now().UTC().Add(time.Hour).Format(http.TimeFormat)
+		recIMS := env.do(env.newSignedReq(http.MethodGet, "/compat-cas/cond.txt", "", nil, cred, "", map[string]string{
+			"If-Modified-Since": future,
+		}))
+		if recIMS.Code != http.StatusNotModified || recIMS.Header().Get("ETag") != etag || recIMS.Header().Get("Last-Modified") == "" {
+			t.Fatalf("GET 304 If-Modified-Since = %d headers=%v, want ETag=%s", recIMS.Code, recIMS.Header(), etag)
+		}
+	})
+
+	t.Run("CopyObject self-copy requires MetadataDirective=REPLACE", func(t *testing.T) {
+		putRec := env.do(env.newSignedReq(http.MethodPut, "/compat-cas/self.txt", "", []byte("foo"), cred, "", nil))
+		if putRec.Code != http.StatusOK {
+			t.Fatalf("PutObject = %d", putRec.Code)
+		}
+		recBad := env.do(env.newSignedReq(http.MethodPut, "/compat-cas/self.txt", "", nil, cred, "", map[string]string{
+			"X-Amz-Copy-Source": "/compat-cas/self.txt",
+		}))
+		if recBad.Code != http.StatusBadRequest || decodeErrorXML(t, recBad.Body.Bytes()).Code != "InvalidRequest" {
+			t.Fatalf("self CopyObject COPY = %d %s, want 400 InvalidRequest", recBad.Code, recBad.Body.String())
+		}
+		recOK := env.do(env.newSignedReq(http.MethodPut, "/compat-cas/self.txt", "", nil, cred, "", map[string]string{
+			"X-Amz-Copy-Source":        "/compat-cas/self.txt",
+			"X-Amz-Metadata-Directive": "REPLACE",
+			"x-amz-meta-foo":           "bar",
+		}))
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("self CopyObject REPLACE = %d %s", recOK.Code, recOK.Body.String())
+		}
+	})
+
+	t.Run("UploadPartCopy rejects out-of-bounds x-amz-copy-source-range", func(t *testing.T) {
+		for _, bkt := range []string{"compat-cas", "compat-ft"} {
+			if rec := env.do(env.newSignedReq(http.MethodPut, "/"+bkt+"/src5", "", []byte("12345"), cred, "", nil)); rec.Code != http.StatusOK {
+				t.Fatalf("PutObject(%s/src5) = %d", bkt, rec.Code)
+			}
+			initRec := env.do(env.newSignedReq(http.MethodPost, "/"+bkt+"/dst-mp?uploads", "", nil, cred, "", nil))
+			if initRec.Code != http.StatusOK {
+				t.Fatalf("CreateMultipartUpload(%s) = %d", bkt, initRec.Code)
+			}
+			var initRes s3.InitiateMultipartUploadResult
+			if err := xml.Unmarshal(initRec.Body.Bytes(), &initRes); err != nil {
+				t.Fatalf("unmarshal init: %v", err)
+			}
+			rec := env.do(env.newSignedReq(http.MethodPut, "/"+bkt+"/dst-mp?partNumber=1&uploadId="+url.QueryEscape(initRes.UploadID), "", nil, cred, "", map[string]string{
+				"X-Amz-Copy-Source":       "/" + bkt + "/src5",
+				"X-Amz-Copy-Source-Range": "bytes=0-21",
+			}))
+			if rec.Code != http.StatusRequestedRangeNotSatisfiable || decodeErrorXML(t, rec.Body.Bytes()).Code != "InvalidRange" {
+				t.Fatalf("UploadPartCopy(%s) invalid range = %d %s, want 416 InvalidRange", bkt, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("PutObject and CompleteMultipartUpload If-Match on missing key return 404 NoSuchKey", func(t *testing.T) {
+		for _, hdr := range []string{"*", `"badetag"`} {
+			rec := env.do(env.newSignedReq(http.MethodPut, "/compat-cas/does-not-exist", "", []byte("abc"), cred, "", map[string]string{
+				"If-Match": hdr,
+			}))
+			if rec.Code != http.StatusNotFound || decodeErrorXML(t, rec.Body.Bytes()).Code != "NoSuchKey" {
+				t.Fatalf("PutObject missing key If-Match=%s = %d %s, want 404 NoSuchKey", hdr, rec.Code, rec.Body.String())
+			}
+		}
+
+		initRec := env.do(env.newSignedReq(http.MethodPost, "/compat-cas/mp-missing?uploads", "", nil, cred, "", nil))
+		var initRes s3.InitiateMultipartUploadResult
+		if err := xml.Unmarshal(initRec.Body.Bytes(), &initRes); err != nil {
+			t.Fatalf("unmarshal init: %v", err)
+		}
+		upRec := env.do(env.newSignedReq(http.MethodPut, "/compat-cas/mp-missing?partNumber=1&uploadId="+url.QueryEscape(initRes.UploadID), "", []byte("abc"), cred, "", nil))
+		if upRec.Code != http.StatusOK {
+			t.Fatalf("UploadPart = %d", upRec.Code)
+		}
+		compXML := fmt.Sprintf(`<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>%s</ETag></Part></CompleteMultipartUpload>`, upRec.Header().Get("ETag"))
+		compRec := env.do(env.newSignedReq(http.MethodPost, "/compat-cas/mp-missing?uploadId="+url.QueryEscape(initRes.UploadID), "", []byte(compXML), cred, "", map[string]string{
+			"If-Match": "*",
+		}))
+		if compRec.Code != http.StatusNotFound || decodeErrorXML(t, compRec.Body.Bytes()).Code != "NoSuchKey" {
+			t.Fatalf("CompleteMultipartUpload missing key If-Match=* = %d %s, want 404 NoSuchKey", compRec.Code, compRec.Body.String())
+		}
+	})
 }

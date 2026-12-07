@@ -1161,6 +1161,20 @@ func TestListObjectsV2CollateBinaryAndDelimiter(t *testing.T) {
 		t.Fatalf("expected a0 on page 2, got %+v", p2)
 	}
 
+	// StartAfter equal to a CommonPrefix ("a/") must skip all keys under "a/" and advance to "a0".
+	pAfterCP, err := env.backend.ListObjectsV2(env.ctx, storage.ListObjectsInput{
+		Bucket:     "list-b",
+		Delimiter:  "/",
+		StartAfter: "a/",
+		MaxKeys:    &maxOne,
+	})
+	if err != nil {
+		t.Fatalf("ListObjectsV2 StartAfter=a/: %v", err)
+	}
+	if !pAfterCP.IsTruncated || len(pAfterCP.CommonPrefixes) != 0 || len(pAfterCP.Contents) != 1 || pAfterCP.Contents[0].Key != "a0" {
+		t.Fatalf("StartAfter=a/ got %+v, want [a0]", pAfterCP)
+	}
+
 	// MaxKeys=0 returns empty non-truncated output.
 	zero := 0
 	p0, err := env.backend.ListObjectsV2(env.ctx, storage.ListObjectsInput{Bucket: "list-b", MaxKeys: &zero})

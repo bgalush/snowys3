@@ -388,9 +388,6 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 		return storage.Object{}, err
 	}
 
-	unlockKey := fb.keyLock.Lock(keyLockID{bucketID: b.ID, key: key})
-	defer unlockKey()
-
 	root, err := fb.openBucketRoot(b.Name)
 	if err != nil {
 		return storage.Object{}, err
@@ -401,6 +398,10 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 		return storage.Object{}, err
 	}
 
+	// Fast preflight precondition / collision / quota check outside keyLock so
+	// concurrent PutObject streams to the same key stage in parallel without
+	// deadlocking on keyLock; preconditions and dir collisions are re-verified
+	// atomically under keyLock before moving the staged file into place.
 	existingObj, err := selectObjectOptional(ctx, b.ID, key)
 	if err != nil {
 		return storage.Object{}, err
@@ -408,8 +409,6 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 	if err := storage.EvaluatePreconditions(existingObj, in.Preconditions, true); err != nil {
 		return storage.Object{}, err
 	}
-
-	// Detect directory/file collisions before reserving quota or staging bytes.
 	if err := checkTargetSlotFreeOfDir(root, key); err != nil {
 		return storage.Object{}, err
 	}
@@ -449,12 +448,42 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 		return storage.Object{}, fmt.Errorf("%w: content length mismatch (got %d, want %d)", storage.ErrInvalidArgument, writtenSize, contentLength)
 	}
 
-	obj, err := fb.commitStagedObjectWithRoot(ctx, root, b.ID, key, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, res)
+	obj, err := fb.commitPutStagedObject(ctx, root, b.ID, key, tmpRel, writtenSize, md5Hex, sha256Hex, contentType, metaJSON, in.Preconditions, res)
 	if err != nil {
 		return storage.Object{}, err
 	}
 	obj.Checksum = checksumVals
 	return obj, nil
+}
+
+func (fb *FiletreeBackend) commitPutStagedObject(
+	ctx context.Context,
+	root *os.Root,
+	bucketID int64,
+	key, tmpRel string,
+	writtenSize int64,
+	etag, sha256Hex, contentType, metaJSON string,
+	cond storage.Preconditions,
+	res *quota.Reservation,
+) (storage.Object, error) {
+	unlockKey := fb.keyLock.Lock(keyLockID{bucketID: bucketID, key: key})
+	defer unlockKey()
+
+	existingObj, err := selectObjectOptional(ctx, bucketID, key)
+	if err != nil {
+		_ = root.Remove(tmpRel)
+		return storage.Object{}, err
+	}
+	if err := storage.EvaluatePreconditions(existingObj, cond, true); err != nil {
+		_ = root.Remove(tmpRel)
+		return storage.Object{}, err
+	}
+	if err := checkTargetSlotFreeOfDir(root, key); err != nil {
+		_ = root.Remove(tmpRel)
+		return storage.Object{}, err
+	}
+
+	return fb.commitStagedObjectWithRoot(ctx, root, bucketID, key, tmpRel, writtenSize, etag, sha256Hex, contentType, metaJSON, res)
 }
 
 func (fb *FiletreeBackend) commitStagedObjectWithRoot(
@@ -842,16 +871,17 @@ func (fb *FiletreeBackend) ListObjectsV2(ctx context.Context, in storage.ListObj
 		return out, nil
 	}
 
-	cursor := in.StartAfter
+	origCursor := in.StartAfter
 	if in.ContinuationToken != "" {
-		cursor = in.ContinuationToken
+		origCursor = in.ContinuationToken
 	}
+	batchCur := origCursor
 
 	var activeCP string
 	var lastConsumedKey string
 
 	for {
-		rows, err := selectObjectPage(ctx, b.ID, in.Prefix, cursor, listBatchSize)
+		rows, err := selectObjectPage(ctx, b.ID, in.Prefix, batchCur, listBatchSize)
 		if err != nil {
 			return storage.ListObjectsOutput{}, err
 		}
@@ -869,7 +899,7 @@ func (fb *FiletreeBackend) ListObjectsV2(ctx context.Context, in storage.ListObj
 				rest := strings.TrimPrefix(obj.Key, in.Prefix)
 				if idx := strings.Index(rest, in.Delimiter); idx >= 0 {
 					cp := in.Prefix + rest[:idx+len(in.Delimiter)]
-					if cp == activeCP {
+					if cp <= origCursor || cp == activeCP {
 						lastConsumedKey = obj.Key
 						continue
 					}
@@ -897,7 +927,7 @@ func (fb *FiletreeBackend) ListObjectsV2(ctx context.Context, in storage.ListObj
 			lastConsumedKey = obj.Key
 		}
 
-		cursor = rows[len(rows)-1].Key
+		batchCur = rows[len(rows)-1].Key
 		if len(rows) < listBatchSize {
 			break
 		}
@@ -1366,9 +1396,9 @@ func (fb *FiletreeBackend) UploadPart(ctx context.Context, in storage.UploadPart
 		return storage.MultipartPart{}, err
 	}
 
-	unlockUpload := fb.uploadLock.Lock(in.UploadID)
-	defer unlockUpload()
-
+	// Validate upload existence and reserve quota outside uploadLock so concurrent
+	// part uploads (and overlapping retries on the same part number) stream in parallel
+	// without deadlocking on the per-upload lock.
 	upload, err := selectUpload(ctx, b.ID, key, in.UploadID)
 	if err != nil {
 		return storage.MultipartPart{}, err
@@ -1408,7 +1438,11 @@ func (fb *FiletreeBackend) UploadPart(ctx context.Context, in storage.UploadPart
 	}
 	defer func() { _ = root.Close() }()
 
-	return fb.stageAndCommitPart(ctx, root, b.ID, upload.ID, in.UploadID, key, in.PartNumber, contentLength, res.BoundedReader(body), res, validator)
+	staged, err := fb.stagePartToTemp(ctx, root, b.ID, in.UploadID, key, in.PartNumber, contentLength, res.BoundedReader(body), validator)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	return fb.commitStagedPart(ctx, root, b.ID, upload.ID, in.UploadID, key, in.PartNumber, staged, res)
 }
 
 func (fb *FiletreeBackend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyInput) (storage.MultipartPart, error) {
@@ -1439,73 +1473,70 @@ func (fb *FiletreeBackend) UploadPartCopy(ctx context.Context, in storage.Upload
 		return storage.MultipartPart{}, err
 	}
 
-	unlockUpload := fb.uploadLock.Lock(in.UploadID)
-	defer unlockUpload()
-
-	unlockSrc := fb.keyLock.Lock(keyLockID{bucketID: srcBucket.ID, key: srcKey})
-	defer unlockSrc()
-
 	upload, err := selectUpload(ctx, dstBucket.ID, dstKey, in.UploadID)
 	if err != nil {
 		return storage.MultipartPart{}, err
 	}
 
-	srcObj, err := selectObject(ctx, srcBucket.ID, srcKey)
+	dstRoot, err := fb.openBucketRoot(dstBucket.Name)
 	if err != nil {
 		return storage.MultipartPart{}, err
 	}
-	if srcObj.CorruptedAt != nil {
-		return storage.MultipartPart{}, storage.ErrCorruptedObject
-	}
-	if err := storage.EvaluatePreconditions(&srcObj, in.SourcePreconditions, true); err != nil {
+	defer func() { _ = dstRoot.Close() }()
+
+	staged, res, err := fb.stagePartCopyFromSource(ctx, srcBucket, srcKey, dstBucket, dstKey, upload, dstRoot, in)
+	if err != nil {
 		return storage.MultipartPart{}, err
 	}
+	defer res.Release()
 
-	var copyLen int64
-	var copyStart int64
-	if in.CopySourceRange != nil {
-		rr, rErr := in.CopySourceRange.Resolve(srcObj.Size)
-		if rErr != nil {
-			return storage.MultipartPart{}, rErr
-		}
-		copyStart = rr.Start
-		copyLen = rr.Length
-	} else {
-		copyStart = 0
-		copyLen = srcObj.Size
+	return fb.commitStagedPart(ctx, dstRoot, dstBucket.ID, upload.ID, in.UploadID, dstKey, in.PartNumber, staged, res)
+}
+
+func (fb *FiletreeBackend) stagePartCopyFromSource(
+	ctx context.Context,
+	srcBucket storage.Bucket,
+	srcKey string,
+	dstBucket storage.Bucket,
+	dstKey string,
+	upload storage.MultipartUpload,
+	dstRoot *os.Root,
+	in storage.UploadPartCopyInput,
+) (stagedPartFile, *quota.Reservation, error) {
+	unlockSrc := fb.keyLock.Lock(keyLockID{bucketID: srcBucket.ID, key: srcKey})
+	defer unlockSrc()
+
+	srcObj, err := selectObject(ctx, srcBucket.ID, srcKey)
+	if err != nil {
+		return stagedPartFile{}, nil, err
+	}
+	if srcObj.CorruptedAt != nil {
+		return stagedPartFile{}, nil, storage.ErrCorruptedObject
+	}
+	if err := storage.EvaluatePreconditions(&srcObj, in.SourcePreconditions, true); err != nil {
+		return stagedPartFile{}, nil, err
+	}
+
+	copyStart, copyLen, err := resolveFiletreeCopyPartRange(in.CopySourceRange, srcObj.Size)
+	if err != nil {
+		return stagedPartFile{}, nil, err
 	}
 
 	srcRoot, err := fb.openBucketRoot(srcBucket.Name)
 	if err != nil {
-		return storage.MultipartPart{}, err
+		return stagedPartFile{}, nil, err
 	}
 	defer func() { _ = srcRoot.Close() }()
 
-	srcFile, openErr := srcRoot.Open(srcKey)
+	srcFile, openErr := openFiletreeCopySource(srcRoot, srcKey, copyStart)
 	if openErr != nil {
-		if errors.Is(openErr, os.ErrNotExist) {
-			return storage.MultipartPart{}, storage.ErrCorruptedObject
-		}
-		return storage.MultipartPart{}, mapFSError(openErr)
+		return stagedPartFile{}, nil, openErr
 	}
 	defer func() { _ = srcFile.Close() }()
 
-	srcInfo, statErr := srcFile.Stat()
-	if statErr != nil {
-		return storage.MultipartPart{}, mapFSError(statErr)
-	}
-	if srcInfo.IsDir() {
-		return storage.MultipartPart{}, storage.ErrConflict
-	}
-	if copyStart > 0 {
-		if _, err := srcFile.Seek(copyStart, io.SeekStart); err != nil {
-			return storage.MultipartPart{}, fmt.Errorf("seek copy source: %w", err)
-		}
-	}
-
 	var existingCopyPartBytes int64
 	if existingPart, pErr := selectPartOptional(ctx, upload.ID, in.PartNumber); pErr != nil {
-		return storage.MultipartPart{}, pErr
+		return stagedPartFile{}, nil, pErr
 	} else if existingPart != nil {
 		existingCopyPartBytes = existingPart.Size
 	}
@@ -1518,55 +1549,152 @@ func (fb *FiletreeBackend) UploadPartCopy(ctx context.Context, in storage.Upload
 		IsNewObject:   false,
 	}, fb.snapshotFn(dstBucket.ID))
 	if err != nil {
-		return storage.MultipartPart{}, err
+		return stagedPartFile{}, nil, err
 	}
-	defer res.Release()
 
-	dstRoot, err := fb.openBucketRoot(dstBucket.Name)
+	staged, err := fb.stagePartToTemp(ctx, dstRoot, dstBucket.ID, in.UploadID, dstKey, in.PartNumber, copyLen, res.BoundedReader(io.LimitReader(srcFile, copyLen)), nil)
 	if err != nil {
-		return storage.MultipartPart{}, err
+		res.Release()
+		return stagedPartFile{}, nil, err
 	}
-	defer func() { _ = dstRoot.Close() }()
-
-	return fb.stageAndCommitPart(ctx, dstRoot, dstBucket.ID, upload.ID, in.UploadID, dstKey, in.PartNumber, copyLen, res.BoundedReader(io.LimitReader(srcFile, copyLen)), res, nil)
+	return staged, res, nil
 }
 
-func (fb *FiletreeBackend) stageAndCommitPart(
+func resolveFiletreeCopyPartRange(copyRange *storage.ByteRange, srcSize int64) (int64, int64, error) {
+	if copyRange == nil {
+		return 0, srcSize, nil
+	}
+	rr, err := copyRange.ResolveCopyRange(srcSize)
+	if err != nil {
+		return 0, 0, err
+	}
+	return rr.Start, rr.Length, nil
+}
+
+func openFiletreeCopySource(srcRoot *os.Root, srcKey string, copyStart int64) (*os.File, error) {
+	srcFile, openErr := srcRoot.Open(srcKey)
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			return nil, storage.ErrCorruptedObject
+		}
+		return nil, mapFSError(openErr)
+	}
+	srcInfo, statErr := srcFile.Stat()
+	if statErr != nil {
+		_ = srcFile.Close()
+		return nil, mapFSError(statErr)
+	}
+	if srcInfo.IsDir() {
+		_ = srcFile.Close()
+		return nil, storage.ErrConflict
+	}
+	if copyStart > 0 {
+		if _, err := srcFile.Seek(copyStart, io.SeekStart); err != nil {
+			_ = srcFile.Close()
+			return nil, fmt.Errorf("seek copy source: %w", err)
+		}
+	}
+	return srcFile, nil
+}
+
+type stagedPartFile struct {
+	mpDirRel     string
+	tmpRel       string
+	writtenSize  int64
+	md5Hex       string
+	checksumVals storage.ChecksumValues
+}
+
+func (fb *FiletreeBackend) stagePartToTemp(
 	ctx context.Context,
 	root *os.Root,
-	bucketID, uploadRowID int64,
+	bucketID int64,
 	uploadID, key string,
 	partNumber int,
 	expectedLen int64,
 	src io.Reader,
-	res *quota.Reservation,
 	validator *storage.ChecksumValidator,
-) (storage.MultipartPart, error) {
+) (stagedPartFile, error) {
 	if err := fb.ensureStaging(root); err != nil {
-		return storage.MultipartPart{}, err
+		return stagedPartFile{}, err
 	}
 	mpDirRel := path.Join(stagingDirName, "mp-"+uploadID)
 	if err := root.MkdirAll(mpDirRel, layout.DirMode); err != nil {
-		return storage.MultipartPart{}, mapFSError(err)
+		return stagedPartFile{}, mapFSError(err)
 	}
 
 	tmpRel := path.Join(mpDirRel, fmt.Sprintf("%d.%s.tmp", partNumber, uuid.NewString()))
 	writtenSize, _, md5Hex, checksumVals, err := fb.writeStagedFile(root, tmpRel, src, validator)
 	if err != nil {
-		return storage.MultipartPart{}, err
+		if _, uErr := selectUpload(ctx, bucketID, key, uploadID); errors.Is(uErr, storage.ErrNoSuchUpload) {
+			return stagedPartFile{}, storage.ErrNoSuchUpload
+		}
+		return stagedPartFile{}, err
 	}
 	if expectedLen >= 0 && writtenSize != expectedLen {
 		_ = root.Remove(tmpRel)
-		return storage.MultipartPart{}, fmt.Errorf("%w: part size mismatch (got %d, want %d)", storage.ErrInvalidArgument, writtenSize, expectedLen)
+		return stagedPartFile{}, fmt.Errorf("%w: part size mismatch (got %d, want %d)", storage.ErrInvalidArgument, writtenSize, expectedLen)
+	}
+	return stagedPartFile{
+		mpDirRel:     mpDirRel,
+		tmpRel:       tmpRel,
+		writtenSize:  writtenSize,
+		md5Hex:       md5Hex,
+		checksumVals: checksumVals,
+	}, nil
+}
+
+func (fb *FiletreeBackend) commitStagedPart(
+	ctx context.Context,
+	root *os.Root,
+	bucketID, uploadRowID int64,
+	uploadID, key string,
+	partNumber int,
+	staged stagedPartFile,
+	res *quota.Reservation,
+) (storage.MultipartPart, error) {
+	unlockUpload := fb.uploadLock.Lock(uploadID)
+	defer unlockUpload()
+
+	if _, uErr := selectUpload(ctx, bucketID, key, uploadID); uErr != nil {
+		_ = root.Remove(staged.tmpRel)
+		if errors.Is(uErr, storage.ErrNoSuchUpload) {
+			_ = root.RemoveAll(staged.mpDirRel)
+		}
+		return storage.MultipartPart{}, uErr
 	}
 
-	partRel := path.Join(mpDirRel, fmt.Sprintf("%d.part", partNumber))
+	partRel := path.Join(staged.mpDirRel, fmt.Sprintf("%d.part", partNumber))
+	bakRel, err := fb.swapStagedPartFile(root, staged.mpDirRel, staged.tmpRel, partRel, partNumber)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+
+	var part storage.MultipartPart
+	err = fb.quota.WriteGateCommitWithInFlight(ctx, fb.gate, res, bucketID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
+		var txErr error
+		part, txErr = upsertFiletreePartTx(txCtx, bucketID, uploadRowID, uploadID, key, partNumber, staged.writtenSize, staged.md5Hex, otherInFlightBucketBytes)
+		return txErr
+	})
+	if err != nil {
+		rollbackStagedPartFile(root, staged.mpDirRel, partRel, bakRel, errors.Is(err, storage.ErrNoSuchUpload))
+		return storage.MultipartPart{}, err
+	}
+
+	if bakRel != "" {
+		_ = root.Remove(bakRel)
+	}
+	part.Checksum = staged.checksumVals
+	return part, nil
+}
+
+func (fb *FiletreeBackend) swapStagedPartFile(root *os.Root, mpDirRel, tmpRel, partRel string, partNumber int) (string, error) {
 	var bakRel string
 	if _, statErr := root.Stat(partRel); statErr == nil {
 		bakRel = path.Join(mpDirRel, fmt.Sprintf("%d.%s.bak", partNumber, uuid.NewString()))
 		if err := root.Rename(partRel, bakRel); err != nil {
 			_ = root.Remove(tmpRel)
-			return storage.MultipartPart{}, mapFSError(err)
+			return "", mapFSError(err)
 		}
 	}
 	if err := root.Rename(tmpRel, partRel); err != nil {
@@ -1574,103 +1702,100 @@ func (fb *FiletreeBackend) stageAndCommitPart(
 			_ = root.Rename(bakRel, partRel)
 		}
 		_ = root.Remove(tmpRel)
-		return storage.MultipartPart{}, mapFSError(err)
+		return "", mapFSError(err)
 	}
 	if !fb.devMode {
 		if err := layout.SyncRootDir(root, mpDirRel); err != nil {
-			if bakRel != "" {
-				_ = root.Rename(bakRel, partRel)
-			} else {
-				_ = root.Remove(partRel)
-			}
+			rollbackStagedPartFile(root, mpDirRel, partRel, bakRel, false)
+			return "", err
+		}
+	}
+	return bakRel, nil
+}
+
+func rollbackStagedPartFile(root *os.Root, mpDirRel, partRel, bakRel string, uploadMissing bool) {
+	if uploadMissing {
+		_ = root.RemoveAll(mpDirRel)
+		return
+	}
+	if bakRel != "" {
+		_ = root.Rename(bakRel, partRel)
+		return
+	}
+	_ = root.Remove(partRel)
+}
+
+func upsertFiletreePartTx(
+	txCtx context.Context,
+	bucketID, uploadRowID int64,
+	uploadID, key string,
+	partNumber int,
+	writtenSize int64,
+	md5Hex string,
+	otherInFlightBucketBytes int64,
+) (storage.MultipartPart, error) {
+	curBucket, bErr := selectBucketByID(txCtx, bucketID)
+	if bErr != nil {
+		return storage.MultipartPart{}, bErr
+	}
+	if _, uErr := selectUpload(txCtx, bucketID, key, uploadID); uErr != nil {
+		return storage.MultipartPart{}, uErr
+	}
+
+	existingPart, pErr := selectPartOptional(txCtx, uploadRowID, partNumber)
+	if pErr != nil {
+		return storage.MultipartPart{}, pErr
+	}
+
+	now := nowUTC(txCtx)
+	var oldPartSize int64
+	if existingPart != nil {
+		oldPartSize = existingPart.Size
+	}
+	if curBucket.MaxBytes > 0 && curBucket.LogicalBytes+otherInFlightBucketBytes-oldPartSize+writtenSize > curBucket.MaxBytes {
+		return storage.MultipartPart{}, storage.ErrQuotaExceeded
+	}
+	if existingPart != nil {
+		if _, err := db.Exec(txCtx, `
+			UPDATE multipart_parts
+			SET size = ?, etag = ?, blob_id = NULL, blob_offset = 0, updated_at = ?
+			WHERE id = ?`,
+			writtenSize, md5Hex, now, existingPart.ID,
+		); err != nil {
+			return storage.MultipartPart{}, err
+		}
+	} else {
+		if _, err := db.SelectOne[int64](txCtx, `
+			INSERT INTO multipart_parts (
+				multipart_upload_id, part_number, size, etag,
+				blob_id, blob_offset, created_at, updated_at
+			) VALUES (?, ?, ?, ?, NULL, 0, ?, ?)
+			RETURNING id`,
+			uploadRowID, partNumber, writtenSize, md5Hex, now, now,
+		); err != nil {
 			return storage.MultipartPart{}, err
 		}
 	}
 
-	var part storage.MultipartPart
-	err = fb.quota.WriteGateCommitWithInFlight(ctx, fb.gate, res, bucketID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
-		curBucket, bErr := selectBucketByID(txCtx, bucketID)
-		if bErr != nil {
-			return bErr
-		}
-		if _, uErr := selectUpload(txCtx, bucketID, key, uploadID); uErr != nil {
-			return uErr
-		}
-
-		existingPart, pErr := selectPartOptional(txCtx, uploadRowID, partNumber)
-		if pErr != nil {
-			return pErr
-		}
-
-		now := nowUTC(txCtx)
-		var oldPartSize int64
-		if existingPart != nil {
-			oldPartSize = existingPart.Size
-		}
-		if curBucket.MaxBytes > 0 && curBucket.LogicalBytes+otherInFlightBucketBytes-oldPartSize+writtenSize > curBucket.MaxBytes {
-			return storage.ErrQuotaExceeded
-		}
-		if existingPart != nil {
-			if _, err := db.Exec(txCtx, `
-				UPDATE multipart_parts
-				SET size = ?, etag = ?, blob_id = NULL, blob_offset = 0, updated_at = ?
-				WHERE id = ?`,
-				writtenSize, md5Hex, now, existingPart.ID,
-			); err != nil {
-				return err
-			}
-		} else {
-			if _, err := db.SelectOne[int64](txCtx, `
-				INSERT INTO multipart_parts (
-					multipart_upload_id, part_number, size, etag,
-					blob_id, blob_offset, created_at, updated_at
-				) VALUES (?, ?, ?, ?, NULL, 0, ?, ?)
-				RETURNING id`,
-				uploadRowID, partNumber, writtenSize, md5Hex, now, now,
-			); err != nil {
-				return err
-			}
-		}
-
-		deltaStaged := writtenSize - oldPartSize
-		if _, err := db.Exec(txCtx, `
-			UPDATE multipart_uploads
-			SET staged_bytes = staged_bytes + ?, updated_at = ?
-			WHERE id = ?`,
-			deltaStaged, now, uploadRowID,
-		); err != nil {
-			return err
-		}
-		if _, err := db.Exec(txCtx, `
-			UPDATE buckets
-			SET logical_bytes = logical_bytes + ?, updated_at = ?
-			WHERE id = ?`,
-			deltaStaged, now, bucketID,
-		); err != nil {
-			return err
-		}
-
-		part, err = selectPart(txCtx, uploadRowID, partNumber)
-		return err
-	})
-	if err != nil {
-		if errors.Is(err, storage.ErrNoSuchUpload) {
-			_ = root.RemoveAll(mpDirRel)
-		} else {
-			if bakRel != "" {
-				_ = root.Rename(bakRel, partRel)
-			} else {
-				_ = root.Remove(partRel)
-			}
-		}
+	deltaStaged := writtenSize - oldPartSize
+	if _, err := db.Exec(txCtx, `
+		UPDATE multipart_uploads
+		SET staged_bytes = staged_bytes + ?, updated_at = ?
+		WHERE id = ?`,
+		deltaStaged, now, uploadRowID,
+	); err != nil {
+		return storage.MultipartPart{}, err
+	}
+	if _, err := db.Exec(txCtx, `
+		UPDATE buckets
+		SET logical_bytes = logical_bytes + ?, updated_at = ?
+		WHERE id = ?`,
+		deltaStaged, now, bucketID,
+	); err != nil {
 		return storage.MultipartPart{}, err
 	}
 
-	if bakRel != "" {
-		_ = root.Remove(bakRel)
-	}
-	part.Checksum = checksumVals
-	return part, nil
+	return selectPart(txCtx, uploadRowID, partNumber)
 }
 
 func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in storage.CompleteMultipartUploadInput) (storage.Object, error) {

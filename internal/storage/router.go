@@ -439,6 +439,11 @@ func (s *Store) UploadPartCopy(ctx context.Context, in UploadPartCopyInput) (Mul
 	if getOut.Body != nil {
 		defer func() { _ = getOut.Body.Close() }()
 	}
+	if in.CopySourceRange != nil {
+		if _, err := in.CopySourceRange.ResolveCopyRange(getOut.Object.Size); err != nil {
+			return MultipartPart{}, err
+		}
+	}
 
 	contentLen := getOut.Object.Size
 	if getOut.ContentRange != nil {

@@ -462,10 +462,11 @@ func (rc *requestContext) handleListObjectsV1() error {
 	}
 
 	marker := q.Get("marker")
+	delimiter := q.Get("delimiter")
 	out, err := rc.svc.Store.ListObjectsV2(rc.ctx(), storage.ListObjectsInput{
 		Bucket:     bkt.Name,
 		Prefix:     prefix,
-		Delimiter:  q.Get("delimiter"),
+		Delimiter:  delimiter,
 		StartAfter: marker,
 		MaxKeys:    maxKeys,
 	})
@@ -475,10 +476,28 @@ func (rc *requestContext) handleListObjectsV1() error {
 
 	nextMarker := ""
 	if out.IsTruncated {
-		nextMarker = out.NextContinuationToken
+		if delimiter != "" {
+			nextMarker = lastReturnedListItem(out)
+		}
+		if nextMarker == "" {
+			nextMarker = out.NextContinuationToken
+		}
 	}
 	owner := rc.resolveBucketOwnerXML(&bkt)
 	return rc.writeXML(http.StatusOK, BuildListBucketResultV1(out, marker, nextMarker, encodingType, owner))
+}
+
+func lastReturnedListItem(out storage.ListObjectsOutput) string {
+	var last string
+	if len(out.Contents) > 0 {
+		last = out.Contents[len(out.Contents)-1].Key
+	}
+	if len(out.CommonPrefixes) > 0 {
+		if cp := out.CommonPrefixes[len(out.CommonPrefixes)-1].Prefix; cp > last {
+			last = cp
+		}
+	}
+	return last
 }
 
 func (rc *requestContext) handleListObjectsV2() error {
@@ -533,6 +552,7 @@ func (rc *requestContext) handleListObjectsV2() error {
 	}
 
 	out.ContinuationToken = rawToken
+	out.HasContinuationToken = q.Has("continuation-token")
 	if out.IsTruncated && out.NextContinuationToken != "" {
 		out.NextContinuationToken = encodeContinuationToken(out.NextContinuationToken)
 	} else {

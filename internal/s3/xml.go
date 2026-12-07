@@ -464,7 +464,7 @@ type ListBucketResultV2 struct {
 	MaxKeys               int               `xml:"MaxKeys"`
 	Delimiter             string            `xml:"Delimiter,omitempty"`
 	EncodingType          string            `xml:"EncodingType,omitempty"`
-	ContinuationToken     string            `xml:"ContinuationToken,omitempty"`
+	ContinuationToken     *string           `xml:"ContinuationToken,omitempty"`
 	NextContinuationToken string            `xml:"NextContinuationToken,omitempty"`
 	StartAfter            string            `xml:"StartAfter,omitempty"`
 	IsTruncated           bool              `xml:"IsTruncated"`
@@ -491,12 +491,15 @@ func BuildListBucketResultV2(out storage.ListObjectsOutput, encodingType string,
 		KeyCount:              out.KeyCount,
 		MaxKeys:               out.MaxKeys,
 		Delimiter:             maybeEncodeS3URL(out.Delimiter, urlEncode),
-		ContinuationToken:     out.ContinuationToken,
 		NextContinuationToken: out.NextContinuationToken,
 		StartAfter:            maybeEncodeS3URL(out.StartAfter, urlEncode),
 		IsTruncated:           out.IsTruncated,
 		Contents:              contents,
 		CommonPrefixes:        prefixes,
+	}
+	if out.ContinuationToken != "" || out.HasContinuationToken {
+		tok := out.ContinuationToken
+		res.ContinuationToken = &tok
 	}
 	if urlEncode {
 		res.EncodingType = "url"

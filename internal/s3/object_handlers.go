@@ -123,7 +123,10 @@ func writeUserMetadataHeaders(h http.Header, meta map[string]string) {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		h.Set("x-amz-meta-"+k, meta[k])
+		// Assign directly to the header map so net/http writes lowercase x-amz-meta-*
+		// names verbatim on the wire (CanonicalMIMEHeaderKey capitalizes them to
+		// X-Amz-Meta-Foo, breaking case-preserving S3 clients such as botocore).
+		h["x-amz-meta-"+strings.ToLower(k)] = []string{meta[k]}
 	}
 }
 
@@ -362,6 +365,14 @@ func (rc *requestContext) handleCopyObject() error {
 		Key:    rc.target.Key,
 	}); err != nil {
 		return err
+	}
+	if srcBkt.Name == dstBkt.Name && src.Key == rc.target.Key && !replaceMeta {
+		return WrapError(
+			http.StatusBadRequest,
+			"InvalidRequest",
+			"This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.",
+			ErrInvalidRequest,
+		)
 	}
 
 	var userMeta map[string]string

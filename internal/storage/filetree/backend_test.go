@@ -1172,3 +1172,266 @@ func TestFiletreeMultipartCompletionQuotaAndFailedPartPreservation(t *testing.T)
 		t.Fatalf("CompleteMultipartUpload h2 after failed part retry: %v", err)
 	}
 }
+
+type blockingReader struct {
+	first    []byte
+	rest     []byte
+	sentInit bool
+	started  chan struct{}
+	release  <-chan struct{}
+	offset   int
+}
+
+func (r *blockingReader) Read(p []byte) (int, error) {
+	if !r.sentInit {
+		r.sentInit = true
+		n := copy(p, r.first)
+		r.first = r.first[n:]
+		if len(r.first) == 0 {
+			close(r.started)
+			<-r.release
+		}
+		return n, nil
+	}
+	if len(r.first) > 0 {
+		n := copy(p, r.first)
+		r.first = r.first[n:]
+		return n, nil
+	}
+	if r.offset >= len(r.rest) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.rest[r.offset:])
+	r.offset += n
+	return n, nil
+}
+
+func TestFiletreeConcurrentOverlappingUploadPartNoDeadlock(t *testing.T) {
+	h := newTestHarness(t, true)
+	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "mp-race"}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	up, err := h.fb.CreateMultipartUpload(h.ctx, storage.CreateMultipartUploadInput{
+		Bucket: "mp-race",
+		Key:    "overlap.bin",
+	})
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload: %v", err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	partAFirst := []byte("AAAA")
+	partARest := bytes.Repeat([]byte("A"), storage.MinMultipartPartSize-len(partAFirst))
+	partB := bytes.Repeat([]byte("B"), storage.MinMultipartPartSize)
+	part2Data := []byte("tail-part-2")
+
+	slowReader := &blockingReader{
+		first:   partAFirst,
+		rest:    partARest,
+		started: started,
+		release: release,
+	}
+
+	type uploadRes struct {
+		part storage.MultipartPart
+		err  error
+	}
+	aDone := make(chan uploadRes, 1)
+	go func() {
+		p, uErr := h.fb.UploadPart(h.ctx, storage.UploadPartInput{
+			Bucket:        "mp-race",
+			Key:           "overlap.bin",
+			UploadID:      up.UploadID,
+			PartNumber:    1,
+			ContentLength: storage.MinMultipartPartSize,
+			Body:          slowReader,
+		})
+		aDone <- uploadRes{part: p, err: uErr}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first UploadPart to begin streaming")
+	}
+
+	// While goroutine A is mid-stream on part 1 of uploadID, overlapping retries
+	// on part 1 AND parallel uploads on part 2 of the SAME uploadID MUST complete
+	// without deadlocking on uploadLock.
+	bDone := make(chan uploadRes, 1)
+	go func() {
+		p, uErr := h.fb.UploadPart(h.ctx, storage.UploadPartInput{
+			Bucket:        "mp-race",
+			Key:           "overlap.bin",
+			UploadID:      up.UploadID,
+			PartNumber:    1,
+			ContentLength: int64(len(partB)),
+			Body:          bytes.NewReader(partB),
+		})
+		bDone <- uploadRes{part: p, err: uErr}
+	}()
+
+	select {
+	case resB := <-bDone:
+		if resB.err != nil {
+			close(release)
+			t.Fatalf("overlapping UploadPart 1 (B) failed: %v", resB.err)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("deadlock: overlapping UploadPart 1 blocked while first UploadPart was streaming")
+	}
+
+	part2, err := h.fb.UploadPart(h.ctx, storage.UploadPartInput{
+		Bucket:        "mp-race",
+		Key:           "overlap.bin",
+		UploadID:      up.UploadID,
+		PartNumber:    2,
+		ContentLength: int64(len(part2Data)),
+		Body:          bytes.NewReader(part2Data),
+	})
+	if err != nil {
+		close(release)
+		t.Fatalf("parallel UploadPart 2 failed: %v", err)
+	}
+
+	close(release)
+	resA := <-aDone
+	if resA.err != nil {
+		t.Fatalf("first UploadPart 1 (A) failed after release: %v", resA.err)
+	}
+
+	// Completing with the last-committed part 1 (A) + part 2 succeeds and preserves exact bytes.
+	if _, err := h.fb.CompleteMultipartUpload(h.ctx, storage.CompleteMultipartUploadInput{
+		Bucket:   "mp-race",
+		Key:      "overlap.bin",
+		UploadID: up.UploadID,
+		Parts: []storage.CompletePart{
+			{PartNumber: 1, ETag: resA.part.ETag},
+			{PartNumber: 2, ETag: part2.ETag},
+		},
+	}); err != nil {
+		t.Fatalf("CompleteMultipartUpload: %v", err)
+	}
+
+	got, err := h.fb.GetObject(h.ctx, storage.GetObjectInput{Bucket: "mp-race", Key: "overlap.bin"})
+	if err != nil {
+		t.Fatalf("GetObject: %v", err)
+	}
+	defer func() { _ = got.Body.Close() }()
+	gotBytes, err := io.ReadAll(got.Body)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	wantBytes := append(bytes.Repeat([]byte("A"), storage.MinMultipartPartSize), part2Data...)
+	if !bytes.Equal(gotBytes, wantBytes) {
+		t.Fatalf("assembled object length=%d mismatch want=%d", len(gotBytes), len(wantBytes))
+	}
+}
+
+func TestFiletreeListObjectsV2DelimiterStartAfterCommonPrefix(t *testing.T) {
+	h := newTestHarness(t, true)
+	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "delim-ft"}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	for _, k := range []string{"asdf", "boo/bar", "boo/baz/xyzzy", "cquux/bla", "cquux/thud"} {
+		if _, err := putBytes(t, h.fb, h.ctx, "delim-ft", k, []byte(k), storage.Preconditions{}); err != nil {
+			t.Fatalf("putBytes(%s): %v", k, err)
+		}
+	}
+	maxOne := 1
+	p, err := h.fb.ListObjectsV2(h.ctx, storage.ListObjectsInput{
+		Bucket:     "delim-ft",
+		Delimiter:  "/",
+		StartAfter: "boo/",
+		MaxKeys:    &maxOne,
+	})
+	if err != nil {
+		t.Fatalf("ListObjectsV2 StartAfter=boo/: %v", err)
+	}
+	if p.IsTruncated || len(p.Contents) != 0 || len(p.CommonPrefixes) != 1 || p.CommonPrefixes[0].Prefix != "cquux/" {
+		t.Fatalf("ListObjectsV2 StartAfter=boo/ = %+v, want [cquux/] non-truncated", p)
+	}
+}
+
+func TestFiletreeConcurrentOverlappingPutObjectNoDeadlock(t *testing.T) {
+	h := newTestHarness(t, true)
+	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "put-race"}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	if _, err := putBytes(t, h.fb, h.ctx, "put-race", "dual.bin", []byte("init"), storage.Preconditions{}); err != nil {
+		t.Fatalf("seed PutObject: %v", err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	bFirst := []byte("BBBB")
+	bRest := bytes.Repeat([]byte("B"), 1024-len(bFirst))
+	aBody := bytes.Repeat([]byte("A"), 1024)
+
+	slowB := &blockingReader{
+		first:   bFirst,
+		rest:    bRest,
+		started: started,
+		release: release,
+	}
+
+	bDone := make(chan error, 1)
+	go func() {
+		_, err := h.fb.PutObject(h.ctx, storage.PutObjectInput{
+			Bucket:        "put-race",
+			Key:           "dual.bin",
+			ContentLength: 1024,
+			Body:          slowB,
+		})
+		bDone <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first PutObject to begin streaming")
+	}
+
+	// Overlapping PutObject on the SAME key must complete while the first is mid-stream.
+	aDone := make(chan error, 1)
+	go func() {
+		_, err := h.fb.PutObject(h.ctx, storage.PutObjectInput{
+			Bucket:        "put-race",
+			Key:           "dual.bin",
+			ContentLength: int64(len(aBody)),
+			Body:          bytes.NewReader(aBody),
+		})
+		aDone <- err
+	}()
+
+	select {
+	case err := <-aDone:
+		if err != nil {
+			close(release)
+			t.Fatalf("overlapping PutObject (A) failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("deadlock: overlapping PutObject blocked while first PutObject was streaming")
+	}
+
+	close(release)
+	if err := <-bDone; err != nil {
+		t.Fatalf("first PutObject (B) failed after release: %v", err)
+	}
+
+	got, err := h.fb.GetObject(h.ctx, storage.GetObjectInput{Bucket: "put-race", Key: "dual.bin"})
+	if err != nil {
+		t.Fatalf("GetObject: %v", err)
+	}
+	defer func() { _ = got.Body.Close() }()
+	data, err := io.ReadAll(got.Body)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(data, bytes.Repeat([]byte("B"), 1024)) {
+		t.Fatalf("final object bytes corrupted: len=%d", len(data))
+	}
+}

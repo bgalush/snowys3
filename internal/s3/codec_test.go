@@ -484,6 +484,24 @@ func TestXMLEncodersAndURLEncoding(t *testing.T) {
 		t.Fatalf("ListBucketResultV2(fetchOwner=true) = %s (err=%v)", v2OwnerXML, err)
 	}
 
+	// Empty ContinuationToken is emitted when explicitly requested (HasContinuationToken=true)
+	// and omitted when not supplied.
+	v2EmptyTok, err := s3.MarshalXML(s3.BuildListBucketResultV2(storage.ListObjectsOutput{
+		Name:                 "photos",
+		MaxKeys:              1000,
+		HasContinuationToken: true,
+	}, "", false, nil))
+	if err != nil || !strings.Contains(string(v2EmptyTok), "<ContinuationToken></ContinuationToken>") {
+		t.Fatalf("ListBucketResultV2(HasContinuationToken=true) = %s (err=%v)", v2EmptyTok, err)
+	}
+	v2NoTok, err := s3.MarshalXML(s3.BuildListBucketResultV2(storage.ListObjectsOutput{
+		Name:    "photos",
+		MaxKeys: 1000,
+	}, "", false, nil))
+	if err != nil || strings.Contains(string(v2NoTok), "<ContinuationToken>") {
+		t.Fatalf("ListBucketResultV2(HasContinuationToken=false) should omit ContinuationToken: %s (err=%v)", v2NoTok, err)
+	}
+
 	// 3. CopyObjectResult, CopyPartResult, Initiate/CompleteMultipartUploadResult
 	obj := storage.Object{
 		Key:       "dst.bin",

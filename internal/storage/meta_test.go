@@ -207,6 +207,26 @@ func TestRangeParsingAndResolution(t *testing.T) {
 			t.Fatalf("ParseCopySourceRange(%q) err = %v, want ErrInvalidRange", badCopy, err)
 		}
 	}
+
+	// ResolveCopyRange strictly rejects End >= objectSize without clamping.
+	if rr, err := (storage.ByteRange{Start: 0, End: 4}).ResolveCopyRange(5); err != nil || rr.Start != 0 || rr.End != 4 || rr.Length != 5 {
+		t.Fatalf("ResolveCopyRange(0-4, 5) = %+v, err=%v", rr, err)
+	}
+	for _, badRange := range []storage.ByteRange{
+		{Start: 0, End: 5},
+		{Start: 0, End: 21},
+		{Start: 5, End: 6},
+		{Start: 3, End: 2},
+		{Start: 0, End: -1},
+		{Suffix: 3, End: -1},
+	} {
+		if _, err := badRange.ResolveCopyRange(5); !errors.Is(err, storage.ErrInvalidRange) {
+			t.Fatalf("ResolveCopyRange(%+v, 5) err = %v, want ErrInvalidRange", badRange, err)
+		}
+	}
+	if _, err := (storage.ByteRange{Start: 0, End: 0}).ResolveCopyRange(0); !errors.Is(err, storage.ErrInvalidRange) {
+		t.Fatalf("ResolveCopyRange(0-0, 0) err = %v, want ErrInvalidRange", err)
+	}
 }
 
 func TestEvaluatePreconditions(t *testing.T) {
@@ -216,12 +236,16 @@ func TestEvaluatePreconditions(t *testing.T) {
 		UpdatedAt: baseTime,
 	}
 
-	// Missing object cases.
-	if err := storage.EvaluatePreconditions(nil, storage.Preconditions{IfMatch: "*"}, true); !errors.Is(err, storage.ErrPreconditionFailed) {
-		t.Fatalf("nil obj IfMatch=* err = %v, want ErrPreconditionFailed", err)
+	// Missing object cases: AWS S3 conditional writes (isWrite=true) with If-Match
+	// on a nonexistent key return 404 NoSuchKey; read evaluation returns 412.
+	if err := storage.EvaluatePreconditions(nil, storage.Preconditions{IfMatch: "*"}, true); !errors.Is(err, storage.ErrNoSuchKey) {
+		t.Fatalf("nil obj write IfMatch=* err = %v, want ErrNoSuchKey", err)
+	}
+	if err := storage.EvaluatePreconditions(nil, storage.Preconditions{IfMatch: `"badetag"`}, true); !errors.Is(err, storage.ErrNoSuchKey) {
+		t.Fatalf("nil obj write IfMatch=badetag err = %v, want ErrNoSuchKey", err)
 	}
 	if err := storage.EvaluatePreconditions(nil, storage.Preconditions{IfMatch: `"abc123"`}, false); !errors.Is(err, storage.ErrPreconditionFailed) {
-		t.Fatalf("nil obj IfMatch=etag err = %v, want ErrPreconditionFailed", err)
+		t.Fatalf("nil obj read IfMatch=etag err = %v, want ErrPreconditionFailed", err)
 	}
 	if err := storage.EvaluatePreconditions(nil, storage.Preconditions{IfNoneMatch: "*"}, true); err != nil {
 		t.Fatalf("nil obj IfNoneMatch=* err = %v, want nil", err)
@@ -241,9 +265,14 @@ func TestEvaluatePreconditions(t *testing.T) {
 		t.Fatalf("IfMatch mismatch err = %v, want ErrPreconditionFailed", err)
 	}
 
-	// If-None-Match read vs write error mapping.
-	if err := storage.EvaluatePreconditions(obj, storage.Preconditions{IfNoneMatch: `W/"abc123"`}, false); !errors.Is(err, storage.ErrNotModified) {
-		t.Fatalf("read IfNoneMatch match err = %v, want ErrNotModified", err)
+	// If-None-Match read vs write error mapping (read returns *NotModifiedError carrying ETag + LastModified).
+	nmErr := storage.EvaluatePreconditions(obj, storage.Preconditions{IfNoneMatch: `W/"abc123"`}, false)
+	if !errors.Is(nmErr, storage.ErrNotModified) {
+		t.Fatalf("read IfNoneMatch match err = %v, want ErrNotModified", nmErr)
+	}
+	var notMod *storage.NotModifiedError
+	if !errors.As(nmErr, &notMod) || notMod.ETag != "abc123" || !notMod.LastModified.Equal(baseTime) {
+		t.Fatalf("read IfNoneMatch NotModifiedError = %+v, want ETag=abc123 LastModified=%v", notMod, baseTime)
 	}
 	if err := storage.EvaluatePreconditions(obj, storage.Preconditions{IfNoneMatch: "*"}, true); !errors.Is(err, storage.ErrPreconditionFailed) {
 		t.Fatalf("write IfNoneMatch=* err = %v, want ErrPreconditionFailed", err)

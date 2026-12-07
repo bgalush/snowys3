@@ -723,7 +723,7 @@ func (b *Backend) ListObjectsV2(ctx context.Context, in storage.ListObjectsInput
 			rest := strings.TrimPrefix(row.Key, in.Prefix)
 			if idx := strings.Index(rest, in.Delimiter); idx >= 0 {
 				cp := in.Prefix + rest[:idx+len(in.Delimiter)]
-				if cp == activeCP {
+				if cp <= cursor || cp == activeCP {
 					lastKey = row.Key
 					continue
 				}
@@ -1440,7 +1440,7 @@ func resolveCopyPartRange(copyRange *storage.ByteRange, objSize int64) (int64, i
 	if copyRange == nil {
 		return 0, objSize, nil
 	}
-	resolved, err := copyRange.Resolve(objSize)
+	resolved, err := copyRange.ResolveCopyRange(objSize)
 	if err != nil {
 		return 0, 0, err
 	}
