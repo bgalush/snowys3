@@ -24,6 +24,7 @@ import (
 	metricshandler "github.com/bgalush/snowys3/handlers/metrics"
 	"github.com/bgalush/snowys3/internal/audit"
 	imetrics "github.com/bgalush/snowys3/internal/metrics"
+	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/s3"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
@@ -45,6 +46,8 @@ type Config struct {
 	ListenAddr                string
 	PublicURL                 string
 	S3Domain                  string
+	WebsiteDomain             string
+	WebsiteCustomDomains      []string
 	SecretKey                 string
 	PreviousSecretKeys        []string
 	BootstrapAdminUsername    string
@@ -103,12 +106,17 @@ type Server struct {
 	Audit         *audit.Dispatcher
 	Logger        *slog.Logger
 
-	cfg            Config
-	s3Domain       string
-	s3Handler      http.Handler
-	metricsHandler http.Handler
-	tlsConfig      *tls.Config
-	lock           *layout.FileLock
+	cfg                  Config
+	s3Domain             string
+	websiteDomain        string
+	websiteCustomDomains map[string]struct{}
+	allowedHosts         map[string]struct{}
+	primaryControlHosts  map[string]struct{}
+	s3Handler            http.Handler
+	websiteHandler       *s3.WebsiteHandler
+	metricsHandler       http.Handler
+	tlsConfig            *tls.Config
+	lock                 *layout.FileLock
 
 	closeOnce sync.Once
 	closeErr  error
@@ -136,6 +144,10 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 
 	s3Domain := strings.ToLower(strings.Trim(strings.TrimSpace(cfg.S3Domain), "."))
 	if err := ValidatePublicURLAndS3Domain(cfg.PublicURL, s3Domain); err != nil {
+		return nil, err
+	}
+	websiteDomain, websiteCustomList, err := ValidateWebsiteRoutingConfig(s3Domain, cfg.WebsiteDomain, cfg.WebsiteCustomDomains)
+	if err != nil {
 		return nil, err
 	}
 
@@ -272,30 +284,37 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 
 	srv := &Server{
-		App:            app,
-		Dirs:           dirs,
-		ProxyResolver:  proxyResolver,
-		Metrics:        metricsReg,
-		Audit:          auditDisp,
-		Logger:         resolvedLogger,
-		cfg:            cfg,
-		s3Domain:       s3Domain,
-		metricsHandler: metricshandler.HandlerWithClientIP(cfg.MetricsPublic, metricsReg, proxyResolver.ClientIP),
-		tlsConfig:      tlsCfg,
-		lock:           lock,
+		App:                  app,
+		Dirs:                 dirs,
+		ProxyResolver:        proxyResolver,
+		Metrics:              metricsReg,
+		Audit:                auditDisp,
+		Logger:               resolvedLogger,
+		cfg:                  cfg,
+		s3Domain:             s3Domain,
+		websiteDomain:        websiteDomain,
+		websiteCustomDomains: makeHostSet(websiteCustomList),
+		allowedHosts:         makeHostSet(cfg.AllowedHosts),
+		primaryControlHosts:  buildPrimaryControlHostSet(cfg.ListenAddr, cfg.PublicURL, s3Domain),
+		metricsHandler:       metricshandler.HandlerWithClientIP(cfg.MetricsPublic, metricsReg, proxyResolver.ClientIP),
+		tlsConfig:            tlsCfg,
+		lock:                 lock,
+	}
+	s3Cfg := s3.Config{
+		S3Domain:      s3Domain,
+		BaseURL:       proxyResolver.EffectiveBaseURL,
+		RequestScheme: proxyResolver.EffectiveScheme,
+		ClientIP:      proxyResolver.ClientIP,
+		DevMode:       cfg.Dev,
+		Audit:         auditDisp,
+		Logger:        resolvedLogger,
 	}
 	if cfg.S3Handler != nil {
 		srv.s3Handler = cfg.S3Handler
 	} else {
-		srv.s3Handler = s3.NewHandler(s3.Config{
-			S3Domain: s3Domain,
-			BaseURL:  proxyResolver.EffectiveBaseURL,
-			ClientIP: proxyResolver.ClientIP,
-			DevMode:  cfg.Dev,
-			Audit:    auditDisp,
-			Logger:   resolvedLogger,
-		})
+		srv.s3Handler = s3.NewHandler(s3Cfg)
 	}
+	srv.websiteHandler = s3.NewWebsiteHandler(s3Cfg)
 	srv.Handler = http.HandlerFunc(srv.dispatch)
 
 	return srv, nil
@@ -318,6 +337,110 @@ func ValidatePublicURLAndS3Domain(publicURL, s3Domain string) error {
 		return fmt.Errorf("public-url host %q cannot be a subdomain of s3-domain %q (conflicts with virtual-hosted S3 bucket routing)", parsed.Hostname(), s3Domain)
 	}
 	return nil
+}
+
+// ValidateWebsiteRoutingConfig normalizes and validates --website-domain and --website-custom-domains
+// against --s3-domain so website host routing stays unambiguous and safe.
+func ValidateWebsiteRoutingConfig(s3Domain, websiteDomain string, customDomains []string) (string, []string, error) {
+	s3Domain = strings.ToLower(strings.Trim(strings.TrimSpace(s3Domain), "."))
+	normWeb := strings.ToLower(strings.Trim(strings.TrimSpace(websiteDomain), "."))
+	if normWeb != "" {
+		if err := validateDomainName("website-domain", normWeb); err != nil {
+			return "", nil, err
+		}
+		if s3Domain != "" && (normWeb == s3Domain || strings.HasSuffix(normWeb, "."+s3Domain)) {
+			return "", nil, fmt.Errorf("website-domain %q conflicts with s3-domain %q (virtual-hosted S3 routing takes precedence)", normWeb, s3Domain)
+		}
+	}
+
+	var normCustom []string
+	seen := make(map[string]struct{}, len(customDomains))
+	for _, raw := range customDomains {
+		h := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "."))
+		if h == "" {
+			continue
+		}
+		if err := validateDomainName("website-custom-domains", h); err != nil {
+			return "", nil, err
+		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		normCustom = append(normCustom, h)
+	}
+	return normWeb, normCustom, nil
+}
+
+func validateDomainName(flagName, host string) error {
+	if host == "" || len(host) > 255 {
+		return fmt.Errorf("invalid %s %q: must be a non-empty hostname", flagName, host)
+	}
+	if strings.Contains(host, "://") || strings.ContainsAny(host, " \t\r\n/:*?#[]") {
+		return fmt.Errorf("invalid %s %q: must be a bare hostname without scheme, port, path, or wildcard", flagName, host)
+	}
+	for i := range len(host) {
+		c := host[i]
+		if c < 0x20 || c == 0x7f {
+			return fmt.Errorf("invalid %s %q: contains control characters", flagName, host)
+		}
+	}
+	return nil
+}
+
+func makeHostSet(hosts []string) map[string]struct{} {
+	if len(hosts) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(hosts))
+	for _, raw := range hosts {
+		h := normalizeRequestHost(raw)
+		if h != "" {
+			set[h] = struct{}{}
+		}
+	}
+	return set
+}
+
+func buildPrimaryControlHostSet(listenAddr, publicURL, s3Domain string) map[string]struct{} {
+	set := map[string]struct{}{
+		"localhost": {},
+		"127.0.0.1": {},
+		"::1":       {},
+	}
+	if s3Domain != "" {
+		set[strings.ToLower(strings.Trim(strings.TrimSpace(s3Domain), "."))] = struct{}{}
+	}
+	if strings.TrimSpace(publicURL) != "" {
+		if parsed, err := url.Parse(strings.TrimSpace(publicURL)); err == nil && parsed.Hostname() != "" {
+			set[normalizeRequestHost(parsed.Hostname())] = struct{}{}
+		}
+	}
+	if strings.TrimSpace(listenAddr) != "" {
+		if host, _, err := net.SplitHostPort(listenAddr); err == nil {
+			h := normalizeRequestHost(host)
+			if h != "" && h != "0.0.0.0" && h != "::" && h != "*" {
+				set[h] = struct{}{}
+			}
+		} else if !strings.Contains(listenAddr, ":") {
+			if h := normalizeRequestHost(listenAddr); h != "" && h != "*" {
+				set[h] = struct{}{}
+			}
+		}
+	}
+	return set
+}
+
+func normalizeRequestHost(host string) string {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return ""
+	}
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
+	}
+	h = strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(h), "]"), "[")
+	return strings.ToLower(strings.TrimRight(h, "."))
 }
 
 func (s *Server) TLSEnabled() bool {
@@ -358,10 +481,50 @@ func (s *Server) Close() error {
 
 // dispatch is a raw top-level http.Handler (never http.ServeMux) so S3 keys containing
 // //, ., or .. are preserved without 301 redirects and SigV4 canonical URIs stay exact.
+//
+// Strict single-port host-routing precedence:
+//  1. <bucket>.<s3-domain> -> S3 REST virtual-hosted API (never Website).
+//  2. Primary --public-url host / bare --s3-domain / bare loopback IP -> Control Plane (/snowy*) + path-style S3 REST API (never Website).
+//  3. <bucket>.<website-domain> -> Website Handler for <bucket> (NEVER serves /snowy* Control Plane).
+//  4. Exact-FQDN host (not matching 1-3) authorized by --website-custom-domains OR --allowed-hosts
+//     where bucket named <host> exists AND has ?website configured -> Website Handler for <host>
+//     (NEVER serves /snowy* Control Plane).
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
+	// 1. Virtual-hosted S3 REST API takes highest precedence.
 	if _, isVirtualHost := extractVirtualHostedBucket(r.Host, s.s3Domain); isVirtualHost {
 		s.serveS3(w, r)
 		return
+	}
+
+	reqHost := normalizeRequestHost(r.Host)
+
+	// 2. Primary Control Plane / bare s3-domain / loopback hosts never route to Website.
+	if !s.isPrimaryControlHost(reqHost) {
+		// 3. <bucket>.<website-domain> -> Website Handler (never exposes /snowy*).
+		if webBucket, isWebsiteVH := extractVirtualHostedBucket(r.Host, s.websiteDomain); isWebsiteVH {
+			s.serveWebsite(w, r, webBucket, nil)
+			return
+		}
+
+		// 4. Exact-FQDN custom domain authorized by --website-custom-domains or --allowed-hosts.
+		_, inCustomDomains := s.websiteCustomDomains[reqHost]
+		_, inAllowedHosts := s.allowedHosts[reqHost]
+		if reqHost != "" && (inCustomDomains || inAllowedHosts) {
+			if naming.ValidBucketName(reqHost) && s.App != nil {
+				appCtx := s.App.Context(r.Context())
+				if svc := services.From(appCtx); svc != nil && svc.Store != nil {
+					if bkt, err := svc.Store.GetBucket(appCtx, reqHost); err == nil && bkt.WebsiteConfig != nil {
+						s.serveWebsite(w, r, bkt.Name, &bkt)
+						return
+					}
+				}
+			}
+			// A host explicitly listed ONLY in --website-custom-domains must never fall through to Control Plane.
+			if inCustomDomains && !inAllowedHosts {
+				s.serveWebsite(w, r, reqHost, nil)
+				return
+			}
+		}
 	}
 
 	rawPath := r.URL.Path
@@ -404,6 +567,22 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.serveS3(w, r)
+}
+
+func (s *Server) isPrimaryControlHost(reqHost string) bool {
+	if reqHost == "" {
+		return true
+	}
+	if _, ok := s.primaryControlHosts[reqHost]; ok {
+		return true
+	}
+	return net.ParseIP(reqHost) != nil
+}
+
+func (s *Server) serveWebsite(w http.ResponseWriter, r *http.Request, bucketName string, preloaded *storage.Bucket) {
+	s.Metrics.RecordHTTP(imetrics.PlaneS3, w, r, func(w http.ResponseWriter, r *http.Request) {
+		s.websiteHandler.ServeBucket(w, r.WithContext(s.App.Context(r.Context())), bucketName, preloaded)
+	})
 }
 
 func (s *Server) serveMetrics(w http.ResponseWriter, r *http.Request) {
@@ -469,7 +648,7 @@ func hasS3BucketQuery(r *http.Request) bool {
 	q := r.URL.Query()
 	for _, key := range []string{
 		"list-type", "uploads", "uploadId", "partNumber", "location", "versioning",
-		"encryption", "policy", "cors", "delete", "ownershipControls", "acl", "renameObject",
+		"encryption", "policy", "publicAccessBlock", "policyStatus", "website", "cors", "delete", "ownershipControls", "acl", "renameObject",
 		"prefix", "delimiter", "marker", "max-keys", "max-uploads", "max-parts",
 		"key-marker", "upload-id-marker", "part-number-marker", "continuation-token",
 		"start-after", "encoding-type", "fetch-owner", "x-id",

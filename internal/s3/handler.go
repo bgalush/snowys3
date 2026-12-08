@@ -38,6 +38,9 @@ type Config struct {
 	IdleTimeout time.Duration
 	// BaseURL optionally overrides external URL generation for Location XML elements.
 	BaseURL func(*http.Request) string
+	// RequestScheme optionally resolves the effective external scheme ("http" or "https")
+	// honoring trusted reverse proxies (used for Static Website Hosting redirects).
+	RequestScheme func(*http.Request) string
 	// ClientIP optionally resolves the caller IP honoring trusted reverse proxies.
 	ClientIP func(*http.Request) string
 	// DevMode indicates ephemeral development mode (allows plaintext HTTP SSE-C requests).
@@ -111,6 +114,9 @@ func buildRouteTable() map[routeKey]routeEntry {
 		{targetBucket, http.MethodPut, subPublicAccessBlock}:    {metrics.S3OpPutPublicAccessBlock, (*requestContext).handlePutPublicAccessBlock},
 		{targetBucket, http.MethodDelete, subPublicAccessBlock}: {metrics.S3OpDeletePublicAccessBlock, (*requestContext).handleDeletePublicAccessBlock},
 		{targetBucket, http.MethodGet, subPolicyStatus}:         {metrics.S3OpGetBucketPolicyStatus, (*requestContext).handleGetBucketPolicyStatus},
+		{targetBucket, http.MethodGet, subWebsite}:              {metrics.S3OpGetBucketWebsite, (*requestContext).handleGetBucketWebsite},
+		{targetBucket, http.MethodPut, subWebsite}:              {metrics.S3OpPutBucketWebsite, (*requestContext).handlePutBucketWebsite},
+		{targetBucket, http.MethodDelete, subWebsite}:           {metrics.S3OpDeleteBucketWebsite, (*requestContext).handleDeleteBucketWebsite},
 		{targetBucket, http.MethodGet, subPolicy}:               {metrics.S3OpGetBucketPolicy, (*requestContext).handleGetBucketPolicy},
 		{targetBucket, http.MethodPut, subPolicy}:               {metrics.S3OpPutBucketPolicy, (*requestContext).handlePutBucketPolicy},
 		{targetBucket, http.MethodDelete, subPolicy}:            {metrics.S3OpDeleteBucketPolicy, (*requestContext).handleDeleteBucketPolicy},
@@ -261,7 +267,7 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 	case targetBucket:
 		switch sub {
 		case subNone, subListType, subUploads, subLocation, subVersioning, subVersions, subTagging, subLifecycle,
-			subObjectLock, subEncryption, subPublicAccessBlock, subPolicyStatus, subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
+			subObjectLock, subEncryption, subPublicAccessBlock, subPolicyStatus, subWebsite, subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
 			return true
 		case subRetention, subLegalHold, subUploadID, subPartNumber, subPartNumberUploadID, subAttributes, subRenameObject:
 			return false
@@ -272,7 +278,7 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 		switch sub {
 		case subNone, subUploads, subTagging, subRetention, subLegalHold, subACL, subUploadID, subPartNumber, subPartNumberUploadID, subAttributes, subRenameObject:
 			return true
-		case subListType, subLocation, subVersioning, subVersions, subLifecycle, subObjectLock, subEncryption, subPublicAccessBlock, subPolicyStatus, subPolicy, subCORS, subDelete, subOwnershipControls:
+		case subListType, subLocation, subVersioning, subVersions, subLifecycle, subObjectLock, subEncryption, subPublicAccessBlock, subPolicyStatus, subWebsite, subPolicy, subCORS, subDelete, subOwnershipControls:
 			return false
 		default:
 			return false
@@ -307,7 +313,7 @@ func validateVersionIDParam(target requestTarget, method string) error {
 	case subTagging, subRetention, subLegalHold, subACL, subAttributes:
 		return nil
 	case subListType, subUploads, subLocation, subVersioning, subVersions, subLifecycle,
-		subObjectLock, subEncryption, subPublicAccessBlock, subPolicyStatus, subPolicy, subCORS, subDelete, subOwnershipControls,
+		subObjectLock, subEncryption, subPublicAccessBlock, subPolicyStatus, subWebsite, subPolicy, subCORS, subDelete, subOwnershipControls,
 		subUploadID, subPartNumberUploadID, subRenameObject:
 		return invalidArgError("versionId query parameter is not valid for this subresource.")
 	default:

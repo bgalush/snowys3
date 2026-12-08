@@ -121,6 +121,9 @@ func classifyS3Operation(op string) audit.Category {
 		metrics.S3OpPutPublicAccessBlock,
 		metrics.S3OpDeletePublicAccessBlock,
 		metrics.S3OpGetBucketPolicyStatus,
+		metrics.S3OpGetBucketWebsite,
+		metrics.S3OpPutBucketWebsite,
+		metrics.S3OpDeleteBucketWebsite,
 		metrics.S3OpGetBucketLifecycle,
 		metrics.S3OpPutBucketLifecycle,
 		metrics.S3OpDeleteBucketLifecycle,
@@ -166,7 +169,8 @@ func classifyS3Operation(op string) audit.Category {
 		metrics.S3OpGetBucketLocation,
 		metrics.S3OpGetBucketOwnershipControls,
 		metrics.S3OpListMultipartUploads,
-		metrics.S3OpListParts:
+		metrics.S3OpListParts,
+		metrics.S3OpWebsiteServe:
 		return audit.CategoryDataRead
 
 	default:

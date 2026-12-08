@@ -16,6 +16,30 @@ import (
 // MaxObjectKeyBytes is the maximum UTF-8 byte length permitted for an S3 object key.
 const MaxObjectKeyBytes = 1024
 
+// HeaderWebsiteRedirectLocation is the S3 per-object redirect header.
+const HeaderWebsiteRedirectLocation = "x-amz-website-redirect-location"
+
+// ParseWebsiteRedirectLocationHeader parses and validates the optional
+// x-amz-website-redirect-location header per AWS S3 (must start with "/",
+// "http://", or "https://"; <= 2048 bytes; valid UTF-8; no CRLF/control chars).
+func ParseWebsiteRedirectLocationHeader(h http.Header) (string, bool, error) {
+	vals := headerValuesCI(h, HeaderWebsiteRedirectLocation)
+	if len(vals) == 0 {
+		return "", false, nil
+	}
+	if len(vals) > 1 {
+		return "", false, invalidArgError("Multiple x-amz-website-redirect-location headers are not allowed.")
+	}
+	raw := vals[0]
+	if raw == "" {
+		return "", false, nil
+	}
+	if err := storage.ValidateWebsiteRedirectLocation(raw); err != nil {
+		return "", false, err
+	}
+	return raw, true, nil
+}
+
 // CopySource holds the parsed bucket, key, and optional versionId from x-amz-copy-source.
 type CopySource struct {
 	Bucket    string
