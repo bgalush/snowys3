@@ -3,7 +3,7 @@ title: Configuration Reference
 weight: 2
 ---
 
-SnowyS3 strictly separates **host/server configuration** (`snowy serve` / `snowy restore` / `snowy rotate-key`) from **client configuration** (remote Control-Plane and `snowy s3` commands):
+SnowyS3 strictly separates **host/server configuration** (`snowy serve` / `snowy restore` / `snowy rotate-key` / `snowy audit hash`) from **client configuration** (remote Control-Plane and `snowy s3` commands):
 
 - **Server (`snowy serve`):** Configured exclusively via CLI flags mapped 1:1 to `SNOWY_SERVER_*` environment variables (with `*_FILE` support for secrets). There is no `server.yaml` file and SnowyS3 never loads unprefixed `.env` globals.
 - **Client (`snowy <cmd>` / `snowy s3`):** Configured via CLI flags, `SNOWY_*` environment variables, and `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`~/.config/snowy/profiles.yaml`).
@@ -40,7 +40,7 @@ Configuration resolves in strict order (highest to lowest):
 | CLI Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--listen` | `SNOWY_SERVER_LISTEN` | `127.0.0.1:9000` | TCP bind address for the unified S3 + `/snowy` HTTP listener (`:9000` in OCI/systemd). |
-| `--dev` | `SNOWY_SERVER_DEV` | `false` | Ephemeral dev mode: temp data dir (unless `--data-dir` set), `memory` default bucket type, auto-seeded dev admin printed to `stderr`, ephemeral random 32-byte `SSE-S3` KEK, plaintext HTTP `SSE-C` allowed, skips `fsync` and shutdown backup. |
+| `--dev` | `SNOWY_SERVER_DEV` | `false` | Ephemeral dev mode: temp data dir (unless `--data-dir` set), `memory` default bucket type, auto-seeded dev admin printed to `stderr`, `text` diagnostic logs, `--audit-level=off`, ephemeral random 32-byte `SSE-S3` KEK, plaintext HTTP `SSE-C` allowed, skips `fsync` and shutdown backup. |
 | `--data-dir` | `SNOWY_SERVER_DATA_DIR` | `./data` | Root data directory containing `db/`, `cas/`, `buckets/`, and `backups/`. |
 | `--db-dir` | `SNOWY_SERVER_DB_DIR` | `<data-dir>/db` | Override directory for `snowy.sqlite` and `snowy.lock` (e.g., fast local NVMe). |
 | `--cas-dir` | `SNOWY_SERVER_CAS_DIR` | `<data-dir>/cas` | Override directory for CAS blobs (`blobs/`) and staging (`staging/`). |
@@ -54,7 +54,7 @@ Configuration resolves in strict order (highest to lowest):
 
 | CLI Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--secret-key` | `SNOWY_SERVER_SECRET_KEY` / `*_FILE` | *(unset)* | Persistent master encryption key (redacted from logs/errors). Derives domain-separated HKDF-SHA256 subkeys for S3 `secret_access_key` rows (`"snowy-s3-credential-v1"`) and `SSE-S3` blob DEKs (`"snowy-sse-s3-kek-v1"`, `encv1:`). Required in production for `SSE-S3` and key rotation. |
+| `--secret-key` | `SNOWY_SERVER_SECRET_KEY` / `*_FILE` | *(unset)* | Persistent master encryption key (redacted from logs/errors). Derives domain-separated HKDF-SHA256 subkeys for S3 `secret_access_key` rows (`"snowy-s3-credential-v1"`), `SSE-S3` blob DEKs (`"snowy-sse-s3-kek-v1"`, `encv1:`), and audit PII HMAC redaction (`"snowys3-audit-pii-hmac-v1"`). Required in production for `SSE-S3`, key rotation, and `--audit-redact-pii=hmac`. |
 | `--previous-secret-keys` | `SNOWY_SERVER_PREVIOUS_SECRET_KEYS` / `*_FILE` | *(unset)* | Comma-separated prior master keys (redacted from logs/errors) for zero-downtime decryption of existing `s3_credentials.secret_access_key` and `blobs.wrapped_dek` during master key rotation. Requires `--secret-key` to be set. |
 | `--bootstrap-admin-username` | `SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME` | *(unset)* | Declarative first-boot `human` `admin` username (must be paired with `--bootstrap-admin-password`). |
 | `--bootstrap-admin-password` | `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD` / `*_FILE` | *(unset)* | Declarative first-boot `human` `admin` password (must be paired with `--bootstrap-admin-username`). |
@@ -81,6 +81,22 @@ Configuration resolves in strict order (highest to lowest):
 | `--backup-interval` | `SNOWY_SERVER_BACKUP_INTERVAL` | `24h` | Interval between scheduled online `VACUUM INTO` SQLite backups (`0` disables scheduled backups). |
 | `--backup-retention` | `SNOWY_SERVER_BACKUP_RETENTION` | `7` | Number of backup snapshots to retain in `BackupDir` (`0` keeps all snapshots). |
 
+### Diagnostic Logging & Audit Trail
+
+| CLI Flag | Environment Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--log-level` | `SNOWY_SERVER_LOG_LEVEL` | `info` | Minimum diagnostic log level emitted to `stderr`: `debug`, `info`, `warn`, or `error`. |
+| `--log-format` | `SNOWY_SERVER_LOG_FORMAT` | `json` (`text` in `--dev`) | Diagnostic `slog` format on `stderr`: `json` or `text`. |
+| `--audit-level` | `SNOWY_SERVER_AUDIT_LEVEL` | `mutations` (`off` in `--dev`) | Tiered audit scope: `off`, `control`, `mutations` (control + client S3 writes + background system mutations), or `all` (adds S3 `data_read` events with zero SQLite writes). |
+| `--audit-mode` | `SNOWY_SERVER_AUDIT_MODE` | `best-effort` | Audit delivery mode: `best-effort` (1-stage `outcome`, fail-open) or `strict` (Vault-style 2-stage synchronous `intent` + `outcome` with file `fsync` and fail-closed `503` / destructive background mutator pause when all sinks fail). |
+| `--audit-log-path` | `SNOWY_SERVER_AUDIT_LOG_PATH` | *(unset)* | File path for append-only JSONL audit records (`0750` parent dir, `0600` files, `SIGHUP` reopen). When unset, audit JSONL writes to `stdout`; when set, switches exclusively to the file sink unless `--audit-stdout=true` is also set. |
+| `--audit-stdout` | `SNOWY_SERVER_AUDIT_STDOUT` | `false` | When `--audit-log-path` is set, also mirror audit JSONL records to `stdout` for dual-sink redundancy (`file` + `stdout` quorum). |
+| `--audit-log-max-size` | `SNOWY_SERVER_AUDIT_LOG_MAX_SIZE` | `100MiB` | Maximum size of the active audit log file before built-in rotation (`0` disables built-in size rotation for external `logrotate` + `SIGHUP`). |
+| `--audit-log-max-backups` | `SNOWY_SERVER_AUDIT_LOG_MAX_BACKUPS` | `10` | Maximum number of rotated audit log files to retain (`0` keeps all rotated files). |
+| `--audit-log-max-age` | `SNOWY_SERVER_AUDIT_LOG_MAX_AGE` | `30d` | Maximum age of rotated audit log files before pruning (`0` disables age pruning). |
+| `--audit-log-compress` | `SNOWY_SERVER_AUDIT_LOG_COMPRESS` | `true` | Gzip-compress rotated audit log backups (`.gz`, mode `0600`). |
+| `--audit-redact-pii` | `SNOWY_SERVER_AUDIT_REDACT_PII` | `none` | Redaction mode for `key` and `source_ip` in audit records: `none` (verbatim), `hmac` (deterministic HKDF-SHA256 `hmac-sha256:<hex>` requiring persistent `--secret-key`), or `omit`. |
+
 ### Networking, Reverse Proxy, Metrics & TLS
 
 | CLI Flag | Environment Variable | Default | Description |
@@ -94,7 +110,7 @@ Configuration resolves in strict order (highest to lowest):
 | `--tls-key` | `SNOWY_SERVER_TLS_KEY` | *(unset)* | Path to PEM TLS private key file (must be paired with `--tls-cert`). |
 
 {{< callout type="warning" >}}
-`--tls-cert` and `--tls-key` must always be configured together. Likewise, `--bootstrap-admin-username` and `--bootstrap-admin-password` must be set together, and `--previous-secret-keys` requires `--secret-key`. Mismatched pairs fail fast before binding the listener.
+`--tls-cert` and `--tls-key` must always be configured together. Likewise, `--bootstrap-admin-username` and `--bootstrap-admin-password` must be set together, `--previous-secret-keys` requires `--secret-key`, and `--audit-redact-pii=hmac` requires a persistent `--secret-key` (even in `--dev`). Invalid combinations fail fast before binding the listener.
 {{< /callout >}}
 
 ### Production Encryption Guards vs. `--dev` Mode
@@ -107,9 +123,9 @@ Outside `--dev` mode, SnowyS3 fails closed on unsafe encryption configurations:
 
 ---
 
-## Offline Host Flags (`snowy restore` & `snowy rotate-key`)
+## Offline Host Flags (`snowy restore`, `snowy rotate-key` & `snowy audit hash`)
 
-Both offline host commands accept the same split-volume directory flags and `SNOWY_SERVER_*_DIR` environment variables as `snowy serve` (and never inherit client `--addr`, `--token`, or `--profile` flags):
+`snowy restore` and `snowy rotate-key` accept the same split-volume directory flags and `SNOWY_SERVER_*_DIR` environment variables as `snowy serve` (and never inherit client `--addr`, `--token`, or `--profile` flags):
 
 - `--data-dir` (`SNOWY_SERVER_DATA_DIR`)
 - `--db-dir` (`SNOWY_SERVER_DB_DIR`)
@@ -119,11 +135,19 @@ Both offline host commands accept the same split-volume directory flags and `SNO
 
 Additional command-specific flags:
 
-- **`snowy restore <snapshot-file>`:** `-y`, `--yes` — Confirm restore without interactive prompt.
+- **`snowy restore <snapshot-file>`:**
+  - `-y`, `--yes` — Confirm restore without interactive prompt.
+  - `--log-level` (`SNOWY_SERVER_LOG_LEVEL`, default `info`), `--log-format` (`SNOWY_SERVER_LOG_FORMAT`, default `json`) — Configure `run_id`-correlated `slog` diagnostics emitted to `stderr`.
+  - `--audit-level` (`SNOWY_SERVER_AUDIT_LEVEL`, default `mutations`), `--audit-log-path` (`SNOWY_SERVER_AUDIT_LOG_PATH`), `--audit-stdout` (`SNOWY_SERVER_AUDIT_STDOUT`, default `false`) — Record the `run_id`-correlated `system_mutation` (`Restore.Run`) JSONL audit event to a file and/or `stdout`.
 - **`snowy rotate-key`:**
   - `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `SNOWY_SERVER_SECRET_KEY_FILE`) — New persistent master key to wrap envelopes onto (required; redacted from logs/errors).
   - `--previous-secret-keys` (`SNOWY_SERVER_PREVIOUS_SECRET_KEYS` / `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE`) — Comma-separated previous master key(s) used to unwrap existing envelopes (required; redacted from logs/errors).
   - `-o`, `--output` (`table` | `json` | `yaml`, default `table`) — Rotation summary output format.
+- **`snowy audit hash [value]`:** Strictly offline host hash utility (never accesses `--data-dir`, SQLite, or the network):
+  - `--stdin` — Read newline-delimited values from `stdin` and print one `hmac-sha256:<hex>` digest per line.
+  - `--secret-key` (`SNOWY_SERVER_SECRET_KEY`) — Persistent master key used to derive the `"snowys3-audit-pii-hmac-v1"` HMAC key (redacted from logs/errors).
+  - `--secret-key-file` (`SNOWY_SERVER_SECRET_KEY_FILE`) — Path to file containing the persistent master key (whitespace trimmed).
+  - `--json` / `-o`, `--output` (`text` | `json` | `yaml`, default `text`) — Format output as plain digest lines (`text`) or structured `{value, hash}` objects (`json`/`yaml`).
 
 ---
 

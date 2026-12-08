@@ -1,9 +1,89 @@
 ---
-title: Operations, Backups & Integrity
+title: Operations, Audit, Backups & Integrity
 weight: 6
 ---
 
-SnowyS3 is designed for safe, low-maintenance single-node operation with built-in SQLite backups, offline disaster recovery, zero-downtime and offline master key rotation, scheduled bucket lifecycle sweeps, encryption-aware background integrity verification, and Prometheus observability.
+SnowyS3 is designed for safe, low-maintenance single-node operation with 12-factor structured diagnostics, a dedicated off-SQLite append-only audit trail, built-in SQLite backups, offline disaster recovery, zero-downtime and offline master key rotation, scheduled bucket lifecycle sweeps, encryption-aware background integrity verification, and Prometheus observability.
+
+## Diagnostic Logging & Audit Trail
+
+SnowyS3 separates operational diagnostics from the security and data-plane audit trail using a strict **3-stream logging model**:
+
+| Stream | Destination | Format | Purpose |
+| :--- | :--- | :--- | :--- |
+| **Diagnostics (`slog`)** | `stderr` (always) | `json` in prod, `text` in `--dev` (`--log-format`) | Boot/shutdown summaries, 5xx/CAS/SSE/SQLite errors, background worker cycles (`sweeper`, `scrubber`, `lifecycle`, `backups`, `watch`, `restore`), and rate-limited audit sink errors. |
+| **Audit (`stdout`)** | `stdout` (default when `--audit-log-path` is unset, or paired with `--audit-stdout=true`) | Append-only JSONL (`"schema_version": 1`, `"stream": "audit"`) | 12-factor container/journald ingestion of security and data-plane audit events without touching SQLite. |
+| **Audit (`file`)** | `--audit-log-path` (`0750` parent dir, `0600` files) | Append-only JSONL (`"schema_version": 1`, `"stream": "audit"`) | Dedicated local audit log with zero-dependency pure-Go size/backup/age/gzip rotation, per-write `fsync` under `strict`, and `SIGHUP` reopen for external `logrotate`. |
+
+- **Strictly Off-SQLite:** `internal/audit/` never writes to SQLite, preserving lock-free zero-SQLite-write S3 `GET`/`Range` reads and ensuring the audit trail survives SQLite corruption or `--db-dir` exhaustion.
+- **Unified Correlation:** One configured `*slog.Logger` is shared across `laravel.App`, `internal/server/`, `internal/s3/`, Control-Plane `handlers/`, and background workers via `slog.*Context(ctx, ...)`, propagating `request_id` (matching `x-amz-request-id` / `X-Request-Id`), `run_id` (background workers and `snowy restore`), `job_id`, `workflow_run`, and optional W3C `traceparent` / OpenTelemetry `trace_id` and `span_id`.
+
+### Tiered Audit Scopes (`--audit-level`)
+
+| Level | Categories Recorded | Notes |
+| :--- | :--- | :--- |
+| `off` | None | Default in `--dev` mode; keeps local terminal output clean. |
+| `control` | `control` | Authentication (`bootstrap`, `login`, `logout`, failures), users, tokens, S3 keys, grants/RBAC, bucket configuration/encryption/lock/lifecycle/policy/CORS, master key rotation, and backup APIs. |
+| `mutations` | `control`, `data_mutation`, `system_mutation` | **Production default.** Captures 100% of Control-Plane changes, client S3 writes/deletes/multipart/tagging/lock mutations, and server-initiated mutations (orphan sweeper unlinks, scrubber corruption flags, lifecycle expirations, `filetree --watch` syncs/prunes, and `snowy restore`) without read-volume noise. |
+| `all` | `control`, `data_mutation`, `system_mutation`, `data_read` | Adds every S3 read/list operation (`GetObject`, `HeadObject`, `ListObjects*`, `ListObjectVersions`, `ListBuckets`, `GetObjectAttributes`, `GetObjectTagging`), including anonymous and presigned URL traffic (`actor.auth_type`), with zero SQLite writes. |
+
+### Delivery Modes: `best-effort` vs. `strict` (2-Stage Fail-Closed & Quorum)
+
+- **`--audit-mode=best-effort` *(default)*:** Emits a single `"stage": "outcome"` JSONL record after each audited operation (`fsync` disabled). If a sink fails, SnowyS3 increments `snowy_audit_sink_errors_total{sink}`, marks `audit.healthy: false` on `GET /snowy/api/v1/status` (degrading overall `status`), emits a rate-limited `slog.Error` to `stderr`, and increments `snowy_audit_dropped_total` if all sinks fail—never blocking S3 or Control-Plane traffic.
+- **`--audit-mode=strict` (Vault-Style 2-Stage Fail-Closed):**
+  1. **Pre-Execution `intent`:** Synchronously writes `"stage": "intent"` (with per-write `fsync` on file sinks) *before* mutating state.
+  2. **Post-Execution `outcome`:** Synchronously writes `"stage": "outcome"` (with `fsync`) after the operation completes.
+  3. **Multi-Sink Quorum:** Dispatch succeeds if **at least one** configured sink succeeds. Pair `--audit-log-path` with `--audit-stdout=true` so a full audit disk fails over seamlessly to `stdout` while incrementing `snowy_audit_sink_errors_total{sink="file"}`.
+  4. **Pre-Mutation `503` Rejection & Probe Exemption:** If **all** configured sinks fail during `"intent"`, SnowyS3 aborts the request *before* mutating state with `503 Service Unavailable` (S3 XML `ServiceUnavailable` on `/` or uniform JSON `503` on `/snowy/api/v1/*`). `/snowy/healthz` and `/snowy/readyz` remain exempt from auditing so orchestrator liveness/readiness probes stay reachable.
+  5. **Destructive Background Mutator Pause:** Under `strict`, the orphan sweeper and bucket lifecycle expiration worker emit `"stage": "intent"` before unlinking blobs or expiring objects/versions/multiparts; if all sinks fail, they log a loud `slog.Error`, pause/skip destructive deletions for that cycle, and retry on the next tick once a sink recovers.
+
+### Always-On Secret Denylist & PII Redaction (`hmac` / `omit`)
+
+SnowyS3 enforces an **always-on, non-disableable secret denylist** across both diagnostic and audit logs: `Authorization`, SigV4 signatures, `X-Amz-Signature`, `X-Amz-Security-Token`, `x-amz-server-side-encryption-customer-key` (`SSE-C`), Bearer tokens, session cookies, passwords, `--secret-key`, `--previous-secret-keys`, and request/response bodies are never logged.
+
+For privacy/compliance environments where object keys or client IPs are considered PII, configure `--audit-redact-pii`:
+
+- `none` *(default)*: Emits `key` and `source_ip` verbatim (after control-character sanitization).
+- `hmac`: Replaces non-empty `key` and `source_ip` with deterministic `hmac-sha256:<hex>` digests derived from `--secret-key` via domain-separated `HKDF-SHA256` (`info = "snowys3-audit-pii-hmac-v1"`). Requires a persistent `--secret-key` at startup (fails fast otherwise, even in `--dev`).
+- `omit`: Removes `key` and `source_ip` completely from emitted JSONL records.
+
+Use the offline `snowy audit hash` host command to compute identical lookup tokens when investigating `hmac`-redacted audit logs (no network or SQLite access):
+
+```sh
+# Hash a single object key or IP address
+snowy audit hash hr/alice-passport.pdf --secret-key-file /etc/snowy/master-key
+
+# Batch-hash newline-delimited values from stdin
+printf "hr/alice-passport.pdf\n203.0.113.42\n" | \
+  SNOWY_SERVER_SECRET_KEY_FILE=/etc/snowy/master-key snowy audit hash --stdin
+
+# Search rotated audit logs for the resulting token
+zgrep "hmac-sha256:<digest>" /var/log/snowy/audit.jsonl*
+```
+
+### Built-In Audit Rotation & `SIGHUP` External `logrotate`
+
+When `--audit-log-path` is configured, SnowyS3 creates parent directories (`0750`) and active/rotated files (`0600`) and rotates automatically using pure-Go stdlib code controlled by `--audit-log-max-size` (default `100MiB`), `--audit-log-max-backups` (default `10`), `--audit-log-max-age` (default `30d`), and `--audit-log-compress` (default `true`).
+
+To delegate rotation to system `logrotate` instead, disable built-in size rotation (`--audit-log-max-size=0`) and send `SIGHUP` to `snowy serve` after renaming the file—SnowyS3 reopens `--audit-log-path` cleanly without dropping HTTP/S3 connections:
+
+```text
+# /etc/logrotate.d/snowy-audit
+/var/log/snowy/audit.jsonl {
+    daily
+    rotate 30
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0600 snowy snowy
+    postrotate
+        systemctl kill -s HUP snowy.service
+    endscript
+}
+```
+
+---
 
 ## Master Key Rotation Runbook
 
@@ -58,7 +138,7 @@ sudo systemctl start snowy.service
 - `snowy rotate-key` acquires the exclusive `<DBDir>/snowy.lock` (failing fast if `snowy serve` is still running), requires persistent `--secret-key` and `--previous-secret-keys`, never logs or prints raw key material, and outputs `{rewrapped_blobs, rewrapped_credentials, skipped_current}`.
 
 {{< callout type="info" >}}
-**What about `SSE-C` objects?** Because SnowyS3 never persists customer-provided keys (`wrapped_dek IS NULL`), `SSE-C` objects are unaffected by server master key rotation. To rotate a customer's `SSE-C` key, issue an S3 `CopyObject` supplying both `--sse-c-copy-source-key-file` (old key) and `--sse-c-key-file` (new key).
+**What about `SSE-C` objects and `--audit-redact-pii=hmac`?** Because SnowyS3 never persists customer-provided keys (`wrapped_dek IS NULL`), `SSE-C` objects are unaffected by server master key rotation—rotate a customer's `SSE-C` key via S3 `CopyObject` with `--sse-c-copy-source-key-file` and `--sse-c-key-file`. Note that `--audit-redact-pii=hmac` derives its HMAC key from the active `--secret-key`, so after rotating `--secret-key` new audit records will hash under the new key; pass either the current or archived key to `snowy audit hash` when searching historical logs.
 {{< /callout >}}
 
 ---
@@ -156,7 +236,7 @@ For split-volume deployments, pass the same `--db-dir`, `--cas-dir`, `--buckets-
    - **`cas` buckets:** Prunes dangling `objects` (across current and noncurrent versions), `blobs`, `multipart_parts`, and `multipart_uploads` rows whose backing blob files were deleted after the snapshot, promoting remaining versions as needed.
    - **`filetree` buckets:** Reconciles **bidirectionally**—prunes rows for files missing on disk, re-hashes modified files, and indexes files added after the snapshot.
    - **`memory` buckets:** Preserves bucket definitions (including versioning status, Object Lock configuration, default encryption `default_sse_algorithm`, bucket tags, and lifecycle configuration) while zeroing `logical_bytes` and `object_count` and pruning stale multipart rows.
-5. **Version-Aware Quota Recomputation:** Recomputes all bucket `logical_bytes` and `object_count` counters accurately across current versions, noncurrent versions, and delete markers (`0` bytes / `1` object count) and prints a recovery summary.
+5. **Version-Aware Quota Recomputation & Audit Recording:** Recomputes all bucket `logical_bytes` and `object_count` counters accurately across current versions, noncurrent versions, and delete markers (`0` bytes / `1` object count), emits `run_id`-correlated `slog` diagnostics (`stderr`) and `system_mutation` audit records, and prints a recovery summary.
 
 ---
 
@@ -195,7 +275,7 @@ Verifies stored data in the background ordered by oldest `last_verified_at`:
 | `GET /snowy` | None | Minimal static HTML status page (shows version, OpenAPI link, and `Status: OK` / `Status: Degraded`). |
 | `GET /snowy/healthz` | None | Liveness probe (`200 OK` immediately). |
 | `GET /snowy/readyz` | None | Readiness probe (verifies SQLite responsiveness before returning `200 OK`). |
-| `GET /snowy/api/v1/status` | None | JSON server status, version, bucket count, corruption counts, and scrubber summary. |
+| `GET /snowy/api/v1/status` | None | JSON server status, version, bucket count, corruption counts, scrubber summary, and safe `audit` summary (`enabled`, `level`, `mode`, `redact_pii`, active `sinks` names without paths, `healthy`, `dropped_total`, `sink_errors_total`). |
 | `GET /snowy/api/v1/openapi.json` | None | Self-documenting OpenAPI 3.1 specification for `/snowy/api/v1/*`. |
 | `GET /snowy/metrics` | `admin` or `auditor` Bearer token *(unless `--metrics-public`)* | Prometheus exposition format metrics. |
 
@@ -218,12 +298,38 @@ All labels use strictly bounded enums or bucket names—never S3 object keys, en
 | `snowy_lifecycle_expired_objects_total` | Counter | `bucket` | Total current objects and orphaned delete markers expired by lifecycle rules per bucket. |
 | `snowy_lifecycle_expired_versions_total` | Counter | `bucket` | Total noncurrent object versions permanently expired by lifecycle rules per bucket. |
 | `snowy_lifecycle_aborted_multiparts_total` | Counter | `bucket` | Total incomplete multipart uploads aborted by lifecycle rules per bucket. |
+| `snowy_audit_events_total` | Counter | `category`, `outcome` | Total audit events recorded (`category` ∈ `control\|data_mutation\|data_read\|system_mutation`, `outcome` ∈ `success\|denied\|error`). |
+| `snowy_audit_dropped_total` | Counter | — | Total audit events dropped because all configured audit sinks failed. |
+| `snowy_audit_sink_errors_total` | Counter | `sink` | Total audit sink write or reopen errors by bounded sink name (`stdout` or `file`). |
 
 Standard Go runtime metrics (`go_info`, `go_goroutines`, `go_threads`, `go_memstats_*`, `go_gc_duration_seconds`) are also exported.
 
 ---
 
 ## Deployment
+
+### 12-Factor Docker / Containers & `journald`
+
+In container and `journald` environments, leave `--audit-log-path` unset so SnowyS3 writes structured JSON diagnostics to `stderr` and append-only JSONL audit records (`"stream": "audit"`) to `stdout`. Log shippers (Fluent Bit, Vector, OpenTelemetry Collector, Promtail) can route the two streams independently by file descriptor (`stderr` vs. `stdout`) or by matching `"stream": "audit"`:
+
+```sh
+# 12-factor production container: JSON diagnostics on stderr, mutations audit JSONL on stdout
+docker run --rm -p 9000:9000 \
+  -v snowy-data:/data \
+  -e SNOWY_SERVER_LOG_LEVEL=info \
+  -e SNOWY_SERVER_AUDIT_LEVEL=mutations \
+  ghcr.io/bgalush/snowys3:latest
+
+# High-assurance dual-sink container: rotating file + stdout quorum under strict fail-closed mode
+docker run --rm -p 9000:9000 \
+  -v snowy-data:/data \
+  -v snowy-audit:/var/log/snowy \
+  -e SNOWY_SERVER_AUDIT_LEVEL=all \
+  -e SNOWY_SERVER_AUDIT_MODE=strict \
+  -e SNOWY_SERVER_AUDIT_LOG_PATH=/var/log/snowy/audit.jsonl \
+  -e SNOWY_SERVER_AUDIT_STDOUT=true \
+  ghcr.io/bgalush/snowys3:latest
+```
 
 ### systemd (Linux)
 
@@ -238,7 +344,7 @@ sudo systemctl enable --now snowy.service
 sudo journalctl -u snowy.service -f
 ```
 
-When using split volumes (`SNOWY_SERVER_DB_DIR`, `SNOWY_SERVER_CAS_DIR`, `SNOWY_SERVER_BUCKETS_DIR`, `SNOWY_SERVER_BACKUP_DIR`), grant systemd write access via a drop-in override:
+When using split volumes (`SNOWY_SERVER_DB_DIR`, `SNOWY_SERVER_CAS_DIR`, `SNOWY_SERVER_BUCKETS_DIR`, `SNOWY_SERVER_BACKUP_DIR`) or file-backed audit logs (`SNOWY_SERVER_AUDIT_LOG_PATH=/var/log/snowy/audit.jsonl`), grant systemd write access via a drop-in override:
 
 ```sh
 sudo systemctl edit snowy.service
@@ -246,7 +352,7 @@ sudo systemctl edit snowy.service
 
 ```ini
 [Service]
-ReadWritePaths=/mnt/nvme/snowy-db /mnt/nas/snowy-cas /mnt/nas/snowy-buckets /mnt/backup/snowy-backups
+ReadWritePaths=/mnt/nvme/snowy-db /mnt/nas/snowy-cas /mnt/nas/snowy-buckets /mnt/backup/snowy-backups /var/log/snowy
 ```
 
 ### Reverse Proxy & TLS
