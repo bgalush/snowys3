@@ -210,9 +210,12 @@ func Authorize(ctx context.Context, cred *Credential, bucket *storage.Bucket, re
 }
 
 // AuthorizeAnonymous checks whether an unauthenticated request requiring
-// opAnonymousLevel is permitted by bucket.AnonymousAccess.
+// opAnonymousLevel is permitted by bucket.AnonymousAccess and bucket.PublicAccessBlock.
 func AuthorizeAnonymous(bucket *storage.Bucket, opAnonymousLevel storage.AnonymousAccess) error {
 	if bucket == nil {
+		return ErrAccessDenied
+	}
+	if bucket.PublicAccessBlock.RestrictsPublicBuckets() {
 		return ErrAccessDenied
 	}
 

@@ -94,6 +94,11 @@ func (rc *requestContext) handleCreateBucket() error {
 		return err
 	}
 
+	var defaultPAB *storage.PublicAccessBlock
+	if rc.svc.DefaultBlockPublicAccess {
+		defaultPAB = storage.BlockAllPublicAccess()
+	}
+
 	ownerID := cred.Owner.ID
 	created, err := rc.svc.Store.CreateBucket(rc.ctx(), storage.CreateBucketInput{
 		Name:              rc.target.Bucket,
@@ -101,6 +106,7 @@ func (rc *requestContext) handleCreateBucket() error {
 		OwnerID:           &ownerID,
 		AnonymousAccess:   storage.AccessPrivate,
 		ObjectLockEnabled: objectLockEnabled,
+		PublicAccessBlock: defaultPAB,
 		MaxBytes:          rc.svc.DefaultBucketMaxBytes,
 		MaxObjects:        rc.svc.DefaultBucketMaxObjects,
 	})
@@ -558,6 +564,9 @@ func (rc *requestContext) handlePutBucketPolicy() error {
 	access, err := ParseBucketPolicy(bkt.Name, bytes.NewReader(data))
 	if err != nil {
 		return err
+	}
+	if access != storage.AccessPrivate && bkt.PublicAccessBlock.BlocksPublicPolicy() {
+		return storage.ErrPublicPolicyBlocked
 	}
 
 	if _, err := rc.svc.Store.UpdateBucket(rc.ctx(), storage.UpdateBucketInput{

@@ -176,6 +176,8 @@ var errorMappings = []errorMapping{
 	{sentinel: storage.ErrSSECustomerKeyMissing, status: http.StatusBadRequest, code: "BadRequest", message: "The object was stored using a form of Server Side Encryption. The correct parameters must be provided to retrieve the object."},
 	{sentinel: storage.ErrSSECustomerKeyMismatch, status: http.StatusForbidden, code: "AccessDenied", message: "Access Denied"},
 	{sentinel: storage.ErrSSENotConfigured, status: http.StatusBadRequest, code: "InvalidRequest", message: "Server-side encryption requires a configured --secret-key in production."},
+	{sentinel: storage.ErrNoSuchPublicAccessBlockConfiguration, status: http.StatusNotFound, code: "NoSuchPublicAccessBlockConfiguration", message: "The public access block configuration was not found"},
+	{sentinel: storage.ErrPublicPolicyBlocked, status: http.StatusForbidden, code: "AccessDenied", message: "Access Denied"},
 
 	// s3 protocol sentinel mappings
 	{sentinel: ErrMalformedXML, status: http.StatusBadRequest, code: "MalformedXML", message: "The XML you provided was not well-formed or did not validate against our published schema."},

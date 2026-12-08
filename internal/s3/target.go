@@ -32,6 +32,8 @@ const (
 	subRetention
 	subLegalHold
 	subEncryption
+	subPublicAccessBlock
+	subPolicyStatus
 	subPolicy
 	subCORS
 	subDelete
@@ -260,6 +262,8 @@ var allowedSubresourceParams = map[string]subresourceKind{
 	"retention":         subRetention,
 	"legal-hold":        subLegalHold,
 	"encryption":        subEncryption,
+	"publicAccessBlock": subPublicAccessBlock,
+	"policyStatus":      subPolicyStatus,
 	"policy":            subPolicy,
 	"cors":              subCORS,
 	"delete":            subDelete,
