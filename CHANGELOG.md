@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/bgalush/snowys3/compare/v0.6.0...v0.6.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **sse:** harden scrubber, key rotation, SSE-C, and memory refcounts ([#42](https://github.com/bgalush/snowys3/issues/42)) ([f16bb5d](https://github.com/bgalush/snowys3/commit/f16bb5d69dafa3f07ac58e3ce171fdb3ecc1deb90f09094f19731985a6e5b42a))
+
 ## [0.6.0](https://github.com/bgalush/snowys3/compare/v0.5.0...v0.6.0) (2026-12-08)
 
 
