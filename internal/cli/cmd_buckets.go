@@ -100,7 +100,7 @@ const scanStatusCancelled = "cancelled" //nolint:misspell // matches OpenAPI Sca
 func newBucketCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "bucket",
-		Short: "Manage storage buckets, versioning, Object Lock, encryption, lifecycle rules, scans, and grants",
+		Short: "Manage storage buckets, versioning, Object Lock, encryption, public access block, lifecycle rules, scans, and grants",
 	}
 	cmd.AddCommand(
 		newBucketListCmd(),
@@ -116,6 +116,7 @@ func newBucketCmd() *cobra.Command {
 		newBucketLifecycleCmd(),
 		newBucketLockCmd(),
 		newBucketEncryptionCmd(),
+		newBucketPublicAccessBlockCmd(),
 	)
 	return cmd
 }

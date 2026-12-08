@@ -45,51 +45,52 @@ const (
 
 // ServeConfig holds the fully resolved and validated configuration for `snowy serve`.
 type ServeConfig struct {
-	ListenAddr              string
-	Dev                     bool
-	DataDir                 string
-	DataDirExplicit         bool
-	DBDir                   string
-	CASDir                  string
-	BucketsDir              string
-	BackupDir               string
-	DefaultBucketType       string
-	WorkerConcurrency       int
-	Watch                   string
-	SecretKey               string
-	PreviousSecretKeys      []string
-	BootstrapAdminUsername  string
-	BootstrapAdminPassword  string
-	AllowMemberBucketCreate bool
-	MemoryMaxBytes          int64
-	DiskMaxBytes            int64
-	DiskMinFreeBytes        int64
-	DefaultBucketMaxBytes   int64
-	DefaultBucketMaxObjects int64
-	MultipartTTL            time.Duration
-	ScrubberInterval        time.Duration
-	ScrubberBudget          ByteRate
-	BackupInterval          time.Duration
-	BackupRetention         int
-	LifecycleInterval       time.Duration
-	S3Domain                string
-	PublicURL               string
-	AllowedHosts            []string
-	TrustedProxies          []string
-	MetricsPublic           bool
-	TLSCert                 string
-	TLSKey                  string
-	LogLevel                string
-	LogFormat               string
-	AuditLevel              string
-	AuditMode               string
-	AuditLogPath            string
-	AuditStdout             bool
-	AuditLogMaxSize         int64
-	AuditLogMaxBackups      int
-	AuditLogMaxAge          time.Duration
-	AuditLogCompress        bool
-	AuditRedactPII          string
+	ListenAddr               string
+	Dev                      bool
+	DataDir                  string
+	DataDirExplicit          bool
+	DBDir                    string
+	CASDir                   string
+	BucketsDir               string
+	BackupDir                string
+	DefaultBucketType        string
+	WorkerConcurrency        int
+	Watch                    string
+	SecretKey                string
+	PreviousSecretKeys       []string
+	BootstrapAdminUsername   string
+	BootstrapAdminPassword   string
+	AllowMemberBucketCreate  bool
+	DefaultBlockPublicAccess bool
+	MemoryMaxBytes           int64
+	DiskMaxBytes             int64
+	DiskMinFreeBytes         int64
+	DefaultBucketMaxBytes    int64
+	DefaultBucketMaxObjects  int64
+	MultipartTTL             time.Duration
+	ScrubberInterval         time.Duration
+	ScrubberBudget           ByteRate
+	BackupInterval           time.Duration
+	BackupRetention          int
+	LifecycleInterval        time.Duration
+	S3Domain                 string
+	PublicURL                string
+	AllowedHosts             []string
+	TrustedProxies           []string
+	MetricsPublic            bool
+	TLSCert                  string
+	TLSKey                   string
+	LogLevel                 string
+	LogFormat                string
+	AuditLevel               string
+	AuditMode                string
+	AuditLogPath             string
+	AuditStdout              bool
+	AuditLogMaxSize          int64
+	AuditLogMaxBackups       int
+	AuditLogMaxAge           time.Duration
+	AuditLogCompress         bool
+	AuditRedactPII           string
 
 	// UnimplementedOverrides lists explicitly configured flags/env vars whose runtime
 	// consumers are scheduled for Phases 1-3 so `snowy serve` fails fast rather than ignoring them.
@@ -97,50 +98,51 @@ type ServeConfig struct {
 }
 
 type serveFlagValues struct {
-	listen                  string
-	dev                     bool
-	dataDir                 string
-	dbDir                   string
-	casDir                  string
-	bucketsDir              string
-	backupDir               string
-	defaultBucketType       string
-	workerConcurrency       int
-	watch                   string
-	secretKey               string
-	previousSecretKeys      string
-	bootstrapAdminUsername  string
-	bootstrapAdminPassword  string
-	allowMemberBucketCreate bool
-	memoryMaxBytes          string
-	diskMaxBytes            string
-	diskMinFreeBytes        string
-	defaultBucketMaxBytes   string
-	defaultBucketMaxObjects int64
-	multipartTTL            string
-	scrubberInterval        string
-	scrubberBudget          string
-	backupInterval          string
-	backupRetention         int
-	lifecycleInterval       string
-	s3Domain                string
-	publicURL               string
-	allowedHosts            string
-	trustedProxies          string
-	metricsPublic           bool
-	tlsCert                 string
-	tlsKey                  string
-	logLevel                string
-	logFormat               string
-	auditLevel              string
-	auditMode               string
-	auditLogPath            string
-	auditStdout             bool
-	auditLogMaxSize         string
-	auditLogMaxBackups      int
-	auditLogMaxAge          string
-	auditLogCompress        bool
-	auditRedactPII          string
+	listen                   string
+	dev                      bool
+	dataDir                  string
+	dbDir                    string
+	casDir                   string
+	bucketsDir               string
+	backupDir                string
+	defaultBucketType        string
+	workerConcurrency        int
+	watch                    string
+	secretKey                string
+	previousSecretKeys       string
+	bootstrapAdminUsername   string
+	bootstrapAdminPassword   string
+	allowMemberBucketCreate  bool
+	defaultBlockPublicAccess bool
+	memoryMaxBytes           string
+	diskMaxBytes             string
+	diskMinFreeBytes         string
+	defaultBucketMaxBytes    string
+	defaultBucketMaxObjects  int64
+	multipartTTL             string
+	scrubberInterval         string
+	scrubberBudget           string
+	backupInterval           string
+	backupRetention          int
+	lifecycleInterval        string
+	s3Domain                 string
+	publicURL                string
+	allowedHosts             string
+	trustedProxies           string
+	metricsPublic            bool
+	tlsCert                  string
+	tlsKey                   string
+	logLevel                 string
+	logFormat                string
+	auditLevel               string
+	auditMode                string
+	auditLogPath             string
+	auditStdout              bool
+	auditLogMaxSize          string
+	auditLogMaxBackups       int
+	auditLogMaxAge           string
+	auditLogCompress         bool
+	auditRedactPII           string
 }
 
 func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
@@ -159,6 +161,7 @@ func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.bootstrapAdminUsername, "bootstrap-admin-username", "", "Declarative first-boot admin username (SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME)")
 	fs.StringVar(&f.bootstrapAdminPassword, "bootstrap-admin-password", "", "Declarative first-boot admin password (SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD / *_FILE)")
 	fs.BoolVar(&f.allowMemberBucketCreate, "allow-member-bucket-create", true, "Allow member principals to create buckets (SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE)")
+	fs.BoolVar(&f.defaultBlockPublicAccess, "default-block-public-access", false, "Auto-enable all 4 Public Access Block flags on newly created buckets (SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS)")
 	fs.StringVar(&f.memoryMaxBytes, "memory-max-bytes", DefaultMemoryMaxBytes, "Global RAM cap for memory buckets (SNOWY_SERVER_MEMORY_MAX_BYTES)")
 	fs.StringVar(&f.diskMaxBytes, "disk-max-bytes", DefaultDiskMaxBytes, "Global persistent disk cap, 0 for unlimited (SNOWY_SERVER_DISK_MAX_BYTES)")
 	fs.StringVar(&f.diskMinFreeBytes, "disk-min-free-bytes", DefaultDiskMinFreeBytes, "Minimum free filesystem space floor (SNOWY_SERVER_DISK_MIN_FREE_BYTES)")
@@ -213,50 +216,51 @@ func ResolveServeConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (string,
 	}
 
 	flags := serveFlagValues{
-		listen:                  str("listen"),
-		dev:                     boolean("dev"),
-		dataDir:                 str("data-dir"),
-		dbDir:                   str("db-dir"),
-		casDir:                  str("cas-dir"),
-		bucketsDir:              str("buckets-dir"),
-		backupDir:               str("backup-dir"),
-		defaultBucketType:       str("default-bucket-type"),
-		workerConcurrency:       intVal("worker-concurrency"),
-		watch:                   str("watch"),
-		secretKey:               str("secret-key"),
-		previousSecretKeys:      str("previous-secret-keys"),
-		bootstrapAdminUsername:  str("bootstrap-admin-username"),
-		bootstrapAdminPassword:  str("bootstrap-admin-password"),
-		allowMemberBucketCreate: boolean("allow-member-bucket-create"),
-		memoryMaxBytes:          str("memory-max-bytes"),
-		diskMaxBytes:            str("disk-max-bytes"),
-		diskMinFreeBytes:        str("disk-min-free-bytes"),
-		defaultBucketMaxBytes:   str("default-bucket-max-bytes"),
-		defaultBucketMaxObjects: int64Val("default-bucket-max-objects"),
-		multipartTTL:            str("multipart-ttl"),
-		scrubberInterval:        str("scrubber-interval"),
-		scrubberBudget:          str("scrubber-budget"),
-		backupInterval:          str("backup-interval"),
-		backupRetention:         intVal("backup-retention"),
-		lifecycleInterval:       str("lifecycle-interval"),
-		s3Domain:                str("s3-domain"),
-		publicURL:               str("public-url"),
-		allowedHosts:            str("allowed-hosts"),
-		trustedProxies:          str("trusted-proxies"),
-		metricsPublic:           boolean("metrics-public"),
-		tlsCert:                 str("tls-cert"),
-		tlsKey:                  str("tls-key"),
-		logLevel:                str("log-level"),
-		logFormat:               str("log-format"),
-		auditLevel:              str("audit-level"),
-		auditMode:               str("audit-mode"),
-		auditLogPath:            str("audit-log-path"),
-		auditStdout:             boolean("audit-stdout"),
-		auditLogMaxSize:         str("audit-log-max-size"),
-		auditLogMaxBackups:      intVal("audit-log-max-backups"),
-		auditLogMaxAge:          str("audit-log-max-age"),
-		auditLogCompress:        boolean("audit-log-compress"),
-		auditRedactPII:          str("audit-redact-pii"),
+		listen:                   str("listen"),
+		dev:                      boolean("dev"),
+		dataDir:                  str("data-dir"),
+		dbDir:                    str("db-dir"),
+		casDir:                   str("cas-dir"),
+		bucketsDir:               str("buckets-dir"),
+		backupDir:                str("backup-dir"),
+		defaultBucketType:        str("default-bucket-type"),
+		workerConcurrency:        intVal("worker-concurrency"),
+		watch:                    str("watch"),
+		secretKey:                str("secret-key"),
+		previousSecretKeys:       str("previous-secret-keys"),
+		bootstrapAdminUsername:   str("bootstrap-admin-username"),
+		bootstrapAdminPassword:   str("bootstrap-admin-password"),
+		allowMemberBucketCreate:  boolean("allow-member-bucket-create"),
+		defaultBlockPublicAccess: boolean("default-block-public-access"),
+		memoryMaxBytes:           str("memory-max-bytes"),
+		diskMaxBytes:             str("disk-max-bytes"),
+		diskMinFreeBytes:         str("disk-min-free-bytes"),
+		defaultBucketMaxBytes:    str("default-bucket-max-bytes"),
+		defaultBucketMaxObjects:  int64Val("default-bucket-max-objects"),
+		multipartTTL:             str("multipart-ttl"),
+		scrubberInterval:         str("scrubber-interval"),
+		scrubberBudget:           str("scrubber-budget"),
+		backupInterval:           str("backup-interval"),
+		backupRetention:          intVal("backup-retention"),
+		lifecycleInterval:        str("lifecycle-interval"),
+		s3Domain:                 str("s3-domain"),
+		publicURL:                str("public-url"),
+		allowedHosts:             str("allowed-hosts"),
+		trustedProxies:           str("trusted-proxies"),
+		metricsPublic:            boolean("metrics-public"),
+		tlsCert:                  str("tls-cert"),
+		tlsKey:                   str("tls-key"),
+		logLevel:                 str("log-level"),
+		logFormat:                str("log-format"),
+		auditLevel:               str("audit-level"),
+		auditMode:                str("audit-mode"),
+		auditLogPath:             str("audit-log-path"),
+		auditStdout:              boolean("audit-stdout"),
+		auditLogMaxSize:          str("audit-log-max-size"),
+		auditLogMaxBackups:       intVal("audit-log-max-backups"),
+		auditLogMaxAge:           str("audit-log-max-age"),
+		auditLogCompress:         boolean("audit-log-compress"),
+		auditRedactPII:           str("audit-redact-pii"),
 	}
 	return ResolveServeConfig(fs, &flags, lookup)
 }
@@ -504,6 +508,7 @@ func (r *serveFlagResolver) resolveCoreFlags(flags *serveFlagValues) {
 		return
 	}
 	cfg.AllowMemberBucketCreate = r.boolVal("allow-member-bucket-create", "SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE", flags.allowMemberBucketCreate, true)
+	cfg.DefaultBlockPublicAccess = r.boolVal("default-block-public-access", "SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS", flags.defaultBlockPublicAccess, false)
 }
 
 func (r *serveFlagResolver) resolveStorageAndMaintenanceFlags(flags *serveFlagValues) {

@@ -133,6 +133,7 @@ func newServeCmd() *cobra.Command {
 				WorkerConcurrency:         cfg.WorkerConcurrency,
 				DefaultBucketType:         storage.StorageType(cfg.DefaultBucketType),
 				AllowMemberBucketCreate:   cfg.AllowMemberBucketCreate,
+				DefaultBlockPublicAccess:  cfg.DefaultBlockPublicAccess,
 				MemoryMaxBytes:            cfg.MemoryMaxBytes,
 				DiskMaxBytes:              cfg.DiskMaxBytes,
 				DiskMinFreeBytes:          cfg.DiskMinFreeBytes,

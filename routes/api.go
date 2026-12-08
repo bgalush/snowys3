@@ -12,6 +12,7 @@ import (
 	"github.com/bgalush/snowys3/handlers/bootstrap"
 	"github.com/bgalush/snowys3/handlers/bucketgrants"
 	"github.com/bgalush/snowys3/handlers/bucketlifecycle"
+	"github.com/bgalush/snowys3/handlers/bucketpab"
 	"github.com/bgalush/snowys3/handlers/buckets"
 	"github.com/bgalush/snowys3/handlers/bucketscan"
 	"github.com/bgalush/snowys3/handlers/encryption"
@@ -61,6 +62,9 @@ func API(route *routing.Router, _ *config.Config) {
 		route.Get("/buckets/{bucket}/grants", bucketgrants.Index)
 		route.Put("/buckets/{bucket}/grants/{user}", bucketgrants.Upsert)
 		route.Delete("/buckets/{bucket}/grants/{user}", bucketgrants.Destroy)
+		route.Get("/buckets/{bucket}/public-access-block", bucketpab.Show)
+		route.Put("/buckets/{bucket}/public-access-block", bucketpab.Update)
+		route.Delete("/buckets/{bucket}/public-access-block", bucketpab.Destroy)
 		route.Post("/buckets/{bucket}/scan", bucketscan.Store)
 		route.Get("/buckets/{bucket}/scan/{run_id}", bucketscan.Show)
 		route.Post("/buckets/{bucket}/lifecycle/run", bucketlifecycle.Store)

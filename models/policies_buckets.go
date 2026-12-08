@@ -195,6 +195,41 @@ func ManageBucketGrants(bucket *storage.Bucket) auth.Ability[User] {
 	}
 }
 
+// ViewBucketPublicAccessBlock allows admins, auditors, and the owning member to
+// inspect a bucket's Public Access Block configuration; denies non-owner collaborators.
+func ViewBucketPublicAccessBlock(bucket *storage.Bucket) auth.Ability[User] {
+	return func(_ context.Context, user *User) error {
+		switch user.Role {
+		case RoleAdmin, RoleAuditor:
+			return nil
+		case RoleMember:
+			return auth.Allow(isBucketOwner(user, bucket))
+		default:
+			return auth.Allow(false)
+		}
+	}
+}
+
+// ManageBucketPublicAccessBlock allows admins and the owning member to configure
+// or remove a bucket's Public Access Block settings; denies auditors and non-owner collaborators.
+func ManageBucketPublicAccessBlock(bucket *storage.Bucket) auth.Ability[User] {
+	return func(_ context.Context, user *User) error {
+		switch user.Role {
+		case RoleAdmin:
+			return nil
+		case RoleMember:
+			if !isBucketOwner(user, bucket) {
+				return auth.Deny("Only bucket owners and administrators may manage bucket public access block configuration.")
+			}
+			return nil
+		case RoleAuditor:
+			return auth.Allow(false)
+		default:
+			return auth.Allow(false)
+		}
+	}
+}
+
 func isBucketOwner(user *User, bucket *storage.Bucket) bool {
 	return user != nil && bucket != nil && bucket.OwnerID != nil && *bucket.OwnerID == user.ID
 }
