@@ -12,6 +12,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/bgalush/snowys3/bootstrap"
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/build"
 	"github.com/bgalush/snowys3/internal/maintenance"
 	"github.com/bgalush/snowys3/internal/restore"
@@ -56,6 +58,7 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 		newServeCmd(),
 		newRestoreCmd(),
 		newRotateKeyCmd(),
+		newAuditCmd(),
 		newCompletionCmd(),
 		newS3Cmd(),
 	)
@@ -142,6 +145,19 @@ func newServeCmd() *cobra.Command {
 				BackupRetention:           cfg.BackupRetention,
 				LifecycleInterval:         cfg.LifecycleInterval,
 				Watch:                     cfg.Watch,
+				LogLevel:                  cfg.LogLevel,
+				LogFormat:                 cfg.LogFormat,
+				LogWriter:                 cmd.ErrOrStderr(),
+				AuditLevel:                cfg.AuditLevel,
+				AuditMode:                 cfg.AuditMode,
+				AuditLogPath:              cfg.AuditLogPath,
+				AuditStdout:               cfg.AuditStdout,
+				AuditLogMaxSize:           &cfg.AuditLogMaxSize,
+				AuditLogMaxBackups:        &cfg.AuditLogMaxBackups,
+				AuditLogMaxAge:            &cfg.AuditLogMaxAge,
+				AuditLogCompress:          &cfg.AuditLogCompress,
+				AuditRedactPII:            cfg.AuditRedactPII,
+				AuditStdoutWriter:         cmd.OutOrStdout(),
 			})
 			if err != nil {
 				return err
@@ -152,6 +168,9 @@ func newServeCmd() *cobra.Command {
 				_ = srv.Close()
 				return err
 			}
+
+			stopSIGHUP := startSIGHUPReopen(ctx, srv.ReopenAudit, srv.Logger)
+			defer stopSIGHUP()
 
 			scheme := "http"
 			if srv.TLSEnabled() {
@@ -201,10 +220,51 @@ func newRestoreCmd() *cobra.Command {
 			}
 			defer func() { _ = lock.Release() }()
 
+			logger, _, _, err := bootstrap.ResolveLogger(bootstrap.LogConfig{
+				Level:  cfg.LogLevel,
+				Format: cfg.LogFormat,
+				Writer: cmd.ErrOrStderr(),
+			})
+			if err != nil {
+				return err
+			}
+
+			var auditDisp *audit.Dispatcher
+			if cfg.AuditLevel != string(audit.LevelOff) {
+				var sinks []audit.Sink
+				if cfg.AuditLogPath != "" {
+					fileSink, sinkErr := audit.NewRotatingFileSink(audit.DefaultFileSinkOptions(cfg.AuditLogPath))
+					if sinkErr != nil {
+						return fmt.Errorf("init audit file sink: %w", sinkErr)
+					}
+					sinks = append(sinks, fileSink)
+					if cfg.AuditStdout {
+						sinks = append(sinks, audit.NewStdoutSink(cmd.OutOrStdout()))
+					}
+				} else {
+					sinks = append(sinks, audit.NewStdoutSink(cmd.OutOrStdout()))
+				}
+				auditDisp, err = audit.NewDispatcher(audit.Config{
+					Level:  audit.Level(cfg.AuditLevel),
+					Mode:   audit.ModeBestEffort,
+					Sinks:  sinks,
+					Logger: logger,
+				})
+				if err != nil {
+					for _, s := range sinks {
+						_ = s.Close()
+					}
+					return err
+				}
+				defer func() { _ = auditDisp.Close() }()
+			}
+
 			summary, err := restore.Run(cmd.Context(), restore.Options{
 				SnapshotFile: cfg.SnapshotFile,
 				Dirs:         cfg.Dirs,
 				LockHeld:     true,
+				Logger:       logger,
+				Audit:        auditDisp,
 			})
 			if err != nil {
 				return err

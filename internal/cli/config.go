@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/bgalush/snowys3/bootstrap"
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/sse"
@@ -20,19 +21,26 @@ import (
 )
 
 const (
-	DefaultListenAddr              = "127.0.0.1:9000"
-	DefaultWorkerConcurrency       = 4
-	DefaultMemoryMaxBytes          = "512MiB"
-	DefaultDiskMaxBytes            = "0"
-	DefaultDiskMinFreeBytes        = "1GiB"
-	DefaultBucketMaxBytes          = "0"
-	DefaultBucketMaxObjects  int64 = 0
-	DefaultMultipartTTL            = "168h"
-	DefaultScrubberInterval        = "24h"
-	DefaultScrubberBudget          = "100MiB/min"
-	DefaultBackupInterval          = "24h"
-	DefaultBackupRetention         = 7
-	DefaultLifecycleInterval       = "1h"
+	DefaultListenAddr               = "127.0.0.1:9000"
+	DefaultWorkerConcurrency        = 4
+	DefaultMemoryMaxBytes           = "512MiB"
+	DefaultDiskMaxBytes             = "0"
+	DefaultDiskMinFreeBytes         = "1GiB"
+	DefaultBucketMaxBytes           = "0"
+	DefaultBucketMaxObjects   int64 = 0
+	DefaultMultipartTTL             = "168h"
+	DefaultScrubberInterval         = "24h"
+	DefaultScrubberBudget           = "100MiB/min"
+	DefaultBackupInterval           = "24h"
+	DefaultBackupRetention          = 7
+	DefaultLifecycleInterval        = "1h"
+	DefaultLogLevel                 = "info"
+	DefaultAuditMode                = string(audit.ModeBestEffort)
+	DefaultAuditLogMaxSize          = "100MiB"
+	DefaultAuditLogMaxBackups       = audit.DefaultMaxBackups
+	DefaultAuditLogMaxAge           = "30d"
+	DefaultAuditLogCompress         = true
+	DefaultAuditRedactPII           = string(audit.RedactNone)
 )
 
 // ServeConfig holds the fully resolved and validated configuration for `snowy serve`.
@@ -71,6 +79,17 @@ type ServeConfig struct {
 	MetricsPublic           bool
 	TLSCert                 string
 	TLSKey                  string
+	LogLevel                string
+	LogFormat               string
+	AuditLevel              string
+	AuditMode               string
+	AuditLogPath            string
+	AuditStdout             bool
+	AuditLogMaxSize         int64
+	AuditLogMaxBackups      int
+	AuditLogMaxAge          time.Duration
+	AuditLogCompress        bool
+	AuditRedactPII          string
 
 	// UnimplementedOverrides lists explicitly configured flags/env vars whose runtime
 	// consumers are scheduled for Phases 1-3 so `snowy serve` fails fast rather than ignoring them.
@@ -111,6 +130,17 @@ type serveFlagValues struct {
 	metricsPublic           bool
 	tlsCert                 string
 	tlsKey                  string
+	logLevel                string
+	logFormat               string
+	auditLevel              string
+	auditMode               string
+	auditLogPath            string
+	auditStdout             bool
+	auditLogMaxSize         string
+	auditLogMaxBackups      int
+	auditLogMaxAge          string
+	auditLogCompress        bool
+	auditRedactPII          string
 }
 
 func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
@@ -147,6 +177,17 @@ func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
 	fs.BoolVar(&f.metricsPublic, "metrics-public", false, "Expose /snowy/metrics without Bearer authentication (SNOWY_SERVER_METRICS_PUBLIC)")
 	fs.StringVar(&f.tlsCert, "tls-cert", "", "Path to TLS certificate PEM file (SNOWY_SERVER_TLS_CERT)")
 	fs.StringVar(&f.tlsKey, "tls-key", "", "Path to TLS private key PEM file (SNOWY_SERVER_TLS_KEY)")
+	fs.StringVar(&f.logLevel, "log-level", DefaultLogLevel, "Diagnostic stderr log level: debug, info, warn, or error (SNOWY_SERVER_LOG_LEVEL)")
+	fs.StringVar(&f.logFormat, "log-format", "", "Diagnostic stderr log format: json or text; defaults to json in prod, text in --dev (SNOWY_SERVER_LOG_FORMAT)")
+	fs.StringVar(&f.auditLevel, "audit-level", "", "Audit log scope: off, control, mutations, or all; defaults to mutations in prod, off in --dev (SNOWY_SERVER_AUDIT_LEVEL)")
+	fs.StringVar(&f.auditMode, "audit-mode", DefaultAuditMode, "Audit delivery mode: best-effort or strict (SNOWY_SERVER_AUDIT_MODE)")
+	fs.StringVar(&f.auditLogPath, "audit-log-path", "", "Dedicated JSONL audit log file path; switches away from stdout unless --audit-stdout=true (SNOWY_SERVER_AUDIT_LOG_PATH)")
+	fs.BoolVar(&f.auditStdout, "audit-stdout", false, "Also emit JSONL audit events to stdout when --audit-log-path is set (SNOWY_SERVER_AUDIT_STDOUT)")
+	fs.StringVar(&f.auditLogMaxSize, "audit-log-max-size", DefaultAuditLogMaxSize, "Maximum audit log file size before rotation, 0 to disable (SNOWY_SERVER_AUDIT_LOG_MAX_SIZE)")
+	fs.IntVar(&f.auditLogMaxBackups, "audit-log-max-backups", DefaultAuditLogMaxBackups, "Maximum number of rotated audit log backups to retain, 0 for unlimited (SNOWY_SERVER_AUDIT_LOG_MAX_BACKUPS)")
+	fs.StringVar(&f.auditLogMaxAge, "audit-log-max-age", DefaultAuditLogMaxAge, "Maximum age of rotated audit log backups, 0 to disable (SNOWY_SERVER_AUDIT_LOG_MAX_AGE)")
+	fs.BoolVar(&f.auditLogCompress, "audit-log-compress", DefaultAuditLogCompress, "Gzip-compress rotated audit log backups (SNOWY_SERVER_AUDIT_LOG_COMPRESS)")
+	fs.StringVar(&f.auditRedactPII, "audit-redact-pii", DefaultAuditRedactPII, "Audit PII redaction for key and source_ip: none, hmac, or omit (SNOWY_SERVER_AUDIT_REDACT_PII)")
 }
 
 type envLookup func(string) (string, bool)
@@ -205,6 +246,17 @@ func ResolveServeConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (string,
 		metricsPublic:           boolean("metrics-public"),
 		tlsCert:                 str("tls-cert"),
 		tlsKey:                  str("tls-key"),
+		logLevel:                str("log-level"),
+		logFormat:               str("log-format"),
+		auditLevel:              str("audit-level"),
+		auditMode:               str("audit-mode"),
+		auditLogPath:            str("audit-log-path"),
+		auditStdout:             boolean("audit-stdout"),
+		auditLogMaxSize:         str("audit-log-max-size"),
+		auditLogMaxBackups:      intVal("audit-log-max-backups"),
+		auditLogMaxAge:          str("audit-log-max-age"),
+		auditLogCompress:        boolean("audit-log-compress"),
+		auditRedactPII:          str("audit-redact-pii"),
 	}
 	return ResolveServeConfig(fs, &flags, lookup)
 }
@@ -374,6 +426,7 @@ func ResolveServeConfig(fs *pflag.FlagSet, flags *serveFlagValues, lookup envLoo
 	r.resolveCoreFlags(flags)
 	r.resolveStorageAndMaintenanceFlags(flags)
 	r.resolveNetworkAndTLSFlags(flags)
+	r.resolveLoggingAndAuditFlags(flags)
 
 	if r.err != nil {
 		return ServeConfig{}, r.err
@@ -532,20 +585,128 @@ func (r *serveFlagResolver) resolveNetworkAndTLSFlags(flags *serveFlagValues) {
 	}
 }
 
-// RestoreConfig holds resolved split-volume directory inputs for `snowy restore`.
+func (r *serveFlagResolver) resolveLoggingAndAuditFlags(flags *serveFlagValues) {
+	if r.err != nil {
+		return
+	}
+	cfg := r.cfg
+
+	rawLogLevel, _ := r.stringVal("log-level", "SNOWY_SERVER_LOG_LEVEL", flags.logLevel, DefaultLogLevel, false)
+	if r.err != nil {
+		return
+	}
+	_, logLevel, err := bootstrap.ParseLogLevel(rawLogLevel)
+	if err != nil {
+		r.err = err
+		return
+	}
+	cfg.LogLevel = logLevel
+
+	defaultLogFormat := bootstrap.LogFormatJSON
+	if cfg.Dev {
+		defaultLogFormat = bootstrap.LogFormatText
+	}
+	rawLogFormat, _ := r.stringVal("log-format", "SNOWY_SERVER_LOG_FORMAT", flags.logFormat, defaultLogFormat, false)
+	if r.err != nil {
+		return
+	}
+	logFormat, err := bootstrap.ParseLogFormat(rawLogFormat, cfg.Dev)
+	if err != nil {
+		r.err = err
+		return
+	}
+	cfg.LogFormat = logFormat
+
+	defaultAuditLevel := string(audit.LevelMutations)
+	if cfg.Dev {
+		defaultAuditLevel = string(audit.LevelOff)
+	}
+	rawAuditLevel, _ := r.stringVal("audit-level", "SNOWY_SERVER_AUDIT_LEVEL", flags.auditLevel, defaultAuditLevel, false)
+	if r.err != nil {
+		return
+	}
+	auditLevel, err := audit.ParseLevel(rawAuditLevel)
+	if err != nil {
+		r.err = err
+		return
+	}
+	cfg.AuditLevel = string(auditLevel)
+
+	rawAuditMode, _ := r.stringVal("audit-mode", "SNOWY_SERVER_AUDIT_MODE", flags.auditMode, DefaultAuditMode, false)
+	if r.err != nil {
+		return
+	}
+	auditMode, err := audit.ParseMode(rawAuditMode)
+	if err != nil {
+		r.err = err
+		return
+	}
+	cfg.AuditMode = string(auditMode)
+
+	rawAuditLogPath, _ := r.stringVal("audit-log-path", "SNOWY_SERVER_AUDIT_LOG_PATH", flags.auditLogPath, "", false)
+	if r.err != nil {
+		return
+	}
+	cfg.AuditLogPath = strings.TrimSpace(rawAuditLogPath)
+	cfg.AuditStdout = r.boolVal("audit-stdout", "SNOWY_SERVER_AUDIT_STDOUT", flags.auditStdout, false)
+	cfg.AuditLogMaxSize = r.byteSizeVal("audit-log-max-size", "SNOWY_SERVER_AUDIT_LOG_MAX_SIZE", flags.auditLogMaxSize, DefaultAuditLogMaxSize, false)
+	cfg.AuditLogMaxBackups = r.intVal("audit-log-max-backups", "SNOWY_SERVER_AUDIT_LOG_MAX_BACKUPS", flags.auditLogMaxBackups, DefaultAuditLogMaxBackups)
+	if r.err == nil && cfg.AuditLogMaxBackups < 0 {
+		r.err = fmt.Errorf("audit-log-max-backups must be >= 0, got %d", cfg.AuditLogMaxBackups)
+		return
+	}
+	cfg.AuditLogMaxAge = r.durationVal("audit-log-max-age", "SNOWY_SERVER_AUDIT_LOG_MAX_AGE", flags.auditLogMaxAge, DefaultAuditLogMaxAge, false)
+	cfg.AuditLogCompress = r.boolVal("audit-log-compress", "SNOWY_SERVER_AUDIT_LOG_COMPRESS", flags.auditLogCompress, DefaultAuditLogCompress)
+
+	rawRedactPII, _ := r.stringVal("audit-redact-pii", "SNOWY_SERVER_AUDIT_REDACT_PII", flags.auditRedactPII, DefaultAuditRedactPII, false)
+	if r.err != nil {
+		return
+	}
+	redactPII, err := audit.ParseRedactPII(rawRedactPII)
+	if err != nil {
+		r.err = err
+		return
+	}
+	cfg.AuditRedactPII = string(redactPII)
+
+	if redactPII == audit.RedactHMAC {
+		if strings.TrimSpace(cfg.SecretKey) == "" {
+			r.err = fmt.Errorf("--audit-redact-pii=hmac requires a persistent --secret-key (or SNOWY_SERVER_SECRET_KEY / *_FILE): %w", audit.ErrMissingMasterKey)
+			return
+		}
+		decodedSecret, err := sse.ParseSecretKey(cfg.SecretKey)
+		clear(decodedSecret)
+		if err != nil {
+			r.err = fmt.Errorf("invalid --secret-key for --audit-redact-pii=hmac: %w", err)
+			return
+		}
+	}
+}
+
+// RestoreConfig holds resolved split-volume directory and logging/audit inputs for `snowy restore`.
 type RestoreConfig struct {
 	SnapshotFile string
 	Dirs         layout.Dirs
 	Yes          bool
+	LogLevel     string
+	LogFormat    string
+	AuditLevel   string
+	AuditLogPath string
+	AuditStdout  bool
 }
 
 type restoreFlagValues struct {
-	dataDir    string
-	dbDir      string
-	casDir     string
-	bucketsDir string
-	backupDir  string
-	yes        bool
+	dataDir      string
+	dbDir        string
+	casDir       string
+	bucketsDir   string
+	backupDir    string
+	yes          bool
+	logLevel     string
+	logFormat    string
+	auditLevel   string
+	auditLogPath string
+	auditStdout  bool
 }
 
 func (f *restoreFlagValues) bind(fs *pflag.FlagSet) {
@@ -555,9 +716,14 @@ func (f *restoreFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.bucketsDir, "buckets-dir", "", "Filetree buckets directory override (SNOWY_SERVER_BUCKETS_DIR)")
 	fs.StringVar(&f.backupDir, "backup-dir", "", "SQLite backup directory override (SNOWY_SERVER_BACKUP_DIR)")
 	fs.BoolVarP(&f.yes, "yes", "y", false, "Confirm restore without interactive prompt")
+	fs.StringVar(&f.logLevel, "log-level", DefaultLogLevel, "Diagnostic stderr log level: debug, info, warn, or error (SNOWY_SERVER_LOG_LEVEL)")
+	fs.StringVar(&f.logFormat, "log-format", bootstrap.LogFormatJSON, "Diagnostic stderr log format: json or text (SNOWY_SERVER_LOG_FORMAT)")
+	fs.StringVar(&f.auditLevel, "audit-level", string(audit.LevelMutations), "Audit log scope: off, control, mutations, or all (SNOWY_SERVER_AUDIT_LEVEL)")
+	fs.StringVar(&f.auditLogPath, "audit-log-path", "", "Dedicated JSONL audit log file path for recording the restore system_mutation event (SNOWY_SERVER_AUDIT_LOG_PATH)")
+	fs.BoolVar(&f.auditStdout, "audit-stdout", false, "Emit restore system_mutation audit JSONL event to stdout (SNOWY_SERVER_AUDIT_STDOUT)")
 }
 
-// ResolveRestoreConfig resolves split-volume flags and SNOWY_SERVER_*_DIR env vars for `snowy restore`.
+// ResolveRestoreConfig resolves split-volume flags and SNOWY_SERVER_* env vars for `snowy restore`.
 func ResolveRestoreConfig(fs *pflag.FlagSet, flags *restoreFlagValues, snapshotFile string, lookup envLookup) (RestoreConfig, error) {
 	if lookup == nil {
 		lookup = os.LookupEnv
@@ -584,9 +750,32 @@ func ResolveRestoreConfig(fs *pflag.FlagSet, flags *restoreFlagValues, snapshotF
 		return RestoreConfig{}, err
 	}
 
+	_, logLevel, err := bootstrap.ParseLogLevel(pick("log-level", "SNOWY_SERVER_LOG_LEVEL", flags.logLevel, DefaultLogLevel))
+	if err != nil {
+		return RestoreConfig{}, err
+	}
+	logFormat, err := bootstrap.ParseLogFormat(pick("log-format", "SNOWY_SERVER_LOG_FORMAT", flags.logFormat, bootstrap.LogFormatJSON), false)
+	if err != nil {
+		return RestoreConfig{}, err
+	}
+	auditLevel, err := audit.ParseLevel(pick("audit-level", "SNOWY_SERVER_AUDIT_LEVEL", flags.auditLevel, string(audit.LevelMutations)))
+	if err != nil {
+		return RestoreConfig{}, err
+	}
+	auditLogPath := strings.TrimSpace(pick("audit-log-path", "SNOWY_SERVER_AUDIT_LOG_PATH", flags.auditLogPath, ""))
+	auditStdout, _, err := resolveBoolFlag(fs, lookup, "audit-stdout", "SNOWY_SERVER_AUDIT_STDOUT", flags.auditStdout, false)
+	if err != nil {
+		return RestoreConfig{}, err
+	}
+
 	return RestoreConfig{
 		SnapshotFile: snapshotFile,
 		Dirs:         dirs,
 		Yes:          flags.yes,
+		LogLevel:     logLevel,
+		LogFormat:    logFormat,
+		AuditLevel:   string(auditLevel),
+		AuditLogPath: auditLogPath,
+		AuditStdout:  auditStdout,
 	}, nil
 }

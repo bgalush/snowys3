@@ -43,15 +43,16 @@ All remote commands resolve settings in strict order:
 
 ---
 
-## Host Commands (`snowy serve`, `snowy restore`, `snowy rotate-key`)
+## Host Commands (`snowy serve`, `snowy restore`, `snowy rotate-key`, `snowy audit hash`)
 
-Host commands operate directly on local server directories (`--data-dir` / split-dir `--db-dir`, `--cas-dir`, `--buckets-dir`, `--backup-dir`) and **never** inherit client flags (`--addr`, `--token`, `--profile`):
+Host commands operate locally on the host and **never** inherit client flags (`--addr`, `--token`, `--profile`). `snowy serve`, `snowy restore`, and `snowy rotate-key` are the sole commands that accept `--data-dir` (or split-dir `--db-dir`, `--cas-dir`, `--buckets-dir`, `--backup-dir`) and access local SQLite/storage; `snowy audit hash` is a pure offline hash utility:
 
 | Command | Description |
 | :--- | :--- |
-| `snowy serve [flags]` | Start the single-port S3 Data-Plane and `/snowy` Control-Plane server. See [Configuration Reference](../configuration/). |
-| `snowy restore <snapshot-file> [--data-dir ...] [-y]` | Offline SQLite snapshot restore and storage drift reconciliation while `snowy serve` is stopped. |
+| `snowy serve [flags]` | Start the single-port S3 Data-Plane and `/snowy` Control-Plane server (handles `SIGHUP` to reopen `--audit-log-path`). See [Configuration Reference](../configuration/). |
+| `snowy restore <snapshot-file> [--data-dir ...] [--log-level ...] [--log-format ...] [--audit-level ...] [--audit-log-path ...] [--audit-stdout] [-y]` | Offline SQLite snapshot restore and storage drift reconciliation while `snowy serve` is stopped; emits `run_id`-correlated `slog` diagnostics on `stderr` and `system_mutation` (`Restore.Run`) audit records. |
 | `snowy rotate-key [--data-dir ...] --secret-key <new> --previous-secret-keys <old,...> [-o table\|json\|yaml]` | Offline master key rotation (acquires exclusive `db/snowy.lock`, requires persistent `--secret-key` and `--previous-secret-keys` via flags or `SNOWY_SERVER_*` / `*_FILE`, re-wraps `blobs.wrapped_dek` and `s3_credentials.secret_access_key` in bounded batches without touching blob files, never prints key material, and outputs `{rewrapped_blobs, rewrapped_credentials, skipped_current}`). |
+| `snowy audit hash [value] [--stdin] [--secret-key <key> \| --secret-key-file <path>] [--json \| -o text\|json\|yaml]` | Offline host utility that computes deterministic `hmac-sha256:<hex>` digests matching `--audit-redact-pii=hmac` (`HKDF-SHA256`, `info="snowys3-audit-pii-hmac-v1"`). Resolves keys from `--secret-key`, `--secret-key-file`, `SNOWY_SERVER_SECRET_KEY`, or `SNOWY_SERVER_SECRET_KEY_FILE` without network or SQLite access. |
 
 ---
 
@@ -65,7 +66,7 @@ Host commands operate directly on local server directories (`--data-dir` / split
 | `snowy login [--username ...] [--password ...] [--token-name ...] [--expires ...] [--no-save]` | Authenticate with username/password and store a Bearer token in `profiles.yaml`. |
 | `snowy logout` | Revoke the current Bearer token on the server and clear it from the profile. |
 | `snowy whoami` | Display the currently authenticated principal and role. |
-| `snowy status` | Display server status, version, bucket count, corruption counts, and scrubber state. |
+| `snowy status` | Display server status, version, bucket count, corruption counts, scrubber state, and audit summary (`level`, `mode`, `redact_pii`, active `sinks`, `healthy`, `dropped_total`, `sink_errors_total`) across `table`/`json`/`yaml`. |
 | `snowy version` / `snowy --version` (`-v`) | Print `snowy` binary version, commit, and build date (`--version` and `-v` match `snowy version` identically). |
 
 ### Users & Principals (`snowy user`)
@@ -243,6 +244,10 @@ snowy s3 cp \
 
 # Trigger online master key rotation (admin, after booting with --previous-secret-keys)
 snowy encryption rotate -o json
+
+# Compute deterministic PII HMAC tokens offline for searching --audit-redact-pii=hmac logs
+snowy audit hash hr/alice-passport.pdf --secret-key-file /etc/snowy/master-key
+printf "hr/alice-passport.pdf\n203.0.113.42\n" | SNOWY_SERVER_SECRET_KEY_FILE=/etc/snowy/master-key snowy audit hash --stdin
 ```
 
 ---
