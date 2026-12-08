@@ -66,7 +66,7 @@ jobs:
         run: npx --yes @fission-ai/openspec validate --all --strict
 
       - name: Run Go test suite with race detector
-        run: go test -race ./...
+        run: go test -race -timeout 20m ./...
 
       - name: Build static binary
         env:

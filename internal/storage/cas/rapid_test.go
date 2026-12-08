@@ -840,6 +840,7 @@ func modelPtr(obj modelObject, ok bool) *storage.Object {
 }
 
 func TestCasBackendStateMachine(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		m := newCasMachine(t)
 		t.Repeat(rapid.StateMachineActions(m))

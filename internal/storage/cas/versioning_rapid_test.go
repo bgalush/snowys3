@@ -462,6 +462,7 @@ func TestCASVersioningStateMachineRapid(t *testing.T) {
 	if strings.EqualFold(os.Getenv("SKIP_RAPID"), "1") {
 		t.Skip("SKIP_RAPID=1")
 	}
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		m := newCASVersioningMachine(t)
 		defer m.cleanup()
