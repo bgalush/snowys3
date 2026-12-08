@@ -747,7 +747,7 @@ func (b *Backend) verifyEncryptedBlobUnderRoot(
 	defer func() { _ = f.Close() }()
 
 	if len(dek) == 0 {
-		// SSE-C blob: verify ciphertext SHA-256 without customer key.
+		// SSE-C or unverifiable SSE-S3 blob (no DEK available): verify ciphertext SHA-256 without decryption.
 		n, digestHex, hashErr := hashReaderPaced(ctx, f, pace)
 		if hashErr != nil {
 			return n, "", false, false, nil, hashErr

@@ -246,14 +246,12 @@ PY
 verify_junit_xml() {
 	local junit_path="$1"
 	local backend="$2"
-	local min_executed="${SNOWY_MIN_EXECUTED:-}"
-	if [[ -z "$min_executed" ]]; then
-		case "$backend" in
-		cas) min_executed=349 ;;
-		filetree) min_executed=227 ;;
-		*) min_executed=1 ;;
-		esac
-	fi
+	local min_executed
+	case "$backend" in
+	cas) min_executed=349 ;;
+	filetree) min_executed=227 ;;
+	*) min_executed=1 ;;
+	esac
 
 	"$PYTHON_BIN" - "$junit_path" "$backend" "$min_executed" <<'PY'
 import sys

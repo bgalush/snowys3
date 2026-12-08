@@ -204,11 +204,17 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 	}
 	defer func() { _ = lock.Release() }()
 
-	// Read-only pre-flight check of SQLite DB and any existing -wal/-shm sidecars BEFORE opening the DB.
-	// Validates symlinks and regular-file types without mutating file modes, so pre-flight failures
-	// and --dry-run remain strictly side-effect-free.
-	if err := preflightOfflineSQLiteSidecars(dbPath); err != nil {
+	// Pre-flight check SQLite DB and any existing -wal/-shm sidecars BEFORE opening the DB:
+	// 1. Validate all 3 paths without mutating modes (reject symlinks, non-regular files, and inaccessible files).
+	// 2. On non-dry-run, tighten permissions before db.Open so permission failures abort before any commit.
+	//    In --dry-run mode, skip chmod completely so dry-run stays strictly side-effect-free.
+	if err := preflightOfflineSQLiteSidecars(dbPath, cfg.DryRun); err != nil {
 		return encryptionRotateResult{}, err
+	}
+	if !cfg.DryRun {
+		if err := tightenOfflineSQLiteSidecars(dbPath); err != nil {
+			return encryptionRotateResult{}, err
+		}
 	}
 
 	keyRing, err := sse.NewKeyRing(true, cfg.SecretKey, cfg.PreviousSecretKeys...)
@@ -295,7 +301,11 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 	return out, nil
 }
 
-func preflightOfflineSQLiteSidecars(dbPath string) error {
+func preflightOfflineSQLiteSidecars(dbPath string, dryRun bool) error {
+	openFlag := os.O_RDWR
+	if dryRun {
+		openFlag = os.O_RDONLY
+	}
 	var errs []error
 	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
 		cleanPath := filepath.Clean(p)
@@ -313,7 +323,14 @@ func preflightOfflineSQLiteSidecars(dbPath string) error {
 		}
 		if !info.Mode().IsRegular() {
 			errs = append(errs, fmt.Errorf("SQLite path %s is not a regular file", cleanPath))
+			continue
 		}
+		f, openErr := os.OpenFile(cleanPath, openFlag, 0) //nolint:gosec // G304: operator-configured SQLite DB/sidecar path verified non-symlink above
+		if openErr != nil {
+			errs = append(errs, fmt.Errorf("open %s: %w", cleanPath, openErr))
+			continue
+		}
+		_ = f.Close()
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("tighten SQLite file permissions: %w", errors.Join(errs...))
