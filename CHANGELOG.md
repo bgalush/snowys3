@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0](https://github.com/bgalush/snowys3/compare/v0.4.0...v0.5.0) (2026-12-08)
+
+
+### Features
+
+* **cli:** add encryption & key-rotation CLI, conformance ratchet, docs, and archive Phase 7 ([#37](https://github.com/bgalush/snowys3/issues/37)) ([9184914](https://github.com/bgalush/snowys3/commit/91849140ae70ea4c3f245632ac7ca5ef925efcc4377fdaeb04305aacb1288b25))
+* **sse:** add at-rest SSE-S3 & SSE-C encryption and master key rotation ([#35](https://github.com/bgalush/snowys3/issues/35)) ([107de20](https://github.com/bgalush/snowys3/commit/107de2005a7fb56ead1b65668a3a66032747cffb851cc6a2ee531506c5d6e7f5))
+
 ## [0.4.0](https://github.com/bgalush/snowys3/compare/v0.3.0...v0.4.0) (2026-12-07)
 
 
