@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.0](https://github.com/bgalush/snowys3/compare/v0.5.0...v0.6.0) (2026-12-08)
+
+
+### Features
+
+* **audit:** add audit & diagnostic logging core, strict mode, and server instrumentation ([#38](https://github.com/bgalush/snowys3/issues/38)) ([0394c9d](https://github.com/bgalush/snowys3/commit/0394c9d0b1ea1c3744dfc7b8615e84ea7af288ab5e03a2b674dc9796190bca6a))
+* **cli:** add audit & diagnostic logging CLI, SIGHUP reopen, docs, and archive OpenSpec ([#39](https://github.com/bgalush/snowys3/issues/39)) ([466a6ca](https://github.com/bgalush/snowys3/commit/466a6ca1b056f2a3c685b4555f5efc23f04161862b8d615cdfc290b7d46eb2ff))
+
 ## [0.5.0](https://github.com/bgalush/snowys3/compare/v0.4.0...v0.5.0) (2026-12-08)
 
 
