@@ -1,0 +1,78 @@
+# Audit and Diagnostic Logging Boundaries: Three-Stream Split, Off-SQLite Append-Only Sinks, Strict Quorum Fail-Closed Semantics, and HKDF-HMAC PII Pseudonymization
+
+Status: Accepted
+
+Related: [Audit and Diagnostic Logging Architecture for a Single-Node S3 Server](../dig/2026-12-07-audit-and-diagnostic-logging-architecture.md), [SQLite Concurrency and Storage Locking](./2026-12-06-sqlite-concurrency-and-storage-locking.md), [Top-Level HTTP Boundary and Proxy Isolation](./2026-12-06-top-level-http-boundary-and-proxy-isolation.md), [At-Rest Envelope Encryption and SSE Boundaries](./2026-12-07-at-rest-envelope-encryption-and-sse-boundaries.md), [Control Plane and Observability](../../openspec/specs/control-plane-and-observability/spec.md), [CLI and Config](../../openspec/specs/cli-and-config/spec.md), [Storage Quotas and Integrity](../../openspec/specs/storage-quotas-and-integrity/spec.md), [Auth Principals and RBAC](../../openspec/specs/auth-principals-and-rbac/spec.md)
+
+## Problem Statement
+
+As SnowyS3 moves into security-sensitive and production storage workloads in Phase 8 (`v0.6.0`), operators need both structured operational diagnostics and an unambiguous security/data-forensics audit trail. Designing this layer inside a single static binary (`CGO_ENABLED=0`) backed by single-writer SQLite surfaces seven coupled architectural tensions:
+
+1. **Operational Diagnostics vs. Security & Data-Plane Forensics:** Conflating free-form debug/error logs with compliance audit events mixes incompatible consumers, retention windows, volume profiles, and failure semantics—while logging every S3 read indiscriminately creates 20–100× the volume needed for data-loss forensics.
+2. **Audit Persistence vs. SQLite Read/Write Isolation:** Recording audit events inside SQLite would break SnowyS3's lock-free zero-write `GET`/`Range` read guarantee, serialize S3 traffic behind `WriterGate`, and lose the audit trail precisely when SQLite corrupts or `--db-dir` exhausts disk space.
+3. **12-Factor Container Ergonomics vs. Standalone Host Operations:** Container/systemd deployments expect structured streams on `stderr`/`stdout` with zero volume mounts, whereas bare-metal and compliance hosts want dedicated append-only audit files with tight permissions, bounded rotation, and `logrotate` compatibility.
+4. **Zero-Dependency Static Binary vs. File Rotation & `fsync` Semantics:** External rotation libraries add third-party dependency surface and rarely expose per-write `fsync` and explicit `SIGHUP` reopen hooks needed for strict compliance sinks.
+5. **Storage Availability vs. Fail-Closed Compliance (Including Background Jobs):** Most deployments prefer storage availability over halting when an audit disk fills up, while strict compliance environments require Vault-style fail-closed guarantees—not only for HTTP requests, but also for destructive server-initiated jobs (orphan sweeping, lifecycle expiration) that could otherwise delete data without a durable audit record.
+6. **Forensic Correlatability vs. Secret & PII Leakage:** Audit records must never leak credentials or raw payloads, and regulated deployments treat S3 object keys and client IPs as PII—yet naive omission destroys cross-event forensic correlation.
+7. **Immediate Core Value vs. OpenTelemetry & Future Sink Extensibility:** `go.opentelemetry.io/otel` is already compiled into SnowyS3 via `go.laravel.com`, and future releases may add opt-in OTLP tracing/export, async HTTP audit webhooks, or tamper-evident hash chaining; the `v0.6.0` design must cooperate cleanly with `laravel.App`'s logger and OTel context propagation without locking out those extensions or inflating `v0.6.0` scope.
+
+## Context
+
+- As documented in [Audit and Diagnostic Logging Architecture for a Single-Node S3 Server](../dig/2026-12-07-audit-and-diagnostic-logging-architecture.md), SnowyS3 `v0.5.0` wires `laravel.App` with `config.NewEnv(nil)` and passes a single `*slog.Logger`, leaving `snowy serve` without CLI log-level/format controls and leaving `internal/s3/`, Control-Plane `handlers/`, `internal/lifecycle/`, `internal/backups/`, and periodic `internal/maintenance/sweeper.go` runs largely uninstrumented.
+- SnowyS3 already provides trusted-proxy client IP resolution ([Top-Level HTTP Boundary and Proxy Isolation](./2026-12-06-top-level-http-boundary-and-proxy-isolation.md)), 32-char `x-amz-request-id` generation, bounded Prometheus metrics with `auditor`/`admin` RBAC, split-volume directory flags, and domain-separated HKDF-SHA256 key derivation from `--secret-key` (`"snowy-s3-credential-v1"` for credentials and `"snowy-sse-s3-kek-v1"` for `SSE-S3` KEKs; see [At-Rest Envelope Encryption and SSE Boundaries](./2026-12-07-at-rest-envelope-encryption-and-sse-boundaries.md)).
+- `go.laravel.com@v0.2.0` already pulls `go.opentelemetry.io/otel` and propagates `request_id`, `job_id`, `workflow_run`, and active `trace_id`/`span_id` through `slog.*Context(ctx, ...)` when wired cleanly to a shared logger.
+
+## Options Considered
+
+1. **Single unified `slog` stream for both diagnostics and audit events:** Rejected because diagnostic verbosity (`--log-level debug`) and audit compliance policy (`--audit-level`, `--audit-mode strict`, PII redaction) vary independently, and routing both to one sink makes fail-closed enforcement and SIEM filtering brittle.
+2. **Store audit records in a SQLite `audit_events` table:** Rejected because every audited S3 `GET`/`Range` or `PutObject` would incur SQLite writes and `WriterGate` contention—violating [SQLite Concurrency and Storage Locking](./2026-12-06-sqlite-concurrency-and-storage-locking.md)—and any `--db-dir` `ENOSPC` or SQLite corruption event would destroy the very forensic record needed to diagnose it.
+3. **Always mirror audit logs to both `stdout` and file when `--audit-log-path` is set, or build custom file rotation for diagnostic logs:** Rejected because unconditionally duplicating file audit logs onto `stdout` bloats container/journald log pipelines for operators who explicitly configured a dedicated audit volume, while custom diagnostic log rotation duplicates what `systemd`/journald and container runtimes already handle cleanly.
+4. **Pull in `lumberjack.v2` or rely solely on external `logrotate` (`SIGHUP`-only):** `lumberjack.v2` adds an external dependency without native per-write `fsync` or `SIGHUP` reopen semantics; `SIGHUP`-only rotation breaks zero-dependency single-VM/homelab installs that run `snowy serve` without `logrotate`. Both rejected in favor of a small pure-Go stdlib rotator supporting both built-in rotation and `SIGHUP`.
+5. **Single-stage fail-closed writes (post-execution) or fail-closed HTTP only (ignoring background mutators):** Post-execution fail-closed audit writes allow state mutations to commit before discovering the audit sink is down; failing closed on HTTP alone leaves orphan sweeping and lifecycle expiration able to permanently delete blobs/objects without an audit record. Both rejected.
+6. **Omit PII fields globally or hash PII with an unsalted SHA-256 / reused KEK:** Unsalted SHA-256 is trivially reversible via dictionary attacks over IPv4 addresses and predictable key names; reusing the credential or SSE KEK breaks cryptographic domain separation. Rejected in favor of a dedicated HKDF-SHA256 subkey.
+7. **Bundle full OTLP tracing/log export, HTTP audit webhooks, and per-file hash chaining into `v0.6.0`:** Rejected to avoid premature scope creep; OTel pipelines are designed to sample and fail open and cannot replace a fail-closed audit contract, while shipping a clean `Sink` interface and optional `trace_id`/`span_id` fields keeps all three extensions cleanly pluggable later.
+
+## Decision
+
+SnowyS3 adopts seven architectural boundaries for Phase 8 (`v0.6.0`):
+
+1. **Three-Stream Telemetry Split with Tiered Audit Scopes:**
+   - **Diagnostic/Operational logs (`slog`)** answer *"what is the server doing internally and why did an operation fail?"* and instrument server lifecycle, `sweeper`, `scrubber`, `lifecycle`, `backups`, `restore`, `watch`, S3 data plane, and Control Plane, correlated via `request_id` / `run_id`.
+   - **Control-Plane & Security Audit** and **Data-Plane Access & Mutation Audit** share one dedicated append-only versioned JSONL audit subsystem (`internal/audit/`, `schema_version: 1`, `"stream": "audit"`) governed by `--audit-level` (`off` | `control` | `mutations` | `all`, defaulting to `mutations` in production and `off` in `--dev`).
+   - Defaulting production to `mutations` captures 100% of control-plane changes, client S3 writes/deletes, and server-initiated data mutations (`system_mutation`: sweeper unlinks, scrubber corruption flags, lifecycle expirations, `filetree --watch` syncs/prunes, `snowy restore`) for complete data-loss forensics at a fraction of the volume of full read auditing (`all`).
+
+2. **Strictly Off-SQLite Append-Only Audit Subsystem:**
+   - `internal/audit/` MUST NEVER read from or write to SQLite.
+   - Audit records flow strictly through append-only external sinks behind a pluggable `Sink` interface (`Name`, `Write(line, sync)`, `Reopen`, `Close`), preserving lock-free zero-SQLite-write `GET`/`Range` reads, avoiding `WriterGate` contention, and keeping the audit trail intact across SQLite corruption or `--db-dir` exhaustion.
+
+3. **12-Factor Stream Routing (`stderr` Diagnostics, `stdout` / Dedicated File Audit):**
+   - Diagnostic `slog` output ALWAYS writes to `stderr` (`--log-level`, `--log-format` defaulting to `json` in production and `text` in `--dev`), wired cleanly into `laravel.App` via `slog.*Context(ctx, ...)` so SnowyS3 maintains one unified diagnostic logger with no custom diagnostic file rotation.
+   - Audit JSONL defaults to `stdout` when `--audit-log-path` is unset. When `--audit-log-path` is configured, audit output switches to the `file` sink exclusively unless `--audit-stdout=true` is explicitly set—giving operators both clean single-destination routing and opt-in Vault-style dual-sink redundancy.
+
+4. **Pure-Go Rotating File Sink with `0600` Permissions, `fsync`, and `SIGHUP` Reopen:**
+   - `internal/audit/file_sink.go` uses only the Go standard library (`os`, `compress/gzip`, `sync.Mutex`), creating parent directories at `0750` and log files at `0600`.
+   - Built-in rotation (`--audit-log-max-size` default `100MiB` with `0` disabling built-in rotation, `--audit-log-max-backups` default `10`, `--audit-log-max-age` default `30d`, `--audit-log-compress` default `true`) coexists with `SIGHUP` file reopen in `snowy serve` for external `logrotate` workflows, and honors per-write `fsync` when requested by `strict` mode.
+
+5. **`best-effort` Fail-Open Default vs. Two-Stage `strict` Fail-Closed Quorum + Background Mutator Pause:**
+   - **`best-effort` (default):** Emits one `"stage": "outcome"` JSONL record per completed audited operation. Sink failures never fail user requests or background jobs; instead they increment bounded Prometheus counters (`snowy_audit_dropped_total`, `snowy_audit_sink_errors_total{sink}`), emit rate-limited `slog.Error` alerts, and mark audit `healthy: false` in `/snowy/api/v1/status`.
+   - **`strict` (opt-in, Vault-style fail-closed):** Emits `"stage": "intent"` synchronously (with `fsync` on file sinks) *before* executing an audited operation and `"stage": "outcome"` after completion.
+   - **Multi-sink quorum:** A write succeeds if **at least one** configured sink succeeds and fails only when **all** configured sinks fail—allowing dual `file` + `stdout` sinks to survive single-sink outages while maintaining fail-closed guarantees.
+   - **Pre-mutation rejection & probe exemption:** On total `intent` sink failure, HTTP endpoints reject the operation before mutating state with `503 Service Unavailable` (S3 XML `ServiceUnavailable` on `/`, JSON `503` on `/snowy/api/v1/*`). `/snowy/healthz` and `/snowy/readyz` remain exempt so orchestrators can detect and manage the node.
+   - **Background mutator pause:** Destructive background jobs (orphan sweeper, lifecycle expiration) emit `"stage": "intent"` before deleting/expiring; if all sinks fail under `strict`, they pause/skip destructive work, log a loud `slog.Error`, and retry on the next scheduled cycle once a sink recovers.
+
+6. **Always-On Secret Denylist + Domain-Separated HKDF-SHA256 PII Pseudonymization:**
+   - A hard-coded, non-disableable secret redaction denylist scrubs `Authorization`, SigV4 signatures, `X-Amz-Signature`, `X-Amz-Security-Token`, `x-amz-server-side-encryption-customer-key`, Bearer tokens, session cookies, passwords, `--secret-key`, `--previous-secret-keys`, and request/response bodies from both diagnostic and audit output.
+   - Configurable `--audit-redact-pii` (`none` | `hmac` | `omit`, default `none`) governs object `key` and `source_ip`. In `hmac` mode, SnowyS3 derives a dedicated 32-byte HMAC key from `--secret-key` via `HKDF-SHA256` with domain-separation info label `"snowys3-audit-pii-hmac-v1"` (strictly isolated from `"snowy-s3-credential-v1"` and `"snowy-sse-s3-kek-v1"`) and formats values as `hmac-sha256:<hex>`.
+   - Startup fails fast if `--audit-redact-pii=hmac` is requested without a persistent `--secret-key` so hashes never silently rotate across restarts. The offline host command `snowy audit hash` computes matching deterministic `hmac-sha256:<hex>` digests so operators can search redacted logs without exposing cleartext PII.
+
+7. **OpenTelemetry Correlation Forward-Compatibility & Deferred Extensions:**
+   - Audit records carry optional `trace_id` and `span_id` fields populated from `trace.SpanContextFromContext(ctx)` or an incoming W3C `traceparent` header when present (omitted otherwise), and `slog.*Context(ctx, ...)` preserves `request_id`, `job_id`, `workflow_run`, and active trace context across `laravel.App` and S3 handlers.
+   - Full opt-in OTLP tracing/export (`OTEL_EXPORTER_OTLP_*`), native OTLP log/event sinks, async batched HTTP audit webhooks, and tamper-evident per-file SHA-256 hash chaining are explicitly deferred beyond `v0.6.0`; the pluggable `Sink` interface and versioned `schema_version: 1` JSONL envelope keep all four additive without breaking changes.
+
+## Consequences
+
+- **Complete Data-Loss Forensics Without Read-Path Regression:** Production defaults (`mutations` audit level, off-SQLite append-only sinks) capture every client and background mutation while keeping `GET`/`Range` reads completely free of SQLite writes and bounding default audit volume.
+- **Honest Availability vs. Compliance Choice:** Operators keep fail-open availability with bounded Prometheus drop visibility by default (`best-effort`), or opt into strict pre-mutation fail-closed guarantees (`strict`) with dual-sink quorum redundancy and background mutator safety.
+- **Zero-Dependency Portability & Clean Container Integration:** Standard `stderr`/`stdout` streams work out of the box under Docker, Kubernetes, and `systemd`/journald, while the stdlib rotating file sink (`0600`, gzip, `fsync`, `SIGHUP`) preserves SnowyS3's `CGO_ENABLED=0` static-binary posture.
+- **Cryptographically Isolated PII Redaction:** Dedicated HKDF domain separation (`"snowys3-audit-pii-hmac-v1"`) prevents cross-protocol key reuse with S3 credentials or `SSE-S3` DEKs, and fail-fast startup validation prevents unsearchable ephemeral hashes.
+- **Known Operational Trade-offs:** Under `--audit-mode=strict`, single-sink disk exhaustion or broken stdout pipes will halt audited writes and pause orphan/lifecycle deletion until a sink recovers (mitigated by pairing `--audit-log-path` with `--audit-stdout=true`), and `hmac` PII digests intentionally change if `--secret-key` is rotated (documented alongside `snowy audit hash`).
