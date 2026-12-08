@@ -19,6 +19,7 @@ import (
 
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/sigv4"
+	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
@@ -36,6 +37,8 @@ type Config struct {
 	IdleTimeout time.Duration
 	// BaseURL optionally overrides external URL generation for Location XML elements.
 	BaseURL func(*http.Request) string
+	// DevMode indicates ephemeral development mode (allows plaintext HTTP SSE-C requests).
+	DevMode bool
 	// Logger optionally receives internal error diagnostics.
 	Logger *slog.Logger
 	// Now optionally overrides the wall clock used during SigV4 verification.
@@ -96,6 +99,9 @@ func buildRouteTable() map[routeKey]routeEntry {
 		{targetBucket, http.MethodDelete, subLifecycle}:         {metrics.S3OpDeleteBucketLifecycle, (*requestContext).handleDeleteBucketLifecycle},
 		{targetBucket, http.MethodGet, subObjectLock}:           {metrics.S3OpGetObjectLockConfiguration, (*requestContext).handleGetObjectLockConfiguration},
 		{targetBucket, http.MethodPut, subObjectLock}:           {metrics.S3OpPutObjectLockConfiguration, (*requestContext).handlePutObjectLockConfiguration},
+		{targetBucket, http.MethodGet, subEncryption}:           {metrics.S3OpGetBucketEncryption, (*requestContext).handleGetBucketEncryption},
+		{targetBucket, http.MethodPut, subEncryption}:           {metrics.S3OpPutBucketEncryption, (*requestContext).handlePutBucketEncryption},
+		{targetBucket, http.MethodDelete, subEncryption}:        {metrics.S3OpDeleteBucketEncryption, (*requestContext).handleDeleteBucketEncryption},
 		{targetBucket, http.MethodGet, subPolicy}:               {metrics.S3OpGetBucketPolicy, (*requestContext).handleGetBucketPolicy},
 		{targetBucket, http.MethodPut, subPolicy}:               {metrics.S3OpPutBucketPolicy, (*requestContext).handlePutBucketPolicy},
 		{targetBucket, http.MethodDelete, subPolicy}:            {metrics.S3OpDeleteBucketPolicy, (*requestContext).handleDeleteBucketPolicy},
@@ -237,7 +243,7 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 	case targetBucket:
 		switch sub {
 		case subNone, subListType, subUploads, subLocation, subVersioning, subVersions, subTagging, subLifecycle,
-			subObjectLock, subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
+			subObjectLock, subEncryption, subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
 			return true
 		case subRetention, subLegalHold, subUploadID, subPartNumber, subPartNumberUploadID, subAttributes, subRenameObject:
 			return false
@@ -248,7 +254,7 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 		switch sub {
 		case subNone, subUploads, subTagging, subRetention, subLegalHold, subACL, subUploadID, subPartNumber, subPartNumberUploadID, subAttributes, subRenameObject:
 			return true
-		case subListType, subLocation, subVersioning, subVersions, subLifecycle, subObjectLock, subPolicy, subCORS, subDelete, subOwnershipControls:
+		case subListType, subLocation, subVersioning, subVersions, subLifecycle, subObjectLock, subEncryption, subPolicy, subCORS, subDelete, subOwnershipControls:
 			return false
 		default:
 			return false
@@ -283,7 +289,7 @@ func validateVersionIDParam(target requestTarget, method string) error {
 	case subTagging, subRetention, subLegalHold, subACL, subAttributes:
 		return nil
 	case subListType, subUploads, subLocation, subVersioning, subVersions, subLifecycle,
-		subObjectLock, subPolicy, subCORS, subDelete, subOwnershipControls,
+		subObjectLock, subEncryption, subPolicy, subCORS, subDelete, subOwnershipControls,
 		subUploadID, subPartNumberUploadID, subRenameObject:
 		return invalidArgError("versionId query parameter is not valid for this subresource.")
 	default:
@@ -700,12 +706,70 @@ func (w *idleTimeoutWriter) ClearDeadline() {
 	}
 }
 
-// copyWithIdleTimeout streams src into w while refreshing the write deadline per chunk.
-func copyWithIdleTimeout(w http.ResponseWriter, src io.Reader, timeout time.Duration) error {
+// primeObjectBody reads up to sse.DefaultChunkSize (64 KiB) from src before HTTP headers
+// are committed so first-chunk decryption/authentication or disk errors return a clean S3
+// XML error (e.g. 500 InternalError) instead of 200 OK followed by a truncated body.
+func primeObjectBody(src io.Reader) (first []byte, eof bool, err error) {
+	if src == nil {
+		return nil, true, nil
+	}
+	buf := make([]byte, sse.DefaultChunkSize)
+	for {
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if errors.Is(rerr, io.EOF) {
+				return buf[:n], true, nil
+			}
+			if rerr != nil {
+				clear(buf)
+				return nil, false, rerr
+			}
+			return buf[:n], false, nil
+		}
+		if errors.Is(rerr, io.EOF) {
+			clear(buf)
+			return nil, true, nil
+		}
+		if rerr != nil {
+			clear(buf)
+			return nil, false, rerr
+		}
+	}
+}
+
+// streamObjectBodyWithIdleTimeout writes an already-primed first chunk and streams any
+// remaining bytes from src into w while refreshing the write deadline per chunk.
+// Storage read errors are returned separately from client write errors so callers can
+// abort the HTTP connection on mid-stream corruption without panicking on disconnects.
+func streamObjectBodyWithIdleTimeout(w http.ResponseWriter, first []byte, src io.Reader, timeout time.Duration) (readErr, writeErr error) {
 	iw := newIdleTimeoutWriter(w, timeout)
 	defer iw.ClearDeadline()
-	_, err := io.Copy(iw, src)
-	return err
+
+	if len(first) > 0 {
+		if _, err := iw.Write(first); err != nil {
+			return nil, err
+		}
+	}
+	if src == nil {
+		return nil, nil
+	}
+
+	buf := make([]byte, 32*1024)
+	defer clear(buf)
+	for {
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if _, werr := iw.Write(buf[:n]); werr != nil {
+				return nil, werr
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			return nil, nil
+		}
+		if rerr != nil {
+			return rerr, nil
+		}
+	}
 }
 
 func parseOptionalNonNegIntParam(raw, paramName string) (*int, error) {

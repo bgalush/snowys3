@@ -25,7 +25,7 @@ All non-S3 endpoints MUST live under `/snowy` on non-virtual-hosted requests so 
 - **THEN** the server responds with `200 OK` and a valid OpenAPI 3.1 JSON document covering the Control-Plane API
 
 ### Requirement: Protected Prometheus Metrics at /snowy/metrics
-`GET /snowy/metrics` SHALL export `snowy_*` HTTP, S3 (including bounded Object Lock `S3Op*` labels), bucket gauge, auth, scrubber, and lifecycle metrics using bounded enum/bucket labels (NEVER keys, user IDs, or IPs), pruning deleted bucket series. Unless `--metrics-public` is set, it MUST return `401` unauthenticated, `403` for `member`, and `200` for `auditor`/`admin`.
+`GET /snowy/metrics` SHALL export `snowy_*` HTTP, S3 (including bounded Object Lock and bucket encryption `S3Op*` labels), bucket gauge, auth, scrubber, and lifecycle metrics using bounded enum/bucket labels (NEVER keys, customer key MD5s, user IDs, or IPs), pruning deleted bucket series. Unless `--metrics-public` is set, it MUST return `401` unauthenticated, `403` for `member`, and `200` for `auditor`/`admin`.
 
 #### Scenario: Unauthenticated metrics scrape rejected by default
 - **WHEN** `--metrics-public` is false and an unauthenticated caller requests `GET /snowy/metrics`
@@ -43,6 +43,10 @@ All non-S3 endpoints MUST live under `/snowy` on non-virtual-hosted requests so 
 - **WHEN** clients execute `GetObjectLockConfiguration`, `PutObjectLockConfiguration`, `GetObjectRetention`, `PutObjectRetention`, `GetObjectLegalHold`, and `PutObjectLegalHold`
 - **THEN** `/snowy/metrics` records each call under its bounded `operation` label without emitting object key, version ID, or caller IP labels
 
+#### Scenario: Bucket encryption S3 operations export bounded operation labels
+- **WHEN** clients execute `GetBucketEncryption`, `PutBucketEncryption`, and `DeleteBucketEncryption`
+- **THEN** `/snowy/metrics` records each call under its bounded `operation` label without emitting key material, customer key MD5s, object keys, or caller IP labels
+
 ### Requirement: Trusted Reverse Proxy URL Resolution and Optional Static TLS
 Effective external base URL and client IP resolution MUST follow across `/snowy*` and `/` S3 handlers: (1) `--public-url`, (2) unambiguous `X-Forwarded-*` ONLY from `--trusted-proxies` (default `127.0.0.1/8,::1/128`), (3) `Host` (enforcing explicit `TrustHosts` from `--public-url`/`--allowed-hosts`, never `*` in production). `--tls-cert` and `--tls-key` MUST be paired or startup MUST fail, serving HTTPS with TLS 1.2+.
 
@@ -55,7 +59,7 @@ Effective external base URL and client IP resolution MUST follow across `/snowy*
 - **THEN** the server exits non-zero before binding the listener
 
 ### Requirement: Control-Plane REST Resource Endpoints and Error Envelope
-`/snowy/api/v1/*` SHALL expose OpenAPI 3.1 endpoints for `bootstrap`, `login`, `logout`, `whoami`, `status`, `auth/tokens`, `users`, `keys`, `buckets` (including `object_lock_enabled`, `versioning_status`, `scan`, `grants`, `POST /buckets/{bucket}/lifecycle/run` with `?dry_run=true` and `skipped_locked_versions`, and `DELETE ?force=true` with strict `?bypass_governance=true|false`), and `backups`, with uniform JSON errors and bidirectional OpenAPI parity.
+`/snowy/api/v1/*` SHALL expose OpenAPI 3.1 endpoints for `bootstrap`, `login`, `logout`, `whoami`, `status`, `auth/tokens`, `users`, `keys`, `buckets` (`object_lock_enabled`, `versioning_status`, `scan`, `grants`, `POST /buckets/{bucket}/lifecycle/run` with `?dry_run=true` and `skipped_locked_versions`, `DELETE ?force=true` with `?bypass_governance=true|false`), `backups`, and `admin`-only `POST /encryption/rotate`, with uniform JSON errors and bidirectional OpenAPI parity.
 
 #### Scenario: Bidirectional OpenAPI coverage matches all registered Control-Plane routes
 - **WHEN** automated feature tests compare registered `/snowy/api/v1/*` routes against `/snowy/api/v1/openapi.json`
@@ -76,3 +80,18 @@ Effective external base URL and client IP resolution MUST follow across `/snowy*
 #### Scenario: On-demand lifecycle run honors dry_run, owner/admin RBAC, and reports skipped_locked_versions
 - **WHEN** a bucket owner or `admin` calls `POST /snowy/api/v1/buckets/{bucket}/lifecycle/run?dry_run=true` (or live) on an Object Lock-enabled bucket with locked noncurrent versions versus a non-owner `member`
 - **THEN** the owner/`admin` receives `200 OK` with a JSON breakdown including `"skipped_locked_versions"` (mutating no data under `dry_run=true`), while the non-owner `member` receives `403 Forbidden`
+
+#### Scenario: Admin online encryption key rotation re-wraps envelopes and restricts non-admin callers
+- **WHEN** an `admin` sends `POST /snowy/api/v1/encryption/rotate` on a server running with a persistent `--secret-key` and `--previous-secret-keys` versus a `member`/`auditor` caller or a server without a persistent `--secret-key`
+- **THEN** the `admin` receives `200 OK` with `{rewrapped_blobs, rewrapped_credentials, skipped_current}` after re-wrapping previous-key envelopes onto the current key, non-`admin` callers receive `403 Forbidden`, and unkeyed/ephemeral servers reject rotation without mutating envelopes
+
+### Requirement: Zero-Downtime Previous Secret Keys Configuration
+`snowy serve` SHALL accept `--previous-secret-keys` (`SNOWY_SERVER_PREVIOUS_SECRET_KEYS` / `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE`, comma-separated old master keys, redacted from logs and error responses) to decrypt existing `s3_credentials.secret_access_key` (`internal/s3auth.SecretCodec`) and `blobs.wrapped_dek` (`internal/sse.KeyRing`) rows during master key rotation while encrypting all newly created credentials and DEKs under the current `--secret-key`.
+
+#### Scenario: Server transparently decrypts previous-key credentials and SSE-S3 blobs while writing with current key
+- **WHEN** a server starts with a new `--secret-key` and `--previous-secret-keys` containing the previous master key
+- **THEN** existing SigV4 credentials and `SSE-S3` objects encrypted under the previous key remain readable without downtime, and newly created credentials and `SSE-S3` blobs are encrypted exclusively under the current `--secret-key`
+
+#### Scenario: Previous secret keys are redacted from startup errors and logs
+- **WHEN** `--previous-secret-keys` contains an invalid key or startup logs server configuration
+- **THEN** no raw key material from `--secret-key` or `--previous-secret-keys` ever appears in logs or error messages

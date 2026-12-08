@@ -142,6 +142,53 @@ func (c *SecretCodec) DecodeSecret(accessKeyID string, userID int64, stored stri
 	return nil, ErrSecretDecrypt
 }
 
+// ReencodeSecret checks whether an encv1: stored credential secret was encrypted
+// under a previous master key and, if so, decrypts it, re-encrypts it under the
+// current persistent key with a fresh nonce, zeroes the plaintext secret on defer,
+// and returns (newStored, true, nil). If stored is already encrypted under the
+// current key, it returns (stored, false, nil) without re-encrypting.
+func (c *SecretCodec) ReencodeSecret(accessKeyID string, userID int64, stored string) (newStored string, rotated bool, err error) {
+	if c == nil || !c.hasPersistentKey || c.currentKey == nil {
+		return "", false, ErrMissingSecretKey
+	}
+
+	payload, ok := strings.CutPrefix(stored, encV1Prefix)
+	if !ok {
+		return "", false, ErrInvalidSecretFormat
+	}
+
+	raw, err := base64.RawStdEncoding.DecodeString(payload)
+	if err != nil || len(raw) < s3CredNonceSize+s3CredGCMOverhead {
+		return "", false, ErrSecretDecrypt
+	}
+
+	nonce := raw[:s3CredNonceSize]
+	ciphertext := raw[s3CredNonceSize:]
+	aad := credentialAAD(userID, accessKeyID)
+
+	if plaintext, openErr := c.currentKey.Open(nil, nonce, ciphertext, aad); openErr == nil {
+		clear(plaintext)
+		return stored, false, nil
+	}
+
+	for _, prev := range c.previousKeys {
+		plaintext, openErr := prev.Open(nil, nonce, ciphertext, aad)
+		if openErr != nil {
+			continue
+		}
+		defer clear(plaintext)
+
+		newNonce := make([]byte, s3CredNonceSize)
+		if _, randErr := rand.Read(newNonce); randErr != nil {
+			return "", false, fmt.Errorf("s3auth: generate nonce: %w", randErr)
+		}
+		sealed := c.currentKey.Seal(newNonce, newNonce, plaintext, aad)
+		return encV1Prefix + base64.RawStdEncoding.EncodeToString(sealed), true, nil
+	}
+
+	return "", false, ErrSecretDecrypt
+}
+
 func credentialAAD(userID int64, accessKeyID string) []byte {
 	return []byte(fmt.Sprintf("s3cred:v1:%d:%s", userID, accessKeyID))
 }

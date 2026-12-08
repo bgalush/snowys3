@@ -100,10 +100,12 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"versioning_status", "tags_json", "lifecycle_json",
 			"object_lock_enabled", "object_lock_default_mode",
 			"object_lock_default_days", "object_lock_default_years",
+			"default_sse_algorithm",
 		},
 		"blobs": {
 			"id", "sha256", "size", "stored_size", "encoding", "storage_key",
 			"corrupted_at", "last_verified_at", "created_at", "updated_at",
+			"wrapped_dek", "chunk_size", "nonce_prefix", "sse_customer_key_md5",
 		},
 		"objects": {
 			"id", "bucket_id", "key", "version_id", "is_latest", "size", "etag",
@@ -114,6 +116,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"content_language", "expires_at_http",
 			"checksum_algorithm", "checksum_type", "checksum_value",
 			"retention_mode", "retain_until_date", "legal_hold_status",
+			"sse_algorithm", "sse_customer_algorithm", "sse_customer_key_md5",
 		},
 		"object_segments": {
 			"id", "object_id", "seq", "byte_offset", "blob_offset", "size", "blob_id",
@@ -128,6 +131,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"content_encoding", "content_language", "expires_at_http",
 			"checksum_algorithm", "checksum_type",
 			"retention_mode", "retain_until_date", "legal_hold_status",
+			"sse_algorithm", "sse_customer_algorithm", "sse_customer_key_md5",
 		},
 		"multipart_parts": {
 			"id", "multipart_upload_id", "part_number", "size", "etag",
@@ -456,11 +460,28 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			},
 		},
 		{
+			name: "buckets invalid default_sse_algorithm",
+			fn: func() error {
+				return db.Table("buckets").Insert(ctx, db.Values{
+					"name": "bad-b9", "storage_type": "cas", "default_sse_algorithm": "aws:kms", "created_at": now, "updated_at": now,
+				})
+			},
+		},
+		{
 			name: "blobs negative size",
 			fn: func() error {
 				return db.Table("blobs").Insert(ctx, db.Values{
 					"sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
 					"size":   -1, "stored_size": 0, "storage_key": "cc/bad", "created_at": now, "updated_at": now,
+				})
+			},
+		},
+		{
+			name: "blobs negative chunk_size",
+			fn: func() error {
+				return db.Table("blobs").Insert(ctx, db.Values{
+					"sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+					"size":   0, "stored_size": 0, "chunk_size": -1, "storage_key": "dd/bad", "created_at": now, "updated_at": now,
 				})
 			},
 		},
@@ -485,6 +506,22 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			fn: func() error {
 				return db.Table("objects").Insert(ctx, db.Values{
 					"bucket_id": bucketID, "key": "bad-lh", "size": 0, "etag": "e", "legal_hold_status": "YES", "created_at": now, "updated_at": now,
+				})
+			},
+		},
+		{
+			name: "objects invalid sse_algorithm",
+			fn: func() error {
+				return db.Table("objects").Insert(ctx, db.Values{
+					"bucket_id": bucketID, "key": "bad-sse", "size": 0, "etag": "e", "sse_algorithm": "aws:kms", "created_at": now, "updated_at": now,
+				})
+			},
+		},
+		{
+			name: "objects invalid sse_customer_algorithm",
+			fn: func() error {
+				return db.Table("objects").Insert(ctx, db.Values{
+					"bucket_id": bucketID, "key": "bad-ssec", "size": 0, "etag": "e", "sse_customer_algorithm": "aws:kms", "created_at": now, "updated_at": now,
 				})
 			},
 		},
@@ -549,6 +586,22 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			fn: func() error {
 				return db.Table("multipart_uploads").Insert(ctx, db.Values{
 					"upload_id": "bad-up-lh", "bucket_id": bucketID, "key": "k", "legal_hold_status": "MAYBE", "expires_at": expires, "created_at": now, "updated_at": now,
+				})
+			},
+		},
+		{
+			name: "multipart_uploads invalid sse_algorithm",
+			fn: func() error {
+				return db.Table("multipart_uploads").Insert(ctx, db.Values{
+					"upload_id": "bad-up-sse", "bucket_id": bucketID, "key": "k", "sse_algorithm": "aws:kms", "expires_at": expires, "created_at": now, "updated_at": now,
+				})
+			},
+		},
+		{
+			name: "multipart_uploads invalid sse_customer_algorithm",
+			fn: func() error {
+				return db.Table("multipart_uploads").Insert(ctx, db.Values{
+					"upload_id": "bad-up-ssec", "bucket_id": bucketID, "key": "k", "sse_customer_algorithm": "aws:kms", "expires_at": expires, "created_at": now, "updated_at": now,
 				})
 			},
 		},
@@ -666,6 +719,9 @@ func TestStorageMigrationsRoundTripAndFresh(t *testing.T) {
 		t.Fatalf("initial Migrate: %v", err)
 	}
 
+	if err := dropAtRestEncryption(ctx); err != nil {
+		t.Fatalf("dropAtRestEncryption: %v", err)
+	}
 	if err := dropObjectLock(ctx); err != nil {
 		t.Fatalf("dropObjectLock: %v", err)
 	}
@@ -1292,9 +1348,9 @@ func TestMigration0006UpgradeFromV030AndRoundTrip(t *testing.T) {
 		t.Fatalf("insert v0.3.0 multipart_upload: %v", err)
 	}
 
-	// Step 2: Run full Migrator (applies 0006 cleanly with existing rows and active FKs).
-	fullMigrator := db.Migrator{DB: conn, Migrations: All}
-	ran, err = fullMigrator.Migrate(ctx)
+	// Step 2: Run 0006 migrator (applies 0006 cleanly with existing rows and active FKs).
+	v040Migrator := db.Migrator{DB: conn, Migrations: All[:6]}
+	ran, err = v040Migrator.Migrate(ctx)
 	if err != nil {
 		t.Fatalf("upgrade Migrate 0006: %v", err)
 	}
@@ -1452,5 +1508,327 @@ func TestMigration0006UpgradeFromV030AndRoundTrip(t *testing.T) {
 		if hErr != nil || !has {
 			t.Fatalf("column %s.%s missing after re-up: has=%v err=%v", check.table, check.col, has, hErr)
 		}
+	}
+}
+
+func TestMigration0007UpgradeFromV040AndRoundTrip(t *testing.T) {
+	conn, ctx := openMigrationTestDB(t)
+
+	// Step 1: Migrate only 0001..0006 to simulate a live v0.4.0 SQLite database.
+	v040Migrator := db.Migrator{DB: conn, Migrations: All[:6]}
+	ran, err := v040Migrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("v0.4.0 Migrate: %v", err)
+	}
+	if ran != 6 {
+		t.Fatalf("v0.4.0 Migrate ran = %d, want 6", ran)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	expires := now.Add(24 * time.Hour)
+	sha := "4444444444444444444444444444444444444444444444444444444444444444"
+
+	bucketID, err := db.Table("buckets").InsertGetID(ctx, db.Values{
+		"name":                "v040-bucket",
+		"storage_type":        "cas",
+		"anonymous_access":    "private",
+		"versioning_status":   "enabled",
+		"object_lock_enabled": true,
+		"created_at":          now,
+		"updated_at":          now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.4.0 bucket: %v", err)
+	}
+	blobID, err := db.Table("blobs").InsertGetID(ctx, db.Values{
+		"sha256":      sha,
+		"size":        256,
+		"stored_size": 256,
+		"encoding":    "raw",
+		"storage_key": "44/" + sha,
+		"created_at":  now,
+		"updated_at":  now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.4.0 blob: %v", err)
+	}
+	objID, err := db.Table("objects").InsertGetID(ctx, db.Values{
+		"bucket_id":         bucketID,
+		"key":               "v040.bin",
+		"size":              256,
+		"etag":              "0123456789abcdef0123456789abcdef",
+		"sha256":            sha,
+		"legal_hold_status": "OFF",
+		"created_at":        now,
+		"updated_at":        now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.4.0 object: %v", err)
+	}
+	if err := db.Table("object_segments").Insert(ctx, db.Values{
+		"object_id":   objID,
+		"seq":         0,
+		"byte_offset": 0,
+		"blob_offset": 0,
+		"size":        256,
+		"blob_id":     blobID,
+	}); err != nil {
+		t.Fatalf("insert v0.4.0 object_segment: %v", err)
+	}
+	if err := db.Table("object_parts").Insert(ctx, db.Values{
+		"object_id":      objID,
+		"part_number":    1,
+		"byte_offset":    0,
+		"size":           256,
+		"etag":           "0123456789abcdef0123456789abcdef",
+		"checksum_value": "4waSgw==",
+	}); err != nil {
+		t.Fatalf("insert v0.4.0 object_part: %v", err)
+	}
+	uploadID, err := db.Table("multipart_uploads").InsertGetID(ctx, db.Values{
+		"upload_id":    "v040-upload",
+		"bucket_id":    bucketID,
+		"key":          "v040-mp.bin",
+		"staged_bytes": 256,
+		"expires_at":   expires,
+		"created_at":   now,
+		"updated_at":   now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.4.0 multipart_upload: %v", err)
+	}
+	partID, err := db.Table("multipart_parts").InsertGetID(ctx, db.Values{
+		"multipart_upload_id": uploadID,
+		"part_number":         1,
+		"size":                256,
+		"etag":                "0123456789abcdef0123456789abcdef",
+		"blob_id":             blobID,
+		"blob_offset":         0,
+		"created_at":          now,
+		"updated_at":          now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.4.0 multipart_part: %v", err)
+	}
+	if err := db.Table("multipart_part_segments").Insert(ctx, db.Values{
+		"multipart_part_id": partID,
+		"seq":               0,
+		"blob_offset":       0,
+		"size":              256,
+		"blob_id":           blobID,
+	}); err != nil {
+		t.Fatalf("insert v0.4.0 multipart_part_segment: %v", err)
+	}
+
+	// Step 2: Run full Migrator (applies 0007 cleanly with existing rows and active FKs).
+	fullMigrator := db.Migrator{DB: conn, Migrations: All}
+	ran, err = fullMigrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("upgrade Migrate 0007: %v", err)
+	}
+	if ran != 1 {
+		t.Fatalf("upgrade Migrate 0007 ran = %d, want 1", ran)
+	}
+
+	// Step 3: Verify pre-existing rows are preserved and got exact defaults.
+	type bktSSECols struct {
+		Name                string  `db:"name"`
+		DefaultSSEAlgorithm *string `db:"default_sse_algorithm"`
+	}
+	bs, err := db.SelectOne[bktSSECols](ctx, `
+		SELECT name, default_sse_algorithm
+		FROM buckets WHERE id = ?`, bucketID)
+	if err != nil {
+		t.Fatalf("select upgraded bucket SSE cols: %v", err)
+	}
+	if bs.Name != "v040-bucket" || bs.DefaultSSEAlgorithm != nil {
+		t.Fatalf("upgraded bucket SSE cols = %+v, want name=v040-bucket default_sse_algorithm=nil", bs)
+	}
+
+	type blobSSECols struct {
+		Encoding          string  `db:"encoding"`
+		WrappedDEK        *string `db:"wrapped_dek"`
+		ChunkSize         int     `db:"chunk_size"`
+		NoncePrefix       *string `db:"nonce_prefix"`
+		SSECustomerKeyMD5 *string `db:"sse_customer_key_md5"`
+	}
+	bls, err := db.SelectOne[blobSSECols](ctx, `
+		SELECT encoding, wrapped_dek, chunk_size, nonce_prefix, sse_customer_key_md5
+		FROM blobs WHERE id = ?`, blobID)
+	if err != nil {
+		t.Fatalf("select upgraded blob SSE cols: %v", err)
+	}
+	if bls.Encoding != "raw" || bls.WrappedDEK != nil || bls.ChunkSize != 0 ||
+		bls.NoncePrefix != nil || bls.SSECustomerKeyMD5 != nil {
+		t.Fatalf("upgraded blob SSE cols = %+v, want raw/nil/0/nil/nil", bls)
+	}
+
+	type objSSECols struct {
+		SSEAlgorithm         *string `db:"sse_algorithm"`
+		SSECustomerAlgorithm *string `db:"sse_customer_algorithm"`
+		SSECustomerKeyMD5    *string `db:"sse_customer_key_md5"`
+	}
+	os, err := db.SelectOne[objSSECols](ctx, `
+		SELECT sse_algorithm, sse_customer_algorithm, sse_customer_key_md5
+		FROM objects WHERE id = ?`, objID)
+	if err != nil {
+		t.Fatalf("select upgraded object SSE cols: %v", err)
+	}
+	if os.SSEAlgorithm != nil || os.SSECustomerAlgorithm != nil || os.SSECustomerKeyMD5 != nil {
+		t.Fatalf("upgraded object SSE cols = %+v, want all nil", os)
+	}
+
+	ms, err := db.SelectOne[objSSECols](ctx, `
+		SELECT sse_algorithm, sse_customer_algorithm, sse_customer_key_md5
+		FROM multipart_uploads WHERE id = ?`, uploadID)
+	if err != nil {
+		t.Fatalf("select upgraded multipart_upload SSE cols: %v", err)
+	}
+	if ms.SSEAlgorithm != nil || ms.SSECustomerAlgorithm != nil || ms.SSECustomerKeyMD5 != nil {
+		t.Fatalf("upgraded multipart_upload SSE cols = %+v, want all nil", ms)
+	}
+
+	partCount, err := db.SelectOne[int](ctx, "SELECT COUNT(*) FROM object_parts WHERE object_id = ?", objID)
+	if err != nil || partCount != 1 {
+		t.Fatalf("object_parts count after 0007 upgrade = %d (err=%v), want 1", partCount, err)
+	}
+
+	// Step 4: Verify round-trip writes and CHECK constraints on the upgraded tables.
+	if _, err := db.Exec(ctx, `
+		UPDATE buckets
+		SET default_sse_algorithm = 'AES256'
+		WHERE id = ?`, bucketID); err != nil {
+		t.Fatalf("update bucket default_sse_algorithm: %v", err)
+	}
+	if _, err := db.Exec(ctx, `
+		UPDATE blobs
+		SET encoding = 'aes256gcm-v1', wrapped_dek = 'encv1:dGVzdA==', chunk_size = 65536,
+		    nonce_prefix = 'MTIzNDU2Nzg=', sse_customer_key_md5 = 'XrY7u+Ae7tCTyyK7j1rNww=='
+		WHERE id = ?`, blobID); err != nil {
+		t.Fatalf("update blob SSE cols: %v", err)
+	}
+	if _, err := db.Exec(ctx, `
+		UPDATE objects
+		SET sse_algorithm = 'AES256', sse_customer_algorithm = 'AES256', sse_customer_key_md5 = 'XrY7u+Ae7tCTyyK7j1rNww=='
+		WHERE id = ?`, objID); err != nil {
+		t.Fatalf("update object SSE cols: %v", err)
+	}
+	if _, err := db.Exec(ctx, `
+		UPDATE multipart_uploads
+		SET sse_algorithm = 'AES256', sse_customer_algorithm = 'AES256', sse_customer_key_md5 = 'XrY7u+Ae7tCTyyK7j1rNww=='
+		WHERE id = ?`, uploadID); err != nil {
+		t.Fatalf("update multipart_upload SSE cols: %v", err)
+	}
+
+	bsUpdated, err := db.SelectOne[bktSSECols](ctx, `
+		SELECT name, default_sse_algorithm
+		FROM buckets WHERE id = ?`, bucketID)
+	if err != nil {
+		t.Fatalf("select updated bucket SSE cols: %v", err)
+	}
+	if bsUpdated.DefaultSSEAlgorithm == nil || *bsUpdated.DefaultSSEAlgorithm != "AES256" {
+		t.Fatalf("updated bucket SSE cols = %+v, want AES256", bsUpdated)
+	}
+
+	blsUpdated, err := db.SelectOne[blobSSECols](ctx, `
+		SELECT encoding, wrapped_dek, chunk_size, nonce_prefix, sse_customer_key_md5
+		FROM blobs WHERE id = ?`, blobID)
+	if err != nil {
+		t.Fatalf("select updated blob SSE cols: %v", err)
+	}
+	if blsUpdated.Encoding != "aes256gcm-v1" || blsUpdated.WrappedDEK == nil || *blsUpdated.WrappedDEK != "encv1:dGVzdA==" ||
+		blsUpdated.ChunkSize != 65536 || blsUpdated.NoncePrefix == nil || *blsUpdated.NoncePrefix != "MTIzNDU2Nzg=" ||
+		blsUpdated.SSECustomerKeyMD5 == nil || *blsUpdated.SSECustomerKeyMD5 != "XrY7u+Ae7tCTyyK7j1rNww==" {
+		t.Fatalf("updated blob SSE cols = %+v, want updated SSE fields", blsUpdated)
+	}
+
+	osUpdated, err := db.SelectOne[objSSECols](ctx, `
+		SELECT sse_algorithm, sse_customer_algorithm, sse_customer_key_md5
+		FROM objects WHERE id = ?`, objID)
+	if err != nil {
+		t.Fatalf("select updated object SSE cols: %v", err)
+	}
+	if osUpdated.SSEAlgorithm == nil || *osUpdated.SSEAlgorithm != "AES256" ||
+		osUpdated.SSECustomerAlgorithm == nil || *osUpdated.SSECustomerAlgorithm != "AES256" ||
+		osUpdated.SSECustomerKeyMD5 == nil || *osUpdated.SSECustomerKeyMD5 != "XrY7u+Ae7tCTyyK7j1rNww==" {
+		t.Fatalf("updated object SSE cols = %+v, want AES256/AES256/MD5", osUpdated)
+	}
+
+	msUpdated, err := db.SelectOne[objSSECols](ctx, `
+		SELECT sse_algorithm, sse_customer_algorithm, sse_customer_key_md5
+		FROM multipart_uploads WHERE id = ?`, uploadID)
+	if err != nil {
+		t.Fatalf("select updated multipart_upload SSE cols: %v", err)
+	}
+	if msUpdated.SSEAlgorithm == nil || *msUpdated.SSEAlgorithm != "AES256" ||
+		msUpdated.SSECustomerAlgorithm == nil || *msUpdated.SSECustomerAlgorithm != "AES256" ||
+		msUpdated.SSECustomerKeyMD5 == nil || *msUpdated.SSECustomerKeyMD5 != "XrY7u+Ae7tCTyyK7j1rNww==" {
+		t.Fatalf("updated multipart_upload SSE cols = %+v, want AES256/AES256/MD5", msUpdated)
+	}
+
+	// Invalid SSE algorithms and negative chunk_size must hit CHECK constraints.
+	if _, err := db.Exec(ctx, "UPDATE buckets SET default_sse_algorithm = 'aws:kms' WHERE id = ?", bucketID); db.FailureOf(err) != db.CheckViolation {
+		t.Fatalf("update default_sse_algorithm=aws:kms: err=%v (failure=%v), want CheckViolation", err, db.FailureOf(err))
+	}
+	if _, err := db.Exec(ctx, "UPDATE blobs SET chunk_size = -1 WHERE id = ?", blobID); db.FailureOf(err) != db.CheckViolation {
+		t.Fatalf("update chunk_size=-1: err=%v (failure=%v), want CheckViolation", err, db.FailureOf(err))
+	}
+	if _, err := db.Exec(ctx, "UPDATE objects SET sse_algorithm = 'aws:kms' WHERE id = ?", objID); db.FailureOf(err) != db.CheckViolation {
+		t.Fatalf("update objects.sse_algorithm=aws:kms: err=%v (failure=%v), want CheckViolation", err, db.FailureOf(err))
+	}
+	if _, err := db.Exec(ctx, "UPDATE objects SET sse_customer_algorithm = 'aws:kms' WHERE id = ?", objID); db.FailureOf(err) != db.CheckViolation {
+		t.Fatalf("update objects.sse_customer_algorithm=aws:kms: err=%v (failure=%v), want CheckViolation", err, db.FailureOf(err))
+	}
+	if _, err := db.Exec(ctx, "UPDATE multipart_uploads SET sse_algorithm = 'aws:kms' WHERE id = ?", uploadID); db.FailureOf(err) != db.CheckViolation {
+		t.Fatalf("update multipart_uploads.sse_algorithm=aws:kms: err=%v (failure=%v), want CheckViolation", err, db.FailureOf(err))
+	}
+	if _, err := db.Exec(ctx, "UPDATE multipart_uploads SET sse_customer_algorithm = 'aws:kms' WHERE id = ?", uploadID); db.FailureOf(err) != db.CheckViolation {
+		t.Fatalf("update multipart_uploads.sse_customer_algorithm=aws:kms: err=%v (failure=%v), want CheckViolation", err, db.FailureOf(err))
+	}
+
+	// Step 5: Verify Down -> Up round-trip of migration 0007.
+	if err := dropAtRestEncryption(ctx); err != nil {
+		t.Fatalf("dropAtRestEncryption: %v", err)
+	}
+	allSSECols := []struct{ table, col string }{
+		{"buckets", "default_sse_algorithm"},
+		{"blobs", "wrapped_dek"},
+		{"blobs", "chunk_size"},
+		{"blobs", "nonce_prefix"},
+		{"blobs", "sse_customer_key_md5"},
+		{"objects", "sse_algorithm"},
+		{"objects", "sse_customer_algorithm"},
+		{"objects", "sse_customer_key_md5"},
+		{"multipart_uploads", "sse_algorithm"},
+		{"multipart_uploads", "sse_customer_algorithm"},
+		{"multipart_uploads", "sse_customer_key_md5"},
+	}
+	for _, check := range allSSECols {
+		has, hErr := conn.Schema().HasColumn(ctx, check.table, check.col)
+		if hErr != nil {
+			t.Fatalf("HasColumn(%s.%s): %v", check.table, check.col, hErr)
+		}
+		if has {
+			t.Fatalf("column %s.%s still exists after dropAtRestEncryption", check.table, check.col)
+		}
+	}
+
+	if err := addAtRestEncryption(ctx); err != nil {
+		t.Fatalf("addAtRestEncryption (Up after Down): %v", err)
+	}
+	for _, check := range allSSECols {
+		has, hErr := conn.Schema().HasColumn(ctx, check.table, check.col)
+		if hErr != nil || !has {
+			t.Fatalf("column %s.%s missing after re-up: has=%v err=%v", check.table, check.col, has, hErr)
+		}
+	}
+
+	// Confirm defaults and CHECK constraints are active again after re-up.
+	reupChunkSize, err := db.SelectOne[int](ctx, "SELECT chunk_size FROM blobs WHERE id = ?", blobID)
+	if err != nil || reupChunkSize != 0 {
+		t.Fatalf("blobs.chunk_size after re-up = %d (err=%v), want 0", reupChunkSize, err)
+	}
+	if _, err := db.Exec(ctx, "UPDATE buckets SET default_sse_algorithm = 'aws:kms' WHERE id = ?", bucketID); db.FailureOf(err) != db.CheckViolation {
+		t.Fatalf("re-up check default_sse_algorithm=aws:kms: err=%v (failure=%v), want CheckViolation", err, db.FailureOf(err))
 	}
 }

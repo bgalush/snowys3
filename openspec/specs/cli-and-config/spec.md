@@ -95,11 +95,15 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** `snowy serve` starts in dev mode while placing SQLite inside `/nvme/db`
 
 ### Requirement: Auth Bootstrap and Secret Configuration Flags
-`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--secret-key` (`*_FILE`), `--bootstrap-admin-username` (unset), `--bootstrap-admin-password` (`*_FILE`, unset), and `--allow-member-bucket-create` (`true`).
+`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--secret-key` (`*_FILE`), `--previous-secret-keys` (`*_FILE`, comma-separated old keys, redacted), `--bootstrap-admin-username` (unset), `--bootstrap-admin-password` (`*_FILE`, unset), and `--allow-member-bucket-create` (`true`).
 
 #### Scenario: Bootstrap admin password loaded via mounted secret file
 - **WHEN** `SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME=admin` and `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE` point to a secret file
 - **THEN** `snowy serve` seeds the initial admin using the trimmed secret file contents
+
+#### Scenario: Previous secret keys loaded via mounted secret file
+- **WHEN** `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE` points to a file containing comma-separated prior master keys
+- **THEN** `snowy serve` reads and trims the keys for zero-downtime decryption of existing credentials and `SSE-S3` DEKs without printing key material to logs
 
 ### Requirement: Storage Capacity and Maintenance Server Knobs
 `snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--memory-max-bytes` (`512MiB`), `--disk-max-bytes` (`0`), `--disk-min-free-bytes` (`1GiB`), `--default-bucket-max-bytes` (`0`), `--default-bucket-max-objects` (`0`), `--multipart-ttl` (`168h`), `--scrubber-interval` (`24h`), `--scrubber-budget` (`100MiB/min`), `--backup-interval` (`24h`), `--backup-retention` (`7`), and `--lifecycle-interval` (`1h`, `0` disables).

@@ -78,22 +78,32 @@ func (rc *requestContext) handlePostObject() error {
 	if err != nil {
 		return err
 	}
+	sseReq, err := rc.extractPostObjectSSE(upload)
+	if err != nil {
+		return err
+	}
+	defer sseReq.Clear()
 
+	custAlg, custKey, custMD5 := sseCustomerParams(sseReq.Customer)
 	obj, err := rc.svc.Store.PutObject(rc.ctx(), storage.PutObjectInput{
-		Bucket:             bkt.Name,
-		Key:                upload.Key,
-		ContentLength:      -1,
-		Body:               upload.File,
-		ContentType:        upload.ContentType,
-		CacheControl:       httpHdrs.CacheControl,
-		ContentDisposition: httpHdrs.ContentDisposition,
-		ContentEncoding:    httpHdrs.ContentEncoding,
-		ContentLanguage:    httpHdrs.ContentLanguage,
-		Expires:            httpHdrs.Expires,
-		UserMetadata:       upload.UserMetadata,
-		Tags:               tags,
-		Retention:          retention,
-		LegalHold:          legalHold,
+		Bucket:               bkt.Name,
+		Key:                  upload.Key,
+		ContentLength:        -1,
+		Body:                 upload.File,
+		ContentType:          upload.ContentType,
+		CacheControl:         httpHdrs.CacheControl,
+		ContentDisposition:   httpHdrs.ContentDisposition,
+		ContentEncoding:      httpHdrs.ContentEncoding,
+		ContentLanguage:      httpHdrs.ContentLanguage,
+		Expires:              httpHdrs.Expires,
+		UserMetadata:         upload.UserMetadata,
+		Tags:                 tags,
+		Retention:            retention,
+		LegalHold:            legalHold,
+		SSEAlgorithm:         sseReq.Algorithm,
+		SSECustomerAlgorithm: custAlg,
+		SSECustomerKey:       custKey,
+		SSECustomerKeyMD5:    custMD5,
 	})
 	if err != nil {
 		return err
@@ -170,6 +180,36 @@ func extractPostObjectLock(upload *sigv4.PostUpload) (*storage.ObjectRetention, 
 	return parseObjectLockWriteInput(hdrs)
 }
 
+func (rc *requestContext) extractPostObjectSSE(upload *sigv4.PostUpload) (SSERequest, error) {
+	if upload == nil || len(upload.Fields) == 0 {
+		return SSERequest{}, nil
+	}
+	hdrs := make(http.Header)
+	for _, key := range []string{
+		HeaderSSEAlgorithm,
+		HeaderSSEKMSKeyID,
+		HeaderSSEContext,
+		HeaderSSECustomerAlgorithm,
+		HeaderSSECustomerKey,
+		HeaderSSECustomerKeyMD5,
+	} {
+		for fk, fv := range upload.Fields {
+			if strings.EqualFold(fk, key) {
+				hdrs.Add(key, fv)
+			}
+		}
+	}
+	if len(hdrs) == 0 {
+		return SSERequest{}, nil
+	}
+	if hasAnyHeaderCI(hdrs, HeaderSSECustomerAlgorithm, HeaderSSECustomerKey, HeaderSSECustomerKeyMD5) {
+		if err := rc.enforceSSECTransport(); err != nil {
+			return SSERequest{}, err
+		}
+	}
+	return ParseSSERequestHeaders(hdrs)
+}
+
 func remainingPostBucketQuota(bkt storage.Bucket, qm *quota.Manager) int64 {
 	if bkt.MaxBytes <= 0 {
 		return -1
@@ -200,6 +240,7 @@ func (rc *requestContext) writePostUploadResponse(bkt storage.Bucket, upload *si
 	location := rc.objectLocationForKey(upload.Key)
 	rc.w.Header().Set("ETag", quotedETag)
 	setWriteVersionHeader(rc.w, bkt, obj.VersionID)
+	writeObjectSSEResponseHeaders(rc.w.Header(), obj)
 
 	if upload.SuccessActionRedirect != "" {
 		redirectTarget, err := buildPostRedirectLocation(upload.SuccessActionRedirect, bucketName, upload.Key, quotedETag)

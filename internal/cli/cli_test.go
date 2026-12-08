@@ -382,6 +382,43 @@ func TestServeAllFlagsActivated(t *testing.T) {
 	}
 }
 
+func TestServeConfigPreviousSecretKeysPrecedenceAndRedaction(t *testing.T) {
+	kCur := strings.Repeat("a", 64)
+	kPrev1 := strings.Repeat("b", 64)
+	kPrev2 := strings.Repeat("c", 64)
+
+	// 1. Loaded from *_FILE secret file with whitespace trimming.
+	secretDir := t.TempDir()
+	prevFile := filepath.Join(secretDir, "prev-keys.txt")
+	if err := os.WriteFile(prevFile, []byte("  "+kPrev1+" , "+kPrev2+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	cfg, err := parseServeFlags(t, []string{"--secret-key=" + kCur}, map[string]string{
+		"SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE": prevFile,
+	})
+	if err != nil {
+		t.Fatalf("ResolveServeConfigFromFlags(file): %v", err)
+	}
+	if len(cfg.PreviousSecretKeys) != 2 || cfg.PreviousSecretKeys[0] != kPrev1 || cfg.PreviousSecretKeys[1] != kPrev2 {
+		t.Fatalf("PreviousSecretKeys = %v, want [kPrev1 kPrev2]", cfg.PreviousSecretKeys)
+	}
+
+	// 2. Requires --secret-key to be set.
+	if _, err := parseServeFlags(t, []string{"--previous-secret-keys=" + kPrev1}, map[string]string{}); err == nil {
+		t.Fatal("expected error when --previous-secret-keys set without --secret-key")
+	}
+
+	// 3. Invalid previous key fails validation WITHOUT echoing raw secret material.
+	badSecret := "super-secret-invalid-key-material-do-not-leak"
+	_, err = parseServeFlags(t, []string{"--secret-key=" + kCur, "--previous-secret-keys=" + badSecret}, map[string]string{})
+	if err == nil {
+		t.Fatal("expected error for invalid previous secret key")
+	}
+	if strings.Contains(err.Error(), badSecret) {
+		t.Fatalf("error message leaked raw key material: %v", err)
+	}
+}
+
 func parseServeFlags(t *testing.T, args []string, env map[string]string) (cli.ServeConfig, error) {
 	t.Helper()
 

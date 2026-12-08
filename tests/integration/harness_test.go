@@ -31,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -65,9 +66,16 @@ type s3Cred struct {
 type serverOptions struct {
 	s3Domain                string
 	useTLS                  bool
+	devMode                 bool
 	defaultBucketType       storage.StorageType
 	allowMemberBucketCreate bool
 	persistentSecretKey     bool
+	secretKey               string
+	previousSecretKeys      []string
+	dataDir                 string
+	trustedProxies          []string
+	publicURL               string
+	skipBootstrap           bool
 }
 
 type serverOpt func(*serverOptions)
@@ -78,6 +86,10 @@ func withS3Domain(domain string) serverOpt {
 
 func withTLS() serverOpt {
 	return func(o *serverOptions) { o.useTLS = true }
+}
+
+func withDevMode() serverOpt {
+	return func(o *serverOptions) { o.devMode = true }
 }
 
 func withDefaultBucketType(st storage.StorageType) serverOpt {
@@ -92,6 +104,29 @@ func withPersistentSecretKey() serverOpt {
 	return func(o *serverOptions) { o.persistentSecretKey = true }
 }
 
+func withExplicitSecretKeys(secretKey string, previous ...string) serverOpt {
+	return func(o *serverOptions) {
+		o.secretKey = secretKey
+		o.previousSecretKeys = previous
+	}
+}
+
+func withDataDir(dir string) serverOpt {
+	return func(o *serverOptions) { o.dataDir = dir }
+}
+
+func withTrustedProxies(proxies []string) serverOpt {
+	return func(o *serverOptions) { o.trustedProxies = proxies }
+}
+
+func withPublicURL(publicURL string) serverOpt {
+	return func(o *serverOptions) { o.publicURL = publicURL }
+}
+
+func withSkipBootstrap() serverOpt {
+	return func(o *serverOptions) { o.skipBootstrap = true }
+}
+
 type testEnv struct {
 	t          *testing.T
 	srv        *server.Server
@@ -104,6 +139,7 @@ type testEnv struct {
 	httpClient *http.Client
 	adminToken string
 	adminKey   s3Cred
+	shutdown   func()
 }
 
 func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
@@ -125,13 +161,18 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 		scheme = "https"
 	}
 
-	var secretKey string
-	if cfgOpts.persistentSecretKey {
+	secretKey := cfgOpts.secretKey
+	if secretKey == "" && cfgOpts.persistentSecretKey {
 		raw := make([]byte, 32)
 		if _, err := rand.Read(raw); err != nil {
 			t.Fatalf("generate secret key: %v", err)
 		}
 		secretKey = "base64:" + base64.StdEncoding.EncodeToString(raw)
+	}
+
+	dataDir := cfgOpts.dataDir
+	if dataDir == "" {
+		dataDir = filepath.Join(tmpDir, "data")
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -149,13 +190,17 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 	srvCtx, cancel := context.WithCancel(context.Background())
 
 	srv, err := server.New(srvCtx, server.Config{
-		DataDir:                 filepath.Join(tmpDir, "data"),
+		DataDir:                 dataDir,
 		ListenAddr:              addr,
+		PublicURL:               cfgOpts.publicURL,
 		S3Domain:                cfgOpts.s3Domain,
 		SecretKey:               secretKey,
+		PreviousSecretKeys:      cfgOpts.previousSecretKeys,
+		TrustedProxies:          cfgOpts.trustedProxies,
 		BootstrapStderr:         &bootstrapBuf,
 		TLSCert:                 certPath,
 		TLSKey:                  keyPath,
+		Dev:                     cfgOpts.devMode,
 		WorkerConcurrency:       2,
 		DefaultBucketType:       cfgOpts.defaultBucketType,
 		AllowMemberBucketCreate: cfgOpts.allowMemberBucketCreate,
@@ -184,13 +229,17 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 		},
 	}
 
-	t.Cleanup(func() {
-		httpClient.CloseIdleConnections()
-		cancel()
-		if runErr := <-done; runErr != nil {
-			t.Errorf("ServeListener shutdown error: %v", runErr)
-		}
-	})
+	var shutdownOnce sync.Once
+	shutdownFn := func() {
+		shutdownOnce.Do(func() {
+			httpClient.CloseIdleConnections()
+			cancel()
+			if runErr := <-done; runErr != nil {
+				t.Errorf("ServeListener shutdown error: %v", runErr)
+			}
+		})
+	}
+	t.Cleanup(shutdownFn)
 
 	env := &testEnv{
 		t:          t,
@@ -202,28 +251,36 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 		s3Domain:   cfgOpts.s3Domain,
 		tlsConfig:  clientTLS,
 		httpClient: httpClient,
+		shutdown:   shutdownFn,
 	}
 
 	env.waitReady()
 
-	setupToken := extractSetupToken(t, bootstrapBuf.String())
-	var bootResp struct {
-		Token string `json:"token"`
-	}
-	env.doControlJSON(http.MethodPost, "/snowy/api/v1/bootstrap", "", map[string]any{
-		"setup_token": setupToken,
-		"username":    "admin",
-		"password":    "admin-pass-12345",
-	}, http.StatusCreated, &bootResp)
-	if bootResp.Token == "" {
-		t.Fatal("bootstrap returned empty admin token")
-	}
-	env.adminToken = bootResp.Token
+	if !cfgOpts.skipBootstrap {
+		if cfgOpts.devMode {
+			devPass := extractDevAdminPassword(t, bootstrapBuf.String())
+			env.adminToken = env.login("admin", devPass)
+		} else {
+			setupToken := extractSetupToken(t, bootstrapBuf.String())
+			var bootResp struct {
+				Token string `json:"token"`
+			}
+			env.doControlJSON(http.MethodPost, "/snowy/api/v1/bootstrap", "", map[string]any{
+				"setup_token": setupToken,
+				"username":    "admin",
+				"password":    "admin-pass-12345",
+			}, http.StatusCreated, &bootResp)
+			if bootResp.Token == "" {
+				t.Fatal("bootstrap returned empty admin token")
+			}
+			env.adminToken = bootResp.Token
+		}
 
-	env.adminKey = env.createKey(env.adminToken, map[string]any{
-		"name":   "admin-root",
-		"grants": "inherit",
-	})
+		env.adminKey = env.createKey(env.adminToken, map[string]any{
+			"name":   "admin-root",
+			"grants": "inherit",
+		})
+	}
 
 	return env
 }
@@ -259,6 +316,18 @@ func extractSetupToken(t *testing.T, stderrText string) string {
 		}
 	}
 	t.Fatalf("setup token not found in bootstrap stderr: %q", stderrText)
+	return ""
+}
+
+func extractDevAdminPassword(t *testing.T, stderrText string) string {
+	t.Helper()
+	const marker = "password="
+	for line := range strings.SplitSeq(stderrText, "\n") {
+		if _, after, ok := strings.Cut(strings.TrimSpace(line), marker); ok && after != "" {
+			return strings.TrimSpace(after)
+		}
+	}
+	t.Fatalf("dev admin password not found in bootstrap stderr: %q", stderrText)
 	return ""
 }
 

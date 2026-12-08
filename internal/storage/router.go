@@ -164,6 +164,7 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 		ObjectLockDefaultMode  *string   `db:"object_lock_default_mode"`
 		ObjectLockDefaultDays  *int      `db:"object_lock_default_days"`
 		ObjectLockDefaultYears *int      `db:"object_lock_default_years"`
+		DefaultSSEAlgorithm    *string   `db:"default_sse_algorithm"`
 		LifecycleJSON          *string   `db:"lifecycle_json"`
 		MaxBytes               int64     `db:"max_bytes"`
 		MaxObjects             int64     `db:"max_objects"`
@@ -177,8 +178,8 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 	rows, err := db.Select[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
 		       versioning_status, object_lock_enabled, object_lock_default_mode,
-		       object_lock_default_days, object_lock_default_years, lifecycle_json,
-		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
+		       object_lock_default_days, object_lock_default_years, default_sse_algorithm,
+		       lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
 		ORDER BY name COLLATE BINARY ASC
@@ -197,24 +198,29 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 		if r.LifecycleJSON != nil {
 			lifecycle = *r.LifecycleJSON
 		}
+		var defaultSSE string
+		if r.DefaultSSEAlgorithm != nil {
+			defaultSSE = *r.DefaultSSEAlgorithm
+		}
 		bkt := Bucket{
-			ID:                r.ID,
-			Name:              r.Name,
-			StorageType:       StorageType(r.StorageType),
-			OwnerID:           r.OwnerID,
-			AnonymousAccess:   AnonymousAccess(r.AnonymousAccess),
-			CORSRules:         cors,
-			VersioningStatus:  r.VersioningStatus,
-			ObjectLockEnabled: r.ObjectLockEnabled,
-			ObjectLockDefault: ObjectLockDefaultFromColumns(r.ObjectLockDefaultMode, r.ObjectLockDefaultDays, r.ObjectLockDefaultYears),
-			LifecycleJSON:     lifecycle,
-			MaxBytes:          r.MaxBytes,
-			MaxObjects:        r.MaxObjects,
-			LogicalBytes:      r.LogicalBytes,
-			ObjectCount:       r.ObjectCount,
-			DirtyScan:         r.DirtyScan,
-			CreatedAt:         r.CreatedAt,
-			UpdatedAt:         r.UpdatedAt,
+			ID:                  r.ID,
+			Name:                r.Name,
+			StorageType:         StorageType(r.StorageType),
+			OwnerID:             r.OwnerID,
+			AnonymousAccess:     AnonymousAccess(r.AnonymousAccess),
+			CORSRules:           cors,
+			VersioningStatus:    r.VersioningStatus,
+			ObjectLockEnabled:   r.ObjectLockEnabled,
+			ObjectLockDefault:   ObjectLockDefaultFromColumns(r.ObjectLockDefaultMode, r.ObjectLockDefaultDays, r.ObjectLockDefaultYears),
+			DefaultSSEAlgorithm: defaultSSE,
+			LifecycleJSON:       lifecycle,
+			MaxBytes:            r.MaxBytes,
+			MaxObjects:          r.MaxObjects,
+			LogicalBytes:        r.LogicalBytes,
+			ObjectCount:         r.ObjectCount,
+			DirtyScan:           r.DirtyScan,
+			CreatedAt:           r.CreatedAt,
+			UpdatedAt:           r.UpdatedAt,
 		}
 		if bkt.StorageType == StorageMemory && s.memory != nil {
 			if live, liveErr := s.memory.GetBucket(ctx, bkt.Name); liveErr == nil {
@@ -411,10 +417,13 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 	}
 
 	getOut, err := srcB.GetObject(ctx, GetObjectInput{
-		Bucket:        in.SourceBucket,
-		Key:           in.SourceKey,
-		VersionID:     in.SourceVersionID,
-		Preconditions: in.SourcePreconditions,
+		Bucket:               in.SourceBucket,
+		Key:                  in.SourceKey,
+		VersionID:            in.SourceVersionID,
+		Preconditions:        in.SourcePreconditions,
+		SSECustomerAlgorithm: in.CopySourceSSECustomerAlgorithm,
+		SSECustomerKey:       in.CopySourceSSECustomerKey,
+		SSECustomerKeyMD5:    in.CopySourceSSECustomerKeyMD5,
 	})
 	if err != nil {
 		if errors.Is(err, ErrNotModified) {
@@ -464,22 +473,26 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 	}
 
 	dstObj, err := dstB.PutObject(ctx, PutObjectInput{
-		Bucket:             in.DestBucket,
-		Key:                in.DestKey,
-		ContentLength:      getOut.Object.Size,
-		Body:               getOut.Body,
-		ContentType:        contentType,
-		CacheControl:       cacheControl,
-		ContentDisposition: contentDisposition,
-		ContentEncoding:    contentEncoding,
-		ContentLanguage:    contentLanguage,
-		Expires:            expires,
-		UserMetadata:       userMeta,
-		Tags:               tags,
-		Preconditions:      in.DestPreconditions,
-		Checksum:           ChecksumSpec{Algorithm: targetChecksumAlg},
-		Retention:          in.Retention,
-		LegalHold:          in.LegalHold,
+		Bucket:               in.DestBucket,
+		Key:                  in.DestKey,
+		ContentLength:        getOut.Object.Size,
+		Body:                 getOut.Body,
+		ContentType:          contentType,
+		CacheControl:         cacheControl,
+		ContentDisposition:   contentDisposition,
+		ContentEncoding:      contentEncoding,
+		ContentLanguage:      contentLanguage,
+		Expires:              expires,
+		UserMetadata:         userMeta,
+		Tags:                 tags,
+		Preconditions:        in.DestPreconditions,
+		Checksum:             ChecksumSpec{Algorithm: targetChecksumAlg},
+		Retention:            in.Retention,
+		LegalHold:            in.LegalHold,
+		SSEAlgorithm:         in.SSEAlgorithm,
+		SSECustomerAlgorithm: in.SSECustomerAlgorithm,
+		SSECustomerKey:       in.SSECustomerKey,
+		SSECustomerKeyMD5:    in.SSECustomerKeyMD5,
 	})
 	if err != nil {
 		return Object{}, err
@@ -559,11 +572,14 @@ func (s *Store) UploadPartCopy(ctx context.Context, in UploadPartCopyInput) (Mul
 	}
 
 	getOut, err := srcB.GetObject(ctx, GetObjectInput{
-		Bucket:        in.SourceBucket,
-		Key:           in.SourceKey,
-		VersionID:     in.SourceVersionID,
-		Range:         in.CopySourceRange,
-		Preconditions: in.SourcePreconditions,
+		Bucket:               in.SourceBucket,
+		Key:                  in.SourceKey,
+		VersionID:            in.SourceVersionID,
+		Range:                in.CopySourceRange,
+		Preconditions:        in.SourcePreconditions,
+		SSECustomerAlgorithm: in.CopySourceSSECustomerAlgorithm,
+		SSECustomerKey:       in.CopySourceSSECustomerKey,
+		SSECustomerKeyMD5:    in.CopySourceSSECustomerKeyMD5,
 	})
 	if err != nil {
 		if errors.Is(err, ErrNotModified) {
@@ -586,12 +602,15 @@ func (s *Store) UploadPartCopy(ctx context.Context, in UploadPartCopyInput) (Mul
 	}
 
 	part, err := dstB.UploadPart(ctx, UploadPartInput{
-		Bucket:        in.DestBucket,
-		Key:           in.DestKey,
-		UploadID:      in.UploadID,
-		PartNumber:    in.PartNumber,
-		ContentLength: contentLen,
-		Body:          getOut.Body,
+		Bucket:               in.DestBucket,
+		Key:                  in.DestKey,
+		UploadID:             in.UploadID,
+		PartNumber:           in.PartNumber,
+		ContentLength:        contentLen,
+		Body:                 getOut.Body,
+		SSECustomerAlgorithm: in.SSECustomerAlgorithm,
+		SSECustomerKey:       in.SSECustomerKey,
+		SSECustomerKeyMD5:    in.SSECustomerKeyMD5,
 	})
 	if err != nil {
 		return MultipartPart{}, err
@@ -783,4 +802,34 @@ func (s *Store) PutObjectLegalHold(ctx context.Context, in PutObjectLegalHoldInp
 		return err
 	}
 	return b.PutObjectLegalHold(ctx, in)
+}
+
+// GetBucketEncryption routes bucket default SSE configuration lookup to the bucket's backend.
+func (s *Store) GetBucketEncryption(ctx context.Context, bucket string) (string, error) {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return "", err
+	}
+	return b.GetBucketEncryption(ctx, bucket)
+}
+
+// PutBucketEncryption validates the algorithm and routes bucket default SSE updates to the bucket's backend.
+func (s *Store) PutBucketEncryption(ctx context.Context, bucket string, algorithm string) error {
+	if err := ValidateBucketEncryptionAlgorithm(algorithm); err != nil {
+		return err
+	}
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.PutBucketEncryption(ctx, bucket, algorithm)
+}
+
+// DeleteBucketEncryption routes bucket default SSE deletion to the bucket's backend.
+func (s *Store) DeleteBucketEncryption(ctx context.Context, bucket string) error {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.DeleteBucketEncryption(ctx, bucket)
 }

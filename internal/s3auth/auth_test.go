@@ -185,6 +185,35 @@ func TestSecretCodecLifecycleAndRotation(t *testing.T) {
 	if got, err := codec2WithPrev.DecodeSecret("SNOWY1", 1, encodedPlain); err != nil || string(got) != "raw-secret-value" {
 		t.Fatalf("codec2WithPrev.DecodeSecret(plain) = %q, %v", got, err)
 	}
+
+	// ReencodeSecret rotates previous-key secrets onto current key and skips already-current ones.
+	reencoded, rotated, err := codec2WithPrev.ReencodeSecret("SNOWYABC", 42, enc1)
+	if err != nil {
+		t.Fatalf("codec2WithPrev.ReencodeSecret(enc1): %v", err)
+	}
+	if !rotated || reencoded == enc1 || !strings.HasPrefix(reencoded, "encv1:") {
+		t.Fatalf("ReencodeSecret(enc1) = (%q, %v), want new encv1: with rotated=true", reencoded, rotated)
+	}
+	// After rotation, key2 alone (without previous keys) can decrypt it.
+	gotAfterRotate, err := codec2NoPrev.DecodeSecret("SNOWYABC", 42, reencoded)
+	if err != nil || string(gotAfterRotate) != "super-secret-40chars" {
+		t.Fatalf("codec2NoPrev.DecodeSecret(reencoded) = (%q, %v), want super-secret-40chars", gotAfterRotate, err)
+	}
+	// Calling ReencodeSecret again on already-current ciphertext is a no-op.
+	sameVal, rotatedAgain, err := codec2WithPrev.ReencodeSecret("SNOWYABC", 42, reencoded)
+	if err != nil || rotatedAgain || sameVal != reencoded {
+		t.Fatalf("ReencodeSecret(reencoded) = (%q, %v, %v), want unchanged with rotated=false", sameVal, rotatedAgain, err)
+	}
+	// Unkeyed / plain: / unknown-key errors.
+	if _, _, err := plainCodec.ReencodeSecret("SNOWYABC", 42, enc1); !errors.Is(err, s3auth.ErrMissingSecretKey) {
+		t.Fatalf("plainCodec.ReencodeSecret err = %v, want ErrMissingSecretKey", err)
+	}
+	if _, _, err := codec2WithPrev.ReencodeSecret("SNOWY1", 1, encodedPlain); !errors.Is(err, s3auth.ErrInvalidSecretFormat) {
+		t.Fatalf("ReencodeSecret(plain) err = %v, want ErrInvalidSecretFormat", err)
+	}
+	if _, _, err := codec2NoPrev.ReencodeSecret("SNOWYABC", 42, enc1); !errors.Is(err, s3auth.ErrSecretDecrypt) {
+		t.Fatalf("codec2NoPrev.ReencodeSecret(enc1) err = %v, want ErrSecretDecrypt", err)
+	}
 }
 
 func TestLookupCredentialAndSessionToken(t *testing.T) {

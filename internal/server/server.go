@@ -45,6 +45,7 @@ type Config struct {
 	PublicURL                 string
 	S3Domain                  string
 	SecretKey                 string
+	PreviousSecretKeys        []string
 	BootstrapAdminUsername    string
 	BootstrapAdminPassword    string
 	BootstrapStderr           io.Writer
@@ -154,6 +155,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		PublicURL:                 cfg.PublicURL,
 		S3Domain:                  s3Domain,
 		SecretKey:                 cfg.SecretKey,
+		PreviousSecretKeys:        cfg.PreviousSecretKeys,
 		AllowedHosts:              cfg.AllowedHosts,
 		TrustedProxies:            trustedProxies,
 		Dev:                       cfg.Dev,
@@ -235,6 +237,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		srv.s3Handler = s3.NewHandler(s3.Config{
 			S3Domain: s3Domain,
 			BaseURL:  proxyResolver.EffectiveBaseURL,
+			DevMode:  cfg.Dev,
 			Logger:   cfg.Logger,
 		})
 	}
@@ -394,7 +397,7 @@ func hasS3BucketQuery(r *http.Request) bool {
 	q := r.URL.Query()
 	for _, key := range []string{
 		"list-type", "uploads", "uploadId", "partNumber", "location", "versioning",
-		"policy", "cors", "delete", "ownershipControls", "acl", "renameObject",
+		"encryption", "policy", "cors", "delete", "ownershipControls", "acl", "renameObject",
 		"prefix", "delimiter", "marker", "max-keys", "max-uploads", "max-parts",
 		"key-marker", "upload-id-marker", "part-number-marker", "continuation-token",
 		"start-after", "encoding-type", "fetch-owner", "x-id",

@@ -61,6 +61,9 @@ const (
 	S3OpDeleteBucketTagging        = "DeleteBucketTagging"
 	S3OpGetObjectLockConfiguration = "GetObjectLockConfiguration"
 	S3OpPutObjectLockConfiguration = "PutObjectLockConfiguration"
+	S3OpGetBucketEncryption        = "GetBucketEncryption"
+	S3OpPutBucketEncryption        = "PutBucketEncryption"
+	S3OpDeleteBucketEncryption     = "DeleteBucketEncryption"
 	S3OpListObjects                = "ListObjects"
 	S3OpListObjectsV2              = "ListObjectsV2"
 	S3OpPutObject                  = "PutObject"
@@ -175,6 +178,9 @@ var allowedS3Operations = map[string]struct{}{
 	S3OpDeleteBucketTagging:        {},
 	S3OpGetObjectLockConfiguration: {},
 	S3OpPutObjectLockConfiguration: {},
+	S3OpGetBucketEncryption:        {},
+	S3OpPutBucketEncryption:        {},
+	S3OpDeleteBucketEncryption:     {},
 	S3OpListObjects:                {},
 	S3OpListObjectsV2:              {},
 	S3OpPutObject:                  {},

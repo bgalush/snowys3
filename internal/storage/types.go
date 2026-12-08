@@ -66,56 +66,60 @@ const (
 )
 
 type Bucket struct {
-	ID                int64
-	Name              string
-	StorageType       StorageType
-	OwnerID           *int64
-	AnonymousAccess   AnonymousAccess
-	CORSRules         string
-	VersioningStatus  string // "unversioned" | "enabled" | "suspended"
-	ObjectLockEnabled bool
-	ObjectLockDefault *ObjectLockDefaultRetention
-	LifecycleJSON     string
-	MaxBytes          int64
-	MaxObjects        int64
-	LogicalBytes      int64
-	ObjectCount       int64
-	DirtyScan         bool
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	ID                  int64
+	Name                string
+	StorageType         StorageType
+	OwnerID             *int64
+	AnonymousAccess     AnonymousAccess
+	CORSRules           string
+	VersioningStatus    string // "unversioned" | "enabled" | "suspended"
+	ObjectLockEnabled   bool
+	ObjectLockDefault   *ObjectLockDefaultRetention
+	DefaultSSEAlgorithm string // "" | "AES256"
+	LifecycleJSON       string
+	MaxBytes            int64
+	MaxObjects          int64
+	LogicalBytes        int64
+	ObjectCount         int64
+	DirtyScan           bool
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
 }
 
 type Object struct {
-	ID                  int64
-	BucketID            int64
-	Key                 string
-	VersionID           string // "null" in v1 / unversioned
-	IsLatest            bool   // true in v1 / unversioned
-	IsDeleteMarker      bool
-	NoncurrentSince     *time.Time
-	Size                int64
-	ETag                string // unquoted lowercase hex or "<md5>-<N>"
-	SHA256              *string
-	ContentType         string
-	CacheControl        string
-	ContentDisposition  string
-	ContentEncoding     string
-	ContentLanguage     string
-	Expires             string
-	UserMetadata        map[string]string
-	TagCount            int
-	FileMtimeNs         *int64
-	CorruptedAt         *time.Time
-	LastVerifiedAt      *time.Time
-	Checksum            ChecksumValues
-	PartsCount          int              // 0 for single-part objects; N >= 1 for completed multipart objects
-	PartChecksumValue   string           // populated when HeadObject/GetObject specifies PartNumber > 0
-	PartRange           *ResolvedRange   // populated when HeadObject/GetObject specifies PartNumber > 0 for non-empty slices
-	CopySourceVersionID string           // populated by CopyObject when source bucket is versioned or suspended
-	Retention           *ObjectRetention // nil when unset
-	LegalHold           string           // "" | "ON" | "OFF"
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
+	ID                   int64
+	BucketID             int64
+	Key                  string
+	VersionID            string // "null" in v1 / unversioned
+	IsLatest             bool   // true in v1 / unversioned
+	IsDeleteMarker       bool
+	NoncurrentSince      *time.Time
+	Size                 int64
+	ETag                 string // unquoted lowercase hex or "<md5>-<N>"
+	SHA256               *string
+	ContentType          string
+	CacheControl         string
+	ContentDisposition   string
+	ContentEncoding      string
+	ContentLanguage      string
+	Expires              string
+	UserMetadata         map[string]string
+	TagCount             int
+	FileMtimeNs          *int64
+	CorruptedAt          *time.Time
+	LastVerifiedAt       *time.Time
+	Checksum             ChecksumValues
+	PartsCount           int              // 0 for single-part objects; N >= 1 for completed multipart objects
+	PartChecksumValue    string           // populated when HeadObject/GetObject specifies PartNumber > 0
+	PartRange            *ResolvedRange   // populated when HeadObject/GetObject specifies PartNumber > 0 for non-empty slices
+	CopySourceVersionID  string           // populated by CopyObject when source bucket is versioned or suspended
+	Retention            *ObjectRetention // nil when unset
+	LegalHold            string           // "" | "ON" | "OFF"
+	SSEAlgorithm         string           // "" | "AES256"
+	SSECustomerAlgorithm string           // "" | "AES256"
+	SSECustomerKeyMD5    string
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
 }
 
 // ObjectPart records a completed multipart object's logical 1-based part boundary
@@ -129,13 +133,18 @@ type ObjectPart struct {
 }
 
 type Blob struct {
-	ID          int64
-	SHA256      string
-	Size        int64
-	StoredSize  int64
-	Encoding    string // "raw" in v1
-	StorageKey  string
-	CorruptedAt *time.Time
+	ID                int64
+	SHA256            string
+	Size              int64
+	StoredSize        int64
+	Encoding          string // "raw" | "aes256gcm-v1"
+	StorageKey        string
+	WrappedDEK        *string
+	ChunkSize         int
+	NoncePrefix       *string
+	SSECustomerKeyMD5 *string
+	SSECustomerKey    []byte // ephemeral in-memory key for SSE-C OpenRange; NEVER persisted
+	CorruptedAt       *time.Time
 }
 
 type ObjectSegment struct {
@@ -371,15 +380,22 @@ type PutObjectInput struct {
 	Retention                                 *ObjectRetention
 	LegalHold                                 string // "" | "ON" | "OFF"
 	RequireIntegrityHeaderForDefaultRetention bool
+	SSEAlgorithm                              string // "" | "AES256"
+	SSECustomerAlgorithm                      string // "" | "AES256"
+	SSECustomerKey                            []byte // ephemeral; caller MUST clear via defer clear(...)
+	SSECustomerKeyMD5                         string
 }
 
 type GetObjectInput struct {
-	Bucket        string
-	Key           string
-	VersionID     string
-	Range         *ByteRange
-	PartNumber    int // optional 1..10000; mutually exclusive with Range
-	Preconditions Preconditions
+	Bucket               string
+	Key                  string
+	VersionID            string
+	Range                *ByteRange
+	PartNumber           int // optional 1..10000; mutually exclusive with Range
+	Preconditions        Preconditions
+	SSECustomerAlgorithm string
+	SSECustomerKey       []byte // ephemeral; caller MUST clear via defer clear(...)
+	SSECustomerKeyMD5    string
 }
 
 type GetObjectOutput struct {
@@ -390,11 +406,14 @@ type GetObjectOutput struct {
 }
 
 type HeadObjectInput struct {
-	Bucket        string
-	Key           string
-	VersionID     string
-	PartNumber    int // optional 1..10000
-	Preconditions Preconditions
+	Bucket               string
+	Key                  string
+	VersionID            string
+	PartNumber           int // optional 1..10000
+	Preconditions        Preconditions
+	SSECustomerAlgorithm string
+	SSECustomerKey       []byte // ephemeral; caller MUST clear via defer clear(...)
+	SSECustomerKeyMD5    string
 }
 
 const (
@@ -405,11 +424,14 @@ const (
 )
 
 type ListObjectPartsInput struct {
-	Bucket           string
-	Key              string
-	VersionID        string
-	MaxParts         int // 0 defaults to 1000; 1..1000
-	PartNumberMarker int // >= 0
+	Bucket               string
+	Key                  string
+	VersionID            string
+	MaxParts             int // 0 defaults to 1000; 1..1000
+	PartNumberMarker     int // >= 0
+	SSECustomerAlgorithm string
+	SSECustomerKey       []byte // ephemeral; caller MUST clear via defer clear(...)
+	SSECustomerKeyMD5    string
 }
 
 type ListObjectPartsOutput struct {
@@ -543,26 +565,33 @@ type ListObjectVersionsOutput struct {
 }
 
 type CopyObjectInput struct {
-	SourceBucket        string
-	SourceKey           string
-	SourceVersionID     string
-	DestBucket          string
-	DestKey             string
-	ContentType         string
-	CacheControl        string
-	ContentDisposition  string
-	ContentEncoding     string
-	ContentLanguage     string
-	Expires             string
-	UserMetadata        map[string]string
-	ReplaceMetadata     bool
-	Tags                map[string]string
-	TaggingDirective    string // "" | "COPY" | "REPLACE"
-	ChecksumAlgorithm   ChecksumAlgorithm
-	SourcePreconditions Preconditions
-	DestPreconditions   Preconditions
-	Retention           *ObjectRetention
-	LegalHold           string // "" | "ON" | "OFF"
+	SourceBucket                   string
+	SourceKey                      string
+	SourceVersionID                string
+	DestBucket                     string
+	DestKey                        string
+	ContentType                    string
+	CacheControl                   string
+	ContentDisposition             string
+	ContentEncoding                string
+	ContentLanguage                string
+	Expires                        string
+	UserMetadata                   map[string]string
+	ReplaceMetadata                bool
+	Tags                           map[string]string
+	TaggingDirective               string // "" | "COPY" | "REPLACE"
+	ChecksumAlgorithm              ChecksumAlgorithm
+	SourcePreconditions            Preconditions
+	DestPreconditions              Preconditions
+	Retention                      *ObjectRetention
+	LegalHold                      string // "" | "ON" | "OFF"
+	SSEAlgorithm                   string // "" | "AES256"
+	SSECustomerAlgorithm           string // "" | "AES256"
+	SSECustomerKey                 []byte // ephemeral; caller MUST clear via defer clear(...)
+	SSECustomerKeyMD5              string
+	CopySourceSSECustomerAlgorithm string
+	CopySourceSSECustomerKey       []byte // ephemeral; caller MUST clear via defer clear(...)
+	CopySourceSSECustomerKeyMD5    string
 }
 
 type RenameObjectInput struct {
@@ -576,80 +605,99 @@ type RenameObjectInput struct {
 }
 
 type CreateMultipartUploadInput struct {
-	Bucket             string
-	Key                string
-	ContentType        string
-	CacheControl       string
-	ContentDisposition string
-	ContentEncoding    string
-	ContentLanguage    string
-	Expires            string
-	UserMetadata       map[string]string
-	Tags               map[string]string
-	ChecksumAlgorithm  ChecksumAlgorithm
-	ChecksumType       ChecksumType
-	Retention          *ObjectRetention
-	LegalHold          string // "" | "ON" | "OFF"
+	Bucket               string
+	Key                  string
+	ContentType          string
+	CacheControl         string
+	ContentDisposition   string
+	ContentEncoding      string
+	ContentLanguage      string
+	Expires              string
+	UserMetadata         map[string]string
+	Tags                 map[string]string
+	ChecksumAlgorithm    ChecksumAlgorithm
+	ChecksumType         ChecksumType
+	Retention            *ObjectRetention
+	LegalHold            string // "" | "ON" | "OFF"
+	SSEAlgorithm         string // "" | "AES256"
+	SSECustomerAlgorithm string // "" | "AES256"
+	SSECustomerKey       []byte // ephemeral; validated at initiation only, never persisted
+	SSECustomerKeyMD5    string
 }
 
 type MultipartUpload struct {
-	ID                 int64
-	UploadID           string
-	BucketID           int64
-	Bucket             string
-	Key                string
-	ContentType        string
-	CacheControl       string
-	ContentDisposition string
-	ContentEncoding    string
-	ContentLanguage    string
-	Expires            string
-	UserMetadata       map[string]string
-	Tags               map[string]string
-	ChecksumAlgorithm  ChecksumAlgorithm
-	ChecksumType       ChecksumType
-	Retention          *ObjectRetention
-	LegalHold          string // "" | "ON" | "OFF"
-	StagedBytes        int64
-	ExpiresAt          time.Time
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
+	ID                   int64
+	UploadID             string
+	BucketID             int64
+	Bucket               string
+	Key                  string
+	ContentType          string
+	CacheControl         string
+	ContentDisposition   string
+	ContentEncoding      string
+	ContentLanguage      string
+	Expires              string
+	UserMetadata         map[string]string
+	Tags                 map[string]string
+	ChecksumAlgorithm    ChecksumAlgorithm
+	ChecksumType         ChecksumType
+	Retention            *ObjectRetention
+	LegalHold            string // "" | "ON" | "OFF"
+	SSEAlgorithm         string // "" | "AES256"
+	SSECustomerAlgorithm string // "" | "AES256"
+	SSECustomerKeyMD5    string
+	StagedBytes          int64
+	ExpiresAt            time.Time
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
 }
 
 type UploadPartInput struct {
-	Bucket        string
-	Key           string
-	UploadID      string
-	PartNumber    int
-	ContentLength int64 // >= 0 if known, < 0 if unknown/chunked
-	Body          io.Reader
-	Checksum      ChecksumSpec
+	Bucket               string
+	Key                  string
+	UploadID             string
+	PartNumber           int
+	ContentLength        int64 // >= 0 if known, < 0 if unknown/chunked
+	Body                 io.Reader
+	Checksum             ChecksumSpec
+	SSECustomerAlgorithm string
+	SSECustomerKey       []byte // ephemeral; caller MUST clear via defer clear(...)
+	SSECustomerKeyMD5    string
 }
 
 type UploadPartCopyInput struct {
-	SourceBucket        string
-	SourceKey           string
-	SourceVersionID     string
-	DestBucket          string
-	DestKey             string
-	UploadID            string
-	PartNumber          int
-	CopySourceRange     *ByteRange
-	SourcePreconditions Preconditions
+	SourceBucket                   string
+	SourceKey                      string
+	SourceVersionID                string
+	DestBucket                     string
+	DestKey                        string
+	UploadID                       string
+	PartNumber                     int
+	CopySourceRange                *ByteRange
+	SourcePreconditions            Preconditions
+	SSECustomerAlgorithm           string
+	SSECustomerKey                 []byte // ephemeral; caller MUST clear via defer clear(...)
+	SSECustomerKeyMD5              string
+	CopySourceSSECustomerAlgorithm string
+	CopySourceSSECustomerKey       []byte // ephemeral; caller MUST clear via defer clear(...)
+	CopySourceSSECustomerKeyMD5    string
 }
 
 type MultipartPart struct {
-	ID                  int64
-	MultipartUploadID   int64
-	PartNumber          int
-	Size                int64
-	ETag                string
-	BlobID              *int64
-	BlobOffset          int64
-	Checksum            ChecksumValues
-	CopySourceVersionID string // populated by UploadPartCopy when source bucket is versioned or suspended
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
+	ID                   int64
+	MultipartUploadID    int64
+	PartNumber           int
+	Size                 int64
+	ETag                 string
+	BlobID               *int64
+	BlobOffset           int64
+	Checksum             ChecksumValues
+	CopySourceVersionID  string // populated by UploadPartCopy when source bucket is versioned or suspended
+	SSEAlgorithm         string
+	SSECustomerAlgorithm string
+	SSECustomerKeyMD5    string
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
 }
 
 type CompletePart struct {

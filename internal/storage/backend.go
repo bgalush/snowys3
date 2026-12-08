@@ -59,4 +59,8 @@ type Backend interface {
 	PutObjectRetention(ctx context.Context, in PutObjectRetentionInput) error
 	GetObjectLegalHold(ctx context.Context, in GetObjectLegalHoldInput) (ObjectLegalHold, error)
 	PutObjectLegalHold(ctx context.Context, in PutObjectLegalHoldInput) error
+
+	GetBucketEncryption(ctx context.Context, bucket string) (string, error)
+	PutBucketEncryption(ctx context.Context, bucket string, algorithm string) error
+	DeleteBucketEncryption(ctx context.Context, bucket string) error
 }

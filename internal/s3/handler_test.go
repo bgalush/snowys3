@@ -739,13 +739,14 @@ func TestPolicyAnonymousBoundaryCORSAndUnrecognizedSubresources(t *testing.T) {
 		method string
 		target string
 	}{
-		{http.MethodDelete, "/pub-bkt?encryption"},
+		{http.MethodDelete, "/pub-bkt?website"},
 		{http.MethodDelete, "/pub-bkt?replication"},
 		{http.MethodGet, "/pub-bkt?accelerate"},
 		{http.MethodGet, "/pub-bkt?requestPayment"},
 		{http.MethodGet, "/pub-bkt?publicAccessBlock"},
 		{http.MethodGet, "/pub-bkt/hello.txt?restore"},
 		{http.MethodGet, "/pub-bkt/hello.txt?location"},
+		{http.MethodGet, "/pub-bkt/hello.txt?encryption"},
 		{http.MethodDelete, "/pub-bkt/hello.txt?policy"},
 	} {
 		r := env.do(env.newSignedReq(tc.method, tc.target, "", nil, cred, "", nil))
@@ -1469,11 +1470,11 @@ func TestOptionsPreflightEnforcesSubresourceAllowlist(t *testing.T) {
 	}
 
 	// Unrecognized subresource on OPTIONS must return 501 NotImplemented (closed allowlist).
-	reqUnsupported := httptest.NewRequest(http.MethodOptions, "http://s3.local/opt-bkt?encryption", http.NoBody)
+	reqUnsupported := httptest.NewRequest(http.MethodOptions, "http://s3.local/opt-bkt?replication", http.NoBody)
 	reqUnsupported.Header.Set("Origin", "https://app.example.test")
 	reqUnsupported.Header.Set("Access-Control-Request-Method", "PUT")
 	if rec := env.do(reqUnsupported); rec.Code != http.StatusNotImplemented || decodeErrorXML(t, rec.Body.Bytes()).Code != "NotImplemented" {
-		t.Fatalf("OPTIONS /opt-bkt?encryption = %d %s, want 501 NotImplemented", rec.Code, rec.Body.String())
+		t.Fatalf("OPTIONS /opt-bkt?replication = %d %s, want 501 NotImplemented", rec.Code, rec.Body.String())
 	}
 
 	// Valid unauthenticated OPTIONS preflight continues to succeed without SigV4.

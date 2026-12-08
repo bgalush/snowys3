@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/sqlitex"
+	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/quota"
 )
@@ -35,6 +37,7 @@ const defaultMultipartTTL = 7 * 24 * time.Hour
 type Backend struct {
 	gate         *sqlitex.WriterGate
 	qm           *quota.Manager
+	keyRing      *sse.KeyRing
 	multipartTTL time.Duration
 
 	mu            sync.Mutex
@@ -56,10 +59,16 @@ type memBucket struct {
 }
 
 type memBlob struct {
-	sha256   string
-	data     []byte
-	size     int64
-	refCount int64
+	sha256            string
+	data              []byte
+	size              int64
+	storedSize        int64
+	encoding          string
+	wrappedDEK        string
+	chunkSize         int
+	noncePrefix       []byte
+	sseCustomerKeyMD5 string
+	refCount          int64
 }
 
 type memSegment struct {
@@ -97,6 +106,7 @@ type bucketRow struct {
 	ObjectLockDefaultMode  *string   `db:"object_lock_default_mode"`
 	ObjectLockDefaultDays  *int      `db:"object_lock_default_days"`
 	ObjectLockDefaultYears *int      `db:"object_lock_default_years"`
+	DefaultSSEAlgorithm    *string   `db:"default_sse_algorithm"`
 	TagsJSON               string    `db:"tags_json"`
 	LifecycleJSON          *string   `db:"lifecycle_json"`
 	MaxBytes               int64     `db:"max_bytes"`
@@ -114,17 +124,28 @@ func New(gate *sqlitex.WriterGate, qm *quota.Manager) *Backend {
 	return NewWithTTL(gate, qm, defaultMultipartTTL)
 }
 
-// NewWithTTL constructs a MemoryBackend with an explicit multipart upload TTL.
+// NewWithTTL constructs a MemoryBackend with an explicit multipart upload TTL
+// and an ephemeral in-memory SSE KeyRing.
 func NewWithTTL(gate *sqlitex.WriterGate, qm *quota.Manager, multipartTTL time.Duration) *Backend {
+	kr, _ := sse.NewEphemeralKeyRing()
+	return NewWithOptions(gate, qm, multipartTTL, kr)
+}
+
+// NewWithOptions constructs a MemoryBackend with explicit multipart TTL and SSE KeyRing.
+func NewWithOptions(gate *sqlitex.WriterGate, qm *quota.Manager, multipartTTL time.Duration, keyRing *sse.KeyRing) *Backend {
 	if qm == nil {
 		qm = quota.NewManager(quota.Config{})
 	}
 	if multipartTTL <= 0 {
 		multipartTTL = defaultMultipartTTL
 	}
+	if keyRing == nil {
+		keyRing, _ = sse.NewKeyRing(false, "")
+	}
 	return &Backend{
 		gate:         gate,
 		qm:           qm,
+		keyRing:      keyRing,
 		multipartTTL: multipartTTL,
 		buckets:      make(map[string]*memBucket),
 		blobs:        make(map[string]*memBlob),
@@ -312,9 +333,9 @@ func (b *Backend) ListBuckets(ctx context.Context) ([]storage.Bucket, error) {
 		rows, err := db.Select[bucketRow](ctx, `
 			SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
 			       versioning_status, object_lock_enabled, object_lock_default_mode,
-			       object_lock_default_days, object_lock_default_years, tags_json, lifecycle_json,
-			       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
-			       created_at, updated_at
+			       object_lock_default_days, object_lock_default_years, default_sse_algorithm,
+			       tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes,
+			       object_count, dirty_scan, created_at, updated_at
 			FROM buckets
 			WHERE storage_type = ?
 			ORDER BY name COLLATE BINARY ASC
@@ -675,6 +696,15 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 		b.mu.Unlock()
 		return storage.Object{}, lockErr
 	}
+	resolvedSSE, sseErr := storage.ResolveWriteSSE(in.SSEAlgorithm, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5, mb.bucket.DefaultSSEAlgorithm)
+	if sseErr != nil {
+		b.mu.Unlock()
+		return storage.Object{}, sseErr
+	}
+	if resolvedSSE.Mode == storage.SSEModeSSES3 && !b.keyRing.CanEncrypt() {
+		b.mu.Unlock()
+		return storage.Object{}, storage.ErrSSENotConfigured
+	}
 	bucketID := mb.bucket.ID
 	existingMeta := liveLatestMemMetaLocked(mb, in.Key)
 	existingBytes, isNewObj := preflightMemWriteQuotaLocked(mb, in.Key)
@@ -686,11 +716,12 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	}
 
 	res, err := b.qm.Reserve(ctx, quota.ReserveRequest{
-		BucketID:      bucketID,
-		StorageType:   storage.StorageMemory,
-		ContentLength: in.ContentLength,
-		ExistingBytes: existingBytes,
-		IsNewObject:   isNewObj,
+		BucketID:              bucketID,
+		StorageType:           storage.StorageMemory,
+		ContentLength:         in.ContentLength,
+		PhysicalContentLength: encryptedMemPhysicalLength(in.ContentLength, resolvedSSE),
+		ExistingBytes:         existingBytes,
+		IsNewObject:           isNewObj,
 	}, b.snapshotFn(in.Bucket))
 	if err != nil {
 		return storage.Object{}, err
@@ -706,6 +737,7 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 		return storage.Object{}, err
 	}
 	if in.ContentLength >= 0 && int64(len(data)) != in.ContentLength {
+		clear(data)
 		return storage.Object{}, fmt.Errorf("%w: content length mismatch (got %d, want %d)", storage.ErrInvalidArgument, len(data), in.ContentLength)
 	}
 	if len(data) == 0 {
@@ -713,89 +745,120 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	}
 
 	sum256 := sha256.Sum256(data)
-	shaHex := hex.EncodeToString(sum256[:])
 	sumMD5 := md5.Sum(data) // #nosec G401 -- S3 ETag requires MD5
 	etag := hex.EncodeToString(sumMD5[:])
 	checksumVals, err := verifyMemoryChecksum(validator, data, sumMD5[:], sum256[:], true)
 	if err != nil {
+		clear(data)
 		return storage.Object{}, err
 	}
 	newSize := int64(len(data))
+	if err := reserveMemEncryptedOverhead(res, in.ContentLength, newSize, resolvedSSE); err != nil {
+		clear(data)
+		return storage.Object{}, err
+	}
+
+	prepared, err := b.buildPreparedMemBlob(data, sum256[:], resolvedSSE)
+	if err != nil {
+		clear(data)
+		return storage.Object{}, err
+	}
 
 	var committed storage.Object
 	err = b.qm.Commit(ctx, res, func(context.Context) error {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-
-		bkt, ok := b.buckets[in.Bucket]
-		if !ok || bkt.deleting {
-			return storage.ErrNoSuchBucket
-		}
-
-		if err := storage.EvaluatePreconditions(liveLatestMemMetaLocked(bkt, in.Key), in.Preconditions, true); err != nil {
-			return err
-		}
-
-		plan, err := planMemWriteLocked(bkt, in.Key)
-		if err != nil {
-			return err
-		}
-		if plan.deltaObjects > 0 && bkt.bucket.MaxObjects > 0 && bkt.bucket.ObjectCount+plan.deltaObjects > bkt.bucket.MaxObjects {
-			return storage.ErrQuotaExceeded
-		}
-		if bkt.bucket.MaxBytes > 0 && bkt.bucket.LogicalBytes-plan.oldSize+newSize > bkt.bucket.MaxBytes {
-			return storage.ErrQuotaExceeded
-		}
-
-		now := nowUTC(ctx)
-		if err := validateMemPutLockLocked(bkt, in, now); err != nil {
-			return err
-		}
-		blob := b.acquireBlobLocked(shaHex, data, newSize)
-		b.nextObjID++
-		shaCopy := shaHex
-		createdAt := now
-		if plan.preserveCreatedAt && plan.replacedObj != nil {
-			createdAt = plan.replacedObj.obj.CreatedAt
-		}
-		resolvedRetention := storage.ResolveWriteRetention(bkt.bucket.ObjectLockDefault, in.Retention, now)
-		obj := storage.Object{
-			ID:                 b.nextObjID,
-			BucketID:           bkt.bucket.ID,
-			Key:                in.Key,
-			VersionID:          plan.versionID,
-			IsLatest:           true,
-			Size:               newSize,
-			ETag:               etag,
-			SHA256:             &shaCopy,
-			ContentType:        contentType,
-			CacheControl:       in.CacheControl,
-			ContentDisposition: in.ContentDisposition,
-			ContentEncoding:    in.ContentEncoding,
-			ContentLanguage:    in.ContentLanguage,
-			Expires:            in.Expires,
-			UserMetadata:       cloneMap(userMeta),
-			TagCount:           len(tags),
-			Checksum:           checksumVals,
-			Retention:          resolvedRetention,
-			LegalHold:          in.LegalHold,
-			CreatedAt:          createdAt,
-			UpdatedAt:          now,
-		}
-		b.applyMemWriteLocked(bkt, in.Key, plan, &memObject{
-			obj:      obj,
-			tags:     cloneMap(tags),
-			segments: []memSegment{{blob: blob, blobOffset: 0, size: newSize}},
-		}, now)
-		bkt.bucket.LogicalBytes = max(bkt.bucket.LogicalBytes-plan.oldSize+newSize, 0)
-		bkt.bucket.ObjectCount = max(bkt.bucket.ObjectCount+plan.deltaObjects, 0)
-		committed = cloneObject(obj)
-		return nil
+		var txErr error
+		committed, txErr = b.commitMemPutLocked(ctx, in, contentType, userMeta, tags, resolvedSSE, prepared, etag, checksumVals, newSize)
+		return txErr
 	})
 	if err != nil {
 		return storage.Object{}, err
 	}
 	return committed, nil
+}
+
+func (b *Backend) commitMemPutLocked(
+	ctx context.Context,
+	in storage.PutObjectInput,
+	contentType string,
+	userMeta, tags map[string]string,
+	resolvedSSE storage.ResolvedSSE,
+	prepared preparedMemBlob,
+	etag string,
+	checksumVals storage.ChecksumValues,
+	newSize int64,
+) (storage.Object, error) {
+	bkt, ok := b.buckets[in.Bucket]
+	if !ok || bkt.deleting {
+		return storage.Object{}, storage.ErrNoSuchBucket
+	}
+
+	if err := storage.EvaluatePreconditions(liveLatestMemMetaLocked(bkt, in.Key), in.Preconditions, true); err != nil {
+		return storage.Object{}, err
+	}
+
+	plan, err := planMemWriteLocked(bkt, in.Key)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if plan.deltaObjects > 0 && bkt.bucket.MaxObjects > 0 && bkt.bucket.ObjectCount+plan.deltaObjects > bkt.bucket.MaxObjects {
+		return storage.Object{}, storage.ErrQuotaExceeded
+	}
+	if bkt.bucket.MaxBytes > 0 && bkt.bucket.LogicalBytes-plan.oldSize+newSize > bkt.bucket.MaxBytes {
+		return storage.Object{}, storage.ErrQuotaExceeded
+	}
+
+	now := nowUTC(ctx)
+	if err := validateMemPutLockLocked(bkt, in, now); err != nil {
+		return storage.Object{}, err
+	}
+	blob := b.acquirePreparedBlobLocked(prepared)
+	b.nextObjID++
+	var objSHA *string
+	if resolvedSSE.Mode == storage.SSEModeNone {
+		shaCopy := prepared.sha256
+		objSHA = &shaCopy
+	}
+	createdAt := now
+	if plan.preserveCreatedAt && plan.replacedObj != nil {
+		createdAt = plan.replacedObj.obj.CreatedAt
+	}
+	resolvedRetention := storage.ResolveWriteRetention(bkt.bucket.ObjectLockDefault, in.Retention, now)
+	obj := storage.Object{
+		ID:                   b.nextObjID,
+		BucketID:             bkt.bucket.ID,
+		Key:                  in.Key,
+		VersionID:            plan.versionID,
+		IsLatest:             true,
+		Size:                 newSize,
+		ETag:                 etag,
+		SHA256:               objSHA,
+		ContentType:          contentType,
+		CacheControl:         in.CacheControl,
+		ContentDisposition:   in.ContentDisposition,
+		ContentEncoding:      in.ContentEncoding,
+		ContentLanguage:      in.ContentLanguage,
+		Expires:              in.Expires,
+		UserMetadata:         cloneMap(userMeta),
+		TagCount:             len(tags),
+		Checksum:             checksumVals,
+		Retention:            resolvedRetention,
+		LegalHold:            in.LegalHold,
+		SSEAlgorithm:         prepared.sseAlg,
+		SSECustomerAlgorithm: prepared.sseCustomerAlg,
+		SSECustomerKeyMD5:    prepared.sseCustomerKeyMD5,
+		CreatedAt:            createdAt,
+		UpdatedAt:            now,
+	}
+	b.applyMemWriteLocked(bkt, in.Key, plan, &memObject{
+		obj:      obj,
+		tags:     cloneMap(tags),
+		segments: []memSegment{{blob: blob, blobOffset: 0, size: newSize}},
+	}, now)
+	bkt.bucket.LogicalBytes = max(bkt.bucket.LogicalBytes-plan.oldSize+newSize, 0)
+	bkt.bucket.ObjectCount = max(bkt.bucket.ObjectCount+plan.deltaObjects, 0)
+	return cloneObject(obj), nil
 }
 
 func validateMemPutLockLocked(bkt *memBucket, in storage.PutObjectInput, now time.Time) error {
@@ -835,6 +898,9 @@ func (b *Backend) GetObject(ctx context.Context, in storage.GetObjectInput) (sto
 	if err != nil {
 		return storage.GetObjectOutput{}, err
 	}
+	if err := b.validateObjectReadSSE(mo.obj, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
+		return storage.GetObjectOutput{}, err
+	}
 	if err := storage.EvaluatePreconditions(&mo.obj, in.Preconditions, false); err != nil {
 		return storage.GetObjectOutput{}, err
 	}
@@ -852,14 +918,14 @@ func (b *Backend) GetObject(ctx context.Context, in storage.GetObjectInput) (sto
 		if pr == nil {
 			return storage.GetObjectOutput{
 				Object:     obj,
-				Body:       newMemReader(nil),
+				Body:       b.newMemReader(nil, nil),
 				StatusCode: sc,
 			}, nil
 		}
 		segs := sliceSegments(mo.segments, pr.Start, pr.Length)
 		return storage.GetObjectOutput{
 			Object:       obj,
-			Body:         newMemReader(segs),
+			Body:         b.newMemReader(segs, in.SSECustomerKey),
 			ContentRange: pr,
 			StatusCode:   sc,
 		}, nil
@@ -873,7 +939,7 @@ func (b *Backend) GetObject(ctx context.Context, in storage.GetObjectInput) (sto
 		segs := sliceSegments(mo.segments, resolved.Start, resolved.Length)
 		return storage.GetObjectOutput{
 			Object:       obj,
-			Body:         newMemReader(segs),
+			Body:         b.newMemReader(segs, in.SSECustomerKey),
 			ContentRange: &resolved,
 			StatusCode:   http.StatusPartialContent,
 		}, nil
@@ -881,7 +947,7 @@ func (b *Backend) GetObject(ctx context.Context, in storage.GetObjectInput) (sto
 
 	return storage.GetObjectOutput{
 		Object:     obj,
-		Body:       newMemReader(slices.Clone(mo.segments)),
+		Body:       b.newMemReader(slices.Clone(mo.segments), in.SSECustomerKey),
 		StatusCode: http.StatusOK,
 	}, nil
 }
@@ -911,6 +977,9 @@ func (b *Backend) HeadObject(ctx context.Context, in storage.HeadObjectInput) (s
 	}
 	mo, err := lookupMemObjectForReadLocked(mb, in.Key, in.VersionID)
 	if err != nil {
+		return storage.Object{}, err
+	}
+	if err := b.validateObjectReadSSE(mo.obj, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
 		return storage.Object{}, err
 	}
 	if err := storage.EvaluatePreconditions(&mo.obj, in.Preconditions, false); err != nil {
@@ -955,6 +1024,9 @@ func (b *Backend) ListObjectParts(ctx context.Context, in storage.ListObjectPart
 	}
 	mo, err := lookupMemObjectForReadLocked(mb, in.Key, in.VersionID)
 	if err != nil {
+		return storage.ListObjectPartsOutput{}, err
+	}
+	if err := b.validateObjectReadSSE(mo.obj, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
 		return storage.ListObjectPartsOutput{}, err
 	}
 
@@ -1383,123 +1455,244 @@ func (b *Backend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (s
 		}
 	}
 
-	var committed storage.Object
+	var (
+		committed  storage.Object
+		mustStream bool
+	)
 	err = b.qm.Commit(ctx, nil, func(context.Context) error {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-
-		srcBucket, srcOK := b.buckets[in.SourceBucket]
-		if !srcOK || srcBucket.deleting {
-			return storage.ErrNoSuchBucket
-		}
-		dstBucket, dstOK := b.buckets[in.DestBucket]
-		if !dstOK || dstBucket.deleting {
-			return storage.ErrNoSuchBucket
-		}
-
-		srcObj, err := lookupMemObjectForReadLocked(srcBucket, in.SourceKey, in.SourceVersionID)
-		if err != nil {
-			return err
-		}
-		if err := storage.EvaluatePreconditions(&srcObj.obj, in.SourcePreconditions, true); err != nil {
-			return err
-		}
-
-		if err := storage.EvaluatePreconditions(liveLatestMemMetaLocked(dstBucket, in.DestKey), in.DestPreconditions, true); err != nil {
-			return err
-		}
-
-		plan, err := planMemWriteLocked(dstBucket, in.DestKey)
-		if err != nil {
-			return err
-		}
-		if plan.deltaObjects > 0 && dstBucket.bucket.MaxObjects > 0 && dstBucket.bucket.ObjectCount+plan.deltaObjects > dstBucket.bucket.MaxObjects {
-			return storage.ErrQuotaExceeded
-		}
-		if dstBucket.bucket.MaxBytes > 0 && dstBucket.bucket.LogicalBytes-plan.oldSize+srcObj.obj.Size > dstBucket.bucket.MaxBytes {
-			return storage.ErrQuotaExceeded
-		}
-
-		now := nowUTC(ctx)
-		if err := storage.ValidateWriteObjectLock(dstBucket.bucket.ObjectLockEnabled, in.Retention, in.LegalHold, now); err != nil {
-			return err
-		}
-
-		newSegs := slices.Clone(srcObj.segments)
-		for _, seg := range newSegs {
-			seg.blob.refCount++
-		}
-
-		b.nextObjID++
-		ct := srcObj.obj.ContentType
-		cc := srcObj.obj.CacheControl
-		cd := srcObj.obj.ContentDisposition
-		ce := srcObj.obj.ContentEncoding
-		cl := srcObj.obj.ContentLanguage
-		exp := srcObj.obj.Expires
-		um := cloneMap(srcObj.obj.UserMetadata)
-		if in.ReplaceMetadata {
-			ct = contentType
-			cc = in.CacheControl
-			cd = in.ContentDisposition
-			ce = in.ContentEncoding
-			cl = in.ContentLanguage
-			exp = in.Expires
-			um = cloneMap(userMeta)
-		}
-		newTags := cloneMap(srcObj.tags)
-		if replaceTags {
-			newTags = cloneMap(replaceTagMap)
-		}
-
-		dstChecksum, dstParts, err := resolveMemCopyChecksumAndParts(srcObj, in.ChecksumAlgorithm)
-		if err != nil {
-			return err
-		}
-
-		resolvedRetention := storage.ResolveWriteRetention(dstBucket.bucket.ObjectLockDefault, in.Retention, now)
-		newObj := storage.Object{
-			ID:                 b.nextObjID,
-			BucketID:           dstBucket.bucket.ID,
-			Key:                in.DestKey,
-			VersionID:          plan.versionID,
-			IsLatest:           true,
-			Size:               srcObj.obj.Size,
-			ETag:               srcObj.obj.ETag,
-			SHA256:             cloneStringPtr(srcObj.obj.SHA256),
-			ContentType:        ct,
-			CacheControl:       cc,
-			ContentDisposition: cd,
-			ContentEncoding:    ce,
-			ContentLanguage:    cl,
-			Expires:            exp,
-			UserMetadata:       um,
-			TagCount:           len(newTags),
-			Checksum:           dstChecksum,
-			PartsCount:         len(dstParts),
-			Retention:          resolvedRetention,
-			LegalHold:          in.LegalHold,
-			CreatedAt:          now,
-			UpdatedAt:          now,
-		}
-		b.applyMemWriteLocked(dstBucket, in.DestKey, plan, &memObject{
-			obj:      newObj,
-			tags:     newTags,
-			segments: newSegs,
-			parts:    dstParts,
-		}, now)
-		dstBucket.bucket.LogicalBytes = max(dstBucket.bucket.LogicalBytes-plan.oldSize+srcObj.obj.Size, 0)
-		dstBucket.bucket.ObjectCount = max(dstBucket.bucket.ObjectCount+plan.deltaObjects, 0)
-		committed = cloneObject(newObj)
-		if srcBucket.bucket.VersioningStatus != storage.VersioningUnversioned {
-			committed.CopySourceVersionID = srcObj.obj.VersionID
-		}
-		return nil
+		var txErr error
+		committed, mustStream, txErr = b.copyObjectZeroCopyLocked(ctx, in, contentType, userMeta, replaceTags, replaceTagMap)
+		return txErr
 	})
 	if err != nil {
 		return storage.Object{}, err
 	}
+	if mustStream {
+		return b.copyObjectStreaming(ctx, in, replaceTags)
+	}
 	return committed, nil
+}
+
+func (b *Backend) copyObjectZeroCopyLocked(
+	ctx context.Context,
+	in storage.CopyObjectInput,
+	contentType string,
+	userMeta map[string]string,
+	replaceTags bool,
+	replaceTagMap map[string]string,
+) (storage.Object, bool, error) {
+	srcBucket, srcOK := b.buckets[in.SourceBucket]
+	if !srcOK || srcBucket.deleting {
+		return storage.Object{}, false, storage.ErrNoSuchBucket
+	}
+	dstBucket, dstOK := b.buckets[in.DestBucket]
+	if !dstOK || dstBucket.deleting {
+		return storage.Object{}, false, storage.ErrNoSuchBucket
+	}
+
+	dstSSE, sseErr := storage.ResolveWriteSSE(in.SSEAlgorithm, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5, dstBucket.bucket.DefaultSSEAlgorithm)
+	if sseErr != nil {
+		return storage.Object{}, false, sseErr
+	}
+	if dstSSE.Mode == storage.SSEModeSSES3 && !b.keyRing.CanEncrypt() {
+		return storage.Object{}, false, storage.ErrSSENotConfigured
+	}
+
+	srcObj, err := lookupMemObjectForReadLocked(srcBucket, in.SourceKey, in.SourceVersionID)
+	if err != nil {
+		return storage.Object{}, false, err
+	}
+	if err := b.validateObjectReadSSE(srcObj.obj, in.CopySourceSSECustomerAlgorithm, in.CopySourceSSECustomerKey, in.CopySourceSSECustomerKeyMD5); err != nil {
+		return storage.Object{}, false, err
+	}
+	if !canMemZeroCopySSE(memObjectSSEMode(srcObj.obj), dstSSE.Mode) {
+		return storage.Object{}, true, nil
+	}
+	if err := storage.EvaluatePreconditions(&srcObj.obj, in.SourcePreconditions, true); err != nil {
+		return storage.Object{}, false, err
+	}
+	if err := storage.EvaluatePreconditions(liveLatestMemMetaLocked(dstBucket, in.DestKey), in.DestPreconditions, true); err != nil {
+		return storage.Object{}, false, err
+	}
+
+	plan, err := planMemWriteLocked(dstBucket, in.DestKey)
+	if err != nil {
+		return storage.Object{}, false, err
+	}
+	if plan.deltaObjects > 0 && dstBucket.bucket.MaxObjects > 0 && dstBucket.bucket.ObjectCount+plan.deltaObjects > dstBucket.bucket.MaxObjects {
+		return storage.Object{}, false, storage.ErrQuotaExceeded
+	}
+	if dstBucket.bucket.MaxBytes > 0 && dstBucket.bucket.LogicalBytes-plan.oldSize+srcObj.obj.Size > dstBucket.bucket.MaxBytes {
+		return storage.Object{}, false, storage.ErrQuotaExceeded
+	}
+
+	now := nowUTC(ctx)
+	if err := storage.ValidateWriteObjectLock(dstBucket.bucket.ObjectLockEnabled, in.Retention, in.LegalHold, now); err != nil {
+		return storage.Object{}, false, err
+	}
+
+	newSegs := slices.Clone(srcObj.segments)
+	for _, seg := range newSegs {
+		seg.blob.refCount++
+	}
+
+	b.nextObjID++
+	ct, cc, cd, ce, cl, exp, um := resolveMemCopyMetadata(srcObj.obj, in, contentType, userMeta)
+	newTags := cloneMap(srcObj.tags)
+	if replaceTags {
+		newTags = cloneMap(replaceTagMap)
+	}
+
+	dstChecksum, dstParts, err := b.resolveMemCopyChecksumAndParts(srcObj, in.ChecksumAlgorithm)
+	if err != nil {
+		return storage.Object{}, false, err
+	}
+
+	resolvedRetention := storage.ResolveWriteRetention(dstBucket.bucket.ObjectLockDefault, in.Retention, now)
+	newObj := storage.Object{
+		ID:                 b.nextObjID,
+		BucketID:           dstBucket.bucket.ID,
+		Key:                in.DestKey,
+		VersionID:          plan.versionID,
+		IsLatest:           true,
+		Size:               srcObj.obj.Size,
+		ETag:               srcObj.obj.ETag,
+		SHA256:             cloneStringPtr(srcObj.obj.SHA256),
+		ContentType:        ct,
+		CacheControl:       cc,
+		ContentDisposition: cd,
+		ContentEncoding:    ce,
+		ContentLanguage:    cl,
+		Expires:            exp,
+		UserMetadata:       um,
+		TagCount:           len(newTags),
+		Checksum:           dstChecksum,
+		PartsCount:         len(dstParts),
+		Retention:          resolvedRetention,
+		LegalHold:          in.LegalHold,
+		SSEAlgorithm:       dstSSE.Algorithm,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+	b.applyMemWriteLocked(dstBucket, in.DestKey, plan, &memObject{
+		obj:      newObj,
+		tags:     newTags,
+		segments: newSegs,
+		parts:    dstParts,
+	}, now)
+	dstBucket.bucket.LogicalBytes = max(dstBucket.bucket.LogicalBytes-plan.oldSize+srcObj.obj.Size, 0)
+	dstBucket.bucket.ObjectCount = max(dstBucket.bucket.ObjectCount+plan.deltaObjects, 0)
+	committed := cloneObject(newObj)
+	if srcBucket.bucket.VersioningStatus != storage.VersioningUnversioned {
+		committed.CopySourceVersionID = srcObj.obj.VersionID
+	}
+	return committed, false, nil
+}
+
+func resolveMemCopyMetadata(
+	src storage.Object,
+	in storage.CopyObjectInput,
+	contentType string,
+	userMeta map[string]string,
+) (ct, cc, cd, ce, cl, exp string, um map[string]string) {
+	if in.ReplaceMetadata {
+		return contentType, in.CacheControl, in.ContentDisposition, in.ContentEncoding, in.ContentLanguage, in.Expires, cloneMap(userMeta)
+	}
+	return src.ContentType, src.CacheControl, src.ContentDisposition, src.ContentEncoding, src.ContentLanguage, src.Expires, cloneMap(src.UserMetadata)
+}
+
+func (b *Backend) copyObjectStreaming(ctx context.Context, in storage.CopyObjectInput, replaceTags bool) (storage.Object, error) {
+	srcBucket, err := b.GetBucket(ctx, in.SourceBucket)
+	if err != nil {
+		return storage.Object{}, err
+	}
+	getOut, err := b.GetObject(ctx, storage.GetObjectInput{
+		Bucket:               in.SourceBucket,
+		Key:                  in.SourceKey,
+		VersionID:            in.SourceVersionID,
+		Preconditions:        in.SourcePreconditions,
+		SSECustomerAlgorithm: in.CopySourceSSECustomerAlgorithm,
+		SSECustomerKey:       in.CopySourceSSECustomerKey,
+		SSECustomerKeyMD5:    in.CopySourceSSECustomerKeyMD5,
+	})
+	if err != nil {
+		if errors.Is(err, storage.ErrNotModified) {
+			return storage.Object{}, storage.ErrPreconditionFailed
+		}
+		return storage.Object{}, err
+	}
+	if getOut.Body != nil {
+		defer func() { _ = getOut.Body.Close() }()
+	}
+
+	contentType := getOut.Object.ContentType
+	cacheControl := getOut.Object.CacheControl
+	contentDisposition := getOut.Object.ContentDisposition
+	contentEncoding := getOut.Object.ContentEncoding
+	contentLanguage := getOut.Object.ContentLanguage
+	expires := getOut.Object.Expires
+	userMeta := getOut.Object.UserMetadata
+	if in.ReplaceMetadata {
+		contentType = in.ContentType
+		cacheControl = in.CacheControl
+		contentDisposition = in.ContentDisposition
+		contentEncoding = in.ContentEncoding
+		contentLanguage = in.ContentLanguage
+		expires = in.Expires
+		userMeta = in.UserMetadata
+	}
+
+	var tags map[string]string
+	if replaceTags {
+		tags = in.Tags
+	} else if getOut.Object.TagCount > 0 {
+		tagOut, tagErr := b.GetObjectTagging(ctx, storage.GetObjectTaggingInput{
+			Bucket:    in.SourceBucket,
+			Key:       in.SourceKey,
+			VersionID: getOut.Object.VersionID,
+		})
+		if tagErr != nil {
+			return storage.Object{}, tagErr
+		}
+		tags = tagOut.Tags
+	}
+
+	targetChecksumAlg := in.ChecksumAlgorithm
+	if targetChecksumAlg == storage.ChecksumNone && getOut.Object.Checksum.Algorithm.Valid() {
+		targetChecksumAlg = getOut.Object.Checksum.Algorithm
+	}
+
+	dstObj, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:               in.DestBucket,
+		Key:                  in.DestKey,
+		ContentLength:        getOut.Object.Size,
+		Body:                 getOut.Body,
+		ContentType:          contentType,
+		CacheControl:         cacheControl,
+		ContentDisposition:   contentDisposition,
+		ContentEncoding:      contentEncoding,
+		ContentLanguage:      contentLanguage,
+		Expires:              expires,
+		UserMetadata:         userMeta,
+		Tags:                 tags,
+		Preconditions:        in.DestPreconditions,
+		Checksum:             storage.ChecksumSpec{Algorithm: targetChecksumAlg},
+		Retention:            in.Retention,
+		LegalHold:            in.LegalHold,
+		SSEAlgorithm:         in.SSEAlgorithm,
+		SSECustomerAlgorithm: in.SSECustomerAlgorithm,
+		SSECustomerKey:       in.SSECustomerKey,
+		SSECustomerKeyMD5:    in.SSECustomerKeyMD5,
+	})
+	if err != nil {
+		return storage.Object{}, err
+	}
+	if srcBucket.VersioningStatus != storage.VersioningUnversioned {
+		dstObj.CopySourceVersionID = getOut.Object.VersionID
+	}
+	return dstObj, nil
 }
 
 // RenameObject atomically renames a key within a single memory bucket without copying payload bytes.
@@ -1635,29 +1828,47 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 	if err := storage.ValidateWriteObjectLock(mb.bucket.ObjectLockEnabled, in.Retention, in.LegalHold, now); err != nil {
 		return storage.MultipartUpload{}, err
 	}
+	resolvedSSE, sseErr := storage.ResolveWriteSSE(in.SSEAlgorithm, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5, mb.bucket.DefaultSSEAlgorithm)
+	if sseErr != nil {
+		return storage.MultipartUpload{}, sseErr
+	}
+	if resolvedSSE.Mode == storage.SSEModeSSES3 && !b.keyRing.CanEncrypt() {
+		return storage.MultipartUpload{}, storage.ErrSSENotConfigured
+	}
+	var sseAlg, sseCustAlg, sseCustMD5 string
+	switch resolvedSSE.Mode {
+	case storage.SSEModeSSES3:
+		sseAlg = resolvedSSE.Algorithm
+	case storage.SSEModeSSEC:
+		sseCustAlg = resolvedSSE.Algorithm
+		sseCustMD5 = resolvedSSE.CustomerKeyMD5
+	}
 	b.nextUploadID++
 	up := &memUpload{
 		upload: storage.MultipartUpload{
-			ID:                 b.nextUploadID,
-			UploadID:           uploadID,
-			BucketID:           mb.bucket.ID,
-			Bucket:             in.Bucket,
-			Key:                in.Key,
-			ContentType:        contentType,
-			CacheControl:       in.CacheControl,
-			ContentDisposition: in.ContentDisposition,
-			ContentEncoding:    in.ContentEncoding,
-			ContentLanguage:    in.ContentLanguage,
-			Expires:            in.Expires,
-			UserMetadata:       cloneMap(userMeta),
-			Tags:               cloneMap(in.Tags),
-			ChecksumAlgorithm:  checksumAlg,
-			ChecksumType:       checksumType,
-			Retention:          storage.CloneObjectRetention(in.Retention),
-			LegalHold:          in.LegalHold,
-			ExpiresAt:          now.Add(b.multipartTTL),
-			CreatedAt:          now,
-			UpdatedAt:          now,
+			ID:                   b.nextUploadID,
+			UploadID:             uploadID,
+			BucketID:             mb.bucket.ID,
+			Bucket:               in.Bucket,
+			Key:                  in.Key,
+			ContentType:          contentType,
+			CacheControl:         in.CacheControl,
+			ContentDisposition:   in.ContentDisposition,
+			ContentEncoding:      in.ContentEncoding,
+			ContentLanguage:      in.ContentLanguage,
+			Expires:              in.Expires,
+			UserMetadata:         cloneMap(userMeta),
+			Tags:                 cloneMap(in.Tags),
+			ChecksumAlgorithm:    checksumAlg,
+			ChecksumType:         checksumType,
+			Retention:            storage.CloneObjectRetention(in.Retention),
+			LegalHold:            in.LegalHold,
+			SSEAlgorithm:         sseAlg,
+			SSECustomerAlgorithm: sseCustAlg,
+			SSECustomerKeyMD5:    sseCustMD5,
+			ExpiresAt:            now.Add(b.multipartTTL),
+			CreatedAt:            now,
+			UpdatedAt:            now,
 		},
 		parts: make(map[int]*memPart),
 	}
@@ -1697,11 +1908,19 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 	}
 	bucketID := mb.bucket.ID
 	uploadChecksumAlg := up.upload.ChecksumAlgorithm
+	uploadSSEAlg := up.upload.SSEAlgorithm
+	uploadSSECustAlg := up.upload.SSECustomerAlgorithm
+	uploadSSECustMD5 := up.upload.SSECustomerKeyMD5
 	var existingPartBytes int64
 	if oldPart, ok := up.parts[in.PartNumber]; ok {
 		existingPartBytes = oldPart.part.Size
 	}
 	b.mu.Unlock()
+
+	partSSE, err := b.resolveMemUploadPartSSE(uploadSSEAlg, uploadSSECustAlg, uploadSSECustMD5, in)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
 
 	effectiveSpec, err := storage.PrepareUploadPartChecksum(uploadChecksumAlg, in.Checksum)
 	if err != nil {
@@ -1713,11 +1932,12 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 	}
 
 	res, err := b.qm.Reserve(ctx, quota.ReserveRequest{
-		BucketID:      bucketID,
-		StorageType:   storage.StorageMemory,
-		ContentLength: in.ContentLength,
-		ExistingBytes: existingPartBytes,
-		IsNewObject:   false,
+		BucketID:              bucketID,
+		StorageType:           storage.StorageMemory,
+		ContentLength:         in.ContentLength,
+		PhysicalContentLength: encryptedMemPhysicalLength(in.ContentLength, partSSE),
+		ExistingBytes:         existingPartBytes,
+		IsNewObject:           false,
 	}, b.snapshotFn(in.Bucket))
 	if err != nil {
 		return storage.MultipartPart{}, err
@@ -1733,6 +1953,7 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 		return storage.MultipartPart{}, err
 	}
 	if in.ContentLength >= 0 && int64(len(data)) != in.ContentLength {
+		clear(data)
 		return storage.MultipartPart{}, fmt.Errorf("%w: part size mismatch (got %d, want %d)", storage.ErrInvalidArgument, len(data), in.ContentLength)
 	}
 	if len(data) == 0 {
@@ -1740,72 +1961,120 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 	}
 
 	sum256 := sha256.Sum256(data)
-	shaHex := hex.EncodeToString(sum256[:])
 	sumMD5 := md5.Sum(data) // #nosec G401 -- S3 part ETag requires MD5
 	etag := hex.EncodeToString(sumMD5[:])
 	checksumVals, err := verifyMemoryChecksum(validator, data, sumMD5[:], sum256[:], false)
 	if err != nil {
+		clear(data)
 		return storage.MultipartPart{}, err
 	}
 	newSize := int64(len(data))
+	if err := reserveMemEncryptedOverhead(res, in.ContentLength, newSize, partSSE); err != nil {
+		clear(data)
+		return storage.MultipartPart{}, err
+	}
+
+	prepared, err := b.buildPreparedMemBlob(data, sum256[:], partSSE)
+	if err != nil {
+		clear(data)
+		return storage.MultipartPart{}, err
+	}
 
 	var committed storage.MultipartPart
 	err = b.qm.Commit(ctx, res, func(context.Context) error {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-
-		bkt, ok := b.buckets[in.Bucket]
-		if !ok || bkt.deleting {
-			return storage.ErrNoSuchBucket
-		}
-		curUp, upErr := lookupActiveUploadLocked(bkt, in.UploadID, in.Key, nowUTC(ctx))
-		if upErr != nil {
-			return upErr
-		}
-
-		oldPart, hadPart := curUp.parts[in.PartNumber]
-		var oldPartSize int64
-		if hadPart {
-			oldPartSize = oldPart.part.Size
-		}
-		if bkt.bucket.MaxBytes > 0 && bkt.bucket.LogicalBytes-oldPartSize+newSize > bkt.bucket.MaxBytes {
-			return storage.ErrQuotaExceeded
-		}
-
-		blob := b.acquireBlobLocked(shaHex, data, newSize)
-		if hadPart {
-			b.releaseSegmentsLocked(oldPart.segments)
-		}
-
-		persistedPartCS := filterPersistedPartChecksum(curUp.upload.ChecksumAlgorithm, checksumVals)
-
-		now := time.Now().UTC()
-		b.nextPartID++
-		part := storage.MultipartPart{
-			ID:                b.nextPartID,
-			MultipartUploadID: curUp.upload.ID,
-			PartNumber:        in.PartNumber,
-			Size:              newSize,
-			ETag:              etag,
-			Checksum:          persistedPartCS,
-			CreatedAt:         now,
-			UpdatedAt:         now,
-		}
-		curUp.parts[in.PartNumber] = &memPart{
-			part:     part,
-			segments: []memSegment{{blob: blob, blobOffset: 0, size: newSize}},
-		}
-		curUp.upload.StagedBytes = curUp.upload.StagedBytes - oldPartSize + newSize
-		curUp.upload.UpdatedAt = now
-		bkt.bucket.LogicalBytes = bkt.bucket.LogicalBytes - oldPartSize + newSize
-		committed = part
-		return nil
+		var txErr error
+		committed, txErr = b.commitMemUploadPartLocked(ctx, in, prepared, etag, checksumVals, newSize)
+		return txErr
 	})
 	if err != nil {
 		return storage.MultipartPart{}, err
 	}
 	committed.Checksum = checksumVals
 	return committed, nil
+}
+
+func (b *Backend) resolveMemUploadPartSSE(uploadSSEAlg, uploadSSECustAlg, uploadSSECustMD5 string, in storage.UploadPartInput) (storage.ResolvedSSE, error) {
+	if err := storage.ValidateUploadPartSSECustomer(uploadSSECustAlg, uploadSSECustMD5, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
+		return storage.ResolvedSSE{}, err
+	}
+	if uploadSSECustAlg != "" {
+		return storage.ResolvedSSE{
+			Mode:           storage.SSEModeSSEC,
+			Algorithm:      uploadSSECustAlg,
+			CustomerKey:    in.SSECustomerKey,
+			CustomerKeyMD5: uploadSSECustMD5,
+		}, nil
+	}
+	if uploadSSEAlg != "" {
+		if !b.keyRing.CanEncrypt() {
+			return storage.ResolvedSSE{}, storage.ErrSSENotConfigured
+		}
+		return storage.ResolvedSSE{
+			Mode:      storage.SSEModeSSES3,
+			Algorithm: uploadSSEAlg,
+		}, nil
+	}
+	return storage.ResolvedSSE{}, nil
+}
+
+func (b *Backend) commitMemUploadPartLocked(
+	ctx context.Context,
+	in storage.UploadPartInput,
+	prepared preparedMemBlob,
+	etag string,
+	checksumVals storage.ChecksumValues,
+	newSize int64,
+) (storage.MultipartPart, error) {
+	bkt, ok := b.buckets[in.Bucket]
+	if !ok || bkt.deleting {
+		return storage.MultipartPart{}, storage.ErrNoSuchBucket
+	}
+	curUp, upErr := lookupActiveUploadLocked(bkt, in.UploadID, in.Key, nowUTC(ctx))
+	if upErr != nil {
+		return storage.MultipartPart{}, upErr
+	}
+
+	oldPart, hadPart := curUp.parts[in.PartNumber]
+	var oldPartSize int64
+	if hadPart {
+		oldPartSize = oldPart.part.Size
+	}
+	if bkt.bucket.MaxBytes > 0 && bkt.bucket.LogicalBytes-oldPartSize+newSize > bkt.bucket.MaxBytes {
+		return storage.MultipartPart{}, storage.ErrQuotaExceeded
+	}
+
+	blob := b.acquirePreparedBlobLocked(prepared)
+	if hadPart {
+		b.releaseSegmentsLocked(oldPart.segments)
+	}
+
+	persistedPartCS := filterPersistedPartChecksum(curUp.upload.ChecksumAlgorithm, checksumVals)
+
+	now := time.Now().UTC()
+	b.nextPartID++
+	part := storage.MultipartPart{
+		ID:                   b.nextPartID,
+		MultipartUploadID:    curUp.upload.ID,
+		PartNumber:           in.PartNumber,
+		Size:                 newSize,
+		ETag:                 etag,
+		Checksum:             persistedPartCS,
+		SSEAlgorithm:         curUp.upload.SSEAlgorithm,
+		SSECustomerAlgorithm: curUp.upload.SSECustomerAlgorithm,
+		SSECustomerKeyMD5:    curUp.upload.SSECustomerKeyMD5,
+		CreatedAt:            now,
+		UpdatedAt:            now,
+	}
+	curUp.parts[in.PartNumber] = &memPart{
+		part:     part,
+		segments: []memSegment{{blob: blob, blobOffset: 0, size: newSize}},
+	}
+	curUp.upload.StagedBytes = curUp.upload.StagedBytes - oldPartSize + newSize
+	curUp.upload.UpdatedAt = now
+	bkt.bucket.LogicalBytes = bkt.bucket.LogicalBytes - oldPartSize + newSize
+	return part, nil
 }
 
 // UploadPartCopy creates a multipart part by slicing and refcounting existing memSegments zero-copy.
@@ -1835,105 +2104,188 @@ func (b *Backend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyI
 		}
 	}
 
-	var committed storage.MultipartPart
+	var (
+		committed  storage.MultipartPart
+		mustStream bool
+	)
 	err := b.qm.Commit(ctx, nil, func(context.Context) error {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-
-		srcBucket, srcOK := b.buckets[in.SourceBucket]
-		if !srcOK || srcBucket.deleting {
-			return storage.ErrNoSuchBucket
-		}
-		dstBucket, dstOK := b.buckets[in.DestBucket]
-		if !dstOK || dstBucket.deleting {
-			return storage.ErrNoSuchBucket
-		}
-
-		up, upErr := lookupActiveUploadLocked(dstBucket, in.UploadID, in.DestKey, nowUTC(ctx))
-		if upErr != nil {
-			return upErr
-		}
-
-		srcObj, err := lookupMemObjectForReadLocked(srcBucket, in.SourceKey, in.SourceVersionID)
-		if err != nil {
-			return err
-		}
-		if err := storage.EvaluatePreconditions(&srcObj.obj, in.SourcePreconditions, true); err != nil {
-			return err
-		}
-
-		var rangeStart, rangeLen int64
-		if in.CopySourceRange != nil {
-			resolved, err := in.CopySourceRange.ResolveCopyRange(srcObj.obj.Size)
-			if err != nil {
-				return err
-			}
-			rangeStart = resolved.Start
-			rangeLen = resolved.Length
-		} else {
-			rangeStart = 0
-			rangeLen = srcObj.obj.Size
-		}
-
-		oldPart, hadPart := up.parts[in.PartNumber]
-		var oldPartSize int64
-		if hadPart {
-			oldPartSize = oldPart.part.Size
-		}
-		if dstBucket.bucket.MaxBytes > 0 && dstBucket.bucket.LogicalBytes-oldPartSize+rangeLen > dstBucket.bucket.MaxBytes {
-			return storage.ErrQuotaExceeded
-		}
-
-		var partSegs []memSegment
-		if srcObj.obj.Size == 0 {
-			emptyBlob := b.acquireBlobLocked(storage.EmptySHA256, nil, 0)
-			partSegs = []memSegment{{blob: emptyBlob, blobOffset: 0, size: 0}}
-		} else {
-			partSegs = sliceSegments(srcObj.segments, rangeStart, rangeLen)
-			for _, seg := range partSegs {
-				seg.blob.refCount++
-			}
-		}
-
-		if hadPart {
-			b.releaseSegmentsLocked(oldPart.segments)
-		}
-
-		etag := computeCopyPartETag(srcObj.obj.ETag, in.CopySourceRange != nil, partSegs)
-		partCS, csErr := resolveMemCopyPartChecksum(up.upload.ChecksumAlgorithm, srcObj, in.CopySourceRange != nil, partSegs)
-		if csErr != nil {
-			return csErr
-		}
-
-		now := time.Now().UTC()
-		b.nextPartID++
-		part := storage.MultipartPart{
-			ID:                b.nextPartID,
-			MultipartUploadID: up.upload.ID,
-			PartNumber:        in.PartNumber,
-			Size:              rangeLen,
-			ETag:              etag,
-			Checksum:          partCS,
-			CreatedAt:         now,
-			UpdatedAt:         now,
-		}
-		up.parts[in.PartNumber] = &memPart{
-			part:     part,
-			segments: partSegs,
-		}
-		up.upload.StagedBytes = up.upload.StagedBytes - oldPartSize + rangeLen
-		up.upload.UpdatedAt = now
-		dstBucket.bucket.LogicalBytes = dstBucket.bucket.LogicalBytes - oldPartSize + rangeLen
-		if srcBucket.bucket.VersioningStatus != storage.VersioningUnversioned {
-			part.CopySourceVersionID = srcObj.obj.VersionID
-		}
-		committed = part
-		return nil
+		var txErr error
+		committed, mustStream, txErr = b.uploadPartCopyZeroCopyLocked(ctx, in)
+		return txErr
 	})
 	if err != nil {
 		return storage.MultipartPart{}, err
 	}
+	if mustStream {
+		return b.uploadPartCopyStreaming(ctx, in)
+	}
 	return committed, nil
+}
+
+func (b *Backend) uploadPartCopyZeroCopyLocked(ctx context.Context, in storage.UploadPartCopyInput) (storage.MultipartPart, bool, error) {
+	srcBucket, srcOK := b.buckets[in.SourceBucket]
+	if !srcOK || srcBucket.deleting {
+		return storage.MultipartPart{}, false, storage.ErrNoSuchBucket
+	}
+	dstBucket, dstOK := b.buckets[in.DestBucket]
+	if !dstOK || dstBucket.deleting {
+		return storage.MultipartPart{}, false, storage.ErrNoSuchBucket
+	}
+
+	up, upErr := lookupActiveUploadLocked(dstBucket, in.UploadID, in.DestKey, nowUTC(ctx))
+	if upErr != nil {
+		return storage.MultipartPart{}, false, upErr
+	}
+	if err := storage.ValidateUploadPartSSECustomer(up.upload.SSECustomerAlgorithm, up.upload.SSECustomerKeyMD5, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
+		return storage.MultipartPart{}, false, err
+	}
+
+	srcObj, err := lookupMemObjectForReadLocked(srcBucket, in.SourceKey, in.SourceVersionID)
+	if err != nil {
+		return storage.MultipartPart{}, false, err
+	}
+	if err := b.validateObjectReadSSE(srcObj.obj, in.CopySourceSSECustomerAlgorithm, in.CopySourceSSECustomerKey, in.CopySourceSSECustomerKeyMD5); err != nil {
+		return storage.MultipartPart{}, false, err
+	}
+	if !canMemZeroCopySSE(memObjectSSEMode(srcObj.obj), memUploadSSEMode(up.upload)) {
+		return storage.MultipartPart{}, true, nil
+	}
+	if err := storage.EvaluatePreconditions(&srcObj.obj, in.SourcePreconditions, true); err != nil {
+		return storage.MultipartPart{}, false, err
+	}
+
+	rangeStart, rangeLen, err := resolveMemCopyPartRange(in.CopySourceRange, srcObj.obj.Size)
+	if err != nil {
+		return storage.MultipartPart{}, false, err
+	}
+
+	oldPart, hadPart := up.parts[in.PartNumber]
+	var oldPartSize int64
+	if hadPart {
+		oldPartSize = oldPart.part.Size
+	}
+	if dstBucket.bucket.MaxBytes > 0 && dstBucket.bucket.LogicalBytes-oldPartSize+rangeLen > dstBucket.bucket.MaxBytes {
+		return storage.MultipartPart{}, false, storage.ErrQuotaExceeded
+	}
+
+	partSegs := b.cloneCopyPartSegmentsLocked(srcObj, rangeStart, rangeLen)
+	if hadPart {
+		b.releaseSegmentsLocked(oldPart.segments)
+	}
+
+	etag, etagErr := b.computeCopyPartETag(srcObj.obj.ETag, in.CopySourceRange != nil, partSegs)
+	if etagErr != nil {
+		return storage.MultipartPart{}, false, etagErr
+	}
+	partCS, csErr := b.resolveMemCopyPartChecksum(up.upload.ChecksumAlgorithm, srcObj, in.CopySourceRange != nil, partSegs)
+	if csErr != nil {
+		return storage.MultipartPart{}, false, csErr
+	}
+
+	now := time.Now().UTC()
+	b.nextPartID++
+	part := storage.MultipartPart{
+		ID:                   b.nextPartID,
+		MultipartUploadID:    up.upload.ID,
+		PartNumber:           in.PartNumber,
+		Size:                 rangeLen,
+		ETag:                 etag,
+		Checksum:             partCS,
+		SSEAlgorithm:         up.upload.SSEAlgorithm,
+		SSECustomerAlgorithm: up.upload.SSECustomerAlgorithm,
+		SSECustomerKeyMD5:    up.upload.SSECustomerKeyMD5,
+		CreatedAt:            now,
+		UpdatedAt:            now,
+	}
+	up.parts[in.PartNumber] = &memPart{
+		part:     part,
+		segments: partSegs,
+	}
+	up.upload.StagedBytes = up.upload.StagedBytes - oldPartSize + rangeLen
+	up.upload.UpdatedAt = now
+	dstBucket.bucket.LogicalBytes = dstBucket.bucket.LogicalBytes - oldPartSize + rangeLen
+	if srcBucket.bucket.VersioningStatus != storage.VersioningUnversioned {
+		part.CopySourceVersionID = srcObj.obj.VersionID
+	}
+	return part, false, nil
+}
+
+func resolveMemCopyPartRange(r *storage.ByteRange, srcSize int64) (int64, int64, error) {
+	if r == nil {
+		return 0, srcSize, nil
+	}
+	resolved, err := r.ResolveCopyRange(srcSize)
+	if err != nil {
+		return 0, 0, err
+	}
+	return resolved.Start, resolved.Length, nil
+}
+
+func (b *Backend) cloneCopyPartSegmentsLocked(srcObj *memObject, rangeStart, rangeLen int64) []memSegment {
+	if srcObj.obj.Size == 0 {
+		emptyBlob := b.acquireBlobLocked(storage.EmptySHA256, nil, 0)
+		return []memSegment{{blob: emptyBlob, blobOffset: 0, size: 0}}
+	}
+	partSegs := sliceSegments(srcObj.segments, rangeStart, rangeLen)
+	for _, seg := range partSegs {
+		seg.blob.refCount++
+	}
+	return partSegs
+}
+
+func (b *Backend) uploadPartCopyStreaming(ctx context.Context, in storage.UploadPartCopyInput) (storage.MultipartPart, error) {
+	srcBucket, err := b.GetBucket(ctx, in.SourceBucket)
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	getOut, err := b.GetObject(ctx, storage.GetObjectInput{
+		Bucket:               in.SourceBucket,
+		Key:                  in.SourceKey,
+		VersionID:            in.SourceVersionID,
+		Range:                in.CopySourceRange,
+		Preconditions:        in.SourcePreconditions,
+		SSECustomerAlgorithm: in.CopySourceSSECustomerAlgorithm,
+		SSECustomerKey:       in.CopySourceSSECustomerKey,
+		SSECustomerKeyMD5:    in.CopySourceSSECustomerKeyMD5,
+	})
+	if err != nil {
+		if errors.Is(err, storage.ErrNotModified) {
+			return storage.MultipartPart{}, storage.ErrPreconditionFailed
+		}
+		return storage.MultipartPart{}, err
+	}
+	if getOut.Body != nil {
+		defer func() { _ = getOut.Body.Close() }()
+	}
+	if in.CopySourceRange != nil {
+		if _, err := in.CopySourceRange.ResolveCopyRange(getOut.Object.Size); err != nil {
+			return storage.MultipartPart{}, err
+		}
+	}
+	contentLen := getOut.Object.Size
+	if getOut.ContentRange != nil {
+		contentLen = getOut.ContentRange.Length
+	}
+	part, err := b.UploadPart(ctx, storage.UploadPartInput{
+		Bucket:               in.DestBucket,
+		Key:                  in.DestKey,
+		UploadID:             in.UploadID,
+		PartNumber:           in.PartNumber,
+		ContentLength:        contentLen,
+		Body:                 getOut.Body,
+		SSECustomerAlgorithm: in.SSECustomerAlgorithm,
+		SSECustomerKey:       in.SSECustomerKey,
+		SSECustomerKeyMD5:    in.SSECustomerKeyMD5,
+	})
+	if err != nil {
+		return storage.MultipartPart{}, err
+	}
+	if srcBucket.VersioningStatus != storage.VersioningUnversioned {
+		part.CopySourceVersionID = getOut.Object.VersionID
+	}
+	return part, nil
 }
 
 // CompleteMultipartUpload validates part order/ETags/sizes and commits a flattened zero-copy segment list.
@@ -2011,28 +2363,31 @@ func (b *Backend) CompleteMultipartUpload(ctx context.Context, in storage.Comple
 		upTags := cloneMap(up.upload.Tags)
 		resolvedRetention := storage.ResolveWriteRetention(mb.bucket.ObjectLockDefault, up.upload.Retention, now)
 		obj := storage.Object{
-			ID:                 b.nextObjID,
-			BucketID:           mb.bucket.ID,
-			Key:                in.Key,
-			VersionID:          plan.versionID,
-			IsLatest:           true,
-			Size:               newSize,
-			ETag:               etag,
-			SHA256:             nil,
-			ContentType:        up.upload.ContentType,
-			CacheControl:       up.upload.CacheControl,
-			ContentDisposition: up.upload.ContentDisposition,
-			ContentEncoding:    up.upload.ContentEncoding,
-			ContentLanguage:    up.upload.ContentLanguage,
-			Expires:            up.upload.Expires,
-			UserMetadata:       cloneMap(up.upload.UserMetadata),
-			TagCount:           len(upTags),
-			Checksum:           finalChecksum,
-			PartsCount:         len(objParts),
-			Retention:          resolvedRetention,
-			LegalHold:          up.upload.LegalHold,
-			CreatedAt:          createdAt,
-			UpdatedAt:          now,
+			ID:                   b.nextObjID,
+			BucketID:             mb.bucket.ID,
+			Key:                  in.Key,
+			VersionID:            plan.versionID,
+			IsLatest:             true,
+			Size:                 newSize,
+			ETag:                 etag,
+			SHA256:               nil,
+			ContentType:          up.upload.ContentType,
+			CacheControl:         up.upload.CacheControl,
+			ContentDisposition:   up.upload.ContentDisposition,
+			ContentEncoding:      up.upload.ContentEncoding,
+			ContentLanguage:      up.upload.ContentLanguage,
+			Expires:              up.upload.Expires,
+			UserMetadata:         cloneMap(up.upload.UserMetadata),
+			TagCount:             len(upTags),
+			Checksum:             finalChecksum,
+			PartsCount:           len(objParts),
+			Retention:            resolvedRetention,
+			LegalHold:            up.upload.LegalHold,
+			SSEAlgorithm:         up.upload.SSEAlgorithm,
+			SSECustomerAlgorithm: up.upload.SSECustomerAlgorithm,
+			SSECustomerKeyMD5:    up.upload.SSECustomerKeyMD5,
+			CreatedAt:            createdAt,
+			UpdatedAt:            now,
 		}
 		b.applyMemWriteLocked(mb, in.Key, plan, &memObject{
 			obj:      obj,
@@ -3022,6 +3377,283 @@ func (b *Backend) PutObjectLegalHold(ctx context.Context, in storage.PutObjectLe
 	return nil
 }
 
+// GetBucketEncryption returns the default SSE algorithm ("AES256") for a memory bucket
+// or storage.ErrServerSideEncryptionConfigurationNotFound when unset.
+func (b *Backend) GetBucketEncryption(ctx context.Context, bucket string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if _, err := b.ensureBucket(ctx, bucket); err != nil {
+		return "", err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return "", storage.ErrNoSuchBucket
+	}
+	if mb.bucket.DefaultSSEAlgorithm == "" {
+		return "", storage.ErrServerSideEncryptionConfigurationNotFound
+	}
+	return mb.bucket.DefaultSSEAlgorithm, nil
+}
+
+// PutBucketEncryption configures default server-side encryption ("AES256") on a memory bucket.
+func (b *Backend) PutBucketEncryption(ctx context.Context, bucket string, algorithm string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := storage.ValidateBucketEncryptionAlgorithm(algorithm); err != nil {
+		return err
+	}
+	if !b.keyRing.CanEncrypt() {
+		return storage.ErrSSENotConfigured
+	}
+	if _, err := b.ensureBucket(ctx, bucket); err != nil {
+		return err
+	}
+
+	now := nowUTC(ctx)
+	if b.gate != nil {
+		if err := b.gate.Write(ctx, func(txCtx context.Context) error {
+			res, err := db.Exec(txCtx, `
+				UPDATE buckets
+				SET default_sse_algorithm = ?, updated_at = ?
+				WHERE name = ? AND storage_type = ?
+			`, algorithm, now, bucket, string(storage.StorageMemory))
+			if err != nil {
+				return err
+			}
+			affected, _ := res.RowsAffected()
+			if affected == 0 {
+				return storage.ErrNoSuchBucket
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return storage.ErrNoSuchBucket
+	}
+	mb.bucket.DefaultSSEAlgorithm = algorithm
+	mb.bucket.UpdatedAt = now
+	return nil
+}
+
+// DeleteBucketEncryption clears default server-side encryption on a memory bucket.
+func (b *Backend) DeleteBucketEncryption(ctx context.Context, bucket string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := b.ensureBucket(ctx, bucket); err != nil {
+		return err
+	}
+
+	now := nowUTC(ctx)
+	if b.gate != nil {
+		if err := b.gate.Write(ctx, func(txCtx context.Context) error {
+			res, err := db.Exec(txCtx, `
+				UPDATE buckets
+				SET default_sse_algorithm = NULL, updated_at = ?
+				WHERE name = ? AND storage_type = ?
+			`, now, bucket, string(storage.StorageMemory))
+			if err != nil {
+				return err
+			}
+			affected, _ := res.RowsAffected()
+			if affected == 0 {
+				return storage.ErrNoSuchBucket
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return storage.ErrNoSuchBucket
+	}
+	mb.bucket.DefaultSSEAlgorithm = ""
+	mb.bucket.UpdatedAt = now
+	return nil
+}
+
+func memObjectSSEMode(obj storage.Object) string {
+	if obj.SSECustomerAlgorithm != "" {
+		return storage.SSEModeSSEC
+	}
+	if obj.SSEAlgorithm != "" {
+		return storage.SSEModeSSES3
+	}
+	return storage.SSEModeNone
+}
+
+func memUploadSSEMode(u storage.MultipartUpload) string {
+	if u.SSECustomerAlgorithm != "" {
+		return storage.SSEModeSSEC
+	}
+	if u.SSEAlgorithm != "" {
+		return storage.SSEModeSSES3
+	}
+	return storage.SSEModeNone
+}
+
+func canMemZeroCopySSE(srcMode, dstMode string) bool {
+	return (srcMode == storage.SSEModeNone && dstMode == storage.SSEModeNone) ||
+		(srcMode == storage.SSEModeSSES3 && dstMode == storage.SSEModeSSES3)
+}
+
+func (b *Backend) validateObjectReadSSE(obj storage.Object, custAlg string, custKey []byte, custKeyMD5 string) error {
+	if err := storage.ValidateReadSSECustomer(obj.SSECustomerAlgorithm, obj.SSECustomerKeyMD5, custAlg, custKey, custKeyMD5); err != nil {
+		return err
+	}
+	if obj.SSEAlgorithm != "" && !b.keyRing.CanEncrypt() {
+		return fmt.Errorf("%w: SSE-S3 secret key is not configured", storage.ErrCorruptedObject)
+	}
+	return nil
+}
+
+type preparedMemBlob struct {
+	sha256            string
+	data              []byte
+	size              int64
+	storedSize        int64
+	encoding          string
+	wrappedDEK        string
+	chunkSize         int
+	noncePrefix       []byte
+	blobCustomerMD5   string
+	sseAlg            string
+	sseCustomerAlg    string
+	sseCustomerKeyMD5 string
+}
+
+func (b *Backend) buildPreparedMemBlob(plain []byte, plainSHA256 []byte, resolvedSSE storage.ResolvedSSE) (preparedMemBlob, error) {
+	plainSize := int64(len(plain))
+	out := preparedMemBlob{
+		sha256:     hex.EncodeToString(plainSHA256),
+		data:       plain,
+		size:       plainSize,
+		storedSize: plainSize,
+		encoding:   sse.EncodingRaw,
+	}
+	if resolvedSSE.Mode == storage.SSEModeNone {
+		return out, nil
+	}
+
+	isSSES3 := resolvedSSE.Mode == storage.SSEModeSSES3
+	if isSSES3 {
+		out.sseAlg = resolvedSSE.Algorithm
+	} else {
+		out.sseCustomerAlg = resolvedSSE.Algorithm
+		out.sseCustomerKeyMD5 = resolvedSSE.CustomerKeyMD5
+	}
+	if plainSize == 0 {
+		return out, nil
+	}
+
+	var encKey []byte
+	if isSSES3 {
+		if !b.keyRing.CanEncrypt() {
+			return preparedMemBlob{}, storage.ErrSSENotConfigured
+		}
+		dek, err := sse.GenerateDEK()
+		if err != nil {
+			return preparedMemBlob{}, err
+		}
+		defer clear(dek)
+		encKey = dek
+	} else {
+		encKey = make([]byte, len(resolvedSSE.CustomerKey))
+		copy(encKey, resolvedSSE.CustomerKey)
+		defer clear(encKey)
+	}
+
+	noncePrefix, err := sse.GenerateNoncePrefix()
+	if err != nil {
+		return preparedMemBlob{}, err
+	}
+
+	var cipherBuf bytes.Buffer
+	cipherBuf.Grow(int(sse.EncryptedSize(plainSize, sse.DefaultChunkSize)))
+	_, cipherSize, err := sse.EncryptStream(&cipherBuf, bytes.NewReader(plain), encKey, noncePrefix, sse.DefaultChunkSize)
+	clear(plain)
+	if err != nil {
+		return preparedMemBlob{}, err
+	}
+	cipherBytes := cipherBuf.Bytes()
+	cipherSHA := sha256.Sum256(cipherBytes)
+
+	out.sha256 = hex.EncodeToString(cipherSHA[:])
+	out.data = cipherBytes
+	out.storedSize = cipherSize
+	out.encoding = sse.EncodingAES256GCMv1
+	out.chunkSize = sse.DefaultChunkSize
+	out.noncePrefix = noncePrefix
+	if isSSES3 {
+		wrapped, wrapErr := b.keyRing.WrapDEK(encKey, noncePrefix)
+		if wrapErr != nil {
+			return preparedMemBlob{}, wrapErr
+		}
+		out.wrappedDEK = wrapped
+	} else {
+		out.blobCustomerMD5 = resolvedSSE.CustomerKeyMD5
+	}
+	return out, nil
+}
+
+func (b *Backend) acquirePreparedBlobLocked(p preparedMemBlob) *memBlob {
+	if existing, ok := b.blobs[p.sha256]; ok {
+		existing.refCount++
+		return existing
+	}
+	nb := &memBlob{
+		sha256:            p.sha256,
+		data:              p.data,
+		size:              p.size,
+		storedSize:        p.storedSize,
+		encoding:          p.encoding,
+		wrappedDEK:        p.wrappedDEK,
+		chunkSize:         p.chunkSize,
+		noncePrefix:       p.noncePrefix,
+		sseCustomerKeyMD5: p.blobCustomerMD5,
+		refCount:          1,
+	}
+	b.blobs[p.sha256] = nb
+	b.globalMemUsed += p.storedSize
+	return nb
+}
+
+func encryptedMemPhysicalLength(contentLength int64, resolvedSSE storage.ResolvedSSE) int64 {
+	if resolvedSSE.Mode == storage.SSEModeNone || contentLength <= 0 {
+		return contentLength
+	}
+	enc := sse.EncryptedSize(contentLength, sse.DefaultChunkSize)
+	if enc < contentLength {
+		return math.MaxInt64
+	}
+	return enc
+}
+
+func reserveMemEncryptedOverhead(res *quota.Reservation, declaredLen, plainLen int64, resolvedSSE storage.ResolvedSSE) error {
+	if declaredLen >= 0 || resolvedSSE.Mode == storage.SSEModeNone || plainLen <= 0 {
+		return nil
+	}
+	cipherLen := encryptedMemPhysicalLength(plainLen, resolvedSSE)
+	if excess := cipherLen - res.ReservedBytes(); excess > 0 {
+		return res.ConsumePhysical(excess)
+	}
+	return nil
+}
+
 func (b *Backend) ensureBucket(ctx context.Context, name string) (*memBucket, error) {
 	if name == "" {
 		return nil, storage.ErrInvalidBucketName
@@ -3076,9 +3708,9 @@ func (b *Backend) selectBucketRow(ctx context.Context, name string) (bucketRow, 
 		ctx,
 		`SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
 		        versioning_status, object_lock_enabled, object_lock_default_mode,
-		        object_lock_default_days, object_lock_default_years, tags_json, lifecycle_json,
-		        max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
-		        created_at, updated_at
+		        object_lock_default_days, object_lock_default_years, default_sse_algorithm,
+		        tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes,
+		        object_count, dirty_scan, created_at, updated_at
 		 FROM buckets WHERE name = ?`,
 		name,
 	)
@@ -3119,10 +3751,11 @@ func (b *Backend) acquireBlobLocked(shaHex string, data []byte, size int64) *mem
 		return existing
 	}
 	nb := &memBlob{
-		sha256:   shaHex,
-		data:     data,
-		size:     size,
-		refCount: 1,
+		sha256:     shaHex,
+		data:       data,
+		size:       size,
+		storedSize: size,
+		refCount:   1,
 	}
 	b.blobs[shaHex] = nb
 	b.globalMemUsed += size
@@ -3134,7 +3767,7 @@ func (b *Backend) releaseSegmentsLocked(segs []memSegment) {
 		seg.blob.refCount--
 		if seg.blob.refCount == 0 {
 			delete(b.blobs, seg.blob.sha256)
-			b.globalMemUsed -= seg.blob.size
+			b.globalMemUsed -= seg.blob.storedSize
 		}
 	}
 }
@@ -3432,24 +4065,29 @@ func bucketFromRow(row bucketRow) storage.Bucket {
 	if versioning == "" {
 		versioning = storage.VersioningUnversioned
 	}
+	var defaultSSE string
+	if row.DefaultSSEAlgorithm != nil {
+		defaultSSE = *row.DefaultSSEAlgorithm
+	}
 	return storage.Bucket{
-		ID:                row.ID,
-		Name:              row.Name,
-		StorageType:       storage.StorageType(row.StorageType),
-		OwnerID:           cloneInt64Ptr(row.OwnerID),
-		AnonymousAccess:   storage.AnonymousAccess(row.AnonymousAccess),
-		CORSRules:         cors,
-		VersioningStatus:  versioning,
-		ObjectLockEnabled: row.ObjectLockEnabled,
-		ObjectLockDefault: storage.ObjectLockDefaultFromColumns(row.ObjectLockDefaultMode, row.ObjectLockDefaultDays, row.ObjectLockDefaultYears),
-		LifecycleJSON:     lifecycle,
-		MaxBytes:          row.MaxBytes,
-		MaxObjects:        row.MaxObjects,
-		LogicalBytes:      0,
-		ObjectCount:       0,
-		DirtyScan:         row.DirtyScan,
-		CreatedAt:         row.CreatedAt,
-		UpdatedAt:         row.UpdatedAt,
+		ID:                  row.ID,
+		Name:                row.Name,
+		StorageType:         storage.StorageType(row.StorageType),
+		OwnerID:             cloneInt64Ptr(row.OwnerID),
+		AnonymousAccess:     storage.AnonymousAccess(row.AnonymousAccess),
+		CORSRules:           cors,
+		VersioningStatus:    versioning,
+		ObjectLockEnabled:   row.ObjectLockEnabled,
+		ObjectLockDefault:   storage.ObjectLockDefaultFromColumns(row.ObjectLockDefaultMode, row.ObjectLockDefaultDays, row.ObjectLockDefaultYears),
+		DefaultSSEAlgorithm: defaultSSE,
+		LifecycleJSON:       lifecycle,
+		MaxBytes:            row.MaxBytes,
+		MaxObjects:          row.MaxObjects,
+		LogicalBytes:        0,
+		ObjectCount:         0,
+		DirtyScan:           row.DirtyScan,
+		CreatedAt:           row.CreatedAt,
+		UpdatedAt:           row.UpdatedAt,
 	}
 }
 
@@ -3480,40 +4118,40 @@ func sliceSegments(segs []memSegment, rangeStart, rangeLen int64) []memSegment {
 	return out
 }
 
-func computeCopyPartETag(srcETag string, hasRange bool, segs []memSegment) string {
+func (b *Backend) computeCopyPartETag(srcETag string, hasRange bool, segs []memSegment) (string, error) {
 	if !hasRange && !strings.Contains(srcETag, "-") {
-		return storage.NormalizeETag(srcETag)
+		return storage.NormalizeETag(srcETag), nil
 	}
 	h := md5.New() // #nosec G401 -- S3 UploadPartCopy ETag requires MD5 of copied payload
-	for _, seg := range segs {
-		if seg.size > 0 {
-			_, _ = h.Write(seg.blob.data[seg.blobOffset : seg.blobOffset+seg.size])
-		}
+	rc := b.newMemReader(segs, nil)
+	defer func() { _ = rc.Close() }()
+	if _, err := io.Copy(h, rc); err != nil {
+		return "", err
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func computeSegmentsChecksum(alg storage.ChecksumAlgorithm, segs []memSegment) (string, error) {
+func (b *Backend) computeSegmentsChecksum(alg storage.ChecksumAlgorithm, segs []memSegment) (string, error) {
 	h, err := storage.NewChecksumHash(alg)
 	if err != nil {
 		return "", err
 	}
-	for _, seg := range segs {
-		if seg.size > 0 {
-			_, _ = h.Write(seg.blob.data[seg.blobOffset : seg.blobOffset+seg.size])
-		}
+	rc := b.newMemReader(segs, nil)
+	defer func() { _ = rc.Close() }()
+	if _, err := io.Copy(h, rc); err != nil {
+		return "", err
 	}
 	return base64.StdEncoding.EncodeToString(h.Sum(nil)), nil
 }
 
-func resolveMemCopyChecksumAndParts(srcObj *memObject, reqAlg storage.ChecksumAlgorithm) (storage.ChecksumValues, []storage.ObjectPart, error) {
+func (b *Backend) resolveMemCopyChecksumAndParts(srcObj *memObject, reqAlg storage.ChecksumAlgorithm) (storage.ChecksumValues, []storage.ObjectPart, error) {
 	if !reqAlg.Valid() {
 		return srcObj.obj.Checksum, slices.Clone(srcObj.parts), nil
 	}
 	if srcObj.obj.Checksum.Algorithm == reqAlg && srcObj.obj.Checksum.Type == storage.ChecksumTypeFullObject && srcObj.obj.Checksum.Value != "" {
 		return srcObj.obj.Checksum, slices.Clone(srcObj.parts), nil
 	}
-	csVal, err := computeSegmentsChecksum(reqAlg, srcObj.segments)
+	csVal, err := b.computeSegmentsChecksum(reqAlg, srcObj.segments)
 	if err != nil {
 		return storage.ChecksumValues{}, nil, err
 	}
@@ -3606,7 +4244,7 @@ func filterPersistedPartChecksum(uploadAlg storage.ChecksumAlgorithm, computed s
 	return storage.ChecksumValues{}
 }
 
-func resolveMemCopyPartChecksum(
+func (b *Backend) resolveMemCopyPartChecksum(
 	uploadAlg storage.ChecksumAlgorithm,
 	srcObj *memObject,
 	hasRange bool,
@@ -3624,7 +4262,7 @@ func resolveMemCopyPartChecksum(
 			Value:     srcObj.obj.Checksum.Value,
 		}, nil
 	}
-	csVal, err := computeSegmentsChecksum(uploadAlg, partSegs)
+	csVal, err := b.computeSegmentsChecksum(uploadAlg, partSegs)
 	if err != nil {
 		return storage.ChecksumValues{}, err
 	}
@@ -3722,14 +4360,73 @@ func cloneTimePtr(p *time.Time) *time.Time {
 }
 
 type memReader struct {
-	segs   []memSegment
-	idx    int
-	off    int64
-	closed bool
+	b           *Backend
+	segs        []memSegment
+	customerKey []byte
+	idx         int
+	cur         io.ReadCloser
+	closed      bool
 }
 
-func newMemReader(segs []memSegment) *memReader {
-	return &memReader{segs: segs}
+func (b *Backend) newMemReader(segs []memSegment, customerKey []byte) *memReader {
+	var keyCopy []byte
+	if len(customerKey) > 0 {
+		keyCopy = make([]byte, len(customerKey))
+		copy(keyCopy, customerKey)
+	}
+	return &memReader{
+		b:           b,
+		segs:        segs,
+		customerKey: keyCopy,
+	}
+}
+
+func (b *Backend) openMemSegmentRange(seg memSegment, customerKey []byte) (io.ReadCloser, error) {
+	if seg.size <= 0 {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	if seg.blob.encoding != sse.EncodingAES256GCMv1 {
+		return io.NopCloser(bytes.NewReader(seg.blob.data[seg.blobOffset : seg.blobOffset+seg.size])), nil
+	}
+
+	var key []byte
+	if seg.blob.wrappedDEK != "" {
+		if b.keyRing == nil || !b.keyRing.CanEncrypt() {
+			return nil, fmt.Errorf("%w: SSE-S3 secret key is not configured", storage.ErrCorruptedObject)
+		}
+		dek, _, err := b.keyRing.UnwrapDEK(seg.blob.wrappedDEK, seg.blob.noncePrefix)
+		if err != nil {
+			return nil, fmt.Errorf("%w: unwrap DEK: %w", storage.ErrCorruptedObject, err)
+		}
+		defer clear(dek)
+		key = dek
+	} else {
+		if len(customerKey) == 0 {
+			return nil, storage.ErrSSECustomerKeyMissing
+		}
+		canonicalMD5, err := storage.ValidateCustomerKeyMaterial(sse.AlgorithmAES256, customerKey, "")
+		if err != nil || !sse.VerifyCustomerKeyMD5(seg.blob.sseCustomerKeyMD5, canonicalMD5) {
+			return nil, storage.ErrSSECustomerKeyMismatch
+		}
+		key = make([]byte, len(customerKey))
+		copy(key, customerKey)
+		defer clear(key)
+	}
+
+	rr, err := sse.NewRangeReader(
+		bytes.NewReader(seg.blob.data),
+		seg.blob.size,
+		seg.blob.storedSize,
+		key,
+		seg.blob.noncePrefix,
+		seg.blob.chunkSize,
+		seg.blobOffset,
+		seg.size,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("%w: open encrypted memory blob: %w", storage.ErrCorruptedObject, err)
+	}
+	return rr, nil
 }
 
 func (r *memReader) Read(p []byte) (int, error) {
@@ -3740,30 +4437,54 @@ func (r *memReader) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 
-	for r.idx < len(r.segs) {
-		seg := r.segs[r.idx]
-		if seg.size == 0 || r.off >= seg.size {
+	for {
+		if r.cur == nil {
+			for r.idx < len(r.segs) && r.segs[r.idx].size == 0 {
+				r.idx++
+			}
+			if r.idx >= len(r.segs) {
+				clear(r.customerKey)
+				r.customerKey = nil
+				return 0, io.EOF
+			}
+			rc, err := r.b.openMemSegmentRange(r.segs[r.idx], r.customerKey)
+			if err != nil {
+				return 0, err
+			}
+			r.cur = rc
+		}
+
+		n, err := r.cur.Read(p)
+		if err == io.EOF {
+			closeErr := r.cur.Close()
+			r.cur = nil
 			r.idx++
-			r.off = 0
+			if closeErr != nil {
+				return n, closeErr
+			}
+			if n > 0 {
+				return n, nil
+			}
 			continue
 		}
-		start := seg.blobOffset + r.off
-		end := seg.blobOffset + seg.size
-		n := copy(p, seg.blob.data[start:end])
-		r.off += int64(n)
-		if r.off >= seg.size {
-			r.idx++
-			r.off = 0
-		}
-		return n, nil
+		return n, err
 	}
-	return 0, io.EOF
 }
 
 func (r *memReader) Close() error {
+	if r.closed {
+		return nil
+	}
 	r.closed = true
+	var err error
+	if r.cur != nil {
+		err = r.cur.Close()
+		r.cur = nil
+	}
+	clear(r.customerKey)
+	r.customerKey = nil
 	r.segs = nil
-	return nil
+	return err
 }
 
 func nowUTC(ctx context.Context) (t time.Time) {

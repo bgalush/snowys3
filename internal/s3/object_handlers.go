@@ -2,6 +2,7 @@ package s3
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -147,6 +148,7 @@ func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange
 	writePersistedObjectHTTPHeaders(h, obj)
 	applyResponseHeaderOverrides(h, ov)
 	writeUserMetadataHeaders(h, obj.UserMetadata)
+	writeObjectSSEResponseHeaders(h, obj)
 	if authenticated {
 		if obj.TagCount > 0 {
 			h.Set("x-amz-tagging-count", strconv.Itoa(obj.TagCount))
@@ -281,6 +283,11 @@ func (rc *requestContext) handlePutObject() error {
 	if err != nil {
 		return err
 	}
+	sseReq, err := rc.parseWriteSSEHeaders()
+	if err != nil {
+		return err
+	}
+	defer sseReq.Clear()
 	if !bkt.ObjectLockEnabled && (retention != nil || legalHold != "") {
 		return storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
 	}
@@ -299,6 +306,7 @@ func (rc *requestContext) handlePutObject() error {
 	}()
 	checksumSpec.ResolveTrailer = resolveTrailer
 
+	custAlg, custKey, custMD5 := sseCustomerParams(sseReq.Customer)
 	obj, err := rc.svc.Store.PutObject(rc.ctx(), storage.PutObjectInput{
 		Bucket:             bkt.Name,
 		Key:                rc.target.Key,
@@ -317,6 +325,10 @@ func (rc *requestContext) handlePutObject() error {
 		Retention:          retention,
 		LegalHold:          legalHold,
 		RequireIntegrityHeaderForDefaultRetention: !hasIntegrity,
+		SSEAlgorithm:         sseReq.Algorithm,
+		SSECustomerAlgorithm: custAlg,
+		SSECustomerKey:       custKey,
+		SSECustomerKeyMD5:    custMD5,
 	})
 	if err != nil {
 		return err
@@ -325,6 +337,7 @@ func (rc *requestContext) handlePutObject() error {
 	rc.w.Header().Set("ETag", QuoteETag(obj.ETag))
 	setWriteVersionHeader(rc.w, bkt, obj.VersionID)
 	emitComputedChecksumHeader(rc.w, obj.Checksum)
+	writeObjectSSEResponseHeaders(rc.w.Header(), obj)
 	rc.w.WriteHeader(http.StatusOK)
 	return nil
 }
@@ -369,14 +382,23 @@ func (rc *requestContext) handleGetObject() error {
 	if err != nil {
 		return err
 	}
+	ssec, err := rc.parseReadSSECHeaders()
+	if err != nil {
+		return err
+	}
+	defer ssec.Clear()
 
+	custAlg, custKey, custMD5 := sseCustomerParams(ssec)
 	out, err := rc.svc.Store.GetObject(rc.ctx(), storage.GetObjectInput{
-		Bucket:        bkt.Name,
-		Key:           rc.target.Key,
-		VersionID:     rc.target.Query.Get("versionId"),
-		Range:         byteRange,
-		PartNumber:    partNumber,
-		Preconditions: cond,
+		Bucket:               bkt.Name,
+		Key:                  rc.target.Key,
+		VersionID:            rc.target.Query.Get("versionId"),
+		Range:                byteRange,
+		PartNumber:           partNumber,
+		Preconditions:        cond,
+		SSECustomerAlgorithm: custAlg,
+		SSECustomerKey:       custKey,
+		SSECustomerKeyMD5:    custMD5,
 	})
 	if err != nil {
 		return err
@@ -385,18 +407,37 @@ func (rc *requestContext) handleGetObject() error {
 		defer func() { _ = out.Body.Close() }()
 	}
 
+	firstChunk, bodyEOF, err := primeObjectBody(out.Body)
+	if err != nil {
+		return err
+	}
+	defer clear(firstChunk)
+
 	status := writeObjectHeaders(rc.w, out.Object, out.ContentRange, ov, partNumber, rc.verified != nil, includeChecksum)
 	setReadVersionHeader(rc.w, bkt, out.Object.VersionID)
 	rc.w.WriteHeader(status)
 
-	if out.Body != nil {
-		if copyErr := copyWithIdleTimeout(rc.w, out.Body, rc.h.cfg.IdleTimeout); copyErr != nil && rc.h.cfg.Logger != nil {
-			rc.h.cfg.Logger.Warn("s3 get object stream interrupted",
+	var remBody io.Reader
+	if !bodyEOF {
+		remBody = out.Body
+	}
+	readErr, writeErr := streamObjectBodyWithIdleTimeout(rc.w, firstChunk, remBody, rc.h.cfg.IdleTimeout)
+	if readErr != nil {
+		if rc.h.cfg.Logger != nil {
+			rc.h.cfg.Logger.Warn("s3 get object stream read failed",
 				"request_id", rc.reqID,
 				"bucket", bkt.Name,
-				"error", copyErr,
+				"error", readErr,
 			)
 		}
+		panic(http.ErrAbortHandler)
+	}
+	if writeErr != nil && rc.h.cfg.Logger != nil {
+		rc.h.cfg.Logger.Warn("s3 get object stream interrupted",
+			"request_id", rc.reqID,
+			"bucket", bkt.Name,
+			"error", writeErr,
+		)
 	}
 	return nil
 }
@@ -426,13 +467,22 @@ func (rc *requestContext) handleHeadObject() error {
 	if err != nil {
 		return err
 	}
+	ssec, err := rc.parseReadSSECHeaders()
+	if err != nil {
+		return err
+	}
+	defer ssec.Clear()
 
+	custAlg, custKey, custMD5 := sseCustomerParams(ssec)
 	obj, err := rc.svc.Store.HeadObject(rc.ctx(), storage.HeadObjectInput{
-		Bucket:        bkt.Name,
-		Key:           rc.target.Key,
-		VersionID:     rc.target.Query.Get("versionId"),
-		PartNumber:    partNumber,
-		Preconditions: cond,
+		Bucket:               bkt.Name,
+		Key:                  rc.target.Key,
+		VersionID:            rc.target.Query.Get("versionId"),
+		PartNumber:           partNumber,
+		Preconditions:        cond,
+		SSECustomerAlgorithm: custAlg,
+		SSECustomerKey:       custKey,
+		SSECustomerKeyMD5:    custMD5,
 	})
 	if err != nil {
 		return err
@@ -480,6 +530,11 @@ func (rc *requestContext) handleGetObjectAttributes() error {
 	if err != nil {
 		return err
 	}
+	ssec, err := rc.parseReadSSECHeaders()
+	if err != nil {
+		return err
+	}
+	defer ssec.Clear()
 
 	listMax := 1
 	listMarker := 0
@@ -488,12 +543,16 @@ func (rc *requestContext) handleGetObjectAttributes() error {
 		listMarker = partMarker
 	}
 
+	custAlg, custKey, custMD5 := sseCustomerParams(ssec)
 	out, err := rc.svc.Store.ListObjectParts(rc.ctx(), storage.ListObjectPartsInput{
-		Bucket:           bkt.Name,
-		Key:              rc.target.Key,
-		VersionID:        rc.target.Query.Get("versionId"),
-		MaxParts:         listMax,
-		PartNumberMarker: listMarker,
+		Bucket:               bkt.Name,
+		Key:                  rc.target.Key,
+		VersionID:            rc.target.Query.Get("versionId"),
+		MaxParts:             listMax,
+		PartNumberMarker:     listMarker,
+		SSECustomerAlgorithm: custAlg,
+		SSECustomerKey:       custKey,
+		SSECustomerKeyMD5:    custMD5,
 	})
 	if err != nil {
 		return err
@@ -532,6 +591,7 @@ func (rc *requestContext) handleGetObjectAttributes() error {
 
 	rc.w.Header().Set("Last-Modified", obj.UpdatedAt.UTC().Format(http.TimeFormat))
 	setReadVersionHeader(rc.w, bkt, obj.VersionID)
+	writeObjectSSEResponseHeaders(rc.w.Header(), obj)
 	return rc.writeXML(http.StatusOK, doc)
 }
 
@@ -616,6 +676,16 @@ func (rc *requestContext) handleCopyObject() error {
 	if err != nil {
 		return err
 	}
+	sseReq, err := rc.parseWriteSSEHeaders()
+	if err != nil {
+		return err
+	}
+	defer sseReq.Clear()
+	srcSSEC, err := rc.parseCopySourceSSECHeaders()
+	if err != nil {
+		return err
+	}
+	defer srcSSEC.Clear()
 
 	dstBkt, err := rc.loadBucket(rc.target.Bucket)
 	if err != nil {
@@ -641,7 +711,8 @@ func (rc *requestContext) handleCopyObject() error {
 	if srcBkt.Name == dstBkt.Name && src.Key == rc.target.Key &&
 		src.VersionID == "" && dstBkt.VersioningStatus != storage.VersioningEnabled &&
 		!replaceMeta && !replaceTags && checksumAlg == storage.ChecksumNone &&
-		retention == nil && legalHold == "" {
+		retention == nil && legalHold == "" &&
+		sseReq.Algorithm == "" && sseReq.Customer == nil && srcSSEC == nil {
 		return WrapError(
 			http.StatusBadRequest,
 			"InvalidRequest",
@@ -660,27 +731,36 @@ func (rc *requestContext) handleCopyObject() error {
 		taggingDirective = storage.TaggingDirectiveReplace
 	}
 
+	dstCustAlg, dstCustKey, dstCustMD5 := sseCustomerParams(sseReq.Customer)
+	srcCustAlg, srcCustKey, srcCustMD5 := sseCustomerParams(srcSSEC)
 	obj, err := rc.svc.Store.CopyObject(rc.ctx(), storage.CopyObjectInput{
-		SourceBucket:        srcBkt.Name,
-		SourceKey:           src.Key,
-		SourceVersionID:     src.VersionID,
-		DestBucket:          dstBkt.Name,
-		DestKey:             rc.target.Key,
-		ContentType:         rc.r.Header.Get("Content-Type"),
-		CacheControl:        httpHdrs.CacheControl,
-		ContentDisposition:  httpHdrs.ContentDisposition,
-		ContentEncoding:     httpHdrs.ContentEncoding,
-		ContentLanguage:     httpHdrs.ContentLanguage,
-		Expires:             httpHdrs.Expires,
-		UserMetadata:        userMeta,
-		ReplaceMetadata:     replaceMeta,
-		Tags:                tags,
-		TaggingDirective:    taggingDirective,
-		ChecksumAlgorithm:   checksumAlg,
-		SourcePreconditions: srcCond,
-		DestPreconditions:   dstCond,
-		Retention:           retention,
-		LegalHold:           legalHold,
+		SourceBucket:                   srcBkt.Name,
+		SourceKey:                      src.Key,
+		SourceVersionID:                src.VersionID,
+		DestBucket:                     dstBkt.Name,
+		DestKey:                        rc.target.Key,
+		ContentType:                    rc.r.Header.Get("Content-Type"),
+		CacheControl:                   httpHdrs.CacheControl,
+		ContentDisposition:             httpHdrs.ContentDisposition,
+		ContentEncoding:                httpHdrs.ContentEncoding,
+		ContentLanguage:                httpHdrs.ContentLanguage,
+		Expires:                        httpHdrs.Expires,
+		UserMetadata:                   userMeta,
+		ReplaceMetadata:                replaceMeta,
+		Tags:                           tags,
+		TaggingDirective:               taggingDirective,
+		ChecksumAlgorithm:              checksumAlg,
+		SourcePreconditions:            srcCond,
+		DestPreconditions:              dstCond,
+		Retention:                      retention,
+		LegalHold:                      legalHold,
+		SSEAlgorithm:                   sseReq.Algorithm,
+		SSECustomerAlgorithm:           dstCustAlg,
+		SSECustomerKey:                 dstCustKey,
+		SSECustomerKeyMD5:              dstCustMD5,
+		CopySourceSSECustomerAlgorithm: srcCustAlg,
+		CopySourceSSECustomerKey:       srcCustKey,
+		CopySourceSSECustomerKeyMD5:    srcCustMD5,
 	})
 	if err != nil {
 		return err
@@ -690,6 +770,7 @@ func (rc *requestContext) handleCopyObject() error {
 		rc.w.Header().Set("x-amz-copy-source-version-id", obj.CopySourceVersionID)
 	}
 	setWriteVersionHeader(rc.w, dstBkt, obj.VersionID)
+	writeObjectSSEResponseHeaders(rc.w.Header(), obj)
 	return rc.writeXML(http.StatusOK, BuildCopyObjectResult(obj))
 }
 

@@ -17,6 +17,7 @@ import (
 	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/sqlitex"
+	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 )
 
@@ -44,14 +45,19 @@ const (
 
 // ScrubBlobCandidate describes a CAS blob row selected for background scrubbing.
 type ScrubBlobCandidate struct {
-	ID             int64      `db:"id"`
-	SHA256         string     `db:"sha256"`
-	Size           int64      `db:"size"`
-	Encoding       string     `db:"encoding"`
-	StorageKey     string     `db:"storage_key"`
-	CorruptedAt    *time.Time `db:"corrupted_at"`
-	LastVerifiedAt *time.Time `db:"last_verified_at"`
-	UpdatedAt      time.Time  `db:"updated_at"`
+	ID                int64      `db:"id"`
+	SHA256            string     `db:"sha256"`
+	Size              int64      `db:"size"`
+	StoredSize        int64      `db:"stored_size"`
+	Encoding          string     `db:"encoding"`
+	StorageKey        string     `db:"storage_key"`
+	WrappedDEK        *string    `db:"wrapped_dek"`
+	ChunkSize         int        `db:"chunk_size"`
+	NoncePrefix       *string    `db:"nonce_prefix"`
+	SSECustomerKeyMD5 *string    `db:"sse_customer_key_md5"`
+	CorruptedAt       *time.Time `db:"corrupted_at"`
+	LastVerifiedAt    *time.Time `db:"last_verified_at"`
+	UpdatedAt         time.Time  `db:"updated_at"`
 }
 
 // ScrubBlobResult reports the verification outcome and bytes hashed for a CAS blob.
@@ -440,7 +446,9 @@ func (b *Backend) ListBlobsForScrub(
 		args []any
 	)
 	sb.WriteString(`
-		SELECT id, sha256, size, encoding, storage_key, corrupted_at, last_verified_at, updated_at
+		SELECT id, sha256, size, stored_size, encoding, storage_key,
+		       wrapped_dek, chunk_size, nonce_prefix, sse_customer_key_md5,
+		       corrupted_at, last_verified_at, updated_at
 		FROM blobs
 		WHERE (last_verified_at IS NULL OR last_verified_at <= ?)
 	`)
@@ -477,7 +485,7 @@ func (b *Backend) VerifyBlobForScrub(
 	if err := ctx.Err(); err != nil {
 		return res, err
 	}
-	if cand.Encoding != "" && cand.Encoding != "raw" {
+	if cand.Encoding != "" && cand.Encoding != sse.EncodingRaw && cand.Encoding != sse.EncodingAES256GCMv1 {
 		res.Outcome = ScrubOutcomeSkipped
 		res.Reason = "unsupported blob encoding"
 		return res, nil
@@ -500,6 +508,10 @@ func (b *Backend) VerifyBlobForScrub(
 	relSlash, err := normalizeStorageKeyRel(cand.StorageKey)
 	if err != nil {
 		return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "invalid blob storage key")
+	}
+
+	if cand.Encoding == sse.EncodingAES256GCMv1 {
+		return b.verifyEncryptedBlobForScrub(ctx, cand, res, relSlash, pace)
 	}
 
 	pinned, ok := b.pins.Pin([]string{cand.SHA256})
@@ -537,6 +549,183 @@ func (b *Backend) VerifyBlobForScrub(
 	}
 
 	return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeValid, "")
+}
+
+func (b *Backend) verifyEncryptedBlobForScrub(
+	ctx context.Context,
+	cand ScrubBlobCandidate,
+	res ScrubBlobResult,
+	relSlash string,
+	pace func(ctx context.Context, n int64) error,
+) (ScrubBlobResult, error) {
+	if cand.ChunkSize <= 0 || cand.NoncePrefix == nil {
+		return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "encrypted blob missing chunk_size or nonce_prefix")
+	}
+	noncePrefix, err := sse.DecodeNoncePrefix(*cand.NoncePrefix)
+	if err != nil {
+		return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "encrypted blob invalid nonce_prefix")
+	}
+	expectedDiskSize := sse.EncryptedSize(cand.Size, cand.ChunkSize)
+	if cand.StoredSize != expectedDiskSize {
+		return b.recordBlobVerification(
+			ctx,
+			cand,
+			res,
+			ScrubOutcomeCorrupted,
+			fmt.Sprintf("encrypted blob stored_size mismatch: db=%d expected=%d", cand.StoredSize, expectedDiskSize),
+		)
+	}
+
+	hasWrappedDEK := cand.WrappedDEK != nil && strings.TrimSpace(*cand.WrappedDEK) != ""
+	hasCustomerMD5 := cand.SSECustomerKeyMD5 != nil && strings.TrimSpace(*cand.SSECustomerKeyMD5) != ""
+	if hasWrappedDEK == hasCustomerMD5 {
+		if hasWrappedDEK {
+			return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "encrypted blob has conflicting SSE-S3 and SSE-C metadata")
+		}
+		return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "encrypted blob missing wrapped_dek and sse_customer_key_md5")
+	}
+
+	var dek []byte
+	if hasWrappedDEK {
+		if b.keyRing == nil || !b.keyRing.CanEncrypt() {
+			res.Outcome = ScrubOutcomeSkipped
+			res.Reason = "secret key not configured for SSE-S3 verification"
+			return res, nil
+		}
+		var unwrapErr error
+		dek, _, unwrapErr = b.keyRing.UnwrapDEK(*cand.WrappedDEK, noncePrefix)
+		if unwrapErr != nil {
+			return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "wrapped DEK decryption failed")
+		}
+		defer clear(dek)
+	}
+
+	pinned, ok := b.pins.Pin([]string{cand.SHA256})
+	if !ok {
+		res.Outcome = ScrubOutcomeSkipped
+		res.Reason = "blob unlinking concurrently"
+		return res, nil
+	}
+
+	bytesRead, actualSHA, missing, invalidType, decryptErr, ioErr := b.verifyEncryptedBlobUnderRoot(
+		ctx, relSlash, cand.Size, cand.StoredSize, dek, noncePrefix, cand.ChunkSize, pace,
+	)
+	b.unpinBlobs(ctx, pinned)
+	res.BytesRead = bytesRead
+	res.ActualSHA256 = actualSHA
+
+	if ioErr != nil {
+		return res, ioErr
+	}
+	if missing {
+		return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeMissing, "blob file missing on disk")
+	}
+	if invalidType {
+		return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "blob path is not a regular file")
+	}
+	if decryptErr != nil {
+		return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "encrypted chunk authentication failed")
+	}
+	if bytesRead != cand.StoredSize {
+		return b.recordBlobVerification(
+			ctx,
+			cand,
+			res,
+			ScrubOutcomeCorrupted,
+			fmt.Sprintf("encrypted blob size mismatch: disk=%d db=%d", bytesRead, cand.StoredSize),
+		)
+	}
+	if actualSHA != cand.SHA256 {
+		return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "encrypted blob ciphertext sha256 mismatch")
+	}
+
+	return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeValid, "")
+}
+
+type pacedHashReader struct {
+	ctx       context.Context
+	r         io.Reader
+	h         io.Writer
+	pace      func(ctx context.Context, n int64) error
+	bytesRead int64
+}
+
+func (p *pacedHashReader) Read(buf []byte) (int, error) {
+	if err := p.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := p.r.Read(buf)
+	if n > 0 {
+		_, _ = p.h.Write(buf[:n])
+		p.bytesRead += int64(n)
+		if p.pace != nil {
+			if paceErr := p.pace(p.ctx, int64(n)); paceErr != nil {
+				return n, paceErr
+			}
+		}
+	}
+	return n, err
+}
+
+func (b *Backend) verifyEncryptedBlobUnderRoot(
+	ctx context.Context,
+	relSlash string,
+	plaintextSize, ciphertextSize int64,
+	dek, noncePrefix []byte,
+	chunkSize int,
+	pace func(ctx context.Context, n int64) error,
+) (bytesRead int64, actualSHA string, missing bool, invalidType bool, decryptErr error, ioErr error) {
+	root, err := os.OpenRoot(b.dirs.CASBlobsDir())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, "", true, false, nil, nil
+		}
+		return 0, "", false, false, nil, fmt.Errorf("open cas blobs root: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	linfo, err := root.Lstat(relSlash)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, "", true, false, nil, nil
+		}
+		return 0, "", false, false, nil, fmt.Errorf("lstat cas blob: %w", err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return 0, "", false, true, nil, nil
+	}
+
+	f, err := root.Open(relSlash)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, "", true, false, nil, nil
+		}
+		return 0, "", false, false, nil, fmt.Errorf("open cas blob: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if len(dek) == 0 {
+		// SSE-C blob: verify ciphertext SHA-256 without customer key.
+		n, digestHex, hashErr := hashReaderPaced(ctx, f, pace)
+		if hashErr != nil {
+			return n, "", false, false, nil, hashErr
+		}
+		return n, digestHex, false, false, nil, nil
+	}
+
+	// SSE-S3 blob: single-pass ciphertext SHA-256 + full AES-256-GCM chunk authentication.
+	h := sha256.New()
+	pr := &pacedHashReader{ctx: ctx, r: f, h: h, pace: pace}
+	if err := sse.VerifyEncryptedStream(pr, plaintextSize, ciphertextSize, dek, noncePrefix, chunkSize); err != nil {
+		if ctx.Err() != nil {
+			return pr.bytesRead, "", false, false, nil, ctx.Err()
+		}
+		if errors.Is(err, sse.ErrDecryptFailed) || errors.Is(err, sse.ErrCiphertextSizeMismatch) {
+			return pr.bytesRead, "", false, false, err, nil
+		}
+		return pr.bytesRead, "", false, false, nil, err
+	}
+	return pr.bytesRead, hex.EncodeToString(h.Sum(nil)), false, false, nil, nil
 }
 
 func (b *Backend) hashBlobUnderRoot(
