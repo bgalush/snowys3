@@ -3,7 +3,9 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -77,5 +79,40 @@ func TestSIGHUPReopen(t *testing.T) {
 	}
 	if !strings.Contains(string(newData), `{"seq":2}`) {
 		t.Fatalf("expected seq 2 in reopened file, got %q", string(newData))
+	}
+}
+
+func TestSIGHUPReopenLogsError(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	var called atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stop := startSIGHUPReopen(ctx, func() error {
+		called.Add(1)
+		return errors.New("permission denied")
+	}, logger)
+	defer stop()
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatalf("send SIGHUP: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for called.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for SIGHUP reopen handler")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Give the goroutine a brief moment to finish writing the error log line, then stop cleanly.
+	stop()
+
+	got := logBuf.String()
+	if !strings.Contains(got, "failed to reopen audit sinks on SIGHUP") || !strings.Contains(got, "permission denied") {
+		t.Fatalf("expected SIGHUP reopen error log, got: %s", got)
 	}
 }

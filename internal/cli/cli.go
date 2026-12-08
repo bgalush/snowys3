@@ -230,7 +230,7 @@ func newRestoreCmd() *cobra.Command {
 			}
 
 			var auditDisp *audit.Dispatcher
-			if cfg.AuditLevel != string(audit.LevelOff) && (cfg.AuditLogPath != "" || cfg.AuditStdout) {
+			if cfg.AuditLevel != string(audit.LevelOff) {
 				var sinks []audit.Sink
 				if cfg.AuditLogPath != "" {
 					fileSink, sinkErr := audit.NewRotatingFileSink(audit.DefaultFileSinkOptions(cfg.AuditLogPath))
@@ -238,8 +238,10 @@ func newRestoreCmd() *cobra.Command {
 						return fmt.Errorf("init audit file sink: %w", sinkErr)
 					}
 					sinks = append(sinks, fileSink)
-				}
-				if cfg.AuditStdout {
+					if cfg.AuditStdout {
+						sinks = append(sinks, audit.NewStdoutSink(cmd.OutOrStdout()))
+					}
+				} else {
 					sinks = append(sinks, audit.NewStdoutSink(cmd.OutOrStdout()))
 				}
 				auditDisp, err = audit.NewDispatcher(audit.Config{

@@ -35,7 +35,9 @@ func startSIGHUPReopen(ctx context.Context, reopen func() error, logger *slog.Lo
 				if logger != nil {
 					logger.Debug("received SIGHUP; reopening audit sinks")
 				}
-				_ = reopen()
+				if err := reopen(); err != nil && logger != nil {
+					logger.Error("failed to reopen audit sinks on SIGHUP", "error", err)
+				}
 			}
 		}
 	}()

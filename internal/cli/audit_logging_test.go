@@ -387,6 +387,62 @@ func TestRestoreStructuredLoggingAndAudit(t *testing.T) {
 	}
 }
 
+func TestRestoreDefaultAuditStdout(t *testing.T) {
+	t.Setenv("SNOWY_SERVER_LOG_LEVEL", "")
+	t.Setenv("SNOWY_SERVER_LOG_FORMAT", "")
+	t.Setenv("SNOWY_SERVER_AUDIT_LEVEL", "")
+	t.Setenv("SNOWY_SERVER_AUDIT_LOG_PATH", "")
+	t.Setenv("SNOWY_SERVER_AUDIT_STDOUT", "")
+
+	tmp := t.TempDir()
+	snapPath := filepath.Join(tmp, "snap.sqlite")
+	createMinimalRestoreSnapshot(t, snapPath)
+
+	dataDir := filepath.Join(tmp, "data")
+	var out, errOut bytes.Buffer
+	code := cli.Execute([]string{
+		"restore", snapPath,
+		"--data-dir", dataDir,
+		"-y",
+	}, strings.NewReader(""), &out, &errOut)
+	if code != 0 {
+		t.Fatalf("snowy restore failed (%d): %s", code, errOut.String())
+	}
+
+	var logRunID string
+	for line := range strings.SplitSeq(strings.TrimSpace(errOut.String()), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("stderr line is not valid JSON slog: %q (%v)", line, err)
+		}
+		if rec["msg"] == "offline restore completed" {
+			logRunID, _ = rec["run_id"].(string)
+		}
+	}
+	if logRunID == "" {
+		t.Fatalf("expected offline restore completed JSON log with run_id on stderr, got:\n%s", errOut.String())
+	}
+
+	var foundAudit bool
+	for line := range strings.SplitSeq(strings.TrimSpace(out.String()), "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "{") {
+			continue
+		}
+		var ev audit.Event
+		if err := json.Unmarshal([]byte(line), &ev); err == nil && ev.Stream == audit.StreamAudit {
+			if ev.Category == audit.CategorySystemMutation && ev.Action == "Restore.Run" && ev.RunID == logRunID {
+				foundAudit = true
+			}
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected default stdout Restore.Run audit event with run_id=%q, got stdout:\n%s", logRunID, out.String())
+	}
+}
+
 func createMinimalRestoreSnapshot(t *testing.T, path string) {
 	t.Helper()
 	conn, err := sql.Open("sqlite", path)

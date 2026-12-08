@@ -138,7 +138,7 @@ Additional command-specific flags:
 - **`snowy restore <snapshot-file>`:**
   - `-y`, `--yes` — Confirm restore without interactive prompt.
   - `--log-level` (`SNOWY_SERVER_LOG_LEVEL`, default `info`), `--log-format` (`SNOWY_SERVER_LOG_FORMAT`, default `json`) — Configure `run_id`-correlated `slog` diagnostics emitted to `stderr`.
-  - `--audit-level` (`SNOWY_SERVER_AUDIT_LEVEL`, default `mutations`), `--audit-log-path` (`SNOWY_SERVER_AUDIT_LOG_PATH`), `--audit-stdout` (`SNOWY_SERVER_AUDIT_STDOUT`, default `false`) — Record the `run_id`-correlated `system_mutation` (`Restore.Run`) JSONL audit event to a file and/or `stdout`.
+  - `--audit-level` (`SNOWY_SERVER_AUDIT_LEVEL`, default `mutations`), `--audit-log-path` (`SNOWY_SERVER_AUDIT_LOG_PATH`), `--audit-stdout` (`SNOWY_SERVER_AUDIT_STDOUT`, default `false`) — Record the `run_id`-correlated `system_mutation` (`Restore.Run`) JSONL audit event (writes to `stdout` when `--audit-log-path` is unset, or to `--audit-log-path` when set unless `--audit-stdout=true` is also passed).
 - **`snowy rotate-key`:**
   - `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `SNOWY_SERVER_SECRET_KEY_FILE`) — New persistent master key to wrap envelopes onto (required; redacted from logs/errors).
   - `--previous-secret-keys` (`SNOWY_SERVER_PREVIOUS_SECRET_KEYS` / `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE`) — Comma-separated previous master key(s) used to unwrap existing envelopes (required; redacted from logs/errors).
