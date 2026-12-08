@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"mime"
 	"net/url"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"go.laravel.com/db"
 	"go.laravel.com/db/sqlite"
 
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/filetree"
@@ -44,10 +46,17 @@ type Options struct {
 	// LockHeld reports whether the caller already holds <DBDir>/snowy.lock.
 	// When false (the default), Run acquires and releases the advisory lock itself.
 	LockHeld bool
+	// RunID optionally overrides the generated run correlation ID.
+	RunID string
+	// Logger receives structured run_id-correlated diagnostic logs when non-nil.
+	Logger *slog.Logger
+	// Audit optionally receives a system_mutation audit event correlated by RunID.
+	Audit *audit.Dispatcher
 }
 
 // Summary reports the actions taken during an offline restore and reconciliation run.
 type Summary struct {
+	RunID                  string `json:"run_id,omitempty"`
 	BackupPath             string `json:"backup_path"`
 	PrunedBlobs            int64  `json:"pruned_blobs"`
 	PrunedObjects          int64  `json:"pruned_objects"`
@@ -106,28 +115,88 @@ type partRecord struct {
 
 // Run validates opts.SnapshotFile, backs up any existing snowy.sqlite, atomically installs
 // the snapshot, and reconciles memory, cas, and filetree buckets plus quota counters.
-func Run(ctx context.Context, opts Options) (Summary, error) {
+func Run(ctx context.Context, opts Options) (summary Summary, runErr error) {
+	start := time.Now()
+	runID := strings.TrimSpace(opts.RunID)
+	if runID == "" {
+		runID = newRestoreRunID()
+	}
+	summary.RunID = runID
+
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	logger.InfoContext(ctx, "offline restore started",
+		"run_id", runID,
+		"snapshot_file", opts.SnapshotFile,
+		"db_dir", opts.Dirs.DBDir,
+	)
+
+	defer func() {
+		durationMS := time.Since(start).Milliseconds()
+		if runErr != nil {
+			logger.ErrorContext(ctx, "offline restore failed",
+				"run_id", runID,
+				"error", runErr,
+				"duration_ms", durationMS,
+			)
+			if opts.Audit != nil && opts.Audit.ShouldAudit(audit.CategorySystemMutation) {
+				_ = opts.Audit.EmitOutcome(ctx, audit.Event{
+					RunID:      runID,
+					Category:   audit.CategorySystemMutation,
+					Action:     "Restore.Run",
+					Actor:      audit.Actor{AuthType: audit.AuthTypeSystem},
+					ErrorCode:  "RestoreFailed",
+					DurationMS: durationMS,
+				})
+			}
+			return
+		}
+		logger.InfoContext(ctx, "offline restore completed",
+			"run_id", runID,
+			"backup_path", summary.BackupPath,
+			"reconciled_buckets", summary.ReconciledBuckets,
+			"reset_memory_buckets", summary.ResetMemoryBuckets,
+			"pruned_blobs", summary.PrunedBlobs,
+			"pruned_objects", summary.PrunedObjects,
+			"pruned_uploads", summary.PrunedUploads,
+			"indexed_filetree_objects", summary.IndexedFiletreeObjects,
+			"updated_filetree_objects", summary.UpdatedFiletreeObjects,
+			"duration_ms", durationMS,
+		)
+		if opts.Audit != nil && opts.Audit.ShouldAudit(audit.CategorySystemMutation) {
+			_ = opts.Audit.EmitOutcome(ctx, audit.Event{
+				RunID:      runID,
+				Category:   audit.CategorySystemMutation,
+				Action:     "Restore.Run",
+				Actor:      audit.Actor{AuthType: audit.AuthTypeSystem},
+				DurationMS: durationMS,
+			})
+		}
+	}()
+
 	if err := ctx.Err(); err != nil {
-		return Summary{}, err
+		return summary, err
 	}
 	if err := validateOptions(opts); err != nil {
-		return Summary{}, err
+		return summary, err
 	}
 
 	if err := opts.Dirs.EnsureDBDir(); err != nil {
-		return Summary{}, fmt.Errorf("ensure db dir: %w", err)
+		return summary, fmt.Errorf("ensure db dir: %w", err)
 	}
 	if !opts.LockHeld {
 		lock, err := layout.AcquireLock(opts.Dirs.LockPath())
 		if err != nil {
-			return Summary{}, err
+			return summary, err
 		}
 		defer func() { _ = lock.Release() }()
 	}
 
 	dbRoot, err := os.OpenRoot(opts.Dirs.DBDir)
 	if err != nil {
-		return Summary{}, fmt.Errorf("open db root: %w", err)
+		return summary, fmt.Errorf("open db root: %w", err)
 	}
 	defer func() { _ = dbRoot.Close() }()
 
@@ -135,7 +204,7 @@ func Run(ctx context.Context, opts Options) (Summary, error) {
 	dbName := filepath.Base(dbPath)
 	tmpName, err := stageSnapshotIntoRoot(opts.SnapshotFile, dbRoot, opts.Dirs.DBDir, dbName)
 	if err != nil {
-		return Summary{}, fmt.Errorf("stage snapshot: %w", err)
+		return summary, fmt.Errorf("stage snapshot: %w", err)
 	}
 	cleanupTmp := true
 	defer func() {
@@ -146,18 +215,17 @@ func Run(ctx context.Context, opts Options) (Summary, error) {
 
 	tmpPath := filepath.Join(opts.Dirs.DBDir, tmpName)
 	if err := validateStagedSnapshot(ctx, tmpPath); err != nil {
-		return Summary{}, err
+		return summary, err
 	}
 
-	var summary Summary
 	bakPath, err := backupExistingDB(ctx, dbRoot, opts.Dirs.DBDir, dbName)
 	if err != nil {
-		return Summary{}, err
+		return summary, err
 	}
 	summary.BackupPath = bakPath
 
 	if err := installSnapshot(dbRoot, tmpName, dbName, opts.Dirs.DBDir); err != nil {
-		return Summary{}, err
+		return summary, err
 	}
 	cleanupTmp = false
 
@@ -165,6 +233,14 @@ func Run(ctx context.Context, opts Options) (Summary, error) {
 		return summary, err
 	}
 	return summary, nil
+}
+
+func newRestoreRunID() string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("restore-%d", time.Now().UTC().UnixNano())
+	}
+	return "restore-" + hex.EncodeToString(raw[:])
 }
 
 func validateOptions(opts Options) error {

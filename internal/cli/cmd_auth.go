@@ -46,6 +46,17 @@ type apiScrubberSummary struct {
 	LastVerifiedAt *string `json:"last_verified_at" yaml:"last_verified_at"`
 }
 
+type apiAuditSummary struct {
+	Enabled         bool     `json:"enabled" yaml:"enabled"`
+	Level           string   `json:"level" yaml:"level"`
+	Mode            string   `json:"mode" yaml:"mode"`
+	RedactPII       string   `json:"redact_pii" yaml:"redact_pii"`
+	Sinks           []string `json:"sinks" yaml:"sinks"`
+	Healthy         bool     `json:"healthy" yaml:"healthy"`
+	DroppedTotal    uint64   `json:"dropped_total" yaml:"dropped_total"`
+	SinkErrorsTotal uint64   `json:"sink_errors_total" yaml:"sink_errors_total"`
+}
+
 type apiStatusResponse struct {
 	Status           string             `json:"status" yaml:"status"`
 	Version          string             `json:"version" yaml:"version"`
@@ -54,6 +65,7 @@ type apiStatusResponse struct {
 	CorruptedObjects int64              `json:"corrupted_objects" yaml:"corrupted_objects"`
 	CorruptedBlobs   int64              `json:"corrupted_blobs" yaml:"corrupted_blobs"`
 	Scrubber         apiScrubberSummary `json:"scrubber" yaml:"scrubber"`
+	Audit            apiAuditSummary    `json:"audit" yaml:"audit"`
 }
 
 // newClientCommands returns the full Control-Plane and profile management command tree
@@ -328,6 +340,22 @@ func newStatusCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, status)
 			}
+			auditLevel := status.Audit.Level
+			if auditLevel == "" {
+				auditLevel = "-"
+			}
+			auditMode := status.Audit.Mode
+			if auditMode == "" {
+				auditMode = "-"
+			}
+			auditRedactPII := status.Audit.RedactPII
+			if auditRedactPII == "" {
+				auditRedactPII = "-"
+			}
+			auditSinks := "-"
+			if len(status.Audit.Sinks) > 0 {
+				auditSinks = strings.Join(status.Audit.Sinks, ",")
+			}
 			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
 				{"STATUS", status.Status},
 				{"VERSION", status.Version},
@@ -337,6 +365,13 @@ func newStatusCmd() *cobra.Command {
 				{"SCRUBBER_STATE", status.Scrubber.State},
 				{"SCRUBBER_LAST_RUN", FormatOptionalTimestamp(status.Scrubber.LastRunAt)},
 				{"SCRUBBER_LAST_VERIFIED", FormatOptionalTimestamp(status.Scrubber.LastVerifiedAt)},
+				{"AUDIT_LEVEL", auditLevel},
+				{"AUDIT_MODE", auditMode},
+				{"AUDIT_REDACT_PII", auditRedactPII},
+				{"AUDIT_SINKS", auditSinks},
+				{"AUDIT_HEALTHY", strconv.FormatBool(status.Audit.Healthy)},
+				{"AUDIT_DROPPED", strconv.FormatUint(status.Audit.DroppedTotal, 10)},
+				{"AUDIT_SINK_ERRORS", strconv.FormatUint(status.Audit.SinkErrorsTotal, 10)},
 			})
 		},
 	}
