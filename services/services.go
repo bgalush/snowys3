@@ -146,6 +146,11 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 		backupMgr := initBackups(opts, dirs, qm)
 		watcher := initWatcher(opts, dirs, gate, store)
 
+		rotateMu := opts.RotateMu
+		if rotateMu == nil {
+			rotateMu = &sync.Mutex{}
+		}
+
 		return Services{
 			DataDir:                   dirs.DataDir,
 			Dirs:                      dirs,
@@ -153,7 +158,7 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			HasPersistentSecretKey:    opts.HasPersistentSecretKey,
 			S3SecretCodec:             codec,
 			SSEKeyRing:                keyRing,
-			RotateMu:                  &sync.Mutex{},
+			RotateMu:                  rotateMu,
 			Dev:                       opts.Dev,
 			WriterGate:                gate,
 			Quota:                     qm,

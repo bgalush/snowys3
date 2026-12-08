@@ -969,7 +969,10 @@ func TestOfflineRotateKeyPropagatesTightenPermissionsError(t *testing.T) {
 		t.Fatalf("rotate-key duplicate key = (%d, %q), want non-zero error", code, errOut)
 	}
 
-	// 4. --dry-run counts rotatable credentials without mutating SQLite.
+	// 4. --dry-run counts rotatable credentials without mutating SQLite bytes OR file permissions.
+	if err := os.Chmod(srcDBPath, 0o644); err != nil {
+		t.Fatalf("chmod srcDBPath 0644: %v", err)
+	}
 	dryOut, errOut, code := execRootCmd(nil,
 		"rotate-key",
 		"--data-dir", srcDataDir,
@@ -992,4 +995,12 @@ func TestOfflineRotateKeyPropagatesTightenPermissionsError(t *testing.T) {
 	if !bytes.Equal(beforeBytes, afterDryBytes) {
 		t.Fatalf("rotate-key --dry-run modified SQLite database!")
 	}
+	dryInfo, err := os.Lstat(srcDBPath)
+	if err != nil {
+		t.Fatalf("lstat srcDBPath after dry-run: %v", err)
+	}
+	if dryInfo.Mode().Perm() != 0o644 {
+		t.Fatalf("rotate-key --dry-run mutated SQLite file mode from 0644 to %#o", dryInfo.Mode().Perm())
+	}
+	_ = os.Chmod(srcDBPath, 0o600)
 }

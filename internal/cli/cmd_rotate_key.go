@@ -204,9 +204,10 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 	}
 	defer func() { _ = lock.Release() }()
 
-	// Pre-flight check SQLite DB and any existing -wal/-shm sidecars BEFORE opening the DB.
-	// Failing here guarantees zero committed mutations on symlink or permission errors.
-	if err := tightenOfflineSQLiteSidecars(dbPath); err != nil {
+	// Read-only pre-flight check of SQLite DB and any existing -wal/-shm sidecars BEFORE opening the DB.
+	// Validates symlinks and regular-file types without mutating file modes, so pre-flight failures
+	// and --dry-run remain strictly side-effect-free.
+	if err := preflightOfflineSQLiteSidecars(dbPath); err != nil {
 		return encryptionRotateResult{}, err
 	}
 
@@ -230,7 +231,9 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 	defer func() {
 		if !closed {
 			_ = database.Close()
-			_ = tightenOfflineSQLiteSidecars(dbPath)
+			if !cfg.DryRun {
+				_ = tightenOfflineSQLiteSidecars(dbPath)
+			}
 		}
 	}()
 
@@ -251,7 +254,10 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 
 	closed = true
 	closeErr := database.Close()
-	tightenErr := tightenOfflineSQLiteSidecars(dbPath)
+	var tightenErr error
+	if !cfg.DryRun {
+		tightenErr = tightenOfflineSQLiteSidecars(dbPath)
+	}
 
 	if rotateErr != nil {
 		if closeErr != nil {
@@ -287,6 +293,32 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 	}
 
 	return out, nil
+}
+
+func preflightOfflineSQLiteSidecars(dbPath string) error {
+	var errs []error
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		cleanPath := filepath.Clean(p)
+		info, err := os.Lstat(cleanPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("stat %s: %w", cleanPath, err))
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			errs = append(errs, fmt.Errorf("refusing to modify symlink %s", cleanPath))
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			errs = append(errs, fmt.Errorf("SQLite path %s is not a regular file", cleanPath))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("tighten SQLite file permissions: %w", errors.Join(errs...))
+	}
+	return nil
 }
 
 func tightenOfflineSQLiteSidecars(dbPath string) error {

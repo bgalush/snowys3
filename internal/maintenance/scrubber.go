@@ -286,8 +286,10 @@ func (s *Scrubber) processCASBlob(
 	case cas.ScrubOutcomeSkipped:
 		report.BlobsSkipped++
 	case cas.ScrubOutcomeUnverifiable:
+		report.BlobsChecked++
 		report.BlobsUnverifiable++
-		s.logger.Warn("scrubber could not verify SSE-S3 blob DEK",
+		s.logger.WarnContext(ctx, "scrubber could not verify SSE-S3 blob DEK",
+			"run_id", report.RunID,
 			"blob_id", res.BlobID,
 			"sha256", res.SHA256,
 			"reason", res.Reason,
