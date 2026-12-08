@@ -21,6 +21,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	"github.com/spf13/cobra"
+
+	"github.com/bgalush/snowys3/internal/sse"
 )
 
 const (
@@ -42,30 +44,45 @@ func (c *httpClientCloser) Close() {
 }
 
 type s3TransferOptions struct {
-	recursive          bool
-	move               bool
-	versionID          string
-	tags               []string
-	hasTags            bool
-	checksumAlg        string
-	hasChecksumAlg     bool
-	lockMode           string
-	hasLockMode        bool
-	lockRetainUntil    string
-	hasLockRetainUntil bool
-	lockLegalHold      string
-	hasLockLegalHold   bool
+	recursive                bool
+	move                     bool
+	versionID                string
+	tags                     []string
+	hasTags                  bool
+	checksumAlg              string
+	hasChecksumAlg           bool
+	lockMode                 string
+	hasLockMode              bool
+	lockRetainUntil          string
+	hasLockRetainUntil       bool
+	lockLegalHold            string
+	hasLockLegalHold         bool
+	sseAlg                   string
+	hasSSE                   bool
+	sseCKey                  string
+	hasSSECKey               bool
+	sseCKeyFile              string
+	hasSSECKeyFile           bool
+	sseCCopySourceKey        string
+	hasSSECCopySourceKey     bool
+	sseCCopySourceKeyFile    string
+	hasSSECCopySourceKeyFile bool
 }
 
 func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 	var (
-		recursive       bool
-		versionID       string
-		tags            []string
-		checksumAlg     string
-		lockMode        string
-		lockRetainUntil string
-		lockLegalHold   string
+		recursive             bool
+		versionID             string
+		tags                  []string
+		checksumAlg           string
+		lockMode              string
+		lockRetainUntil       string
+		lockLegalHold         string
+		sseAlg                string
+		sseCKey               string
+		sseCKeyFile           string
+		sseCCopySourceKey     string
+		sseCCopySourceKeyFile string
 	)
 
 	cmd := &cobra.Command{
@@ -75,18 +92,28 @@ func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 		ValidArgsFunction: rt.completeS3OrLocal(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runS3Transfer(cmd, rt, args[0], args[1], s3TransferOptions{
-				recursive:          recursive,
-				versionID:          strings.TrimSpace(versionID),
-				tags:               tags,
-				hasTags:            cmd.Flags().Changed("tags"),
-				checksumAlg:        checksumAlg,
-				hasChecksumAlg:     cmd.Flags().Changed("checksum-algorithm"),
-				lockMode:           lockMode,
-				hasLockMode:        cmd.Flags().Changed("lock-mode"),
-				lockRetainUntil:    lockRetainUntil,
-				hasLockRetainUntil: cmd.Flags().Changed("lock-retain-until"),
-				lockLegalHold:      lockLegalHold,
-				hasLockLegalHold:   cmd.Flags().Changed("lock-legal-hold"),
+				recursive:                recursive,
+				versionID:                strings.TrimSpace(versionID),
+				tags:                     tags,
+				hasTags:                  cmd.Flags().Changed("tags"),
+				checksumAlg:              checksumAlg,
+				hasChecksumAlg:           cmd.Flags().Changed("checksum-algorithm"),
+				lockMode:                 lockMode,
+				hasLockMode:              cmd.Flags().Changed("lock-mode"),
+				lockRetainUntil:          lockRetainUntil,
+				hasLockRetainUntil:       cmd.Flags().Changed("lock-retain-until"),
+				lockLegalHold:            lockLegalHold,
+				hasLockLegalHold:         cmd.Flags().Changed("lock-legal-hold"),
+				sseAlg:                   sseAlg,
+				hasSSE:                   cmd.Flags().Changed("sse"),
+				sseCKey:                  sseCKey,
+				hasSSECKey:               cmd.Flags().Changed("sse-c-key"),
+				sseCKeyFile:              sseCKeyFile,
+				hasSSECKeyFile:           cmd.Flags().Changed("sse-c-key-file"),
+				sseCCopySourceKey:        sseCCopySourceKey,
+				hasSSECCopySourceKey:     cmd.Flags().Changed("sse-c-copy-source-key"),
+				sseCCopySourceKeyFile:    sseCCopySourceKeyFile,
+				hasSSECCopySourceKeyFile: cmd.Flags().Changed("sse-c-copy-source-key-file"),
 			})
 		},
 	}
@@ -97,11 +124,17 @@ func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().StringVar(&lockMode, "lock-mode", "", "Object Lock retention mode on upload or copy: GOVERNANCE or COMPLIANCE")
 	cmd.Flags().StringVar(&lockRetainUntil, "lock-retain-until", "", "Object Lock retention expiration timestamp in RFC3339 format (UTC)")
 	cmd.Flags().StringVar(&lockLegalHold, "lock-legal-hold", "", "Object Lock legal hold status on upload or copy: ON or OFF")
+	cmd.Flags().StringVar(&sseAlg, "sse", "", "Server-side encryption algorithm on upload or copy (AES256)")
+	cmd.Flags().StringVar(&sseCKey, "sse-c-key", "", "Base64-encoded 32-byte AES-256 customer key for SSE-C")
+	cmd.Flags().StringVar(&sseCKeyFile, "sse-c-key-file", "", "Path to file containing 32 raw bytes or base64-encoded 32-byte AES-256 customer key for SSE-C")
+	cmd.Flags().StringVar(&sseCCopySourceKey, "sse-c-copy-source-key", "", "Base64-encoded 32-byte AES-256 customer key for decrypting an SSE-C copy source")
+	cmd.Flags().StringVar(&sseCCopySourceKeyFile, "sse-c-copy-source-key-file", "", "Path to file containing 32 raw bytes or base64-encoded 32-byte AES-256 customer key for decrypting an SSE-C copy source")
 	_ = cmd.RegisterFlagCompletionFunc("checksum-algorithm", func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
 		return []string{"CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"}, cobra.ShellCompDirectiveNoFileComp
 	})
 	_ = cmd.RegisterFlagCompletionFunc("lock-mode", completeObjectLockModes)
 	_ = cmd.RegisterFlagCompletionFunc("lock-legal-hold", completeLegalHoldStatuses)
+	_ = cmd.RegisterFlagCompletionFunc("sse", completeS3SSEAlgorithms)
 	return cmd
 }
 
@@ -139,6 +172,9 @@ type s3TransferContext struct {
 	lockMode           types.ObjectLockMode
 	lockRetainUntil    *time.Time
 	lockLegalHold      types.ObjectLockLegalHoldStatus
+	sseAlgorithm       types.ServerSideEncryption
+	sseCustomerKey     *cliSSECustomerKey
+	sseCopySourceKey   *cliSSECustomerKey
 	requirePutChecksum bool
 	renameUnsupported  bool
 }
@@ -199,11 +235,27 @@ func (tc *s3TransferContext) applyPutObjectOptions(input *s3.PutObjectInput) {
 	if tc.lockLegalHold != "" {
 		input.ObjectLockLegalHoldStatus = tc.lockLegalHold
 	}
+	if tc.sseAlgorithm != "" {
+		input.ServerSideEncryption = tc.sseAlgorithm
+	}
+	if tc.sseCustomerKey != nil {
+		input.SSECustomerAlgorithm = aws.String(sse.AlgorithmAES256)
+		input.SSECustomerKey = aws.String(tc.sseCustomerKey.Base64())
+		input.SSECustomerKeyMD5 = aws.String(tc.sseCustomerKey.keyMD5)
+	}
 	switch {
 	case tc.checksumAlgorithm != "":
 		input.ChecksumAlgorithm = tc.checksumAlgorithm
 	case tc.hasObjectLock() || tc.requirePutChecksum:
 		input.ChecksumAlgorithm = types.ChecksumAlgorithmCrc32
+	}
+}
+
+func (tc *s3TransferContext) applyGetObjectOptions(input *s3.GetObjectInput) {
+	if tc.sseCustomerKey != nil {
+		input.SSECustomerAlgorithm = aws.String(sse.AlgorithmAES256)
+		input.SSECustomerKey = aws.String(tc.sseCustomerKey.Base64())
+		input.SSECustomerKeyMD5 = aws.String(tc.sseCustomerKey.keyMD5)
 	}
 }
 
@@ -286,6 +338,12 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 		return err
 	}
 
+	sseOpts, err := validateS3TransferSSEOptions(opts, srcIsS3, dstIsS3)
+	if err != nil {
+		return err
+	}
+	defer sseOpts.Clear()
+
 	cfg, client, hc, err := rt.connectWithHTTP(cmd)
 	if err != nil {
 		return err
@@ -307,6 +365,9 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 		lockMode:          lockOpts.mode,
 		lockRetainUntil:   lockOpts.retainUntil,
 		lockLegalHold:     lockOpts.legalHold,
+		sseAlgorithm:      sseOpts.algorithm,
+		sseCustomerKey:    sseOpts.customerKey,
+		sseCopySourceKey:  sseOpts.copySourceKey,
 	}
 
 	switch {
@@ -524,6 +585,14 @@ func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk
 	if tc.lockLegalHold != "" {
 		createInput.ObjectLockLegalHoldStatus = tc.lockLegalHold
 	}
+	if tc.sseAlgorithm != "" {
+		createInput.ServerSideEncryption = tc.sseAlgorithm
+	}
+	if tc.sseCustomerKey != nil {
+		createInput.SSECustomerAlgorithm = aws.String(sse.AlgorithmAES256)
+		createInput.SSECustomerKey = aws.String(tc.sseCustomerKey.Base64())
+		createInput.SSECustomerKeyMD5 = aws.String(tc.sseCustomerKey.keyMD5)
+	}
 	if tc.checksumAlgorithm != "" {
 		createInput.ChecksumAlgorithm = tc.checksumAlgorithm
 		if tc.checksumAlgorithm == types.ChecksumAlgorithmCrc64nvme {
@@ -558,6 +627,11 @@ func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk
 		}
 		if tc.checksumAlgorithm != "" {
 			partInput.ChecksumAlgorithm = tc.checksumAlgorithm
+		}
+		if tc.sseCustomerKey != nil {
+			partInput.SSECustomerAlgorithm = aws.String(sse.AlgorithmAES256)
+			partInput.SSECustomerKey = aws.String(tc.sseCustomerKey.Base64())
+			partInput.SSECustomerKeyMD5 = aws.String(tc.sseCustomerKey.keyMD5)
 		}
 		resp, err := tc.client.UploadPart(tc.ctx, partInput)
 		if err != nil {
@@ -726,10 +800,12 @@ func (tc *s3TransferContext) downloadToRootFile(root *os.Root, src S3URI, relPat
 		return fmt.Errorf("stat destination %s: %w", displayPath, err)
 	}
 
-	resp, err := tc.client.GetObject(tc.ctx, &s3.GetObjectInput{
+	getInput := &s3.GetObjectInput{
 		Bucket: aws.String(src.Bucket),
 		Key:    aws.String(src.Key),
-	})
+	}
+	tc.applyGetObjectOptions(getInput)
+	resp, err := tc.client.GetObject(tc.ctx, getInput)
 	if err != nil {
 		return formatS3ErrorValue(err)
 	}
@@ -791,6 +867,7 @@ func (tc *s3TransferContext) downloadToWriter(src S3URI, w io.Writer) error {
 	if tc.versionID != "" {
 		input.VersionId = aws.String(tc.versionID)
 	}
+	tc.applyGetObjectOptions(input)
 	resp, err := tc.client.GetObject(tc.ctx, input)
 	if err != nil {
 		return formatS3ErrorValue(err)
@@ -816,6 +893,7 @@ func (tc *s3TransferContext) downloadToLocalFile(src S3URI, dstPath string) erro
 	if tc.versionID != "" {
 		input.VersionId = aws.String(tc.versionID)
 	}
+	tc.applyGetObjectOptions(input)
 	resp, err := tc.client.GetObject(tc.ctx, input)
 	if err != nil {
 		return formatS3ErrorValue(err)
@@ -963,6 +1041,19 @@ func (tc *s3TransferContext) copyS3Object(src, dst S3URI) error {
 	}
 	if tc.lockLegalHold != "" {
 		input.ObjectLockLegalHoldStatus = tc.lockLegalHold
+	}
+	if tc.sseAlgorithm != "" {
+		input.ServerSideEncryption = tc.sseAlgorithm
+	}
+	if tc.sseCustomerKey != nil {
+		input.SSECustomerAlgorithm = aws.String(sse.AlgorithmAES256)
+		input.SSECustomerKey = aws.String(tc.sseCustomerKey.Base64())
+		input.SSECustomerKeyMD5 = aws.String(tc.sseCustomerKey.keyMD5)
+	}
+	if tc.sseCopySourceKey != nil {
+		input.CopySourceSSECustomerAlgorithm = aws.String(sse.AlgorithmAES256)
+		input.CopySourceSSECustomerKey = aws.String(tc.sseCopySourceKey.Base64())
+		input.CopySourceSSECustomerKeyMD5 = aws.String(tc.sseCopySourceKey.keyMD5)
 	}
 	if _, err := tc.client.CopyObject(tc.ctx, input); err != nil {
 		return formatS3ErrorValue(err)

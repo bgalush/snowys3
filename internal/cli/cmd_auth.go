@@ -65,6 +65,7 @@ func newClientCommands() []*cobra.Command {
 		newLogoutCmd(),
 		newWhoamiCmd(),
 		newStatusCmd(),
+		newEncryptionCmd(),
 		newUserCmd(),
 		newBucketCmd(),
 		newKeyCmd(),

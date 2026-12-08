@@ -55,6 +55,7 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 		newVersionCmd(),
 		newServeCmd(),
 		newRestoreCmd(),
+		newRotateKeyCmd(),
 		newCompletionCmd(),
 		newS3Cmd(),
 	)
