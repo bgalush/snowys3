@@ -74,6 +74,8 @@ type ServeConfig struct {
 	BackupRetention          int
 	LifecycleInterval        time.Duration
 	S3Domain                 string
+	WebsiteDomain            string
+	WebsiteCustomDomains     []string
 	PublicURL                string
 	AllowedHosts             []string
 	TrustedProxies           []string
@@ -126,6 +128,8 @@ type serveFlagValues struct {
 	backupRetention          int
 	lifecycleInterval        string
 	s3Domain                 string
+	websiteDomain            string
+	websiteCustomDomains     string
 	publicURL                string
 	allowedHosts             string
 	trustedProxies           string
@@ -174,6 +178,8 @@ func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
 	fs.IntVar(&f.backupRetention, "backup-retention", DefaultBackupRetention, "Number of online SQLite backups to retain (SNOWY_SERVER_BACKUP_RETENTION)")
 	fs.StringVar(&f.lifecycleInterval, "lifecycle-interval", DefaultLifecycleInterval, "Bucket lifecycle evaluation interval, 0 to disable (SNOWY_SERVER_LIFECYCLE_INTERVAL)")
 	fs.StringVar(&f.s3Domain, "s3-domain", "", "Base domain for virtual-hosted-style S3 requests (SNOWY_SERVER_S3_DOMAIN)")
+	fs.StringVar(&f.websiteDomain, "website-domain", "", "Base domain for <bucket>.<website-domain> Static Website Hosting (SNOWY_SERVER_WEBSITE_DOMAIN)")
+	fs.StringVar(&f.websiteCustomDomains, "website-custom-domains", "", "Comma-separated exact-FQDN hostnames authorized for Static Website Hosting (SNOWY_SERVER_WEBSITE_CUSTOM_DOMAINS)")
 	fs.StringVar(&f.publicURL, "public-url", "", "Explicit external base URL (SNOWY_SERVER_PUBLIC_URL)")
 	fs.StringVar(&f.allowedHosts, "allowed-hosts", "", "Comma-separated additional trusted Control-Plane hostnames (SNOWY_SERVER_ALLOWED_HOSTS)")
 	fs.StringVar(&f.trustedProxies, "trusted-proxies", strings.Join(bootstrap.DefaultTrustedProxies(), ","), "Comma-separated trusted proxy CIDRs/IPs (SNOWY_SERVER_TRUSTED_PROXIES)")
@@ -244,6 +250,8 @@ func ResolveServeConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (string,
 		backupRetention:          intVal("backup-retention"),
 		lifecycleInterval:        str("lifecycle-interval"),
 		s3Domain:                 str("s3-domain"),
+		websiteDomain:            str("website-domain"),
+		websiteCustomDomains:     str("website-custom-domains"),
 		publicURL:                str("public-url"),
 		allowedHosts:             str("allowed-hosts"),
 		trustedProxies:           str("trusted-proxies"),
@@ -554,6 +562,8 @@ func (r *serveFlagResolver) resolveNetworkAndTLSFlags(flags *serveFlagValues) {
 	}
 	cfg := r.cfg
 	cfg.S3Domain, _ = r.stringVal("s3-domain", "SNOWY_SERVER_S3_DOMAIN", flags.s3Domain, "", false)
+	cfg.WebsiteDomain, _ = r.stringVal("website-domain", "SNOWY_SERVER_WEBSITE_DOMAIN", flags.websiteDomain, "", false)
+	rawWebCustom, _ := r.stringVal("website-custom-domains", "SNOWY_SERVER_WEBSITE_CUSTOM_DOMAINS", flags.websiteCustomDomains, "", false)
 	cfg.PublicURL, _ = r.stringVal("public-url", "SNOWY_SERVER_PUBLIC_URL", flags.publicURL, "", false)
 	if r.err != nil {
 		return
@@ -562,6 +572,17 @@ func (r *serveFlagResolver) resolveNetworkAndTLSFlags(flags *serveFlagValues) {
 		r.err = err
 		return
 	}
+	var customDomains []string
+	if rawWebCustom != "" {
+		customDomains = parseCSV(rawWebCustom)
+	}
+	normWebDomain, normCustomDomains, err := server.ValidateWebsiteRoutingConfig(cfg.S3Domain, cfg.WebsiteDomain, customDomains)
+	if err != nil {
+		r.err = err
+		return
+	}
+	cfg.WebsiteDomain = normWebDomain
+	cfg.WebsiteCustomDomains = normCustomDomains
 
 	if rawAllowed, _ := r.stringVal("allowed-hosts", "SNOWY_SERVER_ALLOWED_HOSTS", flags.allowedHosts, "", false); r.err != nil {
 		return

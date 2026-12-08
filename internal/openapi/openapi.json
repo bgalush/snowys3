@@ -1724,6 +1724,171 @@
         }
       }
     },
+    "/snowy/api/v1/buckets/{bucket}/website": {
+      "get": {
+        "operationId": "getBucketWebsite",
+        "summary": "Get Static Website Hosting configuration for a bucket (owner, admin, or auditor)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Bucket name",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bucket Static Website Hosting configuration",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BucketWebsite" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (only admins, auditors, and bucket owner may view website configuration)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket or website configuration not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "putBucketWebsite",
+        "summary": "Create or replace Static Website Hosting configuration for a bucket (owner or admin only)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Bucket name",
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateBucketWebsiteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Bucket Static Website Hosting configuration saved",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BucketWebsite" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (only admins and bucket owner may manage website configuration)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteBucketWebsite",
+        "summary": "Delete Static Website Hosting configuration for a bucket (owner or admin only, idempotent)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Bucket name",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Bucket Static Website Hosting configuration deleted"
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (only admins and bucket owner may manage website configuration)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/snowy/api/v1/buckets/{bucket}/lifecycle/run": {
       "post": {
         "operationId": "runBucketLifecycle",
@@ -2804,6 +2969,81 @@
           "skipped_locked_versions": { "type": "integer", "format": "int64" },
           "aborted_multiparts": { "type": "integer", "format": "int64" },
           "bytes_reclaimed": { "type": "integer", "format": "int64" }
+        }
+      },
+      "WebsiteIndexDocument": {
+        "type": "object",
+        "required": ["suffix"],
+        "properties": {
+          "suffix": { "type": "string", "minLength": 1 }
+        }
+      },
+      "WebsiteErrorDocument": {
+        "type": "object",
+        "required": ["key"],
+        "properties": {
+          "key": { "type": "string", "minLength": 1 }
+        }
+      },
+      "WebsiteRedirectAll": {
+        "type": "object",
+        "required": ["host_name"],
+        "properties": {
+          "host_name": { "type": "string", "minLength": 1 },
+          "protocol": { "type": "string", "enum": ["http", "https"] }
+        }
+      },
+      "WebsiteRoutingRuleCondition": {
+        "type": "object",
+        "properties": {
+          "key_prefix_equals": { "type": "string" },
+          "http_error_code_returned_equals": { "type": "string" }
+        }
+      },
+      "WebsiteRoutingRuleRedirect": {
+        "type": "object",
+        "properties": {
+          "protocol": { "type": "string", "enum": ["http", "https"] },
+          "host_name": { "type": "string" },
+          "replace_key_prefix_with": { "type": "string" },
+          "replace_key_with": { "type": "string" },
+          "http_redirect_code": { "type": "string", "enum": ["301", "302", "303", "307", "308"] }
+        }
+      },
+      "WebsiteRoutingRule": {
+        "type": "object",
+        "required": ["redirect"],
+        "properties": {
+          "condition": { "$ref": "#/components/schemas/WebsiteRoutingRuleCondition" },
+          "redirect": { "$ref": "#/components/schemas/WebsiteRoutingRuleRedirect" }
+        }
+      },
+      "UpdateBucketWebsiteRequest": {
+        "type": "object",
+        "properties": {
+          "index_document": { "$ref": "#/components/schemas/WebsiteIndexDocument" },
+          "error_document": { "$ref": "#/components/schemas/WebsiteErrorDocument" },
+          "redirect_all_requests_to": { "$ref": "#/components/schemas/WebsiteRedirectAll" },
+          "routing_rules": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "$ref": "#/components/schemas/WebsiteRoutingRule" }
+          }
+        }
+      },
+      "BucketWebsite": {
+        "type": "object",
+        "required": ["bucket"],
+        "properties": {
+          "bucket": { "type": "string" },
+          "index_document": { "$ref": "#/components/schemas/WebsiteIndexDocument" },
+          "error_document": { "$ref": "#/components/schemas/WebsiteErrorDocument" },
+          "redirect_all_requests_to": { "$ref": "#/components/schemas/WebsiteRedirectAll" },
+          "routing_rules": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "$ref": "#/components/schemas/WebsiteRoutingRule" }
+          }
         }
       }
     }

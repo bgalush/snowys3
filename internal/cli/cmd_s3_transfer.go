@@ -23,6 +23,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/bgalush/snowys3/internal/sse"
+	"github.com/bgalush/snowys3/internal/storage"
 )
 
 const (
@@ -67,6 +68,8 @@ type s3TransferOptions struct {
 	hasSSECCopySourceKey     bool
 	sseCCopySourceKeyFile    string
 	hasSSECCopySourceKeyFile bool
+	websiteRedirect          string
+	hasWebsiteRedirect       bool
 }
 
 func newS3CpCmd(rt *s3Runtime) *cobra.Command {
@@ -83,6 +86,7 @@ func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 		sseCKeyFile           string
 		sseCCopySourceKey     string
 		sseCCopySourceKeyFile string
+		websiteRedirect       string
 	)
 
 	cmd := &cobra.Command{
@@ -114,6 +118,8 @@ func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 				hasSSECCopySourceKey:     cmd.Flags().Changed("sse-c-copy-source-key"),
 				sseCCopySourceKeyFile:    sseCCopySourceKeyFile,
 				hasSSECCopySourceKeyFile: cmd.Flags().Changed("sse-c-copy-source-key-file"),
+				websiteRedirect:          websiteRedirect,
+				hasWebsiteRedirect:       cmd.Flags().Changed("website-redirect"),
 			})
 		},
 	}
@@ -129,6 +135,7 @@ func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().StringVar(&sseCKeyFile, "sse-c-key-file", "", "Path to file containing 32 raw bytes or base64-encoded 32-byte AES-256 customer key for SSE-C")
 	cmd.Flags().StringVar(&sseCCopySourceKey, "sse-c-copy-source-key", "", "Base64-encoded 32-byte AES-256 customer key for decrypting an SSE-C copy source (prefer --sse-c-copy-source-key-file)")
 	cmd.Flags().StringVar(&sseCCopySourceKeyFile, "sse-c-copy-source-key-file", "", "Path to file containing 32 raw bytes or base64-encoded 32-byte AES-256 customer key for decrypting an SSE-C copy source")
+	cmd.Flags().StringVar(&websiteRedirect, "website-redirect", "", "Set x-amz-website-redirect-location on upload or copy (must start with /, http://, or https://)")
 	_ = cmd.RegisterFlagCompletionFunc("checksum-algorithm", func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
 		return []string{"CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"}, cobra.ShellCompDirectiveNoFileComp
 	})
@@ -175,6 +182,7 @@ type s3TransferContext struct {
 	sseAlgorithm       types.ServerSideEncryption
 	sseCustomerKey     *cliSSECustomerKey
 	sseCopySourceKey   *cliSSECustomerKey
+	websiteRedirect    string
 	requirePutChecksum bool
 	renameUnsupported  bool
 }
@@ -242,6 +250,9 @@ func (tc *s3TransferContext) applyPutObjectOptions(input *s3.PutObjectInput) {
 		input.SSECustomerAlgorithm = aws.String(sse.AlgorithmAES256)
 		input.SSECustomerKey = aws.String(tc.sseCustomerKey.Base64())
 		input.SSECustomerKeyMD5 = aws.String(tc.sseCustomerKey.keyMD5)
+	}
+	if tc.websiteRedirect != "" {
+		input.WebsiteRedirectLocation = aws.String(tc.websiteRedirect)
 	}
 	switch {
 	case tc.checksumAlgorithm != "":
@@ -344,6 +355,18 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 	}
 	defer sseOpts.Clear()
 
+	if opts.hasWebsiteRedirect {
+		if !dstIsS3 {
+			return errors.New("--website-redirect requires an s3:// destination URI")
+		}
+		if opts.websiteRedirect == "" {
+			return errors.New("--website-redirect must not be empty")
+		}
+		if err := storage.ValidateWebsiteRedirectLocation(opts.websiteRedirect); err != nil {
+			return fmt.Errorf("invalid --website-redirect: %w", err)
+		}
+	}
+
 	cfg, client, hc, err := rt.connectWithHTTP(cmd)
 	if err != nil {
 		return err
@@ -368,6 +391,7 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 		sseAlgorithm:      sseOpts.algorithm,
 		sseCustomerKey:    sseOpts.customerKey,
 		sseCopySourceKey:  sseOpts.copySourceKey,
+		websiteRedirect:   opts.websiteRedirect,
 	}
 
 	switch {
@@ -592,6 +616,9 @@ func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk
 		createInput.SSECustomerAlgorithm = aws.String(sse.AlgorithmAES256)
 		createInput.SSECustomerKey = aws.String(tc.sseCustomerKey.Base64())
 		createInput.SSECustomerKeyMD5 = aws.String(tc.sseCustomerKey.keyMD5)
+	}
+	if tc.websiteRedirect != "" {
+		createInput.WebsiteRedirectLocation = aws.String(tc.websiteRedirect)
 	}
 	if tc.checksumAlgorithm != "" {
 		createInput.ChecksumAlgorithm = tc.checksumAlgorithm
@@ -1050,10 +1077,16 @@ func (tc *s3TransferContext) copyS3Object(src, dst S3URI) error {
 		input.SSECustomerKey = aws.String(tc.sseCustomerKey.Base64())
 		input.SSECustomerKeyMD5 = aws.String(tc.sseCustomerKey.keyMD5)
 	}
+	if tc.websiteRedirect != "" {
+		input.WebsiteRedirectLocation = aws.String(tc.websiteRedirect)
+	}
 	if tc.sseCopySourceKey != nil {
 		input.CopySourceSSECustomerAlgorithm = aws.String(sse.AlgorithmAES256)
 		input.CopySourceSSECustomerKey = aws.String(tc.sseCopySourceKey.Base64())
 		input.CopySourceSSECustomerKeyMD5 = aws.String(tc.sseCopySourceKey.keyMD5)
+	}
+	if tc.websiteRedirect != "" {
+		input.WebsiteRedirectLocation = aws.String(tc.websiteRedirect)
 	}
 	if _, err := tc.client.CopyObject(tc.ctx, input); err != nil {
 		return formatS3ErrorValue(err)

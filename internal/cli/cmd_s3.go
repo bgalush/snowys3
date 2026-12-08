@@ -153,6 +153,7 @@ type s3StatResult struct {
 	ContentType               string            `json:"content_type" yaml:"content_type"`
 	LastModified              string            `json:"last_modified" yaml:"last_modified"`
 	Expiration                string            `json:"expiration,omitempty" yaml:"expiration,omitempty"`
+	WebsiteRedirectLocation   string            `json:"website_redirect_location,omitempty" yaml:"website_redirect_location,omitempty"`
 	ChecksumAlgorithm         string            `json:"checksum_algorithm,omitempty" yaml:"checksum_algorithm,omitempty"`
 	ChecksumType              string            `json:"checksum_type,omitempty" yaml:"checksum_type,omitempty"`
 	ChecksumValue             string            `json:"checksum_value,omitempty" yaml:"checksum_value,omitempty"`
@@ -481,6 +482,7 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 				ContentType:               aws.ToString(resp.ContentType),
 				LastModified:              lastMod,
 				Expiration:                aws.ToString(resp.Expiration),
+				WebsiteRedirectLocation:   aws.ToString(resp.WebsiteRedirectLocation),
 				ChecksumAlgorithm:         csAlg,
 				ChecksumType:              csType,
 				ChecksumValue:             csVal,
@@ -588,6 +590,9 @@ func writeS3StatTable(out io.Writer, res s3StatResult) error {
 	_, _ = fmt.Fprintf(tw, "Last-Modified:\t%s\n", sanitizeDisplayText(res.LastModified))
 	if res.Expiration != "" {
 		_, _ = fmt.Fprintf(tw, "Expiration:\t%s\n", sanitizeDisplayText(res.Expiration))
+	}
+	if res.WebsiteRedirectLocation != "" {
+		_, _ = fmt.Fprintf(tw, "WebsiteRedirectLocation:\t%s\n", sanitizeDisplayText(res.WebsiteRedirectLocation))
 	}
 	if res.ChecksumAlgorithm != "" {
 		_, _ = fmt.Fprintf(tw, "ChecksumAlgorithm:\t%s\n", sanitizeDisplayText(res.ChecksumAlgorithm))
