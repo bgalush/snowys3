@@ -106,9 +106,20 @@ SQLite storage tables (`buckets`, `objects`, `object_segments`, `object_parts`, 
 - **WHEN** an existing `v0.6.0` SQLite database (`0001..0007`) upgrades through migration `0008`
 - **THEN** `buckets` gains `public_access_block_config TEXT NOT NULL DEFAULT ''`, existing bucket rows default to `''` (unset), and all pre-existing rows remain intact without data loss
 
+#### Scenario: Forward additive migration 0009 preserves existing databases
+- **WHEN** an existing SQLite database (`0001..0008`) upgrades through migration `0009`
+- **THEN** `buckets` gains `website_config TEXT NOT NULL DEFAULT ''`, `objects` gains `website_redirect_location TEXT NOT NULL DEFAULT ''`, and `multipart_uploads` gains `website_redirect_location TEXT NOT NULL DEFAULT ''`, defaulting existing rows to `''` without data loss
+
 ### Requirement: Uniform Public Access Block Persistence and Atomic Policy Guard
 Across `cas`, `filetree`, and `memory` buckets, `buckets.public_access_block_config` SHALL default to `''` (unset) unless `DefaultBlockPublicAccess` is enabled (in which case newly created buckets atomically persist all four flags as `true`). Storage `CreateBucket` and `UpdateBucket` write transactions MUST atomically reject setting `anonymous_access` to `download` or `public` when `BlockPublicPolicy=true`.
 
 #### Scenario: Storage layer enforces BlockPublicPolicy across cas, filetree, and memory
 - **WHEN** a bucket on `cas`, `filetree`, or `memory` has `BlockPublicPolicy=true` and an update attempts to set `anonymous_access` to `download` or `public`
 - **THEN** the storage backend rejects the update atomically with `ErrPublicPolicyBlocked` without modifying `anonymous_access`
+
+### Requirement: Uniform Static Website Configuration and Redirect Persistence
+Across `cas`, `filetree`, and `memory` buckets, `buckets.website_config` SHALL persist validated JSON website configuration (`''` when unset, `ErrNoSuchWebsiteConfiguration` on read), and `objects`/`multipart_uploads.website_redirect_location` SHALL persist validated per-object redirect targets across `PutObject`, multipart completion, and `CopyObject` (`COPY`/`REPLACE`/explicit override) without adding sidecar files to `filetree`.
+
+#### Scenario: Website config and object redirect location round-trip across cas, filetree, and memory
+- **WHEN** callers store, read, and delete `WebsiteConfig` and write, copy, and complete multipart objects with `WebsiteRedirectLocation` across `cas`, `filetree`, and `memory`
+- **THEN** all three backends return identical configuration and redirect metadata, and `filetree` buckets remain pure POSIX without sidecar files

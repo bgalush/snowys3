@@ -127,7 +127,7 @@ snowy key create team-a-ro --grants 'shared/team-a/:read,list'
 | `ListObjects`, `ListObjectsV2`, `ListObjectVersions`, `HeadBucket`, `GetBucketLocation` | `list` matching requested `prefix` |
 | `ListBuckets` (`GET /`) | Returns `200 OK` filtered to buckets where the key has any effective action |
 | `PutBucketPolicy`, `PutBucketCors`, `ListBucketMultipartUploads`, `AbortMultipartUpload` | `manage` on bucket |
-| `Get/PutBucketVersioning`, `Get/PutObjectLockConfiguration`, `Get/Put/DeleteBucketEncryption`, `Get/Put/DeletePublicAccessBlock`, `GetBucketPolicyStatus`, `Get/Put/DeleteBucketTagging`, `Get/Put/DeleteBucketLifecycleConfiguration` | `admin` or bucket owner (`owner_id`) **only** (`403 AccessDenied` for collaborators) |
+| `Get/PutBucketVersioning`, `Get/PutObjectLockConfiguration`, `Get/Put/DeleteBucketEncryption`, `Get/Put/DeletePublicAccessBlock`, `GetBucketPolicyStatus`, `Get/Put/DeleteBucketWebsite`, `Get/Put/DeleteBucketTagging`, `Get/Put/DeleteBucketLifecycleConfiguration` | `admin` or bucket owner (`owner_id`) **only** (`403 AccessDenied` for collaborators) |
 
 ### Encryption & Key Rotation RBAC
 
@@ -164,9 +164,10 @@ Malformed or invalid SigV4 signatures **never** fall back to anonymous access—
 - **Bucket Public Access Block (`?publicAccessBlock` / `/snowy/api/v1/buckets/{bucket}/public-access-block`):**
   - `BlockPublicAcls` and `IgnorePublicAcls` are persisted and returned faithfully across S3 and Control Plane (`BucketOwnerEnforced` already rejects non-`private` ACLs).
   - `BlockPublicPolicy: true` rejects `PutBucketPolicy` (`403 AccessDenied`) and Control-Plane bucket creation/updates setting `anonymous_access` to `download` or `public` (`403 Forbidden`).
-  - `RestrictPublicBuckets: true` immediately blocks all anonymous S3 reads, listings, `HeadBucket`, `GetBucketLocation`, and `GetObjectAttributes` with `403 AccessDenied` even when `anonymous_access` is `download` or `public`, leaving authenticated owners, `admin`s, and explicitly granted collaborators unaffected.
+  - `RestrictPublicBuckets: true` immediately blocks all anonymous S3 reads, listings, `HeadBucket`, `GetBucketLocation`, `GetObjectAttributes`, and live Static Website Hosting requests with `403 AccessDenied` / `403 Forbidden` even when `anonymous_access` is `download` or `public`, leaving authenticated owners, `admin`s, and explicitly granted collaborators unaffected.
   - `GetBucketPolicyStatus` (`?policyStatus`) returns `404 NoSuchBucketPolicy` when `anonymous_access == private`, or `<PolicyStatus><IsPublic>true</IsPublic></PolicyStatus>` when `download`/`public` (reflecting the policy itself per AWS S3).
   - Manageable only by `admin` and bucket owner (`auditor` holds read-only Control-Plane `GET`). Enable secure-by-default PAB on all new buckets via `snowy serve --default-block-public-access` (`SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS=true`).
+- **Static Website Hosting (`?website` / `/snowy/api/v1/buckets/{bucket}/website`):** Configuration CRUD is restricted to `admin` and bucket owner (`auditor` holds read-only Control-Plane `GET`). Live static-site serving via `--website-domain` or `--website-custom-domains` is strictly unauthenticated (`GET`/`HEAD` only), never exposes `/snowy*` Control-Plane endpoints, and requires `anonymous_access` `download` or `public` with `RestrictPublicBuckets=false`.
 - `GetBucketOwnershipControls` returns `BucketOwnerEnforced`. `PutBucketAcl` and `PutObjectAcl` reject non-`private` ACLs with `400 AccessControlListNotSupported`.
 
 ### CORS Preflight

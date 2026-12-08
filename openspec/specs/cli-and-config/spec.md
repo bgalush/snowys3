@@ -36,7 +36,7 @@ Remote client commands SHALL resolve target server and credentials in order: (1)
 - **THEN** `snowy serve` reads only `SNOWY_SERVER_*` and `snowy status` reads only `SNOWY_ADDR` / `SNOWY_TOKEN` / `SNOWY_PROFILE`
 
 ### Requirement: Positional Target Grammar and Resource CRUD Surface
-Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), while flags supply attributes. Commands SHALL be: `serve`, `restore <snapshot>`, `rotate-key`, `audit` (`hash`), `init`, `login`, `logout`, `whoami`, `status` (with audit summary), `version` (`--version`/`-v`), `completion`, `encryption` (`rotate`), `user`, `bucket` (`create`, `delete`, `scan`, `grant*`, `versioning`, `lifecycle`, `lock`, `encryption`, `public-access-block`), `key`, `token`, `backup`, and `profile`.
+Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), while flags supply attributes. Commands SHALL cover `serve`, `restore`, `rotate-key`, `audit`, `init`, `login`, `logout`, `whoami`, `status`, `version` (`-v`), `completion`, `encryption`, `user`, `bucket` (`create`, `delete`, `scan`, `grant*`, `versioning`, `lifecycle`, `lock`, `encryption`, `public-access-block`, `website`), `key`, `token`, `backup`, and `profile`.
 
 #### Scenario: Resource updates use uniform positional subject and attribute flags
 - **WHEN** an admin changes user `alice`'s role and deletes S3 key `SNOWYABC123`
@@ -66,8 +66,12 @@ Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), w
 - **WHEN** an operator runs `snowy bucket public-access-block set <bucket> --all`, `snowy bucket public-access-block set <bucket> --block-public-policy=false --restrict-public-buckets=true`, `snowy bucket public-access-block get <bucket> -o json`, and `snowy bucket public-access-block delete <bucket> -y`
 - **THEN** `set` and `get` manage the four flags across `table`/`json`/`yaml` via `/snowy/api/v1/buckets/{bucket}/public-access-block`, and `delete` requires confirmation or `-y` before removing the configuration
 
+#### Scenario: Bucket website CLI subcommands manage static website configuration via Control Plane
+- **WHEN** an operator runs `snowy bucket website set <bucket> --index index.html --error 404.html`, `snowy bucket website set <bucket> --redirect-all-host docs.example --redirect-all-protocol https`, `snowy bucket website set <bucket> --file website.json`, `snowy bucket website get <bucket> -o json|yaml`, and `snowy bucket website delete <bucket> -y`
+- **THEN** `set` and `get` manage the bucket's static website configuration across `table`/`json`/`yaml` via `/snowy/api/v1/buckets/{bucket}/website`, and `delete` requires confirmation or `-y` before removing the configuration
+
 ### Requirement: Dedicated snowy s3 Data-Plane Command Group and Tab Completion
-The `snowy` CLI SHALL group S3 commands under `snowy s3`—`ls` (`--versions`), `cp` (local↔S3, `-`, S3→S3, `--recursive`, `--version-id`, `--tags`, `--checksum-algorithm`, `--lock-*`, `--sse`, `--sse-c-key*`), `mv` (`RenameObject` + fallback), `stat` (`--version-id`, `--sse-c-key*`, `expiration`, checksums, `parts_count`, lock/SSE), `rm` (`--recursive`, `--version-id`, `--all-versions`, `--bypass-governance`), `tag`, `lock`, and `presign`—with `s3://` URIs and completion.
+The `snowy` CLI SHALL group S3 commands under `snowy s3`—`ls`, `cp` (local↔S3, `-`, S3→S3, tags, checksums, lock, SSE, `--website-redirect`), `mv` (`RenameObject` + fallback), `stat` (metadata, `expiration`, `website_redirect_location`, checksums, `parts_count`, lock/SSE), `rm`, `tag`, `lock`, and `presign`—using `s3://` URIs with dynamic shell completion.
 
 #### Scenario: Uploading and presigning an object via snowy s3
 - **WHEN** an operator runs `snowy s3 cp ./guide.pdf s3://docs/guide.pdf` followed by `snowy s3 presign s3://docs/guide.pdf --ttl 15m`
@@ -80,6 +84,10 @@ The `snowy` CLI SHALL group S3 commands under `snowy s3`—`ls` (`--versions`), 
 #### Scenario: snowy s3 stat displays dynamic lifecycle expiration when present
 - **WHEN** an operator runs `snowy s3 stat` in `table`, `json`, or `yaml` output against an object matched by an enabled bucket lifecycle `<Expiration>` rule versus an unmatched object
 - **THEN** `stat` displays `Expiration` in table output and `expiration` in `json`/`yaml` for the matched object and omits the field when no lifecycle expiration header is returned
+
+#### Scenario: snowy s3 cp --website-redirect and snowy s3 stat display WebsiteRedirectLocation
+- **WHEN** an operator uploads or copies an object with `snowy s3 cp --website-redirect /target.html` and inspects it with `snowy s3 stat` in `table`, `json`, or `yaml`
+- **THEN** `cp` validates and sends `x-amz-website-redirect-location`, and `stat` prints `WebsiteRedirectLocation` in `table` and `website_redirect_location` in `json`/`yaml`
 
 #### Scenario: snowy s3 mv falls back cleanly on versioned buckets
 - **WHEN** an operator runs `snowy s3 mv s3://versioned/a.txt s3://versioned/b.txt` and the server rejects `RenameObject` with `400 InvalidBucketState`
@@ -145,11 +153,15 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** the server enforces `512MiB` memory cap, `1GiB` free-space floor, `168h` multipart TTL, `24h` scrubber/backup intervals, `7` backup retention, and `1h` lifecycle interval
 
 ### Requirement: Server HTTP, Proxy, Metrics, and TLS Knobs
-`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--s3-domain` (unset), `--public-url` (unset), `--allowed-hosts` (unset), `--trusted-proxies` (`127.0.0.1/8,::1/128`), `--metrics-public` (`false`), `--tls-cert` (unset), and `--tls-key` (unset).
+`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--s3-domain` (unset), `--website-domain` (unset), `--website-custom-domains` (unset, comma-separated), `--public-url` (unset), `--allowed-hosts` (unset), `--trusted-proxies` (`127.0.0.1/8,::1/128`), `--metrics-public` (`false`), `--tls-cert` (unset), and `--tls-key` (unset).
 
 #### Scenario: Metrics public flag overrides default Bearer auth requirement
 - **WHEN** `SNOWY_SERVER_METRICS_PUBLIC=true` is set on `snowy serve`
 - **THEN** `/snowy/metrics` serves Prometheus metrics without requiring a Bearer token
+
+#### Scenario: Website domain flags map 1:1 to environment variables and reject collisions
+- **WHEN** `snowy serve` runs with `--website-domain` / `SNOWY_SERVER_WEBSITE_DOMAIN` and `--website-custom-domains` / `SNOWY_SERVER_WEBSITE_CUSTOM_DOMAINS`, or with `--website-domain` colliding with `--s3-domain`
+- **THEN** explicit CLI flags override env vars, and domain collisions fail fast at startup before binding the listener
 
 ### Requirement: Offline Restore Flag Surface and Client Output Schemas
 `snowy restore <snapshot-file>` and `snowy rotate-key` MUST accept `--data-dir` and split-dir `--*-dir` flags (plus `-y` on `restore`; `--secret-key`/`--previous-secret-keys` with `*_FILE` on `rotate-key`). `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`0700`/`0600`) MUST store `active_profile` and `profiles.<slug>` (`addr`, `token`, `access_key_id`, `secret_access_key`, `session_token`, `ca_cert`, `insecure`). `-o json|yaml` MUST emit deterministic `snake_case` (`[]` when empty).

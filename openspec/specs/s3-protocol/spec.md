@@ -7,10 +7,10 @@ Defines SnowyS3's S3 HTTP protocol surface, strict subresource routing safety, p
 ## Requirements
 
 ### Requirement: Closed Subresource Routing Allowlist
-S3 MUST allowlist implemented subresources (`list-type`, `uploads`, `location`, `versioning`, `versions`, `versionId`, `tagging`, `lifecycle`, `object-lock`, `retention`, `legal-hold`, `encryption`, `publicAccessBlock`, `policyStatus`, `policy`, `cors`, `delete`, `ownershipControls`, `acl`, `uploadId`, `partNumber`, `attributes`, `renameObject`), standard listing and `response-*` params, `X-Amz-*`, and `x-id`; all others MUST return `501 NotImplemented`.
+S3 MUST allowlist implemented subresources (`list-type`, `uploads`, `location`, `versioning`, `versions`, `versionId`, `tagging`, `lifecycle`, `object-lock`, `retention`, `legal-hold`, `encryption`, `publicAccessBlock`, `policyStatus`, `website`, `policy`, `cors`, `delete`, `ownershipControls`, `acl`, `uploadId`, `partNumber`, `attributes`, `renameObject`), standard listing and `response-*` params, `X-Amz-*`, and `x-id`; all others MUST return `501 NotImplemented`.
 
 #### Scenario: Unsupported bucket subresource delete does not delete bucket
-- **WHEN** an S3 client sends `DELETE /{bucket}?replication` or `DELETE /{bucket}?website`
+- **WHEN** an S3 client sends `DELETE /{bucket}?replication` or `DELETE /{bucket}?notification`
 - **THEN** the server responds with `501 NotImplemented` and leaves `{bucket}` and its objects completely intact
 
 #### Scenario: Unsupported bucket subresource GET does not return ListBucketResult
@@ -36,6 +36,10 @@ S3 MUST allowlist implemented subresources (`list-type`, `uploads`, `location`, 
 #### Scenario: Bucket publicAccessBlock and policyStatus subresources dispatch cleanly
 - **WHEN** an authorized client sends `GET`, `PUT`, or `DELETE /{bucket}?publicAccessBlock` or `GET /{bucket}?policyStatus`
 - **THEN** the S3 dispatcher routes the request to `GetPublicAccessBlock`, `PutPublicAccessBlock`, `DeletePublicAccessBlock`, or `GetBucketPolicyStatus` rather than returning `501 NotImplemented`
+
+#### Scenario: Bucket website subresource dispatches cleanly
+- **WHEN** an authorized client sends `GET`, `PUT`, or `DELETE /{bucket}?website`
+- **THEN** the S3 dispatcher routes the request to `GetBucketWebsite`, `PutBucketWebsite`, or `DeleteBucketWebsite` rather than returning `501 NotImplemented`
 
 ### Requirement: Path-Style and Virtual-Hosted-Style Addressing
 The S3 router SHALL always accept path-style requests (`/{bucket}/{key}`) and, when `SNOWY_SERVER_S3_DOMAIN` (`--s3-domain`) is configured, SHALL strip optional `:port` from `Host`, extract `<bucket>` by matching the `.<s3-domain>` suffix (supporting dotted bucket names), route virtual-hosted `GET /` to `ListObjects` on `<bucket>`, and verify SigV4 `host` against the raw `Host` header.
@@ -432,3 +436,25 @@ Across `cas`, `filetree`, and `memory`, S3 SHALL implement `?publicAccessBlock` 
 #### Scenario: Malformed Public Access Block XML rejected with 400 MalformedXML
 - **WHEN** an authorized client sends `PutPublicAccessBlock` with malformed XML, unknown elements, duplicate flags, invalid boolean text, or a body exceeding 64 KiB
 - **THEN** the server rejects the request with `400 MalformedXML` without mutating bucket configuration
+
+### Requirement: Static Website Hosting Configuration and Per-Object Redirect Headers
+Across `cas`, `filetree`, and `memory`, S3 SHALL implement `?website` (`Get`/`Put`/`DeleteBucketWebsite`, `404 NoSuchWebsiteConfiguration` when unset, strict 64 KiB XML, CRLF-safe, max 50 rules, `admin`/owner RBAC). Per-object `x-amz-website-redirect-location` (prefix `/`, `http://`, or `https://`; max 2 KiB; CRLF-safe) SHALL persist across `PutObject`, multipart, `CopyObject`, and `POST`, and echo on REST `GetObject`/`HeadObject`.
+
+#### Scenario: Owner manages bucket website configuration and invalid inputs are rejected
+- **WHEN** a bucket owner or `admin` calls `GetBucketWebsite` on an unconfigured bucket, calls `PutBucketWebsite` with `IndexDocument`, `ErrorDocument`, and `RoutingRules` (including empty `ReplaceKeyPrefixWith`), switches to `RedirectAllRequestsTo`, attempts invalid XML/CRLF/`/` in suffix, and calls `DeleteBucketWebsite` twice, while a non-owner collaborator attempts `?website` calls
+- **THEN** initial `GetBucketWebsite` returns `404 NoSuchWebsiteConfiguration`, valid configurations round-trip faithfully, invalid inputs fail with `400`, both `DeleteBucketWebsite` calls return `204 No Content`, and collaborators receive `403 AccessDenied`
+
+#### Scenario: Per-object x-amz-website-redirect-location persists across upload and copy paths
+- **WHEN** a client sets `x-amz-website-redirect-location` via `PutObject`, `CreateMultipartUpload` -> `CompleteMultipartUpload`, `CopyObject` (`COPY`, `COPY` + override, `REPLACE`, self-copy), or browser `POST`, and reads the object via REST `GetObject`/`HeadObject`
+- **THEN** valid redirect locations persist and echo as `x-amz-website-redirect-location` on REST `GetObject`/`HeadObject` across `cas`, `filetree`, and `memory`, while invalid prefixes, CRLF, or values exceeding 2 KiB fail with `400 InvalidArgument`
+
+### Requirement: Single-Port Live Static Website HTTP Serving and Isolation
+Single-port HTTP routing MUST enforce 4-tier host precedence isolating `--website-domain`, `--website-custom-domains`, and exact-FQDN website hosts from `/snowy*` Control-Plane routes. The Website Handler MUST accept unauthenticated `GET`/`HEAD` only (`405` otherwise), enforce `anonymous_access` and `RestrictPublicBuckets` before redirects or `ErrorDocument`, honor redirects/rules/index/error docs, decrypt `SSE-S3` (`400` on `SSE-C`), and perform zero SQLite writes.
+
+#### Scenario: Website host serves static site semantics and isolates /snowy endpoints
+- **WHEN** an anonymous client sends `GET`/`HEAD` requests to `<bucket>.<website-domain>` or an exact-FQDN custom domain bucket for `/`, `/docs/`, `/docs?v=1`, redirect objects, routing rules, missing keys, `Range`/`If-None-Match`, `SSE-S3` and `SSE-C` objects, and `/snowy/healthz` / `/snowy/metrics` / `/snowy/api/v1/status`
+- **THEN** website semantics (`200`, `301`, `302`, `206`, `304`, `404` with `ErrorDocument`, `405` for `POST`/`PUT`/`DELETE`, transparent `SSE-S3` decrypt, `400` on `SSE-C`, zero SQLite writes) are honored across `cas`, `filetree`, and `memory`, and every `/snowy*` path is handled strictly by the Website Handler (never reaching the Control Plane)
+
+#### Scenario: Private or RestrictPublicBuckets website bucket returns 403 HTML without leaks
+- **WHEN** an anonymous or credential-bearing request arrives at a website host whose bucket has `anonymous_access == private` or `PublicAccessBlock.RestrictPublicBuckets == true`
+- **THEN** the Website Handler immediately returns `403 Forbidden` HTML without executing redirects or serving private objects or private error documents
