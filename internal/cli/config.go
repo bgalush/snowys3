@@ -14,6 +14,7 @@ import (
 	"github.com/bgalush/snowys3/bootstrap"
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/server"
+	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/watch"
 )
@@ -48,6 +49,7 @@ type ServeConfig struct {
 	WorkerConcurrency       int
 	Watch                   string
 	SecretKey               string
+	PreviousSecretKeys      []string
 	BootstrapAdminUsername  string
 	BootstrapAdminPassword  string
 	AllowMemberBucketCreate bool
@@ -87,6 +89,7 @@ type serveFlagValues struct {
 	workerConcurrency       int
 	watch                   string
 	secretKey               string
+	previousSecretKeys      string
 	bootstrapAdminUsername  string
 	bootstrapAdminPassword  string
 	allowMemberBucketCreate bool
@@ -122,6 +125,7 @@ func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
 	fs.IntVar(&f.workerConcurrency, "worker-concurrency", DefaultWorkerConcurrency, "Background queue worker concurrency (SNOWY_SERVER_WORKER_CONCURRENCY)")
 	fs.StringVar(&f.watch, "watch", "", "Live-watch filetree buckets: '*', bucket name, or comma-separated names (SNOWY_SERVER_WATCH)")
 	fs.StringVar(&f.secretKey, "secret-key", "", "Server encryption secret key (SNOWY_SERVER_SECRET_KEY / *_FILE)")
+	fs.StringVar(&f.previousSecretKeys, "previous-secret-keys", "", "Comma-separated previous server secret keys for zero-downtime key rotation (SNOWY_SERVER_PREVIOUS_SECRET_KEYS / *_FILE)")
 	fs.StringVar(&f.bootstrapAdminUsername, "bootstrap-admin-username", "", "Declarative first-boot admin username (SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME)")
 	fs.StringVar(&f.bootstrapAdminPassword, "bootstrap-admin-password", "", "Declarative first-boot admin password (SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD / *_FILE)")
 	fs.BoolVar(&f.allowMemberBucketCreate, "allow-member-bucket-create", true, "Allow member principals to create buckets (SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE)")
@@ -179,6 +183,7 @@ func ResolveServeConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (string,
 		workerConcurrency:       intVal("worker-concurrency"),
 		watch:                   str("watch"),
 		secretKey:               str("secret-key"),
+		previousSecretKeys:      str("previous-secret-keys"),
 		bootstrapAdminUsername:  str("bootstrap-admin-username"),
 		bootstrapAdminPassword:  str("bootstrap-admin-password"),
 		allowMemberBucketCreate: boolean("allow-member-bucket-create"),
@@ -418,6 +423,19 @@ func (r *serveFlagResolver) resolveCoreFlags(flags *serveFlagValues) {
 	}
 
 	cfg.SecretKey, _ = r.stringVal("secret-key", "SNOWY_SERVER_SECRET_KEY", flags.secretKey, "", true)
+	rawPrevKeys, _ := r.stringVal("previous-secret-keys", "SNOWY_SERVER_PREVIOUS_SECRET_KEYS", flags.previousSecretKeys, "", true)
+	if r.err == nil && strings.TrimSpace(rawPrevKeys) != "" {
+		prevKeys, err := sse.ParseSecretKeyList(rawPrevKeys)
+		if err != nil {
+			r.err = fmt.Errorf("invalid previous-secret-keys: %w", err)
+			return
+		}
+		if strings.TrimSpace(cfg.SecretKey) == "" {
+			r.err = errors.New("previous-secret-keys requires secret-key to be set")
+			return
+		}
+		cfg.PreviousSecretKeys = prevKeys
+	}
 	cfg.BootstrapAdminUsername, _ = r.stringVal("bootstrap-admin-username", "SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME", flags.bootstrapAdminUsername, "", false)
 	cfg.BootstrapAdminPassword, _ = r.stringVal("bootstrap-admin-password", "SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD", flags.bootstrapAdminPassword, "", true)
 	if r.err != nil {

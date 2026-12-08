@@ -377,6 +377,9 @@ func (fb *FiletreeBackend) SetBucketVersioning(ctx context.Context, bucket strin
 }
 
 func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectInput) (storage.Object, error) {
+	if storage.HasAnySSEWriteParams(in.SSEAlgorithm, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5) {
+		return storage.Object{}, errFiletreeSSENotSupported()
+	}
 	key, err := SafePath(in.Key)
 	if err != nil {
 		return storage.Object{}, err
@@ -736,6 +739,9 @@ func (fb *FiletreeBackend) GetObject(ctx context.Context, in storage.GetObjectIn
 	if obj.CorruptedAt != nil {
 		return storage.GetObjectOutput{}, storage.ErrCorruptedObject
 	}
+	if err := storage.ValidateReadSSECustomer("", "", in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
+		return storage.GetObjectOutput{}, err
+	}
 	if err := storage.EvaluatePreconditions(&obj, in.Preconditions, false); err != nil {
 		return storage.GetObjectOutput{}, err
 	}
@@ -869,6 +875,9 @@ func (fb *FiletreeBackend) HeadObject(ctx context.Context, in storage.HeadObject
 	if obj.CorruptedAt != nil {
 		return storage.Object{}, storage.ErrCorruptedObject
 	}
+	if err := storage.ValidateReadSSECustomer("", "", in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
+		return storage.Object{}, err
+	}
 
 	root, err := fb.openBucketRoot(b.Name)
 	if err != nil {
@@ -942,6 +951,9 @@ func (fb *FiletreeBackend) ListObjectParts(ctx context.Context, in storage.ListO
 	}
 	if obj.CorruptedAt != nil {
 		return storage.ListObjectPartsOutput{}, storage.ErrCorruptedObject
+	}
+	if err := storage.ValidateReadSSECustomer("", "", in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
+		return storage.ListObjectPartsOutput{}, err
 	}
 
 	root, err := fb.openBucketRoot(b.Name)
@@ -1288,6 +1300,12 @@ func (a *ftVersionListAcc) add(row objectRow) bool {
 }
 
 func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObjectInput) (storage.Object, error) {
+	if storage.HasAnySSEWriteParams(in.SSEAlgorithm, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5) {
+		return storage.Object{}, errFiletreeSSENotSupported()
+	}
+	if err := storage.ValidateReadSSECustomer("", "", in.CopySourceSSECustomerAlgorithm, in.CopySourceSSECustomerKey, in.CopySourceSSECustomerKeyMD5); err != nil {
+		return storage.Object{}, err
+	}
 	if in.SourceVersionID != "" && in.SourceVersionID != storage.NullVersionID {
 		return storage.Object{}, storage.ErrNoSuchVersion
 	}
@@ -1814,6 +1832,9 @@ func (fb *FiletreeBackend) rollbackRename(ctx context.Context, root *os.Root, bu
 }
 
 func (fb *FiletreeBackend) CreateMultipartUpload(ctx context.Context, in storage.CreateMultipartUploadInput) (storage.MultipartUpload, error) {
+	if storage.HasAnySSEWriteParams(in.SSEAlgorithm, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5) {
+		return storage.MultipartUpload{}, errFiletreeSSENotSupported()
+	}
 	key, err := SafePath(in.Key)
 	if err != nil {
 		return storage.MultipartUpload{}, err
@@ -1917,6 +1938,9 @@ func (fb *FiletreeBackend) CreateMultipartUpload(ctx context.Context, in storage
 }
 
 func (fb *FiletreeBackend) UploadPart(ctx context.Context, in storage.UploadPartInput) (storage.MultipartPart, error) {
+	if storage.HasAnySSEWriteParams("", in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5) {
+		return storage.MultipartPart{}, errFiletreeSSENotSupported()
+	}
 	if in.PartNumber < 1 || in.PartNumber > storage.MaxMultipartPartNumber {
 		return storage.MultipartPart{}, fmt.Errorf("%w: part number %d out of range 1..%d", storage.ErrInvalidPart, in.PartNumber, storage.MaxMultipartPartNumber)
 	}
@@ -1992,6 +2016,12 @@ func (fb *FiletreeBackend) UploadPart(ctx context.Context, in storage.UploadPart
 }
 
 func (fb *FiletreeBackend) UploadPartCopy(ctx context.Context, in storage.UploadPartCopyInput) (storage.MultipartPart, error) {
+	if storage.HasAnySSEWriteParams("", in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5) {
+		return storage.MultipartPart{}, errFiletreeSSENotSupported()
+	}
+	if err := storage.ValidateReadSSECustomer("", "", in.CopySourceSSECustomerAlgorithm, in.CopySourceSSECustomerKey, in.CopySourceSSECustomerKeyMD5); err != nil {
+		return storage.MultipartPart{}, err
+	}
 	if in.PartNumber < 1 || in.PartNumber > storage.MaxMultipartPartNumber {
 		return storage.MultipartPart{}, fmt.Errorf("%w: part number %d out of range 1..%d", storage.ErrInvalidPart, in.PartNumber, storage.MaxMultipartPartNumber)
 	}
@@ -3307,6 +3337,34 @@ func (fb *FiletreeBackend) PutObjectLegalHold(ctx context.Context, in storage.Pu
 		return err
 	}
 	return storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+}
+
+func errFiletreeSSENotSupported() error {
+	return storage.NewS3Error(storage.ErrInvalidBucketState, "filetree buckets do not support server-side encryption")
+}
+
+func (fb *FiletreeBackend) GetBucketEncryption(ctx context.Context, bucket string) (string, error) {
+	if _, err := fb.getBucket(ctx, bucket); err != nil {
+		return "", err
+	}
+	return "", storage.ErrServerSideEncryptionConfigurationNotFound
+}
+
+func (fb *FiletreeBackend) PutBucketEncryption(ctx context.Context, bucket string, algorithm string) error {
+	if err := storage.ValidateBucketEncryptionAlgorithm(algorithm); err != nil {
+		return err
+	}
+	if _, err := fb.getBucket(ctx, bucket); err != nil {
+		return err
+	}
+	return errFiletreeSSENotSupported()
+}
+
+func (fb *FiletreeBackend) DeleteBucketEncryption(ctx context.Context, bucket string) error {
+	if _, err := fb.getBucket(ctx, bucket); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (fb *FiletreeBackend) bucketDir(bucketName string) string {

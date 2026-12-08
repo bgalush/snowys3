@@ -15,6 +15,7 @@ import (
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/sqlitex"
+	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/cas"
 	"github.com/bgalush/snowys3/internal/storage/filetree"
@@ -32,6 +33,7 @@ type Options struct {
 	SecretKey                 string
 	PreviousSecretKeys        []string
 	S3SecretCodec             *s3auth.SecretCodec
+	SSEKeyRing                *sse.KeyRing
 	Dev                       bool
 	WriterGate                *sqlitex.WriterGate
 	Quota                     *quota.Manager
@@ -68,6 +70,7 @@ type Services struct {
 	Version                   string
 	HasPersistentSecretKey    bool
 	S3SecretCodec             *s3auth.SecretCodec
+	SSEKeyRing                *sse.KeyRing
 	Dev                       bool
 	WriterGate                *sqlitex.WriterGate
 	Quota                     *quota.Manager
@@ -112,7 +115,8 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 		}
 
 		qm := initQuotaManager(opts, dirs)
-		casB, ftB, memB, store := initStorage(opts, dirs, gate, qm, ttl)
+		keyRing := initSSEKeyRing(opts)
+		casB, ftB, memB, store := initStorage(opts, dirs, gate, qm, keyRing, ttl)
 		codec := initSecretCodec(opts)
 		reg := opts.Metrics
 		if reg == nil {
@@ -129,6 +133,7 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			Version:                   build.Version,
 			HasPersistentSecretKey:    opts.HasPersistentSecretKey,
 			S3SecretCodec:             codec,
+			SSEKeyRing:                keyRing,
 			Dev:                       opts.Dev,
 			WriterGate:                gate,
 			Quota:                     qm,
@@ -197,6 +202,7 @@ func initStorage(
 	dirs layout.Dirs,
 	gate *sqlitex.WriterGate,
 	qm *quota.Manager,
+	keyRing *sse.KeyRing,
 	ttl time.Duration,
 ) (*cas.Backend, *filetree.FiletreeBackend, *memory.Backend, *storage.Store) {
 	casB := opts.CAS
@@ -205,6 +211,7 @@ func initStorage(
 			Dirs:         dirs,
 			Gate:         gate,
 			Quota:        qm,
+			KeyRing:      keyRing,
 			DevMode:      opts.Dev,
 			MultipartTTL: ttl,
 		}); err == nil {
@@ -227,7 +234,7 @@ func initStorage(
 
 	memB := opts.Memory
 	if memB == nil {
-		memB = memory.NewWithTTL(gate, qm, ttl)
+		memB = memory.NewWithOptions(gate, qm, ttl, keyRing)
 	}
 
 	store := opts.Store
@@ -235,6 +242,31 @@ func initStorage(
 		store = storage.NewStore(casB, ftB, memB)
 	}
 	return casB, ftB, memB, store
+}
+
+func initSSEKeyRing(opts Options) *sse.KeyRing {
+	if opts.SSEKeyRing != nil {
+		return opts.SSEKeyRing
+	}
+	if opts.HasPersistentSecretKey && opts.SecretKey != "" {
+		kr, err := sse.NewKeyRing(true, opts.SecretKey, opts.PreviousSecretKeys...)
+		if err != nil {
+			panic(fmt.Errorf("services: initialize SSE key ring: %w", err))
+		}
+		return kr
+	}
+	if opts.Dev {
+		kr, err := sse.NewEphemeralKeyRing()
+		if err != nil {
+			panic(fmt.Errorf("services: initialize ephemeral SSE key ring: %w", err))
+		}
+		return kr
+	}
+	kr, err := sse.NewKeyRing(false, "")
+	if err != nil {
+		panic(fmt.Errorf("services: initialize disabled SSE key ring: %w", err))
+	}
+	return kr
 }
 
 func initSecretCodec(opts Options) *s3auth.SecretCodec {

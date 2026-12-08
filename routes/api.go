@@ -14,6 +14,7 @@ import (
 	"github.com/bgalush/snowys3/handlers/bucketlifecycle"
 	"github.com/bgalush/snowys3/handlers/buckets"
 	"github.com/bgalush/snowys3/handlers/bucketscan"
+	"github.com/bgalush/snowys3/handlers/encryption"
 	"github.com/bgalush/snowys3/handlers/keys"
 	"github.com/bgalush/snowys3/handlers/sessions"
 	"github.com/bgalush/snowys3/handlers/status"
@@ -68,6 +69,8 @@ func API(route *routing.Router, _ *config.Config) {
 		route.Post("/backups", backups.Store)
 		route.Get("/backups/{backup}", backups.Show)
 		route.Delete("/backups/{backup}", backups.Destroy)
+
+		route.Post("/encryption/rotate", encryption.Rotate)
 	})
 }
 

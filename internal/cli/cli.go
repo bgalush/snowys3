@@ -116,6 +116,7 @@ func newServeCmd() *cobra.Command {
 				PublicURL:                 cfg.PublicURL,
 				S3Domain:                  cfg.S3Domain,
 				SecretKey:                 cfg.SecretKey,
+				PreviousSecretKeys:        cfg.PreviousSecretKeys,
 				BootstrapAdminUsername:    cfg.BootstrapAdminUsername,
 				BootstrapAdminPassword:    cfg.BootstrapAdminPassword,
 				BootstrapStderr:           cmd.ErrOrStderr(),

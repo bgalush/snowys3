@@ -30,7 +30,9 @@ import (
 	"github.com/bgalush/snowys3/internal/backups"
 	"github.com/bgalush/snowys3/internal/maintenance"
 	"github.com/bgalush/snowys3/internal/metrics"
+	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/sqlitex"
+	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/cas"
 	"github.com/bgalush/snowys3/internal/storage/filetree"
@@ -61,6 +63,7 @@ type Config struct {
 	PublicURL                 string
 	S3Domain                  string
 	SecretKey                 string
+	PreviousSecretKeys        []string
 	AllowedHosts              []string
 	TrustedProxies            []string
 	Dev                       bool
@@ -165,6 +168,10 @@ func New(cfg Config) (*laravel.App, error) {
 	if err != nil {
 		return nil, err
 	}
+	svcSecretKey, sseKeyRing, secretCodec, err := initEncryptionServices(cfg, secretKey, persistentKey)
+	if err != nil {
+		return nil, err
+	}
 
 	proxies := cfg.TrustedProxies
 	if proxies == nil {
@@ -217,6 +224,7 @@ func New(cfg Config) (*laravel.App, error) {
 		Dirs:         dirs,
 		Gate:         gate,
 		Quota:        qm,
+		KeyRing:      sseKeyRing,
 		DevMode:      cfg.Dev,
 		MultipartTTL: cfg.MultipartTTL,
 	})
@@ -233,7 +241,7 @@ func New(cfg Config) (*laravel.App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init filetree backend: %w", err)
 	}
-	memBackend := memory.NewWithTTL(gate, qm, cfg.MultipartTTL)
+	memBackend := memory.NewWithOptions(gate, qm, cfg.MultipartTTL, sseKeyRing)
 	store := storage.NewStore(casBackend, ftBackend, memBackend)
 	metricsReg := cfg.Metrics
 	if metricsReg == nil {
@@ -284,15 +292,13 @@ func New(cfg Config) (*laravel.App, error) {
 		return nil, fmt.Errorf("invalid default bucket type %q", cfg.DefaultBucketType)
 	}
 
-	var svcSecretKey string
-	if persistentKey {
-		svcSecretKey = secretKey
-	}
-
 	svcOpts := services.Options{
 		Dirs:                      dirs,
 		HasPersistentSecretKey:    persistentKey,
 		SecretKey:                 svcSecretKey,
+		PreviousSecretKeys:        cfg.PreviousSecretKeys,
+		S3SecretCodec:             secretCodec,
+		SSEKeyRing:                sseKeyRing,
 		Dev:                       cfg.Dev,
 		WriterGate:                gate,
 		Quota:                     qm,
@@ -366,6 +372,36 @@ func resolveSecretKey(raw string) (string, bool, error) {
 	}
 
 	return "", false, errors.New("invalid secret key: must be a base64:-encoded 32-byte key, 64-char hex key, or 32 raw bytes")
+}
+
+func initEncryptionServices(cfg Config, secretKey string, persistentKey bool) (string, *sse.KeyRing, *s3auth.SecretCodec, error) {
+	if len(cfg.PreviousSecretKeys) > 0 && !persistentKey {
+		return "", nil, nil, errors.New("previous-secret-keys requires a persistent secret-key")
+	}
+
+	var (
+		svcSecretKey string
+		sseKeyRing   *sse.KeyRing
+		err          error
+	)
+	switch {
+	case persistentKey:
+		svcSecretKey = secretKey
+		sseKeyRing, err = sse.NewKeyRing(true, svcSecretKey, cfg.PreviousSecretKeys...)
+	case cfg.Dev:
+		sseKeyRing, err = sse.NewEphemeralKeyRing()
+	default:
+		sseKeyRing, err = sse.NewKeyRing(false, "")
+	}
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("init sse keyring: %w", err)
+	}
+
+	secretCodec, err := s3auth.NewSecretCodec(persistentKey, svcSecretKey, cfg.PreviousSecretKeys...)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("init s3 secret codec: %w", err)
+	}
+	return svcSecretKey, sseKeyRing, secretCodec, nil
 }
 
 func resolveHostsAndURL(cfg Config) ([]string, string, bool, error) {

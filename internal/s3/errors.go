@@ -172,6 +172,10 @@ var errorMappings = []errorMapping{
 	{sentinel: storage.ErrObjectLockConfigurationNotFound, status: http.StatusNotFound, code: "ObjectLockConfigurationNotFoundError", message: "Object Lock configuration does not exist for this bucket"},
 	{sentinel: storage.ErrNoSuchObjectLockConfiguration, status: http.StatusNotFound, code: "NoSuchObjectLockConfiguration", message: "The specified object does not have an Object Lock configuration."},
 	{sentinel: storage.ErrObjectLocked, status: http.StatusForbidden, code: "AccessDenied", message: "Access Denied"},
+	{sentinel: storage.ErrServerSideEncryptionConfigurationNotFound, status: http.StatusNotFound, code: "ServerSideEncryptionConfigurationNotFoundError", message: "The server side encryption configuration was not found"},
+	{sentinel: storage.ErrSSECustomerKeyMissing, status: http.StatusBadRequest, code: "BadRequest", message: "The object was stored using a form of Server Side Encryption. The correct parameters must be provided to retrieve the object."},
+	{sentinel: storage.ErrSSECustomerKeyMismatch, status: http.StatusForbidden, code: "AccessDenied", message: "Access Denied"},
+	{sentinel: storage.ErrSSENotConfigured, status: http.StatusBadRequest, code: "InvalidRequest", message: "Server-side encryption requires a configured --secret-key in production."},
 
 	// s3 protocol sentinel mappings
 	{sentinel: ErrMalformedXML, status: http.StatusBadRequest, code: "MalformedXML", message: "The XML you provided was not well-formed or did not validate against our published schema."},
@@ -179,6 +183,7 @@ var errorMappings = []errorMapping{
 	{sentinel: ErrNoSuchBucketPolicy, status: http.StatusNotFound, code: "NoSuchBucketPolicy", message: "The bucket policy does not exist."},
 	{sentinel: ErrNoSuchCORSConfiguration, status: http.StatusNotFound, code: "NoSuchCORSConfiguration", message: "The CORS configuration does not exist."},
 	{sentinel: ErrNoSuchLifecycleConfiguration, status: http.StatusNotFound, code: "NoSuchLifecycleConfiguration", message: "The lifecycle configuration does not exist."},
+	{sentinel: ErrServerSideEncryptionConfigurationNotFound, status: http.StatusNotFound, code: "ServerSideEncryptionConfigurationNotFoundError", message: "The server side encryption configuration was not found"},
 	{sentinel: ErrAccessControlListNotSupported, status: http.StatusBadRequest, code: "AccessControlListNotSupported", message: "The bucket does not allow ACLs."},
 	{sentinel: ErrInvalidTag, status: http.StatusBadRequest, code: "InvalidTag", message: "The tag provided was not a valid tag."},
 	{sentinel: ErrNoSuchTagSet, status: http.StatusNotFound, code: "NoSuchTagSet", message: "The TagSet does not exist."},

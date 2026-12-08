@@ -31,6 +31,7 @@ const (
 	subObjectLock
 	subRetention
 	subLegalHold
+	subEncryption
 	subPolicy
 	subCORS
 	subDelete
@@ -258,6 +259,7 @@ var allowedSubresourceParams = map[string]subresourceKind{
 	"object-lock":       subObjectLock,
 	"retention":         subRetention,
 	"legal-hold":        subLegalHold,
+	"encryption":        subEncryption,
 	"policy":            subPolicy,
 	"cors":              subCORS,
 	"delete":            subDelete,

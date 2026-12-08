@@ -76,22 +76,32 @@ func (rc *requestContext) handleCreateMultipartUpload() error {
 	if err != nil {
 		return err
 	}
+	sseReq, err := rc.parseWriteSSEHeaders()
+	if err != nil {
+		return err
+	}
+	defer sseReq.Clear()
 
+	custAlg, custKey, custMD5 := sseCustomerParams(sseReq.Customer)
 	u, err := rc.svc.Store.CreateMultipartUpload(rc.ctx(), storage.CreateMultipartUploadInput{
-		Bucket:             bkt.Name,
-		Key:                rc.target.Key,
-		ContentType:        rc.r.Header.Get("Content-Type"),
-		CacheControl:       httpHdrs.CacheControl,
-		ContentDisposition: httpHdrs.ContentDisposition,
-		ContentEncoding:    httpHdrs.ContentEncoding,
-		ContentLanguage:    httpHdrs.ContentLanguage,
-		Expires:            httpHdrs.Expires,
-		UserMetadata:       userMeta,
-		Tags:               tags,
-		ChecksumAlgorithm:  checksumAlg,
-		ChecksumType:       checksumType,
-		Retention:          retention,
-		LegalHold:          legalHold,
+		Bucket:               bkt.Name,
+		Key:                  rc.target.Key,
+		ContentType:          rc.r.Header.Get("Content-Type"),
+		CacheControl:         httpHdrs.CacheControl,
+		ContentDisposition:   httpHdrs.ContentDisposition,
+		ContentEncoding:      httpHdrs.ContentEncoding,
+		ContentLanguage:      httpHdrs.ContentLanguage,
+		Expires:              httpHdrs.Expires,
+		UserMetadata:         userMeta,
+		Tags:                 tags,
+		ChecksumAlgorithm:    checksumAlg,
+		ChecksumType:         checksumType,
+		Retention:            retention,
+		LegalHold:            legalHold,
+		SSEAlgorithm:         sseReq.Algorithm,
+		SSECustomerAlgorithm: custAlg,
+		SSECustomerKey:       custKey,
+		SSECustomerKeyMD5:    custMD5,
 	})
 	if err != nil {
 		return err
@@ -102,6 +112,7 @@ func (rc *requestContext) handleCreateMultipartUpload() error {
 	if u.ChecksumType.Valid() {
 		rc.w.Header().Set("x-amz-checksum-type", string(u.ChecksumType))
 	}
+	writeSSEResponseHeaders(rc.w.Header(), u.SSEAlgorithm, u.SSECustomerAlgorithm, u.SSECustomerKeyMD5)
 	return rc.writeXML(http.StatusOK, BuildInitiateMultipartUploadResult(u))
 }
 
@@ -133,6 +144,11 @@ func (rc *requestContext) handleUploadPart() error {
 	if err != nil {
 		return err
 	}
+	ssec, err := rc.parseReadSSECHeaders()
+	if err != nil {
+		return err
+	}
+	defer ssec.Clear()
 
 	bodyReader, resolveTrailer, idleR, err := rc.wrapRequestBody()
 	if err != nil {
@@ -144,14 +160,18 @@ func (rc *requestContext) handleUploadPart() error {
 	}()
 	checksumSpec.ResolveTrailer = resolveTrailer
 
+	custAlg, custKey, custMD5 := sseCustomerParams(ssec)
 	part, err := rc.svc.Store.UploadPart(rc.ctx(), storage.UploadPartInput{
-		Bucket:        bkt.Name,
-		Key:           rc.target.Key,
-		UploadID:      uploadID,
-		PartNumber:    partNumber,
-		ContentLength: rc.resolvedUploadContentLength(),
-		Body:          bodyReader,
-		Checksum:      checksumSpec,
+		Bucket:               bkt.Name,
+		Key:                  rc.target.Key,
+		UploadID:             uploadID,
+		PartNumber:           partNumber,
+		ContentLength:        rc.resolvedUploadContentLength(),
+		Body:                 bodyReader,
+		Checksum:             checksumSpec,
+		SSECustomerAlgorithm: custAlg,
+		SSECustomerKey:       custKey,
+		SSECustomerKeyMD5:    custMD5,
 	})
 	if err != nil {
 		return err
@@ -159,6 +179,7 @@ func (rc *requestContext) handleUploadPart() error {
 
 	rc.w.Header().Set("ETag", QuoteETag(part.ETag))
 	emitComputedChecksumHeader(rc.w, part.Checksum)
+	writeSSEResponseHeaders(rc.w.Header(), part.SSEAlgorithm, part.SSECustomerAlgorithm, part.SSECustomerKeyMD5)
 	rc.w.WriteHeader(http.StatusOK)
 	return nil
 }
@@ -195,6 +216,16 @@ func (rc *requestContext) handleUploadPartCopy() error {
 	if err != nil {
 		return err
 	}
+	dstSSEC, err := rc.parseReadSSECHeaders()
+	if err != nil {
+		return err
+	}
+	defer dstSSEC.Clear()
+	srcSSEC, err := rc.parseCopySourceSSECHeaders()
+	if err != nil {
+		return err
+	}
+	defer srcSSEC.Clear()
 
 	dstBkt, err := rc.loadBucket(rc.target.Bucket)
 	if err != nil {
@@ -218,16 +249,24 @@ func (rc *requestContext) handleUploadPartCopy() error {
 		return err
 	}
 
+	dstCustAlg, dstCustKey, dstCustMD5 := sseCustomerParams(dstSSEC)
+	srcCustAlg, srcCustKey, srcCustMD5 := sseCustomerParams(srcSSEC)
 	part, err := rc.svc.Store.UploadPartCopy(rc.ctx(), storage.UploadPartCopyInput{
-		SourceBucket:        srcBkt.Name,
-		SourceKey:           src.Key,
-		SourceVersionID:     src.VersionID,
-		DestBucket:          dstBkt.Name,
-		DestKey:             rc.target.Key,
-		UploadID:            uploadID,
-		PartNumber:          partNumber,
-		CopySourceRange:     copyRange,
-		SourcePreconditions: srcCond,
+		SourceBucket:                   srcBkt.Name,
+		SourceKey:                      src.Key,
+		SourceVersionID:                src.VersionID,
+		DestBucket:                     dstBkt.Name,
+		DestKey:                        rc.target.Key,
+		UploadID:                       uploadID,
+		PartNumber:                     partNumber,
+		CopySourceRange:                copyRange,
+		SourcePreconditions:            srcCond,
+		SSECustomerAlgorithm:           dstCustAlg,
+		SSECustomerKey:                 dstCustKey,
+		SSECustomerKeyMD5:              dstCustMD5,
+		CopySourceSSECustomerAlgorithm: srcCustAlg,
+		CopySourceSSECustomerKey:       srcCustKey,
+		CopySourceSSECustomerKeyMD5:    srcCustMD5,
 	})
 	if err != nil {
 		return err
@@ -235,6 +274,7 @@ func (rc *requestContext) handleUploadPartCopy() error {
 	if part.CopySourceVersionID != "" {
 		rc.w.Header().Set("x-amz-copy-source-version-id", part.CopySourceVersionID)
 	}
+	writeSSEResponseHeaders(rc.w.Header(), part.SSEAlgorithm, part.SSECustomerAlgorithm, part.SSECustomerKeyMD5)
 	return rc.writeXML(http.StatusOK, BuildCopyPartResult(part))
 }
 
@@ -292,6 +332,7 @@ func (rc *requestContext) handleCompleteMultipartUpload() error {
 
 	rc.w.Header().Set("ETag", QuoteETag(obj.ETag))
 	setWriteVersionHeader(rc.w, bkt, obj.VersionID)
+	writeObjectSSEResponseHeaders(rc.w.Header(), obj)
 	location := rc.objectLocationForKey(rc.target.Key)
 	return rc.writeXML(http.StatusOK, BuildCompleteMultipartUploadResult(location, bkt.Name, obj))
 }

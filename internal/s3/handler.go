@@ -36,6 +36,8 @@ type Config struct {
 	IdleTimeout time.Duration
 	// BaseURL optionally overrides external URL generation for Location XML elements.
 	BaseURL func(*http.Request) string
+	// DevMode indicates ephemeral development mode (allows plaintext HTTP SSE-C requests).
+	DevMode bool
 	// Logger optionally receives internal error diagnostics.
 	Logger *slog.Logger
 	// Now optionally overrides the wall clock used during SigV4 verification.
@@ -96,6 +98,9 @@ func buildRouteTable() map[routeKey]routeEntry {
 		{targetBucket, http.MethodDelete, subLifecycle}:         {metrics.S3OpDeleteBucketLifecycle, (*requestContext).handleDeleteBucketLifecycle},
 		{targetBucket, http.MethodGet, subObjectLock}:           {metrics.S3OpGetObjectLockConfiguration, (*requestContext).handleGetObjectLockConfiguration},
 		{targetBucket, http.MethodPut, subObjectLock}:           {metrics.S3OpPutObjectLockConfiguration, (*requestContext).handlePutObjectLockConfiguration},
+		{targetBucket, http.MethodGet, subEncryption}:           {metrics.S3OpGetBucketEncryption, (*requestContext).handleGetBucketEncryption},
+		{targetBucket, http.MethodPut, subEncryption}:           {metrics.S3OpPutBucketEncryption, (*requestContext).handlePutBucketEncryption},
+		{targetBucket, http.MethodDelete, subEncryption}:        {metrics.S3OpDeleteBucketEncryption, (*requestContext).handleDeleteBucketEncryption},
 		{targetBucket, http.MethodGet, subPolicy}:               {metrics.S3OpGetBucketPolicy, (*requestContext).handleGetBucketPolicy},
 		{targetBucket, http.MethodPut, subPolicy}:               {metrics.S3OpPutBucketPolicy, (*requestContext).handlePutBucketPolicy},
 		{targetBucket, http.MethodDelete, subPolicy}:            {metrics.S3OpDeleteBucketPolicy, (*requestContext).handleDeleteBucketPolicy},
@@ -237,7 +242,7 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 	case targetBucket:
 		switch sub {
 		case subNone, subListType, subUploads, subLocation, subVersioning, subVersions, subTagging, subLifecycle,
-			subObjectLock, subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
+			subObjectLock, subEncryption, subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
 			return true
 		case subRetention, subLegalHold, subUploadID, subPartNumber, subPartNumberUploadID, subAttributes, subRenameObject:
 			return false
@@ -248,7 +253,7 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 		switch sub {
 		case subNone, subUploads, subTagging, subRetention, subLegalHold, subACL, subUploadID, subPartNumber, subPartNumberUploadID, subAttributes, subRenameObject:
 			return true
-		case subListType, subLocation, subVersioning, subVersions, subLifecycle, subObjectLock, subPolicy, subCORS, subDelete, subOwnershipControls:
+		case subListType, subLocation, subVersioning, subVersions, subLifecycle, subObjectLock, subEncryption, subPolicy, subCORS, subDelete, subOwnershipControls:
 			return false
 		default:
 			return false
@@ -283,7 +288,7 @@ func validateVersionIDParam(target requestTarget, method string) error {
 	case subTagging, subRetention, subLegalHold, subACL, subAttributes:
 		return nil
 	case subListType, subUploads, subLocation, subVersioning, subVersions, subLifecycle,
-		subObjectLock, subPolicy, subCORS, subDelete, subOwnershipControls,
+		subObjectLock, subEncryption, subPolicy, subCORS, subDelete, subOwnershipControls,
 		subUploadID, subPartNumberUploadID, subRenameObject:
 		return invalidArgError("versionId query parameter is not valid for this subresource.")
 	default:

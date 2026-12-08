@@ -1984,6 +1984,48 @@
           }
         }
       }
+    },
+    "/snowy/api/v1/encryption/rotate": {
+      "post": {
+        "tags": ["Encryption"],
+        "operationId": "rotateEncryptionKeys",
+        "summary": "Re-wrap previous-key SSE-S3 DEKs and encrypted S3 credentials onto the current master secret key (admin only)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Key rotation summary",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/EncryptionRotateResult" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (admin role required)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "Persistent secret key missing or stored envelope cannot be decrypted by configured keys",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2357,6 +2399,15 @@
           },
           "size": { "type": "integer", "format": "int64", "minimum": 0 },
           "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "EncryptionRotateResult": {
+        "type": "object",
+        "required": ["rewrapped_blobs", "rewrapped_credentials", "skipped_current"],
+        "properties": {
+          "rewrapped_blobs": { "type": "integer", "format": "int64", "minimum": 0 },
+          "rewrapped_credentials": { "type": "integer", "format": "int64", "minimum": 0 },
+          "skipped_current": { "type": "integer", "format": "int64", "minimum": 0 }
         }
       },
       "ScanBucketRequest": {
