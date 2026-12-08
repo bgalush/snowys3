@@ -59,6 +59,7 @@ type Config struct {
 	WorkerConcurrency         int
 	DefaultBucketType         storage.StorageType
 	AllowMemberBucketCreate   bool
+	DefaultBlockPublicAccess  bool
 	MemoryMaxBytes            int64
 	DiskMaxBytes              int64
 	DiskMinFreeBytes          int64
@@ -180,6 +181,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		WorkerConcurrency:         cfg.WorkerConcurrency,
 		DefaultBucketType:         cfg.DefaultBucketType,
 		AllowMemberBucketCreate:   cfg.AllowMemberBucketCreate,
+		DefaultBlockPublicAccess:  cfg.DefaultBlockPublicAccess,
 		MemoryMaxBytes:            cfg.MemoryMaxBytes,
 		DiskMaxBytes:              cfg.DiskMaxBytes,
 		DiskMinFreeBytes:          cfg.DiskMinFreeBytes,

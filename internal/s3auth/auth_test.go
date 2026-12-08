@@ -460,6 +460,26 @@ func TestAuthorizeCapabilityMatrixAndFilterListBuckets(t *testing.T) {
 	if err := s3auth.AuthorizeAnonymous(&publicBucket, storage.AccessPublic); err != nil {
 		t.Fatalf("anon public on AccessPublic: %v", err)
 	}
+	restrictedPublic := publicBucket
+	restrictedPublic.PublicAccessBlock = &storage.PublicAccessBlock{RestrictPublicBuckets: true}
+	if err := s3auth.AuthorizeAnonymous(&restrictedPublic, storage.AccessDownload); !errors.Is(err, s3auth.ErrAccessDenied) {
+		t.Fatalf("anon download on RestrictPublicBuckets err = %v, want ErrAccessDenied", err)
+	}
+	if err := s3auth.AuthorizeAnonymous(&restrictedPublic, storage.AccessPublic); !errors.Is(err, s3auth.ErrAccessDenied) {
+		t.Fatalf("anon public on RestrictPublicBuckets err = %v, want ErrAccessDenied", err)
+	}
+	restrictedDL := dlBucket
+	restrictedDL.PublicAccessBlock = &storage.PublicAccessBlock{RestrictPublicBuckets: true}
+	if err := s3auth.AuthorizeAnonymous(&restrictedDL, storage.AccessDownload); !errors.Is(err, s3auth.ErrAccessDenied) {
+		t.Fatalf("anon download on AccessDownload + RestrictPublicBuckets err = %v, want ErrAccessDenied", err)
+	}
+	// Authenticated owner remains unaffected by RestrictPublicBuckets.
+	restrictedOwned := ownedBucket
+	restrictedOwned.AnonymousAccess = storage.AccessPublic
+	restrictedOwned.PublicAccessBlock = &storage.PublicAccessBlock{RestrictPublicBuckets: true}
+	if err := s3auth.Authorize(ctx, memberInherit, &restrictedOwned, s3auth.AuthzRequest{Action: models.PermRead, Key: "k"}); err != nil {
+		t.Fatalf("owner authz on RestrictPublicBuckets bucket: %v", err)
+	}
 
 	// CanCreateBucket / CanDeleteBucket checks.
 	if err := s3auth.CanCreateBucket(ctx, memberInherit, false); !errors.Is(err, s3auth.ErrAccessDenied) {

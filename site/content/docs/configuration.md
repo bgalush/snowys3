@@ -59,6 +59,7 @@ Configuration resolves in strict order (highest to lowest):
 | `--bootstrap-admin-username` | `SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME` | *(unset)* | Declarative first-boot `human` `admin` username (must be paired with `--bootstrap-admin-password`). |
 | `--bootstrap-admin-password` | `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD` / `*_FILE` | *(unset)* | Declarative first-boot `human` `admin` password (must be paired with `--bootstrap-admin-username`). |
 | `--allow-member-bucket-create` | `SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE` | `true` | Allow `member` principals to create buckets (becoming `owner_id` with default bucket quotas). |
+| `--default-block-public-access` | `SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS` | `false` | Automatically persist all four S3 Public Access Block flags (`BlockPublicAcls`, `IgnorePublicAcls`, `BlockPublicPolicy`, `RestrictPublicBuckets`) as `true` on every newly created bucket (via S3 `CreateBucket` or Control-Plane `POST /snowy/api/v1/buckets`), blocking public bucket creation with `403 Forbidden`. |
 
 ### Quotas & Storage Limits
 

@@ -98,6 +98,9 @@ Host commands operate locally on the host and **never** inherit client flags (`-
 | `snowy bucket encryption get <bucket>` | Show the bucket's default S3 server-side encryption configuration (`AES256` in `table`, `json`, or `yaml`; returns the S3 `404 ServerSideEncryptionConfigurationNotFoundError` error when unset). |
 | `snowy bucket encryption enable <bucket>` | Enable default `SSE-S3` (`AES256`) encryption on a `cas` or `memory` bucket (`PutBucketEncryption`; rejected with `400 InvalidBucketState` on `filetree`). |
 | `snowy bucket encryption delete <bucket> [-y]` | Remove default server-side encryption from a bucket (`DeleteBucketEncryption`). |
+| `snowy bucket public-access-block get <bucket>` | Show the bucket's Public Access Block configuration (`table`, `json`, or `yaml`; `admin`, `auditor`, or bucket owner; returns `404` when unset). |
+| `snowy bucket public-access-block set <bucket> [--all] [--block-public-acls] [--ignore-public-acls] [--block-public-policy] [--restrict-public-buckets]` | Configure Public Access Block flags on a bucket via the Control Plane (`admin` or bucket owner; `--all` enables all four flags and can be combined with explicit `=false` overrides). |
+| `snowy bucket public-access-block delete <bucket> [-y]` | Remove Public Access Block configuration from a bucket idempotently (`admin` or bucket owner). |
 | `snowy bucket lifecycle get <bucket>` | Display the bucket's current S3 Lifecycle configuration (`table`, `json`, `yaml`, or `xml`). |
 | `snowy bucket lifecycle set <bucket> -f/--file <path\|->` | Upload an S3 Lifecycle XML configuration from a local file or `stdin` (`-`). |
 | `snowy bucket lifecycle delete <bucket> [-y]` | Remove the bucket's S3 Lifecycle configuration. |
@@ -241,6 +244,12 @@ snowy s3 cp \
   --sse-c-copy-source-key-file ./customer.key \
   --sse-c-key-file ./customer-new.key \
   s3://vault/private.bin s3://vault/private-rekeyed.bin
+
+# Configure Bucket Public Access Block flags
+snowy bucket public-access-block set vault --all
+snowy bucket public-access-block get vault -o json
+snowy bucket public-access-block set vault --block-public-policy=false --restrict-public-buckets=true
+snowy bucket public-access-block delete vault -y
 
 # Trigger online master key rotation (admin, after booting with --previous-secret-keys)
 snowy encryption rotate -o json

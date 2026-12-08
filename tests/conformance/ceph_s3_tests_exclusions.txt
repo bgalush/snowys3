@@ -74,6 +74,17 @@ s3tests/functional/test_s3.py::test_bucket_listv2_objects_anonymous
 # PutBucketPolicy strictly maps anonymous read-only policies
 # (AccessDownload / AccessPublic); Deny, Condition, NotPrincipal/NotAction,
 # user ARNs, write policies, key-prefix policies, IAM, and STS are out of scope.
+# Bucket Public Access Block (?publicAccessBlock: Put/Get/DeletePublicAccessBlock,
+# BlockPublicPolicy, RestrictPublicBuckets) is SUPPORTED and active across both
+# cas and filetree (test_get_undefined_public_block, test_put_public_block,
+# test_block_public_policy, test_block_public_restrict_public_buckets,
+# test_put_get_delete_public_block).
+# Excluded here:
+# - policy_status: upstream Ceph RGW tests assert 200 IsPublic=false with no
+#   bucket policy (AWS S3 & SnowyS3 return 404 NoSuchBucketPolicy) or rely on
+#   public ACLs / s3:ListBucket-only policies / Condition / IAM principal ARNs.
+# - test_get_public_block_deny_bucket_policy: requires Effect=Deny bucket policy.
+# - test_block_public_policy_with_principal: requires IAM principal ARN policy.
 # -----------------------------------------------------------------------------
 bucket_policy
 test_iam
@@ -81,9 +92,8 @@ test_sts
 web_identity
 assume_role
 policy_status
-public_access_block
-public_block
-block_public
+s3tests/functional/test_s3.py::test_get_public_block_deny_bucket_policy
+s3tests/functional/test_s3.py::test_block_public_policy_with_principal
 access_point
 iam_account
 account_

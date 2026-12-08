@@ -63,4 +63,8 @@ type Backend interface {
 	GetBucketEncryption(ctx context.Context, bucket string) (string, error)
 	PutBucketEncryption(ctx context.Context, bucket string, algorithm string) error
 	DeleteBucketEncryption(ctx context.Context, bucket string) error
+
+	GetPublicAccessBlock(ctx context.Context, bucket string) (PublicAccessBlock, error)
+	PutPublicAccessBlock(ctx context.Context, bucket string, cfg PublicAccessBlock) error
+	DeletePublicAccessBlock(ctx context.Context, bucket string) error
 }

@@ -743,10 +743,12 @@ func TestPolicyAnonymousBoundaryCORSAndUnrecognizedSubresources(t *testing.T) {
 		{http.MethodDelete, "/pub-bkt?replication"},
 		{http.MethodGet, "/pub-bkt?accelerate"},
 		{http.MethodGet, "/pub-bkt?requestPayment"},
-		{http.MethodGet, "/pub-bkt?publicAccessBlock"},
+		{http.MethodGet, "/pub-bkt?logging"},
 		{http.MethodGet, "/pub-bkt/hello.txt?restore"},
 		{http.MethodGet, "/pub-bkt/hello.txt?location"},
 		{http.MethodGet, "/pub-bkt/hello.txt?encryption"},
+		{http.MethodGet, "/pub-bkt/hello.txt?publicAccessBlock"},
+		{http.MethodGet, "/pub-bkt/hello.txt?policyStatus"},
 		{http.MethodDelete, "/pub-bkt/hello.txt?policy"},
 	} {
 		r := env.do(env.newSignedReq(tc.method, tc.target, "", nil, cred, "", nil))

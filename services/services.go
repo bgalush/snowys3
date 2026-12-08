@@ -46,6 +46,7 @@ type Options struct {
 	Store                     *storage.Store
 	DefaultBucketType         storage.StorageType
 	AllowMemberBucketCreate   bool
+	DefaultBlockPublicAccess  bool
 	MemoryMaxBytes            int64
 	DiskMaxBytes              int64
 	DiskMinFreeBytes          int64
@@ -87,6 +88,7 @@ type Services struct {
 	Store                     *storage.Store
 	DefaultBucketType         storage.StorageType
 	AllowMemberBucketCreate   bool
+	DefaultBlockPublicAccess  bool
 	DefaultBucketMaxBytes     int64
 	DefaultBucketMaxObjects   int64
 	MultipartTTL              time.Duration
@@ -168,6 +170,7 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			Store:                     store,
 			DefaultBucketType:         resolveDefaultBucketType(opts),
 			AllowMemberBucketCreate:   opts.AllowMemberBucketCreate,
+			DefaultBlockPublicAccess:  opts.DefaultBlockPublicAccess,
 			DefaultBucketMaxBytes:     opts.DefaultBucketMaxBytes,
 			DefaultBucketMaxObjects:   opts.DefaultBucketMaxObjects,
 			MultipartTTL:              ttl,

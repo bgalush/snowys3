@@ -466,6 +466,14 @@ func buildCreateBucketInput(ctx context.Context, svc *services.Services, in Crea
 		anonAccess = *in.AnonymousAccess
 	}
 
+	var defaultPAB *storage.PublicAccessBlock
+	if svc.DefaultBlockPublicAccess {
+		if anonAccess != storage.AccessPrivate {
+			return storage.CreateBucketInput{}, auth.Deny("Public bucket access is blocked by the server's default Public Access Block policy.")
+		}
+		defaultPAB = storage.BlockAllPublicAccess()
+	}
+
 	var corsRules string
 	if in.CORSRules != nil && *in.CORSRules != "" {
 		if err := ValidateCORSRulesJSON(*in.CORSRules); err != nil {
@@ -489,6 +497,7 @@ func buildCreateBucketInput(ctx context.Context, svc *services.Services, in Crea
 		AnonymousAccess:   anonAccess,
 		CORSRules:         corsRules,
 		ObjectLockEnabled: in.ObjectLockEnabled,
+		PublicAccessBlock: defaultPAB,
 		MaxBytes:          maxBytes,
 		MaxObjects:        maxObjects,
 	}, nil
@@ -501,6 +510,9 @@ func buildUpdateBucketInput(ctx context.Context, current storage.Bucket, in Upda
 	if in.SetAnonymousAccess {
 		if !in.AnonymousAccess.Valid() {
 			return storage.UpdateBucketInput{}, false, invalidField("anonymous_access", "The selected anonymous_access is invalid.")
+		}
+		if in.AnonymousAccess != storage.AccessPrivate && current.PublicAccessBlock.BlocksPublicPolicy() {
+			return storage.UpdateBucketInput{}, false, auth.Deny("Public bucket access is blocked by the bucket's Public Access Block configuration.")
 		}
 		out.AnonymousAccess = new(in.AnonymousAccess)
 		changed = true
@@ -606,6 +618,8 @@ func mapBucketStorageError(err error) error {
 		return conflictErr("Bucket is not empty.")
 	case errors.Is(err, storage.ErrObjectLocked):
 		return conflictErr("Bucket contains locked object versions that cannot be deleted.")
+	case errors.Is(err, storage.ErrPublicPolicyBlocked):
+		return auth.Deny("Public bucket access is blocked by the bucket's Public Access Block configuration.")
 	case errors.Is(err, storage.ErrInvalidBucketState):
 		return conflictErr(err.Error())
 	case errors.Is(err, storage.ErrNoSuchBucket):

@@ -94,6 +94,11 @@ base_sentinels = (
     "s3tests/functional/test_s3.py::test_list_buckets_paginated",
     "s3tests/functional/test_s3.py::test_object_content_encoding_aws_chunked",
     "s3tests/functional/test_s3.py::test_put_obj_with_tags",
+    "s3tests/functional/test_s3.py::test_get_undefined_public_block",
+    "s3tests/functional/test_s3.py::test_put_public_block",
+    "s3tests/functional/test_s3.py::test_block_public_policy",
+    "s3tests/functional/test_s3.py::test_block_public_restrict_public_buckets",
+    "s3tests/functional/test_s3.py::test_put_get_delete_public_block",
 )
 versioning_sentinels = (
     "s3tests/functional/test_s3.py::test_versioning_bucket_create_suspend",
@@ -252,8 +257,8 @@ verify_junit_xml() {
 	local backend="$2"
 	local min_executed
 	case "$backend" in
-	cas) min_executed=353 ;;
-	filetree) min_executed=231 ;;
+	cas) min_executed=358 ;;
+	filetree) min_executed=236 ;;
 	*) min_executed=1 ;;
 	esac
 

@@ -1,0 +1,54 @@
+# End-to-end testscript for Bucket Public Access Block CLI commands and
+# `snowy serve --default-block-public-access`.
+
+[!exec:sh] skip 'requires POSIX sh for background server readiness wait'
+
+# 1. Start server with --default-block-public-access enabled on dedicated port 19910.
+exec snowy serve --dev --default-block-public-access --listen=127.0.0.1:19910 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+exec sh -c 'for i in $(seq 1 80); do snowy status --addr=http://127.0.0.1:19910 >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1'
+
+exec snowy login --addr=http://127.0.0.1:19910 --username=admin --password=supersecretpass
+
+# 2. Newly created bucket inherits all 4 PAB flags as true and rejects --access=public.
+! exec snowy bucket create blocked-pub --access=public
+stderr '403|Forbidden|blocked'
+
+exec snowy bucket create guarded
+exec snowy bucket public-access-block get guarded
+stdout 'BLOCK_PUBLIC_ACLS\s+true'
+stdout 'IGNORE_PUBLIC_ACLS\s+true'
+stdout 'BLOCK_PUBLIC_POLICY\s+true'
+stdout 'RESTRICT_PUBLIC_BUCKETS\s+true'
+
+# Updating access to public is rejected while block_public_policy is true.
+! exec snowy bucket update guarded --access=public
+stderr '403|Forbidden|blocked'
+
+# 3. Update flags selectively with `set` and inspect JSON output.
+exec snowy bucket public-access-block set guarded --block-public-acls=true --ignore-public-acls=false --block-public-policy=false --restrict-public-buckets=true -o json
+stdout '"bucket": "guarded"'
+stdout '"block_public_acls": true'
+stdout '"ignore_public_acls": false'
+stdout '"block_public_policy": false'
+stdout '"restrict_public_buckets": true'
+
+# With block_public_policy=false, updating access to public now succeeds.
+exec snowy bucket update guarded --access=public
+stdout 'ACCESS\s+public'
+
+# 4. Delete PAB requires -y in non-interactive mode, then clears configuration.
+! exec snowy bucket public-access-block delete guarded
+stderr '-y'
+
+exec snowy bucket public-access-block delete guarded -y
+stdout 'Deleted public access block configuration for bucket guarded\.'
+
+! exec snowy bucket public-access-block get guarded
+stderr 'not found|404'
+
+# 5. Re-enable all flags via --all.
+exec snowy bucket public-access-block set guarded --all -o yaml
+stdout 'block_public_acls: true'
+stdout 'ignore_public_acls: true'
+stdout 'block_public_policy: true'
+stdout 'restrict_public_buckets: true'

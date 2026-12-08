@@ -260,6 +260,15 @@ func classifyBucketControlAction(method string, parts []string) string {
 		if len(parts) >= 4 && parts[3] == "run" {
 			return "ControlPlane.RunBucketLifecycle"
 		}
+	case "public-access-block":
+		switch method {
+		case http.MethodGet:
+			return "ControlPlane.GetBucketPublicAccessBlock"
+		case http.MethodPut:
+			return "ControlPlane.PutBucketPublicAccessBlock"
+		case http.MethodDelete:
+			return "ControlPlane.DeleteBucketPublicAccessBlock"
+		}
 	}
 	return "ControlPlane." + method + ".buckets"
 }

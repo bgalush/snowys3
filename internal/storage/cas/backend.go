@@ -170,6 +170,13 @@ func (b *Backend) CreateBucket(ctx context.Context, in storage.CreateBucketInput
 	if in.MaxBytes < 0 || in.MaxObjects < 0 {
 		return storage.Bucket{}, fmt.Errorf("%w: bucket quota limits must be non-negative", storage.ErrInvalidArgument)
 	}
+	if access != storage.AccessPrivate && in.PublicAccessBlock.BlocksPublicPolicy() {
+		return storage.Bucket{}, storage.ErrPublicPolicyBlocked
+	}
+	pabJSON, err := storage.EncodePublicAccessBlockJSON(in.PublicAccessBlock)
+	if err != nil {
+		return storage.Bucket{}, err
+	}
 
 	return sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) (storage.Bucket, error) {
 		now := date.Now(txCtx).UTC()
@@ -183,20 +190,21 @@ func (b *Backend) CreateBucket(ctx context.Context, in storage.CreateBucketInput
 			versioningStatus = storage.VersioningEnabled
 		}
 		id, err := db.Table("buckets").InsertGetID(txCtx, db.Values{
-			"name":                in.Name,
-			"storage_type":        string(storage.StorageCAS),
-			"owner_id":            in.OwnerID,
-			"anonymous_access":    string(access),
-			"cors_rules":          corsRules,
-			"versioning_status":   versioningStatus,
-			"object_lock_enabled": in.ObjectLockEnabled,
-			"max_bytes":           in.MaxBytes,
-			"max_objects":         in.MaxObjects,
-			"logical_bytes":       int64(0),
-			"object_count":        int64(0),
-			"dirty_scan":          false,
-			"created_at":          now,
-			"updated_at":          now,
+			"name":                       in.Name,
+			"storage_type":               string(storage.StorageCAS),
+			"owner_id":                   in.OwnerID,
+			"anonymous_access":           string(access),
+			"cors_rules":                 corsRules,
+			"versioning_status":          versioningStatus,
+			"object_lock_enabled":        in.ObjectLockEnabled,
+			"public_access_block_config": pabJSON,
+			"max_bytes":                  in.MaxBytes,
+			"max_objects":                in.MaxObjects,
+			"logical_bytes":              int64(0),
+			"object_count":               int64(0),
+			"dirty_scan":                 false,
+			"created_at":                 now,
+			"updated_at":                 now,
 		})
 		if err != nil {
 			if db.IsUniqueViolation(err) {
@@ -244,6 +252,9 @@ func (b *Backend) UpdateBucket(ctx context.Context, in storage.UpdateBucketInput
 		}
 		vals := db.Values{"updated_at": date.Now(txCtx).UTC()}
 		if in.AnonymousAccess != nil {
+			if *in.AnonymousAccess != storage.AccessPrivate && cur.PublicAccessBlock.BlocksPublicPolicy() {
+				return storage.Bucket{}, storage.ErrPublicPolicyBlocked
+			}
 			vals["anonymous_access"] = string(*in.AnonymousAccess)
 		}
 		if in.CORSRules != nil {
@@ -3927,6 +3938,47 @@ func (b *Backend) DeleteBucketEncryption(ctx context.Context, bucket string) err
 	})
 }
 
+// GetPublicAccessBlock returns the bucket's Public Access Block configuration
+// or storage.ErrNoSuchPublicAccessBlockConfiguration when unset.
+func (b *Backend) GetPublicAccessBlock(ctx context.Context, bucket string) (storage.PublicAccessBlock, error) {
+	bkt, err := selectCASBucketByName(ctx, bucket)
+	if err != nil {
+		return storage.PublicAccessBlock{}, err
+	}
+	if bkt.PublicAccessBlock == nil {
+		return storage.PublicAccessBlock{}, storage.ErrNoSuchPublicAccessBlockConfiguration
+	}
+	return *bkt.PublicAccessBlock, nil
+}
+
+// PutPublicAccessBlock persists the bucket's Public Access Block configuration.
+func (b *Backend) PutPublicAccessBlock(ctx context.Context, bucket string, cfg storage.PublicAccessBlock) error {
+	encoded, err := storage.EncodePublicAccessBlockJSON(&cfg)
+	if err != nil {
+		return err
+	}
+	return b.gate.Write(ctx, func(txCtx context.Context) error {
+		bkt, err := selectCASBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET public_access_block_config = ?, updated_at = ? WHERE id = ?", encoded, date.Now(txCtx).UTC(), bkt.ID)
+		return err
+	})
+}
+
+// DeletePublicAccessBlock clears the bucket's Public Access Block configuration idempotently.
+func (b *Backend) DeletePublicAccessBlock(ctx context.Context, bucket string) error {
+	return b.gate.Write(ctx, func(txCtx context.Context) error {
+		bkt, err := selectCASBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET public_access_block_config = '', updated_at = ? WHERE id = ?", date.Now(txCtx).UTC(), bkt.ID)
+		return err
+	})
+}
+
 // --- Staging, Disk Promotion, and Eager Unlink Helpers ---
 
 type stagedBlob struct {
@@ -4481,33 +4533,35 @@ func derefString(p *string) string {
 	return *p
 }
 
-const bucketSelectColumns = `id, name, storage_type, owner_id, anonymous_access, cors_rules, versioning_status, object_lock_enabled, object_lock_default_mode, object_lock_default_days, object_lock_default_years, default_sse_algorithm, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan, created_at, updated_at`
+const bucketSelectColumns = `id, name, storage_type, owner_id, anonymous_access, cors_rules, versioning_status, object_lock_enabled, object_lock_default_mode, object_lock_default_days, object_lock_default_years, default_sse_algorithm, public_access_block_config, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan, created_at, updated_at`
 
 type bucketRow struct {
-	ID                     int64     `db:"id"`
-	Name                   string    `db:"name"`
-	StorageType            string    `db:"storage_type"`
-	OwnerID                *int64    `db:"owner_id"`
-	AnonymousAccess        string    `db:"anonymous_access"`
-	CORSRules              *string   `db:"cors_rules"`
-	VersioningStatus       string    `db:"versioning_status"`
-	ObjectLockEnabled      bool      `db:"object_lock_enabled"`
-	ObjectLockDefaultMode  *string   `db:"object_lock_default_mode"`
-	ObjectLockDefaultDays  *int      `db:"object_lock_default_days"`
-	ObjectLockDefaultYears *int      `db:"object_lock_default_years"`
-	DefaultSSEAlgorithm    *string   `db:"default_sse_algorithm"`
-	TagsJSON               string    `db:"tags_json"`
-	LifecycleJSON          *string   `db:"lifecycle_json"`
-	MaxBytes               int64     `db:"max_bytes"`
-	MaxObjects             int64     `db:"max_objects"`
-	LogicalBytes           int64     `db:"logical_bytes"`
-	ObjectCount            int64     `db:"object_count"`
-	DirtyScan              bool      `db:"dirty_scan"`
-	CreatedAt              time.Time `db:"created_at"`
-	UpdatedAt              time.Time `db:"updated_at"`
+	ID                      int64     `db:"id"`
+	Name                    string    `db:"name"`
+	StorageType             string    `db:"storage_type"`
+	OwnerID                 *int64    `db:"owner_id"`
+	AnonymousAccess         string    `db:"anonymous_access"`
+	CORSRules               *string   `db:"cors_rules"`
+	VersioningStatus        string    `db:"versioning_status"`
+	ObjectLockEnabled       bool      `db:"object_lock_enabled"`
+	ObjectLockDefaultMode   *string   `db:"object_lock_default_mode"`
+	ObjectLockDefaultDays   *int      `db:"object_lock_default_days"`
+	ObjectLockDefaultYears  *int      `db:"object_lock_default_years"`
+	DefaultSSEAlgorithm     *string   `db:"default_sse_algorithm"`
+	PublicAccessBlockConfig string    `db:"public_access_block_config"`
+	TagsJSON                string    `db:"tags_json"`
+	LifecycleJSON           *string   `db:"lifecycle_json"`
+	MaxBytes                int64     `db:"max_bytes"`
+	MaxObjects              int64     `db:"max_objects"`
+	LogicalBytes            int64     `db:"logical_bytes"`
+	ObjectCount             int64     `db:"object_count"`
+	DirtyScan               bool      `db:"dirty_scan"`
+	CreatedAt               time.Time `db:"created_at"`
+	UpdatedAt               time.Time `db:"updated_at"`
 }
 
 func (r bucketRow) toStorageBucket() storage.Bucket {
+	pab, _ := storage.DecodePublicAccessBlockJSON(r.PublicAccessBlockConfig)
 	return storage.Bucket{
 		ID:                  r.ID,
 		Name:                r.Name,
@@ -4519,6 +4573,7 @@ func (r bucketRow) toStorageBucket() storage.Bucket {
 		ObjectLockEnabled:   r.ObjectLockEnabled,
 		ObjectLockDefault:   storage.ObjectLockDefaultFromColumns(r.ObjectLockDefaultMode, r.ObjectLockDefaultDays, r.ObjectLockDefaultYears),
 		DefaultSSEAlgorithm: derefString(r.DefaultSSEAlgorithm),
+		PublicAccessBlock:   pab,
 		LifecycleJSON:       derefString(r.LifecycleJSON),
 		MaxBytes:            r.MaxBytes,
 		MaxObjects:          r.MaxObjects,

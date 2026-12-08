@@ -72,6 +72,7 @@ type Config struct {
 	WorkerConcurrency         int
 	DefaultBucketType         storage.StorageType
 	AllowMemberBucketCreate   bool
+	DefaultBlockPublicAccess  bool
 	MemoryMaxBytes            int64
 	DiskMaxBytes              int64
 	DiskMinFreeBytes          int64
@@ -350,6 +351,7 @@ func New(cfg Config) (*laravel.App, error) {
 		Store:                     store,
 		DefaultBucketType:         defaultBucketType,
 		AllowMemberBucketCreate:   cfg.AllowMemberBucketCreate,
+		DefaultBlockPublicAccess:  cfg.DefaultBlockPublicAccess,
 		MemoryMaxBytes:            cfg.MemoryMaxBytes,
 		DiskMaxBytes:              cfg.DiskMaxBytes,
 		DiskMinFreeBytes:          cfg.DiskMinFreeBytes,
