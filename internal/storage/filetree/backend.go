@@ -274,7 +274,11 @@ func (fb *FiletreeBackend) ListBuckets(ctx context.Context) ([]storage.Bucket, e
 	}
 	out := make([]storage.Bucket, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, r.toStorage())
+		bkt, convErr := r.toStorage()
+		if convErr != nil {
+			return nil, convErr
+		}
+		out = append(out, bkt)
 	}
 	return out, nil
 }
@@ -3822,9 +3826,15 @@ type bucketRow struct {
 	UpdatedAt               time.Time `db:"updated_at"`
 }
 
-func (r bucketRow) toStorage() storage.Bucket {
-	pab, _ := storage.DecodePublicAccessBlockJSON(r.PublicAccessBlockConfig)
-	websiteCfg, _ := storage.DecodeWebsiteConfigJSON(r.WebsiteConfig)
+func (r bucketRow) toStorage() (storage.Bucket, error) {
+	pab, err := storage.DecodePublicAccessBlockJSON(r.PublicAccessBlockConfig)
+	if err != nil {
+		return storage.Bucket{}, fmt.Errorf("decode public_access_block_config for bucket %q: %w", r.Name, err)
+	}
+	websiteCfg, err := storage.DecodeWebsiteConfigJSON(r.WebsiteConfig)
+	if err != nil {
+		return storage.Bucket{}, fmt.Errorf("decode website_config for bucket %q: %w", r.Name, err)
+	}
 	return storage.Bucket{
 		ID:                r.ID,
 		Name:              r.Name,
@@ -3843,7 +3853,7 @@ func (r bucketRow) toStorage() storage.Bucket {
 		DirtyScan:         r.DirtyScan,
 		CreatedAt:         r.CreatedAt,
 		UpdatedAt:         r.UpdatedAt,
-	}
+	}, nil
 }
 
 func selectBucketRowByName(ctx context.Context, name string) (bucketRow, error) {
@@ -3868,7 +3878,7 @@ func selectBucketByName(ctx context.Context, name string) (storage.Bucket, error
 	if err != nil {
 		return storage.Bucket{}, err
 	}
-	return row.toStorage(), nil
+	return row.toStorage()
 }
 
 func selectBucketByID(ctx context.Context, id int64) (storage.Bucket, error) {
@@ -3885,7 +3895,7 @@ func selectBucketByID(ctx context.Context, id int64) (storage.Bucket, error) {
 		}
 		return storage.Bucket{}, err
 	}
-	return row.toStorage(), nil
+	return row.toStorage()
 }
 
 type objectRow struct {

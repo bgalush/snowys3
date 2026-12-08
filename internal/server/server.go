@@ -344,6 +344,12 @@ func ValidatePublicURLAndS3Domain(publicURL, s3Domain string) error {
 func ValidateWebsiteRoutingConfig(publicURL, s3Domain, websiteDomain string, customDomains []string) (string, []string, error) {
 	s3Domain = strings.ToLower(strings.Trim(strings.TrimSpace(s3Domain), "."))
 	normWeb := strings.ToLower(strings.Trim(strings.TrimSpace(websiteDomain), "."))
+	var pubHost string
+	if rawPub := strings.TrimSpace(publicURL); rawPub != "" {
+		if parsed, err := url.Parse(rawPub); err == nil {
+			pubHost = strings.ToLower(strings.TrimRight(strings.TrimSpace(parsed.Hostname()), "."))
+		}
+	}
 	if normWeb != "" {
 		if err := validateDomainName("website-domain", normWeb); err != nil {
 			return "", nil, err
@@ -351,13 +357,8 @@ func ValidateWebsiteRoutingConfig(publicURL, s3Domain, websiteDomain string, cus
 		if s3Domain != "" && (normWeb == s3Domain || strings.HasSuffix(normWeb, "."+s3Domain)) {
 			return "", nil, fmt.Errorf("website-domain %q conflicts with s3-domain %q (virtual-hosted S3 routing takes precedence)", normWeb, s3Domain)
 		}
-		if rawPub := strings.TrimSpace(publicURL); rawPub != "" {
-			if parsed, err := url.Parse(rawPub); err == nil {
-				pubHost := strings.ToLower(strings.TrimRight(strings.TrimSpace(parsed.Hostname()), "."))
-				if pubHost != "" && (pubHost == normWeb || strings.HasSuffix(pubHost, "."+normWeb)) {
-					return "", nil, fmt.Errorf("website-domain %q conflicts with public-url host %q (primary control-plane routing takes precedence)", normWeb, pubHost)
-				}
-			}
+		if pubHost != "" && (pubHost == normWeb || strings.HasSuffix(pubHost, "."+normWeb)) {
+			return "", nil, fmt.Errorf("website-domain %q conflicts with public-url host %q (primary control-plane routing takes precedence)", normWeb, pubHost)
 		}
 	}
 
@@ -370,6 +371,15 @@ func ValidateWebsiteRoutingConfig(publicURL, s3Domain, websiteDomain string, cus
 		}
 		if err := validateDomainName("website-custom-domains", h); err != nil {
 			return "", nil, err
+		}
+		if h == "localhost" || net.ParseIP(h) != nil {
+			return "", nil, fmt.Errorf("website-custom-domains entry %q cannot be localhost or an IP address (primary control-plane routing takes precedence)", h)
+		}
+		if s3Domain != "" && (h == s3Domain || strings.HasSuffix(h, "."+s3Domain)) {
+			return "", nil, fmt.Errorf("website-custom-domains entry %q conflicts with s3-domain %q (S3 routing takes precedence)", h, s3Domain)
+		}
+		if pubHost != "" && h == pubHost {
+			return "", nil, fmt.Errorf("website-custom-domains entry %q conflicts with public-url host %q (primary control-plane routing takes precedence)", h, pubHost)
 		}
 		if _, dup := seen[h]; dup {
 			continue

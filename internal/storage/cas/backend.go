@@ -235,7 +235,11 @@ func (b *Backend) ListBuckets(ctx context.Context) ([]storage.Bucket, error) {
 	}
 	out := make([]storage.Bucket, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, r.toStorageBucket())
+		bkt, convErr := r.toStorageBucket()
+		if convErr != nil {
+			return nil, convErr
+		}
+		out = append(out, bkt)
 	}
 	return out, nil
 }
@@ -4640,9 +4644,15 @@ type bucketRow struct {
 	UpdatedAt               time.Time `db:"updated_at"`
 }
 
-func (r bucketRow) toStorageBucket() storage.Bucket {
-	pab, _ := storage.DecodePublicAccessBlockJSON(r.PublicAccessBlockConfig)
-	websiteCfg, _ := storage.DecodeWebsiteConfigJSON(r.WebsiteConfig)
+func (r bucketRow) toStorageBucket() (storage.Bucket, error) {
+	pab, err := storage.DecodePublicAccessBlockJSON(r.PublicAccessBlockConfig)
+	if err != nil {
+		return storage.Bucket{}, fmt.Errorf("decode public_access_block_config for bucket %q: %w", r.Name, err)
+	}
+	websiteCfg, err := storage.DecodeWebsiteConfigJSON(r.WebsiteConfig)
+	if err != nil {
+		return storage.Bucket{}, fmt.Errorf("decode website_config for bucket %q: %w", r.Name, err)
+	}
 	return storage.Bucket{
 		ID:                  r.ID,
 		Name:                r.Name,
@@ -4664,7 +4674,7 @@ func (r bucketRow) toStorageBucket() storage.Bucket {
 		DirtyScan:           r.DirtyScan,
 		CreatedAt:           r.CreatedAt,
 		UpdatedAt:           r.UpdatedAt,
-	}
+	}, nil
 }
 
 type objectRow struct {
@@ -4873,7 +4883,7 @@ func selectBucketByID(ctx context.Context, id int64) (storage.Bucket, error) {
 		}
 		return storage.Bucket{}, err
 	}
-	return row.toStorageBucket(), nil
+	return row.toStorageBucket()
 }
 
 func selectCASBucketByID(ctx context.Context, id int64) (storage.Bucket, error) {
@@ -4910,7 +4920,7 @@ func selectCASBucketByName(ctx context.Context, name string) (storage.Bucket, er
 	if err != nil {
 		return storage.Bucket{}, err
 	}
-	return row.toStorageBucket(), nil
+	return row.toStorageBucket()
 }
 
 const objectSelectColumns = `id, bucket_id, key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, sha256, content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http, user_metadata, tags_json, file_mtime_ns, corrupted_at, last_verified_at, checksum_algorithm, checksum_type, checksum_value, retention_mode, retain_until_date, legal_hold_status, sse_algorithm, sse_customer_algorithm, sse_customer_key_md5, website_redirect_location, created_at, updated_at`

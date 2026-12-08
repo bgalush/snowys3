@@ -1077,9 +1077,6 @@ func (tc *s3TransferContext) copyS3Object(src, dst S3URI) error {
 		input.SSECustomerKey = aws.String(tc.sseCustomerKey.Base64())
 		input.SSECustomerKeyMD5 = aws.String(tc.sseCustomerKey.keyMD5)
 	}
-	if tc.websiteRedirect != "" {
-		input.WebsiteRedirectLocation = aws.String(tc.websiteRedirect)
-	}
 	if tc.sseCopySourceKey != nil {
 		input.CopySourceSSECustomerAlgorithm = aws.String(sse.AlgorithmAES256)
 		input.CopySourceSSECustomerKey = aws.String(tc.sseCopySourceKey.Base64())

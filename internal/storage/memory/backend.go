@@ -297,10 +297,12 @@ func (b *Backend) GetBucket(ctx context.Context, name string) (storage.Bucket, e
 			return storage.Bucket{}, err
 		}
 
+		hydrated, err := bucketFromRow(row)
+		if err != nil {
+			return storage.Bucket{}, err
+		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
-
-		hydrated := bucketFromRow(row)
 		if mb, exists := b.buckets[name]; exists {
 			if mb.deleting {
 				if mb.bucket.ID == hydrated.ID {
@@ -3994,8 +3996,12 @@ func (b *Backend) ensureBucket(ctx context.Context, name string) (*memBucket, er
 		return mb, nil
 	}
 
+	hydrated, err := bucketFromRow(row)
+	if err != nil {
+		return nil, err
+	}
 	mb := &memBucket{
-		bucket:  bucketFromRow(row),
+		bucket:  hydrated,
 		tags:    tags,
 		objects: make(map[string][]*memObject),
 		uploads: make(map[string]*memUpload),
@@ -4353,7 +4359,7 @@ func validateKey(key string) error {
 	return nil
 }
 
-func bucketFromRow(row bucketRow) storage.Bucket {
+func bucketFromRow(row bucketRow) (storage.Bucket, error) {
 	var cors string
 	if row.CORSRules != nil {
 		cors = *row.CORSRules
@@ -4370,8 +4376,14 @@ func bucketFromRow(row bucketRow) storage.Bucket {
 	if row.DefaultSSEAlgorithm != nil {
 		defaultSSE = *row.DefaultSSEAlgorithm
 	}
-	pab, _ := storage.DecodePublicAccessBlockJSON(row.PublicAccessBlockConfig)
-	websiteCfg, _ := storage.DecodeWebsiteConfigJSON(row.WebsiteConfig)
+	pab, err := storage.DecodePublicAccessBlockJSON(row.PublicAccessBlockConfig)
+	if err != nil {
+		return storage.Bucket{}, fmt.Errorf("decode public_access_block_config for bucket %q: %w", row.Name, err)
+	}
+	websiteCfg, err := storage.DecodeWebsiteConfigJSON(row.WebsiteConfig)
+	if err != nil {
+		return storage.Bucket{}, fmt.Errorf("decode website_config for bucket %q: %w", row.Name, err)
+	}
 	return storage.Bucket{
 		ID:                  row.ID,
 		Name:                row.Name,
@@ -4393,7 +4405,7 @@ func bucketFromRow(row bucketRow) storage.Bucket {
 		DirtyScan:           row.DirtyScan,
 		CreatedAt:           row.CreatedAt,
 		UpdatedAt:           row.UpdatedAt,
-	}
+	}, nil
 }
 
 func sliceSegments(segs []memSegment, rangeStart, rangeLen int64) []memSegment {

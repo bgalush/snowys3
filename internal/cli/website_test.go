@@ -121,6 +121,27 @@ func TestResolveServeConfigWebsiteFlags(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("custom domains colliding with tier-1 or tier-2 hosts are rejected", func(t *testing.T) {
+		cases := [][]string{
+			{"--s3-domain=s3.example.test", "--website-custom-domains=s3.example.test"},
+			{"--s3-domain=s3.example.test", "--website-custom-domains=docs.s3.example.test"},
+			{"--public-url=https://control.example.test", "--website-custom-domains=control.example.test"},
+			{"--website-custom-domains=localhost"},
+			{"--website-custom-domains=127.0.0.1"},
+		}
+		for _, argv := range cases {
+			fs := pflag.NewFlagSet("serve", pflag.ContinueOnError)
+			var f serveFlagValues
+			f.bind(fs)
+			if err := fs.Parse(argv); err != nil {
+				t.Fatalf("parse flags %v: %v", argv, err)
+			}
+			if _, err := ResolveServeConfig(fs, &f, func(string) (string, bool) { return "", false }); err == nil {
+				t.Fatalf("expected error for conflicting custom domain flags %v", argv)
+			}
+		}
+	})
 }
 
 func TestBucketWebsiteCLICommands(t *testing.T) {
