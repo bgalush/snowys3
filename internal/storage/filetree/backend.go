@@ -2394,6 +2394,9 @@ func upsertFiletreePartTx(
 }
 
 func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in storage.CompleteMultipartUploadInput) (storage.Object, error) {
+	if storage.HasAnySSEWriteParams("", in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5) {
+		return storage.Object{}, errFiletreeSSENotSupported()
+	}
 	key, err := SafePath(in.Key)
 	if err != nil {
 		return storage.Object{}, err

@@ -240,6 +240,13 @@ func ParseSSERequestHeaders(h http.Header) (SSERequest, error) {
 	if err != nil {
 		return SSERequest{}, err
 	}
+	bucketKeyEnabled, err := singleOptionalHeader(h, HeaderSSEBucketKeyEnabled, ErrInvalidArgument)
+	if err != nil {
+		return SSERequest{}, err
+	}
+	if bucketKeyEnabled != "" && bucketKeyEnabled != "true" && bucketKeyEnabled != "false" {
+		return SSERequest{}, invalidArgError("x-amz-server-side-encryption-bucket-key-enabled must be true or false.")
+	}
 	custAlg, err := singleOptionalHeader(h, HeaderSSECustomerAlgorithm, ErrInvalidArgument)
 	if err != nil {
 		return SSERequest{}, err
@@ -254,7 +261,7 @@ func ParseSSERequestHeaders(h http.Header) (SSERequest, error) {
 	}
 
 	hasAnySSEC := custAlg != "" || custKey != "" || custMD5 != ""
-	hasKMSExtras := kmsKeyID != "" || kmsContext != ""
+	hasKMSExtras := kmsKeyID != "" || kmsContext != "" || bucketKeyEnabled != ""
 
 	if sseAlg != "" {
 		if sseAlg == SSEAlgorithmAWSKMS || sseAlg == SSEAlgorithmAWSKMSDSSE {

@@ -410,7 +410,10 @@ func VerifyEncryptedStream(src io.Reader, plaintextSize, ciphertextSize int64, k
 		cipherLen := plainLen + GCMTagSize
 
 		if _, readErr := io.ReadFull(src, cipherBuf[:cipherLen]); readErr != nil {
-			return fmt.Errorf("%w: truncated ciphertext at chunk %d", ErrDecryptFailed, chunkIdx)
+			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+				return fmt.Errorf("%w: truncated ciphertext at chunk %d", ErrDecryptFailed, chunkIdx)
+			}
+			return readErr
 		}
 
 		idx32, idxErr := toUint32ChunkIndex(chunkIdx)

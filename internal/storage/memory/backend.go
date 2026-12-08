@@ -898,7 +898,7 @@ func (b *Backend) GetObject(ctx context.Context, in storage.GetObjectInput) (sto
 	if err != nil {
 		return storage.GetObjectOutput{}, err
 	}
-	if err := b.validateObjectReadSSE(mo.obj, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
+	if err := b.validateObjectReadSSE(mo, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
 		return storage.GetObjectOutput{}, err
 	}
 	if err := storage.EvaluatePreconditions(&mo.obj, in.Preconditions, false); err != nil {
@@ -979,8 +979,10 @@ func (b *Backend) HeadObject(ctx context.Context, in storage.HeadObjectInput) (s
 	if err != nil {
 		return storage.Object{}, err
 	}
-	if err := b.validateObjectReadSSE(mo.obj, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
-		return storage.Object{}, err
+	if !in.SkipSSEValidation {
+		if err := b.validateObjectReadSSE(mo, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
+			return storage.Object{}, err
+		}
 	}
 	if err := storage.EvaluatePreconditions(&mo.obj, in.Preconditions, false); err != nil {
 		return storage.Object{}, err
@@ -1026,7 +1028,7 @@ func (b *Backend) ListObjectParts(ctx context.Context, in storage.ListObjectPart
 	if err != nil {
 		return storage.ListObjectPartsOutput{}, err
 	}
-	if err := b.validateObjectReadSSE(mo.obj, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
+	if err := b.validateObjectReadSSE(mo, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
 		return storage.ListObjectPartsOutput{}, err
 	}
 
@@ -1504,7 +1506,7 @@ func (b *Backend) copyObjectZeroCopyLocked(
 	if err != nil {
 		return storage.Object{}, false, err
 	}
-	if err := b.validateObjectReadSSE(srcObj.obj, in.CopySourceSSECustomerAlgorithm, in.CopySourceSSECustomerKey, in.CopySourceSSECustomerKeyMD5); err != nil {
+	if err := b.validateObjectReadSSE(srcObj, in.CopySourceSSECustomerAlgorithm, in.CopySourceSSECustomerKey, in.CopySourceSSECustomerKeyMD5); err != nil {
 		return storage.Object{}, false, err
 	}
 	if !canMemZeroCopySSE(memObjectSSEMode(srcObj.obj), dstSSE.Mode) {
@@ -1533,6 +1535,11 @@ func (b *Backend) copyObjectZeroCopyLocked(
 		return storage.Object{}, false, err
 	}
 
+	dstChecksum, dstParts, err := b.resolveMemCopyChecksumAndParts(srcObj, in.ChecksumAlgorithm)
+	if err != nil {
+		return storage.Object{}, false, err
+	}
+
 	newSegs := slices.Clone(srcObj.segments)
 	for _, seg := range newSegs {
 		seg.blob.refCount++
@@ -1543,11 +1550,6 @@ func (b *Backend) copyObjectZeroCopyLocked(
 	newTags := cloneMap(srcObj.tags)
 	if replaceTags {
 		newTags = cloneMap(replaceTagMap)
-	}
-
-	dstChecksum, dstParts, err := b.resolveMemCopyChecksumAndParts(srcObj, in.ChecksumAlgorithm)
-	if err != nil {
-		return storage.Object{}, false, err
 	}
 
 	resolvedRetention := storage.ResolveWriteRetention(dstBucket.bucket.ObjectLockDefault, in.Retention, now)
@@ -2146,7 +2148,7 @@ func (b *Backend) uploadPartCopyZeroCopyLocked(ctx context.Context, in storage.U
 	if err != nil {
 		return storage.MultipartPart{}, false, err
 	}
-	if err := b.validateObjectReadSSE(srcObj.obj, in.CopySourceSSECustomerAlgorithm, in.CopySourceSSECustomerKey, in.CopySourceSSECustomerKeyMD5); err != nil {
+	if err := b.validateObjectReadSSE(srcObj, in.CopySourceSSECustomerAlgorithm, in.CopySourceSSECustomerKey, in.CopySourceSSECustomerKeyMD5); err != nil {
 		return storage.MultipartPart{}, false, err
 	}
 	if !canMemZeroCopySSE(memObjectSSEMode(srcObj.obj), memUploadSSEMode(up.upload)) {
@@ -2171,17 +2173,20 @@ func (b *Backend) uploadPartCopyZeroCopyLocked(ctx context.Context, in storage.U
 	}
 
 	partSegs := b.cloneCopyPartSegmentsLocked(srcObj, rangeStart, rangeLen)
-	if hadPart {
-		b.releaseSegmentsLocked(oldPart.segments)
-	}
 
 	etag, etagErr := b.computeCopyPartETag(srcObj.obj.ETag, in.CopySourceRange != nil, partSegs)
 	if etagErr != nil {
+		b.releaseSegmentsLocked(partSegs)
 		return storage.MultipartPart{}, false, etagErr
 	}
 	partCS, csErr := b.resolveMemCopyPartChecksum(up.upload.ChecksumAlgorithm, srcObj, in.CopySourceRange != nil, partSegs)
 	if csErr != nil {
+		b.releaseSegmentsLocked(partSegs)
 		return storage.MultipartPart{}, false, csErr
+	}
+
+	if hadPart {
+		b.releaseSegmentsLocked(oldPart.segments)
 	}
 
 	now := time.Now().UTC()
@@ -2313,6 +2318,9 @@ func (b *Backend) CompleteMultipartUpload(ctx context.Context, in storage.Comple
 		up, upErr := lookupActiveUploadLocked(mb, in.UploadID, in.Key, nowUTC(ctx))
 		if upErr != nil {
 			return upErr
+		}
+		if err := storage.ValidateCompleteMultipartSSECustomer(up.upload.SSECustomerAlgorithm, up.upload.SSECustomerKeyMD5, in.SSECustomerAlgorithm, in.SSECustomerKey, in.SSECustomerKeyMD5); err != nil {
+			return err
 		}
 		if (up.upload.Retention != nil || up.upload.LegalHold != "") && !mb.bucket.ObjectLockEnabled {
 			return storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
@@ -3511,12 +3519,22 @@ func canMemZeroCopySSE(srcMode, dstMode string) bool {
 		(srcMode == storage.SSEModeSSES3 && dstMode == storage.SSEModeSSES3)
 }
 
-func (b *Backend) validateObjectReadSSE(obj storage.Object, custAlg string, custKey []byte, custKeyMD5 string) error {
-	if err := storage.ValidateReadSSECustomer(obj.SSECustomerAlgorithm, obj.SSECustomerKeyMD5, custAlg, custKey, custKeyMD5); err != nil {
+func (b *Backend) validateObjectReadSSE(mo *memObject, custAlg string, custKey []byte, custKeyMD5 string) error {
+	if err := storage.ValidateReadSSECustomer(mo.obj.SSECustomerAlgorithm, mo.obj.SSECustomerKeyMD5, custAlg, custKey, custKeyMD5); err != nil {
 		return err
 	}
-	if obj.SSEAlgorithm != "" && !b.keyRing.CanEncrypt() {
-		return fmt.Errorf("%w: SSE-S3 secret key is not configured", storage.ErrCorruptedObject)
+	if mo.obj.SSEAlgorithm != "" && !b.keyRing.CanEncrypt() {
+		// Only canonical 0-byte SSE-S3 objects (which reference the unencrypted 0-byte
+		// raw blob with no wrappedDEK) remain readable without the master keyring.
+		// Non-empty SSE-S3 objects must fail closed even if blob metadata is corrupt.
+		if mo.obj.Size != 0 {
+			return fmt.Errorf("%w: SSE-S3 secret key is not configured", storage.ErrCorruptedObject)
+		}
+		for _, seg := range mo.segments {
+			if seg.size != 0 || (seg.blob != nil && (seg.blob.wrappedDEK != "" || seg.blob.encoding != sse.EncodingRaw || seg.blob.size != 0)) {
+				return fmt.Errorf("%w: SSE-S3 secret key is not configured", storage.ErrCorruptedObject)
+			}
+		}
 	}
 	return nil
 }
@@ -4389,8 +4407,17 @@ func (b *Backend) openMemSegmentRange(seg memSegment, customerKey []byte) (io.Re
 		return io.NopCloser(bytes.NewReader(seg.blob.data[seg.blobOffset : seg.blobOffset+seg.size])), nil
 	}
 
+	hasWrappedDEK := strings.TrimSpace(seg.blob.wrappedDEK) != ""
+	hasCustomerMD5 := strings.TrimSpace(seg.blob.sseCustomerKeyMD5) != ""
+	if hasWrappedDEK == hasCustomerMD5 {
+		if hasWrappedDEK {
+			return nil, fmt.Errorf("%w: encrypted memory blob has conflicting SSE-S3 and SSE-C metadata", storage.ErrCorruptedObject)
+		}
+		return nil, fmt.Errorf("%w: encrypted memory blob missing wrapped_dek and sse_customer_key_md5", storage.ErrCorruptedObject)
+	}
+
 	var key []byte
-	if seg.blob.wrappedDEK != "" {
+	if hasWrappedDEK {
 		if b.keyRing == nil || !b.keyRing.CanEncrypt() {
 			return nil, fmt.Errorf("%w: SSE-S3 secret key is not configured", storage.ErrCorruptedObject)
 		}

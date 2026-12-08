@@ -36,20 +36,21 @@ type ScrubberConfig struct {
 
 // ScrubReport summarizes a completed or partial bit-rot scrubber run.
 type ScrubReport struct {
-	RunID            string
-	BlobsChecked     int
-	BlobsValid       int
-	BlobsHealed      int
-	BlobsCorrupted   int
-	BlobsMissing     int
-	BlobsSkipped     int
-	ObjectsChecked   int
-	ObjectsValid     int
-	ObjectsHealed    int
-	ObjectsCorrupted int
-	ObjectsSkipped   int
-	BytesRead        int64
-	CompletedAt      time.Time
+	RunID             string
+	BlobsChecked      int
+	BlobsValid        int
+	BlobsHealed       int
+	BlobsCorrupted    int
+	BlobsMissing      int
+	BlobsSkipped      int
+	BlobsUnverifiable int
+	ObjectsChecked    int
+	ObjectsValid      int
+	ObjectsHealed     int
+	ObjectsCorrupted  int
+	ObjectsSkipped    int
+	BytesRead         int64
+	CompletedAt       time.Time
 }
 
 // TotalChecked returns the total number of CAS blobs and filetree objects verified.
@@ -284,6 +285,15 @@ func (s *Scrubber) processCASBlob(
 		s.emitScrubAudit(ctx, report.RunID, "Scrubber.MarkBlobMissing", "", "", res.SHA256, "MissingBlob")
 	case cas.ScrubOutcomeSkipped:
 		report.BlobsSkipped++
+	case cas.ScrubOutcomeUnverifiable:
+		report.BlobsChecked++
+		report.BlobsUnverifiable++
+		s.logger.WarnContext(ctx, "scrubber could not verify SSE-S3 blob DEK",
+			"run_id", report.RunID,
+			"blob_id", res.BlobID,
+			"sha256", res.SHA256,
+			"reason", res.Reason,
+		)
 	}
 	return nil
 }
@@ -353,12 +363,16 @@ func (s *Scrubber) updateMetricsAfterRun(ctx context.Context, report *ScrubRepor
 	}
 	if runErr == nil {
 		s.metrics.SetScrubberLastRun(report.CompletedAt)
+		s.metrics.SetScrubberUnverifiableBlobs(int64(report.BlobsUnverifiable))
 		if _, err := s.metrics.RefreshIntegrity(ctx); err != nil {
 			s.logger.WarnContext(ctx, "scrubber failed to refresh integrity metrics", "run_id", report.RunID, "error", err)
 		}
 		return
 	}
 
+	if report.BlobsUnverifiable > 0 {
+		s.metrics.SetScrubberUnverifiableBlobs(int64(report.BlobsUnverifiable))
+	}
 	if report.TotalCorrupted() > 0 {
 		if _, err := s.metrics.RefreshIntegrity(context.WithoutCancel(ctx)); err != nil {
 			s.logger.WarnContext(ctx, "scrubber failed to refresh integrity metrics after interrupted run", "run_id", report.RunID, "error", err)

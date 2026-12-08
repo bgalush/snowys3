@@ -14,9 +14,24 @@ import (
 	"github.com/bgalush/snowys3/services"
 )
 
+// EncryptionRotatePartialError represents an HTTP 422 rotation failure where one or
+// more rows could not be decrypted, while preserving committed progress and failed IDs.
+type EncryptionRotatePartialError struct {
+	Message string
+	Result  sse.RotateResult
+}
+
+func (e *EncryptionRotatePartialError) Error() string {
+	return e.Message
+}
+
 // RotateEncryptionKeys re-wraps all blobs.wrapped_dek and encv1: s3_credentials
 // encrypted under any configured --previous-secret-keys onto the current persistent
 // --secret-key in bounded batches (admin-only).
+//
+// When one or more rows cannot be decrypted or have invalid metadata, rotation still
+// commits all decryptable rows and returns both the partial sse.RotateResult and an
+// *EncryptionRotatePartialError so callers can inspect committed progress and failed row IDs.
 func RotateEncryptionKeys(ctx context.Context) (sse.RotateResult, error) {
 	if models.CurrentUser(ctx) == nil {
 		return sse.RotateResult{}, auth.ErrUnauthenticated
@@ -33,18 +48,32 @@ func RotateEncryptionKeys(ctx context.Context) (sse.RotateResult, error) {
 		return sse.RotateResult{}, web.Errorf(http.StatusUnprocessableEntity, "Encryption key rotation requires a persistent --secret-key.")
 	}
 
+	if svc.RotateMu != nil {
+		svc.RotateMu.Lock()
+		defer svc.RotateMu.Unlock()
+	}
+
 	res, err := sse.RotateDatabaseKeys(ctx, svc.WriterGate, svc.SSEKeyRing, svc.S3SecretCodec, sse.DefaultRotateBatchSize)
 	if err != nil {
 		switch {
-		case errors.Is(err, sse.ErrRotationRequiresPersistentKey):
-			return sse.RotateResult{}, web.Errorf(http.StatusUnprocessableEntity, "Encryption key rotation requires a persistent --secret-key.")
-		case errors.Is(err, sse.ErrDEKDecryptFailed),
+		case errors.Is(err, sse.ErrRotationRequiresPersistentKey), errors.Is(err, sse.ErrMissingSecretKey):
+			return res, web.Errorf(http.StatusUnprocessableEntity, "Encryption key rotation requires a persistent --secret-key.")
+		case errors.Is(err, sse.ErrPartialRotation),
+			errors.Is(err, sse.ErrDEKDecryptFailed),
 			errors.Is(err, sse.ErrInvalidWrappedDEK),
 			errors.Is(err, sse.ErrInvalidNoncePrefix),
-			errors.Is(err, s3auth.ErrSecretDecrypt):
-			return sse.RotateResult{}, web.Errorf(http.StatusUnprocessableEntity, "Unable to decrypt one or more stored keys with the configured current and previous secret keys.")
+			errors.Is(err, s3auth.ErrSecretDecrypt),
+			errors.Is(err, s3auth.ErrInvalidSecretFormat):
+			msg := "Unable to decrypt one or more stored keys with the configured current and previous secret keys."
+			if res.HasProgressOrFailures() {
+				return res, &EncryptionRotatePartialError{
+					Message: msg,
+					Result:  res,
+				}
+			}
+			return res, web.Errorf(http.StatusUnprocessableEntity, "%s", msg)
 		default:
-			return sse.RotateResult{}, err
+			return res, err
 		}
 	}
 	return res, nil

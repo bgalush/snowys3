@@ -38,10 +38,11 @@ type OrphanSweepResult struct {
 type ScrubOutcome string
 
 const (
-	ScrubOutcomeValid     ScrubOutcome = "valid"
-	ScrubOutcomeCorrupted ScrubOutcome = "corrupted"
-	ScrubOutcomeMissing   ScrubOutcome = "missing"
-	ScrubOutcomeSkipped   ScrubOutcome = "skipped"
+	ScrubOutcomeValid        ScrubOutcome = "valid"
+	ScrubOutcomeCorrupted    ScrubOutcome = "corrupted"
+	ScrubOutcomeMissing      ScrubOutcome = "missing"
+	ScrubOutcomeSkipped      ScrubOutcome = "skipped"
+	ScrubOutcomeUnverifiable ScrubOutcome = "unverifiable"
 )
 
 // ScrubBlobCandidate describes a CAS blob row selected for background scrubbing.
@@ -613,18 +614,25 @@ func (b *Backend) verifyEncryptedBlobForScrub(
 	}
 
 	var dek []byte
+	var unverifiableReason string
 	if hasWrappedDEK {
 		if b.keyRing == nil || !b.keyRing.CanEncrypt() {
-			res.Outcome = ScrubOutcomeSkipped
-			res.Reason = "secret key not configured for SSE-S3 verification"
-			return res, nil
+			unverifiableReason = "secret key not configured for SSE-S3 verification"
+		} else {
+			var unwrapErr error
+			dek, _, unwrapErr = b.keyRing.UnwrapDEK(*cand.WrappedDEK, noncePrefix)
+			if unwrapErr != nil {
+				if errors.Is(unwrapErr, sse.ErrInvalidWrappedDEK) {
+					return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "wrapped DEK format invalid")
+				}
+				// DEK unwrap failed with the currently configured master keys (likely missing or
+				// mistyped --secret-key / --previous-secret-keys). Verify on-disk ciphertext integrity
+				// without recording durable blobs.corrupted_at unless the ciphertext itself is missing/corrupt.
+				unverifiableReason = "wrapped DEK could not be unwrapped with configured secret keys; verify --secret-key and --previous-secret-keys"
+			} else {
+				defer clear(dek)
+			}
 		}
-		var unwrapErr error
-		dek, _, unwrapErr = b.keyRing.UnwrapDEK(*cand.WrappedDEK, noncePrefix)
-		if unwrapErr != nil {
-			return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "wrapped DEK decryption failed")
-		}
-		defer clear(dek)
 	}
 
 	pinned, ok := b.pins.Pin([]string{cand.SHA256})
@@ -665,6 +673,11 @@ func (b *Backend) verifyEncryptedBlobForScrub(
 	if actualSHA != cand.SHA256 {
 		return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "encrypted blob ciphertext sha256 mismatch")
 	}
+	if unverifiableReason != "" {
+		res.Outcome = ScrubOutcomeUnverifiable
+		res.Reason = unverifiableReason
+		return res, nil
+	}
 
 	return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeValid, "")
 }
@@ -687,7 +700,9 @@ func (p *pacedHashReader) Read(buf []byte) (int, error) {
 		p.bytesRead += int64(n)
 		if p.pace != nil {
 			if paceErr := p.pace(p.ctx, int64(n)); paceErr != nil {
-				return n, paceErr
+				// Return 0 bytes on pace failure so io.ReadFull never discards
+				// the error when a single Read filled the entire requested buffer.
+				return 0, paceErr
 			}
 		}
 	}
@@ -732,7 +747,7 @@ func (b *Backend) verifyEncryptedBlobUnderRoot(
 	defer func() { _ = f.Close() }()
 
 	if len(dek) == 0 {
-		// SSE-C blob: verify ciphertext SHA-256 without customer key.
+		// SSE-C or unverifiable SSE-S3 blob (no DEK available): verify ciphertext SHA-256 without decryption.
 		n, digestHex, hashErr := hashReaderPaced(ctx, f, pace)
 		if hashErr != nil {
 			return n, "", false, false, nil, hashErr

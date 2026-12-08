@@ -913,19 +913,30 @@ func TestOfflineRotateKeyPropagatesTightenPermissionsError(t *testing.T) {
 		t.Fatalf("tightenOfflineSQLiteSidecars(symlink -wal) = %v, want symlink refusal error", err)
 	}
 
-	// 2. End-to-end `snowy rotate-key` must fail non-zero when SQLite DB is a symlink.
+	// 2. End-to-end `snowy rotate-key` must fail non-zero in pre-flight when SQLite DB is a symlink
+	// AND must leave the target DB completely UNMODIFIED (Finding #2).
 	key1 := testPersistentKey(0x61)
 	key2 := testPersistentKey(0x62)
 	srcDataDir := filepath.Join(t.TempDir(), "src-data")
 	ms := startManagedServer(t, srcDataDir, false, key1, nil, true)
+	ms.loginAdmin()
+	if _, errOut, code := execRootCmd(nil, "key", "create", "sym-key", "--grants", "inherit", "--save"); code != 0 {
+		t.Fatalf("key create failed (%d): %s", code, errOut)
+	}
 	ms.stop()
+
+	srcDBPath := filepath.Join(srcDataDir, "db", "snowy.sqlite")
+	beforeBytes, err := os.ReadFile(srcDBPath)
+	if err != nil {
+		t.Fatalf("read src DB before symlink rotate-key: %v", err)
+	}
 
 	symlinkDataDir := filepath.Join(t.TempDir(), "sym-data")
 	symlinkDBDir := filepath.Join(symlinkDataDir, "db")
 	if err := os.MkdirAll(symlinkDBDir, 0o700); err != nil {
 		t.Fatalf("mkdir symlinkDBDir: %v", err)
 	}
-	if err := os.Symlink(filepath.Join(srcDataDir, "db", "snowy.sqlite"), filepath.Join(symlinkDBDir, "snowy.sqlite")); err != nil {
+	if err := os.Symlink(srcDBPath, filepath.Join(symlinkDBDir, "snowy.sqlite")); err != nil {
 		t.Fatalf("symlink snowy.sqlite: %v", err)
 	}
 
@@ -938,4 +949,58 @@ func TestOfflineRotateKeyPropagatesTightenPermissionsError(t *testing.T) {
 	if code == 0 || !strings.Contains(errOut, "refusing to modify symlink") {
 		t.Fatalf("rotate-key on symlink DB = (%d, %q), want non-zero with symlink refusal", code, errOut)
 	}
+
+	afterBytes, err := os.ReadFile(srcDBPath)
+	if err != nil {
+		t.Fatalf("read src DB after symlink rotate-key: %v", err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("symlink pre-flight failure modified target SQLite database bytes!")
+	}
+
+	// 3. Copy-paste guard: --secret-key matching --previous-secret-keys must fail validation.
+	_, errOut, code = execRootCmd(nil,
+		"rotate-key",
+		"--data-dir", srcDataDir,
+		"--secret-key", key1,
+		"--previous-secret-keys", key1,
+	)
+	if code == 0 || !strings.Contains(errOut, "must differ") {
+		t.Fatalf("rotate-key duplicate key = (%d, %q), want non-zero error", code, errOut)
+	}
+
+	// 4. --dry-run counts rotatable credentials without mutating SQLite bytes OR file permissions.
+	if err := os.Chmod(srcDBPath, 0o644); err != nil {
+		t.Fatalf("chmod srcDBPath 0644: %v", err)
+	}
+	dryOut, errOut, code := execRootCmd(nil,
+		"rotate-key",
+		"--data-dir", srcDataDir,
+		"--secret-key", key2,
+		"--previous-secret-keys", key1,
+		"--dry-run",
+		"-o", "json",
+	)
+	if code != 0 {
+		t.Fatalf("rotate-key --dry-run = (%d, %q): %s", code, dryOut, errOut)
+	}
+	var dryRes encryptionRotateResult
+	if err := json.Unmarshal([]byte(dryOut), &dryRes); err != nil {
+		t.Fatalf("decode dry-run json: %v (%s)", err, dryOut)
+	}
+	if !dryRes.DryRun || dryRes.RewrappedCredentials != 1 {
+		t.Fatalf("dry-run result = %+v, want DryRun=true RewrappedCredentials=1", dryRes)
+	}
+	afterDryBytes, _ := os.ReadFile(srcDBPath)
+	if !bytes.Equal(beforeBytes, afterDryBytes) {
+		t.Fatalf("rotate-key --dry-run modified SQLite database!")
+	}
+	dryInfo, err := os.Lstat(srcDBPath)
+	if err != nil {
+		t.Fatalf("lstat srcDBPath after dry-run: %v", err)
+	}
+	if dryInfo.Mode().Perm() != 0o644 {
+		t.Fatalf("rotate-key --dry-run mutated SQLite file mode from 0644 to %#o", dryInfo.Mode().Perm())
+	}
+	_ = os.Chmod(srcDBPath, 0o600)
 }

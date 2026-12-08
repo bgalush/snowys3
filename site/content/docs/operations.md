@@ -135,7 +135,7 @@ snowy rotate-key --data-dir /var/lib/snowy -o json
 sudo systemctl start snowy.service
 ```
 
-- `snowy rotate-key` acquires the exclusive `<DBDir>/snowy.lock` (failing fast if `snowy serve` is still running), requires persistent `--secret-key` and `--previous-secret-keys`, never logs or prints raw key material, and outputs `{rewrapped_blobs, rewrapped_credentials, skipped_current}`.
+- `snowy rotate-key` acquires the exclusive `<DBDir>/snowy.lock` (failing fast if `snowy serve` is still running), runs pre-flight regular-file/symlink/permission checks before opening SQLite, requires distinct persistent `--secret-key` and `--previous-secret-keys` (prefer `SNOWY_SERVER_SECRET_KEY_FILE` and `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE` over argv flags to avoid exposing keys in process listings or shell history), supports `--dry-run` (opening SQLite in `query_only` mode with no row updates or file-mode changes), continues past undecryptable rows while reporting committed progress and up to 100 failed row IDs per category on stderr, and outputs `{rewrapped_blobs, rewrapped_credentials, skipped_current}`.
 
 {{< callout type="info" >}}
 **What about `SSE-C` objects and `--audit-redact-pii=hmac`?** Because SnowyS3 never persists customer-provided keys (`wrapped_dek IS NULL`), `SSE-C` objects are unaffected by server master key rotation—rotate a customer's `SSE-C` key via S3 `CopyObject` with `--sse-c-copy-source-key-file` and `--sse-c-key-file`. Note that `--audit-redact-pii=hmac` derives its HMAC key from the active `--secret-key`, so after rotating `--secret-key` new audit records will hash under the new key; pass either the current or archived key to `snowy audit hash` when searching historical logs.
@@ -254,14 +254,14 @@ Verifies stored data in the background ordered by oldest `last_verified_at`:
 - Controlled by `--scrubber-interval` (default `24h`; `0` disables) and `--scrubber-budget` (default `100MiB/min`; `0` = unlimited).
 - **`cas` blobs:** Checks every blob file (including blobs referenced only by noncurrent object versions) based on its encoding; delete markers carry no blob segments and are skipped without error:
   - **Unencrypted (`encoding = 'raw'`):** Verifies plaintext `SHA-256` against `blobs.sha256` and flags `corrupted_at` if missing or mismatched.
-  - **`SSE-S3` (`encoding = 'aes256gcm-v1'`, `wrapped_dek IS NOT NULL`):** Verifies ciphertext `SHA-256` against `blobs.sha256`, unwraps `blobs.wrapped_dek` via the active/previous `KeyRing`, **and** authenticates every 64 KiB `AES-256-GCM` chunk tag against its nonce and per-chunk AAD (`corrupted_at` flagged if digest, unwrap, or any chunk tag fails).
+  - **`SSE-S3` (`encoding = 'aes256gcm-v1'`, `wrapped_dek IS NOT NULL`):** Verifies ciphertext `SHA-256` against `blobs.sha256`, unwraps `blobs.wrapped_dek` via the active/previous `KeyRing`, **and** authenticates every 64 KiB `AES-256-GCM` chunk tag against its nonce and per-chunk AAD (`corrupted_at` flagged if digest, structural metadata, or any chunk tag fails; transient non-EOF I/O errors do not set `corrupted_at`). If `--secret-key` is unconfigured or configured keys cannot unwrap a blob's `wrapped_dek` while its ciphertext SHA-256 is intact, the scrubber leaves `blobs.corrupted_at` unset and reports the blob via `snowy_integrity_unverifiable_blobs` and `scrubber.unverifiable_blobs` on `/snowy/api/v1/status` so reads recover immediately once key configuration is fixed. Note that an authenticated `wrapped_dek` GCM unwrap failure is indistinguishable from a mismatched master key (so corrupted `wrapped_dek` bytes with intact ciphertext also classify as unverifiable rather than setting `corrupted_at`), and unverifiable blobs intentionally do not advance `last_verified_at` so they re-verify first after key repair (which can consume the per-run scrub item budget while keys remain misconfigured).
   - **`SSE-C` (`encoding = 'aes256gcm-v1'`, `wrapped_dek IS NULL`, `sse_customer_key_md5 IS NOT NULL`):** Verifies ciphertext `SHA-256` against `blobs.sha256`, detecting physical disk bit-rot on customer-encrypted blobs without needing the customer key (encrypted blobs missing both or carrying conflicting key metadata are immediately flagged corrupted).
 - **`filetree` objects:** Flags `corrupted_at` if `size` and `mtime` still match SQLite while SHA-256 mismatches (indicating silent media corruption rather than an intentional out-of-band edit).
 - **Fail-Closed Reads:** Corrupted objects return `500 InternalError` instead of silently serving corrupt bytes as `200 OK`.
 - **Degraded Status Visibility:** Any detected corruption immediately surfaces on:
   - `GET /snowy` (HTML status page displays a `Status: Degraded` alert banner with counts)
-  - `GET /snowy/api/v1/status` (`corrupted_objects`, `corrupted_blobs`, `scrubber`)
-  - `GET /snowy/metrics` (`snowy_integrity_corrupted_objects`, `snowy_integrity_corrupted_blobs`)
+  - `GET /snowy/api/v1/status` (`corrupted_objects`, `corrupted_blobs`, `scrubber` including `unverifiable_blobs` when nonzero)
+  - `GET /snowy/metrics` (`snowy_integrity_corrupted_objects`, `snowy_integrity_corrupted_blobs`, `snowy_integrity_unverifiable_blobs`)
 - **Self-Healing (`cas`):** Re-uploading an uncorrupted copy with the same SHA-256 digest atomically replaces the corrupted CAS blob on disk and clears `corrupted_at`.
 
 ---
@@ -293,6 +293,7 @@ All labels use strictly bounded enums or bucket names—never S3 object keys, en
 | `snowy_auth_outcomes_total` | Counter | `mechanism`, `outcome` | Authentication and authorization outcomes. |
 | `snowy_integrity_corrupted_objects` | Gauge | — | Latest objects flagged as corrupted or referencing corrupted blobs. |
 | `snowy_integrity_corrupted_blobs` | Gauge | — | CAS blobs flagged as corrupted. |
+| `snowy_integrity_unverifiable_blobs` | Gauge | — | SSE-S3 CAS blobs whose DEK could not be unwrapped with configured master keys during the latest scrubber pass. |
 | `snowy_scrubber_last_run_timestamp_seconds` | Gauge | — | Unix timestamp of last completed scrubber run (`0` if never run). |
 | `snowy_lifecycle_runs_total` | Counter | `outcome` | Total non-dry-run bucket lifecycle evaluation runs (`success` or `error`). |
 | `snowy_lifecycle_expired_objects_total` | Counter | `bucket` | Total current objects and orphaned delete markers expired by lifecycle rules per bucket. |

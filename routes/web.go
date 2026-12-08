@@ -23,19 +23,29 @@ func Web(route *routing.Router, _ *config.Config) {
 
 func landing(r *web.Request) *web.Response {
 	var version string
+	var unverifiableBlobs int64
 	if svc := services.From(r); svc != nil {
 		version = svc.Version
+		if svc.Metrics != nil {
+			unverifiableBlobs = svc.Metrics.ScrubberUnverifiableBlobs()
+		}
 	}
 
 	statusLine := ""
 	if summary, err := metrics.QueryIntegritySummary(r); err == nil {
-		if summary.CorruptedObjects > 0 || summary.CorruptedBlobs > 0 {
+		switch {
+		case summary.CorruptedObjects > 0 || summary.CorruptedBlobs > 0:
 			statusLine = fmt.Sprintf(
 				"\n    <p role=\"alert\"><strong>Status: Degraded</strong> — Integrity check detected %d corrupted object(s) and %d corrupted blob(s).</p>",
 				summary.CorruptedObjects,
 				summary.CorruptedBlobs,
 			)
-		} else {
+		case unverifiableBlobs > 0:
+			statusLine = fmt.Sprintf(
+				"\n    <p role=\"alert\"><strong>Status: Degraded</strong> — Scrubber could not verify %d SSE-S3 blob(s) with configured master keys.</p>",
+				unverifiableBlobs,
+			)
+		default:
 			statusLine = "\n    <p>Status: OK</p>"
 		}
 	}

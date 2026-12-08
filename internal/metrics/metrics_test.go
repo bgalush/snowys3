@@ -714,3 +714,37 @@ func TestAuditMetricsBoundedLabels(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordHTTPRecords5xxOnAbortHandlerPanicAndUnverifiableBlobsGauge(t *testing.T) {
+	reg := metrics.NewRegistry()
+	reg.SetScrubberUnverifiableBlobs(4)
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/bkt/obj", nil)
+	rec := httptest.NewRecorder()
+
+	var panicked any
+	func() {
+		defer func() {
+			panicked = recover()
+		}()
+		reg.RecordHTTP(metrics.PlaneS3, rec, req, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("partial"))
+			panic(http.ErrAbortHandler)
+		})
+	}()
+	if panicErr, ok := panicked.(error); !ok || !errors.Is(panicErr, http.ErrAbortHandler) {
+		t.Fatalf("recovered panic = %v, want http.ErrAbortHandler", panicked)
+	}
+
+	out := renderPrometheus(t, reg)
+	if !strings.Contains(out, `snowy_http_requests_total{method="GET",plane="s3",status_class="5xx"} 1`) {
+		t.Fatalf("aborted stream not recorded as 5xx in snowy_http_requests_total:\n%s", out)
+	}
+	if strings.Contains(out, `snowy_http_requests_total{method="GET",plane="s3",status_class="2xx"}`) {
+		t.Fatalf("aborted stream must NOT be recorded as 2xx:\n%s", out)
+	}
+	if !strings.Contains(out, "snowy_integrity_unverifiable_blobs 4") {
+		t.Fatalf("missing snowy_integrity_unverifiable_blobs 4:\n%s", out)
+	}
+}

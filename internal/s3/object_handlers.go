@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/models"
@@ -433,6 +434,7 @@ func (rc *requestContext) handleGetObject() error {
 				"error", readErr,
 			)
 		}
+		rc.errStatusOverride = metrics.S3StatusServerError
 		panic(http.ErrAbortHandler)
 	}
 	if writeErr != nil && rc.h.cfg.Logger != nil {
@@ -981,9 +983,10 @@ func (rc *requestContext) handleGetObjectACL() error {
 		return err
 	}
 	obj, err := rc.svc.Store.HeadObject(rc.ctx(), storage.HeadObjectInput{
-		Bucket:    bkt.Name,
-		Key:       rc.target.Key,
-		VersionID: rc.target.Query.Get("versionId"),
+		Bucket:            bkt.Name,
+		Key:               rc.target.Key,
+		VersionID:         rc.target.Query.Get("versionId"),
+		SkipSSEValidation: true,
 	})
 	if err != nil {
 		return err
@@ -1008,9 +1011,10 @@ func (rc *requestContext) handlePutObjectACL() error {
 		return err
 	}
 	obj, err := rc.svc.Store.HeadObject(rc.ctx(), storage.HeadObjectInput{
-		Bucket:    bkt.Name,
-		Key:       rc.target.Key,
-		VersionID: rc.target.Query.Get("versionId"),
+		Bucket:            bkt.Name,
+		Key:               rc.target.Key,
+		VersionID:         rc.target.Query.Get("versionId"),
+		SkipSSEValidation: true,
 	})
 	if err != nil {
 		return err

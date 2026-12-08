@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"os"
@@ -23,6 +24,7 @@ type RotateKeyConfig struct {
 	Dirs               layout.Dirs
 	SecretKey          string
 	PreviousSecretKeys []string
+	DryRun             bool
 	Output             OutputFormat
 }
 
@@ -34,17 +36,19 @@ type rotateKeyFlagValues struct {
 	backupDir          string
 	secretKey          string
 	previousSecretKeys string
+	dryRun             bool
 	output             string
 }
 
 func (f *rotateKeyFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.dataDir, "data-dir", layout.DefaultDataDir, "Root data directory (SNOWY_SERVER_DATA_DIR)")
 	fs.StringVar(&f.dbDir, "db-dir", "", "SQLite database directory override (SNOWY_SERVER_DB_DIR)")
-	fs.StringVar(&f.casDir, "cas-dir", "", "CAS blob directory override (SNOWY_SERVER_CAS_DIR)")
-	fs.StringVar(&f.bucketsDir, "buckets-dir", "", "Filetree buckets directory override (SNOWY_SERVER_BUCKETS_DIR)")
-	fs.StringVar(&f.backupDir, "backup-dir", "", "SQLite backup directory override (SNOWY_SERVER_BACKUP_DIR)")
-	fs.StringVar(&f.secretKey, "secret-key", "", "New persistent master secret key (SNOWY_SERVER_SECRET_KEY / *_FILE)")
-	fs.StringVar(&f.previousSecretKeys, "previous-secret-keys", "", "Comma-separated previous master secret keys to re-wrap from (SNOWY_SERVER_PREVIOUS_SECRET_KEYS / *_FILE)")
+	fs.StringVar(&f.casDir, "cas-dir", "", "CAS blob directory override (SNOWY_SERVER_CAS_DIR; unused by rotate-key)")
+	fs.StringVar(&f.bucketsDir, "buckets-dir", "", "Filetree buckets directory override (SNOWY_SERVER_BUCKETS_DIR; unused by rotate-key)")
+	fs.StringVar(&f.backupDir, "backup-dir", "", "SQLite backup directory override (SNOWY_SERVER_BACKUP_DIR; unused by rotate-key)")
+	fs.StringVar(&f.secretKey, "secret-key", "", "New persistent master secret key (prefer SNOWY_SERVER_SECRET_KEY_FILE over argv to avoid process-list exposure)")
+	fs.StringVar(&f.previousSecretKeys, "previous-secret-keys", "", "Comma-separated previous master secret keys to re-wrap from (prefer SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE over argv)")
+	fs.BoolVar(&f.dryRun, "dry-run", false, "Inspect and count rows that would be rotated without modifying SQLite")
 	fs.StringVarP(&f.output, "output", "o", string(OutputTable), "Output format: table, json, or yaml (SNOWY_OUTPUT)")
 }
 
@@ -55,6 +59,7 @@ func ResolveRotateKeyConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (str
 		v, _ := fs.GetString(name)
 		return v
 	}
+	dryRun, _ := fs.GetBool("dry-run")
 	flags := rotateKeyFlagValues{
 		dataDir:            str("data-dir"),
 		dbDir:              str("db-dir"),
@@ -63,6 +68,7 @@ func ResolveRotateKeyConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (str
 		backupDir:          str("backup-dir"),
 		secretKey:          str("secret-key"),
 		previousSecretKeys: str("previous-secret-keys"),
+		dryRun:             dryRun,
 		output:             str("output"),
 	}
 	return ResolveRotateKeyConfig(fs, &flags, lookup)
@@ -107,10 +113,11 @@ func ResolveRotateKeyConfig(fs *pflag.FlagSet, flags *rotateKeyFlagValues, looku
 		return RotateKeyConfig{}, errors.New("--secret-key (or SNOWY_SERVER_SECRET_KEY / *_FILE) is required")
 	}
 	decodedSecret, err := sse.ParseSecretKey(secretKey)
-	clear(decodedSecret)
 	if err != nil {
+		clear(decodedSecret)
 		return RotateKeyConfig{}, fmt.Errorf("invalid --secret-key: %w", err)
 	}
+	defer clear(decodedSecret)
 
 	rawPrev, _, err := resolveStringFlag(fs, lookup, "previous-secret-keys", "SNOWY_SERVER_PREVIOUS_SECRET_KEYS", flags.previousSecretKeys, "", true)
 	if err != nil {
@@ -124,10 +131,24 @@ func ResolveRotateKeyConfig(fs *pflag.FlagSet, flags *rotateKeyFlagValues, looku
 		return RotateKeyConfig{}, errors.New("--previous-secret-keys (or SNOWY_SERVER_PREVIOUS_SECRET_KEYS / *_FILE) is required")
 	}
 
+	for i, prev := range prevKeys {
+		decodedPrev, parseErr := sse.ParseSecretKey(prev)
+		if parseErr != nil {
+			clear(decodedPrev)
+			return RotateKeyConfig{}, fmt.Errorf("invalid --previous-secret-keys entry %d: %w", i, parseErr)
+		}
+		same := len(decodedPrev) == len(decodedSecret) && subtle.ConstantTimeCompare(decodedPrev, decodedSecret) == 1
+		clear(decodedPrev)
+		if same {
+			return RotateKeyConfig{}, errors.New("--secret-key must differ from every entry in --previous-secret-keys")
+		}
+	}
+
 	return RotateKeyConfig{
 		Dirs:               dirs,
 		SecretKey:          secretKey,
 		PreviousSecretKeys: prevKeys,
+		DryRun:             flags.dryRun,
 		Output:             outputFmt,
 	}, nil
 }
@@ -146,6 +167,9 @@ func newRotateKeyCmd() *cobra.Command {
 			}
 			res, err := runOfflineRotateKey(cmd, cfg)
 			if err != nil {
+				if res.hasProgressOrFailures() {
+					_ = renderEncryptionRotateResultTo(cmd.ErrOrStderr(), cfg.Output, res)
+				}
 				return err
 			}
 			return renderEncryptionRotateResult(cmd, cfg.Output, res)
@@ -158,12 +182,17 @@ func newRotateKeyCmd() *cobra.Command {
 
 func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRotateResult, error) {
 	dbPath := cfg.Dirs.DBPath()
-	info, err := os.Stat(dbPath)
+	// Pre-flight check BEFORE opening SQLite or mutating any rows:
+	// use Lstat so symlinks are refused cleanly without touching the target DB.
+	info, err := os.Lstat(dbPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return encryptionRotateResult{}, fmt.Errorf("SQLite database not found at %s (check --data-dir / --db-dir)", dbPath)
 		}
 		return encryptionRotateResult{}, fmt.Errorf("stat SQLite database %s: %w", dbPath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return encryptionRotateResult{}, fmt.Errorf("tighten SQLite file permissions: refusing to modify symlink %s", dbPath)
 	}
 	if info.IsDir() || !info.Mode().IsRegular() {
 		return encryptionRotateResult{}, fmt.Errorf("SQLite database path %s is not a regular file", dbPath)
@@ -175,6 +204,19 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 	}
 	defer func() { _ = lock.Release() }()
 
+	// Pre-flight check SQLite DB and any existing -wal/-shm sidecars BEFORE opening the DB:
+	// 1. Validate all 3 paths without mutating modes (reject symlinks, non-regular files, and inaccessible files).
+	// 2. On non-dry-run, tighten permissions before db.Open so permission failures abort before any commit.
+	//    In --dry-run mode, skip chmod completely so dry-run stays strictly side-effect-free.
+	if err := preflightOfflineSQLiteSidecars(dbPath, cfg.DryRun); err != nil {
+		return encryptionRotateResult{}, err
+	}
+	if !cfg.DryRun {
+		if err := tightenOfflineSQLiteSidecars(dbPath); err != nil {
+			return encryptionRotateResult{}, err
+		}
+	}
+
 	keyRing, err := sse.NewKeyRing(true, cfg.SecretKey, cfg.PreviousSecretKeys...)
 	if err != nil {
 		return encryptionRotateResult{}, fmt.Errorf("initialize encryption key ring: %w", err)
@@ -184,8 +226,12 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 		return encryptionRotateResult{}, fmt.Errorf("initialize S3 credential codec: %w", err)
 	}
 
+	dbURL := "sqlite://" + filepath.ToSlash(dbPath)
+	if cfg.DryRun {
+		dbURL += "?_pragma=query_only(1)"
+	}
 	database, err := db.Open(db.Config{
-		URL:            "sqlite://" + filepath.ToSlash(dbPath),
+		URL:            dbURL,
 		MaxConnections: 2,
 	}, sqlite.Driver)
 	if err != nil {
@@ -195,39 +241,105 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 	defer func() {
 		if !closed {
 			_ = database.Close()
-			_ = tightenOfflineSQLiteSidecars(dbPath)
+			if !cfg.DryRun {
+				_ = tightenOfflineSQLiteSidecars(dbPath)
+			}
 		}
 	}()
 
 	gate := sqlitex.NewWriterGate()
-	res, err := sse.RotateDatabaseKeys(database.Context(cmd.Context()), gate, keyRing, credCodec, 0)
-	if err != nil {
-		switch {
-		case errors.Is(err, sse.ErrDEKDecryptFailed),
-			errors.Is(err, sse.ErrInvalidWrappedDEK),
-			errors.Is(err, sse.ErrInvalidNoncePrefix),
-			errors.Is(err, s3auth.ErrSecretDecrypt):
-			return encryptionRotateResult{}, errors.New("unable to decrypt one or more stored keys with the configured --secret-key and --previous-secret-keys")
-		default:
-			return encryptionRotateResult{}, err
-		}
+	rawRes, rotateErr := sse.RotateDatabaseKeysWithOptions(database.Context(cmd.Context()), gate, keyRing, credCodec, sse.RotateOptions{
+		DryRun: cfg.DryRun,
+	})
+	out := encryptionRotateResult{
+		RewrappedBlobs:       rawRes.RewrappedBlobs,
+		RewrappedCredentials: rawRes.RewrappedCredentials,
+		SkippedCurrent:       rawRes.SkippedCurrent,
+		FailedBlobs:          rawRes.FailedBlobs,
+		FailedCredentials:    rawRes.FailedCredentials,
+		FailedBlobIDs:        rawRes.FailedBlobIDs,
+		FailedCredentialIDs:  rawRes.FailedCredentialIDs,
+		DryRun:               cfg.DryRun,
 	}
 
 	closed = true
 	closeErr := database.Close()
-	tightenErr := tightenOfflineSQLiteSidecars(dbPath)
-	if closeErr != nil {
-		return encryptionRotateResult{}, fmt.Errorf("close SQLite database: %w", closeErr)
-	}
-	if tightenErr != nil {
-		return encryptionRotateResult{}, tightenErr
+	var tightenErr error
+	if !cfg.DryRun {
+		tightenErr = tightenOfflineSQLiteSidecars(dbPath)
 	}
 
-	return encryptionRotateResult{
-		RewrappedBlobs:       res.RewrappedBlobs,
-		RewrappedCredentials: res.RewrappedCredentials,
-		SkippedCurrent:       res.SkippedCurrent,
-	}, nil
+	if rotateErr != nil {
+		if closeErr != nil {
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to close SQLite database after partial rotation: %v\n", closeErr)
+		}
+		if tightenErr != nil {
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to tighten SQLite file permissions after partial rotation: %v\n", tightenErr)
+		}
+		switch {
+		case errors.Is(rotateErr, sse.ErrPartialRotation),
+			errors.Is(rotateErr, sse.ErrDEKDecryptFailed),
+			errors.Is(rotateErr, sse.ErrInvalidWrappedDEK),
+			errors.Is(rotateErr, sse.ErrInvalidNoncePrefix),
+			errors.Is(rotateErr, s3auth.ErrSecretDecrypt),
+			errors.Is(rotateErr, s3auth.ErrInvalidSecretFormat):
+			return out, fmt.Errorf(
+				"unable to decrypt one or more stored keys with the configured --secret-key and --previous-secret-keys (%s)",
+				formatPartialRotationSummary(out),
+			)
+		default:
+			return out, rotateErr
+		}
+	}
+
+	// Rotation succeeded and committed cleanly; NEVER return an error from post-commit
+	// close or permission tightening, because exiting non-zero could mislead an operator
+	// into restarting snowy serve with the old key after envelopes were irreversibly re-wrapped.
+	if closeErr != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: key rotation succeeded, but closing SQLite database returned an error: %v\n", closeErr)
+	}
+	if tightenErr != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: key rotation succeeded, but tightening SQLite file permissions failed: %v\n", tightenErr)
+	}
+
+	return out, nil
+}
+
+func preflightOfflineSQLiteSidecars(dbPath string, dryRun bool) error {
+	openFlag := os.O_RDWR
+	if dryRun {
+		openFlag = os.O_RDONLY
+	}
+	var errs []error
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		cleanPath := filepath.Clean(p)
+		info, err := os.Lstat(cleanPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("stat %s: %w", cleanPath, err))
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			errs = append(errs, fmt.Errorf("refusing to modify symlink %s", cleanPath))
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			errs = append(errs, fmt.Errorf("SQLite path %s is not a regular file", cleanPath))
+			continue
+		}
+		f, openErr := os.OpenFile(cleanPath, openFlag, 0) //nolint:gosec // G304: operator-configured SQLite DB/sidecar path verified non-symlink above
+		if openErr != nil {
+			errs = append(errs, fmt.Errorf("open %s: %w", cleanPath, openErr))
+			continue
+		}
+		_ = f.Close()
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("pre-flight SQLite file check: %w", errors.Join(errs...))
+	}
+	return nil
 }
 
 func tightenOfflineSQLiteSidecars(dbPath string) error {

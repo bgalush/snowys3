@@ -2017,7 +2017,15 @@
             }
           },
           "422": {
-            "description": "Persistent secret key missing or stored envelope cannot be decrypted by configured keys",
+            "description": "Persistent secret key missing or one or more stored envelopes could not be decrypted (includes partial progress counts and failed IDs when any rows were processed)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/EncryptionRotateErrorResponse" }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal database or storage error during rotation",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ErrorResponse" }
@@ -2081,7 +2089,8 @@
         "properties": {
           "state": { "type": "string", "enum": ["idle", "healthy", "degraded"] },
           "last_run_at": { "type": ["string", "null"], "format": "date-time" },
-          "last_verified_at": { "type": ["string", "null"], "format": "date-time" }
+          "last_verified_at": { "type": ["string", "null"], "format": "date-time" },
+          "unverifiable_blobs": { "type": "integer", "format": "int64", "minimum": 0 }
         }
       },
       "AuditSummary": {
@@ -2435,7 +2444,45 @@
         "properties": {
           "rewrapped_blobs": { "type": "integer", "format": "int64", "minimum": 0 },
           "rewrapped_credentials": { "type": "integer", "format": "int64", "minimum": 0 },
-          "skipped_current": { "type": "integer", "format": "int64", "minimum": 0 }
+          "skipped_current": { "type": "integer", "format": "int64", "minimum": 0 },
+          "failed_blobs": { "type": "integer", "format": "int64", "minimum": 0 },
+          "failed_credentials": { "type": "integer", "format": "int64", "minimum": 0 },
+          "failed_blob_ids": {
+            "type": "array",
+            "maxItems": 100,
+            "description": "Up to 100 failed blob IDs; failed_blobs always reports the exact total.",
+            "items": { "type": "integer", "format": "int64" }
+          },
+          "failed_credential_ids": {
+            "type": "array",
+            "maxItems": 100,
+            "description": "Up to 100 failed credential IDs; failed_credentials always reports the exact total.",
+            "items": { "type": "integer", "format": "int64" }
+          }
+        }
+      },
+      "EncryptionRotateErrorResponse": {
+        "type": "object",
+        "required": ["message"],
+        "properties": {
+          "message": { "type": "string" },
+          "rewrapped_blobs": { "type": "integer", "format": "int64", "minimum": 0 },
+          "rewrapped_credentials": { "type": "integer", "format": "int64", "minimum": 0 },
+          "skipped_current": { "type": "integer", "format": "int64", "minimum": 0 },
+          "failed_blobs": { "type": "integer", "format": "int64", "minimum": 0 },
+          "failed_credentials": { "type": "integer", "format": "int64", "minimum": 0 },
+          "failed_blob_ids": {
+            "type": "array",
+            "maxItems": 100,
+            "description": "Up to 100 failed blob IDs; failed_blobs always reports the exact total.",
+            "items": { "type": "integer", "format": "int64" }
+          },
+          "failed_credential_ids": {
+            "type": "array",
+            "maxItems": 100,
+            "description": "Up to 100 failed credential IDs; failed_credentials always reports the exact total.",
+            "items": { "type": "integer", "format": "int64" }
+          }
         }
       },
       "ScanBucketRequest": {

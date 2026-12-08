@@ -155,8 +155,8 @@ In `cas` and `memory` buckets, the storage engine SHALL atomically enforce Objec
 
 #### Scenario: Zero-byte encrypted objects require zero ciphertext chunks
 - **WHEN** a client uploads a 0-byte object with `SSE-S3` or `SSE-C` to a `cas` or `memory` bucket
-- **THEN** the system stores a 0-byte canonical representation with `size = 0`, `stored_size = 0`, and SSE metadata preserved, returning `200 OK` (with SSE headers) on `GetObject` and `416 InvalidRange` on any `Range` request
+- **THEN** the system stores a 0-byte canonical representation with `size = 0`, `stored_size = 0`, `wrapped_dek = NULL`, and SSE metadata preserved, returning `200 OK` (with SSE headers) on `GetObject` and `416 InvalidRange` on any `Range` request; 0-byte `SSE-S3` objects remain readable even when no `KeyRing` is configured because no DEK unwrap is required
 
-#### Scenario: Bounded-batch key rotation re-wraps envelopes without rewriting CAS blobs
-- **WHEN** the rotation engine runs with a new `--secret-key` and `--previous-secret-keys` containing the old key
-- **THEN** every `blobs.wrapped_dek` (including active multipart part blobs) and `s3_credentials.secret_access_key` encrypted under a previous key is re-wrapped under the current key in bounded batches, already-current rows are counted in `skipped_current`, and zero `cas/blobs/` files are modified on disk
+#### Scenario: Bounded-batch key rotation re-wraps envelopes without rewriting CAS blobs or blocking on a single bad row
+- **WHEN** the rotation engine runs with a new `--secret-key` and `--previous-secret-keys` containing the old key (including when an unrelated blob or credential row cannot be decrypted)
+- **THEN** every decryptable previous-key `blobs.wrapped_dek` (including active multipart part blobs, without bumping `blobs.updated_at` so concurrent scrub passes are not invalidated) and `s3_credentials.secret_access_key` is re-wrapped under the current key in bounded batches, already-current rows are counted in `skipped_current`, any undecryptable rows are skipped and reported with counts and IDs alongside the error, and zero `cas/blobs/` files are modified on disk
