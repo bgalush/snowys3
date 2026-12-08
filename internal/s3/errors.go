@@ -178,6 +178,7 @@ var errorMappings = []errorMapping{
 	{sentinel: storage.ErrSSENotConfigured, status: http.StatusBadRequest, code: "InvalidRequest", message: "Server-side encryption requires a configured --secret-key in production."},
 	{sentinel: storage.ErrNoSuchPublicAccessBlockConfiguration, status: http.StatusNotFound, code: "NoSuchPublicAccessBlockConfiguration", message: "The public access block configuration was not found"},
 	{sentinel: storage.ErrPublicPolicyBlocked, status: http.StatusForbidden, code: "AccessDenied", message: "Access Denied"},
+	{sentinel: storage.ErrNoSuchWebsiteConfiguration, status: http.StatusNotFound, code: "NoSuchWebsiteConfiguration", message: "The specified bucket does not have a website configuration"},
 
 	// s3 protocol sentinel mappings
 	{sentinel: ErrMalformedXML, status: http.StatusBadRequest, code: "MalformedXML", message: "The XML you provided was not well-formed or did not validate against our published schema."},

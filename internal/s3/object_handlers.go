@@ -148,6 +148,9 @@ func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange
 
 	writePersistedObjectHTTPHeaders(h, obj)
 	applyResponseHeaderOverrides(h, ov)
+	if obj.WebsiteRedirectLocation != "" {
+		h.Set(HeaderWebsiteRedirectLocation, obj.WebsiteRedirectLocation)
+	}
 	writeUserMetadataHeaders(h, obj.UserMetadata)
 	writeObjectSSEResponseHeaders(h, obj)
 	if authenticated {
@@ -272,6 +275,10 @@ func (rc *requestContext) handlePutObject() error {
 	if err != nil {
 		return err
 	}
+	websiteRedirect, _, err := ParseWebsiteRedirectLocationHeader(rc.r.Header)
+	if err != nil {
+		return err
+	}
 	tags, err := ParseObjectTaggingHeader(rc.r.Header)
 	if err != nil {
 		return err
@@ -326,10 +333,11 @@ func (rc *requestContext) handlePutObject() error {
 		Retention:          retention,
 		LegalHold:          legalHold,
 		RequireIntegrityHeaderForDefaultRetention: !hasIntegrity,
-		SSEAlgorithm:         sseReq.Algorithm,
-		SSECustomerAlgorithm: custAlg,
-		SSECustomerKey:       custKey,
-		SSECustomerKeyMD5:    custMD5,
+		SSEAlgorithm:            sseReq.Algorithm,
+		SSECustomerAlgorithm:    custAlg,
+		SSECustomerKey:          custKey,
+		SSECustomerKeyMD5:       custMD5,
+		WebsiteRedirectLocation: websiteRedirect,
 	})
 	if err != nil {
 		return err
@@ -698,6 +706,10 @@ func (rc *requestContext) handleCopyObject() error {
 		return err
 	}
 	defer srcSSEC.Clear()
+	websiteRedirect, hasWebsiteRedirect, err := ParseWebsiteRedirectLocationHeader(rc.r.Header)
+	if err != nil {
+		return err
+	}
 
 	dstBkt, err := rc.loadBucket(rc.target.Bucket)
 	if err != nil {
@@ -722,7 +734,7 @@ func (rc *requestContext) handleCopyObject() error {
 	}
 	if srcBkt.Name == dstBkt.Name && src.Key == rc.target.Key &&
 		src.VersionID == "" && dstBkt.VersioningStatus != storage.VersioningEnabled &&
-		!replaceMeta && !replaceTags && checksumAlg == storage.ChecksumNone &&
+		!replaceMeta && !replaceTags && !hasWebsiteRedirect && checksumAlg == storage.ChecksumNone &&
 		retention == nil && legalHold == "" &&
 		sseReq.Algorithm == "" && sseReq.Customer == nil && srcSSEC == nil {
 		return WrapError(
@@ -773,6 +785,8 @@ func (rc *requestContext) handleCopyObject() error {
 		CopySourceSSECustomerAlgorithm: srcCustAlg,
 		CopySourceSSECustomerKey:       srcCustKey,
 		CopySourceSSECustomerKeyMD5:    srcCustMD5,
+		WebsiteRedirectLocation:        websiteRedirect,
+		HasWebsiteRedirectLocation:     hasWebsiteRedirect,
 	})
 	if err != nil {
 		return err

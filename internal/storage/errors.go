@@ -48,6 +48,7 @@ var (
 	ErrSSENotConfigured                          = errors.New("server-side encryption requires a configured --secret-key in production")
 	ErrNoSuchPublicAccessBlockConfiguration      = errors.New("the public access block configuration was not found")
 	ErrPublicPolicyBlocked                       = errors.New("access denied: public bucket policy is blocked by bucket public access block configuration")
+	ErrNoSuchWebsiteConfiguration                = errors.New("the specified bucket does not have a website configuration")
 )
 
 type errorMapping struct {
@@ -97,6 +98,7 @@ var errorMappings = []errorMapping{
 	{sentinel: ErrSSENotConfigured, httpStatus: http.StatusBadRequest, code: "InvalidRequest"},
 	{sentinel: ErrNoSuchPublicAccessBlockConfiguration, httpStatus: http.StatusNotFound, code: "NoSuchPublicAccessBlockConfiguration"},
 	{sentinel: ErrPublicPolicyBlocked, httpStatus: http.StatusForbidden, code: "AccessDenied"},
+	{sentinel: ErrNoSuchWebsiteConfiguration, httpStatus: http.StatusNotFound, code: "NoSuchWebsiteConfiguration"},
 }
 
 // S3Error carries an S3 protocol HTTP status, error code, message, and optional underlying sentinel.

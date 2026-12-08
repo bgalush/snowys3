@@ -269,6 +269,15 @@ func classifyBucketControlAction(method string, parts []string) string {
 		case http.MethodDelete:
 			return "ControlPlane.DeleteBucketPublicAccessBlock"
 		}
+	case "website":
+		switch method {
+		case http.MethodGet:
+			return "ControlPlane.GetBucketWebsite"
+		case http.MethodPut:
+			return "ControlPlane.PutBucketWebsite"
+		case http.MethodDelete:
+			return "ControlPlane.DeleteBucketWebsite"
+		}
 	}
 	return "ControlPlane." + method + ".buckets"
 }

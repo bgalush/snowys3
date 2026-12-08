@@ -34,6 +34,7 @@ const (
 	subEncryption
 	subPublicAccessBlock
 	subPolicyStatus
+	subWebsite
 	subPolicy
 	subCORS
 	subDelete
@@ -88,6 +89,7 @@ func extractVirtualHostedBucket(host, s3Domain string) (string, bool) {
 		hostname = h
 	}
 	hostname = strings.ToLower(strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(hostname), "]"), "["))
+	hostname = strings.TrimRight(hostname, ".")
 
 	bucket, ok := strings.CutSuffix(hostname, "."+s3Domain)
 	if !ok || bucket == "" {
@@ -264,6 +266,7 @@ var allowedSubresourceParams = map[string]subresourceKind{
 	"encryption":        subEncryption,
 	"publicAccessBlock": subPublicAccessBlock,
 	"policyStatus":      subPolicyStatus,
+	"website":           subWebsite,
 	"policy":            subPolicy,
 	"cors":              subCORS,
 	"delete":            subDelete,

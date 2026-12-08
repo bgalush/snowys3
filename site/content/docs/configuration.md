@@ -103,6 +103,8 @@ Configuration resolves in strict order (highest to lowest):
 | CLI Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--s3-domain` | `SNOWY_SERVER_S3_DOMAIN` | *(unset)* | Base domain for virtual-hosted-style S3 requests (e.g., `s3.example.com` routes `photos.s3.example.com` to bucket `photos`). |
+| `--website-domain` | `SNOWY_SERVER_WEBSITE_DOMAIN` | *(unset)* | Base domain for single-port Static Website Hosting (e.g., `sites.example.com` routes `docs.sites.example.com` to bucket `docs`; never serves `/snowy*` Control Plane). Cannot collide with `--s3-domain` or `--public-url` host. |
+| `--website-custom-domains` | `SNOWY_SERVER_WEBSITE_CUSTOM_DOMAINS` | *(unset)* | Comma-separated exact-FQDN custom website domains (e.g., `www.acme.com,docs.acme.com`) routed directly to the bucket matching the hostname (never serves `/snowy*` Control Plane). |
 | `--public-url` | `SNOWY_SERVER_PUBLIC_URL` | *(unset)* | Explicit external base URL (e.g., `https://s3.example.com`) for reverse-proxy deployments. |
 | `--allowed-hosts` | `SNOWY_SERVER_ALLOWED_HOSTS` | *(unset)* | Comma-separated additional trusted Control-Plane hostnames (e.g., `nas.local,192.168.1.50`). |
 | `--trusted-proxies` | `SNOWY_SERVER_TRUSTED_PROXIES` | `127.0.0.1/8,::1/128` | Comma-separated CIDRs/IPs allowed to supply `X-Forwarded-*` headers. |

@@ -66,6 +66,9 @@ type s3Cred struct {
 
 type serverOptions struct {
 	s3Domain                 string
+	websiteDomain            string
+	websiteCustomDomains     []string
+	allowedHosts             []string
 	useTLS                   bool
 	devMode                  bool
 	defaultBucketType        storage.StorageType
@@ -99,6 +102,18 @@ type serverOpt func(*serverOptions)
 
 func withS3Domain(domain string) serverOpt {
 	return func(o *serverOptions) { o.s3Domain = domain }
+}
+
+func withWebsiteDomain(domain string) serverOpt {
+	return func(o *serverOptions) { o.websiteDomain = domain }
+}
+
+func withWebsiteCustomDomains(domains ...string) serverOpt {
+	return func(o *serverOptions) { o.websiteCustomDomains = domains }
+}
+
+func withAllowedHosts(hosts ...string) serverOpt {
+	return func(o *serverOptions) { o.allowedHosts = hosts }
 }
 
 func withTLS() serverOpt {
@@ -253,6 +268,9 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 		ListenAddr:               addr,
 		PublicURL:                cfgOpts.publicURL,
 		S3Domain:                 cfgOpts.s3Domain,
+		WebsiteDomain:            cfgOpts.websiteDomain,
+		WebsiteCustomDomains:     cfgOpts.websiteCustomDomains,
+		AllowedHosts:             cfgOpts.allowedHosts,
 		SecretKey:                secretKey,
 		PreviousSecretKeys:       cfgOpts.previousSecretKeys,
 		TrustedProxies:           cfgOpts.trustedProxies,

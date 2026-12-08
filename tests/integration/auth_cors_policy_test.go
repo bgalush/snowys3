@@ -585,7 +585,7 @@ func TestS3ExpiredTokenAndUnsupportedSubresources(t *testing.T) {
 	assertS3Error(t, err, http.StatusForbidden, "ExpiredToken")
 
 	// Unrecognized subresources MUST return 501 NotImplemented and never mutate or fall through.
-	_, err = adminClient.GetBucketWebsite(ctx, &s3.GetBucketWebsiteInput{
+	_, err = adminClient.GetBucketNotificationConfiguration(ctx, &s3.GetBucketNotificationConfigurationInput{
 		Bucket: aws.String(bucket),
 	})
 	assertS3Error(t, err, http.StatusNotImplemented, "NotImplemented")
@@ -595,7 +595,7 @@ func TestS3ExpiredTokenAndUnsupportedSubresources(t *testing.T) {
 	})
 	assertS3Error(t, err, http.StatusNotImplemented, "NotImplemented")
 
-	_, err = adminClient.DeleteBucketWebsite(ctx, &s3.DeleteBucketWebsiteInput{
+	_, err = adminClient.DeleteBucketReplication(ctx, &s3.DeleteBucketReplicationInput{
 		Bucket: aws.String(bucket),
 	})
 	assertS3Error(t, err, http.StatusNotImplemented, "NotImplemented")
@@ -605,12 +605,12 @@ func TestS3ExpiredTokenAndUnsupportedSubresources(t *testing.T) {
 	})
 	assertS3Error(t, err, http.StatusNotImplemented, "NotImplemented")
 
-	// Confirm DeleteBucketWebsite left both bucket and object intact.
+	// Confirm DeleteBucketReplication left both bucket and object intact.
 	if _, err := adminClient.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String("keep.txt"),
 	}); err != nil {
-		t.Fatalf("keep.txt should remain intact after 501 DELETE ?website: %v", err)
+		t.Fatalf("keep.txt should remain intact after 501 DELETE ?replication: %v", err)
 	}
 }
 

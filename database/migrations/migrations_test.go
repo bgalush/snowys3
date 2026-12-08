@@ -100,7 +100,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"versioning_status", "tags_json", "lifecycle_json",
 			"object_lock_enabled", "object_lock_default_mode",
 			"object_lock_default_days", "object_lock_default_years",
-			"default_sse_algorithm", "public_access_block_config",
+			"default_sse_algorithm", "public_access_block_config", "website_config",
 		},
 		"blobs": {
 			"id", "sha256", "size", "stored_size", "encoding", "storage_key",
@@ -117,6 +117,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"checksum_algorithm", "checksum_type", "checksum_value",
 			"retention_mode", "retain_until_date", "legal_hold_status",
 			"sse_algorithm", "sse_customer_algorithm", "sse_customer_key_md5",
+			"website_redirect_location",
 		},
 		"object_segments": {
 			"id", "object_id", "seq", "byte_offset", "blob_offset", "size", "blob_id",
@@ -132,6 +133,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"checksum_algorithm", "checksum_type",
 			"retention_mode", "retain_until_date", "legal_hold_status",
 			"sse_algorithm", "sse_customer_algorithm", "sse_customer_key_md5",
+			"website_redirect_location",
 		},
 		"multipart_parts": {
 			"id", "multipart_upload_id", "part_number", "size", "etag",
@@ -719,6 +721,9 @@ func TestStorageMigrationsRoundTripAndFresh(t *testing.T) {
 		t.Fatalf("initial Migrate: %v", err)
 	}
 
+	if err := dropStaticWebsiteHosting(ctx); err != nil {
+		t.Fatalf("dropStaticWebsiteHosting: %v", err)
+	}
 	if err := dropPublicAccessBlock(ctx); err != nil {
 		t.Fatalf("dropPublicAccessBlock: %v", err)
 	}
@@ -1862,8 +1867,8 @@ func TestMigration0008UpgradeFrom0007AndRoundTrip(t *testing.T) {
 		t.Fatalf("insert v0.6.0 bucket: %v", err)
 	}
 
-	// Step 2: Run full Migrator (applies 0008 cleanly with existing rows).
-	fullMigrator := db.Migrator{DB: conn, Migrations: All}
+	// Step 2: Run Migrator up through 0008 (applies 0008 cleanly with existing rows).
+	fullMigrator := db.Migrator{DB: conn, Migrations: All[:8]}
 	ran, err = fullMigrator.Migrate(ctx)
 	if err != nil {
 		t.Fatalf("upgrade Migrate 0008: %v", err)
@@ -1926,5 +1931,144 @@ func TestMigration0008UpgradeFrom0007AndRoundTrip(t *testing.T) {
 	reupVal, err := db.SelectOne[string](ctx, "SELECT public_access_block_config FROM buckets WHERE id = ?", bucketID)
 	if err != nil || reupVal != "" {
 		t.Fatalf("buckets.public_access_block_config after re-up = %q (err=%v), want ''", reupVal, err)
+	}
+}
+
+func TestMigration0009UpgradeFrom0008AndRoundTrip(t *testing.T) {
+	conn, ctx := openMigrationTestDB(t)
+
+	// Step 1: Migrate only 0001..0008 to simulate an existing 0008 SQLite database.
+	v0008Migrator := db.Migrator{DB: conn, Migrations: All[:8]}
+	ran, err := v0008Migrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("0008 Migrate: %v", err)
+	}
+	if ran != 8 {
+		t.Fatalf("0008 Migrate ran = %d, want 8", ran)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	expires := now.Add(24 * time.Hour)
+	bucketID, err := db.Table("buckets").InsertGetID(ctx, db.Values{
+		"name":                       "v0008-site-bucket",
+		"storage_type":               "cas",
+		"anonymous_access":           "download",
+		"public_access_block_config": "",
+		"created_at":                 now,
+		"updated_at":                 now,
+	})
+	if err != nil {
+		t.Fatalf("insert 0008 bucket: %v", err)
+	}
+	objectID, err := db.Table("objects").InsertGetID(ctx, db.Values{
+		"bucket_id":  bucketID,
+		"key":        "index.html",
+		"size":       12,
+		"etag":       "0123456789abcdef0123456789abcdef",
+		"created_at": now,
+		"updated_at": now,
+	})
+	if err != nil {
+		t.Fatalf("insert 0008 object: %v", err)
+	}
+	uploadID, err := db.Table("multipart_uploads").InsertGetID(ctx, db.Values{
+		"upload_id":    "upload-0008",
+		"bucket_id":    bucketID,
+		"key":          "redirect.html",
+		"staged_bytes": 0,
+		"expires_at":   expires,
+		"created_at":   now,
+		"updated_at":   now,
+	})
+	if err != nil {
+		t.Fatalf("insert 0008 multipart_upload: %v", err)
+	}
+
+	// Step 2: Run full Migrator (applies 0009 cleanly with existing rows).
+	fullMigrator := db.Migrator{DB: conn, Migrations: All}
+	ran, err = fullMigrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("upgrade Migrate 0009: %v", err)
+	}
+	if ran != 1 {
+		t.Fatalf("upgrade Migrate 0009 ran = %d, want 1", ran)
+	}
+
+	// Step 3: Verify pre-existing rows are preserved and default to "".
+	bktWebsite, err := db.SelectOne[string](ctx, "SELECT website_config FROM buckets WHERE id = ?", bucketID)
+	if err != nil || bktWebsite != "" {
+		t.Fatalf("upgraded buckets.website_config = %q (err=%v), want ''", bktWebsite, err)
+	}
+	objRedirect, err := db.SelectOne[string](ctx, "SELECT website_redirect_location FROM objects WHERE id = ?", objectID)
+	if err != nil || objRedirect != "" {
+		t.Fatalf("upgraded objects.website_redirect_location = %q (err=%v), want ''", objRedirect, err)
+	}
+	mpRedirect, err := db.SelectOne[string](ctx, "SELECT website_redirect_location FROM multipart_uploads WHERE id = ?", uploadID)
+	if err != nil || mpRedirect != "" {
+		t.Fatalf("upgraded multipart_uploads.website_redirect_location = %q (err=%v), want ''", mpRedirect, err)
+	}
+
+	// Step 4: Verify round-trip writes and NOT NULL enforcement.
+	wantWebsite := `{"index_document":{"suffix":"index.html"},"error_document":{"key":"404.html"}}`
+	if _, err := db.Exec(ctx, "UPDATE buckets SET website_config = ? WHERE id = ?", wantWebsite, bucketID); err != nil {
+		t.Fatalf("update website_config: %v", err)
+	}
+	if _, err := db.Exec(ctx, "UPDATE objects SET website_redirect_location = ? WHERE id = ?", "/new-home", objectID); err != nil {
+		t.Fatalf("update objects.website_redirect_location: %v", err)
+	}
+	if _, err := db.Exec(ctx, "UPDATE multipart_uploads SET website_redirect_location = ? WHERE id = ?", "https://example.com/dest", uploadID); err != nil {
+		t.Fatalf("update multipart_uploads.website_redirect_location: %v", err)
+	}
+
+	if got, err := db.SelectOne[string](ctx, "SELECT website_config FROM buckets WHERE id = ?", bucketID); err != nil || got != wantWebsite {
+		t.Fatalf("website_config = %q (err=%v), want %q", got, err, wantWebsite)
+	}
+	if got, err := db.SelectOne[string](ctx, "SELECT website_redirect_location FROM objects WHERE id = ?", objectID); err != nil || got != "/new-home" {
+		t.Fatalf("objects.website_redirect_location = %q (err=%v), want /new-home", got, err)
+	}
+	if got, err := db.SelectOne[string](ctx, "SELECT website_redirect_location FROM multipart_uploads WHERE id = ?", uploadID); err != nil || got != "https://example.com/dest" {
+		t.Fatalf("multipart_uploads.website_redirect_location = %q (err=%v), want https://example.com/dest", got, err)
+	}
+
+	if _, err := db.Exec(ctx, "UPDATE buckets SET website_config = NULL WHERE id = ?", bucketID); err == nil {
+		t.Fatal("expected NOT NULL constraint error when setting buckets.website_config = NULL")
+	}
+	if _, err := db.Exec(ctx, "UPDATE objects SET website_redirect_location = NULL WHERE id = ?", objectID); err == nil {
+		t.Fatal("expected NOT NULL constraint error when setting objects.website_redirect_location = NULL")
+	}
+	if _, err := db.Exec(ctx, "UPDATE multipart_uploads SET website_redirect_location = NULL WHERE id = ?", uploadID); err == nil {
+		t.Fatal("expected NOT NULL constraint error when setting multipart_uploads.website_redirect_location = NULL")
+	}
+
+	// Step 5: Verify Down -> Up round-trip of migration 0009.
+	if err := dropStaticWebsiteHosting(ctx); err != nil {
+		t.Fatalf("dropStaticWebsiteHosting: %v", err)
+	}
+	checks := []struct{ table, col string }{
+		{"buckets", "website_config"},
+		{"objects", "website_redirect_location"},
+		{"multipart_uploads", "website_redirect_location"},
+	}
+	for _, c := range checks {
+		has, hErr := conn.Schema().HasColumn(ctx, c.table, c.col)
+		if hErr != nil {
+			t.Fatalf("HasColumn(%s.%s): %v", c.table, c.col, hErr)
+		}
+		if has {
+			t.Fatalf("column %s.%s still exists after dropStaticWebsiteHosting", c.table, c.col)
+		}
+	}
+
+	if err := addStaticWebsiteHosting(ctx); err != nil {
+		t.Fatalf("addStaticWebsiteHosting (Up after Down): %v", err)
+	}
+	for _, c := range checks {
+		has, hErr := conn.Schema().HasColumn(ctx, c.table, c.col)
+		if hErr != nil || !has {
+			t.Fatalf("column %s.%s missing after re-up: has=%v err=%v", c.table, c.col, has, hErr)
+		}
+	}
+	if got, err := db.SelectOne[string](ctx, "SELECT website_config FROM buckets WHERE id = ?", bucketID); err != nil || got != "" {
+		t.Fatalf("buckets.website_config after re-up = %q (err=%v), want ''", got, err)
 	}
 }

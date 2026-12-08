@@ -120,6 +120,22 @@ func (r *ProxyResolver) ClientIP(req *http.Request) string {
 	return chain[0].String()
 }
 
+// EffectiveScheme returns the external request scheme ("http" or "https"),
+// honoring unambiguous X-Forwarded-Proto only from trusted reverse proxies.
+func (r *ProxyResolver) EffectiveScheme(req *http.Request) string {
+	scheme := "http"
+	if req != nil && req.TLS != nil {
+		scheme = "https"
+	}
+	if r != nil && req != nil && r.TrustsPeer(req.RemoteAddr) {
+		if proto, ok := unambiguousForwardedValue(req.Header.Values("X-Forwarded-Proto")); ok &&
+			(strings.EqualFold(proto, "http") || strings.EqualFold(proto, "https")) {
+			return strings.ToLower(proto)
+		}
+	}
+	return scheme
+}
+
 // EffectiveBaseURL resolves the external base URL in strict priority:
 // (1) explicit --public-url, (2) unambiguous trusted X-Forwarded-Proto/Host, (3) request Host + TLS state.
 func (r *ProxyResolver) EffectiveBaseURL(req *http.Request) string {

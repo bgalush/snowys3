@@ -360,7 +360,7 @@ ReadWritePaths=/mnt/nvme/snowy-db /mnt/nas/snowy-cas /mnt/nas/snowy-buckets /mnt
 
 - **Direct TLS:** Pass `--tls-cert /path/to/cert.pem --tls-key /path/to/key.pem` to serve HTTPS directly with TLS 1.2+.
 - **Behind Caddy / Nginx / Traefik:**
-  - Set `--public-url https://s3.example.com` (and optionally `--s3-domain s3.example.com` for virtual-hosted-style buckets).
+  - Set `--public-url https://s3.example.com` (and optionally `--s3-domain s3.example.com` for virtual-hosted-style S3 buckets, plus `--website-domain sites.example.com` and/or `--website-custom-domains www.example.com` for single-port Static Website Hosting).
   - Set `--trusted-proxies` to your reverse proxy CIDR/IP (defaults to `127.0.0.1/8,::1/128`) so `X-Forwarded-For` and `X-Forwarded-Proto` are trusted only from your proxy.
-  - Set `--allowed-hosts` if accessing the Control Plane via additional hostnames or LAN IPs (e.g., `nas.local,192.168.1.50`).
+  - Set `--allowed-hosts` if accessing the Control Plane via additional hostnames or LAN IPs (e.g., `nas.local,192.168.1.50`). Website hosts (`<bucket>.<website-domain>` and `--website-custom-domains`) never expose `/snowy*` Control-Plane routes.
   - Preserve the raw `Host` header and disable request path normalization in your proxy so S3 SigV4 signatures and keys containing `//` remain valid.

@@ -68,6 +68,10 @@ const (
 	S3OpPutPublicAccessBlock       = "PutPublicAccessBlock"
 	S3OpDeletePublicAccessBlock    = "DeletePublicAccessBlock"
 	S3OpGetBucketPolicyStatus      = "GetBucketPolicyStatus"
+	S3OpGetBucketWebsite           = "GetBucketWebsite"
+	S3OpPutBucketWebsite           = "PutBucketWebsite"
+	S3OpDeleteBucketWebsite        = "DeleteBucketWebsite"
+	S3OpWebsiteServe               = "WebsiteServe"
 	S3OpListObjects                = "ListObjects"
 	S3OpListObjectsV2              = "ListObjectsV2"
 	S3OpPutObject                  = "PutObject"
@@ -207,6 +211,10 @@ var allowedS3Operations = map[string]struct{}{
 	S3OpPutPublicAccessBlock:       {},
 	S3OpDeletePublicAccessBlock:    {},
 	S3OpGetBucketPolicyStatus:      {},
+	S3OpGetBucketWebsite:           {},
+	S3OpPutBucketWebsite:           {},
+	S3OpDeleteBucketWebsite:        {},
+	S3OpWebsiteServe:               {},
 	S3OpListObjects:                {},
 	S3OpListObjectsV2:              {},
 	S3OpPutObject:                  {},

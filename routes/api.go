@@ -15,6 +15,7 @@ import (
 	"github.com/bgalush/snowys3/handlers/bucketpab"
 	"github.com/bgalush/snowys3/handlers/buckets"
 	"github.com/bgalush/snowys3/handlers/bucketscan"
+	"github.com/bgalush/snowys3/handlers/bucketwebsite"
 	"github.com/bgalush/snowys3/handlers/encryption"
 	"github.com/bgalush/snowys3/handlers/keys"
 	"github.com/bgalush/snowys3/handlers/sessions"
@@ -65,6 +66,9 @@ func API(route *routing.Router, _ *config.Config) {
 		route.Get("/buckets/{bucket}/public-access-block", bucketpab.Show)
 		route.Put("/buckets/{bucket}/public-access-block", bucketpab.Update)
 		route.Delete("/buckets/{bucket}/public-access-block", bucketpab.Destroy)
+		route.Get("/buckets/{bucket}/website", bucketwebsite.Show)
+		route.Put("/buckets/{bucket}/website", bucketwebsite.Update)
+		route.Delete("/buckets/{bucket}/website", bucketwebsite.Destroy)
 		route.Post("/buckets/{bucket}/scan", bucketscan.Store)
 		route.Get("/buckets/{bucket}/scan/{run_id}", bucketscan.Show)
 		route.Post("/buckets/{bucket}/lifecycle/run", bucketlifecycle.Store)

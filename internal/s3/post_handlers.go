@@ -86,27 +86,32 @@ func (rc *requestContext) handlePostObject() error {
 		return err
 	}
 	defer sseReq.Clear()
+	websiteRedirect, err := extractPostWebsiteRedirectLocation(upload)
+	if err != nil {
+		return err
+	}
 
 	custAlg, custKey, custMD5 := sseCustomerParams(sseReq.Customer)
 	obj, err := rc.svc.Store.PutObject(rc.ctx(), storage.PutObjectInput{
-		Bucket:               bkt.Name,
-		Key:                  upload.Key,
-		ContentLength:        -1,
-		Body:                 upload.File,
-		ContentType:          upload.ContentType,
-		CacheControl:         httpHdrs.CacheControl,
-		ContentDisposition:   httpHdrs.ContentDisposition,
-		ContentEncoding:      httpHdrs.ContentEncoding,
-		ContentLanguage:      httpHdrs.ContentLanguage,
-		Expires:              httpHdrs.Expires,
-		UserMetadata:         upload.UserMetadata,
-		Tags:                 tags,
-		Retention:            retention,
-		LegalHold:            legalHold,
-		SSEAlgorithm:         sseReq.Algorithm,
-		SSECustomerAlgorithm: custAlg,
-		SSECustomerKey:       custKey,
-		SSECustomerKeyMD5:    custMD5,
+		Bucket:                  bkt.Name,
+		Key:                     upload.Key,
+		ContentLength:           -1,
+		Body:                    upload.File,
+		ContentType:             upload.ContentType,
+		CacheControl:            httpHdrs.CacheControl,
+		ContentDisposition:      httpHdrs.ContentDisposition,
+		ContentEncoding:         httpHdrs.ContentEncoding,
+		ContentLanguage:         httpHdrs.ContentLanguage,
+		Expires:                 httpHdrs.Expires,
+		UserMetadata:            upload.UserMetadata,
+		Tags:                    tags,
+		Retention:               retention,
+		LegalHold:               legalHold,
+		SSEAlgorithm:            sseReq.Algorithm,
+		SSECustomerAlgorithm:    custAlg,
+		SSECustomerKey:          custKey,
+		SSECustomerKeyMD5:       custMD5,
+		WebsiteRedirectLocation: websiteRedirect,
 	})
 	if err != nil {
 		return err
@@ -213,6 +218,30 @@ func (rc *requestContext) extractPostObjectSSE(upload *sigv4.PostUpload) (SSEReq
 		}
 	}
 	return ParseSSERequestHeaders(hdrs)
+}
+
+func extractPostWebsiteRedirectLocation(upload *sigv4.PostUpload) (string, error) {
+	if upload == nil || len(upload.Fields) == 0 {
+		return "", nil
+	}
+	var raw string
+	found := false
+	for fk, fv := range upload.Fields {
+		if strings.EqualFold(fk, HeaderWebsiteRedirectLocation) {
+			if found {
+				return "", invalidArgError("Multiple x-amz-website-redirect-location fields are not allowed.")
+			}
+			raw = fv
+			found = true
+		}
+	}
+	if !found || raw == "" {
+		return "", nil
+	}
+	if err := storage.ValidateWebsiteRedirectLocation(raw); err != nil {
+		return "", err
+	}
+	return raw, nil
 }
 
 func remainingPostBucketQuota(bkt storage.Bucket, qm *quota.Manager) int64 {

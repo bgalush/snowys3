@@ -1,0 +1,63 @@
+# End-to-end testscript for Static Website Hosting CLI commands,
+# `snowy serve --website-domain`, and `snowy s3 cp --website-redirect` / `stat`.
+
+[!exec:sh] skip 'requires POSIX sh for background server readiness wait'
+
+# 1. Start server with --website-domain enabled on dedicated port 19911.
+exec snowy serve --dev --website-domain=sites.localhost --listen=127.0.0.1:19911 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+exec sh -c 'for i in $(seq 1 80); do snowy status --addr=http://127.0.0.1:19911 >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1'
+
+exec snowy login --addr=http://127.0.0.1:19911 --username=admin --password=supersecretpass
+exec snowy key create site-key --grants=inherit --save
+
+# 2. Create public-read bucket and configure static website hosting.
+exec snowy bucket create docs --access=download
+
+! exec snowy bucket website get docs
+stderr 'not found|404'
+
+exec snowy bucket website set docs --index index.html --error 404.html
+stdout 'INDEX_DOCUMENT\s+index\.html'
+stdout 'ERROR_DOCUMENT\s+404\.html'
+
+exec snowy bucket website get docs -o json
+stdout '"bucket": "docs"'
+stdout '"suffix": "index\.html"'
+stdout '"key": "404\.html"'
+
+# 3. Upload objects via `snowy s3 cp` (including `--website-redirect`) and verify `snowy s3 stat`.
+exec snowy s3 cp hello.html s3://docs/index.html
+exec snowy s3 cp hello.html s3://docs/moved.html --website-redirect /index.html
+exec snowy s3 stat s3://docs/moved.html
+stdout 'WebsiteRedirectLocation:\s+/index\.html'
+
+exec snowy s3 stat s3://docs/moved.html -o json
+stdout '"website_redirect_location": "/index\.html"'
+
+# 4. Update website configuration via --file and verify YAML output.
+exec snowy bucket website set docs --file website.json -o yaml
+stdout 'suffix: index\.html'
+stdout 'replace_key_prefix_with: v2/'
+
+# 5. Delete website configuration requires -y in non-interactive mode.
+! exec snowy bucket website delete docs
+stderr '-y'
+
+exec snowy bucket website delete docs -y
+stdout 'Deleted static website configuration for bucket docs\.'
+
+! exec snowy bucket website get docs
+stderr 'not found|404'
+
+-- hello.html --
+<h1>Hello Snowy</h1>
+-- website.json --
+{
+  "index_document": {"suffix": "index.html"},
+  "routing_rules": [
+    {
+      "condition": {"key_prefix_equals": "v1/"},
+      "redirect": {"replace_key_prefix_with": "v2/", "http_redirect_code": "301"}
+    }
+  ]
+}

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Runs the pinned Ceph `s3-tests` (s3tests/functional) conformance suite
 # against an ephemeral `snowy serve --dev` instance configured with either the
-# `cas` or `filetree` default bucket backend, enforcing the committed v0.5.0
+# `cas` or `filetree` default bucket backend, enforcing the committed v0.7.0
 # exclusion manifest as a ratchet (any unexcluded test failure fails the run).
 # Versioning, Object Lock, and SSE-S3/SSE-C/bucket encryption tests run on `cas`
 # and are automatically excluded on `filetree` (which intentionally rejects

@@ -64,6 +64,10 @@ func (rc *requestContext) handleCreateMultipartUpload() error {
 	if err != nil {
 		return err
 	}
+	websiteRedirect, _, err := ParseWebsiteRedirectLocationHeader(rc.r.Header)
+	if err != nil {
+		return err
+	}
 	tags, err := ParseObjectTaggingHeader(rc.r.Header)
 	if err != nil {
 		return err
@@ -84,24 +88,25 @@ func (rc *requestContext) handleCreateMultipartUpload() error {
 
 	custAlg, custKey, custMD5 := sseCustomerParams(sseReq.Customer)
 	u, err := rc.svc.Store.CreateMultipartUpload(rc.ctx(), storage.CreateMultipartUploadInput{
-		Bucket:               bkt.Name,
-		Key:                  rc.target.Key,
-		ContentType:          rc.r.Header.Get("Content-Type"),
-		CacheControl:         httpHdrs.CacheControl,
-		ContentDisposition:   httpHdrs.ContentDisposition,
-		ContentEncoding:      httpHdrs.ContentEncoding,
-		ContentLanguage:      httpHdrs.ContentLanguage,
-		Expires:              httpHdrs.Expires,
-		UserMetadata:         userMeta,
-		Tags:                 tags,
-		ChecksumAlgorithm:    checksumAlg,
-		ChecksumType:         checksumType,
-		Retention:            retention,
-		LegalHold:            legalHold,
-		SSEAlgorithm:         sseReq.Algorithm,
-		SSECustomerAlgorithm: custAlg,
-		SSECustomerKey:       custKey,
-		SSECustomerKeyMD5:    custMD5,
+		Bucket:                  bkt.Name,
+		Key:                     rc.target.Key,
+		ContentType:             rc.r.Header.Get("Content-Type"),
+		CacheControl:            httpHdrs.CacheControl,
+		ContentDisposition:      httpHdrs.ContentDisposition,
+		ContentEncoding:         httpHdrs.ContentEncoding,
+		ContentLanguage:         httpHdrs.ContentLanguage,
+		Expires:                 httpHdrs.Expires,
+		UserMetadata:            userMeta,
+		Tags:                    tags,
+		ChecksumAlgorithm:       checksumAlg,
+		ChecksumType:            checksumType,
+		Retention:               retention,
+		LegalHold:               legalHold,
+		SSEAlgorithm:            sseReq.Algorithm,
+		SSECustomerAlgorithm:    custAlg,
+		SSECustomerKey:          custKey,
+		SSECustomerKeyMD5:       custMD5,
+		WebsiteRedirectLocation: websiteRedirect,
 	})
 	if err != nil {
 		return err
