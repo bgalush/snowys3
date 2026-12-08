@@ -195,7 +195,7 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 	defer func() {
 		if !closed {
 			_ = database.Close()
-			tightenOfflineSQLiteSidecars(dbPath)
+			_ = tightenOfflineSQLiteSidecars(dbPath)
 		}
 	}()
 
@@ -215,9 +215,12 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 
 	closed = true
 	closeErr := database.Close()
-	tightenOfflineSQLiteSidecars(dbPath)
+	tightenErr := tightenOfflineSQLiteSidecars(dbPath)
 	if closeErr != nil {
 		return encryptionRotateResult{}, fmt.Errorf("close SQLite database: %w", closeErr)
+	}
+	if tightenErr != nil {
+		return encryptionRotateResult{}, tightenErr
 	}
 
 	return encryptionRotateResult{
@@ -227,8 +230,15 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 	}, nil
 }
 
-func tightenOfflineSQLiteSidecars(dbPath string) {
+func tightenOfflineSQLiteSidecars(dbPath string) error {
+	var errs []error
 	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
-		_ = layout.TightenFileIfExists(p)
+		if err := layout.TightenFileIfExists(p); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	if len(errs) > 0 {
+		return fmt.Errorf("tighten SQLite file permissions: %w", errors.Join(errs...))
+	}
+	return nil
 }

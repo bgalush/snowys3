@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -886,5 +887,55 @@ func TestS3CpAndStatSSEEndToEnd(t *testing.T) {
 	gotMPU, err := os.ReadFile(mpuDlPath)
 	if err != nil || !bytes.Equal(gotMPU, mpuData) {
 		t.Fatalf("downloaded multipart SSE-C mismatch: err=%v gotLen=%d wantLen=%d", err, len(gotMPU), len(mpuData))
+	}
+}
+
+func TestOfflineRotateKeyPropagatesTightenPermissionsError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("TightenFileIfExists symlink/mode enforcement is Unix-only")
+	}
+	isolateCLITestHome(t)
+
+	// 1. Direct helper check with symlink WAL sidecar.
+	dir := t.TempDir()
+	dbFile := filepath.Join(dir, "snowy.sqlite")
+	if err := os.WriteFile(dbFile, []byte("db"), 0o600); err != nil {
+		t.Fatalf("write dbFile: %v", err)
+	}
+	target := filepath.Join(dir, "elsewhere")
+	if err := os.WriteFile(target, []byte("wal"), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if err := os.Symlink(target, dbFile+"-wal"); err != nil {
+		t.Fatalf("symlink -wal: %v", err)
+	}
+	if err := tightenOfflineSQLiteSidecars(dbFile); err == nil || !strings.Contains(err.Error(), "refusing to modify symlink") {
+		t.Fatalf("tightenOfflineSQLiteSidecars(symlink -wal) = %v, want symlink refusal error", err)
+	}
+
+	// 2. End-to-end `snowy rotate-key` must fail non-zero when SQLite DB is a symlink.
+	key1 := testPersistentKey(0x61)
+	key2 := testPersistentKey(0x62)
+	srcDataDir := filepath.Join(t.TempDir(), "src-data")
+	ms := startManagedServer(t, srcDataDir, false, key1, nil, true)
+	ms.stop()
+
+	symlinkDataDir := filepath.Join(t.TempDir(), "sym-data")
+	symlinkDBDir := filepath.Join(symlinkDataDir, "db")
+	if err := os.MkdirAll(symlinkDBDir, 0o700); err != nil {
+		t.Fatalf("mkdir symlinkDBDir: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(srcDataDir, "db", "snowy.sqlite"), filepath.Join(symlinkDBDir, "snowy.sqlite")); err != nil {
+		t.Fatalf("symlink snowy.sqlite: %v", err)
+	}
+
+	_, errOut, code := execRootCmd(nil,
+		"rotate-key",
+		"--data-dir", symlinkDataDir,
+		"--secret-key", key2,
+		"--previous-secret-keys", key1,
+	)
+	if code == 0 || !strings.Contains(errOut, "refusing to modify symlink") {
+		t.Fatalf("rotate-key on symlink DB = (%d, %q), want non-zero with symlink refusal", code, errOut)
 	}
 }
