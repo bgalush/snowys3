@@ -54,6 +54,17 @@ exec snowy bucket lifecycle run vbucket --dry-run -o json
 stdout '"dry_run": true'
 stdout '"rules_evaluated": 1'
 
+# Verify `snowy s3 stat` surfaces dynamic `x-amz-expiration` for matching objects across table/json/yaml.
+exec snowy s3 cp v1.txt s3://vbucket/tmp/ephemeral.txt
+exec snowy s3 stat s3://vbucket/tmp/ephemeral.txt
+stdout 'Expiration:\s+expiry-date=".* GMT", rule-id="expire-tmp"'
+
+exec snowy s3 stat s3://vbucket/tmp/ephemeral.txt -o json
+stdout '"expiration": "expiry-date=\\".* GMT\\", rule-id=\\"expire-tmp\\""'
+
+exec snowy s3 stat s3://vbucket/tmp/ephemeral.txt -o yaml
+stdout 'expiration: .*rule-id="expire-tmp"'
+
 ! exec snowy bucket lifecycle delete vbucket
 stderr '-y'
 

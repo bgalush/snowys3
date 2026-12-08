@@ -787,3 +787,88 @@ func TestRunS3RmAllVersionsRelistsFromStartAcrossPages(t *testing.T) {
 		t.Fatalf("stalled delete err = %v, want progress-guard error", err)
 	}
 }
+
+func TestS3StatDisplaysLifecycleExpirationHeader(t *testing.T) {
+	env := startS3TestServer(t)
+	env.setS3Env(t)
+	env.createBucketWithType("lc-stat-bkt", "cas")
+
+	tmp := t.TempDir()
+	lcFile := filepath.Join(tmp, "lifecycle.xml")
+	lcXML := `<?xml version="1.0" encoding="UTF-8"?>
+<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Rule>
+    <ID>expire-logs</ID>
+    <Filter><Prefix>logs/</Prefix></Filter>
+    <Status>Enabled</Status>
+    <Expiration><Date>2028-01-15T00:00:00Z</Date></Expiration>
+  </Rule>
+</LifecycleConfiguration>`
+	if err := os.WriteFile(lcFile, []byte(lcXML), 0o600); err != nil {
+		t.Fatalf("WriteFile lifecycle.xml: %v", err)
+	}
+	if _, stderr, code := execRootCmd(nil, "bucket", "lifecycle", "set", "lc-stat-bkt", "--file", lcFile); code != 0 {
+		t.Fatalf("bucket lifecycle set failed (%d): %s", code, stderr)
+	}
+
+	// Upload matching and non-matching objects.
+	if _, stderr, code := execRootCmd(strings.NewReader("log-body"), "s3", "cp", "-", "s3://lc-stat-bkt/logs/app.log"); code != 0 {
+		t.Fatalf("s3 cp logs/app.log failed (%d): %s", code, stderr)
+	}
+	if _, stderr, code := execRootCmd(strings.NewReader("keep-body"), "s3", "cp", "-", "s3://lc-stat-bkt/keep/file.txt"); code != 0 {
+		t.Fatalf("s3 cp keep/file.txt failed (%d): %s", code, stderr)
+	}
+
+	const wantExpiration = `expiry-date="Sat, 15 Jan 2028 00:00:00 GMT", rule-id="expire-logs"`
+
+	// Table output shows Expiration row for matching object.
+	out, stderr, code := execRootCmd(nil, "s3", "stat", "s3://lc-stat-bkt/logs/app.log")
+	if code != 0 {
+		t.Fatalf("s3 stat table failed (%d): %s", code, stderr)
+	}
+	if !strings.Contains(out, "Expiration:") || !strings.Contains(out, wantExpiration) {
+		t.Fatalf("s3 stat table missing Expiration=%q:\n%s", wantExpiration, out)
+	}
+
+	// JSON output includes expiration field.
+	out, stderr, code = execRootCmd(nil, "s3", "stat", "s3://lc-stat-bkt/logs/app.log", "-o", "json")
+	if code != 0 {
+		t.Fatalf("s3 stat json failed (%d): %s", code, stderr)
+	}
+	var statJSON s3StatResult
+	if err := json.Unmarshal([]byte(out), &statJSON); err != nil {
+		t.Fatalf("unmarshal s3 stat json: %v\n%s", err, out)
+	}
+	if statJSON.Expiration != wantExpiration {
+		t.Fatalf("json expiration = %q, want %q", statJSON.Expiration, wantExpiration)
+	}
+
+	// YAML output includes expiration field.
+	out, stderr, code = execRootCmd(nil, "s3", "stat", "s3://lc-stat-bkt/logs/app.log", "-o", "yaml")
+	if code != 0 {
+		t.Fatalf("s3 stat yaml failed (%d): %s", code, stderr)
+	}
+	var statYAML s3StatResult
+	if err := yaml.Unmarshal([]byte(out), &statYAML); err != nil {
+		t.Fatalf("unmarshal s3 stat yaml: %v\n%s", err, out)
+	}
+	if statYAML.Expiration != wantExpiration {
+		t.Fatalf("yaml expiration = %q, want %q", statYAML.Expiration, wantExpiration)
+	}
+
+	// Non-matching object omits Expiration from table and JSON.
+	out, stderr, code = execRootCmd(nil, "s3", "stat", "s3://lc-stat-bkt/keep/file.txt")
+	if code != 0 {
+		t.Fatalf("s3 stat unmatched table failed (%d): %s", code, stderr)
+	}
+	if strings.Contains(out, "Expiration:") {
+		t.Fatalf("unmatched s3 stat table unexpectedly included Expiration:\n%s", out)
+	}
+	out, stderr, code = execRootCmd(nil, "s3", "stat", "s3://lc-stat-bkt/keep/file.txt", "-o", "json")
+	if code != 0 {
+		t.Fatalf("s3 stat unmatched json failed (%d): %s", code, stderr)
+	}
+	if strings.Contains(out, `"expiration"`) {
+		t.Fatalf("unmatched s3 stat json unexpectedly included expiration:\n%s", out)
+	}
+}
