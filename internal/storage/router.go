@@ -153,33 +153,34 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 	}
 
 	type bucketRow struct {
-		ID                     int64     `db:"id"`
-		Name                   string    `db:"name"`
-		StorageType            string    `db:"storage_type"`
-		OwnerID                *int64    `db:"owner_id"`
-		AnonymousAccess        string    `db:"anonymous_access"`
-		CORSRules              *string   `db:"cors_rules"`
-		VersioningStatus       string    `db:"versioning_status"`
-		ObjectLockEnabled      bool      `db:"object_lock_enabled"`
-		ObjectLockDefaultMode  *string   `db:"object_lock_default_mode"`
-		ObjectLockDefaultDays  *int      `db:"object_lock_default_days"`
-		ObjectLockDefaultYears *int      `db:"object_lock_default_years"`
-		DefaultSSEAlgorithm    *string   `db:"default_sse_algorithm"`
-		LifecycleJSON          *string   `db:"lifecycle_json"`
-		MaxBytes               int64     `db:"max_bytes"`
-		MaxObjects             int64     `db:"max_objects"`
-		LogicalBytes           int64     `db:"logical_bytes"`
-		ObjectCount            int64     `db:"object_count"`
-		DirtyScan              bool      `db:"dirty_scan"`
-		CreatedAt              time.Time `db:"created_at"`
-		UpdatedAt              time.Time `db:"updated_at"`
+		ID                      int64     `db:"id"`
+		Name                    string    `db:"name"`
+		StorageType             string    `db:"storage_type"`
+		OwnerID                 *int64    `db:"owner_id"`
+		AnonymousAccess         string    `db:"anonymous_access"`
+		CORSRules               *string   `db:"cors_rules"`
+		VersioningStatus        string    `db:"versioning_status"`
+		ObjectLockEnabled       bool      `db:"object_lock_enabled"`
+		ObjectLockDefaultMode   *string   `db:"object_lock_default_mode"`
+		ObjectLockDefaultDays   *int      `db:"object_lock_default_days"`
+		ObjectLockDefaultYears  *int      `db:"object_lock_default_years"`
+		DefaultSSEAlgorithm     *string   `db:"default_sse_algorithm"`
+		PublicAccessBlockConfig string    `db:"public_access_block_config"`
+		LifecycleJSON           *string   `db:"lifecycle_json"`
+		MaxBytes                int64     `db:"max_bytes"`
+		MaxObjects              int64     `db:"max_objects"`
+		LogicalBytes            int64     `db:"logical_bytes"`
+		ObjectCount             int64     `db:"object_count"`
+		DirtyScan               bool      `db:"dirty_scan"`
+		CreatedAt               time.Time `db:"created_at"`
+		UpdatedAt               time.Time `db:"updated_at"`
 	}
 
 	rows, err := db.Select[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
 		       versioning_status, object_lock_enabled, object_lock_default_mode,
 		       object_lock_default_days, object_lock_default_years, default_sse_algorithm,
-		       lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
+		       public_access_block_config, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
 		ORDER BY name COLLATE BINARY ASC
@@ -202,6 +203,10 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 		if r.DefaultSSEAlgorithm != nil {
 			defaultSSE = *r.DefaultSSEAlgorithm
 		}
+		pab, pabErr := DecodePublicAccessBlockJSON(r.PublicAccessBlockConfig)
+		if pabErr != nil {
+			return nil, pabErr
+		}
 		bkt := Bucket{
 			ID:                  r.ID,
 			Name:                r.Name,
@@ -213,6 +218,7 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 			ObjectLockEnabled:   r.ObjectLockEnabled,
 			ObjectLockDefault:   ObjectLockDefaultFromColumns(r.ObjectLockDefaultMode, r.ObjectLockDefaultDays, r.ObjectLockDefaultYears),
 			DefaultSSEAlgorithm: defaultSSE,
+			PublicAccessBlock:   pab,
 			LifecycleJSON:       lifecycle,
 			MaxBytes:            r.MaxBytes,
 			MaxObjects:          r.MaxObjects,
@@ -832,4 +838,31 @@ func (s *Store) DeleteBucketEncryption(ctx context.Context, bucket string) error
 		return err
 	}
 	return b.DeleteBucketEncryption(ctx, bucket)
+}
+
+// GetPublicAccessBlock routes bucket Public Access Block configuration lookup to the bucket's backend.
+func (s *Store) GetPublicAccessBlock(ctx context.Context, bucket string) (PublicAccessBlock, error) {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return PublicAccessBlock{}, err
+	}
+	return b.GetPublicAccessBlock(ctx, bucket)
+}
+
+// PutPublicAccessBlock routes bucket Public Access Block configuration updates to the bucket's backend.
+func (s *Store) PutPublicAccessBlock(ctx context.Context, bucket string, cfg PublicAccessBlock) error {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.PutPublicAccessBlock(ctx, bucket, cfg)
+}
+
+// DeletePublicAccessBlock routes bucket Public Access Block deletion to the bucket's backend.
+func (s *Store) DeletePublicAccessBlock(ctx context.Context, bucket string) error {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.DeletePublicAccessBlock(ctx, bucket)
 }

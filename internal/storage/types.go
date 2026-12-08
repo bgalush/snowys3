@@ -76,6 +76,7 @@ type Bucket struct {
 	ObjectLockEnabled   bool
 	ObjectLockDefault   *ObjectLockDefaultRetention
 	DefaultSSEAlgorithm string // "" | "AES256"
+	PublicAccessBlock   *PublicAccessBlock
 	LifecycleJSON       string
 	MaxBytes            int64
 	MaxObjects          int64
@@ -350,6 +351,7 @@ type CreateBucketInput struct {
 	MaxBytes          int64
 	MaxObjects        int64
 	ObjectLockEnabled bool
+	PublicAccessBlock *PublicAccessBlock
 }
 
 type UpdateBucketInput struct {

@@ -185,6 +185,13 @@ func (fb *FiletreeBackend) CreateBucket(ctx context.Context, in storage.CreateBu
 	if in.ObjectLockEnabled {
 		return storage.Bucket{}, storage.NewS3Error(storage.ErrInvalidBucketState, "filetree buckets do not support object lock")
 	}
+	if access != storage.AccessPrivate && in.PublicAccessBlock.BlocksPublicPolicy() {
+		return storage.Bucket{}, storage.ErrPublicPolicyBlocked
+	}
+	pabJSON, err := storage.EncodePublicAccessBlockJSON(in.PublicAccessBlock)
+	if err != nil {
+		return storage.Bucket{}, err
+	}
 
 	now := nowUTC(ctx)
 	bucket, err := sqlitex.WriteValue(ctx, fb.gate, func(txCtx context.Context) (storage.Bucket, error) {
@@ -194,18 +201,19 @@ func (fb *FiletreeBackend) CreateBucket(ctx context.Context, in storage.CreateBu
 			corsPtr = &c
 		}
 		err := db.Table("buckets").Insert(txCtx, db.Values{
-			"name":             in.Name,
-			"storage_type":     string(storage.StorageFiletree),
-			"owner_id":         in.OwnerID,
-			"anonymous_access": string(access),
-			"cors_rules":       corsPtr,
-			"max_bytes":        in.MaxBytes,
-			"max_objects":      in.MaxObjects,
-			"logical_bytes":    0,
-			"object_count":     0,
-			"dirty_scan":       false,
-			"created_at":       now,
-			"updated_at":       now,
+			"name":                       in.Name,
+			"storage_type":               string(storage.StorageFiletree),
+			"owner_id":                   in.OwnerID,
+			"anonymous_access":           string(access),
+			"cors_rules":                 corsPtr,
+			"public_access_block_config": pabJSON,
+			"max_bytes":                  in.MaxBytes,
+			"max_objects":                in.MaxObjects,
+			"logical_bytes":              0,
+			"object_count":               0,
+			"dirty_scan":                 false,
+			"created_at":                 now,
+			"updated_at":                 now,
 		})
 		if err != nil {
 			if db.IsUniqueViolation(err) {
@@ -254,7 +262,7 @@ func (fb *FiletreeBackend) GetBucket(ctx context.Context, name string) (storage.
 func (fb *FiletreeBackend) ListBuckets(ctx context.Context) ([]storage.Bucket, error) {
 	rows, err := db.Select[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
-		       versioning_status, tags_json, lifecycle_json,
+		       versioning_status, public_access_block_config, tags_json, lifecycle_json,
 		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
@@ -285,6 +293,9 @@ func (fb *FiletreeBackend) UpdateBucket(ctx context.Context, in storage.UpdateBu
 		}
 		vals := db.Values{"updated_at": nowUTC(txCtx)}
 		if in.AnonymousAccess != nil {
+			if *in.AnonymousAccess != storage.AccessPrivate && cur.PublicAccessBlock.BlocksPublicPolicy() {
+				return storage.Bucket{}, storage.ErrPublicPolicyBlocked
+			}
 			vals["anonymous_access"] = string(*in.AnonymousAccess)
 		}
 		if in.CORSRules != nil {
@@ -3370,6 +3381,49 @@ func (fb *FiletreeBackend) DeleteBucketEncryption(ctx context.Context, bucket st
 	return nil
 }
 
+func (fb *FiletreeBackend) GetPublicAccessBlock(ctx context.Context, bucket string) (storage.PublicAccessBlock, error) {
+	bkt, err := fb.getBucket(ctx, bucket)
+	if err != nil {
+		return storage.PublicAccessBlock{}, err
+	}
+	if bkt.PublicAccessBlock == nil {
+		return storage.PublicAccessBlock{}, storage.ErrNoSuchPublicAccessBlockConfiguration
+	}
+	return *bkt.PublicAccessBlock, nil
+}
+
+func (fb *FiletreeBackend) PutPublicAccessBlock(ctx context.Context, bucket string, cfg storage.PublicAccessBlock) error {
+	encoded, err := storage.EncodePublicAccessBlockJSON(&cfg)
+	if err != nil {
+		return err
+	}
+	return fb.gate.Write(ctx, func(txCtx context.Context) error {
+		cur, err := selectBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		if cur.StorageType != storage.StorageFiletree {
+			return fmt.Errorf("%w: bucket %q is %q, not filetree", storage.ErrConflict, bucket, cur.StorageType)
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET public_access_block_config = ?, updated_at = ? WHERE id = ?", encoded, nowUTC(txCtx), cur.ID)
+		return err
+	})
+}
+
+func (fb *FiletreeBackend) DeletePublicAccessBlock(ctx context.Context, bucket string) error {
+	return fb.gate.Write(ctx, func(txCtx context.Context) error {
+		cur, err := selectBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		if cur.StorageType != storage.StorageFiletree {
+			return fmt.Errorf("%w: bucket %q is %q, not filetree", storage.ErrConflict, bucket, cur.StorageType)
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET public_access_block_config = '', updated_at = ? WHERE id = ?", nowUTC(txCtx), cur.ID)
+		return err
+	})
+}
+
 func (fb *FiletreeBackend) bucketDir(bucketName string) string {
 	return filepath.Join(fb.dirs.BucketsDir, bucketName)
 }
@@ -3669,48 +3723,51 @@ func derefString(p *string) string {
 }
 
 type bucketRow struct {
-	ID               int64     `db:"id"`
-	Name             string    `db:"name"`
-	StorageType      string    `db:"storage_type"`
-	OwnerID          *int64    `db:"owner_id"`
-	AnonymousAccess  string    `db:"anonymous_access"`
-	CORSRules        *string   `db:"cors_rules"`
-	VersioningStatus string    `db:"versioning_status"`
-	TagsJSON         string    `db:"tags_json"`
-	LifecycleJSON    *string   `db:"lifecycle_json"`
-	MaxBytes         int64     `db:"max_bytes"`
-	MaxObjects       int64     `db:"max_objects"`
-	LogicalBytes     int64     `db:"logical_bytes"`
-	ObjectCount      int64     `db:"object_count"`
-	DirtyScan        bool      `db:"dirty_scan"`
-	CreatedAt        time.Time `db:"created_at"`
-	UpdatedAt        time.Time `db:"updated_at"`
+	ID                      int64     `db:"id"`
+	Name                    string    `db:"name"`
+	StorageType             string    `db:"storage_type"`
+	OwnerID                 *int64    `db:"owner_id"`
+	AnonymousAccess         string    `db:"anonymous_access"`
+	CORSRules               *string   `db:"cors_rules"`
+	VersioningStatus        string    `db:"versioning_status"`
+	PublicAccessBlockConfig string    `db:"public_access_block_config"`
+	TagsJSON                string    `db:"tags_json"`
+	LifecycleJSON           *string   `db:"lifecycle_json"`
+	MaxBytes                int64     `db:"max_bytes"`
+	MaxObjects              int64     `db:"max_objects"`
+	LogicalBytes            int64     `db:"logical_bytes"`
+	ObjectCount             int64     `db:"object_count"`
+	DirtyScan               bool      `db:"dirty_scan"`
+	CreatedAt               time.Time `db:"created_at"`
+	UpdatedAt               time.Time `db:"updated_at"`
 }
 
 func (r bucketRow) toStorage() storage.Bucket {
+	pab, _ := storage.DecodePublicAccessBlockJSON(r.PublicAccessBlockConfig)
 	return storage.Bucket{
-		ID:               r.ID,
-		Name:             r.Name,
-		StorageType:      storage.StorageType(r.StorageType),
-		OwnerID:          r.OwnerID,
-		AnonymousAccess:  storage.AnonymousAccess(r.AnonymousAccess),
-		CORSRules:        derefString(r.CORSRules),
-		VersioningStatus: r.VersioningStatus,
-		LifecycleJSON:    derefString(r.LifecycleJSON),
-		MaxBytes:         r.MaxBytes,
-		MaxObjects:       r.MaxObjects,
-		LogicalBytes:     r.LogicalBytes,
-		ObjectCount:      r.ObjectCount,
-		DirtyScan:        r.DirtyScan,
-		CreatedAt:        r.CreatedAt,
-		UpdatedAt:        r.UpdatedAt,
+		ID:                r.ID,
+		Name:              r.Name,
+		StorageType:       storage.StorageType(r.StorageType),
+		OwnerID:           r.OwnerID,
+		AnonymousAccess:   storage.AnonymousAccess(r.AnonymousAccess),
+		CORSRules:         derefString(r.CORSRules),
+		VersioningStatus:  r.VersioningStatus,
+		PublicAccessBlock: pab,
+		LifecycleJSON:     derefString(r.LifecycleJSON),
+		MaxBytes:          r.MaxBytes,
+		MaxObjects:        r.MaxObjects,
+		LogicalBytes:      r.LogicalBytes,
+		ObjectCount:       r.ObjectCount,
+		DirtyScan:         r.DirtyScan,
+		CreatedAt:         r.CreatedAt,
+		UpdatedAt:         r.UpdatedAt,
 	}
 }
 
 func selectBucketRowByName(ctx context.Context, name string) (bucketRow, error) {
 	row, err := db.SelectOne[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
-		       versioning_status, tags_json, lifecycle_json,
+		       versioning_status, public_access_block_config, tags_json, lifecycle_json,
 		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
@@ -3735,7 +3792,7 @@ func selectBucketByName(ctx context.Context, name string) (storage.Bucket, error
 func selectBucketByID(ctx context.Context, id int64) (storage.Bucket, error) {
 	row, err := db.SelectOne[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
-		       versioning_status, tags_json, lifecycle_json,
+		       versioning_status, public_access_block_config, tags_json, lifecycle_json,
 		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets

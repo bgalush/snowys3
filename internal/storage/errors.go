@@ -46,6 +46,8 @@ var (
 	ErrSSECustomerKeyMissing                     = errors.New("the object was stored using a form of Server Side Encryption: the correct parameters must be provided to retrieve the object")
 	ErrSSECustomerKeyMismatch                    = errors.New("access denied: invalid SSE-C customer encryption key")
 	ErrSSENotConfigured                          = errors.New("server-side encryption requires a configured --secret-key in production")
+	ErrNoSuchPublicAccessBlockConfiguration      = errors.New("the public access block configuration was not found")
+	ErrPublicPolicyBlocked                       = errors.New("access denied: public bucket policy is blocked by bucket public access block configuration")
 )
 
 type errorMapping struct {
@@ -93,6 +95,8 @@ var errorMappings = []errorMapping{
 	{sentinel: ErrSSECustomerKeyMissing, httpStatus: http.StatusBadRequest, code: "BadRequest"},
 	{sentinel: ErrSSECustomerKeyMismatch, httpStatus: http.StatusForbidden, code: "AccessDenied"},
 	{sentinel: ErrSSENotConfigured, httpStatus: http.StatusBadRequest, code: "InvalidRequest"},
+	{sentinel: ErrNoSuchPublicAccessBlockConfiguration, httpStatus: http.StatusNotFound, code: "NoSuchPublicAccessBlockConfiguration"},
+	{sentinel: ErrPublicPolicyBlocked, httpStatus: http.StatusForbidden, code: "AccessDenied"},
 }
 
 // S3Error carries an S3 protocol HTTP status, error code, message, and optional underlying sentinel.

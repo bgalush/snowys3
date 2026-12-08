@@ -100,7 +100,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"versioning_status", "tags_json", "lifecycle_json",
 			"object_lock_enabled", "object_lock_default_mode",
 			"object_lock_default_days", "object_lock_default_years",
-			"default_sse_algorithm",
+			"default_sse_algorithm", "public_access_block_config",
 		},
 		"blobs": {
 			"id", "sha256", "size", "stored_size", "encoding", "storage_key",
@@ -719,6 +719,9 @@ func TestStorageMigrationsRoundTripAndFresh(t *testing.T) {
 		t.Fatalf("initial Migrate: %v", err)
 	}
 
+	if err := dropPublicAccessBlock(ctx); err != nil {
+		t.Fatalf("dropPublicAccessBlock: %v", err)
+	}
 	if err := dropAtRestEncryption(ctx); err != nil {
 		t.Fatalf("dropAtRestEncryption: %v", err)
 	}
@@ -1620,8 +1623,8 @@ func TestMigration0007UpgradeFromV040AndRoundTrip(t *testing.T) {
 		t.Fatalf("insert v0.4.0 multipart_part_segment: %v", err)
 	}
 
-	// Step 2: Run full Migrator (applies 0007 cleanly with existing rows and active FKs).
-	fullMigrator := db.Migrator{DB: conn, Migrations: All}
+	// Step 2: Run 0007 migrator (applies 0007 cleanly with existing rows and active FKs).
+	fullMigrator := db.Migrator{DB: conn, Migrations: All[:7]}
 	ran, err = fullMigrator.Migrate(ctx)
 	if err != nil {
 		t.Fatalf("upgrade Migrate 0007: %v", err)
@@ -1830,5 +1833,98 @@ func TestMigration0007UpgradeFromV040AndRoundTrip(t *testing.T) {
 	}
 	if _, err := db.Exec(ctx, "UPDATE buckets SET default_sse_algorithm = 'aws:kms' WHERE id = ?", bucketID); db.FailureOf(err) != db.CheckViolation {
 		t.Fatalf("re-up check default_sse_algorithm=aws:kms: err=%v (failure=%v), want CheckViolation", err, db.FailureOf(err))
+	}
+}
+
+func TestMigration0008UpgradeFrom0007AndRoundTrip(t *testing.T) {
+	conn, ctx := openMigrationTestDB(t)
+
+	// Step 1: Migrate only 0001..0007 to simulate a live v0.6.0/v0.6.1 SQLite database.
+	v060Migrator := db.Migrator{DB: conn, Migrations: All[:7]}
+	ran, err := v060Migrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("v0.6.0 Migrate: %v", err)
+	}
+	if ran != 7 {
+		t.Fatalf("v0.6.0 Migrate ran = %d, want 7", ran)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	bucketID, err := db.Table("buckets").InsertGetID(ctx, db.Values{
+		"name":                  "v060-bucket",
+		"storage_type":          "cas",
+		"anonymous_access":      "public",
+		"default_sse_algorithm": "AES256",
+		"created_at":            now,
+		"updated_at":            now,
+	})
+	if err != nil {
+		t.Fatalf("insert v0.6.0 bucket: %v", err)
+	}
+
+	// Step 2: Run full Migrator (applies 0008 cleanly with existing rows).
+	fullMigrator := db.Migrator{DB: conn, Migrations: All}
+	ran, err = fullMigrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("upgrade Migrate 0008: %v", err)
+	}
+	if ran != 1 {
+		t.Fatalf("upgrade Migrate 0008 ran = %d, want 1", ran)
+	}
+
+	// Step 3: Verify pre-existing row is preserved and defaults to "" (unset).
+	type bktPABCols struct {
+		Name                    string `db:"name"`
+		AnonymousAccess         string `db:"anonymous_access"`
+		PublicAccessBlockConfig string `db:"public_access_block_config"`
+	}
+	got, err := db.SelectOne[bktPABCols](ctx, `
+		SELECT name, anonymous_access, public_access_block_config
+		FROM buckets WHERE id = ?`, bucketID)
+	if err != nil {
+		t.Fatalf("select upgraded bucket PAB cols: %v", err)
+	}
+	if got.Name != "v060-bucket" || got.AnonymousAccess != "public" || got.PublicAccessBlockConfig != "" {
+		t.Fatalf("upgraded bucket PAB cols = %+v, want name=v060-bucket anonymous_access=public public_access_block_config=''", got)
+	}
+
+	// Step 4: Verify round-trip write of JSON config and NOT NULL enforcement.
+	wantJSON := `{"block_public_acls":true,"ignore_public_acls":true,"block_public_policy":true,"restrict_public_buckets":false}`
+	if _, err := db.Exec(ctx, "UPDATE buckets SET public_access_block_config = ? WHERE id = ?", wantJSON, bucketID); err != nil {
+		t.Fatalf("update public_access_block_config: %v", err)
+	}
+	updated, err := db.SelectOne[string](ctx, "SELECT public_access_block_config FROM buckets WHERE id = ?", bucketID)
+	if err != nil {
+		t.Fatalf("select updated public_access_block_config: %v", err)
+	}
+	if updated != wantJSON {
+		t.Fatalf("updated public_access_block_config = %q, want %q", updated, wantJSON)
+	}
+	if _, err := db.Exec(ctx, "UPDATE buckets SET public_access_block_config = NULL WHERE id = ?", bucketID); err == nil {
+		t.Fatal("expected NOT NULL constraint error when setting public_access_block_config = NULL")
+	}
+
+	// Step 5: Verify Down -> Up round-trip of migration 0008.
+	if err := dropPublicAccessBlock(ctx); err != nil {
+		t.Fatalf("dropPublicAccessBlock: %v", err)
+	}
+	has, err := conn.Schema().HasColumn(ctx, "buckets", "public_access_block_config")
+	if err != nil {
+		t.Fatalf("HasColumn after dropPublicAccessBlock: %v", err)
+	}
+	if has {
+		t.Fatal("buckets.public_access_block_config still exists after dropPublicAccessBlock")
+	}
+
+	if err := addPublicAccessBlock(ctx); err != nil {
+		t.Fatalf("addPublicAccessBlock (Up after Down): %v", err)
+	}
+	has, err = conn.Schema().HasColumn(ctx, "buckets", "public_access_block_config")
+	if err != nil || !has {
+		t.Fatalf("buckets.public_access_block_config missing after re-up: has=%v err=%v", has, err)
+	}
+	reupVal, err := db.SelectOne[string](ctx, "SELECT public_access_block_config FROM buckets WHERE id = ?", bucketID)
+	if err != nil || reupVal != "" {
+		t.Fatalf("buckets.public_access_block_config after re-up = %q (err=%v), want ''", reupVal, err)
 	}
 }
