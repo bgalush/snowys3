@@ -205,8 +205,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rc.op = entry.op
-	rc.audit.category = classifyS3Operation(entry.op)
-	rc.audit.action = entry.op
+	rc.audit.category, rc.audit.action = classifyS3Request(rc.target, r.Method, entry.op)
 
 	if err := rc.emitAuditIntent(); err != nil {
 		rc.writeError(NewError(http.StatusServiceUnavailable, "ServiceUnavailable", "Audit logging is temporarily unavailable."))

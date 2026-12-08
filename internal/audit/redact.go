@@ -182,18 +182,56 @@ func SanitizeQueryString(rawQuery string) string {
 }
 
 // RedactSecretString defensively scrubs credential patterns (Bearer tokens, SigV4
-// Signature=, X-Amz-Signature=, X-Amz-Security-Token=, SSE-C customer keys) if they
-// appear inside an arbitrary string field such as a user agent or error detail.
+// Signature=, X-Amz-Signature=, X-Amz-Security-Token=, SSE-C customer keys, and
+// Authorization headers) if they appear inside an arbitrary string field such as a
+// user agent, log message, or error detail.
 func RedactSecretString(s string) string {
 	if s == "" {
 		return ""
 	}
 	out := redactPrefixToken(s, "bearer ")
+	out = redactHeaderToken(out, "authorization:")
+	out = redactHeaderToken(out, "x-amz-security-token:")
+	out = redactHeaderToken(out, "x-amz-server-side-encryption-customer-key:")
+	out = redactHeaderToken(out, "x-amz-copy-source-server-side-encryption-customer-key:")
 	out = redactKeyValueToken(out, "signature=")
 	out = redactKeyValueToken(out, "x-amz-signature=")
 	out = redactKeyValueToken(out, "x-amz-security-token=")
 	out = redactKeyValueToken(out, "x-amz-server-side-encryption-customer-key=")
 	return out
+}
+
+func redactHeaderToken(s, headerColonLower string) string {
+	lower := strings.ToLower(s)
+	idx := strings.Index(lower, headerColonLower)
+	if idx < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	pos := 0
+	for idx >= 0 {
+		start := pos + idx
+		valStart := start + len(headerColonLower)
+		for valStart < len(s) && (s[valStart] == ' ' || s[valStart] == '\t') {
+			valStart++
+		}
+		b.WriteString(s[pos:valStart])
+		end := valStart
+		for end < len(s) && !isTokenDelimiter(s[end]) {
+			end++
+		}
+		if end > valStart {
+			b.WriteString(RedactedValue)
+		}
+		pos = end
+		if pos >= len(s) {
+			break
+		}
+		idx = strings.Index(lower[pos:], headerColonLower)
+	}
+	b.WriteString(s[pos:])
+	return b.String()
 }
 
 func redactPrefixToken(s, prefixLower string) string {
@@ -261,10 +299,27 @@ func isTokenDelimiter(c byte) bool {
 }
 
 // SanitizeLogAttr is a slog.HandlerOptions.ReplaceAttr helper that redacts any attribute
-// whose key matches IsSecretField.
+// whose key matches IsSecretField and scrubs embedded secret patterns from string and
+// error values (including ordinary keys such as "error" or "detail").
 func SanitizeLogAttr(_ []string, a slog.Attr) slog.Attr {
 	if IsSecretField(a.Key) {
 		return slog.String(a.Key, RedactedValue)
+	}
+	val := a.Value.Resolve()
+	switch val.Kind() {
+	case slog.KindString:
+		raw := val.String()
+		if scrubbed := RedactSecretString(raw); scrubbed != raw {
+			return slog.String(a.Key, scrubbed)
+		}
+	case slog.KindAny:
+		if err, ok := val.Any().(error); ok && err != nil {
+			raw := err.Error()
+			if scrubbed := RedactSecretString(raw); scrubbed != raw {
+				return slog.String(a.Key, scrubbed)
+			}
+		}
+	case slog.KindBool, slog.KindDuration, slog.KindFloat64, slog.KindGroup, slog.KindInt64, slog.KindLogValuer, slog.KindTime, slog.KindUint64:
 	}
 	return a
 }

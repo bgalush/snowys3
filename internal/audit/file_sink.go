@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -195,6 +196,16 @@ func (s *RotatingFileSink) openLocked() error {
 	dir := filepath.Dir(s.opts.Path)
 	if err := os.MkdirAll(dir, auditDirPerm); err != nil {
 		return fmt.Errorf("audit file sink mkdir: %w", err)
+	}
+	if runtime.GOOS != "windows" {
+		if dirInfo, statErr := os.Lstat(dir); statErr == nil &&
+			dirInfo.IsDir() &&
+			dirInfo.Mode()&os.ModeSticky == 0 &&
+			dirInfo.Mode().Perm()&0o027 != 0 {
+			if err := os.Chmod(dir, auditDirPerm); err != nil {
+				return fmt.Errorf("audit file sink chmod dir: %w", err)
+			}
+		}
 	}
 
 	//nolint:gosec // G304: operator-configured audit log path

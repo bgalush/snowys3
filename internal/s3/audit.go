@@ -87,6 +87,25 @@ func actorFromCredential(cred *s3auth.Credential, authType audit.AuthType) audit
 	return actor
 }
 
+func classifyS3Request(target requestTarget, method, op string) (audit.Category, string) {
+	if target.Subresource == subACL {
+		switch target.Kind {
+		case targetBucket:
+			if method == http.MethodPut {
+				return audit.CategoryControl, "PutBucketAcl"
+			}
+			return audit.CategoryControl, "GetBucketAcl"
+		case targetObject:
+			if method == http.MethodPut {
+				return audit.CategoryDataMutation, "PutObjectAcl"
+			}
+			return audit.CategoryDataRead, "GetObjectAcl"
+		case targetService:
+		}
+	}
+	return classifyS3Operation(op), op
+}
+
 func classifyS3Operation(op string) audit.Category {
 	switch op {
 	case metrics.S3OpCreateBucket,

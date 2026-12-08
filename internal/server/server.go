@@ -278,7 +278,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		Logger:         resolvedLogger,
 		cfg:            cfg,
 		s3Domain:       s3Domain,
-		metricsHandler: metricshandler.Handler(cfg.MetricsPublic, metricsReg),
+		metricsHandler: metricshandler.HandlerWithClientIP(cfg.MetricsPublic, metricsReg, proxyResolver.ClientIP),
 		tlsConfig:      tlsCfg,
 		lock:           lock,
 	}

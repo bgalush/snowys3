@@ -79,7 +79,7 @@ Phase 8 (`v0.6.0`) delivers structured diagnostic logging and a dedicated append
 
 7. **Observability Surface (`/snowy/metrics`, `GET /snowy/api/v1/status`, OpenAPI 3.1):**
    - Register three bounded Prometheus metrics in `internal/metrics/metrics.go`:
-     - `snowy_audit_events_total{category,outcome}` (`category` ∈ `{control,data_mutation,data_read,system_mutation}`, `outcome` ∈ `{success,denied,error,skipped}`)
+     - `snowy_audit_events_total{category,outcome}` (`category` ∈ `{control,data_mutation,data_read,system_mutation}`, `outcome` ∈ `{success,denied,error}`)
      - `snowy_audit_dropped_total` (counter)
      - `snowy_audit_sink_errors_total{sink}` (`sink` ∈ `{stdout,file}`)
    - Extend `handlers/status/status.go` `Response` and `internal/openapi/openapi.json` with an `audit` object:

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -403,5 +404,34 @@ func TestRotatingFileSinkConcurrentWritesUnderRace(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &obj); err != nil {
 			t.Fatalf("corrupted JSONL line after concurrent writes: %v (%q)", err, line)
 		}
+	}
+}
+
+func TestRotatingFileSinkTightensExistingDirectoryPermissions(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory permissions not enforced on Windows")
+	}
+
+	parent := filepath.Join(t.TempDir(), "preexisting-0755")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.Chmod(parent, 0o755); err != nil {
+		t.Fatalf("Chmod(0755): %v", err)
+	}
+
+	sink, err := NewRotatingFileSink(DefaultFileSinkOptions(filepath.Join(parent, "audit.jsonl")))
+	if err != nil {
+		t.Fatalf("NewRotatingFileSink: %v", err)
+	}
+	defer func() { _ = sink.Close() }()
+
+	info, err := os.Stat(parent)
+	if err != nil {
+		t.Fatalf("Stat(parent): %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o750 {
+		t.Fatalf("existing audit dir perm = %#o, want 0750", perm)
 	}
 }

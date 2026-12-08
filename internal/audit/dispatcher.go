@@ -162,13 +162,13 @@ func (d *Dispatcher) emit(ctx context.Context, ev Event, stage Stage, syncWrite 
 	defer d.mu.RUnlock()
 
 	if d.closed {
-		return d.handleAllFailed(ctx, stage, ErrSinkClosed)
+		return d.handleAllFailed(ctx, stage, ErrSinkClosed, false)
 	}
 
 	prepared := d.prepareEventLocked(ctx, ev, stage)
 	line, err := marshalEventLine(prepared)
 	if err != nil {
-		return d.handleAllFailed(ctx, stage, fmt.Errorf("audit: marshal event: %w", err))
+		return d.handleAllFailed(ctx, stage, fmt.Errorf("audit: marshal event: %w", err), false)
 	}
 
 	var (
@@ -190,7 +190,7 @@ func (d *Dispatcher) emit(ctx context.Context, ev Event, stage Stage, syncWrite 
 	}
 
 	if succeeded == 0 {
-		return d.handleAllFailed(ctx, stage, errors.Join(errs...))
+		return d.handleAllFailed(ctx, stage, errors.Join(errs...), len(errs) > 0)
 	}
 
 	if len(errs) == 0 {
@@ -202,14 +202,14 @@ func (d *Dispatcher) emit(ctx context.Context, ev Event, stage Stage, syncWrite 
 	return nil
 }
 
-func (d *Dispatcher) handleAllFailed(ctx context.Context, stage Stage, cause error) error {
+func (d *Dispatcher) handleAllFailed(ctx context.Context, stage Stage, cause error, alreadyLogged bool) error {
 	d.droppedTotal.Add(1)
 	d.healthy.Store(false)
 	if d.metrics.OnDropped != nil {
 		d.metrics.OnDropped()
 	}
-	if len(d.sinks) == 0 {
-		d.logSinkError(ctx, "none", stage, cause)
+	if !alreadyLogged {
+		d.logSinkError(ctx, "dispatcher", stage, cause)
 	}
 	if d.mode == ModeStrict {
 		return fmt.Errorf("%w: %w", ErrAllSinksFailed, cause)

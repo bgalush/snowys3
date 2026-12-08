@@ -73,10 +73,33 @@ func ParseBearerToken(raw string) (tokenID, secret string, ok bool) {
 
 // AuthenticateBearerToken validates a raw Bearer token and returns its enabled owner.
 // It debounces api_tokens.last_used_at updates to at most once every 60 seconds.
+// LookupBearerUserReadOnly resolves the enabled User associated with a valid, non-expired
+// Bearer token without writing last_used_at to SQLite (safe for pre-mutation strict audit intent).
+func LookupBearerUserReadOnly(ctx context.Context, raw string) (*models.User, error) {
+	user, _, err := verifyBearerToken(ctx, raw)
+	return user, err
+}
+
 func AuthenticateBearerToken(ctx context.Context, raw string) (*models.User, error) {
+	user, tok, err := verifyBearerToken(ctx, raw)
+	if err != nil || user == nil {
+		return user, err
+	}
+
+	now := date.Now(ctx)
+	if tok.LastUsedAt == nil || now.Sub(*tok.LastUsedAt) >= lastUsedDebounce {
+		if err := touchTokenLastUsed(ctx, tok.ID, now); err != nil {
+			return nil, fmt.Errorf("authenticate bearer token: update last_used_at: %w", err)
+		}
+	}
+
+	return user, nil
+}
+
+func verifyBearerToken(ctx context.Context, raw string) (*models.User, models.APIToken, error) {
 	tokenID, _, ok := ParseBearerToken(raw)
 	if !ok {
-		return nil, nil
+		return nil, models.APIToken{}, nil
 	}
 
 	tok, err := model.Query[models.APIToken]().
@@ -84,39 +107,33 @@ func AuthenticateBearerToken(ctx context.Context, raw string) (*models.User, err
 		First(ctx)
 	if err != nil {
 		if db.IsNotFound(err) {
-			return nil, nil
+			return nil, models.APIToken{}, nil
 		}
-		return nil, fmt.Errorf("authenticate bearer token: lookup token: %w", err)
+		return nil, models.APIToken{}, fmt.Errorf("authenticate bearer token: lookup token: %w", err)
 	}
 
 	digest := sha256Hex(raw)
 	if subtle.ConstantTimeCompare([]byte(digest), []byte(tok.TokenHash)) != 1 {
-		return nil, nil
+		return nil, models.APIToken{}, nil
 	}
 
 	now := date.Now(ctx)
 	if tok.ExpiresAt != nil && !tok.ExpiresAt.After(now) {
-		return nil, nil
+		return nil, models.APIToken{}, nil
 	}
 
 	user, err := model.Find[models.User](ctx, tok.UserID)
 	if err != nil {
 		if db.IsNotFound(err) {
-			return nil, nil
+			return nil, models.APIToken{}, nil
 		}
-		return nil, fmt.Errorf("authenticate bearer token: lookup user: %w", err)
+		return nil, models.APIToken{}, fmt.Errorf("authenticate bearer token: lookup user: %w", err)
 	}
 	if !user.IsEnabled() {
-		return nil, nil
+		return nil, models.APIToken{}, nil
 	}
 
-	if tok.LastUsedAt == nil || now.Sub(*tok.LastUsedAt) >= lastUsedDebounce {
-		if err := touchTokenLastUsed(ctx, tok.ID, now); err != nil {
-			return nil, fmt.Errorf("authenticate bearer token: update last_used_at: %w", err)
-		}
-	}
-
-	return &user, nil
+	return &user, tok, nil
 }
 
 func touchTokenLastUsed(ctx context.Context, tokenRowID int64, now time.Time) error {

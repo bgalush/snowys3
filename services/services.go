@@ -348,6 +348,7 @@ func initBackups(opts Options, dirs layout.Dirs, qm *quota.Manager) *backups.Man
 		DiskMinFreeBytes: opts.DiskMinFreeBytes,
 		Retention:        opts.BackupRetention,
 		DevMode:          opts.Dev,
+		Audit:            opts.Audit,
 		Logger:           opts.Logger,
 	})
 	if err != nil {

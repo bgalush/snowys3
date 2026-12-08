@@ -315,8 +315,21 @@ func TestControlPlaneAuditTraceparentTrustedIPAndZeroSecretLeakage(t *testing.T)
 		t.Fatalf("force delete bucket status = %d, want 204 (body=%s)", delRec.Code, delRec.Body.String())
 	}
 
+	// Unauthenticated /snowy/metrics scrape must emit ControlPlane.ScrapeMetrics with
+	// trusted-proxy source_ip AND propagated X-Request-Id.
+	metricsDeny := doAuditServerJSON(t, srv.Handler, http.MethodGet, "/snowy/metrics", "", map[string]string{
+		"X-Forwarded-For": "203.0.113.99",
+		"X-Request-Id":    "metrics-req-12345",
+	}, nil)
+	if metricsDeny.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth /snowy/metrics = %d, want 401", metricsDeny.Code)
+	}
+	if gotReqID := metricsDeny.Header().Get("X-Request-Id"); gotReqID != "metrics-req-12345" {
+		t.Fatalf("/snowy/metrics X-Request-Id = %q, want metrics-req-12345", gotReqID)
+	}
+
 	events := decodeJSONLEvents(t, auditBuf.String())
-	var sawBootstrap, sawFailedLogin, sawCreateBucket, sawForceDelete bool
+	var sawBootstrap, sawFailedLogin, sawCreateBucket, sawForceDelete, sawMetricsDeny bool
 	for _, ev := range events {
 		if ev.SchemaVersion != audit.SchemaVersion || ev.Stream != audit.StreamAudit {
 			t.Fatalf("unexpected envelope: %+v", ev)
@@ -325,6 +338,11 @@ func TestControlPlaneAuditTraceparentTrustedIPAndZeroSecretLeakage(t *testing.T)
 			t.Errorf("missing request_id on control audit event %+v", ev)
 		}
 		switch ev.Action {
+		case "ControlPlane.ScrapeMetrics":
+			sawMetricsDeny = true
+			if ev.RequestID != "metrics-req-12345" || ev.SourceIP != "203.0.113.99" || ev.StatusCode != http.StatusUnauthorized {
+				t.Errorf("unexpected metrics deny audit event: %+v", ev)
+			}
 		case "ControlPlane.Bootstrap":
 			sawBootstrap = true
 			if ev.StatusCode != http.StatusCreated || ev.Actor.UserID == "" {
@@ -358,9 +376,9 @@ func TestControlPlaneAuditTraceparentTrustedIPAndZeroSecretLeakage(t *testing.T)
 			}
 		}
 	}
-	if !sawBootstrap || !sawFailedLogin || !sawCreateBucket || !sawForceDelete {
-		t.Fatalf("missing control events: bootstrap=%v failedLogin=%v createBucket=%v forceDelete=%v",
-			sawBootstrap, sawFailedLogin, sawCreateBucket, sawForceDelete)
+	if !sawBootstrap || !sawFailedLogin || !sawCreateBucket || !sawForceDelete || !sawMetricsDeny {
+		t.Fatalf("missing control events: bootstrap=%v failedLogin=%v createBucket=%v forceDelete=%v metricsDeny=%v",
+			sawBootstrap, sawFailedLogin, sawCreateBucket, sawForceDelete, sawMetricsDeny)
 	}
 
 	// Hard secret denylist: ZERO secrets in either audit JSONL or diagnostic slog output.
@@ -405,6 +423,9 @@ func TestControlPlaneStrictModePreMutation503ProbeExemptionAndMultiSinkQuorum(t 
 	var sawIntent, sawOutcome bool
 	for _, ev := range bEvents {
 		if ev.Action == "ControlPlane.CreateBucket" && ev.Stage == audit.StageIntent {
+			if ev.Actor.UserID == "" || ev.Actor.AuthType != audit.AuthTypeBearer {
+				t.Errorf("strict intent missing authenticated actor attribution: %+v", ev.Actor)
+			}
 			sawIntent = true
 		}
 		if ev.Action == "ControlPlane.CreateBucket" && ev.Stage == audit.StageOutcome && ev.Bucket == "quorum-bucket" {
@@ -704,8 +725,13 @@ func TestBackgroundMutatorsAuditAndStrictPauseGuard(t *testing.T) {
 		t.Fatalf("lifecycle after recovery: res=%+v err=%v", lcResOK, lcErr)
 	}
 
+	// 3) Backup Manager emits system_mutation audit events on create.
+	if _, err := svc.Backups.Create(appCtx); err != nil {
+		t.Fatalf("Backups.Create: %v", err)
+	}
+
 	events := sink.Events(t)
-	var sawSweepOutcome, sawLifecycleIntent, sawLifecycleOutcome bool
+	var sawSweepOutcome, sawLifecycleIntent, sawLifecycleOutcome, sawBackupCreate bool
 	for _, ev := range events {
 		if ev.Category == audit.CategorySystemMutation && ev.Actor.AuthType == audit.AuthTypeSystem {
 			if ev.Action == "Sweeper.UnlinkOrphans" && ev.Stage == audit.StageOutcome && ev.RunID != "" {
@@ -719,10 +745,13 @@ func TestBackgroundMutatorsAuditAndStrictPauseGuard(t *testing.T) {
 					sawLifecycleOutcome = true
 				}
 			}
+			if ev.Action == "Backup.Create" && ev.Stage == audit.StageOutcome && ev.RunID != "" && ev.BytesOut > 0 {
+				sawBackupCreate = true
+			}
 		}
 	}
-	if !sawSweepOutcome || !sawLifecycleIntent || !sawLifecycleOutcome {
-		t.Fatalf("missing system_mutation audit events: sweep=%v lcIntent=%v lcOutcome=%v",
-			sawSweepOutcome, sawLifecycleIntent, sawLifecycleOutcome)
+	if !sawSweepOutcome || !sawLifecycleIntent || !sawLifecycleOutcome || !sawBackupCreate {
+		t.Fatalf("missing system_mutation audit events: sweep=%v lcIntent=%v lcOutcome=%v backup=%v",
+			sawSweepOutcome, sawLifecycleIntent, sawLifecycleOutcome, sawBackupCreate)
 	}
 }

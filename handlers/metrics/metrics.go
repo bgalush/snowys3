@@ -3,6 +3,8 @@ package metrics
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -29,7 +31,17 @@ type errorEnvelope struct {
 // When metricsPublic is false, unauthenticated callers receive 401 Unauthorized,
 // member tokens receive 403 Forbidden, and auditor/admin tokens receive 200 OK.
 func Handler(metricsPublic bool, reg *imetrics.Registry) http.Handler {
+	return HandlerWithClientIP(metricsPublic, reg, nil)
+}
+
+// HandlerWithClientIP returns an http.Handler serving Prometheus 0.0.4 metrics for
+// GET/HEAD /snowy/metrics while resolving caller IPs via clientIP (honoring trusted proxies)
+// and propagating X-Request-Id on metrics auth-failure audit events.
+func HandlerWithClientIP(metricsPublic bool, reg *imetrics.Registry, clientIP func(*http.Request) string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := resolveMetricsRequestID(r)
+		w.Header().Set("X-Request-Id", reqID)
+
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			writeJSONError(w, r, http.StatusMethodNotAllowed, "Method Not Allowed.")
@@ -40,7 +52,7 @@ func Handler(metricsPublic bool, reg *imetrics.Registry) http.Handler {
 		activeReg := resolveRegistry(ctx, reg)
 
 		if !metricsPublic {
-			if ok := authorizeMetricsScrape(w, r, activeReg); !ok {
+			if ok := authorizeMetricsScrape(w, r, activeReg, reqID, clientIP); !ok {
 				return
 			}
 		}
@@ -88,11 +100,11 @@ func resolveRegistry(ctx context.Context, reg *imetrics.Registry) *imetrics.Regi
 	return imetrics.NewRegistry()
 }
 
-func authorizeMetricsScrape(w http.ResponseWriter, r *http.Request, reg *imetrics.Registry) bool {
+func authorizeMetricsScrape(w http.ResponseWriter, r *http.Request, reg *imetrics.Registry, reqID string, clientIP func(*http.Request) string) bool {
 	rawToken := extractBearerToken(r.Header.Get("Authorization"))
 	if rawToken == "" {
 		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeUnauthenticated)
-		emitMetricsAuthFailureAudit(r, nil, http.StatusUnauthorized, "Unauthorized")
+		emitMetricsAuthFailureAudit(r, nil, http.StatusUnauthorized, "Unauthorized", reqID, clientIP)
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeJSONError(w, r, http.StatusUnauthorized, "Unauthenticated.")
 		return false
@@ -107,7 +119,7 @@ func authorizeMetricsScrape(w http.ResponseWriter, r *http.Request, reg *imetric
 	}
 	if user == nil {
 		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeInvalid)
-		emitMetricsAuthFailureAudit(r, nil, http.StatusUnauthorized, "Unauthorized")
+		emitMetricsAuthFailureAudit(r, nil, http.StatusUnauthorized, "Unauthorized", reqID, clientIP)
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeJSONError(w, r, http.StatusUnauthorized, "Unauthenticated.")
 		return false
@@ -119,12 +131,12 @@ func authorizeMetricsScrape(w http.ResponseWriter, r *http.Request, reg *imetric
 		return true
 	case models.RoleMember:
 		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeForbidden)
-		emitMetricsAuthFailureAudit(r, user, http.StatusForbidden, "Forbidden")
+		emitMetricsAuthFailureAudit(r, user, http.StatusForbidden, "Forbidden", reqID, clientIP)
 		writeJSONError(w, r, http.StatusForbidden, "This action is unauthorized.")
 		return false
 	default:
 		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeForbidden)
-		emitMetricsAuthFailureAudit(r, user, http.StatusForbidden, "Forbidden")
+		emitMetricsAuthFailureAudit(r, user, http.StatusForbidden, "Forbidden", reqID, clientIP)
 		writeJSONError(w, r, http.StatusForbidden, "This action is unauthorized.")
 		return false
 	}
@@ -157,7 +169,27 @@ func logMetricsError(ctx context.Context, msg string, err error) {
 	}
 }
 
-func emitMetricsAuthFailureAudit(r *http.Request, user *models.User, statusCode int, errorCode string) {
+func resolveMetricsRequestID(r *http.Request) string {
+	if existing := audit.SanitizeValue(strings.TrimSpace(r.Header.Get("X-Request-Id")), 128); existing != "" {
+		return existing
+	}
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
+	return hex.EncodeToString(raw[:])
+}
+
+func resolveMetricsSourceIP(r *http.Request, clientIP func(*http.Request) string) string {
+	if clientIP != nil {
+		return clientIP(r)
+	}
+	sourceIP := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(sourceIP); err == nil && host != "" {
+		return host
+	}
+	return sourceIP
+}
+
+func emitMetricsAuthFailureAudit(r *http.Request, user *models.User, statusCode int, errorCode, reqID string, clientIP func(*http.Request) string) {
 	svc := services.From(r.Context())
 	if svc == nil || svc.Audit == nil || !svc.Audit.ShouldAudit(audit.CategoryControl) {
 		return
@@ -169,18 +201,15 @@ func emitMetricsAuthFailureAudit(r *http.Request, user *models.User, statusCode 
 	} else if extractBearerToken(r.Header.Get("Authorization")) != "" {
 		actor.AuthType = audit.AuthTypeBearer
 	}
-	sourceIP := strings.TrimSpace(r.RemoteAddr)
-	if host, _, err := net.SplitHostPort(sourceIP); err == nil && host != "" {
-		sourceIP = host
-	}
 	traceID, spanID := audit.ExtractTraceContext(r.Context(), r.Header.Get("traceparent"))
 	_ = svc.Audit.EmitOutcome(r.Context(), audit.Event{
+		RequestID:  reqID,
 		TraceID:    traceID,
 		SpanID:     spanID,
 		Category:   audit.CategoryControl,
 		Action:     "ControlPlane.ScrapeMetrics",
 		Actor:      actor,
-		SourceIP:   sourceIP,
+		SourceIP:   resolveMetricsSourceIP(r, clientIP),
 		UserAgent:  r.Header.Get("User-Agent"),
 		StatusCode: statusCode,
 		ErrorCode:  errorCode,

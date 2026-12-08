@@ -116,12 +116,30 @@ func (b *Backend) SweepOrphansBefore(ctx context.Context, watermark time.Time) (
 
 	filesRemoved, fileHashes, err := b.sweepUnreferencedBlobFiles(ctx, watermark)
 	res.BlobFilesRemoved = filesRemoved
-	res.RemovedBlobHashes = append(res.RemovedBlobHashes, fileHashes...)
+	res.RemovedBlobHashes = appendUniqueStrings(res.RemovedBlobHashes, fileHashes)
 	if err != nil {
 		return res, err
 	}
 
 	return res, nil
+}
+
+func appendUniqueStrings(dst, src []string) []string {
+	if len(src) == 0 {
+		return dst
+	}
+	seen := make(map[string]struct{}, len(dst)+len(src))
+	for _, s := range dst {
+		seen[s] = struct{}{}
+	}
+	for _, s := range src {
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		dst = append(dst, s)
+	}
+	return dst
 }
 
 func (b *Backend) sweepUnreferencedBlobRows(ctx context.Context) (int, []string, error) {

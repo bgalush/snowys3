@@ -402,6 +402,9 @@ func (e *Engine) evaluateNoncurrent(
 		}
 		if storage.IsObjectLockedAt(v.IsDeleteMarker, v.RetainUntilDate, v.LegalHoldStatus, now) {
 			res.SkippedLockedVersions++
+			if !opts.DryRun {
+				e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.SkipLockedVersion", bucketName, key, v.VersionID, "ObjectLocked")
+			}
 			continue
 		}
 		if !opts.DryRun {
@@ -415,16 +418,23 @@ func (e *Engine) evaluateNoncurrent(
 			})
 			if err != nil {
 				if errors.Is(err, storage.ErrNoSuchKey) || errors.Is(err, storage.ErrNoSuchVersion) {
+					if e.Audit != nil && e.Audit.IsStrict() {
+						e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "NoSuchVersion")
+					}
 					continue
 				}
 				if errors.Is(err, storage.ErrObjectLocked) {
 					res.SkippedLockedVersions++
+					e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "ObjectLocked")
 					continue
 				}
 				e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "DeleteError")
 				return deleted, err
 			}
 			if !delOut.Deleted {
+				if e.Audit != nil && e.Audit.IsStrict() {
+					e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "NotDeleted")
+				}
 				continue
 			}
 			e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "")
@@ -470,12 +480,18 @@ func (e *Engine) evaluateDeleteMarker(
 		})
 		if err != nil {
 			if errors.Is(err, storage.ErrNoSuchKey) || errors.Is(err, storage.ErrNoSuchVersion) {
+				if e.Audit != nil && e.Audit.IsStrict() {
+					e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireDeleteMarker", bucketName, key, latest.VersionID, "NoSuchVersion")
+				}
 				return nil
 			}
 			e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireDeleteMarker", bucketName, key, latest.VersionID, "DeleteError")
 			return err
 		}
 		if !delOut.Deleted {
+			if e.Audit != nil && e.Audit.IsStrict() {
+				e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireDeleteMarker", bucketName, key, latest.VersionID, "NotDeleted")
+			}
 			return nil
 		}
 		e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireDeleteMarker", bucketName, key, latest.VersionID, "")
@@ -524,12 +540,18 @@ func (e *Engine) evaluateCurrent(
 		})
 		if err != nil {
 			if errors.Is(err, storage.ErrNoSuchKey) {
+				if e.Audit != nil && e.Audit.IsStrict() {
+					e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireObject", bkt.Name, latest.Key, latest.VersionID, "NoSuchKey")
+				}
 				return nil
 			}
 			e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireObject", bkt.Name, latest.Key, latest.VersionID, "DeleteError")
 			return err
 		}
 		if !delOut.Deleted && !delOut.DeleteMarker {
+			if e.Audit != nil && e.Audit.IsStrict() {
+				e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireObject", bkt.Name, latest.Key, latest.VersionID, "NotDeleted")
+			}
 			return nil
 		}
 		verID := latest.VersionID
@@ -652,6 +674,9 @@ func (e *Engine) evaluateMultipartUpload(
 			UploadID: up.UploadID,
 		}); err != nil {
 			if errors.Is(err, storage.ErrNoSuchUpload) {
+				if e.Audit != nil && e.Audit.IsStrict() {
+					e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.AbortMultipartUpload", bucketName, up.Key, "", "NoSuchUpload")
+				}
 				return nil
 			}
 			e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.AbortMultipartUpload", bucketName, up.Key, "", "AbortError")

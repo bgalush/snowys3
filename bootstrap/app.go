@@ -301,6 +301,7 @@ func New(cfg Config) (*laravel.App, error) {
 		DiskMinFreeBytes: cfg.DiskMinFreeBytes,
 		Retention:        cfg.BackupRetention,
 		DevMode:          cfg.Dev,
+		Audit:            auditDisp,
 		Logger:           logger,
 	})
 	if err != nil {

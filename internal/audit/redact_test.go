@@ -160,6 +160,19 @@ func TestSecretHelpers(t *testing.T) {
 	if attr := SanitizeLogAttr(nil, slog.String("bucket", "photos")); attr.Value.String() != "photos" {
 		t.Fatalf("SanitizeLogAttr(bucket) = %q, want photos", attr.Value.String())
 	}
+
+	// Ordinary keys (e.g. "error", "detail") carrying embedded secret values MUST be scrubbed.
+	errAttr := SanitizeLogAttr(nil, slog.Any("error", errors.New("upstream rejected Bearer super-secret-tok with X-Amz-Signature=deadbeef99 and x-amz-server-side-encryption-customer-key: RawCustKey==")))
+	gotErr := errAttr.Value.String()
+	for _, secret := range []string{"super-secret-tok", "deadbeef99", "RawCustKey=="} {
+		if strings.Contains(gotErr, secret) {
+			t.Fatalf("SanitizeLogAttr(error) leaked %q: %q", secret, gotErr)
+		}
+	}
+	detailAttr := SanitizeLogAttr(nil, slog.String("detail", "Authorization: AWS4-HMAC-SHA256-SECRET"))
+	if strings.Contains(detailAttr.Value.String(), "AWS4-HMAC-SHA256-SECRET") {
+		t.Fatalf("SanitizeLogAttr(detail) leaked Authorization value: %q", detailAttr.Value.String())
+	}
 }
 
 func TestExtractTraceContext(t *testing.T) {

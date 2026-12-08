@@ -419,7 +419,7 @@ func TestS3StrictModePreMutation503AndMultiSinkQuorum(t *testing.T) {
 		t.Fatalf("PutObject under single-sink outage failed: %v", err)
 	}
 
-	// All sinks failing -> PutObject MUST fail pre-mutation with 503 ServiceUnavailable!
+	// All sinks failing -> PutObject and PutBucketAcl MUST fail pre-mutation with 503 ServiceUnavailable!
 	sinkB.fail.Store(true)
 	_, err := client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String("strict-s3"),
@@ -428,9 +428,19 @@ func TestS3StrictModePreMutation503AndMultiSinkQuorum(t *testing.T) {
 	})
 	assertS3Error(t, err, http.StatusServiceUnavailable, "ServiceUnavailable")
 
-	// Recover sinks and verify blocked.txt was NEVER written to storage!
+	_, aclErr := client.PutBucketAcl(ctx, &s3.PutBucketAclInput{
+		Bucket: aws.String("strict-s3"),
+		ACL:    types.BucketCannedACLPrivate,
+	})
+	assertS3Error(t, aclErr, http.StatusServiceUnavailable, "ServiceUnavailable")
+
+	// Recover sinks and verify blocked.txt was NEVER written to storage and GetBucketAcl is audited!
 	sinkA.fail.Store(false)
 	sinkB.fail.Store(false)
+
+	if _, err := client.GetBucketAcl(ctx, &s3.GetBucketAclInput{Bucket: aws.String("strict-s3")}); err != nil {
+		t.Fatalf("GetBucketAcl after recovery: %v", err)
+	}
 
 	_, headErr := client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String("strict-s3"),
@@ -438,9 +448,9 @@ func TestS3StrictModePreMutation503AndMultiSinkQuorum(t *testing.T) {
 	})
 	assertS3Error(t, headErr, http.StatusNotFound, "")
 
-	// Verify quorum-ok.txt got both intent and outcome on sinkB.
+	// Verify quorum-ok.txt got both intent and outcome on sinkB, and GetBucketAcl was audited.
 	events := parseAuditLines(t, sinkB.String())
-	var sawIntent, sawOutcome bool
+	var sawIntent, sawOutcome, sawGetBucketACL bool
 	for _, ev := range events {
 		if ev.Action == "PutObject" && ev.Key == "quorum-ok.txt" {
 			if ev.Stage == audit.StageIntent {
@@ -450,9 +460,12 @@ func TestS3StrictModePreMutation503AndMultiSinkQuorum(t *testing.T) {
 				sawOutcome = true
 			}
 		}
+		if ev.Action == "GetBucketAcl" && ev.Category == audit.CategoryControl && ev.Stage == audit.StageOutcome {
+			sawGetBucketACL = true
+		}
 	}
-	if !sawIntent || !sawOutcome {
-		t.Fatalf("expected both intent and outcome for quorum-ok.txt, got %+v", events)
+	if !sawIntent || !sawOutcome || !sawGetBucketACL {
+		t.Fatalf("expected intent+outcome for quorum-ok.txt and GetBucketAcl, got intent=%v outcome=%v acl=%v", sawIntent, sawOutcome, sawGetBucketACL)
 	}
 }
 

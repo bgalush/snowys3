@@ -10,6 +10,7 @@ import (
 
 	"go.laravel.com/web"
 
+	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/services"
 )
@@ -75,7 +76,7 @@ func (Audit) Handle(r *web.Request, next web.Next) *web.Response {
 
 	start := time.Now()
 	st := &controlPlaneAuditState{
-		actor:            initialControlActor(r),
+		actor:            initialControlActor(r, svc.Audit.IsStrict()),
 		bucket:           r.PathValue("bucket"),
 		forceDelete:      r.URL.Query().Get("force") == "true",
 		bypassGovernance: r.URL.Query().Get("bypass_governance") == "true",
@@ -148,11 +149,18 @@ func (s *controlPlaneAuditState) snapshotBucket() string {
 	return s.bucket
 }
 
-func initialControlActor(r *web.Request) audit.Actor {
-	if r.BearerToken() != "" {
-		return audit.Actor{AuthType: audit.AuthTypeBearer}
+func initialControlActor(r *web.Request, resolveUser bool) audit.Actor {
+	rawToken := r.BearerToken()
+	if rawToken == "" {
+		return audit.Actor{AuthType: audit.AuthTypeAnonymous}
 	}
-	return audit.Actor{AuthType: audit.AuthTypeAnonymous}
+	actor := audit.Actor{AuthType: audit.AuthTypeBearer}
+	if resolveUser {
+		if u, err := actions.LookupBearerUserReadOnly(r, rawToken); err == nil && u != nil && u.ID > 0 {
+			actor.UserID = strconv.FormatInt(u.ID, 10)
+		}
+	}
+	return actor
 }
 
 func isAuditExemptControlPath(method, path string) bool {
