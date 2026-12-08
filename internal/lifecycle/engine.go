@@ -12,6 +12,7 @@ import (
 
 	"go.laravel.com/date"
 
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/storage"
 )
 
@@ -36,6 +37,7 @@ type Engine struct {
 	Now                 func() time.Time
 	BatchSize           int
 	MaxActionsPerBucket int
+	Audit               *audit.Dispatcher
 	Logger              *slog.Logger
 }
 
@@ -403,6 +405,9 @@ func (e *Engine) evaluateNoncurrent(
 			continue
 		}
 		if !opts.DryRun {
+			if err := e.emitLifecycleIntent(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID); err != nil {
+				return deleted, err
+			}
 			delOut, err := e.Store.DeleteObject(ctx, storage.DeleteObjectInput{
 				Bucket:    bucketName,
 				Key:       key,
@@ -416,11 +421,13 @@ func (e *Engine) evaluateNoncurrent(
 					res.SkippedLockedVersions++
 					continue
 				}
+				e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "DeleteError")
 				return deleted, err
 			}
 			if !delOut.Deleted {
 				continue
 			}
+			e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "")
 		}
 		deleted[v.VersionID] = struct{}{}
 		res.ExpiredNoncurrentVersions++
@@ -453,6 +460,9 @@ func (e *Engine) evaluateDeleteMarker(
 	}
 
 	if !opts.DryRun {
+		if err := e.emitLifecycleIntent(ctx, opts.RunID, "Lifecycle.ExpireDeleteMarker", bucketName, key, latest.VersionID); err != nil {
+			return err
+		}
 		delOut, err := e.Store.DeleteObject(ctx, storage.DeleteObjectInput{
 			Bucket:    bucketName,
 			Key:       key,
@@ -462,11 +472,13 @@ func (e *Engine) evaluateDeleteMarker(
 			if errors.Is(err, storage.ErrNoSuchKey) || errors.Is(err, storage.ErrNoSuchVersion) {
 				return nil
 			}
+			e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireDeleteMarker", bucketName, key, latest.VersionID, "DeleteError")
 			return err
 		}
 		if !delOut.Deleted {
 			return nil
 		}
+		e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireDeleteMarker", bucketName, key, latest.VersionID, "")
 	}
 	res.ExpiredDeleteMarkers++
 	return nil
@@ -497,6 +509,9 @@ func (e *Engine) evaluateCurrent(
 	reclaimed := currentExpirationReclaimedBytes(bkt.VersioningStatus, latest, noncurrent, deletedNoncurrent)
 
 	if !opts.DryRun {
+		if err := e.emitLifecycleIntent(ctx, opts.RunID, "Lifecycle.ExpireObject", bkt.Name, latest.Key, latest.VersionID); err != nil {
+			return err
+		}
 		delOut, err := e.Store.DeleteObject(ctx, storage.DeleteObjectInput{
 			Bucket: bkt.Name,
 			Key:    latest.Key,
@@ -511,11 +526,17 @@ func (e *Engine) evaluateCurrent(
 			if errors.Is(err, storage.ErrNoSuchKey) {
 				return nil
 			}
+			e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireObject", bkt.Name, latest.Key, latest.VersionID, "DeleteError")
 			return err
 		}
 		if !delOut.Deleted && !delOut.DeleteMarker {
 			return nil
 		}
+		verID := latest.VersionID
+		if delOut.VersionID != "" {
+			verID = delOut.VersionID
+		}
+		e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireObject", bkt.Name, latest.Key, verID, "")
 	}
 	res.ExpiredObjects++
 	res.BytesReclaimed += reclaimed
@@ -622,6 +643,9 @@ func (e *Engine) evaluateMultipartUpload(
 		return nil
 	}
 	if !opts.DryRun {
+		if err := e.emitLifecycleIntent(ctx, opts.RunID, "Lifecycle.AbortMultipartUpload", bucketName, up.Key, ""); err != nil {
+			return err
+		}
 		if err := e.Store.AbortMultipartUpload(ctx, storage.AbortMultipartUploadInput{
 			Bucket:   bucketName,
 			Key:      up.Key,
@@ -630,8 +654,10 @@ func (e *Engine) evaluateMultipartUpload(
 			if errors.Is(err, storage.ErrNoSuchUpload) {
 				return nil
 			}
+			e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.AbortMultipartUpload", bucketName, up.Key, "", "AbortError")
 			return err
 		}
+		e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.AbortMultipartUpload", bucketName, up.Key, "", "")
 	}
 	res.AbortedMultiparts++
 	res.BytesReclaimed += up.StagedBytes
@@ -692,4 +718,45 @@ func newLifecycleRunID() string {
 	var raw [8]byte
 	_, _ = rand.Read(raw[:])
 	return "lifecycle-" + hex.EncodeToString(raw[:])
+}
+
+func (e *Engine) emitLifecycleIntent(ctx context.Context, runID, action, bucket, key, versionID string) error {
+	if e.Audit == nil || !e.Audit.IsStrict() || !e.Audit.ShouldAudit(audit.CategorySystemMutation) {
+		return nil
+	}
+	err := e.Audit.EmitIntent(ctx, audit.Event{
+		RunID:     runID,
+		Category:  audit.CategorySystemMutation,
+		Action:    action,
+		Actor:     audit.Actor{AuthType: audit.AuthTypeSystem},
+		Bucket:    bucket,
+		Key:       key,
+		VersionID: versionID,
+	})
+	if err != nil {
+		e.log().ErrorContext(ctx, "pausing lifecycle expiration because audit sinks are unavailable in strict mode",
+			"run_id", runID,
+			"action", action,
+			"bucket", bucket,
+			"error", err,
+		)
+		return err
+	}
+	return nil
+}
+
+func (e *Engine) emitLifecycleOutcome(ctx context.Context, runID, action, bucket, key, versionID, errCode string) {
+	if e.Audit == nil || !e.Audit.ShouldAudit(audit.CategorySystemMutation) {
+		return
+	}
+	_ = e.Audit.EmitOutcome(ctx, audit.Event{
+		RunID:     runID,
+		Category:  audit.CategorySystemMutation,
+		Action:    action,
+		Actor:     audit.Actor{AuthType: audit.AuthTypeSystem},
+		Bucket:    bucket,
+		Key:       key,
+		VersionID: versionID,
+		ErrorCode: errCode,
+	})
 }

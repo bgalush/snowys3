@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/bgalush/snowys3/actions"
+	"github.com/bgalush/snowys3/internal/audit"
 	imetrics "github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
@@ -89,6 +92,7 @@ func authorizeMetricsScrape(w http.ResponseWriter, r *http.Request, reg *imetric
 	rawToken := extractBearerToken(r.Header.Get("Authorization"))
 	if rawToken == "" {
 		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeUnauthenticated)
+		emitMetricsAuthFailureAudit(r, nil, http.StatusUnauthorized, "Unauthorized")
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeJSONError(w, r, http.StatusUnauthorized, "Unauthenticated.")
 		return false
@@ -103,6 +107,7 @@ func authorizeMetricsScrape(w http.ResponseWriter, r *http.Request, reg *imetric
 	}
 	if user == nil {
 		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeInvalid)
+		emitMetricsAuthFailureAudit(r, nil, http.StatusUnauthorized, "Unauthorized")
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeJSONError(w, r, http.StatusUnauthorized, "Unauthenticated.")
 		return false
@@ -114,10 +119,12 @@ func authorizeMetricsScrape(w http.ResponseWriter, r *http.Request, reg *imetric
 		return true
 	case models.RoleMember:
 		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeForbidden)
+		emitMetricsAuthFailureAudit(r, user, http.StatusForbidden, "Forbidden")
 		writeJSONError(w, r, http.StatusForbidden, "This action is unauthorized.")
 		return false
 	default:
 		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeForbidden)
+		emitMetricsAuthFailureAudit(r, user, http.StatusForbidden, "Forbidden")
 		writeJSONError(w, r, http.StatusForbidden, "This action is unauthorized.")
 		return false
 	}
@@ -148,4 +155,34 @@ func logMetricsError(ctx context.Context, msg string, err error) {
 	if svc := services.From(ctx); svc != nil && svc.Logger != nil {
 		svc.Logger.ErrorContext(ctx, msg, "error", err)
 	}
+}
+
+func emitMetricsAuthFailureAudit(r *http.Request, user *models.User, statusCode int, errorCode string) {
+	svc := services.From(r.Context())
+	if svc == nil || svc.Audit == nil || !svc.Audit.ShouldAudit(audit.CategoryControl) {
+		return
+	}
+	actor := audit.Actor{AuthType: audit.AuthTypeAnonymous}
+	if user != nil && user.ID > 0 {
+		actor.UserID = strconv.FormatInt(user.ID, 10)
+		actor.AuthType = audit.AuthTypeBearer
+	} else if extractBearerToken(r.Header.Get("Authorization")) != "" {
+		actor.AuthType = audit.AuthTypeBearer
+	}
+	sourceIP := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(sourceIP); err == nil && host != "" {
+		sourceIP = host
+	}
+	traceID, spanID := audit.ExtractTraceContext(r.Context(), r.Header.Get("traceparent"))
+	_ = svc.Audit.EmitOutcome(r.Context(), audit.Event{
+		TraceID:    traceID,
+		SpanID:     spanID,
+		Category:   audit.CategoryControl,
+		Action:     "ControlPlane.ScrapeMetrics",
+		Actor:      actor,
+		SourceIP:   sourceIP,
+		UserAgent:  r.Header.Get("User-Agent"),
+		StatusCode: statusCode,
+		ErrorCode:  errorCode,
+	})
 }

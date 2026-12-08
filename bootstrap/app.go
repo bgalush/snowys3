@@ -27,6 +27,7 @@ import (
 
 	"github.com/bgalush/snowys3/commands"
 	"github.com/bgalush/snowys3/database/migrations"
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/backups"
 	"github.com/bgalush/snowys3/internal/maintenance"
 	"github.com/bgalush/snowys3/internal/metrics"
@@ -41,6 +42,7 @@ import (
 	"github.com/bgalush/snowys3/internal/storage/quota"
 	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/jobs"
+	snowymw "github.com/bgalush/snowys3/middleware"
 	"github.com/bgalush/snowys3/routes"
 	"github.com/bgalush/snowys3/services"
 	"github.com/bgalush/snowys3/workflows"
@@ -89,6 +91,18 @@ type Config struct {
 	LogFormat                 string
 	LogWriter                 io.Writer
 	Logger                    *slog.Logger
+	AuditLevel                string
+	AuditMode                 string
+	AuditLogPath              string
+	AuditStdout               bool
+	AuditLogMaxSize           *int64
+	AuditLogMaxBackups        *int
+	AuditLogMaxAge            *time.Duration
+	AuditLogCompress          *bool
+	AuditRedactPII            string
+	AuditStdoutWriter         io.Writer
+	AuditSinks                []audit.Sink
+	AuditDispatcher           *audit.Dispatcher
 }
 
 func Options() laravel.Options {
@@ -134,6 +148,7 @@ func buildOptions(allowedHosts, trustedProxies []string, svcOpts services.Option
 		Middleware: func(m *laravel.Middleware, _ *config.Config) {
 			m.Proxies = slices.Clone(trustedProxies)
 			m.Replace(middleware.TrustHosts{Hosts: slices.Clone(allowedHosts)})
+			m.API.Append(snowymw.Audit{})
 		},
 		Routes: laravel.Routes{
 			APIPrefix: "/snowy/api/v1",
@@ -257,15 +272,26 @@ func New(cfg Config) (*laravel.App, error) {
 	if metricsReg == nil {
 		metricsReg = metrics.NewRegistry()
 	}
+	auditDisp, err := initAuditDispatcher(cfg, persistentKey, svcSecretKey, logger, metricsReg)
+	if err != nil {
+		return nil, fmt.Errorf("init audit dispatcher: %w", err)
+	}
+	closeAuditOnErr := func() {
+		if cfg.AuditDispatcher == nil {
+			_ = auditDisp.Close()
+		}
+	}
 	sweeper := maintenance.NewSweeper(maintenance.SweeperConfig{
 		CAS:      casBackend,
 		Filetree: ftBackend,
+		Audit:    auditDisp,
 		Logger:   logger,
 	})
 	scrubber := maintenance.NewScrubber(maintenance.ScrubberConfig{
 		CAS:               casBackend,
 		Filetree:          ftBackend,
 		Metrics:           metricsReg,
+		Audit:             auditDisp,
 		BudgetBytesPerSec: cfg.ScrubberBudgetBytesPerSec,
 		Logger:            logger,
 	})
@@ -278,6 +304,7 @@ func New(cfg Config) (*laravel.App, error) {
 		Logger:           logger,
 	})
 	if err != nil {
+		closeAuditOnErr()
 		return nil, fmt.Errorf("init backups manager: %w", err)
 	}
 	watcher, err := watch.New(watch.Config{
@@ -286,9 +313,11 @@ func New(cfg Config) (*laravel.App, error) {
 		Store:      store,
 		Reconciler: watch.NewFiletreeReconciler(dirs, gate),
 		Debounce:   cfg.WatchDebounce,
+		Audit:      auditDisp,
 		Logger:     logger,
 	})
 	if err != nil {
+		closeAuditOnErr()
 		return nil, fmt.Errorf("init filetree watcher: %w", err)
 	}
 
@@ -300,6 +329,7 @@ func New(cfg Config) (*laravel.App, error) {
 			defaultBucketType = storage.StorageCAS
 		}
 	} else if !defaultBucketType.Valid() {
+		closeAuditOnErr()
 		return nil, fmt.Errorf("invalid default bucket type %q", cfg.DefaultBucketType)
 	}
 
@@ -337,6 +367,7 @@ func New(cfg Config) (*laravel.App, error) {
 		Watcher:                   watcher,
 		MetricsPublic:             cfg.MetricsPublic,
 		Metrics:                   metricsReg,
+		Audit:                     auditDisp,
 		LogLevel:                  logLevel,
 		LogFormat:                 logFormat,
 		Logger:                    logger,
@@ -348,6 +379,7 @@ func New(cfg Config) (*laravel.App, error) {
 
 	app, err := laravel.New(opts)
 	if err != nil {
+		closeAuditOnErr()
 		return nil, err
 	}
 	return app, nil

@@ -140,6 +140,24 @@ const (
 	LifecycleOutcomeError   = "error"
 )
 
+// Bounded audit event category, outcome, and sink label values.
+const (
+	AuditCategoryControl        = "control"
+	AuditCategoryDataMutation   = "data_mutation"
+	AuditCategoryDataRead       = "data_read"
+	AuditCategorySystemMutation = "system_mutation"
+	AuditCategoryOther          = "other"
+
+	AuditOutcomeSuccess = "success"
+	AuditOutcomeDenied  = "denied"
+	AuditOutcomeError   = "error"
+	AuditOutcomeOther   = "other"
+
+	AuditSinkStdout = "stdout"
+	AuditSinkFile   = "file"
+	AuditSinkOther  = "other"
+)
+
 var httpDurationBuckets = []float64{
 	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
 }
@@ -292,6 +310,11 @@ type authKey struct {
 	outcome   string
 }
 
+type auditEventKey struct {
+	category string
+	outcome  string
+}
+
 type bucketStats struct {
 	storageType  string
 	logicalBytes int64
@@ -321,6 +344,9 @@ type Registry struct {
 	buckets          map[string]bucketStats
 	lifecycleRuns    map[string]uint64
 	lifecycleBuckets map[string]lifecycleBucketStats
+	auditEvents      map[auditEventKey]uint64
+	auditDropped     uint64
+	auditSinkErrors  map[string]uint64
 	corruptedObjects int64
 	corruptedBlobs   int64
 	scrubberLastRun  *time.Time
@@ -336,6 +362,8 @@ func NewRegistry() *Registry {
 		buckets:          make(map[string]bucketStats),
 		lifecycleRuns:    make(map[string]uint64),
 		lifecycleBuckets: make(map[string]lifecycleBucketStats),
+		auditEvents:      make(map[auditEventKey]uint64),
+		auditSinkErrors:  make(map[string]uint64),
 	}
 }
 
@@ -521,6 +549,41 @@ func (r *Registry) RecordLifecycleBucketResult(bucket string, expiredObjects, ex
 	cur.expiredVersions += expVer
 	cur.abortedMultiparts += aborted
 	r.lifecycleBuckets[bucket] = cur
+	r.mu.Unlock()
+}
+
+// RecordAuditEvent increments snowy_audit_events_total using strictly bounded category and outcome enums.
+func (r *Registry) RecordAuditEvent(category, outcome string) {
+	if r == nil {
+		return
+	}
+	key := auditEventKey{
+		category: normalizeAuditCategory(category),
+		outcome:  normalizeAuditOutcome(outcome),
+	}
+	r.mu.Lock()
+	r.auditEvents[key]++
+	r.mu.Unlock()
+}
+
+// RecordAuditDropped increments snowy_audit_dropped_total when an audit event fails across all sinks.
+func (r *Registry) RecordAuditDropped() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.auditDropped++
+	r.mu.Unlock()
+}
+
+// RecordAuditSinkError increments snowy_audit_sink_errors_total using a strictly bounded sink name enum.
+func (r *Registry) RecordAuditSinkError(sinkName string) {
+	if r == nil {
+		return
+	}
+	sink := normalizeAuditSink(sinkName)
+	r.mu.Lock()
+	r.auditSinkErrors[sink]++
 	r.mu.Unlock()
 }
 
@@ -721,9 +784,22 @@ type registrySnapshot struct {
 	buckets          []bucketSample
 	lifecycleRuns    []lifecycleRunSample
 	lifecycleBuckets []lifecycleBucketSample
+	auditEvents      []auditEventSample
+	auditDropped     uint64
+	auditSinkErrors  []auditSinkErrorSample
 	corruptedObjects int64
 	corruptedBlobs   int64
 	scrubberLastRun  *time.Time
+}
+
+type auditEventSample struct {
+	key   auditEventKey
+	value uint64
+}
+
+type auditSinkErrorSample struct {
+	sink  string
+	value uint64
 }
 
 type lifecycleRunSample struct {
@@ -775,6 +851,9 @@ func (r *Registry) snapshot() registrySnapshot {
 		buckets:          make([]bucketSample, 0, len(r.buckets)),
 		lifecycleRuns:    make([]lifecycleRunSample, 0, len(r.lifecycleRuns)),
 		lifecycleBuckets: make([]lifecycleBucketSample, 0, len(r.lifecycleBuckets)),
+		auditEvents:      make([]auditEventSample, 0, len(r.auditEvents)),
+		auditDropped:     r.auditDropped,
+		auditSinkErrors:  make([]auditSinkErrorSample, 0, len(r.auditSinkErrors)),
 		corruptedObjects: r.corruptedObjects,
 		corruptedBlobs:   r.corruptedBlobs,
 	}
@@ -808,6 +887,12 @@ func (r *Registry) snapshot() registrySnapshot {
 	}
 	for name, st := range r.lifecycleBuckets {
 		snap.lifecycleBuckets = append(snap.lifecycleBuckets, lifecycleBucketSample{bucket: name, stats: st})
+	}
+	for k, v := range r.auditEvents {
+		snap.auditEvents = append(snap.auditEvents, auditEventSample{key: k, value: v})
+	}
+	for sink, v := range r.auditSinkErrors {
+		snap.auditSinkErrors = append(snap.auditSinkErrors, auditSinkErrorSample{sink: sink, value: v})
 	}
 
 	sortSnapshot(&snap)
@@ -849,6 +934,15 @@ func sortSnapshot(snap *registrySnapshot) {
 	slices.SortFunc(snap.lifecycleBuckets, func(a, b lifecycleBucketSample) int {
 		return cmp.Compare(a.bucket, b.bucket)
 	})
+	slices.SortFunc(snap.auditEvents, func(a, b auditEventSample) int {
+		return cmp.Or(
+			cmp.Compare(a.key.category, b.key.category),
+			cmp.Compare(a.key.outcome, b.key.outcome),
+		)
+	})
+	slices.SortFunc(snap.auditSinkErrors, func(a, b auditSinkErrorSample) int {
+		return cmp.Compare(a.sink, b.sink)
+	})
 }
 
 // WritePrometheus writes all SnowyS3 and Go runtime metrics in Prometheus text format 0.0.4.
@@ -866,6 +960,7 @@ func (r *Registry) WritePrometheus(w io.Writer) error {
 	writeAuthMetrics(&buf, snap.authOutcomes)
 	writeIntegrityMetrics(&buf, snap.corruptedObjects, snap.corruptedBlobs, snap.scrubberLastRun)
 	writeLifecycleMetrics(&buf, snap.lifecycleRuns, snap.lifecycleBuckets)
+	writeAuditMetrics(&buf, snap.auditEvents, snap.auditDropped, snap.auditSinkErrors)
 
 	_, err := w.Write(buf.Bytes())
 	return err
@@ -1049,6 +1144,27 @@ func writeLifecycleMetrics(buf *bytes.Buffer, runs []lifecycleRunSample, buckets
 	}
 }
 
+func writeAuditMetrics(buf *bytes.Buffer, events []auditEventSample, dropped uint64, sinkErrors []auditSinkErrorSample) {
+	writeMetricHeader(buf, "snowy_audit_events_total", "Total number of audit events recorded by SnowyS3.", "counter")
+	for _, ev := range events {
+		fmt.Fprintf(
+			buf,
+			"snowy_audit_events_total{category=\"%s\",outcome=\"%s\"} %d\n",
+			escapeLabelValue(ev.key.category),
+			escapeLabelValue(ev.key.outcome),
+			ev.value,
+		)
+	}
+
+	writeMetricHeader(buf, "snowy_audit_dropped_total", "Total number of audit events dropped because all configured sinks failed.", "counter")
+	fmt.Fprintf(buf, "snowy_audit_dropped_total %d\n", dropped)
+
+	writeMetricHeader(buf, "snowy_audit_sink_errors_total", "Total number of audit sink write or reopen errors by bounded sink name.", "counter")
+	for _, se := range sinkErrors {
+		fmt.Fprintf(buf, "snowy_audit_sink_errors_total{sink=\"%s\"} %d\n", escapeLabelValue(se.sink), se.value)
+	}
+}
+
 func writeMetricHeader(buf *bytes.Buffer, name, help, metricType string) {
 	fmt.Fprintf(buf, "# HELP %s %s\n", name, escapeHelp(help))
 	fmt.Fprintf(buf, "# TYPE %s %s\n", name, metricType)
@@ -1128,6 +1244,45 @@ func normalizeStorageType(t storage.StorageType) string {
 		return string(storage.StorageMemory)
 	default:
 		return "unknown"
+	}
+}
+
+func normalizeAuditCategory(cat string) string {
+	switch strings.ToLower(strings.TrimSpace(cat)) {
+	case AuditCategoryControl:
+		return AuditCategoryControl
+	case AuditCategoryDataMutation:
+		return AuditCategoryDataMutation
+	case AuditCategoryDataRead:
+		return AuditCategoryDataRead
+	case AuditCategorySystemMutation:
+		return AuditCategorySystemMutation
+	default:
+		return AuditCategoryOther
+	}
+}
+
+func normalizeAuditOutcome(outcome string) string {
+	switch strings.ToLower(strings.TrimSpace(outcome)) {
+	case AuditOutcomeSuccess:
+		return AuditOutcomeSuccess
+	case AuditOutcomeDenied:
+		return AuditOutcomeDenied
+	case AuditOutcomeError:
+		return AuditOutcomeError
+	default:
+		return AuditOutcomeOther
+	}
+}
+
+func normalizeAuditSink(sink string) string {
+	switch strings.ToLower(strings.TrimSpace(sink)) {
+	case AuditSinkStdout:
+		return AuditSinkStdout
+	case AuditSinkFile:
+		return AuditSinkFile
+	default:
+		return AuditSinkOther
 	}
 }
 

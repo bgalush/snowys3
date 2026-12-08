@@ -1,0 +1,275 @@
+package middleware
+
+import (
+	"context"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"go.laravel.com/web"
+
+	"github.com/bgalush/snowys3/internal/audit"
+	"github.com/bgalush/snowys3/services"
+)
+
+type auditStateKey struct{}
+
+type controlPlaneAuditState struct {
+	mu               sync.Mutex
+	actor            audit.Actor
+	bucket           string
+	forceDelete      bool
+	bypassGovernance bool
+}
+
+// SetAuditActor records the authenticated Control-Plane principal on the request's audit state.
+func SetAuditActor(ctx context.Context, userID int64, authType audit.AuthType) {
+	st := auditStateFromContext(ctx)
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	if userID > 0 {
+		st.actor.UserID = strconv.FormatInt(userID, 10)
+	}
+	if authType != "" {
+		st.actor.AuthType = authType
+	}
+	st.mu.Unlock()
+}
+
+// SetAuditBucket records the target bucket name on the request's audit state.
+func SetAuditBucket(ctx context.Context, bucket string) {
+	st := auditStateFromContext(ctx)
+	if st == nil || bucket == "" {
+		return
+	}
+	st.mu.Lock()
+	st.bucket = bucket
+	st.mu.Unlock()
+}
+
+func auditStateFromContext(ctx context.Context) *controlPlaneAuditState {
+	if ctx == nil {
+		return nil
+	}
+	st, _ := ctx.Value(auditStateKey{}).(*controlPlaneAuditState)
+	return st
+}
+
+// Audit instruments Control-Plane /snowy/api/v1/* routes with structured control audit events,
+// supporting best-effort fail-open and strict 2-stage fail-closed (pre-execution 503) semantics.
+type Audit struct{}
+
+func (Audit) Handle(r *web.Request, next web.Next) *web.Response {
+	if isAuditExemptControlPath(r.Method, r.URL.Path) {
+		return next(r)
+	}
+
+	svc := services.From(r)
+	if svc == nil || svc.Audit == nil || !svc.Audit.ShouldAudit(audit.CategoryControl) {
+		return next(r)
+	}
+
+	start := time.Now()
+	st := &controlPlaneAuditState{
+		actor:            initialControlActor(r),
+		bucket:           r.PathValue("bucket"),
+		forceDelete:      r.URL.Query().Get("force") == "true",
+		bypassGovernance: r.URL.Query().Get("bypass_governance") == "true",
+	}
+	reqWithState := r.WithContext(context.WithValue(r, auditStateKey{}, st))
+
+	action := classifyControlPlaneAction(r.Method, r.URL.Path)
+	traceID, spanID := audit.ExtractTraceContext(r, r.Header.Get("traceparent"))
+	reqID := r.ID()
+	sourceIP := r.IP()
+	userAgent := r.Header.Get("User-Agent")
+
+	intentEvent := audit.Event{
+		RequestID:        reqID,
+		TraceID:          traceID,
+		SpanID:           spanID,
+		Category:         audit.CategoryControl,
+		Action:           action,
+		Actor:            st.snapshotActor(),
+		SourceIP:         sourceIP,
+		UserAgent:        userAgent,
+		Bucket:           st.snapshotBucket(),
+		ForceDelete:      st.forceDelete,
+		BypassGovernance: st.bypassGovernance,
+	}
+
+	if err := svc.Audit.EmitIntent(reqWithState, intentEvent); err != nil {
+		return web.JSON(map[string]string{
+			"message": "Audit logging is temporarily unavailable.",
+		}).WithStatus(http.StatusServiceUnavailable)
+	}
+
+	res := next(reqWithState)
+
+	statusCode := http.StatusOK
+	if res != nil && res.Status != 0 {
+		statusCode = res.Status
+	}
+
+	outcomeEvent := audit.Event{
+		RequestID:        reqID,
+		TraceID:          traceID,
+		SpanID:           spanID,
+		Category:         audit.CategoryControl,
+		Action:           action,
+		Actor:            st.snapshotActor(),
+		SourceIP:         sourceIP,
+		UserAgent:        userAgent,
+		Bucket:           st.snapshotBucket(),
+		StatusCode:       statusCode,
+		ErrorCode:        controlPlaneErrorCode(statusCode),
+		DurationMS:       time.Since(start).Milliseconds(),
+		ForceDelete:      st.forceDelete,
+		BypassGovernance: st.bypassGovernance,
+	}
+	_ = svc.Audit.EmitOutcome(reqWithState, outcomeEvent)
+
+	return res
+}
+
+func (s *controlPlaneAuditState) snapshotActor() audit.Actor {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.actor
+}
+
+func (s *controlPlaneAuditState) snapshotBucket() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bucket
+}
+
+func initialControlActor(r *web.Request) audit.Actor {
+	if r.BearerToken() != "" {
+		return audit.Actor{AuthType: audit.AuthTypeBearer}
+	}
+	return audit.Actor{AuthType: audit.AuthTypeAnonymous}
+}
+
+func isAuditExemptControlPath(method, path string) bool {
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	switch path {
+	case "/snowy/api/v1/status", "/snowy/api/v1/openapi.json":
+		return true
+	default:
+		return false
+	}
+}
+
+func controlPlaneErrorCode(statusCode int) string {
+	switch {
+	case statusCode < 400:
+		return ""
+	case statusCode == http.StatusUnauthorized:
+		return "Unauthorized"
+	case statusCode == http.StatusForbidden:
+		return "Forbidden"
+	case statusCode == http.StatusNotFound:
+		return "NotFound"
+	case statusCode == http.StatusConflict:
+		return "Conflict"
+	case statusCode == http.StatusUnprocessableEntity:
+		return "ValidationError"
+	case statusCode == http.StatusTooManyRequests:
+		return "TooManyRequests"
+	case statusCode == http.StatusServiceUnavailable:
+		return "ServiceUnavailable"
+	case statusCode >= 500:
+		return "InternalError"
+	default:
+		return "BadRequest"
+	}
+}
+
+func classifyControlPlaneAction(method, rawPath string) string {
+	rel := strings.TrimPrefix(rawPath, "/snowy/api/v1")
+	rel = strings.TrimRight(rel, "/")
+	parts := strings.Split(strings.TrimPrefix(rel, "/"), "/")
+
+	switch parts[0] {
+	case "bootstrap":
+		return "ControlPlane.Bootstrap"
+	case "login":
+		return "ControlPlane.Login"
+	case "logout":
+		return "ControlPlane.Logout"
+	case "whoami":
+		return "ControlPlane.Whoami"
+	case "encryption":
+		if len(parts) >= 2 && parts[1] == "rotate" {
+			return "ControlPlane.RotateEncryptionKeys"
+		}
+	case "auth":
+		if len(parts) >= 2 && parts[1] == "tokens" {
+			return classifyCRUDAction(method, len(parts) == 2, "Tokens", "Token")
+		}
+	case "users":
+		return classifyCRUDAction(method, len(parts) == 1, "Users", "User")
+	case "keys":
+		return classifyCRUDAction(method, len(parts) == 1, "Keys", "Key")
+	case "backups":
+		if len(parts) == 2 && method == http.MethodGet {
+			return "ControlPlane.DownloadBackup"
+		}
+		return classifyCRUDAction(method, len(parts) == 1, "Backups", "Backup")
+	case "buckets":
+		return classifyBucketControlAction(method, parts)
+	}
+	return "ControlPlane." + method + "." + parts[0]
+}
+
+func classifyBucketControlAction(method string, parts []string) string {
+	if len(parts) <= 2 {
+		return classifyCRUDAction(method, len(parts) == 1, "Buckets", "Bucket")
+	}
+	switch parts[2] {
+	case "grants":
+		switch method {
+		case http.MethodGet:
+			return "ControlPlane.ListBucketGrants"
+		case http.MethodPut:
+			return "ControlPlane.UpsertBucketGrant"
+		case http.MethodDelete:
+			return "ControlPlane.DeleteBucketGrant"
+		}
+	case "scan":
+		if method == http.MethodPost {
+			return "ControlPlane.StartBucketScan"
+		}
+		return "ControlPlane.GetBucketScan"
+	case "lifecycle":
+		if len(parts) >= 4 && parts[3] == "run" {
+			return "ControlPlane.RunBucketLifecycle"
+		}
+	}
+	return "ControlPlane." + method + ".buckets"
+}
+
+func classifyCRUDAction(method string, isCollection bool, plural, singular string) string {
+	switch method {
+	case http.MethodGet:
+		if isCollection {
+			return "ControlPlane.List" + plural
+		}
+		return "ControlPlane.Get" + singular
+	case http.MethodPost:
+		return "ControlPlane.Create" + singular
+	case http.MethodPatch, http.MethodPut:
+		return "ControlPlane.Update" + singular
+	case http.MethodDelete:
+		return "ControlPlane.Delete" + singular
+	default:
+		return "ControlPlane." + method + singular
+	}
+}

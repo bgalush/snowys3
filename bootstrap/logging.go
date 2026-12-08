@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"go.laravel.com/web"
+
+	"github.com/bgalush/snowys3/internal/audit"
 )
 
 // Diagnostic log format values.
@@ -83,7 +85,10 @@ func ResolveLogger(cfg LogConfig) (*slog.Logger, string, string, error) {
 		w = os.Stderr
 	}
 
-	opts := &slog.HandlerOptions{Level: level}
+	opts := &slog.HandlerOptions{
+		Level:       level,
+		ReplaceAttr: audit.SanitizeLogAttr,
+	}
 	var base slog.Handler
 	if format == LogFormatJSON {
 		base = slog.NewJSONHandler(w, opts)

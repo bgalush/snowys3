@@ -10,7 +10,9 @@ import (
 	"go.laravel.com/web"
 
 	"github.com/bgalush/snowys3/actions"
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/naming"
+	"github.com/bgalush/snowys3/middleware"
 	"github.com/bgalush/snowys3/models"
 )
 
@@ -55,6 +57,7 @@ func Store(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
+	middleware.SetAuditActor(r, res.User.ID, audit.AuthTypeBearer)
 
 	return web.JSON(res)
 }

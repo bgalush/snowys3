@@ -8,6 +8,7 @@ import (
 
 	"go.laravel.com/date"
 
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/storage/cas"
 	"github.com/bgalush/snowys3/internal/storage/filetree"
@@ -26,6 +27,7 @@ type ScrubberConfig struct {
 	CAS               *cas.Backend
 	Filetree          *filetree.FiletreeBackend
 	Metrics           *metrics.Registry
+	Audit             *audit.Dispatcher
 	BudgetBytesPerSec float64 // <= 0 means unlimited throughput
 	MaxItemsPerRun    int     // <= 0 means no item cap per run
 	MaxBytesPerRun    int64   // <= 0 means no byte cap per run
@@ -75,6 +77,7 @@ type Scrubber struct {
 	cas               *cas.Backend
 	filetree          *filetree.FiletreeBackend
 	metrics           *metrics.Registry
+	audit             *audit.Dispatcher
 	budgetBytesPerSec float64
 	maxItemsPerRun    int
 	maxBytesPerRun    int64
@@ -100,6 +103,7 @@ func NewScrubber(cfg ScrubberConfig) *Scrubber {
 		cas:               cfg.CAS,
 		filetree:          cfg.Filetree,
 		metrics:           cfg.Metrics,
+		audit:             cfg.Audit,
 		budgetBytesPerSec: budget,
 		maxItemsPerRun:    cfg.MaxItemsPerRun,
 		maxBytesPerRun:    cfg.MaxBytesPerRun,
@@ -256,6 +260,7 @@ func (s *Scrubber) processCASBlob(
 				"blob_id", res.BlobID,
 				"sha256", res.SHA256,
 			)
+			s.emitScrubAudit(ctx, report.RunID, "Scrubber.RecoverBlob", "", "", res.SHA256, "")
 		}
 	case cas.ScrubOutcomeCorrupted:
 		report.BlobsChecked++
@@ -266,6 +271,7 @@ func (s *Scrubber) processCASBlob(
 			"sha256", res.SHA256,
 			"reason", res.Reason,
 		)
+		s.emitScrubAudit(ctx, report.RunID, "Scrubber.MarkBlobCorrupted", "", "", res.SHA256, "CorruptedBlob")
 	case cas.ScrubOutcomeMissing:
 		report.BlobsChecked++
 		report.BlobsMissing++
@@ -275,6 +281,7 @@ func (s *Scrubber) processCASBlob(
 			"sha256", res.SHA256,
 			"reason", res.Reason,
 		)
+		s.emitScrubAudit(ctx, report.RunID, "Scrubber.MarkBlobMissing", "", "", res.SHA256, "MissingBlob")
 	case cas.ScrubOutcomeSkipped:
 		report.BlobsSkipped++
 	}
@@ -318,6 +325,7 @@ func (s *Scrubber) processFiletreeObject(
 				"bucket", res.Bucket,
 				"key", cand.Key,
 			)
+			s.emitScrubAudit(ctx, report.RunID, "Scrubber.RecoverObject", res.Bucket, cand.Key, "", "")
 		}
 	case filetree.ScrubOutcomeCorrupted:
 		report.ObjectsChecked++
@@ -329,6 +337,7 @@ func (s *Scrubber) processFiletreeObject(
 			"key", cand.Key,
 			"reason", res.Reason,
 		)
+		s.emitScrubAudit(ctx, report.RunID, "Scrubber.MarkObjectCorrupted", res.Bucket, cand.Key, "", "CorruptedObject")
 	case filetree.ScrubOutcomeSkipped:
 		report.ObjectsSkipped++
 	}
@@ -633,4 +642,20 @@ func scrubberNowUTC(ctx context.Context) (t time.Time) {
 		}
 	}()
 	return date.Now(ctx).UTC()
+}
+
+func (s *Scrubber) emitScrubAudit(ctx context.Context, runID, action, bucket, key, blobHash, errCode string) {
+	if s.audit == nil || !s.audit.ShouldAudit(audit.CategorySystemMutation) {
+		return
+	}
+	_ = s.audit.EmitOutcome(ctx, audit.Event{
+		RunID:     runID,
+		Category:  audit.CategorySystemMutation,
+		Action:    action,
+		Actor:     audit.Actor{AuthType: audit.AuthTypeSystem},
+		Bucket:    bucket,
+		Key:       key,
+		BlobHash:  blobHash,
+		ErrorCode: errCode,
+	})
 }

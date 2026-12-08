@@ -683,3 +683,34 @@ func TestLifecycleMetricsRecordingAndBucketPruning(t *testing.T) {
 		t.Fatalf("keep-bkt lifecycle metrics missing after pruning drop-bkt:\n%s", pruned)
 	}
 }
+
+func TestAuditMetricsBoundedLabels(t *testing.T) {
+	reg := metrics.NewRegistry()
+	reg.RecordAuditEvent(metrics.AuditCategoryControl, metrics.AuditOutcomeSuccess)
+	reg.RecordAuditEvent(metrics.AuditCategoryDataMutation, metrics.AuditOutcomeDenied)
+	reg.RecordAuditEvent("untrusted-category", "untrusted-outcome")
+	reg.RecordAuditDropped()
+	reg.RecordAuditDropped()
+	reg.RecordAuditSinkError(metrics.AuditSinkFile)
+	reg.RecordAuditSinkError("/var/log/secret/audit.jsonl")
+
+	out := renderPrometheus(t, reg)
+	validatePrometheusText(t, out)
+	for _, want := range []string{
+		`snowy_audit_events_total{category="control",outcome="success"} 1`,
+		`snowy_audit_events_total{category="data_mutation",outcome="denied"} 1`,
+		`snowy_audit_events_total{category="other",outcome="other"} 1`,
+		`snowy_audit_dropped_total 2`,
+		`snowy_audit_sink_errors_total{sink="file"} 1`,
+		`snowy_audit_sink_errors_total{sink="other"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing expected audit metric %q in:\n%s", want, out)
+		}
+	}
+	for _, forbidden := range []string{"untrusted-category", "untrusted-outcome", "/var/log/secret/audit.jsonl"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("unbounded value %q leaked into Prometheus metrics:\n%s", forbidden, out)
+		}
+	}
+}

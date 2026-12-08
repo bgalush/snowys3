@@ -9,6 +9,7 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/backups"
 	"github.com/bgalush/snowys3/internal/build"
 	"github.com/bgalush/snowys3/internal/maintenance"
@@ -61,6 +62,7 @@ type Options struct {
 	Watcher                   *watch.Watcher
 	MetricsPublic             bool
 	Metrics                   *metrics.Registry
+	Audit                     *audit.Dispatcher
 	LogLevel                  string
 	LogFormat                 string
 	Logger                    *slog.Logger
@@ -97,6 +99,7 @@ type Services struct {
 	Watcher                   *watch.Watcher
 	MetricsPublic             bool
 	Metrics                   *metrics.Registry
+	Audit                     *audit.Dispatcher
 	LogLevel                  string
 	LogFormat                 string
 	Logger                    *slog.Logger
@@ -130,6 +133,10 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 		logger := opts.Logger
 		if logger == nil {
 			logger = slog.Default()
+		}
+		auditDisp := opts.Audit
+		if auditDisp == nil {
+			auditDisp = audit.NewNoopDispatcher()
 		}
 		sweeper := initSweeper(opts, casB, ftB)
 		scrubber := initScrubber(opts, casB, ftB, reg)
@@ -167,6 +174,7 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			Watcher:                   watcher,
 			MetricsPublic:             opts.MetricsPublic,
 			Metrics:                   reg,
+			Audit:                     auditDisp,
 			LogLevel:                  opts.LogLevel,
 			LogFormat:                 opts.LogFormat,
 			Logger:                    logger,
@@ -305,6 +313,7 @@ func initSweeper(opts Options, casB *cas.Backend, ftB *filetree.FiletreeBackend)
 	return maintenance.NewSweeper(maintenance.SweeperConfig{
 		CAS:      casB,
 		Filetree: ftB,
+		Audit:    opts.Audit,
 		Logger:   opts.Logger,
 	})
 }
@@ -320,6 +329,7 @@ func initScrubber(opts Options, casB *cas.Backend, ftB *filetree.FiletreeBackend
 		CAS:               casB,
 		Filetree:          ftB,
 		Metrics:           reg,
+		Audit:             opts.Audit,
 		BudgetBytesPerSec: opts.ScrubberBudgetBytesPerSec,
 		Logger:            opts.Logger,
 	})
@@ -358,6 +368,7 @@ func initWatcher(opts Options, dirs layout.Dirs, gate *sqlitex.WriterGate, store
 		Dirs:       dirs,
 		Store:      store,
 		Reconciler: watch.NewFiletreeReconciler(dirs, gate),
+		Audit:      opts.Audit,
 		Logger:     opts.Logger,
 	})
 	if err != nil {

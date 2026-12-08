@@ -27,6 +27,8 @@ func (ScrubStorageIntegrity) Handle(ctx context.Context) error {
 			CAS:      svc.CAS,
 			Filetree: svc.Filetree,
 			Metrics:  svc.Metrics,
+			Audit:    svc.Audit,
+			Logger:   svc.Logger,
 		})
 	}
 	if scrubber == nil {

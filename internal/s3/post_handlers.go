@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/sigv4"
@@ -53,6 +54,8 @@ func (rc *requestContext) handlePostObject() error {
 		return err
 	}
 	defer func() { _ = upload.File.Close() }()
+	rc.audit.actor = actorFromCredential(upload.Credential, audit.AuthTypeSigV4)
+	rc.audit.key = upload.Key
 
 	if err := s3auth.Authorize(rc.ctx(), upload.Credential, &bkt, s3auth.AuthzRequest{
 		Action: models.PermWrite,
@@ -108,6 +111,8 @@ func (rc *requestContext) handlePostObject() error {
 	if err != nil {
 		return err
 	}
+	rc.audit.bytesIn = obj.Size
+	rc.recordAuditObject(obj)
 
 	return rc.writePostUploadResponse(bkt, upload, obj)
 }

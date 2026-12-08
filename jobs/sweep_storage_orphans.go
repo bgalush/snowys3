@@ -26,6 +26,8 @@ func (SweepStorageOrphans) Handle(ctx context.Context) error {
 		sweeper = maintenance.NewSweeper(maintenance.SweeperConfig{
 			CAS:      svc.CAS,
 			Filetree: svc.Filetree,
+			Audit:    svc.Audit,
+			Logger:   svc.Logger,
 		})
 	}
 	if sweeper == nil {

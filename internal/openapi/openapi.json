@@ -2084,6 +2084,32 @@
           "last_verified_at": { "type": ["string", "null"], "format": "date-time" }
         }
       },
+      "AuditSummary": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "level",
+          "mode",
+          "redact_pii",
+          "sinks",
+          "healthy",
+          "dropped_total",
+          "sink_errors_total"
+        ],
+        "properties": {
+          "enabled": { "type": "boolean" },
+          "level": { "type": "string", "enum": ["off", "control", "mutations", "all"] },
+          "mode": { "type": "string", "enum": ["best-effort", "strict"] },
+          "redact_pii": { "type": "string", "enum": ["none", "hmac", "omit"] },
+          "sinks": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["stdout", "file"] }
+          },
+          "healthy": { "type": "boolean" },
+          "dropped_total": { "type": "integer", "format": "int64", "minimum": 0 },
+          "sink_errors_total": { "type": "integer", "format": "int64", "minimum": 0 }
+        }
+      },
       "StatusResponse": {
         "type": "object",
         "required": [
@@ -2093,7 +2119,8 @@
           "buckets_count",
           "corrupted_objects",
           "corrupted_blobs",
-          "scrubber"
+          "scrubber",
+          "audit"
         ],
         "properties": {
           "status": { "type": "string", "enum": ["ok", "degraded"] },
@@ -2102,7 +2129,8 @@
           "buckets_count": { "type": "integer", "format": "int64" },
           "corrupted_objects": { "type": "integer", "format": "int64" },
           "corrupted_blobs": { "type": "integer", "format": "int64" },
-          "scrubber": { "$ref": "#/components/schemas/ScrubberSummary" }
+          "scrubber": { "$ref": "#/components/schemas/ScrubberSummary" },
+          "audit": { "$ref": "#/components/schemas/AuditSummary" }
         }
       },
       "CredentialGrant": {

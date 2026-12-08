@@ -22,6 +22,7 @@ import (
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/bootstrap"
 	metricshandler "github.com/bgalush/snowys3/handlers/metrics"
+	"github.com/bgalush/snowys3/internal/audit"
 	imetrics "github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/s3"
 	"github.com/bgalush/snowys3/internal/storage"
@@ -77,6 +78,18 @@ type Config struct {
 	LogFormat                 string
 	LogWriter                 io.Writer
 	Logger                    *slog.Logger
+	AuditLevel                string
+	AuditMode                 string
+	AuditLogPath              string
+	AuditStdout               bool
+	AuditLogMaxSize           *int64
+	AuditLogMaxBackups        *int
+	AuditLogMaxAge            *time.Duration
+	AuditLogCompress          *bool
+	AuditRedactPII            string
+	AuditStdoutWriter         io.Writer
+	AuditSinks                []audit.Sink
+	AuditDispatcher           *audit.Dispatcher
 	S3Handler                 http.Handler
 }
 
@@ -86,6 +99,7 @@ type Server struct {
 	Dirs          layout.Dirs
 	ProxyResolver *ProxyResolver
 	Metrics       *imetrics.Registry
+	Audit         *audit.Dispatcher
 	Logger        *slog.Logger
 
 	cfg            Config
@@ -184,6 +198,18 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		LogFormat:                 cfg.LogFormat,
 		LogWriter:                 cfg.LogWriter,
 		Logger:                    cfg.Logger,
+		AuditLevel:                cfg.AuditLevel,
+		AuditMode:                 cfg.AuditMode,
+		AuditLogPath:              cfg.AuditLogPath,
+		AuditStdout:               cfg.AuditStdout,
+		AuditLogMaxSize:           cfg.AuditLogMaxSize,
+		AuditLogMaxBackups:        cfg.AuditLogMaxBackups,
+		AuditLogMaxAge:            cfg.AuditLogMaxAge,
+		AuditLogCompress:          cfg.AuditLogCompress,
+		AuditRedactPII:            cfg.AuditRedactPII,
+		AuditStdoutWriter:         cfg.AuditStdoutWriter,
+		AuditSinks:                cfg.AuditSinks,
+		AuditDispatcher:           cfg.AuditDispatcher,
 	})
 	if err != nil {
 		_ = lock.Release()
@@ -192,11 +218,13 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 
 	resolvedLogger := cfg.Logger
 	var metricsReg *imetrics.Registry
+	var auditDisp *audit.Dispatcher
 	if svc := services.From(app.Context(ctx)); svc != nil {
 		if svc.Logger != nil {
 			resolvedLogger = svc.Logger
 		}
 		metricsReg = svc.Metrics
+		auditDisp = svc.Audit
 	}
 	if resolvedLogger == nil {
 		resolvedLogger = slog.Default()
@@ -204,10 +232,20 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if metricsReg == nil {
 		metricsReg = imetrics.NewRegistry()
 	}
+	if auditDisp == nil {
+		auditDisp = audit.NewNoopDispatcher()
+	}
+
+	cleanupOnErr := func() {
+		_ = app.Close()
+		if cfg.AuditDispatcher == nil {
+			_ = auditDisp.Close()
+		}
+		_ = lock.Release()
+	}
 
 	if err := bootstrap.Migrate(ctx, app); err != nil {
-		_ = app.Close()
-		_ = lock.Release()
+		cleanupOnErr()
 		return nil, fmt.Errorf("run migrations: %w", err)
 	}
 
@@ -217,20 +255,17 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		BootstrapAdminPassword: cfg.BootstrapAdminPassword,
 		Stderr:                 cfg.BootstrapStderr,
 	}); err != nil {
-		_ = app.Close()
-		_ = lock.Release()
+		cleanupOnErr()
 		return nil, fmt.Errorf("startup bootstrap: %w", err)
 	}
 
 	if err := runStartupOrphanSweep(ctx, app, resolvedLogger); err != nil {
-		_ = app.Close()
-		_ = lock.Release()
+		cleanupOnErr()
 		return nil, err
 	}
 
 	if err := validateStartupWatchTargets(ctx, app, watchSpec); err != nil {
-		_ = app.Close()
-		_ = lock.Release()
+		cleanupOnErr()
 		return nil, err
 	}
 
@@ -239,6 +274,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		Dirs:           dirs,
 		ProxyResolver:  proxyResolver,
 		Metrics:        metricsReg,
+		Audit:          auditDisp,
 		Logger:         resolvedLogger,
 		cfg:            cfg,
 		s3Domain:       s3Domain,
@@ -252,7 +288,9 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		srv.s3Handler = s3.NewHandler(s3.Config{
 			S3Domain: s3Domain,
 			BaseURL:  proxyResolver.EffectiveBaseURL,
+			ClientIP: proxyResolver.ClientIP,
 			DevMode:  cfg.Dev,
+			Audit:    auditDisp,
 			Logger:   resolvedLogger,
 		})
 	}
@@ -284,17 +322,34 @@ func (s *Server) TLSEnabled() bool {
 	return s.tlsConfig != nil
 }
 
-// Close closes the embedded Laravel application and releases <DBDir>/snowy.lock.
+// ReopenAudit reopens all configured audit sinks (for SIGHUP / external logrotate).
+func (s *Server) ReopenAudit() error {
+	if s == nil || s.Audit == nil {
+		return nil
+	}
+	err := s.Audit.Reopen()
+	if err != nil {
+		s.logger().Error("reopen audit sinks failed", "error", err)
+		return err
+	}
+	s.logger().Info("reopened audit sinks")
+	return nil
+}
+
+// Close closes the embedded Laravel application, flushes/closes audit sinks, and releases <DBDir>/snowy.lock.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
-		var appErr, lockErr error
+		var appErr, auditErr, lockErr error
 		if s.App != nil {
 			appErr = s.App.Close()
+		}
+		if s.Audit != nil && s.cfg.AuditDispatcher == nil {
+			auditErr = s.Audit.Close()
 		}
 		if s.lock != nil {
 			lockErr = s.lock.Release()
 		}
-		s.closeErr = errors.Join(appErr, lockErr)
+		s.closeErr = errors.Join(appErr, auditErr, lockErr)
 	})
 	return s.closeErr
 }
@@ -613,6 +668,8 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 		},
 	}
 
+	s.logStartupSummary(ctx, ln)
+
 	serveErr := make(chan error, 1)
 	go func() {
 		var err error
@@ -633,6 +690,7 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 		runErr = err
 		cancelReqs()
 	case <-ctx.Done():
+		s.logger().Info("snowys3 server shutting down")
 		timeout := s.cfg.ShutdownTimeout
 		if timeout <= 0 {
 			timeout = defaultShutdownTimeout
@@ -664,7 +722,34 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	if closeErr := s.Close(); closeErr != nil && runErr == nil {
 		runErr = closeErr
 	}
+	s.logger().Info("snowys3 server stopped")
 	return runErr
+}
+
+func (s *Server) logStartupSummary(ctx context.Context, ln net.Listener) {
+	auditSnap := s.Audit.Status()
+	var logLevel, logFormat string
+	var defaultBucketType string
+	if s.App != nil {
+		if svc := services.From(s.App.Context(ctx)); svc != nil {
+			logLevel = svc.LogLevel
+			logFormat = svc.LogFormat
+			defaultBucketType = string(svc.DefaultBucketType)
+		}
+	}
+	s.logger().InfoContext(ctx, "snowys3 server started",
+		"listen_addr", ln.Addr().String(),
+		"dev", s.cfg.Dev,
+		"tls_enabled", s.tlsConfig != nil,
+		"default_bucket_type", defaultBucketType,
+		"log_level", logLevel,
+		"log_format", logFormat,
+		"audit_level", string(auditSnap.Level),
+		"audit_mode", string(auditSnap.Mode),
+		"audit_redact_pii", string(auditSnap.RedactPII),
+		"audit_sinks", auditSnap.Sinks,
+		"watch_enabled", strings.TrimSpace(s.cfg.Watch) != "",
+	)
 }
 
 func (s *Server) logger() *slog.Logger {
