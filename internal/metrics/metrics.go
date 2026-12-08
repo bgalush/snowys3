@@ -336,20 +336,21 @@ type histogramSeries struct {
 // Registry is a concurrency-safe, zero-dependency Prometheus 0.0.4 metrics registry
 // enforcing strict bounded label cardinality across all SnowyS3 metrics.
 type Registry struct {
-	mu               sync.RWMutex
-	httpRequests     map[httpReqKey]uint64
-	httpDurations    map[httpDurKey]*histogramSeries
-	s3Operations     map[s3OpKey]uint64
-	authOutcomes     map[authKey]uint64
-	buckets          map[string]bucketStats
-	lifecycleRuns    map[string]uint64
-	lifecycleBuckets map[string]lifecycleBucketStats
-	auditEvents      map[auditEventKey]uint64
-	auditDropped     uint64
-	auditSinkErrors  map[string]uint64
-	corruptedObjects int64
-	corruptedBlobs   int64
-	scrubberLastRun  *time.Time
+	mu                sync.RWMutex
+	httpRequests      map[httpReqKey]uint64
+	httpDurations     map[httpDurKey]*histogramSeries
+	s3Operations      map[s3OpKey]uint64
+	authOutcomes      map[authKey]uint64
+	buckets           map[string]bucketStats
+	lifecycleRuns     map[string]uint64
+	lifecycleBuckets  map[string]lifecycleBucketStats
+	auditEvents       map[auditEventKey]uint64
+	auditDropped      uint64
+	auditSinkErrors   map[string]uint64
+	corruptedObjects  int64
+	corruptedBlobs    int64
+	unverifiableBlobs int64
+	scrubberLastRun   *time.Time
 }
 
 // NewRegistry creates an empty SnowyS3 Prometheus metrics registry.
@@ -444,7 +445,16 @@ func (r *Registry) RecordHTTP(plane Plane, w http.ResponseWriter, req *http.Requ
 
 	start := time.Now()
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	completed := false
+	defer func() {
+		if !completed {
+			// Aborted mid-stream (e.g. panic(http.ErrAbortHandler)) or unexpected panic:
+			// record as 5xx while letting the panic propagate to net/http.
+			r.RecordHTTPRequest(plane, req.Method, http.StatusInternalServerError, time.Since(start))
+		}
+	}()
 	serve(rec, req)
+	completed = true
 	r.RecordHTTPRequest(plane, req.Method, rec.status, time.Since(start))
 }
 
@@ -643,6 +653,29 @@ func (r *Registry) SetIntegrityCounts(corruptedObjects, corruptedBlobs int64) {
 	r.mu.Unlock()
 }
 
+// SetScrubberUnverifiableBlobs records the count of SSE-S3 blobs whose DEKs could not
+// be unwrapped with the currently configured master keys during the latest scrubber pass.
+func (r *Registry) SetScrubberUnverifiableBlobs(count int64) {
+	if r == nil {
+		return
+	}
+
+	r.mu.Lock()
+	r.unverifiableBlobs = max(int64(0), count)
+	r.mu.Unlock()
+}
+
+// ScrubberUnverifiableBlobs returns the latest recorded count of unverifiable SSE-S3 blobs.
+func (r *Registry) ScrubberUnverifiableBlobs() int64 {
+	if r == nil {
+		return 0
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.unverifiableBlobs
+}
+
 // SetScrubberLastRun records the UTC completion timestamp of the latest bit-rot scrubber run.
 func (r *Registry) SetScrubberLastRun(t time.Time) {
 	if r == nil {
@@ -777,19 +810,20 @@ func latestTimestamp(a, b *time.Time) *time.Time {
 }
 
 type registrySnapshot struct {
-	httpRequests     []httpReqSample
-	httpDurations    []httpDurSample
-	s3Operations     []s3OpSample
-	authOutcomes     []authSample
-	buckets          []bucketSample
-	lifecycleRuns    []lifecycleRunSample
-	lifecycleBuckets []lifecycleBucketSample
-	auditEvents      []auditEventSample
-	auditDropped     uint64
-	auditSinkErrors  []auditSinkErrorSample
-	corruptedObjects int64
-	corruptedBlobs   int64
-	scrubberLastRun  *time.Time
+	httpRequests      []httpReqSample
+	httpDurations     []httpDurSample
+	s3Operations      []s3OpSample
+	authOutcomes      []authSample
+	buckets           []bucketSample
+	lifecycleRuns     []lifecycleRunSample
+	lifecycleBuckets  []lifecycleBucketSample
+	auditEvents       []auditEventSample
+	auditDropped      uint64
+	auditSinkErrors   []auditSinkErrorSample
+	corruptedObjects  int64
+	corruptedBlobs    int64
+	unverifiableBlobs int64
+	scrubberLastRun   *time.Time
 }
 
 type auditEventSample struct {
@@ -844,18 +878,19 @@ func (r *Registry) snapshot() registrySnapshot {
 	defer r.mu.RUnlock()
 
 	snap := registrySnapshot{
-		httpRequests:     make([]httpReqSample, 0, len(r.httpRequests)),
-		httpDurations:    make([]httpDurSample, 0, len(r.httpDurations)),
-		s3Operations:     make([]s3OpSample, 0, len(r.s3Operations)),
-		authOutcomes:     make([]authSample, 0, len(r.authOutcomes)),
-		buckets:          make([]bucketSample, 0, len(r.buckets)),
-		lifecycleRuns:    make([]lifecycleRunSample, 0, len(r.lifecycleRuns)),
-		lifecycleBuckets: make([]lifecycleBucketSample, 0, len(r.lifecycleBuckets)),
-		auditEvents:      make([]auditEventSample, 0, len(r.auditEvents)),
-		auditDropped:     r.auditDropped,
-		auditSinkErrors:  make([]auditSinkErrorSample, 0, len(r.auditSinkErrors)),
-		corruptedObjects: r.corruptedObjects,
-		corruptedBlobs:   r.corruptedBlobs,
+		httpRequests:      make([]httpReqSample, 0, len(r.httpRequests)),
+		httpDurations:     make([]httpDurSample, 0, len(r.httpDurations)),
+		s3Operations:      make([]s3OpSample, 0, len(r.s3Operations)),
+		authOutcomes:      make([]authSample, 0, len(r.authOutcomes)),
+		buckets:           make([]bucketSample, 0, len(r.buckets)),
+		lifecycleRuns:     make([]lifecycleRunSample, 0, len(r.lifecycleRuns)),
+		lifecycleBuckets:  make([]lifecycleBucketSample, 0, len(r.lifecycleBuckets)),
+		auditEvents:       make([]auditEventSample, 0, len(r.auditEvents)),
+		auditDropped:      r.auditDropped,
+		auditSinkErrors:   make([]auditSinkErrorSample, 0, len(r.auditSinkErrors)),
+		corruptedObjects:  r.corruptedObjects,
+		corruptedBlobs:    r.corruptedBlobs,
+		unverifiableBlobs: r.unverifiableBlobs,
 	}
 	if r.scrubberLastRun != nil {
 		t := *r.scrubberLastRun
@@ -958,7 +993,7 @@ func (r *Registry) WritePrometheus(w io.Writer) error {
 	writeS3Metrics(&buf, snap.s3Operations)
 	writeBucketMetrics(&buf, snap.buckets)
 	writeAuthMetrics(&buf, snap.authOutcomes)
-	writeIntegrityMetrics(&buf, snap.corruptedObjects, snap.corruptedBlobs, snap.scrubberLastRun)
+	writeIntegrityMetrics(&buf, snap.corruptedObjects, snap.corruptedBlobs, snap.unverifiableBlobs, snap.scrubberLastRun)
 	writeLifecycleMetrics(&buf, snap.lifecycleRuns, snap.lifecycleBuckets)
 	writeAuditMetrics(&buf, snap.auditEvents, snap.auditDropped, snap.auditSinkErrors)
 
@@ -1101,12 +1136,15 @@ func writeAuthMetrics(buf *bytes.Buffer, outcomes []authSample) {
 	}
 }
 
-func writeIntegrityMetrics(buf *bytes.Buffer, corruptedObjects, corruptedBlobs int64, scrubberLastRun *time.Time) {
+func writeIntegrityMetrics(buf *bytes.Buffer, corruptedObjects, corruptedBlobs, unverifiableBlobs int64, scrubberLastRun *time.Time) {
 	writeMetricHeader(buf, "snowy_integrity_corrupted_objects", "Current number of latest objects flagged as corrupted or referencing corrupted blobs.", "gauge")
 	fmt.Fprintf(buf, "snowy_integrity_corrupted_objects %d\n", corruptedObjects)
 
 	writeMetricHeader(buf, "snowy_integrity_corrupted_blobs", "Current number of CAS blobs flagged as corrupted.", "gauge")
 	fmt.Fprintf(buf, "snowy_integrity_corrupted_blobs %d\n", corruptedBlobs)
+
+	writeMetricHeader(buf, "snowy_integrity_unverifiable_blobs", "Number of SSE-S3 CAS blobs whose DEK could not be unwrapped with configured master keys during the latest scrubber pass.", "gauge")
+	fmt.Fprintf(buf, "snowy_integrity_unverifiable_blobs %d\n", unverifiableBlobs)
 
 	writeMetricHeader(buf, "snowy_scrubber_last_run_timestamp_seconds", "Unix timestamp in seconds of the last completed bit-rot scrubber run (0 if never run).", "gauge")
 	var unixSecs int64

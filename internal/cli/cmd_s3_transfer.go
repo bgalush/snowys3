@@ -125,9 +125,9 @@ func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().StringVar(&lockRetainUntil, "lock-retain-until", "", "Object Lock retention expiration timestamp in RFC3339 format (UTC)")
 	cmd.Flags().StringVar(&lockLegalHold, "lock-legal-hold", "", "Object Lock legal hold status on upload or copy: ON or OFF")
 	cmd.Flags().StringVar(&sseAlg, "sse", "", "Server-side encryption algorithm on upload or copy (AES256)")
-	cmd.Flags().StringVar(&sseCKey, "sse-c-key", "", "Base64-encoded 32-byte AES-256 customer key for SSE-C")
+	cmd.Flags().StringVar(&sseCKey, "sse-c-key", "", "Base64-encoded 32-byte AES-256 customer key for SSE-C (prefer --sse-c-key-file to avoid process-list exposure)")
 	cmd.Flags().StringVar(&sseCKeyFile, "sse-c-key-file", "", "Path to file containing 32 raw bytes or base64-encoded 32-byte AES-256 customer key for SSE-C")
-	cmd.Flags().StringVar(&sseCCopySourceKey, "sse-c-copy-source-key", "", "Base64-encoded 32-byte AES-256 customer key for decrypting an SSE-C copy source")
+	cmd.Flags().StringVar(&sseCCopySourceKey, "sse-c-copy-source-key", "", "Base64-encoded 32-byte AES-256 customer key for decrypting an SSE-C copy source (prefer --sse-c-copy-source-key-file)")
 	cmd.Flags().StringVar(&sseCCopySourceKeyFile, "sse-c-copy-source-key-file", "", "Path to file containing 32 raw bytes or base64-encoded 32-byte AES-256 customer key for decrypting an SSE-C copy source")
 	_ = cmd.RegisterFlagCompletionFunc("checksum-algorithm", func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
 		return []string{"CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"}, cobra.ShellCompDirectiveNoFileComp

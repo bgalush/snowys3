@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	laravel "go.laravel.com"
@@ -35,6 +36,7 @@ type Options struct {
 	PreviousSecretKeys        []string
 	S3SecretCodec             *s3auth.SecretCodec
 	SSEKeyRing                *sse.KeyRing
+	RotateMu                  *sync.Mutex
 	Dev                       bool
 	WriterGate                *sqlitex.WriterGate
 	Quota                     *quota.Manager
@@ -75,6 +77,7 @@ type Services struct {
 	HasPersistentSecretKey    bool
 	S3SecretCodec             *s3auth.SecretCodec
 	SSEKeyRing                *sse.KeyRing
+	RotateMu                  *sync.Mutex
 	Dev                       bool
 	WriterGate                *sqlitex.WriterGate
 	Quota                     *quota.Manager
@@ -150,6 +153,7 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			HasPersistentSecretKey:    opts.HasPersistentSecretKey,
 			S3SecretCodec:             codec,
 			SSEKeyRing:                keyRing,
+			RotateMu:                  &sync.Mutex{},
 			Dev:                       opts.Dev,
 			WriterGate:                gate,
 			Quota:                     qm,

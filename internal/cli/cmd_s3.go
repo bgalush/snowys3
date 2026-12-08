@@ -501,7 +501,7 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Inspect a specific object version ID")
-	cmd.Flags().StringVar(&sseCKey, "sse-c-key", "", "Base64-encoded 32-byte AES-256 customer key for SSE-C")
+	cmd.Flags().StringVar(&sseCKey, "sse-c-key", "", "Base64-encoded 32-byte AES-256 customer key for SSE-C (prefer --sse-c-key-file to avoid process-list exposure)")
 	cmd.Flags().StringVar(&sseCKeyFile, "sse-c-key-file", "", "Path to file containing 32 raw bytes or base64-encoded 32-byte AES-256 customer key for SSE-C")
 	return cmd
 }

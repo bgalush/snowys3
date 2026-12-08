@@ -388,6 +388,30 @@ func TestParseSSERequestHeaders(t *testing.T) {
 			wantCode:   "InvalidArgument",
 			wantTarget: s3.ErrInvalidArgument,
 		},
+		{
+			name: "BucketKeyEnabled with AES256 rejected",
+			h: http.Header{
+				s3.HeaderSSEAlgorithm:        {"AES256"},
+				s3.HeaderSSEBucketKeyEnabled: {"true"},
+			},
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "InvalidArgument",
+			wantTarget: s3.ErrInvalidArgument,
+		},
+		{
+			name:       "BucketKeyEnabled without KMS rejected",
+			h:          http.Header{s3.HeaderSSEBucketKeyEnabled: {"false"}},
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "InvalidArgument",
+			wantTarget: s3.ErrInvalidArgument,
+		},
+		{
+			name:       "invalid BucketKeyEnabled boolean rejected",
+			h:          http.Header{s3.HeaderSSEBucketKeyEnabled: {"yes"}},
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "InvalidArgument",
+			wantTarget: s3.ErrInvalidArgument,
+		},
 	}
 
 	for _, tc := range errorCases {

@@ -7,7 +7,7 @@ Defines storage quota reservations, global memory and disk exhaustion guards, wr
 ## Requirements
 
 ### Requirement: Per-Bucket Logical Quotas with In-Flight Reservations
-The system SHALL enforce per-bucket `max_bytes` (logical bytes across current/noncurrent versions and staged multipart parts, unaffected by CAS dedup) and `max_objects` (counting every committed object version and delete marker as `1`, with delete markers at `0` bytes) across all three bucket kinds via upfront in-flight reservations. Non-force `DeleteBucket` MUST reject buckets with any version, delete marker, or active multipart upload (`409 BucketNotEmpty`).
+The system SHALL enforce per-bucket `max_bytes` (plaintext logical bytes across all versions and staged parts, unaffected by CAS dedup or AES-GCM overhead) and `max_objects` (each version and delete marker = `1`, delete markers = `0` bytes) across all bucket kinds via upfront in-flight reservations. Non-force `DeleteBucket` MUST reject non-empty buckets (`409 BucketNotEmpty`).
 
 #### Scenario: Concurrent uploads cannot race past bucket max_bytes
 - **WHEN** a bucket has `max_bytes = 100 MiB` (`current = 0`) and two concurrent `60 MiB` `PutObject` streams arrive simultaneously
@@ -26,7 +26,11 @@ The system SHALL enforce per-bucket `max_bytes` (logical bytes across current/no
 - **THEN** both the current and noncurrent versions count toward `logical_bytes` and `object_count`, the delete marker adds `0` to `logical_bytes` and `1` to `object_count`, and non-force `DeleteBucket` returns `409 BucketNotEmpty` until every version and delete marker is permanently removed
 
 ### Requirement: Global Memory Cap and Disk Free-Space Floor
-The system SHALL enforce `memory_max_bytes` across unique RAM blobs (plus active `memory` staging/parts), an optional `disk_max_bytes` cap across persistent storage (`cas/` + `buckets/`), and a mandatory `disk_min_free_bytes` floor checked across BOTH `DBDir` and the target backend volume (plus `BackupDir` before snapshots) so writes fail cleanly before `ENOSPC` starves SQLite WAL operations.
+The system SHALL enforce `memory_max_bytes` across unique RAM blobs (plus active `memory` staging/parts) and optional `disk_max_bytes` across `cas/`+`buckets/` using physical ciphertext bytes for encrypted writes, plus a mandatory `disk_min_free_bytes` floor across `DBDir`, the target storage volume, and `BackupDir` so writes fail cleanly before `ENOSPC`.
+
+#### Scenario: Encrypted uploads charge plaintext to bucket max_bytes and ciphertext to global caps
+- **WHEN** a client uploads an `SSE-S3` or `SSE-C` object whose plaintext fits the bucket's `max_bytes` but whose chunked AES-GCM ciphertext (`plaintext + 16 B/chunk`) exceeds `disk_max_bytes` or `memory_max_bytes`
+- **THEN** per-bucket `logical_bytes` tracks plaintext bytes while global `disk_max_bytes` / `memory_max_bytes` enforce physical ciphertext bytes and reject the over-cap upload cleanly with `403 QuotaExceeded` without leaking reservations
 
 #### Scenario: Disk free-space floor protects SQLite from ENOSPC
 - **WHEN** free space on the database or storage filesystem drops at or below `disk_min_free_bytes`
@@ -47,7 +51,7 @@ Every `PutObject` and `UploadPart` SHALL compute `SHA-256` (and `MD5` when neede
 - **THEN** the system deletes the staged temp file, commits no SQLite row, and returns HTTP `400 BadRequest` (`BadDigest`)
 
 ### Requirement: Throttled Background Bit-Rot Scrubber
-A scheduled background job SHALL verify objects by oldest `last_verified_at` within an I/O budget: plaintext SHA-256 on `'raw'` `cas` blobs, ciphertext SHA-256 + DEK unwrap + every AES-256-GCM chunk tag on `SSE-S3` blobs, ciphertext SHA-256 on `SSE-C` blobs (`wrapped_dek IS NULL`), skipping delete markers, and checking `filetree` SHA-256 when `size`/`mtime` match. Corrupted objects MUST return `500 InternalError` and surface in `/snowy`, `/snowy/api/v1/status`, and `/snowy/metrics`.
+A scheduled job SHALL verify oldest `last_verified_at` items within an I/O budget: plaintext SHA-256 on `'raw'` `cas`, ciphertext SHA-256 + DEK unwrap + GCM tags on `SSE-S3`, ciphertext SHA-256 on `SSE-C`, skipping delete markers, and checking `filetree` SHA-256. Corrupted items MUST return `500` and surface in status/metrics; missing/mismatched keys MUST surface as unverifiable without setting `corrupted_at`; transient I/O errors MUST NOT mark corruption.
 
 #### Scenario: Scrubber detects silent bit-rot in a CAS blob
 - **WHEN** storage media corrupts bytes in `cas/blobs/ab/<sha256>` (whether referenced by a current or noncurrent object version) and the background scrubber checks that blob
@@ -58,8 +62,12 @@ A scheduled background job SHALL verify objects by oldest `last_verified_at` wit
 - **THEN** the scrubber skips the delete markers without flagging integrity errors
 
 #### Scenario: Scrubber verifies ciphertext SHA-256 and GCM chunk tags on SSE-S3 blobs
-- **WHEN** the background scrubber checks an `SSE-S3` `'aes256gcm-v1'` CAS blob whose ciphertext or wrapped DEK has been corrupted on disk or in metadata
-- **THEN** the scrubber verifies `sha256(ciphertext)` against `blobs.sha256`, unwraps `blobs.wrapped_dek` via the active/previous `KeyRing`, authenticates every 64 KiB AES-256-GCM chunk tag, and marks the blob corrupted if any digest, unwrap, or chunk authentication check fails
+- **WHEN** the background scrubber checks an `SSE-S3` `'aes256gcm-v1'` CAS blob whose ciphertext has been corrupted on disk or whose metadata is structurally invalid
+- **THEN** the scrubber verifies `sha256(ciphertext)` against `blobs.sha256`, unwraps `blobs.wrapped_dek` via the active/previous `KeyRing`, authenticates every 64 KiB AES-256-GCM chunk tag, and marks the blob corrupted if any digest, structural metadata, or chunk authentication check fails (while propagating transient non-EOF I/O errors without setting `corrupted_at`)
+
+#### Scenario: Scrubber treats unconfigured or mismatched master keys as unverifiable without durable corruption
+- **WHEN** the background scrubber checks an `SSE-S3` CAS blob whose on-disk ciphertext matches `blobs.sha256` while no `--secret-key` is configured or none of `--secret-key` / `--previous-secret-keys` can unwrap `blobs.wrapped_dek`
+- **THEN** the scrubber leaves `blobs.corrupted_at` NULL and `last_verified_at` unchanged, records the blob as unverifiable in `snowy_integrity_unverifiable_blobs` and `/snowy/api/v1/status` (`scrubber.unverifiable_blobs`), and allows immediate reads once the operator fixes key configuration
 
 #### Scenario: Scrubber verifies ciphertext SHA-256 on SSE-C blobs without customer key
 - **WHEN** the background scrubber checks an `SSE-C` `'aes256gcm-v1'` CAS blob (`wrapped_dek IS NULL`)

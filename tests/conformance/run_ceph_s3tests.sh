@@ -246,12 +246,20 @@ PY
 verify_junit_xml() {
 	local junit_path="$1"
 	local backend="$2"
+	local min_executed="${SNOWY_MIN_EXECUTED:-}"
+	if [[ -z "$min_executed" ]]; then
+		case "$backend" in
+		cas) min_executed=349 ;;
+		filetree) min_executed=227 ;;
+		*) min_executed=1 ;;
+		esac
+	fi
 
-	"$PYTHON_BIN" - "$junit_path" "$backend" <<'PY'
+	"$PYTHON_BIN" - "$junit_path" "$backend" "$min_executed" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
 
-path, backend = sys.argv[1], sys.argv[2]
+path, backend, min_executed = sys.argv[1], sys.argv[2], int(sys.argv[3])
 try:
     tree = ET.parse(path)
 except Exception as exc:
@@ -280,6 +288,13 @@ if total <= 0 or executed <= 0:
         file=sys.stderr,
     )
     sys.exit(1)
+if executed < min_executed:
+    print(
+        f"ERROR: Ceph s3-tests ({backend}) executed {executed} tests, below ratchet floor {min_executed} "
+        f"(total={total}, skipped={skipped}); check exclusion tokens for unintended over-filtering.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 if failures != 0 or errors != 0:
     print(
         f"ERROR: Ceph s3-tests ({backend}) reported failures={failures}, errors={errors} "
@@ -289,7 +304,7 @@ if failures != 0 or errors != 0:
     sys.exit(1)
 
 print(
-    f"PASS: Ceph s3-tests ({backend}) executed={executed} total={total} "
+    f"PASS: Ceph s3-tests ({backend}) executed={executed} (floor={min_executed}) total={total} "
     f"skipped={skipped} failures={failures} errors={errors}."
 )
 PY

@@ -414,6 +414,9 @@ type HeadObjectInput struct {
 	SSECustomerAlgorithm string
 	SSECustomerKey       []byte // ephemeral; caller MUST clear via defer clear(...)
 	SSECustomerKeyMD5    string
+	// SkipSSEValidation bypasses SSE-C/SSE-S3 read key checks for metadata-only
+	// S3 operations that do not require customer encryption keys on AWS S3 (e.g. GetObjectAcl/PutObjectAcl).
+	SkipSSEValidation bool
 }
 
 const (
@@ -716,6 +719,9 @@ type CompleteMultipartUploadInput struct {
 	ExpectedChecksum          string
 	ExpectedChecksumType      ChecksumType
 	DestinationPreconditions  Preconditions
+	SSECustomerAlgorithm      string
+	SSECustomerKey            []byte // optional ephemeral; caller MUST clear via defer clear(...)
+	SSECustomerKeyMD5         string
 }
 
 type AbortMultipartUploadInput struct {

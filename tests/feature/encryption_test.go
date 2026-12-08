@@ -13,8 +13,11 @@ import (
 	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/database/factories"
+	statushandler "github.com/bgalush/snowys3/handlers/status"
 	"github.com/bgalush/snowys3/internal/server"
+	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/jobs"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 	"github.com/bgalush/snowys3/tests"
@@ -261,20 +264,19 @@ func fetchStoredSecretForTest(t *testing.T, ctx context.Context, accessKeyID str
 func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
 	dataDir := t.TempDir()
 	key1 := randomMasterKeyB64(t)
+	key2 := randomMasterKeyB64(t)
 
-	srv, err := server.New(t.Context(), server.Config{
+	// 1. Seed a valid SSE-S3 object and S3 credential under key1.
+	srv1, err := server.New(t.Context(), server.Config{
 		DataDir:                dataDir,
 		SecretKey:              key1,
 		BootstrapAdminUsername: "rot-bad-admin",
 		BootstrapAdminPassword: "very-strong-password-123",
 	})
 	if err != nil {
-		t.Fatalf("server.New: %v", err)
+		t.Fatalf("server.New(1): %v", err)
 	}
-	defer func() { _ = srv.Close() }()
-
-	// Login to obtain admin Bearer token.
-	loginRec := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/login", "", `{"username":"rot-bad-admin","password":"very-strong-password-123"}`)
+	loginRec := doEncServerJSON(t, srv1, http.MethodPost, "/snowy/api/v1/login", "", `{"username":"rot-bad-admin","password":"very-strong-password-123"}`)
 	if loginRec.Code != http.StatusOK {
 		t.Fatalf("login status = %d: %s", loginRec.Code, loginRec.Body.String())
 	}
@@ -284,11 +286,45 @@ func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
 	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil {
 		t.Fatalf("decode login: %v", err)
 	}
+	keyRec := doEncServerJSON(t, srv1, http.MethodPost, "/snowy/api/v1/keys", loginResp.Token, `{"name":"partial-k1","grants":"inherit"}`)
+	if keyRec.Code != http.StatusCreated {
+		t.Fatalf("create key status = %d: %s", keyRec.Code, keyRec.Body.String())
+	}
+	var createdKey struct {
+		AccessKeyID string `json:"access_key_id"`
+	}
+	_ = json.Unmarshal(keyRec.Body.Bytes(), &createdKey)
+
+	ctx1 := srv1.App.Context(t.Context())
+	svc1 := services.From(ctx1)
+	if _, err := svc1.Store.CreateBucket(ctx1, storage.CreateBucketInput{Name: "rot-partial", StorageType: storage.StorageCAS}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	if _, err := svc1.Store.PutObject(ctx1, storage.PutObjectInput{
+		Bucket:        "rot-partial",
+		Key:           "valid.bin",
+		ContentLength: 16,
+		Body:          strings.NewReader("0123456789abcdef"),
+		SSEAlgorithm:  sse.AlgorithmAES256,
+	}); err != nil {
+		t.Fatalf("PutObject valid: %v", err)
+	}
+	_ = srv1.Close()
+
+	// 2. Restart with key2 + previous key1 and insert a malformed blob row (id before/after valid row).
+	srv, err := server.New(t.Context(), server.Config{
+		DataDir:            dataDir,
+		SecretKey:          key2,
+		PreviousSecretKeys: []string{key1},
+	})
+	if err != nil {
+		t.Fatalf("server.New(2): %v", err)
+	}
+	defer func() { _ = srv.Close() }()
 
 	appCtx := srv.App.Context(t.Context())
 	svc := services.From(appCtx)
 
-	// Insert a blob row with malformed wrapped_dek (triggers sse.ErrInvalidWrappedDEK -> 422).
 	if err := svc.WriterGate.Write(appCtx, func(txCtx context.Context) error {
 		_, execErr := db.Exec(txCtx, `
 			INSERT INTO blobs (sha256, size, stored_size, encoding, storage_key, wrapped_dek, chunk_size, nonce_prefix, created_at, updated_at)
@@ -299,12 +335,28 @@ func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
 		t.Fatalf("insert malformed wrapped_dek blob: %v", err)
 	}
 
+	// Finding #3: POST /encryption/rotate MUST return 422 WITH progress counts & failed_blob_ids,
+	// AND MUST still rotate the valid previous-key blob + credential!
 	rec1 := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/encryption/rotate", loginResp.Token, "")
 	if rec1.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("rotate with invalid wrapped_dek status = %d, want 422: %s", rec1.Code, rec1.Body.String())
 	}
+	var errResp1 struct {
+		Message              string  `json:"message"`
+		RewrappedBlobs       int64   `json:"rewrapped_blobs"`
+		RewrappedCredentials int64   `json:"rewrapped_credentials"`
+		SkippedCurrent       int64   `json:"skipped_current"`
+		FailedBlobs          int64   `json:"failed_blobs"`
+		FailedBlobIDs        []int64 `json:"failed_blob_ids"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &errResp1); err != nil {
+		t.Fatalf("decode 422 partial rotate response: %v (body=%s)", err, rec1.Body.String())
+	}
+	if errResp1.RewrappedBlobs != 1 || errResp1.RewrappedCredentials != 1 || errResp1.FailedBlobs != 1 || len(errResp1.FailedBlobIDs) != 1 {
+		t.Fatalf("422 partial rotate response = %+v, want RewrappedBlobs=1 RewrappedCredentials=1 FailedBlobs=1 len(FailedBlobIDs)=1", errResp1)
+	}
 
-	// Update the same blob to have invalid base64 nonce_prefix (triggers sse.ErrInvalidNoncePrefix -> 422).
+	// Update the same bad blob to have invalid base64 nonce_prefix: second pass skips already-rotated rows and still reports 422 + failed_blob_ids.
 	if err := svc.WriterGate.Write(appCtx, func(txCtx context.Context) error {
 		_, execErr := db.Exec(txCtx, `UPDATE blobs SET nonce_prefix = ? WHERE sha256 = ?`, "!!!not-base64!!!", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 		return execErr
@@ -315,5 +367,88 @@ func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
 	rec2 := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/encryption/rotate", loginResp.Token, "")
 	if rec2.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("rotate with invalid nonce_prefix status = %d, want 422: %s", rec2.Code, rec2.Body.String())
+	}
+	var errResp2 struct {
+		RewrappedBlobs int64   `json:"rewrapped_blobs"`
+		SkippedCurrent int64   `json:"skipped_current"`
+		FailedBlobs    int64   `json:"failed_blobs"`
+		FailedBlobIDs  []int64 `json:"failed_blob_ids"`
+	}
+	_ = json.Unmarshal(rec2.Body.Bytes(), &errResp2)
+	if errResp2.RewrappedBlobs != 0 || errResp2.SkippedCurrent != 2 || errResp2.FailedBlobs != 1 || len(errResp2.FailedBlobIDs) != 1 {
+		t.Fatalf("second 422 partial rotate response = %+v, want RewrappedBlobs=0 SkippedCurrent=2 FailedBlobs=1", errResp2)
+	}
+}
+
+func TestScrubberWrongMasterKeySurfacesUnverifiableNotCorrupted(t *testing.T) {
+	dataDir := t.TempDir()
+	key1 := randomMasterKeyB64(t)
+	keyWrong := randomMasterKeyB64(t)
+
+	// 1. Boot with key1 and write an SSE-S3 object.
+	srv1, err := server.New(t.Context(), server.Config{
+		DataDir:                dataDir,
+		SecretKey:              key1,
+		BootstrapAdminUsername: "scrub-enc-admin",
+		BootstrapAdminPassword: "very-strong-password-123",
+	})
+	if err != nil {
+		t.Fatalf("server.New(1): %v", err)
+	}
+	ctx1 := srv1.App.Context(t.Context())
+	svc1 := services.From(ctx1)
+	if _, err := svc1.Store.CreateBucket(ctx1, storage.CreateBucketInput{Name: "vault-scrub", StorageType: storage.StorageCAS}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	if _, err := svc1.Store.PutObject(ctx1, storage.PutObjectInput{
+		Bucket:        "vault-scrub",
+		Key:           "secret.bin",
+		ContentLength: 20,
+		Body:          strings.NewReader("01234567890123456789"),
+		SSEAlgorithm:  sse.AlgorithmAES256,
+	}); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	_ = srv1.Close()
+
+	// 2. Boot with wrong key (simulating fat-fingered --previous-secret-keys) and run scrubber job.
+	srv2, err := server.New(t.Context(), server.Config{
+		DataDir:       dataDir,
+		SecretKey:     keyWrong,
+		MetricsPublic: true,
+	})
+	if err != nil {
+		t.Fatalf("server.New(2): %v", err)
+	}
+	defer func() { _ = srv2.Close() }()
+
+	if err := (jobs.ScrubStorageIntegrity{}).Handle(srv2.App.Context(t.Context())); err != nil {
+		t.Fatalf("ScrubStorageIntegrity.Handle: %v", err)
+	}
+
+	// /snowy/api/v1/status must show corrupted_blobs=0 and scrubber.unverifiable_blobs=1.
+	statusRec := doEncServerJSON(t, srv2, http.MethodGet, "/snowy/api/v1/status", "", "")
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("GET /status = %d: %s", statusRec.Code, statusRec.Body.String())
+	}
+	var st statushandler.Response
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if st.CorruptedBlobs != 0 || st.CorruptedObjects != 0 {
+		t.Fatalf("wrong master key must NOT record corrupted blobs/objects, got %+v", st)
+	}
+	if st.Status != statushandler.StatusDegraded || st.Scrubber.State != statushandler.ScrubberStateDegraded || st.Scrubber.UnverifiableBlobs != 1 {
+		t.Fatalf("status = %+v, want degraded with scrubber.unverifiable_blobs=1", st)
+	}
+
+	// /snowy/metrics must export snowy_integrity_unverifiable_blobs 1 and snowy_integrity_corrupted_blobs 0.
+	mReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/snowy/metrics", nil)
+	mReq.Host = "127.0.0.1"
+	mRec := httptest.NewRecorder()
+	srv2.Handler.ServeHTTP(mRec, mReq)
+	if !strings.Contains(mRec.Body.String(), "snowy_integrity_unverifiable_blobs 1") ||
+		!strings.Contains(mRec.Body.String(), "snowy_integrity_corrupted_blobs 0") {
+		t.Fatalf("/snowy/metrics missing unverifiable=1 / corrupted=0:\n%s", mRec.Body.String())
 	}
 }

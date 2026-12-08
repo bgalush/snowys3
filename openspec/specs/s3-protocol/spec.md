@@ -79,7 +79,7 @@ Protocol compatibility SHALL be verified continuously against the pure-Go Tigris
 
 #### Scenario: Ceph s3-tests and Tigris verify SSE-S3 and SSE-C conformance on cas
 - **WHEN** the Tigris compatibility suite and Ceph `s3-tests` conformance workflow run against `cas` and `filetree` backends
-- **THEN** `SSE-S3`, `SSE-C`, and bucket default encryption tests pass on `cas` (with `aws:kms` tests excluded and SSE tests automatically excluded on `filetree`), and the ratcheted Tigris passlist passes cleanly
+- **THEN** `SSE-S3`, `SSE-C`, and bucket default encryption tests pass on `cas` (with `aws:kms` and documented upstream behavioral exclusions in `ceph_s3_tests_exclusions.txt` deselected, SSE tests automatically excluded on `filetree`, and minimum executed-test floors enforced), and the ratcheted Tigris passlist passes cleanly
 
 ### Requirement: Raw Request Path Preservation and Reserved /snowy S3 Errors
 The HTTP entrypoint MUST dispatch S3 requests without Go `http.ServeMux` path cleaning so keys containing `//`, `.`, or `..` segments do not trigger `301` redirects and preserve exact SigV4 canonical URIs. Non-browser S3 methods (`PUT`, `DELETE`, `POST`), `HEAD` with S3/non-HTML semantics, or SigV4-authenticated requests targeting `/snowy` MUST return S3 XML `400 InvalidBucketName` (with empty body on `HEAD`).
@@ -372,9 +372,13 @@ On `cas` and `memory` buckets, object, multipart, copy, browser `POST`, `GetObje
 - **WHEN** a client uploads an object with valid `x-amz-server-side-encryption-customer-algorithm: AES256`, a base64 32-byte key, and its matching base64 MD5, and later sends `GetObject`/`HeadObject` without customer headers, with a mismatched customer key, and with the matching customer key
 - **THEN** the write and matching read succeed emitting `x-amz-server-side-encryption-customer-algorithm: AES256` and `x-amz-server-side-encryption-customer-key-MD5`, missing customer headers return `400 BadRequest`, and a wrong customer key returns `403 AccessDenied`
 
-#### Scenario: SSE-C multipart upload validates matching customer key on every part
-- **WHEN** a client initiates an `SSE-C` multipart upload via `CreateMultipartUpload` and uploads parts via `UploadPart` or `UploadPartCopy` with matching versus mismatched customer keys before calling `CompleteMultipartUpload`
-- **THEN** mismatched or missing customer keys on `UploadPart`/`UploadPartCopy` fail with `400 InvalidArgument` or `403 AccessDenied`, while matching parts complete zero-copy and decrypt cleanly on `GetObject`
+#### Scenario: SSE-C multipart upload validates matching customer key on every part and protects CompleteMultipartUpload MD5
+- **WHEN** a client initiates an `SSE-C` multipart upload via `CreateMultipartUpload` and uploads parts via `UploadPart` or `UploadPartCopy` with matching versus mismatched customer keys before calling `CompleteMultipartUpload` (with or without optional customer key headers)
+- **THEN** mismatched or missing customer keys on `UploadPart`/`UploadPartCopy` fail with `400 InvalidArgument` or `403 AccessDenied`, `CompleteMultipartUpload` validates any supplied SSE-C headers (`400 InvalidArgument` on non-SSE-C uploads or malformed triples, `403 AccessDenied` on mismatched keys) while permitting omitted SSE-C headers for AWS S3 compatibility, and `CompleteMultipartUpload` NEVER echoes `x-amz-server-side-encryption-customer-key-MD5` unless the caller supplied the matching customer key
+
+#### Scenario: GetObjectAcl and PutObjectAcl succeed on SSE-C objects without customer key headers
+- **WHEN** an authorized client calls `GetObjectAcl` or `PutObjectAcl` on an `SSE-C` encrypted object without supplying `x-amz-server-side-encryption-customer-*` headers
+- **THEN** the server responds with `200 OK` without requiring the customer encryption key
 
 #### Scenario: CopyObject and UploadPartCopy handle source SSE-C headers and mode transitions
 - **WHEN** a client copies an `SSE-C` object by supplying `x-amz-copy-source-server-side-encryption-customer-*` headers into an unencrypted, `SSE-S3`, or differently keyed `SSE-C` destination

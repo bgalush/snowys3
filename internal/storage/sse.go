@@ -143,3 +143,26 @@ func ValidateUploadPartSSECustomer(uploadCustAlg, uploadCustMD5, reqCustAlg stri
 	}
 	return nil
 }
+
+// ValidateCompleteMultipartSSECustomer validates optional SSE-C customer headers on
+// CompleteMultipartUpload against the parent multipart upload's encryption metadata.
+// Omitting SSE-C headers on CompleteMultipartUpload is permitted (matching AWS S3 and
+// standard S3 SDKs), whereas supplying headers on a non-SSE-C upload returns 400
+// InvalidArgument and supplying a mismatched key returns 403 AccessDenied.
+func ValidateCompleteMultipartSSECustomer(uploadCustAlg, uploadCustMD5, reqCustAlg string, reqCustKey []byte, reqCustMD5 string) error {
+	hasReq := reqCustAlg != "" || len(reqCustKey) > 0 || reqCustMD5 != ""
+	if !hasReq {
+		return nil
+	}
+	if uploadCustAlg == "" {
+		return NewS3Error(ErrInvalidArgument, "SSE-C customer encryption headers cannot be used with a non-SSE-C multipart upload.")
+	}
+	canonicalMD5, err := ValidateCustomerKeyMaterial(reqCustAlg, reqCustKey, reqCustMD5)
+	if err != nil {
+		return err
+	}
+	if !sse.VerifyCustomerKeyMD5(uploadCustMD5, canonicalMD5) {
+		return ErrSSECustomerKeyMismatch
+	}
+	return nil
+}

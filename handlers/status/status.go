@@ -23,9 +23,10 @@ const (
 
 // ScrubberSummary reports bit-rot scrubber health and latest verification timestamps.
 type ScrubberSummary struct {
-	State          string     `json:"state"`
-	LastRunAt      *time.Time `json:"last_run_at"`
-	LastVerifiedAt *time.Time `json:"last_verified_at"`
+	State             string     `json:"state"`
+	LastRunAt         *time.Time `json:"last_run_at"`
+	LastVerifiedAt    *time.Time `json:"last_verified_at"`
+	UnverifiableBlobs int64      `json:"unverifiable_blobs,omitempty"`
 }
 
 // Response is the JSON payload returned by GET /snowy/api/v1/status.
@@ -68,8 +69,10 @@ func Build(ctx context.Context, version string, reg *metrics.Registry) (Response
 	}
 
 	var lastRunAt *time.Time
+	var unverifiableBlobs int64
 	if reg != nil {
 		lastRunAt = reg.ScrubberLastRun()
+		unverifiableBlobs = reg.ScrubberUnverifiableBlobs()
 	}
 
 	var auditStatus audit.StatusSnapshot
@@ -81,7 +84,7 @@ func Build(ctx context.Context, version string, reg *metrics.Registry) (Response
 
 	overallStatus := StatusOK
 	scrubberState := ScrubberStateIdle
-	if integrity.CorruptedObjects > 0 || integrity.CorruptedBlobs > 0 {
+	if integrity.CorruptedObjects > 0 || integrity.CorruptedBlobs > 0 || unverifiableBlobs > 0 {
 		overallStatus = StatusDegraded
 		scrubberState = ScrubberStateDegraded
 	} else if lastRunAt != nil {
@@ -99,9 +102,10 @@ func Build(ctx context.Context, version string, reg *metrics.Registry) (Response
 		CorruptedObjects: integrity.CorruptedObjects,
 		CorruptedBlobs:   integrity.CorruptedBlobs,
 		Scrubber: ScrubberSummary{
-			State:          scrubberState,
-			LastRunAt:      lastRunAt,
-			LastVerifiedAt: integrity.LastVerifiedAt,
+			State:             scrubberState,
+			LastRunAt:         lastRunAt,
+			LastVerifiedAt:    integrity.LastVerifiedAt,
+			UnverifiableBlobs: unverifiableBlobs,
 		},
 		Audit: auditStatus,
 	}, nil

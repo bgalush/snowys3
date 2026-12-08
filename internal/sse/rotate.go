@@ -2,7 +2,9 @@ package sse
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"go.laravel.com/date"
@@ -15,11 +17,38 @@ import (
 // WriterGate transaction during key rotation.
 const DefaultRotateBatchSize = 256
 
+const maxRecordedFailedIDs = 100
+
+// ErrPartialRotation indicates that rotation completed its pass across all
+// eligible tables/batches while skipping one or more undecryptable or malformed rows.
+// The returned RotateResult contains exact counts of committed re-wraps, skipped
+// already-current rows, and failed rows (with capped failed ID lists).
+var ErrPartialRotation = errors.New("sse: one or more stored keys could not be rotated")
+
+// RotateOptions configures a database key-rotation pass.
+type RotateOptions struct {
+	BatchSize int
+	DryRun    bool
+}
+
 // RotateResult summarizes the outcome of a database key-rotation pass.
 type RotateResult struct {
-	RewrappedBlobs       int64 `json:"rewrapped_blobs"`
-	RewrappedCredentials int64 `json:"rewrapped_credentials"`
-	SkippedCurrent       int64 `json:"skipped_current"`
+	RewrappedBlobs       int64   `json:"rewrapped_blobs"`
+	RewrappedCredentials int64   `json:"rewrapped_credentials"`
+	SkippedCurrent       int64   `json:"skipped_current"`
+	FailedBlobs          int64   `json:"failed_blobs,omitempty"`
+	FailedCredentials    int64   `json:"failed_credentials,omitempty"`
+	FailedBlobIDs        []int64 `json:"failed_blob_ids,omitempty"`
+	FailedCredentialIDs  []int64 `json:"failed_credential_ids,omitempty"`
+}
+
+// HasProgressOrFailures reports whether any rows were inspected, re-wrapped, or failed.
+func (r RotateResult) HasProgressOrFailures() bool {
+	return r.RewrappedBlobs > 0 ||
+		r.RewrappedCredentials > 0 ||
+		r.SkippedCurrent > 0 ||
+		r.FailedBlobs > 0 ||
+		r.FailedCredentials > 0
 }
 
 // CredentialRewrapper re-wraps an encv1: S3 credential secret onto the current master key.
@@ -54,10 +83,18 @@ type credRotateUpdate struct {
 	newStored string
 }
 
+type sqliteTableColumn struct {
+	Name string `db:"name"`
+}
+
 // RotateDatabaseKeys re-wraps all blobs.wrapped_dek rows and encv1: s3_credentials
 // rows encrypted under a previous master key onto the current persistent master key.
 // Work executes in bounded batches, acquiring gate.Write only for the update batch
 // and releasing WriterGate between batches so live traffic is never starved.
+//
+// Per-row decrypt or metadata errors do not abort rotation of remaining rows: every
+// decryptable previous-key row is re-wrapped, and any failed rows are counted and
+// returned alongside ErrPartialRotation wrapped with the first underlying row error.
 //
 // Both keyRing and credCodec MUST hold persistent keys; ephemeral or disabled rings
 // fail closed with ErrRotationRequiresPersistentKey.
@@ -68,6 +105,20 @@ func RotateDatabaseKeys(
 	credCodec CredentialRewrapper,
 	batchSize int,
 ) (RotateResult, error) {
+	return RotateDatabaseKeysWithOptions(ctx, gate, keyRing, credCodec, RotateOptions{
+		BatchSize: batchSize,
+	})
+}
+
+// RotateDatabaseKeysWithOptions runs RotateDatabaseKeys with configurable batch size
+// and optional side-effect-free dry-run evaluation.
+func RotateDatabaseKeysWithOptions(
+	ctx context.Context,
+	gate *sqlitex.WriterGate,
+	keyRing *KeyRing,
+	credCodec CredentialRewrapper,
+	opts RotateOptions,
+) (RotateResult, error) {
 	var res RotateResult
 	if keyRing == nil || !keyRing.HasPersistentKey() || credCodec == nil || !credCodec.HasPersistentKey() {
 		return res, ErrRotationRequiresPersistentKey
@@ -75,17 +126,55 @@ func RotateDatabaseKeys(
 	if err := ctx.Err(); err != nil {
 		return res, err
 	}
+	batchSize := opts.BatchSize
 	if batchSize <= 0 {
 		batchSize = DefaultRotateBatchSize
 	}
 
-	if err := rotateBlobBatchLoop(ctx, gate, keyRing, batchSize, &res); err != nil {
+	var firstRowErr error
+
+	hasWrappedDEKCol, err := tableHasColumn(ctx, "blobs", "wrapped_dek")
+	if err != nil {
+		return res, fmt.Errorf("sse: inspect blobs schema: %w", err)
+	}
+	if hasWrappedDEKCol {
+		blobRowErr, err := rotateBlobBatchLoop(ctx, gate, keyRing, batchSize, opts.DryRun, &res)
+		if err != nil {
+			return res, err
+		}
+		if blobRowErr != nil && firstRowErr == nil {
+			firstRowErr = blobRowErr
+		}
+	}
+
+	credRowErr, err := rotateCredentialBatchLoop(ctx, gate, credCodec, batchSize, opts.DryRun, &res)
+	if err != nil {
 		return res, err
 	}
-	if err := rotateCredentialBatchLoop(ctx, gate, credCodec, batchSize, &res); err != nil {
-		return res, err
+	if credRowErr != nil && firstRowErr == nil {
+		firstRowErr = credRowErr
+	}
+
+	if res.FailedBlobs > 0 || res.FailedCredentials > 0 {
+		if firstRowErr != nil {
+			return res, fmt.Errorf("%w: %w", ErrPartialRotation, firstRowErr)
+		}
+		return res, ErrPartialRotation
 	}
 	return res, nil
+}
+
+func tableHasColumn(ctx context.Context, table, column string) (bool, error) {
+	cols, err := db.Select[sqliteTableColumn](ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return false, err
+	}
+	for _, col := range cols {
+		if strings.EqualFold(col.Name, column) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func rotateBlobBatchLoop(
@@ -93,12 +182,13 @@ func rotateBlobBatchLoop(
 	gate *sqlitex.WriterGate,
 	keyRing *KeyRing,
 	batchSize int,
+	dryRun bool,
 	res *RotateResult,
-) error {
+) (firstRowErr error, fatalErr error) {
 	var lastID int64
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return firstRowErr, err
 		}
 
 		rows, err := db.Select[blobRotateRow](ctx, `
@@ -109,48 +199,67 @@ func rotateBlobBatchLoop(
 			LIMIT ?
 		`, lastID, batchSize)
 		if err != nil {
-			return fmt.Errorf("sse: query encrypted blobs: %w", err)
+			return firstRowErr, fmt.Errorf("sse: query encrypted blobs: %w", err)
 		}
 		if len(rows) == 0 {
-			return nil
+			return firstRowErr, nil
 		}
 
-		updates, skipped, err := prepareBlobUpdates(keyRing, rows)
-		if err != nil {
-			return err
-		}
+		updates, skipped, failedIDs, rowErr := prepareBlobUpdates(keyRing, rows)
 		res.SkippedCurrent += skipped
+		if len(failedIDs) > 0 {
+			res.FailedBlobs += int64(len(failedIDs))
+			res.FailedBlobIDs = appendCappedIDs(res.FailedBlobIDs, failedIDs, maxRecordedFailedIDs)
+		}
+		if rowErr != nil && firstRowErr == nil {
+			firstRowErr = rowErr
+		}
 
 		if len(updates) > 0 {
-			applied, err := applyBlobUpdates(ctx, gate, updates)
-			if err != nil {
-				return err
+			if dryRun {
+				res.RewrappedBlobs += int64(len(updates))
+			} else {
+				applied, err := applyBlobUpdates(ctx, gate, updates)
+				if err != nil {
+					return firstRowErr, err
+				}
+				res.RewrappedBlobs += applied
 			}
-			res.RewrappedBlobs += applied
 		}
 
 		lastID = rows[len(rows)-1].ID
 		if len(rows) < batchSize {
-			return nil
+			return firstRowErr, nil
 		}
 	}
 }
 
-func prepareBlobUpdates(keyRing *KeyRing, rows []blobRotateRow) ([]blobRotateUpdate, int64, error) {
-	updates := make([]blobRotateUpdate, 0, len(rows))
-	var skipped int64
+func prepareBlobUpdates(keyRing *KeyRing, rows []blobRotateRow) (updates []blobRotateUpdate, skipped int64, failedIDs []int64, firstErr error) {
+	updates = make([]blobRotateUpdate, 0, len(rows))
 
 	for _, row := range rows {
 		if row.NoncePrefix == nil {
-			return nil, skipped, fmt.Errorf("sse: blob %d missing nonce_prefix: %w", row.ID, ErrInvalidNoncePrefix)
+			failedIDs = append(failedIDs, row.ID)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("sse: blob %d missing nonce_prefix: %w", row.ID, ErrInvalidNoncePrefix)
+			}
+			continue
 		}
 		noncePrefix, err := DecodeNoncePrefix(*row.NoncePrefix)
 		if err != nil {
-			return nil, skipped, fmt.Errorf("sse: blob %d invalid nonce_prefix: %w", row.ID, err)
+			failedIDs = append(failedIDs, row.ID)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("sse: blob %d invalid nonce_prefix: %w", row.ID, err)
+			}
+			continue
 		}
 		newWrapped, rotated, err := keyRing.RewrapDEK(row.WrappedDEK, noncePrefix)
 		if err != nil {
-			return nil, skipped, fmt.Errorf("sse: rewrap blob %d DEK: %w", row.ID, err)
+			failedIDs = append(failedIDs, row.ID)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("sse: rewrap blob %d DEK: %w", row.ID, err)
+			}
+			continue
 		}
 		if !rotated {
 			skipped++
@@ -162,23 +271,28 @@ func prepareBlobUpdates(keyRing *KeyRing, rows []blobRotateRow) ([]blobRotateUpd
 			newWrapped: newWrapped,
 		})
 	}
-	return updates, skipped, nil
+	return updates, skipped, failedIDs, firstErr
 }
 
 func applyBlobUpdates(ctx context.Context, gate *sqlitex.WriterGate, updates []blobRotateUpdate) (int64, error) {
-	now := rotateNowUTC(ctx)
+	// Intentionally do NOT modify blobs.updated_at here: re-wrapping the DEK does not
+	// alter the on-disk ciphertext or plaintext DEK, and blobs.updated_at serves as the
+	// background bit-rot scrubber's optimistic-concurrency token for disk-level heals.
 	return sqlitex.WriteValue(ctx, gate, func(txCtx context.Context) (int64, error) {
 		var applied int64
 		for _, u := range updates {
 			execRes, err := db.Exec(txCtx, `
 				UPDATE blobs
-				SET wrapped_dek = ?, updated_at = ?
+				SET wrapped_dek = ?
 				WHERE id = ? AND wrapped_dek = ?
-			`, u.newWrapped, now, u.id, u.oldWrapped)
+			`, u.newWrapped, u.id, u.oldWrapped)
 			if err != nil {
 				return applied, fmt.Errorf("sse: update blob %d wrapped_dek: %w", u.id, err)
 			}
-			affected, _ := execRes.RowsAffected()
+			affected, err := execRes.RowsAffected()
+			if err != nil {
+				return applied, fmt.Errorf("sse: blob %d rows affected: %w", u.id, err)
+			}
 			applied += affected
 		}
 		return applied, nil
@@ -190,12 +304,13 @@ func rotateCredentialBatchLoop(
 	gate *sqlitex.WriterGate,
 	credCodec CredentialRewrapper,
 	batchSize int,
+	dryRun bool,
 	res *RotateResult,
-) error {
+) (firstRowErr error, fatalErr error) {
 	var lastID int64
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return firstRowErr, err
 		}
 
 		rows, err := db.Select[credRotateRow](ctx, `
@@ -206,41 +321,52 @@ func rotateCredentialBatchLoop(
 			LIMIT ?
 		`, lastID, batchSize)
 		if err != nil {
-			return fmt.Errorf("sse: query encrypted s3_credentials: %w", err)
+			return firstRowErr, fmt.Errorf("sse: query encrypted s3_credentials: %w", err)
 		}
 		if len(rows) == 0 {
-			return nil
+			return firstRowErr, nil
 		}
 
-		updates, skipped, err := prepareCredentialUpdates(credCodec, rows)
-		if err != nil {
-			return err
-		}
+		updates, skipped, failedIDs, rowErr := prepareCredentialUpdates(credCodec, rows)
 		res.SkippedCurrent += skipped
+		if len(failedIDs) > 0 {
+			res.FailedCredentials += int64(len(failedIDs))
+			res.FailedCredentialIDs = appendCappedIDs(res.FailedCredentialIDs, failedIDs, maxRecordedFailedIDs)
+		}
+		if rowErr != nil && firstRowErr == nil {
+			firstRowErr = rowErr
+		}
 
 		if len(updates) > 0 {
-			applied, err := applyCredentialUpdates(ctx, gate, updates)
-			if err != nil {
-				return err
+			if dryRun {
+				res.RewrappedCredentials += int64(len(updates))
+			} else {
+				applied, err := applyCredentialUpdates(ctx, gate, updates)
+				if err != nil {
+					return firstRowErr, err
+				}
+				res.RewrappedCredentials += applied
 			}
-			res.RewrappedCredentials += applied
 		}
 
 		lastID = rows[len(rows)-1].ID
 		if len(rows) < batchSize {
-			return nil
+			return firstRowErr, nil
 		}
 	}
 }
 
-func prepareCredentialUpdates(credCodec CredentialRewrapper, rows []credRotateRow) ([]credRotateUpdate, int64, error) {
-	updates := make([]credRotateUpdate, 0, len(rows))
-	var skipped int64
+func prepareCredentialUpdates(credCodec CredentialRewrapper, rows []credRotateRow) (updates []credRotateUpdate, skipped int64, failedIDs []int64, firstErr error) {
+	updates = make([]credRotateUpdate, 0, len(rows))
 
 	for _, row := range rows {
 		newStored, rotated, err := credCodec.ReencodeSecret(row.AccessKeyID, row.UserID, row.SecretAccessKey)
 		if err != nil {
-			return nil, skipped, fmt.Errorf("sse: rewrap credential %d: %w", row.ID, err)
+			failedIDs = append(failedIDs, row.ID)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("sse: rewrap credential %d: %w", row.ID, err)
+			}
+			continue
 		}
 		if !rotated {
 			skipped++
@@ -252,7 +378,7 @@ func prepareCredentialUpdates(credCodec CredentialRewrapper, rows []credRotateRo
 			newStored: newStored,
 		})
 	}
-	return updates, skipped, nil
+	return updates, skipped, failedIDs, firstErr
 }
 
 func applyCredentialUpdates(ctx context.Context, gate *sqlitex.WriterGate, updates []credRotateUpdate) (int64, error) {
@@ -268,11 +394,25 @@ func applyCredentialUpdates(ctx context.Context, gate *sqlitex.WriterGate, updat
 			if err != nil {
 				return applied, fmt.Errorf("sse: update s3_credentials %d: %w", u.id, err)
 			}
-			affected, _ := execRes.RowsAffected()
+			affected, err := execRes.RowsAffected()
+			if err != nil {
+				return applied, fmt.Errorf("sse: s3_credentials %d rows affected: %w", u.id, err)
+			}
 			applied += affected
 		}
 		return applied, nil
 	})
+}
+
+func appendCappedIDs(dst, src []int64, limit int) []int64 {
+	if len(dst) >= limit || len(src) == 0 {
+		return dst
+	}
+	remaining := limit - len(dst)
+	if len(src) > remaining {
+		src = src[:remaining]
+	}
+	return append(dst, src...)
 }
 
 func rotateNowUTC(ctx context.Context) (t time.Time) {

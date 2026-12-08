@@ -308,6 +308,11 @@ func (rc *requestContext) handleCompleteMultipartUpload() error {
 	if err != nil {
 		return err
 	}
+	ssec, err := rc.parseReadSSECHeaders()
+	if err != nil {
+		return err
+	}
+	defer ssec.Clear()
 
 	data, err := rc.readAndVerifyBody(MaxBulkXMLBytes, ErrMalformedXML, false)
 	if err != nil {
@@ -318,6 +323,7 @@ func (rc *requestContext) handleCompleteMultipartUpload() error {
 		return err
 	}
 
+	custAlg, custKey, custMD5 := sseCustomerParams(ssec)
 	obj, err := rc.svc.Store.CompleteMultipartUpload(rc.ctx(), storage.CompleteMultipartUploadInput{
 		Bucket:                    bkt.Name,
 		Key:                       rc.target.Key,
@@ -327,6 +333,9 @@ func (rc *requestContext) handleCompleteMultipartUpload() error {
 		ExpectedChecksum:          expCSVal,
 		ExpectedChecksumType:      expCSType,
 		DestinationPreconditions:  dstCond,
+		SSECustomerAlgorithm:      custAlg,
+		SSECustomerKey:            custKey,
+		SSECustomerKeyMD5:         custMD5,
 	})
 	if err != nil {
 		return err
@@ -336,7 +345,15 @@ func (rc *requestContext) handleCompleteMultipartUpload() error {
 	rc.recordAuditObject(obj)
 	rc.w.Header().Set("ETag", QuoteETag(obj.ETag))
 	setWriteVersionHeader(rc.w, bkt, obj.VersionID)
-	writeObjectSSEResponseHeaders(rc.w.Header(), obj)
+	if obj.SSECustomerAlgorithm != "" {
+		// Only echo SSE-C response headers when the caller proved possession of the
+		// customer key on CompleteMultipartUpload; never leak the key MD5 otherwise.
+		if ssec != nil {
+			writeSSEResponseHeaders(rc.w.Header(), "", obj.SSECustomerAlgorithm, obj.SSECustomerKeyMD5)
+		}
+	} else {
+		writeObjectSSEResponseHeaders(rc.w.Header(), obj)
+	}
 	location := rc.objectLocationForKey(rc.target.Key)
 	return rc.writeXML(http.StatusOK, BuildCompleteMultipartUploadResult(location, bkt.Name, obj))
 }

@@ -92,8 +92,17 @@ func (b *Backend) openEncryptedRange(blob storage.Blob, offset, length int64) (i
 		return nil, fmt.Errorf("%w: encrypted blob %s invalid chunk_size %d", storage.ErrCorruptedObject, blob.SHA256, chunkSize)
 	}
 
+	hasWrappedDEK := blob.WrappedDEK != nil && strings.TrimSpace(*blob.WrappedDEK) != ""
+	hasCustomerMD5 := blob.SSECustomerKeyMD5 != nil && strings.TrimSpace(*blob.SSECustomerKeyMD5) != ""
+	if hasWrappedDEK == hasCustomerMD5 {
+		if hasWrappedDEK {
+			return nil, fmt.Errorf("%w: encrypted blob %s has conflicting SSE-S3 and SSE-C metadata", storage.ErrCorruptedObject, blob.SHA256)
+		}
+		return nil, fmt.Errorf("%w: encrypted blob %s missing wrapped_dek and sse_customer_key_md5", storage.ErrCorruptedObject, blob.SHA256)
+	}
+
 	var key []byte
-	if blob.WrappedDEK != nil {
+	if hasWrappedDEK {
 		if b.keyRing == nil || !b.keyRing.CanEncrypt() {
 			return nil, fmt.Errorf("%w: SSE-S3 secret key is not configured", storage.ErrCorruptedObject)
 		}
@@ -104,9 +113,6 @@ func (b *Backend) openEncryptedRange(blob storage.Blob, offset, length int64) (i
 		defer clear(dek)
 		key = dek
 	} else {
-		if blob.SSECustomerKeyMD5 == nil || *blob.SSECustomerKeyMD5 == "" {
-			return nil, fmt.Errorf("%w: SSE-C blob %s missing customer key MD5", storage.ErrCorruptedObject, blob.SHA256)
-		}
 		if len(blob.SSECustomerKey) == 0 {
 			return nil, storage.ErrSSECustomerKeyMissing
 		}

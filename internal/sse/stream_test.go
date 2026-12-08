@@ -407,3 +407,58 @@ func TestRapidSeekableRangeRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+type failingReader struct {
+	data      []byte
+	offset    int
+	failAfter int
+	err       error
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if f.offset >= f.failAfter {
+		return 0, f.err
+	}
+	remain := f.failAfter - f.offset
+	if remain > len(p) {
+		remain = len(p)
+	}
+	if remain > len(f.data)-f.offset {
+		remain = len(f.data) - f.offset
+	}
+	n := copy(p[:remain], f.data[f.offset:f.offset+remain])
+	f.offset += n
+	if f.offset >= f.failAfter {
+		return n, f.err
+	}
+	return n, nil
+}
+
+func TestVerifyEncryptedStreamPropagatesTransientIOErrorsWithoutErrDecryptFailed(t *testing.T) {
+	key := randomBytes(t, sse.KeySize)
+	defer clear(key)
+	prefix := randomBytes(t, sse.NoncePrefixSize)
+
+	plain := bytes.Repeat([]byte("transient-io-check-"), 200)
+	var cipherBuf bytes.Buffer
+	pLen, cLen, err := sse.EncryptStream(&cipherBuf, bytes.NewReader(plain), key, prefix, 128)
+	if err != nil {
+		t.Fatalf("EncryptStream: %v", err)
+	}
+
+	transientErr := errors.New("simulated EIO")
+	fr := &failingReader{data: cipherBuf.Bytes(), failAfter: 64, err: transientErr}
+	verifyErr := sse.VerifyEncryptedStream(fr, pLen, cLen, key, prefix, 128)
+	if !errors.Is(verifyErr, transientErr) {
+		t.Fatalf("VerifyEncryptedStream transient I/O err = %v, want %v", verifyErr, transientErr)
+	}
+	if errors.Is(verifyErr, sse.ErrDecryptFailed) {
+		t.Fatalf("VerifyEncryptedStream wrapped transient I/O error as ErrDecryptFailed: %v", verifyErr)
+	}
+
+	// Genuine truncation (EOF) MUST still map to ErrDecryptFailed.
+	truncErr := sse.VerifyEncryptedStream(bytes.NewReader(cipherBuf.Bytes()[:64]), pLen, cLen, key, prefix, 128)
+	if !errors.Is(truncErr, sse.ErrDecryptFailed) {
+		t.Fatalf("VerifyEncryptedStream truncated err = %v, want ErrDecryptFailed", truncErr)
+	}
+}

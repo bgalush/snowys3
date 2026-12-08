@@ -55,8 +55,8 @@ Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), w
 - **THEN** `create --object-lock` provisions an Object Lock-enabled bucket, `lock set-default`/`get`/`enable` manage S3 Object Lock configuration, and `delete --force --bypass-governance` sends `?force=true&bypass_governance=true` to the Control Plane
 
 #### Scenario: Online encryption rotate and bucket encryption subcommands manage SSE
-- **WHEN** an admin runs `snowy bucket encryption enable vault`, `snowy bucket encryption get vault`, `snowy bucket encryption delete vault`, and `snowy encryption rotate -o json`
-- **THEN** the `bucket encryption` commands manage S3 default `AES256` encryption on `vault`, and `snowy encryption rotate` invokes `POST /snowy/api/v1/encryption/rotate` and prints `{rewrapped_blobs, rewrapped_credentials, skipped_current}` in `table`/`json`/`yaml`
+- **WHEN** an admin runs `snowy bucket encryption enable vault`, `snowy bucket encryption get vault`, `snowy bucket encryption delete vault -y`, and `snowy encryption rotate -o json`
+- **THEN** the `bucket encryption` commands manage S3 default `AES256` encryption on `vault` (`delete` requires confirmation or `-y`), and `snowy encryption rotate` invokes `POST /snowy/api/v1/encryption/rotate` and prints `{rewrapped_blobs, rewrapped_credentials, skipped_current}` in `table`/`json`/`yaml` (and surfaces partial progress and `failed_*` counts/IDs on stderr when `422` reports undecryptable rows)
 
 #### Scenario: snowy status renders audit configuration and health across table, json, and yaml
 - **WHEN** an operator runs `snowy status` and `snowy status -o json` against a running server
@@ -86,8 +86,8 @@ The `snowy` CLI SHALL group S3 commands under `snowy s3`—`ls` (`--versions`), 
 - **THEN** `stat` displays `object_lock_mode`, `object_lock_retain_until_date`, and `object_lock_legal_hold_status` across `table`/`json`/`yaml`, `lock` subcommands read and mutate retention and legal holds, and `rm --bypass-governance` passes `BypassGovernanceRetention` cleanly
 
 #### Scenario: snowy s3 cp and stat support SSE-S3 and SSE-C flags and metadata
-- **WHEN** an operator uploads with `snowy s3 cp --sse AES256 ./a.bin s3://vault/a.bin` and with `snowy s3 cp --sse-c-key-file ./key.bin ./b.bin s3://vault/b.bin`, then inspects both with `snowy s3 stat` (`--sse-c-key-file ./key.bin` for `b.bin`)
-- **THEN** `cp` sends the corresponding `SSE-S3` or `SSE-C` headers (computing base64 key and MD5 automatically without logging raw key material), downloads decrypt cleanly when matching `--sse-c-key*` is supplied, and `stat` prints deterministic `snake_case` SSE fields across `table`/`json`/`yaml`
+- **WHEN** an operator uploads with `snowy s3 cp --sse AES256 ./a.bin s3://vault/a.bin` and with `snowy s3 cp --sse-c-key-file ./key.bin ./b.bin s3://vault/b.bin`, copies S3→S3 with `--sse-c-copy-source-key-file`, and inspects both with `snowy s3 stat` (`--sse-c-key-file ./key.bin` for `b.bin`)
+- **THEN** `cp` validates that `--sse` requires an `s3://` destination, `--sse` and `--sse-c-key*` are mutually exclusive, and `--sse-c-copy-source-key*` requires S3→S3 URIs, sends the corresponding `SSE-S3` or `SSE-C` headers (computing base64 key and MD5 automatically without logging raw key material), downloads decrypt cleanly when matching `--sse-c-key*` is supplied, and `stat` prints PascalCase SSE labels in `table` and `snake_case` SSE fields in `json`/`yaml`
 
 ### Requirement: Deterministic Table Columns and Explicit Structured Output
 Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANSI stripped when `!isatty` or `NO_COLOR`), including when stdout is piped, switching to `json` or `yaml` only via `-o json|yaml` or `SNOWY_OUTPUT` (supported on `list`, `get`, and mutations). `list` tables MUST place primary identifier first (`NAME`/`ACCESS_KEY`), state/kind second, IEC bytes (omitted for non-byte resources) in the middle, and UTC `RFC3339` `CREATED` last.
@@ -146,9 +146,9 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **WHEN** `snowy login` stores a profile and `snowy bucket list -o json` runs against an empty server
 - **THEN** `profiles.yaml` is created with `0600` permissions inside a `0700` directory and `snowy bucket list -o json` prints `[]` to stdout
 
-#### Scenario: Offline snowy rotate-key requires persistent keys and exclusive DB lock
-- **WHEN** an operator invokes `snowy rotate-key` without `--secret-key` or without `--previous-secret-keys`
-- **THEN** the command fails validation without modifying SQLite, whereas with valid persistent keys and an unlocked database it re-wraps envelopes and prints a deterministic rotation summary
+#### Scenario: Offline snowy rotate-key requires persistent keys, pre-flight checks, and exclusive DB lock
+- **WHEN** an operator invokes `snowy rotate-key` without `--secret-key`, without `--previous-secret-keys`, with `--secret-key` matching a previous key, or against a symlink SQLite file/sidecar
+- **THEN** the command fails validation in pre-flight without modifying SQLite, whereas with valid distinct persistent keys and an unlocked database it supports `--dry-run`, re-wraps decryptable envelopes onto `--secret-key`, warns rather than failing on post-commit permission/close errors after a committed rotation, and prints a deterministic rotation summary (including partial progress and failed row IDs on stderr if any row cannot be decrypted)
 
 ### Requirement: Server Diagnostic Logging and Audit Configuration Knobs
 `snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--log-level` (`info`), `--log-format` (`json`, `text` in `--dev`), `--audit-level` (`mutations`, `off` in `--dev`), `--audit-mode` (`best-effort`), `--audit-log-path`, `--audit-stdout` (`false`), `--audit-log-max-size` (`100MiB`, `0` disables), `--audit-log-max-backups` (`10`), `--audit-log-max-age` (`30d`), `--audit-log-compress` (`true`), and `--audit-redact-pii` (`none`), plus `SIGHUP` reopen.

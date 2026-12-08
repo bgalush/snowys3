@@ -1321,3 +1321,302 @@ func TestMemoryEncryptedGlobalMemQuotaAndRelease(t *testing.T) {
 		t.Fatalf("globalMemUsed = %d, want 116", b2.globalMemUsed)
 	}
 }
+
+func TestMemoryEncryptedRoundTripNoDedupSSECAndZeroByteWithoutKeyRing(t *testing.T) {
+	ctx := context.Background()
+	kr, err := sse.NewEphemeralKeyRing()
+	if err != nil {
+		t.Fatalf("NewEphemeralKeyRing: %v", err)
+	}
+	qm := quota.NewManager(quota.Config{MemoryMaxBytes: 32 << 20})
+	b := NewWithOptions(nil, qm, 0, kr)
+
+	if _, err := b.CreateBucket(ctx, storage.CreateBucketInput{Name: "mem-sse"}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	// 1. Identical SSE-S3 uploads MUST NOT deduplicate and MUST round-trip across chunk boundaries.
+	payload := bytes.Repeat([]byte("memory-sse-chunk-boundary-data-"), 4500) // > 2 * 64 KiB
+	if _, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "mem-sse",
+		Key:           "s3-a.bin",
+		ContentLength: int64(len(payload)),
+		Body:          bytes.NewReader(payload),
+		SSEAlgorithm:  sse.AlgorithmAES256,
+	}); err != nil {
+		t.Fatalf("PutObject s3-a: %v", err)
+	}
+	if _, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "mem-sse",
+		Key:           "s3-b.bin",
+		ContentLength: int64(len(payload)),
+		Body:          bytes.NewReader(payload),
+		SSEAlgorithm:  sse.AlgorithmAES256,
+	}); err != nil {
+		t.Fatalf("PutObject s3-b: %v", err)
+	}
+	b.mu.Lock()
+	objA := b.buckets["mem-sse"].objects["s3-a.bin"][0]
+	objB := b.buckets["mem-sse"].objects["s3-b.bin"][0]
+	blobA := objA.segments[0].blob
+	blobB := objB.segments[0].blob
+	b.mu.Unlock()
+	if blobA == blobB || blobA.sha256 == blobB.sha256 || bytes.Equal(blobA.data, blobB.data) {
+		t.Fatalf("identical SSE-S3 uploads deduplicated or reused ciphertext")
+	}
+
+	// Full read + cross-chunk range read via openMemSegmentRange.
+	getA, err := b.GetObject(ctx, storage.GetObjectInput{Bucket: "mem-sse", Key: "s3-a.bin"})
+	if err != nil {
+		t.Fatalf("GetObject s3-a: %v", err)
+	}
+	gotA, _ := io.ReadAll(getA.Body)
+	_ = getA.Body.Close()
+	if !bytes.Equal(gotA, payload) {
+		t.Fatalf("SSE-S3 full read mismatch")
+	}
+	rng := &storage.ByteRange{Start: 65500, End: 131200}
+	getRange, err := b.GetObject(ctx, storage.GetObjectInput{Bucket: "mem-sse", Key: "s3-a.bin", Range: rng})
+	if err != nil {
+		t.Fatalf("GetObject range: %v", err)
+	}
+	gotRange, _ := io.ReadAll(getRange.Body)
+	_ = getRange.Body.Close()
+	if !bytes.Equal(gotRange, payload[65500:131201]) {
+		t.Fatalf("SSE-S3 range read mismatch")
+	}
+
+	// 2. SSE-C validation, SkipSSEValidation (ACL), multipart, and cross-mode copy.
+	keyA := bytes.Repeat([]byte{0x41}, 32)
+	keyB := bytes.Repeat([]byte{0x42}, 32)
+	md5A, _ := storage.ValidateCustomerKeyMaterial(sse.AlgorithmAES256, keyA, "")
+	md5B, _ := storage.ValidateCustomerKeyMaterial(sse.AlgorithmAES256, keyB, "")
+
+	if _, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:               "mem-sse",
+		Key:                  "ssec.bin",
+		ContentLength:        int64(len(payload)),
+		Body:                 bytes.NewReader(payload),
+		SSECustomerAlgorithm: sse.AlgorithmAES256,
+		SSECustomerKey:       keyA,
+		SSECustomerKeyMD5:    md5A,
+	}); err != nil {
+		t.Fatalf("PutObject SSE-C: %v", err)
+	}
+	if _, err := b.HeadObject(ctx, storage.HeadObjectInput{Bucket: "mem-sse", Key: "ssec.bin"}); !errors.Is(err, storage.ErrSSECustomerKeyMissing) {
+		t.Fatalf("HeadObject SSE-C missing key err = %v, want ErrSSECustomerKeyMissing", err)
+	}
+	if _, err := b.HeadObject(ctx, storage.HeadObjectInput{
+		Bucket:               "mem-sse",
+		Key:                  "ssec.bin",
+		SSECustomerAlgorithm: sse.AlgorithmAES256,
+		SSECustomerKey:       keyB,
+		SSECustomerKeyMD5:    md5B,
+	}); !errors.Is(err, storage.ErrSSECustomerKeyMismatch) {
+		t.Fatalf("HeadObject SSE-C wrong key err = %v, want ErrSSECustomerKeyMismatch", err)
+	}
+	if _, err := b.HeadObject(ctx, storage.HeadObjectInput{
+		Bucket:            "mem-sse",
+		Key:               "ssec.bin",
+		SkipSSEValidation: true,
+	}); err != nil {
+		t.Fatalf("HeadObject SSE-C SkipSSEValidation (ACL): %v", err)
+	}
+
+	// Cross-mode copy SSE-C(keyA) -> SSE-S3 and SSE-C(keyA) -> SSE-C(keyB).
+	if _, err := b.CopyObject(ctx, storage.CopyObjectInput{
+		SourceBucket:                   "mem-sse",
+		SourceKey:                      "ssec.bin",
+		DestBucket:                     "mem-sse",
+		DestKey:                        "ssec-to-s3.bin",
+		CopySourceSSECustomerAlgorithm: sse.AlgorithmAES256,
+		CopySourceSSECustomerKey:       keyA,
+		CopySourceSSECustomerKeyMD5:    md5A,
+		SSEAlgorithm:                   sse.AlgorithmAES256,
+	}); err != nil {
+		t.Fatalf("CopyObject SSE-C->SSE-S3: %v", err)
+	}
+	if _, err := b.CopyObject(ctx, storage.CopyObjectInput{
+		SourceBucket:                   "mem-sse",
+		SourceKey:                      "ssec.bin",
+		DestBucket:                     "mem-sse",
+		DestKey:                        "ssec-to-keyB.bin",
+		CopySourceSSECustomerAlgorithm: sse.AlgorithmAES256,
+		CopySourceSSECustomerKey:       keyA,
+		CopySourceSSECustomerKeyMD5:    md5A,
+		SSECustomerAlgorithm:           sse.AlgorithmAES256,
+		SSECustomerKey:                 keyB,
+		SSECustomerKeyMD5:              md5B,
+	}); err != nil {
+		t.Fatalf("CopyObject SSE-C(A)->SSE-C(B): %v", err)
+	}
+	getB, err := b.GetObject(ctx, storage.GetObjectInput{
+		Bucket:               "mem-sse",
+		Key:                  "ssec-to-keyB.bin",
+		SSECustomerAlgorithm: sse.AlgorithmAES256,
+		SSECustomerKey:       keyB,
+		SSECustomerKeyMD5:    md5B,
+	})
+	if err != nil {
+		t.Fatalf("GetObject ssec-to-keyB: %v", err)
+	}
+	gotB, _ := io.ReadAll(getB.Body)
+	_ = getB.Body.Close()
+	if !bytes.Equal(gotB, payload) {
+		t.Fatalf("SSE-C re-keyed read mismatch")
+	}
+
+	// 3. Conflicting metadata on encrypted memory blob rejected by openMemSegmentRange (Finding #8).
+	badBlob := &memBlob{
+		encoding:          sse.EncodingAES256GCMv1,
+		wrappedDEK:        blobA.wrappedDEK,
+		sseCustomerKeyMD5: md5A,
+		noncePrefix:       blobA.noncePrefix,
+		chunkSize:         blobA.chunkSize,
+		size:              blobA.size,
+		storedSize:        blobA.storedSize,
+		data:              blobA.data,
+	}
+	if _, err := b.openMemSegmentRange(memSegment{blob: badBlob, size: 16}, nil); !errors.Is(err, storage.ErrCorruptedObject) {
+		t.Fatalf("openMemSegmentRange conflicting SSE metadata err = %v, want ErrCorruptedObject", err)
+	}
+
+	// 4. 0-byte SSE-S3 object remains readable even when KeyRing is disabled (Finding #9).
+	if _, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "mem-sse",
+		Key:           "empty-s3.bin",
+		ContentLength: 0,
+		Body:          bytes.NewReader(nil),
+		SSEAlgorithm:  sse.AlgorithmAES256,
+	}); err != nil {
+		t.Fatalf("PutObject empty SSE-S3: %v", err)
+	}
+	b.keyRing, _ = sse.NewKeyRing(false, "")
+	if _, err := b.HeadObject(ctx, storage.HeadObjectInput{Bucket: "mem-sse", Key: "empty-s3.bin"}); err != nil {
+		t.Fatalf("HeadObject 0-byte SSE-S3 with disabled keyring: %v", err)
+	}
+	getEmpty, err := b.GetObject(ctx, storage.GetObjectInput{Bucket: "mem-sse", Key: "empty-s3.bin"})
+	if err != nil {
+		t.Fatalf("GetObject 0-byte SSE-S3 with disabled keyring: %v", err)
+	}
+	_ = getEmpty.Body.Close()
+	if _, err := b.HeadObject(ctx, storage.HeadObjectInput{Bucket: "mem-sse", Key: "s3-a.bin"}); !errors.Is(err, storage.ErrCorruptedObject) {
+		t.Fatalf("HeadObject non-empty SSE-S3 with disabled keyring err = %v, want ErrCorruptedObject", err)
+	}
+}
+
+func TestMemoryZeroCopyErrorPreservesRefCountsAndGlobalMemUsed(t *testing.T) {
+	ctx := context.Background()
+	kr, err := sse.NewEphemeralKeyRing()
+	if err != nil {
+		t.Fatalf("NewEphemeralKeyRing: %v", err)
+	}
+	qm := quota.NewManager(quota.Config{MemoryMaxBytes: 16 << 20})
+	b := NewWithOptions(nil, qm, 0, kr)
+
+	if _, err := b.CreateBucket(ctx, storage.CreateBucketInput{Name: "mem-rc"}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	srcData := bytes.Repeat([]byte("corrupt-copy-src-"), 128)
+	if _, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "mem-rc",
+		Key:           "src.bin",
+		ContentLength: int64(len(srcData)),
+		Body:          bytes.NewReader(srcData),
+		SSEAlgorithm:  sse.AlgorithmAES256,
+	}); err != nil {
+		t.Fatalf("PutObject src: %v", err)
+	}
+
+	// Start SSE-S3 multipart upload and stage part 1 with valid data.
+	up, err := b.CreateMultipartUpload(ctx, storage.CreateMultipartUploadInput{
+		Bucket:       "mem-rc",
+		Key:          "dst.bin",
+		SSEAlgorithm: sse.AlgorithmAES256,
+	})
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload: %v", err)
+	}
+	part1Data := bytes.Repeat([]byte("old-part-one-"), 64)
+	if _, err := b.UploadPart(ctx, storage.UploadPartInput{
+		Bucket:        "mem-rc",
+		Key:           "dst.bin",
+		UploadID:      up.UploadID,
+		PartNumber:    1,
+		ContentLength: int64(len(part1Data)),
+		Body:          bytes.NewReader(part1Data),
+	}); err != nil {
+		t.Fatalf("UploadPart 1: %v", err)
+	}
+
+	// Corrupt src.bin's ciphertext in RAM so computeCopyPartETag / checksum fails on zero-copy SSE-S3 -> SSE-S3.
+	b.mu.Lock()
+	srcBlob := b.buckets["mem-rc"].objects["src.bin"][0].segments[0].blob
+	oldPartBlob := b.buckets["mem-rc"].uploads[up.UploadID].parts[1].segments[0].blob
+	srcBlob.data[0] ^= 0xff
+	beforeSrcRC := srcBlob.refCount
+	beforeOldPartRC := oldPartBlob.refCount
+	beforeGlobalMem := b.globalMemUsed
+	b.mu.Unlock()
+
+	// 1. Ranged UploadPartCopy overwriting part 1 MUST fail cleanly without leaking partSegs or double-releasing oldPart.
+	if _, err := b.UploadPartCopy(ctx, storage.UploadPartCopyInput{
+		SourceBucket:    "mem-rc",
+		SourceKey:       "src.bin",
+		DestBucket:      "mem-rc",
+		DestKey:         "dst.bin",
+		UploadID:        up.UploadID,
+		PartNumber:      1,
+		CopySourceRange: &storage.ByteRange{Start: 0, End: 127},
+	}); err == nil {
+		t.Fatal("expected UploadPartCopy over corrupted SSE-S3 source to fail")
+	}
+
+	b.mu.Lock()
+	if srcBlob.refCount != beforeSrcRC {
+		t.Fatalf("srcBlob.refCount = %d after failed UploadPartCopy, want %d", srcBlob.refCount, beforeSrcRC)
+	}
+	if oldPartBlob.refCount != beforeOldPartRC {
+		t.Fatalf("oldPartBlob.refCount = %d after failed UploadPartCopy, want %d", oldPartBlob.refCount, beforeOldPartRC)
+	}
+	if b.globalMemUsed != beforeGlobalMem {
+		t.Fatalf("globalMemUsed = %d after failed UploadPartCopy, want %d", b.globalMemUsed, beforeGlobalMem)
+	}
+	b.mu.Unlock()
+
+	// 2. CopyObject zero-copy with explicit checksum recomputation over corrupted SSE-S3 source MUST also preserve refCount.
+	if _, err := b.CopyObject(ctx, storage.CopyObjectInput{
+		SourceBucket:      "mem-rc",
+		SourceKey:         "src.bin",
+		DestBucket:        "mem-rc",
+		DestKey:           "copy-fail.bin",
+		SSEAlgorithm:      sse.AlgorithmAES256,
+		ChecksumAlgorithm: storage.ChecksumSHA256,
+	}); err == nil {
+		t.Fatal("expected CopyObject checksum recomputation over corrupted SSE-S3 source to fail")
+	}
+	b.mu.Lock()
+	if srcBlob.refCount != beforeSrcRC {
+		t.Fatalf("srcBlob.refCount = %d after failed CopyObject, want %d", srcBlob.refCount, beforeSrcRC)
+	}
+	if b.globalMemUsed != beforeGlobalMem {
+		t.Fatalf("globalMemUsed = %d after failed CopyObject, want %d", b.globalMemUsed, beforeGlobalMem)
+	}
+	b.mu.Unlock()
+
+	// 3. Aborting the multipart upload + deleting src.bin MUST return globalMemUsed to exactly 0!
+	if err := b.AbortMultipartUpload(ctx, storage.AbortMultipartUploadInput{
+		Bucket:   "mem-rc",
+		Key:      "dst.bin",
+		UploadID: up.UploadID,
+	}); err != nil {
+		t.Fatalf("AbortMultipartUpload: %v", err)
+	}
+	if _, err := b.DeleteObject(ctx, storage.DeleteObjectInput{Bucket: "mem-rc", Key: "src.bin"}); err != nil {
+		t.Fatalf("DeleteObject src.bin: %v", err)
+	}
+	if b.globalMemUsed != 0 {
+		t.Fatalf("globalMemUsed = %d after cleanup, want 0", b.globalMemUsed)
+	}
+}

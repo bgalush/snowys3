@@ -24,6 +24,7 @@ type APIError struct {
 	Message    string
 	Errors     map[string][]string
 	RunID      string
+	RawBody    []byte
 }
 
 func (e *APIError) Error() string {
@@ -220,7 +221,7 @@ func (c *ControlPlaneClient) DownloadToFile(ctx context.Context, path, destPath 
 
 func decodeAPIError(resp *http.Response) error {
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	apiErr := &APIError{StatusCode: resp.StatusCode}
+	apiErr := &APIError{StatusCode: resp.StatusCode, RawBody: raw}
 
 	var envelope struct {
 		Message string              `json:"message"`

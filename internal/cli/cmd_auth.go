@@ -41,9 +41,10 @@ type authSessionResponse struct {
 }
 
 type apiScrubberSummary struct {
-	State          string  `json:"state" yaml:"state"`
-	LastRunAt      *string `json:"last_run_at" yaml:"last_run_at"`
-	LastVerifiedAt *string `json:"last_verified_at" yaml:"last_verified_at"`
+	State             string  `json:"state" yaml:"state"`
+	LastRunAt         *string `json:"last_run_at" yaml:"last_run_at"`
+	LastVerifiedAt    *string `json:"last_verified_at" yaml:"last_verified_at"`
+	UnverifiableBlobs int64   `json:"unverifiable_blobs,omitempty" yaml:"unverifiable_blobs,omitempty"`
 }
 
 type apiAuditSummary struct {
@@ -356,7 +357,7 @@ func newStatusCmd() *cobra.Command {
 			if len(status.Audit.Sinks) > 0 {
 				auditSinks = strings.Join(status.Audit.Sinks, ",")
 			}
-			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+			rows := [][2]string{
 				{"STATUS", status.Status},
 				{"VERSION", status.Version},
 				{"BUCKETS", strconv.FormatInt(status.BucketsCount, 10)},
@@ -365,14 +366,20 @@ func newStatusCmd() *cobra.Command {
 				{"SCRUBBER_STATE", status.Scrubber.State},
 				{"SCRUBBER_LAST_RUN", FormatOptionalTimestamp(status.Scrubber.LastRunAt)},
 				{"SCRUBBER_LAST_VERIFIED", FormatOptionalTimestamp(status.Scrubber.LastVerifiedAt)},
-				{"AUDIT_LEVEL", auditLevel},
-				{"AUDIT_MODE", auditMode},
-				{"AUDIT_REDACT_PII", auditRedactPII},
-				{"AUDIT_SINKS", auditSinks},
-				{"AUDIT_HEALTHY", strconv.FormatBool(status.Audit.Healthy)},
-				{"AUDIT_DROPPED", strconv.FormatUint(status.Audit.DroppedTotal, 10)},
-				{"AUDIT_SINK_ERRORS", strconv.FormatUint(status.Audit.SinkErrorsTotal, 10)},
-			})
+			}
+			if status.Scrubber.UnverifiableBlobs > 0 {
+				rows = append(rows, [2]string{"SCRUBBER_UNVERIFIABLE_BLOBS", strconv.FormatInt(status.Scrubber.UnverifiableBlobs, 10)})
+			}
+			rows = append(rows,
+				[2]string{"AUDIT_LEVEL", auditLevel},
+				[2]string{"AUDIT_MODE", auditMode},
+				[2]string{"AUDIT_REDACT_PII", auditRedactPII},
+				[2]string{"AUDIT_SINKS", auditSinks},
+				[2]string{"AUDIT_HEALTHY", strconv.FormatBool(status.Audit.Healthy)},
+				[2]string{"AUDIT_DROPPED", strconv.FormatUint(status.Audit.DroppedTotal, 10)},
+				[2]string{"AUDIT_SINK_ERRORS", strconv.FormatUint(status.Audit.SinkErrorsTotal, 10)},
+			)
+			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, rows)
 		},
 	}
 

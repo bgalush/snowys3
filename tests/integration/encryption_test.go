@@ -20,6 +20,8 @@ import (
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/sse"
@@ -604,6 +606,21 @@ func verifySSECMultipartAndCopyPart(t *testing.T, ctx context.Context, client *s
 		t.Fatalf("UploadPartCopy(SSE-C): err=%v md5=%q", err, aws.ToString(up2.SSECustomerKeyMD5))
 	}
 
+	// Finding #5: CompleteMultipartUpload without SSE-C headers succeeds (AWS S3 compatible)
+	// and MUST NOT echo x-amz-server-side-encryption-customer-key-MD5 (no MD5 verification oracle).
+	var noKeyRespHeaders http.Header
+	captureHeaders := func(dst *http.Header) func(*middleware.Stack) error {
+		return func(stack *middleware.Stack) error {
+			return stack.Deserialize.Add(middleware.DeserializeMiddlewareFunc("captureResponseHeaders",
+				func(ctx context.Context, in middleware.DeserializeInput, next middleware.DeserializeHandler) (middleware.DeserializeOutput, middleware.Metadata, error) {
+					out, md, err := next.HandleDeserialize(ctx, in)
+					if resp, ok := out.RawResponse.(*smithyhttp.Response); ok && resp != nil {
+						*dst = resp.Header.Clone()
+					}
+					return out, md, err
+				}), middleware.Before)
+		}
+	}
 	if _, err := client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 		Bucket:   &bkt,
 		Key:      aws.String("mp-ssec.bin"),
@@ -614,8 +631,85 @@ func verifySSECMultipartAndCopyPart(t *testing.T, ctx context.Context, client *s
 				{PartNumber: aws.Int32(2), ETag: up2.CopyPartResult.ETag},
 			},
 		},
+	}, s3.WithAPIOptions(captureHeaders(&noKeyRespHeaders))); err != nil {
+		t.Fatalf("CompleteMultipartUpload(SSE-C without key): err=%v", err)
+	}
+	if gotMD5 := noKeyRespHeaders.Get("x-amz-server-side-encryption-customer-key-MD5"); gotMD5 != "" {
+		t.Fatalf("CompleteMultipartUpload without SSE-C key leaked MD5 header: %q", gotMD5)
+	}
+	if gotAlg := noKeyRespHeaders.Get("x-amz-server-side-encryption-customer-algorithm"); gotAlg != "" {
+		t.Fatalf("CompleteMultipartUpload without SSE-C key leaked algorithm header: %q", gotAlg)
+	}
+
+	// Finding #5: CompleteMultipartUpload WITH wrong SSE-C key rejected (403 AccessDenied),
+	// and WITH matching SSE-C key succeeds and echoes MD5.
+	mp2, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket:               &bkt,
+		Key:                  aws.String("mp-ssec-checked.bin"),
+		SSECustomerAlgorithm: aws.String("AES256"),
+		SSECustomerKey:       &keyA.b64,
+		SSECustomerKeyMD5:    &keyA.md5,
+	})
+	if err != nil {
+		t.Fatalf("CreateMultipartUpload(2): %v", err)
+	}
+	mp2p1, err := client.UploadPart(ctx, &s3.UploadPartInput{
+		Bucket:               &bkt,
+		Key:                  aws.String("mp-ssec-checked.bin"),
+		UploadId:             mp2.UploadId,
+		PartNumber:           aws.Int32(1),
+		Body:                 bytes.NewReader([]byte("part-check")),
+		SSECustomerAlgorithm: aws.String("AES256"),
+		SSECustomerKey:       &keyA.b64,
+		SSECustomerKeyMD5:    &keyA.md5,
+	})
+	if err != nil {
+		t.Fatalf("UploadPart(2): %v", err)
+	}
+	_, err = client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:   &bkt,
+		Key:      aws.String("mp-ssec-checked.bin"),
+		UploadId: mp2.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{
+			Parts: []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: mp2p1.ETag}},
+		},
+		SSECustomerAlgorithm: aws.String("AES256"),
+		SSECustomerKey:       &keyB.b64,
+		SSECustomerKeyMD5:    &keyB.md5,
+	})
+	assertS3Error(t, err, http.StatusForbidden, "AccessDenied")
+
+	var withKeyRespHeaders http.Header
+	if _, err := client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:   &bkt,
+		Key:      aws.String("mp-ssec-checked.bin"),
+		UploadId: mp2.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{
+			Parts: []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: mp2p1.ETag}},
+		},
+		SSECustomerAlgorithm: aws.String("AES256"),
+		SSECustomerKey:       &keyA.b64,
+		SSECustomerKeyMD5:    &keyA.md5,
+	}, s3.WithAPIOptions(captureHeaders(&withKeyRespHeaders))); err != nil {
+		t.Fatalf("CompleteMultipartUpload(SSE-C with matching key): %v", err)
+	}
+	if gotMD5 := withKeyRespHeaders.Get("x-amz-server-side-encryption-customer-key-MD5"); gotMD5 != keyA.md5 {
+		t.Fatalf("CompleteMultipartUpload with matching key MD5 header = %q, want %q", gotMD5, keyA.md5)
+	}
+
+	// Finding #6: GetObjectAcl and PutObjectAcl succeed on SSE-C objects without customer key headers!
+	if _, err := client.GetObjectAcl(ctx, &s3.GetObjectAclInput{
+		Bucket: &bkt,
+		Key:    aws.String("mp-ssec.bin"),
 	}); err != nil {
-		t.Fatalf("CompleteMultipartUpload(SSE-C): err=%v", err)
+		t.Fatalf("GetObjectAcl on SSE-C object without key: %v", err)
+	}
+	if _, err := client.PutObjectAcl(ctx, &s3.PutObjectAclInput{
+		Bucket: &bkt,
+		Key:    aws.String("mp-ssec.bin"),
+		ACL:    types.ObjectCannedACLPrivate,
+	}); err != nil {
+		t.Fatalf("PutObjectAcl on SSE-C object without key: %v", err)
 	}
 
 	// Read part 2 via ?partNumber=2 with keyA.
@@ -1060,5 +1154,21 @@ func TestS3EncryptionTamperedCiphertextReturns500AndAbortsMidStream(t *testing.T
 		if readErr == nil {
 			t.Fatalf("expected aborted stream error on tampered chunk 2, got clean EOF with %d/%d bytes", len(body), len(bigData))
 		}
+	}
+
+	// Finding #11: Mid-stream aborted GetObject MUST be counted as server_error / 5xx, NOT ok / 2xx!
+	var metricsBuf bytes.Buffer
+	if err := env.srv.Metrics.WritePrometheus(&metricsBuf); err != nil {
+		t.Fatalf("WritePrometheus: %v", err)
+	}
+	prom := metricsBuf.String()
+	if !strings.Contains(prom, `snowy_s3_operations_total{operation="GetObject",status="server_error"} 2`) {
+		t.Fatalf("expected 2 GetObject server_error ops (small 500 + big mid-stream abort), got:\n%s", prom)
+	}
+	if strings.Contains(prom, `snowy_s3_operations_total{operation="GetObject",status="ok"}`) {
+		t.Fatalf("aborted GetObject must NOT be counted as status=ok:\n%s", prom)
+	}
+	if !strings.Contains(prom, `snowy_http_requests_total{method="GET",plane="s3",status_class="5xx"} 2`) {
+		t.Fatalf("expected 2 GET s3 5xx HTTP requests (small 500 + big mid-stream abort), got:\n%s", prom)
 	}
 }
