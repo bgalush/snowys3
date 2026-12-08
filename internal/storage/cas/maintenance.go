@@ -31,6 +31,7 @@ type OrphanSweepResult struct {
 	StagingFilesRemoved int
 	BlobRowsRemoved     int
 	BlobFilesRemoved    int
+	RemovedBlobHashes   []string
 }
 
 // ScrubOutcome classifies the integrity verification outcome for a CAS blob.
@@ -100,8 +101,9 @@ func (b *Backend) SweepOrphansBefore(ctx context.Context, watermark time.Time) (
 		return res, err
 	}
 
-	rowsRemoved, err := b.sweepUnreferencedBlobRows(ctx)
+	rowsRemoved, rowHashes, err := b.sweepUnreferencedBlobRows(ctx)
 	res.BlobRowsRemoved = rowsRemoved
+	res.RemovedBlobHashes = append(res.RemovedBlobHashes, rowHashes...)
 	if err != nil {
 		return res, err
 	}
@@ -112,8 +114,9 @@ func (b *Backend) SweepOrphansBefore(ctx context.Context, watermark time.Time) (
 		return res, err
 	}
 
-	filesRemoved, err := b.sweepUnreferencedBlobFiles(ctx, watermark)
+	filesRemoved, fileHashes, err := b.sweepUnreferencedBlobFiles(ctx, watermark)
 	res.BlobFilesRemoved = filesRemoved
+	res.RemovedBlobHashes = appendUniqueStrings(res.RemovedBlobHashes, fileHashes)
 	if err != nil {
 		return res, err
 	}
@@ -121,13 +124,32 @@ func (b *Backend) SweepOrphansBefore(ctx context.Context, watermark time.Time) (
 	return res, nil
 }
 
-func (b *Backend) sweepUnreferencedBlobRows(ctx context.Context) (int, error) {
+func appendUniqueStrings(dst, src []string) []string {
+	if len(src) == 0 {
+		return dst
+	}
+	seen := make(map[string]struct{}, len(dst)+len(src))
+	for _, s := range dst {
+		seen[s] = struct{}{}
+	}
+	for _, s := range src {
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		dst = append(dst, s)
+	}
+	return dst
+}
+
+func (b *Backend) sweepUnreferencedBlobRows(ctx context.Context) (int, []string, error) {
 	removed := 0
+	var hashes []string
 	var lastID int64
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return removed, err
+			return removed, hashes, err
 		}
 
 		refs, err := db.Select[blobRef](ctx, `
@@ -141,28 +163,29 @@ func (b *Backend) sweepUnreferencedBlobRows(ctx context.Context) (int, error) {
 			LIMIT ?
 		`, lastID, orphanBlobRowBatchSize)
 		if err != nil {
-			return removed, fmt.Errorf("query unreferenced blob rows: %w", err)
+			return removed, hashes, fmt.Errorf("query unreferenced blob rows: %w", err)
 		}
 		if len(refs) == 0 {
-			return removed, nil
+			return removed, hashes, nil
 		}
 
 		for _, ref := range refs {
 			if err := ctx.Err(); err != nil {
-				return removed, err
+				return removed, hashes, err
 			}
 			lastID = ref.ID
 			deleted, err := b.sweepSingleBlobRow(ctx, ref)
 			if err != nil {
-				return removed, err
+				return removed, hashes, err
 			}
 			if deleted {
 				removed++
+				hashes = append(hashes, ref.SHA256)
 			}
 		}
 
 		if len(refs) < orphanBlobRowBatchSize {
-			return removed, nil
+			return removed, hashes, nil
 		}
 	}
 }
@@ -285,24 +308,25 @@ func (b *Backend) sweepStagingEntry(stagingDir, name string, watermark time.Time
 	return true, nil
 }
 
-func (b *Backend) sweepUnreferencedBlobFiles(ctx context.Context, watermark time.Time) (int, error) {
+func (b *Backend) sweepUnreferencedBlobFiles(ctx context.Context, watermark time.Time) (int, []string, error) {
 	if watermark.IsZero() {
-		return 0, nil
+		return 0, nil, nil
 	}
 
 	blobsDir := b.dirs.CASBlobsDir()
 	shards, err := os.ReadDir(blobsDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
+			return 0, nil, nil
 		}
-		return 0, fmt.Errorf("read cas blobs dir: %w", err)
+		return 0, nil, fmt.Errorf("read cas blobs dir: %w", err)
 	}
 
 	removed := 0
+	var hashes []string
 	for _, shard := range shards {
 		if err := ctx.Err(); err != nil {
-			return removed, err
+			return removed, hashes, err
 		}
 		shardName := shard.Name()
 		if !isLowerHexOfLen(shardName, 2) {
@@ -314,46 +338,49 @@ func (b *Backend) sweepUnreferencedBlobFiles(ctx context.Context, watermark time
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			return removed, fmt.Errorf("stat cas shard dir %q: %w", shardName, err)
+			return removed, hashes, fmt.Errorf("stat cas shard dir %q: %w", shardName, err)
 		}
 		if !shardInfo.IsDir() || shardInfo.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
 
-		n, err := b.sweepBlobShardDir(ctx, shardPath, shardName, watermark)
+		n, shardHashes, err := b.sweepBlobShardDir(ctx, shardPath, shardName, watermark)
 		removed += n
+		hashes = append(hashes, shardHashes...)
 		if err != nil {
-			return removed, err
+			return removed, hashes, err
 		}
 	}
 
-	return removed, nil
+	return removed, hashes, nil
 }
 
-func (b *Backend) sweepBlobShardDir(ctx context.Context, shardPath, shardName string, watermark time.Time) (int, error) {
+func (b *Backend) sweepBlobShardDir(ctx context.Context, shardPath, shardName string, watermark time.Time) (int, []string, error) {
 	entries, err := os.ReadDir(shardPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
+			return 0, nil, nil
 		}
-		return 0, fmt.Errorf("read cas shard dir %q: %w", shardName, err)
+		return 0, nil, fmt.Errorf("read cas shard dir %q: %w", shardName, err)
 	}
 
 	removed := 0
+	var hashes []string
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return removed, err
+			return removed, hashes, err
 		}
 		deleted, err := b.sweepBlobShardEntry(ctx, shardPath, shardName, entry.Name(), watermark)
 		if err != nil {
-			return removed, err
+			return removed, hashes, err
 		}
 		if deleted {
 			removed++
+			hashes = append(hashes, entry.Name())
 		}
 	}
 
-	return removed, nil
+	return removed, hashes, nil
 }
 
 func (b *Backend) sweepBlobShardEntry(ctx context.Context, shardPath, shardName, fileName string, watermark time.Time) (bool, error) {

@@ -108,7 +108,11 @@ func (rc *requestContext) handleCreateBucket() error {
 		return err
 	}
 	if wErr := rc.svc.NotifyBucketCreated(rc.ctx(), created); wErr != nil {
-		slog.WarnContext(rc.ctx(), "attach live watcher to created bucket failed", "bucket", created.Name, "error", wErr)
+		logger := rc.h.cfg.Logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.WarnContext(rc.ctx(), "attach live watcher to created bucket failed", "request_id", rc.reqID, "bucket", created.Name, "error", wErr)
 	}
 
 	rc.w.Header().Set("Location", "/"+rc.target.Bucket)
@@ -941,6 +945,7 @@ func (rc *requestContext) handleDeleteObjects() error {
 	if err != nil {
 		return err
 	}
+	rc.audit.bypassGovernance = bypass
 	if bypass {
 		if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
 			return err

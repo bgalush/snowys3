@@ -34,16 +34,16 @@ func (h *handler) credentialResolver(svc *services.Services) sigv4.CredentialRes
 // authenticateRequest verifies SigV4 header or presigned URL authentication when present.
 // Unsigned requests return (nil, nil). Malformed, invalid, or expired SigV4 requests ALWAYS
 // return an error and MUST NEVER fall back to anonymous_access.
-func (h *handler) authenticateRequest(ctx context.Context, r *http.Request, svc *services.Services) (*sigv4.VerifiedRequest, error) {
+func (h *handler) authenticateRequest(ctx context.Context, r *http.Request, svc *services.Services) (*sigv4.VerifiedRequest, sigv4.AuthMode, error) {
 	mode, err := sigv4.DetectAuthMode(r)
 	if err != nil {
 		recordAuthOutcome(svc, metrics.AuthMechanismSigV4Header, metrics.AuthOutcomeInvalid)
-		return nil, err
+		return nil, sigv4.AuthHeader, err
 	}
 
 	switch mode {
 	case sigv4.AuthNone:
-		return nil, nil
+		return nil, sigv4.AuthNone, nil
 	case sigv4.AuthHeader, sigv4.AuthPresigned:
 		mechanism := authMechanismForMode(mode)
 		verified, verifyErr := sigv4.VerifyRequest(ctx, r, h.credentialResolver(svc), sigv4.VerifyOptions{
@@ -51,13 +51,13 @@ func (h *handler) authenticateRequest(ctx context.Context, r *http.Request, svc 
 		})
 		if verifyErr != nil {
 			recordAuthOutcome(svc, mechanism, authOutcomeForError(verifyErr))
-			return nil, verifyErr
+			return nil, mode, verifyErr
 		}
 		recordAuthOutcome(svc, mechanism, metrics.AuthOutcomeSuccess)
-		return verified, nil
+		return verified, mode, nil
 	default:
 		recordAuthOutcome(svc, metrics.AuthMechanismOther, metrics.AuthOutcomeInvalid)
-		return nil, ErrInvalidArgument
+		return nil, mode, ErrInvalidArgument
 	}
 }
 

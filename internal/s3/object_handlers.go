@@ -334,6 +334,8 @@ func (rc *requestContext) handlePutObject() error {
 		return err
 	}
 
+	rc.audit.bytesIn = obj.Size
+	rc.recordAuditObject(obj)
 	rc.w.Header().Set("ETag", QuoteETag(obj.ETag))
 	setWriteVersionHeader(rc.w, bkt, obj.VersionID)
 	emitComputedChecksumHeader(rc.w, obj.Checksum)
@@ -413,6 +415,7 @@ func (rc *requestContext) handleGetObject() error {
 	}
 	defer clear(firstChunk)
 
+	rc.recordAuditObject(out.Object)
 	status := writeObjectHeaders(rc.w, out.Object, out.ContentRange, ov, partNumber, rc.verified != nil, includeChecksum)
 	setReadVersionHeader(rc.w, bkt, out.Object.VersionID)
 	rc.w.WriteHeader(status)
@@ -424,7 +427,7 @@ func (rc *requestContext) handleGetObject() error {
 	readErr, writeErr := streamObjectBodyWithIdleTimeout(rc.w, firstChunk, remBody, rc.h.cfg.IdleTimeout)
 	if readErr != nil {
 		if rc.h.cfg.Logger != nil {
-			rc.h.cfg.Logger.Warn("s3 get object stream read failed",
+			rc.h.cfg.Logger.WarnContext(rc.ctx(), "s3 get object stream read failed",
 				"request_id", rc.reqID,
 				"bucket", bkt.Name,
 				"error", readErr,
@@ -433,7 +436,7 @@ func (rc *requestContext) handleGetObject() error {
 		panic(http.ErrAbortHandler)
 	}
 	if writeErr != nil && rc.h.cfg.Logger != nil {
-		rc.h.cfg.Logger.Warn("s3 get object stream interrupted",
+		rc.h.cfg.Logger.WarnContext(rc.ctx(), "s3 get object stream interrupted",
 			"request_id", rc.reqID,
 			"bucket", bkt.Name,
 			"error", writeErr,
@@ -499,6 +502,7 @@ func (rc *requestContext) handleHeadObject() error {
 		resolvedRange = &rr
 	}
 
+	rc.recordAuditObject(obj)
 	status := writeObjectHeaders(rc.w, obj, resolvedRange, ov, partNumber, rc.verified != nil, includeChecksum)
 	setReadVersionHeader(rc.w, bkt, obj.VersionID)
 	rc.w.WriteHeader(status)
@@ -559,6 +563,7 @@ func (rc *requestContext) handleGetObjectAttributes() error {
 	}
 
 	obj := out.Object
+	rc.recordAuditObject(obj)
 	var checksumXML *GetObjectAttributesChecksumXML
 	if attrs.Checksum {
 		checksumXML = BuildGetObjectAttributesChecksumXML(obj.Checksum.Algorithm, obj.Checksum.Value, string(obj.Checksum.Type))
@@ -614,6 +619,7 @@ func (rc *requestContext) handleDeleteObject() error {
 	if err != nil {
 		return err
 	}
+	rc.audit.bypassGovernance = bypass
 	if bypass {
 		if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
 			return err
@@ -633,6 +639,7 @@ func (rc *requestContext) handleDeleteObject() error {
 		rc.w.Header().Set("x-amz-delete-marker", "true")
 	}
 	if out.VersionID != "" {
+		rc.audit.versionID = out.VersionID
 		rc.w.Header().Set("x-amz-version-id", out.VersionID)
 	}
 	rc.w.WriteHeader(http.StatusNoContent)
@@ -766,6 +773,8 @@ func (rc *requestContext) handleCopyObject() error {
 		return err
 	}
 
+	rc.audit.bytesIn = obj.Size
+	rc.recordAuditObject(obj)
 	if obj.CopySourceVersionID != "" {
 		rc.w.Header().Set("x-amz-copy-source-version-id", obj.CopySourceVersionID)
 	}
@@ -821,6 +830,9 @@ func (rc *requestContext) handleGetObjectTagging() error {
 	if err != nil {
 		return err
 	}
+	if out.VersionID != "" {
+		rc.audit.versionID = out.VersionID
+	}
 	setReadVersionHeader(rc.w, bkt, out.VersionID)
 	return rc.writeXML(http.StatusOK, BuildTaggingXML(out.Tags))
 }
@@ -862,6 +874,9 @@ func (rc *requestContext) handlePutObjectTagging() error {
 	if err != nil {
 		return err
 	}
+	if out.VersionID != "" {
+		rc.audit.versionID = out.VersionID
+	}
 	setReadVersionHeader(rc.w, bkt, out.VersionID)
 	rc.w.WriteHeader(http.StatusOK)
 	return nil
@@ -890,6 +905,9 @@ func (rc *requestContext) handleDeleteObjectTagging() error {
 	})
 	if err != nil {
 		return err
+	}
+	if out.VersionID != "" {
+		rc.audit.versionID = out.VersionID
 	}
 	setReadVersionHeader(rc.w, bkt, out.VersionID)
 	rc.w.WriteHeader(http.StatusNoContent)
@@ -944,6 +962,7 @@ func (rc *requestContext) handleRenameObject() error {
 		return err
 	}
 
+	rc.recordAuditObject(obj)
 	rc.w.Header().Set("ETag", QuoteETag(obj.ETag))
 	rc.w.WriteHeader(http.StatusOK)
 	return nil

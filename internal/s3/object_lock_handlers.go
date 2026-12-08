@@ -133,6 +133,7 @@ func (rc *requestContext) handlePutObjectRetention() error {
 	if err != nil {
 		return err
 	}
+	rc.audit.bypassGovernance = bypass
 	if bypass {
 		if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
 			return err

@@ -7,6 +7,7 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/web"
 
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/services"
 )
@@ -29,13 +30,14 @@ type ScrubberSummary struct {
 
 // Response is the JSON payload returned by GET /snowy/api/v1/status.
 type Response struct {
-	Status           string          `json:"status"`
-	Version          string          `json:"version"`
-	LaravelVersion   string          `json:"laravel_version"`
-	BucketsCount     int64           `json:"buckets_count"`
-	CorruptedObjects int64           `json:"corrupted_objects"`
-	CorruptedBlobs   int64           `json:"corrupted_blobs"`
-	Scrubber         ScrubberSummary `json:"scrubber"`
+	Status           string               `json:"status"`
+	Version          string               `json:"version"`
+	LaravelVersion   string               `json:"laravel_version"`
+	BucketsCount     int64                `json:"buckets_count"`
+	CorruptedObjects int64                `json:"corrupted_objects"`
+	CorruptedBlobs   int64                `json:"corrupted_blobs"`
+	Scrubber         ScrubberSummary      `json:"scrubber"`
+	Audit            audit.StatusSnapshot `json:"audit"`
 }
 
 // Show handles GET /snowy/api/v1/status.
@@ -70,6 +72,13 @@ func Build(ctx context.Context, version string, reg *metrics.Registry) (Response
 		lastRunAt = reg.ScrubberLastRun()
 	}
 
+	var auditStatus audit.StatusSnapshot
+	if svc := services.From(ctx); svc != nil && svc.Audit != nil {
+		auditStatus = svc.Audit.Status()
+	} else {
+		auditStatus = (*audit.Dispatcher)(nil).Status()
+	}
+
 	overallStatus := StatusOK
 	scrubberState := ScrubberStateIdle
 	if integrity.CorruptedObjects > 0 || integrity.CorruptedBlobs > 0 {
@@ -77,6 +86,9 @@ func Build(ctx context.Context, version string, reg *metrics.Registry) (Response
 		scrubberState = ScrubberStateDegraded
 	} else if lastRunAt != nil {
 		scrubberState = ScrubberStateHealthy
+	}
+	if auditStatus.Enabled && !auditStatus.Healthy {
+		overallStatus = StatusDegraded
 	}
 
 	return Response{
@@ -91,5 +103,6 @@ func Build(ctx context.Context, version string, reg *metrics.Registry) (Response
 			LastRunAt:      lastRunAt,
 			LastVerifiedAt: integrity.LastVerifiedAt,
 		},
+		Audit: auditStatus,
 	}, nil
 }

@@ -44,6 +44,7 @@ import (
 	"github.com/aws/smithy-go"
 	"go.laravel.com/db"
 
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/services"
@@ -76,6 +77,21 @@ type serverOptions struct {
 	trustedProxies          []string
 	publicURL               string
 	skipBootstrap           bool
+	logLevel                string
+	logFormat               string
+	logWriter               io.Writer
+	useDefaultLogger        bool
+	auditLevel              string
+	auditMode               string
+	auditLogPath            string
+	auditStdout             bool
+	auditLogMaxSize         *int64
+	auditLogMaxBackups      *int
+	auditLogMaxAge          *time.Duration
+	auditLogCompress        *bool
+	auditRedactPII          string
+	auditStdoutWriter       io.Writer
+	auditSinks              []audit.Sink
 }
 
 type serverOpt func(*serverOptions)
@@ -125,6 +141,35 @@ func withPublicURL(publicURL string) serverOpt {
 
 func withSkipBootstrap() serverOpt {
 	return func(o *serverOptions) { o.skipBootstrap = true }
+}
+
+func withAuditLevel(level string) serverOpt {
+	return func(o *serverOptions) { o.auditLevel = level }
+}
+
+func withAuditMode(mode string) serverOpt {
+	return func(o *serverOptions) { o.auditMode = mode }
+}
+
+func withAuditRedactPII(mode string) serverOpt {
+	return func(o *serverOptions) { o.auditRedactPII = mode }
+}
+
+func withAuditStdoutWriter(w io.Writer) serverOpt {
+	return func(o *serverOptions) { o.auditStdoutWriter = w }
+}
+
+func withAuditSinks(sinks ...audit.Sink) serverOpt {
+	return func(o *serverOptions) { o.auditSinks = sinks }
+}
+
+func withDiagnosticLog(level, format string, w io.Writer) serverOpt {
+	return func(o *serverOptions) {
+		o.logLevel = level
+		o.logFormat = format
+		o.logWriter = w
+		o.useDefaultLogger = true
+	}
 }
 
 type testEnv struct {
@@ -189,6 +234,15 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 	var bootstrapBuf bytes.Buffer
 	srvCtx, cancel := context.WithCancel(context.Background())
 
+	auditStdoutWriter := cfgOpts.auditStdoutWriter
+	if auditStdoutWriter == nil {
+		auditStdoutWriter = io.Discard
+	}
+	var logger *slog.Logger
+	if !cfgOpts.useDefaultLogger {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+
 	srv, err := server.New(srvCtx, server.Config{
 		DataDir:                 dataDir,
 		ListenAddr:              addr,
@@ -205,7 +259,21 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 		DefaultBucketType:       cfgOpts.defaultBucketType,
 		AllowMemberBucketCreate: cfgOpts.allowMemberBucketCreate,
 		ShutdownTimeout:         5 * time.Second,
-		Logger:                  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		LogLevel:                cfgOpts.logLevel,
+		LogFormat:               cfgOpts.logFormat,
+		LogWriter:               cfgOpts.logWriter,
+		Logger:                  logger,
+		AuditLevel:              cfgOpts.auditLevel,
+		AuditMode:               cfgOpts.auditMode,
+		AuditLogPath:            cfgOpts.auditLogPath,
+		AuditStdout:             cfgOpts.auditStdout,
+		AuditLogMaxSize:         cfgOpts.auditLogMaxSize,
+		AuditLogMaxBackups:      cfgOpts.auditLogMaxBackups,
+		AuditLogMaxAge:          cfgOpts.auditLogMaxAge,
+		AuditLogCompress:        cfgOpts.auditLogCompress,
+		AuditRedactPII:          cfgOpts.auditRedactPII,
+		AuditStdoutWriter:       auditStdoutWriter,
+		AuditSinks:              cfgOpts.auditSinks,
 	})
 	if err != nil {
 		cancel()

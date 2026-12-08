@@ -2,6 +2,8 @@ package watch
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/filetree"
@@ -200,6 +203,7 @@ type Config struct {
 	Store      *storage.Store
 	Reconciler Reconciler
 	Debounce   time.Duration
+	Audit      *audit.Dispatcher
 	Logger     *slog.Logger
 }
 
@@ -229,6 +233,7 @@ type Watcher struct {
 	store      *storage.Store
 	reconciler Reconciler
 	debounce   time.Duration
+	audit      *audit.Dispatcher
 	logger     *slog.Logger
 
 	mu                sync.Mutex
@@ -290,6 +295,7 @@ func New(cfg Config) (*Watcher, error) {
 		store:      cfg.Store,
 		reconciler: cfg.Reconciler,
 		debounce:   debounce,
+		audit:      cfg.Audit,
 		logger:     logger,
 	}, nil
 }
@@ -931,11 +937,11 @@ func (w *Watcher) handleWatchError(err error) {
 		return
 	}
 	if errors.Is(err, fsnotify.ErrEventOverflow) {
-		w.logger.Warn("filesystem watch event queue overflow; scheduling catch-up scan", "error", err)
+		w.logger.WarnContext(w.runCtx, "filesystem watch event queue overflow; scheduling catch-up scan", "error", err)
 		w.scheduleOverflowRecovery()
 		return
 	}
-	w.logger.Warn("filesystem watch error", "error", err)
+	w.logger.WarnContext(w.runCtx, "filesystem watch error", "error", err)
 }
 
 func (w *Watcher) inspectCreatedPath(bucketName, relKey string) bool {
@@ -1157,8 +1163,9 @@ func (w *Watcher) popReadyKey() (debounceKey, bool) {
 }
 
 func (w *Watcher) runOverflowRecovery() {
+	runID := newWatchRunID()
 	if err := w.rewatchBucketsDir(); err != nil && w.runCtx.Err() == nil {
-		w.logger.Warn("rewatch buckets dir after overflow failed", "error", err)
+		w.logger.WarnContext(w.runCtx, "rewatch buckets dir after overflow failed", "run_id", runID, "error", err)
 	}
 	states := w.snapshotBucketStates()
 	for _, bs := range states {
@@ -1167,25 +1174,34 @@ func (w *Watcher) runOverflowRecovery() {
 		}
 		w.clearBucketWatches(bs.bucket.Name)
 		if err := w.attachBucketTree(bs.bucket.Name, false); err != nil && !errors.Is(err, os.ErrNotExist) && bs.ctx.Err() == nil {
-			w.logger.Warn("rewatch bucket after overflow failed", "bucket", bs.bucket.Name, "error", err)
+			w.logger.WarnContext(bs.ctx, "rewatch bucket after overflow failed", "run_id", runID, "bucket", bs.bucket.Name, "error", err)
 		}
 		if err := w.reconciler.MarkDirtyAndCatchUp(bs.ctx, bs.bucket); err != nil && bs.ctx.Err() == nil {
-			w.logger.Warn("overflow catch-up scan failed", "bucket", bs.bucket.Name, "error", err)
+			w.logger.WarnContext(bs.ctx, "overflow catch-up scan failed", "run_id", runID, "bucket", bs.bucket.Name, "error", err)
+			w.emitWatchAudit(bs.ctx, runID, "Watch.CatchUpScan", bs.bucket.Name, "", "CatchUpScanError")
+		} else if bs.ctx.Err() == nil {
+			w.logger.InfoContext(bs.ctx, "overflow catch-up scan completed", "run_id", runID, "bucket", bs.bucket.Name)
+			w.emitWatchAudit(bs.ctx, runID, "Watch.CatchUpScan", bs.bucket.Name, "", "")
 		}
 	}
 }
 
 func (w *Watcher) runBucketRecovery(bucketName string) {
+	runID := newWatchRunID()
 	bs, ok := w.lookupBucketState(bucketName)
 	if !ok || bs.ctx.Err() != nil {
 		return
 	}
 	w.clearBucketWatches(bucketName)
 	if err := w.attachBucketTree(bucketName, false); err != nil && !errors.Is(err, os.ErrNotExist) && bs.ctx.Err() == nil {
-		w.logger.Warn("rewatch bucket root after change failed", "bucket", bucketName, "error", err)
+		w.logger.WarnContext(bs.ctx, "rewatch bucket root after change failed", "run_id", runID, "bucket", bucketName, "error", err)
 	}
 	if err := w.reconciler.MarkDirtyAndCatchUp(bs.ctx, bs.bucket); err != nil && bs.ctx.Err() == nil {
-		w.logger.Warn("bucket root recovery catch-up scan failed", "bucket", bucketName, "error", err)
+		w.logger.WarnContext(bs.ctx, "bucket root recovery catch-up scan failed", "run_id", runID, "bucket", bucketName, "error", err)
+		w.emitWatchAudit(bs.ctx, runID, "Watch.CatchUpScan", bucketName, "", "CatchUpScanError")
+	} else if bs.ctx.Err() == nil {
+		w.logger.InfoContext(bs.ctx, "bucket root recovery catch-up scan completed", "run_id", runID, "bucket", bucketName)
+		w.emitWatchAudit(bs.ctx, runID, "Watch.CatchUpScan", bucketName, "", "")
 	}
 }
 
@@ -1257,8 +1273,13 @@ func (w *Watcher) reconcileKey(dk debounceKey) {
 		return
 	}
 
+	runID := newWatchRunID()
 	if syncErr := w.reconciler.SyncFile(bs.ctx, bs.bucket, safeKey); syncErr != nil && bs.ctx.Err() == nil {
-		w.logger.Warn("watch sync file failed", "bucket", dk.bucket, "key", safeKey, "error", syncErr)
+		w.logger.WarnContext(bs.ctx, "watch sync file failed", "run_id", runID, "bucket", dk.bucket, "key", safeKey, "error", syncErr)
+		w.emitWatchAudit(bs.ctx, runID, "Watch.SyncFile", dk.bucket, safeKey, "SyncError")
+	} else if bs.ctx.Err() == nil {
+		w.logger.DebugContext(bs.ctx, "watch synced file", "run_id", runID, "bucket", dk.bucket, "key", safeKey)
+		w.emitWatchAudit(bs.ctx, runID, "Watch.SyncFile", dk.bucket, safeKey, "")
 	}
 }
 
@@ -1268,15 +1289,41 @@ func (w *Watcher) reconcileStatError(bs *bucketState, safeKey string, statErr er
 		return
 	}
 	if bs.ctx.Err() == nil {
-		w.logger.Warn("watch lstat path failed", "bucket", bs.bucket.Name, "key", safeKey, "error", statErr)
+		w.logger.WarnContext(bs.ctx, "watch lstat path failed", "bucket", bs.bucket.Name, "key", safeKey, "error", statErr)
 	}
 }
 
 func (w *Watcher) prunePath(bs *bucketState, safeKey string) {
+	runID := newWatchRunID()
 	w.removeDirWatchesUnder(bs.bucket.Name, filepath.Join(bs.rootDir, filepath.FromSlash(safeKey)))
 	if pruneErr := w.reconciler.PrunePath(bs.ctx, bs.bucket, safeKey); pruneErr != nil && bs.ctx.Err() == nil {
-		w.logger.Warn("watch prune path failed", "bucket", bs.bucket.Name, "key", safeKey, "error", pruneErr)
+		w.logger.WarnContext(bs.ctx, "watch prune path failed", "run_id", runID, "bucket", bs.bucket.Name, "key", safeKey, "error", pruneErr)
+		w.emitWatchAudit(bs.ctx, runID, "Watch.PrunePath", bs.bucket.Name, safeKey, "PruneError")
+	} else if bs.ctx.Err() == nil {
+		w.logger.DebugContext(bs.ctx, "watch pruned path", "run_id", runID, "bucket", bs.bucket.Name, "key", safeKey)
+		w.emitWatchAudit(bs.ctx, runID, "Watch.PrunePath", bs.bucket.Name, safeKey, "")
 	}
+}
+
+func newWatchRunID() string {
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	return "watch-" + hex.EncodeToString(raw[:])
+}
+
+func (w *Watcher) emitWatchAudit(ctx context.Context, runID, action, bucket, key, errCode string) {
+	if w.audit == nil || !w.audit.ShouldAudit(audit.CategorySystemMutation) {
+		return
+	}
+	_ = w.audit.EmitOutcome(ctx, audit.Event{
+		RunID:     runID,
+		Category:  audit.CategorySystemMutation,
+		Action:    action,
+		Actor:     audit.Actor{AuthType: audit.AuthTypeSystem},
+		Bucket:    bucket,
+		Key:       key,
+		ErrorCode: errCode,
+	})
 }
 
 func lstatNoSymlinkPath(root *os.Root, safeKey string) (os.FileInfo, bool, error) {

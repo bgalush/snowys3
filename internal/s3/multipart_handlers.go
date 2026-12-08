@@ -177,6 +177,7 @@ func (rc *requestContext) handleUploadPart() error {
 		return err
 	}
 
+	rc.audit.bytesIn = part.Size
 	rc.w.Header().Set("ETag", QuoteETag(part.ETag))
 	emitComputedChecksumHeader(rc.w, part.Checksum)
 	writeSSEResponseHeaders(rc.w.Header(), part.SSEAlgorithm, part.SSECustomerAlgorithm, part.SSECustomerKeyMD5)
@@ -271,6 +272,7 @@ func (rc *requestContext) handleUploadPartCopy() error {
 	if err != nil {
 		return err
 	}
+	rc.audit.bytesIn = part.Size
 	if part.CopySourceVersionID != "" {
 		rc.w.Header().Set("x-amz-copy-source-version-id", part.CopySourceVersionID)
 	}
@@ -330,6 +332,8 @@ func (rc *requestContext) handleCompleteMultipartUpload() error {
 		return err
 	}
 
+	rc.audit.bytesIn = obj.Size
+	rc.recordAuditObject(obj)
 	rc.w.Header().Set("ETag", QuoteETag(obj.ETag))
 	setWriteVersionHeader(rc.w, bkt, obj.VersionID)
 	writeObjectSSEResponseHeaders(rc.w.Header(), obj)

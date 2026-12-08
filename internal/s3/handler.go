@@ -17,6 +17,7 @@ import (
 
 	"go.laravel.com/model"
 
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/sigv4"
 	"github.com/bgalush/snowys3/internal/sse"
@@ -37,8 +38,12 @@ type Config struct {
 	IdleTimeout time.Duration
 	// BaseURL optionally overrides external URL generation for Location XML elements.
 	BaseURL func(*http.Request) string
+	// ClientIP optionally resolves the caller IP honoring trusted reverse proxies.
+	ClientIP func(*http.Request) string
 	// DevMode indicates ephemeral development mode (allows plaintext HTTP SSE-C requests).
 	DevMode bool
+	// Audit optionally overrides the audit dispatcher (falls back to services.From(ctx).Audit).
+	Audit *audit.Dispatcher
 	// Logger optionally receives internal error diagnostics.
 	Logger *slog.Logger
 	// Now optionally overrides the wall clock used during SigV4 verification.
@@ -159,6 +164,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r:     r,
 		reqID: reqID,
 		op:    metrics.S3OpUnknown,
+		audit: s3AuditState{started: time.Now()},
 	}
 	defer rc.recordOperationMetric()
 
@@ -182,9 +188,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	verified, err := h.authenticateRequest(r.Context(), r, svc)
+	verified, authMode, err := h.authenticateRequest(r.Context(), r, svc)
 	if err != nil {
 		rc.writeError(err)
+		rc.emitAuthFailureAudit(authMode, err)
 		return
 	}
 	if verified != nil {
@@ -198,6 +205,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rc.op = entry.op
+	rc.audit.category, rc.audit.action = classifyS3Request(rc.target, r.Method, entry.op)
+
+	if err := rc.emitAuditIntent(); err != nil {
+		rc.writeError(NewError(http.StatusServiceUnavailable, "ServiceUnavailable", "Audit logging is temporarily unavailable."))
+		return
+	}
+	defer rc.emitAuditOutcome()
 
 	if err := entry.handler(rc); err != nil {
 		rc.writeError(err)
@@ -312,6 +326,7 @@ type requestContext struct {
 	op                string
 	errStatusOverride string
 	corsApplied       bool
+	audit             s3AuditState
 }
 
 func (rc *requestContext) ctx() context.Context {
@@ -400,11 +415,17 @@ func (rc *requestContext) writeError(err error) {
 	}
 	rc.applyBucketCORS(nil)
 	apiErr := MapError(err)
+	if apiErr != nil {
+		rc.audit.errorCode = apiErr.Code
+	}
 	if apiErr != nil && apiErr.Status >= http.StatusInternalServerError && rc.h.cfg.Logger != nil {
-		rc.h.cfg.Logger.Error("s3 request internal error",
+		rc.h.cfg.Logger.ErrorContext(rc.ctx(), "s3 request internal error",
 			"request_id", rc.reqID,
 			"operation", rc.op,
 			"method", rc.r.Method,
+			"bucket", rc.target.Bucket,
+			"status_code", apiErr.Status,
+			"error_code", apiErr.Code,
 			"error", err,
 		)
 	}
@@ -598,12 +619,13 @@ func validateBucketOwnerEnforcedACL(h http.Header) error {
 	return nil
 }
 
-// statusWriter wraps http.ResponseWriter to capture the HTTP status code while
-// exposing Unwrap() for http.ResponseController.
+// statusWriter wraps http.ResponseWriter to capture the HTTP status code and response
+// byte count while exposing Unwrap() for http.ResponseController.
 type statusWriter struct {
 	http.ResponseWriter
-	status      int
-	wroteHeader bool
+	status       int
+	wroteHeader  bool
+	bytesWritten int64
 }
 
 func (sw *statusWriter) WriteHeader(code int) {
@@ -618,7 +640,9 @@ func (sw *statusWriter) Write(p []byte) (int, error) {
 	if !sw.wroteHeader {
 		sw.wroteHeader = true
 	}
-	return sw.ResponseWriter.Write(p)
+	n, err := sw.ResponseWriter.Write(p)
+	sw.bytesWritten += int64(n)
+	return n, err
 }
 
 func (sw *statusWriter) Unwrap() http.ResponseWriter {

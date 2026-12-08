@@ -13,6 +13,7 @@ import (
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/middleware"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 )
@@ -137,6 +138,7 @@ func Store(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
+	middleware.SetAuditBucket(r, form.Name)
 
 	bucket, err := actions.CreateBucket(r, actions.CreateBucketInput{
 		Name:              form.Name,
