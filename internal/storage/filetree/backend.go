@@ -262,7 +262,7 @@ func (fb *FiletreeBackend) GetBucket(ctx context.Context, name string) (storage.
 func (fb *FiletreeBackend) ListBuckets(ctx context.Context) ([]storage.Bucket, error) {
 	rows, err := db.Select[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
-		       versioning_status, public_access_block_config, tags_json, lifecycle_json,
+		       versioning_status, public_access_block_config, website_config, tags_json, lifecycle_json,
 		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
@@ -421,12 +421,16 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 	if err != nil {
 		return storage.Object{}, err
 	}
+	if err := storage.ValidateWebsiteRedirectLocation(in.WebsiteRedirectLocation); err != nil {
+		return storage.Object{}, err
+	}
 	hdrs := objectHTTPHeaders{
-		cacheControl:       in.CacheControl,
-		contentDisposition: in.ContentDisposition,
-		contentEncoding:    in.ContentEncoding,
-		contentLanguage:    in.ContentLanguage,
-		expires:            in.Expires,
+		cacheControl:            in.CacheControl,
+		contentDisposition:      in.ContentDisposition,
+		contentEncoding:         in.ContentEncoding,
+		contentLanguage:         in.ContentLanguage,
+		expires:                 in.Expires,
+		websiteRedirectLocation: in.WebsiteRedirectLocation,
 	}
 
 	b, err := fb.getBucket(ctx, in.Bucket)
@@ -508,11 +512,12 @@ func (fb *FiletreeBackend) PutObject(ctx context.Context, in storage.PutObjectIn
 }
 
 type objectHTTPHeaders struct {
-	cacheControl       string
-	contentDisposition string
-	contentEncoding    string
-	contentLanguage    string
-	expires            string
+	cacheControl            string
+	contentDisposition      string
+	contentEncoding         string
+	contentLanguage         string
+	expires                 string
+	websiteRedirectLocation string
 }
 
 func (fb *FiletreeBackend) commitPutStagedObject(
@@ -636,12 +641,14 @@ func (fb *FiletreeBackend) commitStagedObjectWithRoot(
 				UPDATE objects
 				SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
 				    tags_json = ?, cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
+				    website_redirect_location = ?,
 				    checksum_algorithm = ?, checksum_type = ?, checksum_value = ?,
 				    file_mtime_ns = ?, corrupted_at = NULL, last_verified_at = ?, updated_at = ?
 				WHERE id = ?`,
 				writtenSize, etag, sha256Hex, contentType, metaJSON,
 				tagsJSON, optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
 				optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+				hdrs.websiteRedirectLocation,
 				optionalStringPtr(string(checksum.Algorithm)), optionalStringPtr(string(checksum.Type)), optionalStringPtr(checksum.Value),
 				mtimeNs, now, now, existing.ID,
 			); err != nil {
@@ -660,13 +667,15 @@ func (fb *FiletreeBackend) commitStagedObjectWithRoot(
 					bucket_id, key, version_id, is_latest, size, etag, sha256,
 					content_type, user_metadata, tags_json,
 					cache_control, content_disposition, content_encoding, content_language, expires_at_http,
+					website_redirect_location,
 					checksum_algorithm, checksum_type, checksum_value,
 					file_mtime_ns, corrupted_at, last_verified_at, created_at, updated_at
-				) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+				) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
 				RETURNING id`,
 				bucketID, key, writtenSize, etag, sha256Hex, contentType, metaJSON, tagsJSON,
 				optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
 				optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+				hdrs.websiteRedirectLocation,
 				optionalStringPtr(string(checksum.Algorithm)), optionalStringPtr(string(checksum.Type)), optionalStringPtr(checksum.Value),
 				mtimeNs, now, now, now,
 			); err != nil {
@@ -1389,12 +1398,14 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 
 	contentType := srcObj.ContentType
 	userMeta := srcObj.UserMetadata
+	websiteRedirect := srcObj.WebsiteRedirectLocation
 	hdrs := objectHTTPHeaders{
-		cacheControl:       srcObj.CacheControl,
-		contentDisposition: srcObj.ContentDisposition,
-		contentEncoding:    srcObj.ContentEncoding,
-		contentLanguage:    srcObj.ContentLanguage,
-		expires:            srcObj.Expires,
+		cacheControl:            srcObj.CacheControl,
+		contentDisposition:      srcObj.ContentDisposition,
+		contentEncoding:         srcObj.ContentEncoding,
+		contentLanguage:         srcObj.ContentLanguage,
+		expires:                 srcObj.Expires,
+		websiteRedirectLocation: websiteRedirect,
 	}
 	if in.ReplaceMetadata {
 		contentType = storage.NormalizeContentType(in.ContentType)
@@ -1402,13 +1413,22 @@ func (fb *FiletreeBackend) CopyObject(ctx context.Context, in storage.CopyObject
 		if err != nil {
 			return storage.Object{}, err
 		}
+		websiteRedirect = ""
 		hdrs = objectHTTPHeaders{
-			cacheControl:       in.CacheControl,
-			contentDisposition: in.ContentDisposition,
-			contentEncoding:    in.ContentEncoding,
-			contentLanguage:    in.ContentLanguage,
-			expires:            in.Expires,
+			cacheControl:            in.CacheControl,
+			contentDisposition:      in.ContentDisposition,
+			contentEncoding:         in.ContentEncoding,
+			contentLanguage:         in.ContentLanguage,
+			expires:                 in.Expires,
+			websiteRedirectLocation: websiteRedirect,
 		}
+	}
+	if in.HasWebsiteRedirectLocation {
+		websiteRedirect = in.WebsiteRedirectLocation
+		hdrs.websiteRedirectLocation = websiteRedirect
+	}
+	if err := storage.ValidateWebsiteRedirectLocation(hdrs.websiteRedirectLocation); err != nil {
+		return storage.Object{}, err
 	}
 	metaJSON, err := encodeUserMetadata(userMeta)
 	if err != nil {
@@ -1550,7 +1570,7 @@ func (fb *FiletreeBackend) copySameKeyInPlace(
 	if err != nil {
 		return storage.Object{}, err
 	}
-	if !in.ReplaceMetadata && !replaceTags && !checksumChanged {
+	if !in.ReplaceMetadata && !replaceTags && !checksumChanged && !in.HasWebsiteRedirectLocation {
 		partsCount, cErr := countObjectParts(ctx, srcObj.ID)
 		if cErr != nil {
 			return storage.Object{}, cErr
@@ -1565,12 +1585,14 @@ func (fb *FiletreeBackend) copySameKeyInPlace(
 			UPDATE objects
 			SET content_type = ?, user_metadata = ?, tags_json = ?,
 			    cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
+			    website_redirect_location = ?,
 			    checksum_algorithm = ?, checksum_type = ?, checksum_value = ?,
 			    updated_at = ?
 			WHERE id = ?`,
 			contentType, metaJSON, tagsJSON,
 			optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
 			optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+			hdrs.websiteRedirectLocation,
 			optionalStringPtr(string(dstChecksum.Algorithm)), optionalStringPtr(string(dstChecksum.Type)), optionalStringPtr(dstChecksum.Value),
 			now, srcObj.ID,
 		); err != nil {
@@ -1899,6 +1921,9 @@ func (fb *FiletreeBackend) CreateMultipartUpload(ctx context.Context, in storage
 		return storage.MultipartUpload{}, err
 	}
 
+	if err := storage.ValidateWebsiteRedirectLocation(in.WebsiteRedirectLocation); err != nil {
+		return storage.MultipartUpload{}, err
+	}
 	uploadID := uuid.NewString()
 	outTags := map[string]string{}
 	if len(in.Tags) > 0 {
@@ -1911,13 +1936,15 @@ func (fb *FiletreeBackend) CreateMultipartUpload(ctx context.Context, in storage
 			INSERT INTO multipart_uploads (
 				upload_id, bucket_id, key, content_type, user_metadata, tags_json,
 				cache_control, content_disposition, content_encoding, content_language, expires_at_http,
+				website_redirect_location,
 				checksum_algorithm, checksum_type,
 				staged_bytes, expires_at, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
 			RETURNING id`,
 			uploadID, b.ID, key, contentType, metaJSON, tagsJSON,
 			optionalStringPtr(in.CacheControl), optionalStringPtr(in.ContentDisposition),
 			optionalStringPtr(in.ContentEncoding), optionalStringPtr(in.ContentLanguage), optionalStringPtr(in.Expires),
+			in.WebsiteRedirectLocation,
 			optionalStringPtr(string(checksumAlg)), optionalStringPtr(string(checksumType)),
 			expiresAt, now, now,
 		)
@@ -1925,25 +1952,26 @@ func (fb *FiletreeBackend) CreateMultipartUpload(ctx context.Context, in storage
 			return storage.MultipartUpload{}, err
 		}
 		return storage.MultipartUpload{
-			ID:                 id,
-			UploadID:           uploadID,
-			BucketID:           b.ID,
-			Bucket:             b.Name,
-			Key:                key,
-			ContentType:        contentType,
-			CacheControl:       in.CacheControl,
-			ContentDisposition: in.ContentDisposition,
-			ContentEncoding:    in.ContentEncoding,
-			ContentLanguage:    in.ContentLanguage,
-			Expires:            in.Expires,
-			UserMetadata:       userMeta,
-			Tags:               outTags,
-			ChecksumAlgorithm:  checksumAlg,
-			ChecksumType:       checksumType,
-			StagedBytes:        0,
-			ExpiresAt:          expiresAt,
-			CreatedAt:          now,
-			UpdatedAt:          now,
+			ID:                      id,
+			UploadID:                uploadID,
+			BucketID:                b.ID,
+			Bucket:                  b.Name,
+			Key:                     key,
+			ContentType:             contentType,
+			CacheControl:            in.CacheControl,
+			ContentDisposition:      in.ContentDisposition,
+			ContentEncoding:         in.ContentEncoding,
+			ContentLanguage:         in.ContentLanguage,
+			Expires:                 in.Expires,
+			UserMetadata:            userMeta,
+			Tags:                    outTags,
+			ChecksumAlgorithm:       checksumAlg,
+			ChecksumType:            checksumType,
+			WebsiteRedirectLocation: in.WebsiteRedirectLocation,
+			StagedBytes:             0,
+			ExpiresAt:               expiresAt,
+			CreatedAt:               now,
+			UpdatedAt:               now,
 		}, nil
 	})
 }
@@ -2551,11 +2579,12 @@ func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in stora
 		return storage.Object{}, err
 	}
 	hdrs := objectHTTPHeaders{
-		cacheControl:       upload.CacheControl,
-		contentDisposition: upload.ContentDisposition,
-		contentEncoding:    upload.ContentEncoding,
-		contentLanguage:    upload.ContentLanguage,
-		expires:            upload.Expires,
+		cacheControl:            upload.CacheControl,
+		contentDisposition:      upload.ContentDisposition,
+		contentEncoding:         upload.ContentEncoding,
+		contentLanguage:         upload.ContentLanguage,
+		expires:                 upload.Expires,
+		websiteRedirectLocation: upload.WebsiteRedirectLocation,
 	}
 
 	var committed storage.Object
@@ -2694,12 +2723,14 @@ func commitFiletreeCompleteMultipartTx(
 			UPDATE objects
 			SET is_latest = 1, size = ?, etag = ?, sha256 = ?, content_type = ?, user_metadata = ?,
 			    tags_json = ?, cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
+			    website_redirect_location = ?,
 			    checksum_algorithm = ?, checksum_type = ?, checksum_value = ?,
 			    file_mtime_ns = ?, corrupted_at = NULL, last_verified_at = ?, updated_at = ?
 			WHERE id = ?`,
 			totalSize, finalETag, sha256Hex, contentType, metaJSON,
 			tagsJSON, optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
 			optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+			hdrs.websiteRedirectLocation,
 			optionalStringPtr(string(checksum.Algorithm)), optionalStringPtr(string(checksum.Type)), optionalStringPtr(checksum.Value),
 			mtimeNs, now, now, curObj.ID,
 		); err != nil {
@@ -2719,13 +2750,15 @@ func commitFiletreeCompleteMultipartTx(
 				bucket_id, key, version_id, is_latest, size, etag, sha256,
 				content_type, user_metadata, tags_json,
 				cache_control, content_disposition, content_encoding, content_language, expires_at_http,
+				website_redirect_location,
 				checksum_algorithm, checksum_type, checksum_value,
 				file_mtime_ns, corrupted_at, last_verified_at, created_at, updated_at
-			) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+			) VALUES (?, ?, 'null', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
 			RETURNING id`,
 			bucketID, key, totalSize, finalETag, sha256Hex, contentType, metaJSON, tagsJSON,
 			optionalStringPtr(hdrs.cacheControl), optionalStringPtr(hdrs.contentDisposition),
 			optionalStringPtr(hdrs.contentEncoding), optionalStringPtr(hdrs.contentLanguage), optionalStringPtr(hdrs.expires),
+			hdrs.websiteRedirectLocation,
 			optionalStringPtr(string(checksum.Algorithm)), optionalStringPtr(string(checksum.Type)), optionalStringPtr(checksum.Value),
 			mtimeNs, now, now, now,
 		)
@@ -3424,6 +3457,52 @@ func (fb *FiletreeBackend) DeletePublicAccessBlock(ctx context.Context, bucket s
 	})
 }
 
+func (fb *FiletreeBackend) GetBucketWebsite(ctx context.Context, bucket string) (storage.WebsiteConfig, error) {
+	bkt, err := fb.getBucket(ctx, bucket)
+	if err != nil {
+		return storage.WebsiteConfig{}, err
+	}
+	if bkt.WebsiteConfig == nil {
+		return storage.WebsiteConfig{}, storage.ErrNoSuchWebsiteConfiguration
+	}
+	return *bkt.WebsiteConfig.Clone(), nil
+}
+
+func (fb *FiletreeBackend) PutBucketWebsite(ctx context.Context, bucket string, cfg storage.WebsiteConfig) error {
+	if err := storage.ValidateWebsiteConfig(cfg); err != nil {
+		return err
+	}
+	encoded, err := storage.EncodeWebsiteConfigJSON(&cfg)
+	if err != nil {
+		return err
+	}
+	return fb.gate.Write(ctx, func(txCtx context.Context) error {
+		cur, err := selectBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		if cur.StorageType != storage.StorageFiletree {
+			return fmt.Errorf("%w: bucket %q is %q, not filetree", storage.ErrConflict, bucket, cur.StorageType)
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET website_config = ?, updated_at = ? WHERE id = ?", encoded, nowUTC(txCtx), cur.ID)
+		return err
+	})
+}
+
+func (fb *FiletreeBackend) DeleteBucketWebsite(ctx context.Context, bucket string) error {
+	return fb.gate.Write(ctx, func(txCtx context.Context) error {
+		cur, err := selectBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		if cur.StorageType != storage.StorageFiletree {
+			return fmt.Errorf("%w: bucket %q is %q, not filetree", storage.ErrConflict, bucket, cur.StorageType)
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET website_config = '', updated_at = ? WHERE id = ?", nowUTC(txCtx), cur.ID)
+		return err
+	})
+}
+
 func (fb *FiletreeBackend) bucketDir(bucketName string) string {
 	return filepath.Join(fb.dirs.BucketsDir, bucketName)
 }
@@ -3731,6 +3810,7 @@ type bucketRow struct {
 	CORSRules               *string   `db:"cors_rules"`
 	VersioningStatus        string    `db:"versioning_status"`
 	PublicAccessBlockConfig string    `db:"public_access_block_config"`
+	WebsiteConfig           string    `db:"website_config"`
 	TagsJSON                string    `db:"tags_json"`
 	LifecycleJSON           *string   `db:"lifecycle_json"`
 	MaxBytes                int64     `db:"max_bytes"`
@@ -3744,6 +3824,7 @@ type bucketRow struct {
 
 func (r bucketRow) toStorage() storage.Bucket {
 	pab, _ := storage.DecodePublicAccessBlockJSON(r.PublicAccessBlockConfig)
+	websiteCfg, _ := storage.DecodeWebsiteConfigJSON(r.WebsiteConfig)
 	return storage.Bucket{
 		ID:                r.ID,
 		Name:              r.Name,
@@ -3753,6 +3834,7 @@ func (r bucketRow) toStorage() storage.Bucket {
 		CORSRules:         derefString(r.CORSRules),
 		VersioningStatus:  r.VersioningStatus,
 		PublicAccessBlock: pab,
+		WebsiteConfig:     websiteCfg,
 		LifecycleJSON:     derefString(r.LifecycleJSON),
 		MaxBytes:          r.MaxBytes,
 		MaxObjects:        r.MaxObjects,
@@ -3767,7 +3849,7 @@ func (r bucketRow) toStorage() storage.Bucket {
 func selectBucketRowByName(ctx context.Context, name string) (bucketRow, error) {
 	row, err := db.SelectOne[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
-		       versioning_status, public_access_block_config, tags_json, lifecycle_json,
+		       versioning_status, public_access_block_config, website_config, tags_json, lifecycle_json,
 		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
@@ -3792,7 +3874,7 @@ func selectBucketByName(ctx context.Context, name string) (storage.Bucket, error
 func selectBucketByID(ctx context.Context, id int64) (storage.Bucket, error) {
 	row, err := db.SelectOne[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
-		       versioning_status, public_access_block_config, tags_json, lifecycle_json,
+		       versioning_status, public_access_block_config, website_config, tags_json, lifecycle_json,
 		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
@@ -3807,32 +3889,33 @@ func selectBucketByID(ctx context.Context, id int64) (storage.Bucket, error) {
 }
 
 type objectRow struct {
-	ID                 int64      `db:"id"`
-	BucketID           int64      `db:"bucket_id"`
-	Key                string     `db:"key"`
-	VersionID          string     `db:"version_id"`
-	IsLatest           bool       `db:"is_latest"`
-	IsDeleteMarker     bool       `db:"is_delete_marker"`
-	NoncurrentSince    *time.Time `db:"noncurrent_since"`
-	Size               int64      `db:"size"`
-	ETag               string     `db:"etag"`
-	SHA256             *string    `db:"sha256"`
-	ContentType        string     `db:"content_type"`
-	CacheControl       *string    `db:"cache_control"`
-	ContentDisposition *string    `db:"content_disposition"`
-	ContentEncoding    *string    `db:"content_encoding"`
-	ContentLanguage    *string    `db:"content_language"`
-	ExpiresAtHTTP      *string    `db:"expires_at_http"`
-	UserMetadata       string     `db:"user_metadata"`
-	TagsJSON           string     `db:"tags_json"`
-	FileMtimeNs        *int64     `db:"file_mtime_ns"`
-	CorruptedAt        *time.Time `db:"corrupted_at"`
-	LastVerifiedAt     *time.Time `db:"last_verified_at"`
-	ChecksumAlgorithm  *string    `db:"checksum_algorithm"`
-	ChecksumType       *string    `db:"checksum_type"`
-	ChecksumValue      *string    `db:"checksum_value"`
-	CreatedAt          time.Time  `db:"created_at"`
-	UpdatedAt          time.Time  `db:"updated_at"`
+	ID                      int64      `db:"id"`
+	BucketID                int64      `db:"bucket_id"`
+	Key                     string     `db:"key"`
+	VersionID               string     `db:"version_id"`
+	IsLatest                bool       `db:"is_latest"`
+	IsDeleteMarker          bool       `db:"is_delete_marker"`
+	NoncurrentSince         *time.Time `db:"noncurrent_since"`
+	Size                    int64      `db:"size"`
+	ETag                    string     `db:"etag"`
+	SHA256                  *string    `db:"sha256"`
+	ContentType             string     `db:"content_type"`
+	CacheControl            *string    `db:"cache_control"`
+	ContentDisposition      *string    `db:"content_disposition"`
+	ContentEncoding         *string    `db:"content_encoding"`
+	ContentLanguage         *string    `db:"content_language"`
+	ExpiresAtHTTP           *string    `db:"expires_at_http"`
+	UserMetadata            string     `db:"user_metadata"`
+	TagsJSON                string     `db:"tags_json"`
+	FileMtimeNs             *int64     `db:"file_mtime_ns"`
+	CorruptedAt             *time.Time `db:"corrupted_at"`
+	LastVerifiedAt          *time.Time `db:"last_verified_at"`
+	ChecksumAlgorithm       *string    `db:"checksum_algorithm"`
+	ChecksumType            *string    `db:"checksum_type"`
+	ChecksumValue           *string    `db:"checksum_value"`
+	WebsiteRedirectLocation string     `db:"website_redirect_location"`
+	CreatedAt               time.Time  `db:"created_at"`
+	UpdatedAt               time.Time  `db:"updated_at"`
 }
 
 func (r objectRow) toStorage() (storage.Object, error) {
@@ -3871,15 +3954,16 @@ func (r objectRow) toStorage() (storage.Object, error) {
 			Type:      storage.ChecksumType(derefString(r.ChecksumType)),
 			Value:     derefString(r.ChecksumValue),
 		},
-		CreatedAt: r.CreatedAt,
-		UpdatedAt: r.UpdatedAt,
+		WebsiteRedirectLocation: r.WebsiteRedirectLocation,
+		CreatedAt:               r.CreatedAt,
+		UpdatedAt:               r.UpdatedAt,
 	}, nil
 }
 
 const objectSelectColumns = `id, bucket_id, key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, sha256,
 		       content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http,
 		       user_metadata, tags_json, file_mtime_ns, corrupted_at,
-		       last_verified_at, checksum_algorithm, checksum_type, checksum_value, created_at, updated_at`
+		       last_verified_at, checksum_algorithm, checksum_type, checksum_value, website_redirect_location, created_at, updated_at`
 
 func selectObject(ctx context.Context, bucketID int64, key string) (storage.Object, error) {
 	row, err := db.SelectOne[objectRow](ctx, `
@@ -3984,24 +4068,25 @@ func selectObjectPage(ctx context.Context, bucketID int64, prefix, afterKey stri
 }
 
 type uploadRow struct {
-	ID                 int64     `db:"id"`
-	UploadID           string    `db:"upload_id"`
-	BucketID           int64     `db:"bucket_id"`
-	Key                string    `db:"key"`
-	ContentType        string    `db:"content_type"`
-	CacheControl       *string   `db:"cache_control"`
-	ContentDisposition *string   `db:"content_disposition"`
-	ContentEncoding    *string   `db:"content_encoding"`
-	ContentLanguage    *string   `db:"content_language"`
-	ExpiresAtHTTP      *string   `db:"expires_at_http"`
-	UserMetadata       string    `db:"user_metadata"`
-	TagsJSON           string    `db:"tags_json"`
-	ChecksumAlgorithm  *string   `db:"checksum_algorithm"`
-	ChecksumType       *string   `db:"checksum_type"`
-	StagedBytes        int64     `db:"staged_bytes"`
-	ExpiresAt          time.Time `db:"expires_at"`
-	CreatedAt          time.Time `db:"created_at"`
-	UpdatedAt          time.Time `db:"updated_at"`
+	ID                      int64     `db:"id"`
+	UploadID                string    `db:"upload_id"`
+	BucketID                int64     `db:"bucket_id"`
+	Key                     string    `db:"key"`
+	ContentType             string    `db:"content_type"`
+	CacheControl            *string   `db:"cache_control"`
+	ContentDisposition      *string   `db:"content_disposition"`
+	ContentEncoding         *string   `db:"content_encoding"`
+	ContentLanguage         *string   `db:"content_language"`
+	ExpiresAtHTTP           *string   `db:"expires_at_http"`
+	UserMetadata            string    `db:"user_metadata"`
+	TagsJSON                string    `db:"tags_json"`
+	ChecksumAlgorithm       *string   `db:"checksum_algorithm"`
+	ChecksumType            *string   `db:"checksum_type"`
+	WebsiteRedirectLocation string    `db:"website_redirect_location"`
+	StagedBytes             int64     `db:"staged_bytes"`
+	ExpiresAt               time.Time `db:"expires_at"`
+	CreatedAt               time.Time `db:"created_at"`
+	UpdatedAt               time.Time `db:"updated_at"`
 }
 
 func (r uploadRow) toStorage(bucketName string) (storage.MultipartUpload, error) {
@@ -4014,30 +4099,31 @@ func (r uploadRow) toStorage(bucketName string) (storage.MultipartUpload, error)
 		return storage.MultipartUpload{}, err
 	}
 	return storage.MultipartUpload{
-		ID:                 r.ID,
-		UploadID:           r.UploadID,
-		BucketID:           r.BucketID,
-		Bucket:             bucketName,
-		Key:                r.Key,
-		ContentType:        r.ContentType,
-		CacheControl:       derefString(r.CacheControl),
-		ContentDisposition: derefString(r.ContentDisposition),
-		ContentEncoding:    derefString(r.ContentEncoding),
-		ContentLanguage:    derefString(r.ContentLanguage),
-		Expires:            derefString(r.ExpiresAtHTTP),
-		UserMetadata:       meta,
-		Tags:               tags,
-		ChecksumAlgorithm:  storage.ChecksumAlgorithm(derefString(r.ChecksumAlgorithm)),
-		ChecksumType:       storage.ChecksumType(derefString(r.ChecksumType)),
-		StagedBytes:        r.StagedBytes,
-		ExpiresAt:          r.ExpiresAt,
-		CreatedAt:          r.CreatedAt,
-		UpdatedAt:          r.UpdatedAt,
+		ID:                      r.ID,
+		UploadID:                r.UploadID,
+		BucketID:                r.BucketID,
+		Bucket:                  bucketName,
+		Key:                     r.Key,
+		ContentType:             r.ContentType,
+		CacheControl:            derefString(r.CacheControl),
+		ContentDisposition:      derefString(r.ContentDisposition),
+		ContentEncoding:         derefString(r.ContentEncoding),
+		ContentLanguage:         derefString(r.ContentLanguage),
+		Expires:                 derefString(r.ExpiresAtHTTP),
+		UserMetadata:            meta,
+		Tags:                    tags,
+		ChecksumAlgorithm:       storage.ChecksumAlgorithm(derefString(r.ChecksumAlgorithm)),
+		ChecksumType:            storage.ChecksumType(derefString(r.ChecksumType)),
+		WebsiteRedirectLocation: r.WebsiteRedirectLocation,
+		StagedBytes:             r.StagedBytes,
+		ExpiresAt:               r.ExpiresAt,
+		CreatedAt:               r.CreatedAt,
+		UpdatedAt:               r.UpdatedAt,
 	}, nil
 }
 
 const uploadSelectColumns = `id, upload_id, bucket_id, key, content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http, user_metadata, tags_json,
-		       checksum_algorithm, checksum_type, staged_bytes, expires_at, created_at, updated_at`
+		       checksum_algorithm, checksum_type, website_redirect_location, staged_bytes, expires_at, created_at, updated_at`
 
 func selectUploadForAbort(ctx context.Context, bucketID int64, key, uploadID string) (storage.MultipartUpload, error) {
 	row, err := db.SelectOne[uploadRow](ctx, `

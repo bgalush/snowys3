@@ -108,6 +108,7 @@ type bucketRow struct {
 	ObjectLockDefaultYears  *int      `db:"object_lock_default_years"`
 	DefaultSSEAlgorithm     *string   `db:"default_sse_algorithm"`
 	PublicAccessBlockConfig string    `db:"public_access_block_config"`
+	WebsiteConfig           string    `db:"website_config"`
 	TagsJSON                string    `db:"tags_json"`
 	LifecycleJSON           *string   `db:"lifecycle_json"`
 	MaxBytes                int64     `db:"max_bytes"`
@@ -344,7 +345,7 @@ func (b *Backend) ListBuckets(ctx context.Context) ([]storage.Bucket, error) {
 			SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
 			       versioning_status, object_lock_enabled, object_lock_default_mode,
 			       object_lock_default_days, object_lock_default_years, default_sse_algorithm,
-			       public_access_block_config, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes,
+			       public_access_block_config, website_config, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes,
 			       object_count, dirty_scan, created_at, updated_at
 			FROM buckets
 			WHERE storage_type = ?
@@ -719,6 +720,10 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 		return storage.Object{}, err
 	}
 
+	if err := storage.ValidateWebsiteRedirectLocation(in.WebsiteRedirectLocation); err != nil {
+		return storage.Object{}, err
+	}
+
 	b.mu.Lock()
 	mb, exists := b.buckets[in.Bucket]
 	if !exists || mb.deleting {
@@ -859,30 +864,31 @@ func (b *Backend) commitMemPutLocked(
 	}
 	resolvedRetention := storage.ResolveWriteRetention(bkt.bucket.ObjectLockDefault, in.Retention, now)
 	obj := storage.Object{
-		ID:                   b.nextObjID,
-		BucketID:             bkt.bucket.ID,
-		Key:                  in.Key,
-		VersionID:            plan.versionID,
-		IsLatest:             true,
-		Size:                 newSize,
-		ETag:                 etag,
-		SHA256:               objSHA,
-		ContentType:          contentType,
-		CacheControl:         in.CacheControl,
-		ContentDisposition:   in.ContentDisposition,
-		ContentEncoding:      in.ContentEncoding,
-		ContentLanguage:      in.ContentLanguage,
-		Expires:              in.Expires,
-		UserMetadata:         cloneMap(userMeta),
-		TagCount:             len(tags),
-		Checksum:             checksumVals,
-		Retention:            resolvedRetention,
-		LegalHold:            in.LegalHold,
-		SSEAlgorithm:         prepared.sseAlg,
-		SSECustomerAlgorithm: prepared.sseCustomerAlg,
-		SSECustomerKeyMD5:    prepared.sseCustomerKeyMD5,
-		CreatedAt:            createdAt,
-		UpdatedAt:            now,
+		ID:                      b.nextObjID,
+		BucketID:                bkt.bucket.ID,
+		Key:                     in.Key,
+		VersionID:               plan.versionID,
+		IsLatest:                true,
+		Size:                    newSize,
+		ETag:                    etag,
+		SHA256:                  objSHA,
+		ContentType:             contentType,
+		CacheControl:            in.CacheControl,
+		ContentDisposition:      in.ContentDisposition,
+		ContentEncoding:         in.ContentEncoding,
+		ContentLanguage:         in.ContentLanguage,
+		Expires:                 in.Expires,
+		UserMetadata:            cloneMap(userMeta),
+		TagCount:                len(tags),
+		Checksum:                checksumVals,
+		Retention:               resolvedRetention,
+		LegalHold:               in.LegalHold,
+		SSEAlgorithm:            prepared.sseAlg,
+		SSECustomerAlgorithm:    prepared.sseCustomerAlg,
+		SSECustomerKeyMD5:       prepared.sseCustomerKeyMD5,
+		WebsiteRedirectLocation: in.WebsiteRedirectLocation,
+		CreatedAt:               createdAt,
+		UpdatedAt:               now,
 	}
 	b.applyMemWriteLocked(bkt, in.Key, plan, &memObject{
 		obj:      obj,
@@ -1579,7 +1585,11 @@ func (b *Backend) copyObjectZeroCopyLocked(
 	}
 
 	b.nextObjID++
-	ct, cc, cd, ce, cl, exp, um := resolveMemCopyMetadata(srcObj.obj, in, contentType, userMeta)
+	ct, cc, cd, ce, cl, exp, um, wrl := resolveMemCopyMetadata(srcObj.obj, in, contentType, userMeta)
+	if err := storage.ValidateWebsiteRedirectLocation(wrl); err != nil {
+		b.releaseSegmentsLocked(newSegs)
+		return storage.Object{}, false, err
+	}
 	newTags := cloneMap(srcObj.tags)
 	if replaceTags {
 		newTags = cloneMap(replaceTagMap)
@@ -1587,29 +1597,30 @@ func (b *Backend) copyObjectZeroCopyLocked(
 
 	resolvedRetention := storage.ResolveWriteRetention(dstBucket.bucket.ObjectLockDefault, in.Retention, now)
 	newObj := storage.Object{
-		ID:                 b.nextObjID,
-		BucketID:           dstBucket.bucket.ID,
-		Key:                in.DestKey,
-		VersionID:          plan.versionID,
-		IsLatest:           true,
-		Size:               srcObj.obj.Size,
-		ETag:               srcObj.obj.ETag,
-		SHA256:             cloneStringPtr(srcObj.obj.SHA256),
-		ContentType:        ct,
-		CacheControl:       cc,
-		ContentDisposition: cd,
-		ContentEncoding:    ce,
-		ContentLanguage:    cl,
-		Expires:            exp,
-		UserMetadata:       um,
-		TagCount:           len(newTags),
-		Checksum:           dstChecksum,
-		PartsCount:         len(dstParts),
-		Retention:          resolvedRetention,
-		LegalHold:          in.LegalHold,
-		SSEAlgorithm:       dstSSE.Algorithm,
-		CreatedAt:          now,
-		UpdatedAt:          now,
+		ID:                      b.nextObjID,
+		BucketID:                dstBucket.bucket.ID,
+		Key:                     in.DestKey,
+		VersionID:               plan.versionID,
+		IsLatest:                true,
+		Size:                    srcObj.obj.Size,
+		ETag:                    srcObj.obj.ETag,
+		SHA256:                  cloneStringPtr(srcObj.obj.SHA256),
+		ContentType:             ct,
+		CacheControl:            cc,
+		ContentDisposition:      cd,
+		ContentEncoding:         ce,
+		ContentLanguage:         cl,
+		Expires:                 exp,
+		UserMetadata:            um,
+		TagCount:                len(newTags),
+		Checksum:                dstChecksum,
+		PartsCount:              len(dstParts),
+		Retention:               resolvedRetention,
+		LegalHold:               in.LegalHold,
+		SSEAlgorithm:            dstSSE.Algorithm,
+		WebsiteRedirectLocation: wrl,
+		CreatedAt:               now,
+		UpdatedAt:               now,
 	}
 	b.applyMemWriteLocked(dstBucket, in.DestKey, plan, &memObject{
 		obj:      newObj,
@@ -1631,11 +1642,19 @@ func resolveMemCopyMetadata(
 	in storage.CopyObjectInput,
 	contentType string,
 	userMeta map[string]string,
-) (ct, cc, cd, ce, cl, exp string, um map[string]string) {
+) (ct, cc, cd, ce, cl, exp string, um map[string]string, wrl string) {
 	if in.ReplaceMetadata {
-		return contentType, in.CacheControl, in.ContentDisposition, in.ContentEncoding, in.ContentLanguage, in.Expires, cloneMap(userMeta)
+		redirect := ""
+		if in.HasWebsiteRedirectLocation {
+			redirect = in.WebsiteRedirectLocation
+		}
+		return contentType, in.CacheControl, in.ContentDisposition, in.ContentEncoding, in.ContentLanguage, in.Expires, cloneMap(userMeta), redirect
 	}
-	return src.ContentType, src.CacheControl, src.ContentDisposition, src.ContentEncoding, src.ContentLanguage, src.Expires, cloneMap(src.UserMetadata)
+	redirect := src.WebsiteRedirectLocation
+	if in.HasWebsiteRedirectLocation {
+		redirect = in.WebsiteRedirectLocation
+	}
+	return src.ContentType, src.CacheControl, src.ContentDisposition, src.ContentEncoding, src.ContentLanguage, src.Expires, cloneMap(src.UserMetadata), redirect
 }
 
 func (b *Backend) copyObjectStreaming(ctx context.Context, in storage.CopyObjectInput, replaceTags bool) (storage.Object, error) {
@@ -1669,6 +1688,7 @@ func (b *Backend) copyObjectStreaming(ctx context.Context, in storage.CopyObject
 	contentLanguage := getOut.Object.ContentLanguage
 	expires := getOut.Object.Expires
 	userMeta := getOut.Object.UserMetadata
+	websiteRedirect := getOut.Object.WebsiteRedirectLocation
 	if in.ReplaceMetadata {
 		contentType = in.ContentType
 		cacheControl = in.CacheControl
@@ -1677,6 +1697,13 @@ func (b *Backend) copyObjectStreaming(ctx context.Context, in storage.CopyObject
 		contentLanguage = in.ContentLanguage
 		expires = in.Expires
 		userMeta = in.UserMetadata
+		websiteRedirect = ""
+	}
+	if in.HasWebsiteRedirectLocation {
+		websiteRedirect = in.WebsiteRedirectLocation
+	}
+	if err := storage.ValidateWebsiteRedirectLocation(websiteRedirect); err != nil {
+		return storage.Object{}, err
 	}
 
 	var tags map[string]string
@@ -1700,26 +1727,27 @@ func (b *Backend) copyObjectStreaming(ctx context.Context, in storage.CopyObject
 	}
 
 	dstObj, err := b.PutObject(ctx, storage.PutObjectInput{
-		Bucket:               in.DestBucket,
-		Key:                  in.DestKey,
-		ContentLength:        getOut.Object.Size,
-		Body:                 getOut.Body,
-		ContentType:          contentType,
-		CacheControl:         cacheControl,
-		ContentDisposition:   contentDisposition,
-		ContentEncoding:      contentEncoding,
-		ContentLanguage:      contentLanguage,
-		Expires:              expires,
-		UserMetadata:         userMeta,
-		Tags:                 tags,
-		Preconditions:        in.DestPreconditions,
-		Checksum:             storage.ChecksumSpec{Algorithm: targetChecksumAlg},
-		Retention:            in.Retention,
-		LegalHold:            in.LegalHold,
-		SSEAlgorithm:         in.SSEAlgorithm,
-		SSECustomerAlgorithm: in.SSECustomerAlgorithm,
-		SSECustomerKey:       in.SSECustomerKey,
-		SSECustomerKeyMD5:    in.SSECustomerKeyMD5,
+		Bucket:                  in.DestBucket,
+		Key:                     in.DestKey,
+		ContentLength:           getOut.Object.Size,
+		Body:                    getOut.Body,
+		ContentType:             contentType,
+		CacheControl:            cacheControl,
+		ContentDisposition:      contentDisposition,
+		ContentEncoding:         contentEncoding,
+		ContentLanguage:         contentLanguage,
+		Expires:                 expires,
+		UserMetadata:            userMeta,
+		Tags:                    tags,
+		Preconditions:           in.DestPreconditions,
+		Checksum:                storage.ChecksumSpec{Algorithm: targetChecksumAlg},
+		Retention:               in.Retention,
+		LegalHold:               in.LegalHold,
+		SSEAlgorithm:            in.SSEAlgorithm,
+		SSECustomerAlgorithm:    in.SSECustomerAlgorithm,
+		SSECustomerKey:          in.SSECustomerKey,
+		SSECustomerKeyMD5:       in.SSECustomerKeyMD5,
+		WebsiteRedirectLocation: websiteRedirect,
 	})
 	if err != nil {
 		return storage.Object{}, err
@@ -1841,6 +1869,9 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 	if err := storage.ValidateWriteObjectLockSyntax(in.Retention, in.LegalHold); err != nil {
 		return storage.MultipartUpload{}, err
 	}
+	if err := storage.ValidateWebsiteRedirectLocation(in.WebsiteRedirectLocation); err != nil {
+		return storage.MultipartUpload{}, err
+	}
 
 	if _, err := b.ensureBucket(ctx, in.Bucket); err != nil {
 		return storage.MultipartUpload{}, err
@@ -1881,29 +1912,30 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 	b.nextUploadID++
 	up := &memUpload{
 		upload: storage.MultipartUpload{
-			ID:                   b.nextUploadID,
-			UploadID:             uploadID,
-			BucketID:             mb.bucket.ID,
-			Bucket:               in.Bucket,
-			Key:                  in.Key,
-			ContentType:          contentType,
-			CacheControl:         in.CacheControl,
-			ContentDisposition:   in.ContentDisposition,
-			ContentEncoding:      in.ContentEncoding,
-			ContentLanguage:      in.ContentLanguage,
-			Expires:              in.Expires,
-			UserMetadata:         cloneMap(userMeta),
-			Tags:                 cloneMap(in.Tags),
-			ChecksumAlgorithm:    checksumAlg,
-			ChecksumType:         checksumType,
-			Retention:            storage.CloneObjectRetention(in.Retention),
-			LegalHold:            in.LegalHold,
-			SSEAlgorithm:         sseAlg,
-			SSECustomerAlgorithm: sseCustAlg,
-			SSECustomerKeyMD5:    sseCustMD5,
-			ExpiresAt:            now.Add(b.multipartTTL),
-			CreatedAt:            now,
-			UpdatedAt:            now,
+			ID:                      b.nextUploadID,
+			UploadID:                uploadID,
+			BucketID:                mb.bucket.ID,
+			Bucket:                  in.Bucket,
+			Key:                     in.Key,
+			ContentType:             contentType,
+			CacheControl:            in.CacheControl,
+			ContentDisposition:      in.ContentDisposition,
+			ContentEncoding:         in.ContentEncoding,
+			ContentLanguage:         in.ContentLanguage,
+			Expires:                 in.Expires,
+			UserMetadata:            cloneMap(userMeta),
+			Tags:                    cloneMap(in.Tags),
+			ChecksumAlgorithm:       checksumAlg,
+			ChecksumType:            checksumType,
+			Retention:               storage.CloneObjectRetention(in.Retention),
+			LegalHold:               in.LegalHold,
+			SSEAlgorithm:            sseAlg,
+			SSECustomerAlgorithm:    sseCustAlg,
+			SSECustomerKeyMD5:       sseCustMD5,
+			WebsiteRedirectLocation: in.WebsiteRedirectLocation,
+			ExpiresAt:               now.Add(b.multipartTTL),
+			CreatedAt:               now,
+			UpdatedAt:               now,
 		},
 		parts: make(map[int]*memPart),
 	}
@@ -2404,31 +2436,32 @@ func (b *Backend) CompleteMultipartUpload(ctx context.Context, in storage.Comple
 		upTags := cloneMap(up.upload.Tags)
 		resolvedRetention := storage.ResolveWriteRetention(mb.bucket.ObjectLockDefault, up.upload.Retention, now)
 		obj := storage.Object{
-			ID:                   b.nextObjID,
-			BucketID:             mb.bucket.ID,
-			Key:                  in.Key,
-			VersionID:            plan.versionID,
-			IsLatest:             true,
-			Size:                 newSize,
-			ETag:                 etag,
-			SHA256:               nil,
-			ContentType:          up.upload.ContentType,
-			CacheControl:         up.upload.CacheControl,
-			ContentDisposition:   up.upload.ContentDisposition,
-			ContentEncoding:      up.upload.ContentEncoding,
-			ContentLanguage:      up.upload.ContentLanguage,
-			Expires:              up.upload.Expires,
-			UserMetadata:         cloneMap(up.upload.UserMetadata),
-			TagCount:             len(upTags),
-			Checksum:             finalChecksum,
-			PartsCount:           len(objParts),
-			Retention:            resolvedRetention,
-			LegalHold:            up.upload.LegalHold,
-			SSEAlgorithm:         up.upload.SSEAlgorithm,
-			SSECustomerAlgorithm: up.upload.SSECustomerAlgorithm,
-			SSECustomerKeyMD5:    up.upload.SSECustomerKeyMD5,
-			CreatedAt:            createdAt,
-			UpdatedAt:            now,
+			ID:                      b.nextObjID,
+			BucketID:                mb.bucket.ID,
+			Key:                     in.Key,
+			VersionID:               plan.versionID,
+			IsLatest:                true,
+			Size:                    newSize,
+			ETag:                    etag,
+			SHA256:                  nil,
+			ContentType:             up.upload.ContentType,
+			CacheControl:            up.upload.CacheControl,
+			ContentDisposition:      up.upload.ContentDisposition,
+			ContentEncoding:         up.upload.ContentEncoding,
+			ContentLanguage:         up.upload.ContentLanguage,
+			Expires:                 up.upload.Expires,
+			UserMetadata:            cloneMap(up.upload.UserMetadata),
+			TagCount:                len(upTags),
+			Checksum:                finalChecksum,
+			PartsCount:              len(objParts),
+			Retention:               resolvedRetention,
+			LegalHold:               up.upload.LegalHold,
+			SSEAlgorithm:            up.upload.SSEAlgorithm,
+			SSECustomerAlgorithm:    up.upload.SSECustomerAlgorithm,
+			SSECustomerKeyMD5:       up.upload.SSECustomerKeyMD5,
+			WebsiteRedirectLocation: up.upload.WebsiteRedirectLocation,
+			CreatedAt:               createdAt,
+			UpdatedAt:               now,
 		}
 		b.applyMemWriteLocked(mb, in.Key, plan, &memObject{
 			obj:      obj,
@@ -3634,6 +3667,116 @@ func (b *Backend) DeletePublicAccessBlock(ctx context.Context, bucket string) er
 	return nil
 }
 
+// GetBucketWebsite returns the bucket's Static Website Hosting configuration
+// or storage.ErrNoSuchWebsiteConfiguration when unset.
+func (b *Backend) GetBucketWebsite(ctx context.Context, bucket string) (storage.WebsiteConfig, error) {
+	if err := ctx.Err(); err != nil {
+		return storage.WebsiteConfig{}, err
+	}
+	if _, err := b.ensureBucket(ctx, bucket); err != nil {
+		return storage.WebsiteConfig{}, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return storage.WebsiteConfig{}, storage.ErrNoSuchBucket
+	}
+	if mb.bucket.WebsiteConfig == nil {
+		return storage.WebsiteConfig{}, storage.ErrNoSuchWebsiteConfiguration
+	}
+	return *mb.bucket.WebsiteConfig.Clone(), nil
+}
+
+// PutBucketWebsite validates and persists the bucket's Static Website Hosting configuration to SQLite (if attached) and RAM.
+func (b *Backend) PutBucketWebsite(ctx context.Context, bucket string, cfg storage.WebsiteConfig) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := storage.ValidateWebsiteConfig(cfg); err != nil {
+		return err
+	}
+	if _, err := b.ensureBucket(ctx, bucket); err != nil {
+		return err
+	}
+	encoded, err := storage.EncodeWebsiteConfigJSON(&cfg)
+	if err != nil {
+		return err
+	}
+
+	now := nowUTC(ctx)
+	if b.gate != nil {
+		if err := b.gate.Write(ctx, func(txCtx context.Context) error {
+			res, err := db.Exec(txCtx, `
+				UPDATE buckets
+				SET website_config = ?, updated_at = ?
+				WHERE name = ? AND storage_type = ?
+			`, encoded, now, bucket, string(storage.StorageMemory))
+			if err != nil {
+				return err
+			}
+			affected, _ := res.RowsAffected()
+			if affected == 0 {
+				return storage.ErrNoSuchBucket
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return storage.ErrNoSuchBucket
+	}
+	mb.bucket.WebsiteConfig = cfg.Clone()
+	mb.bucket.UpdatedAt = now
+	return nil
+}
+
+// DeleteBucketWebsite clears the bucket's Static Website Hosting configuration idempotently.
+func (b *Backend) DeleteBucketWebsite(ctx context.Context, bucket string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := b.ensureBucket(ctx, bucket); err != nil {
+		return err
+	}
+
+	now := nowUTC(ctx)
+	if b.gate != nil {
+		if err := b.gate.Write(ctx, func(txCtx context.Context) error {
+			res, err := db.Exec(txCtx, `
+				UPDATE buckets
+				SET website_config = '', updated_at = ?
+				WHERE name = ? AND storage_type = ?
+			`, now, bucket, string(storage.StorageMemory))
+			if err != nil {
+				return err
+			}
+			affected, _ := res.RowsAffected()
+			if affected == 0 {
+				return storage.ErrNoSuchBucket
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return storage.ErrNoSuchBucket
+	}
+	mb.bucket.WebsiteConfig = nil
+	mb.bucket.UpdatedAt = now
+	return nil
+}
+
 func memObjectSSEMode(obj storage.Object) string {
 	if obj.SSECustomerAlgorithm != "" {
 		return storage.SSEModeSSEC
@@ -3867,7 +4010,7 @@ func (b *Backend) selectBucketRow(ctx context.Context, name string) (bucketRow, 
 		`SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
 		        versioning_status, object_lock_enabled, object_lock_default_mode,
 		        object_lock_default_days, object_lock_default_years, default_sse_algorithm,
-		        public_access_block_config, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes,
+		        public_access_block_config, website_config, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes,
 		        object_count, dirty_scan, created_at, updated_at
 		 FROM buckets WHERE name = ?`,
 		name,
@@ -4228,6 +4371,7 @@ func bucketFromRow(row bucketRow) storage.Bucket {
 		defaultSSE = *row.DefaultSSEAlgorithm
 	}
 	pab, _ := storage.DecodePublicAccessBlockJSON(row.PublicAccessBlockConfig)
+	websiteCfg, _ := storage.DecodeWebsiteConfigJSON(row.WebsiteConfig)
 	return storage.Bucket{
 		ID:                  row.ID,
 		Name:                row.Name,
@@ -4240,6 +4384,7 @@ func bucketFromRow(row bucketRow) storage.Bucket {
 		ObjectLockDefault:   storage.ObjectLockDefaultFromColumns(row.ObjectLockDefaultMode, row.ObjectLockDefaultDays, row.ObjectLockDefaultYears),
 		DefaultSSEAlgorithm: defaultSSE,
 		PublicAccessBlock:   pab,
+		WebsiteConfig:       websiteCfg,
 		LifecycleJSON:       lifecycle,
 		MaxBytes:            row.MaxBytes,
 		MaxObjects:          row.MaxObjects,
@@ -4464,6 +4609,7 @@ func cloneBucket(bkt storage.Bucket) storage.Bucket {
 	bkt.OwnerID = cloneInt64Ptr(bkt.OwnerID)
 	bkt.ObjectLockDefault = storage.CloneObjectLockDefault(bkt.ObjectLockDefault)
 	bkt.PublicAccessBlock = bkt.PublicAccessBlock.Clone()
+	bkt.WebsiteConfig = bkt.WebsiteConfig.Clone()
 	return bkt
 }
 

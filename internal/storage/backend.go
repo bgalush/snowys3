@@ -67,4 +67,8 @@ type Backend interface {
 	GetPublicAccessBlock(ctx context.Context, bucket string) (PublicAccessBlock, error)
 	PutPublicAccessBlock(ctx context.Context, bucket string, cfg PublicAccessBlock) error
 	DeletePublicAccessBlock(ctx context.Context, bucket string) error
+
+	GetBucketWebsite(ctx context.Context, bucket string) (WebsiteConfig, error)
+	PutBucketWebsite(ctx context.Context, bucket string, cfg WebsiteConfig) error
+	DeleteBucketWebsite(ctx context.Context, bucket string) error
 }

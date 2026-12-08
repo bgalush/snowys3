@@ -11,4 +11,5 @@ var All = []db.Migration{
 	{Name: "0006_01_01_000000_add_object_lock", Run: addObjectLock},
 	{Name: "0007_01_01_000000_add_at_rest_encryption", Run: addAtRestEncryption},
 	{Name: "0008_01_01_000000_add_public_access_block", Run: addPublicAccessBlock},
+	{Name: "0009_01_01_000000_add_static_website_hosting", Run: addStaticWebsiteHosting},
 }

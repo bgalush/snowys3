@@ -166,6 +166,7 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 		ObjectLockDefaultYears  *int      `db:"object_lock_default_years"`
 		DefaultSSEAlgorithm     *string   `db:"default_sse_algorithm"`
 		PublicAccessBlockConfig string    `db:"public_access_block_config"`
+		WebsiteConfig           string    `db:"website_config"`
 		LifecycleJSON           *string   `db:"lifecycle_json"`
 		MaxBytes                int64     `db:"max_bytes"`
 		MaxObjects              int64     `db:"max_objects"`
@@ -180,7 +181,7 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
 		       versioning_status, object_lock_enabled, object_lock_default_mode,
 		       object_lock_default_days, object_lock_default_years, default_sse_algorithm,
-		       public_access_block_config, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
+		       public_access_block_config, website_config, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
 		ORDER BY name COLLATE BINARY ASC
@@ -207,6 +208,10 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 		if pabErr != nil {
 			return nil, pabErr
 		}
+		websiteCfg, webErr := DecodeWebsiteConfigJSON(r.WebsiteConfig)
+		if webErr != nil {
+			return nil, webErr
+		}
 		bkt := Bucket{
 			ID:                  r.ID,
 			Name:                r.Name,
@@ -219,6 +224,7 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 			ObjectLockDefault:   ObjectLockDefaultFromColumns(r.ObjectLockDefaultMode, r.ObjectLockDefaultDays, r.ObjectLockDefaultYears),
 			DefaultSSEAlgorithm: defaultSSE,
 			PublicAccessBlock:   pab,
+			WebsiteConfig:       websiteCfg,
 			LifecycleJSON:       lifecycle,
 			MaxBytes:            r.MaxBytes,
 			MaxObjects:          r.MaxObjects,
@@ -448,6 +454,7 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 	contentLanguage := getOut.Object.ContentLanguage
 	expires := getOut.Object.Expires
 	userMeta := getOut.Object.UserMetadata
+	websiteRedirect := getOut.Object.WebsiteRedirectLocation
 	if in.ReplaceMetadata {
 		contentType = in.ContentType
 		cacheControl = in.CacheControl
@@ -456,6 +463,13 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 		contentLanguage = in.ContentLanguage
 		expires = in.Expires
 		userMeta = in.UserMetadata
+		websiteRedirect = ""
+	}
+	if in.HasWebsiteRedirectLocation {
+		websiteRedirect = in.WebsiteRedirectLocation
+	}
+	if err := ValidateWebsiteRedirectLocation(websiteRedirect); err != nil {
+		return Object{}, err
 	}
 
 	var tags map[string]string
@@ -479,26 +493,27 @@ func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, err
 	}
 
 	dstObj, err := dstB.PutObject(ctx, PutObjectInput{
-		Bucket:               in.DestBucket,
-		Key:                  in.DestKey,
-		ContentLength:        getOut.Object.Size,
-		Body:                 getOut.Body,
-		ContentType:          contentType,
-		CacheControl:         cacheControl,
-		ContentDisposition:   contentDisposition,
-		ContentEncoding:      contentEncoding,
-		ContentLanguage:      contentLanguage,
-		Expires:              expires,
-		UserMetadata:         userMeta,
-		Tags:                 tags,
-		Preconditions:        in.DestPreconditions,
-		Checksum:             ChecksumSpec{Algorithm: targetChecksumAlg},
-		Retention:            in.Retention,
-		LegalHold:            in.LegalHold,
-		SSEAlgorithm:         in.SSEAlgorithm,
-		SSECustomerAlgorithm: in.SSECustomerAlgorithm,
-		SSECustomerKey:       in.SSECustomerKey,
-		SSECustomerKeyMD5:    in.SSECustomerKeyMD5,
+		Bucket:                  in.DestBucket,
+		Key:                     in.DestKey,
+		ContentLength:           getOut.Object.Size,
+		Body:                    getOut.Body,
+		ContentType:             contentType,
+		CacheControl:            cacheControl,
+		ContentDisposition:      contentDisposition,
+		ContentEncoding:         contentEncoding,
+		ContentLanguage:         contentLanguage,
+		Expires:                 expires,
+		UserMetadata:            userMeta,
+		Tags:                    tags,
+		Preconditions:           in.DestPreconditions,
+		Checksum:                ChecksumSpec{Algorithm: targetChecksumAlg},
+		Retention:               in.Retention,
+		LegalHold:               in.LegalHold,
+		SSEAlgorithm:            in.SSEAlgorithm,
+		SSECustomerAlgorithm:    in.SSECustomerAlgorithm,
+		SSECustomerKey:          in.SSECustomerKey,
+		SSECustomerKeyMD5:       in.SSECustomerKeyMD5,
+		WebsiteRedirectLocation: websiteRedirect,
 	})
 	if err != nil {
 		return Object{}, err
@@ -865,4 +880,34 @@ func (s *Store) DeletePublicAccessBlock(ctx context.Context, bucket string) erro
 		return err
 	}
 	return b.DeletePublicAccessBlock(ctx, bucket)
+}
+
+// GetBucketWebsite routes bucket Static Website Hosting configuration lookup to the bucket's backend.
+func (s *Store) GetBucketWebsite(ctx context.Context, bucket string) (WebsiteConfig, error) {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return WebsiteConfig{}, err
+	}
+	return b.GetBucketWebsite(ctx, bucket)
+}
+
+// PutBucketWebsite validates cfg and routes bucket Static Website Hosting updates to the bucket's backend.
+func (s *Store) PutBucketWebsite(ctx context.Context, bucket string, cfg WebsiteConfig) error {
+	if err := ValidateWebsiteConfig(cfg); err != nil {
+		return err
+	}
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.PutBucketWebsite(ctx, bucket, cfg)
+}
+
+// DeleteBucketWebsite routes bucket Static Website Hosting deletion to the bucket's backend.
+func (s *Store) DeleteBucketWebsite(ctx context.Context, bucket string) error {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.DeleteBucketWebsite(ctx, bucket)
 }

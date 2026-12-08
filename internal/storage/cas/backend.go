@@ -441,12 +441,16 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	if err != nil {
 		return storage.Object{}, err
 	}
+	if err := storage.ValidateWebsiteRedirectLocation(in.WebsiteRedirectLocation); err != nil {
+		return storage.Object{}, err
+	}
 	hdrs := objectHTTPHeaders{
-		cacheControl:       in.CacheControl,
-		contentDisposition: in.ContentDisposition,
-		contentEncoding:    in.ContentEncoding,
-		contentLanguage:    in.ContentLanguage,
-		expires:            in.Expires,
+		cacheControl:            in.CacheControl,
+		contentDisposition:      in.ContentDisposition,
+		contentEncoding:         in.ContentEncoding,
+		contentLanguage:         in.ContentLanguage,
+		expires:                 in.Expires,
+		websiteRedirectLocation: in.WebsiteRedirectLocation,
 	}
 
 	bucket, err := selectCASBucketByName(ctx, in.Bucket)
@@ -516,11 +520,12 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 }
 
 type objectHTTPHeaders struct {
-	cacheControl       string
-	contentDisposition string
-	contentEncoding    string
-	contentLanguage    string
-	expires            string
+	cacheControl            string
+	contentDisposition      string
+	contentEncoding         string
+	contentLanguage         string
+	expires                 string
+	websiteRedirectLocation string
 }
 
 type objectWriteLock struct {
@@ -1469,6 +1474,7 @@ func (b *Backend) copyObjectStreaming(ctx context.Context, in storage.CopyObject
 	contentLanguage := getOut.Object.ContentLanguage
 	expires := getOut.Object.Expires
 	userMeta := getOut.Object.UserMetadata
+	websiteRedirect := getOut.Object.WebsiteRedirectLocation
 	if in.ReplaceMetadata {
 		contentType = in.ContentType
 		cacheControl = in.CacheControl
@@ -1477,6 +1483,13 @@ func (b *Backend) copyObjectStreaming(ctx context.Context, in storage.CopyObject
 		contentLanguage = in.ContentLanguage
 		expires = in.Expires
 		userMeta = in.UserMetadata
+		websiteRedirect = ""
+	}
+	if in.HasWebsiteRedirectLocation {
+		websiteRedirect = in.WebsiteRedirectLocation
+	}
+	if err := storage.ValidateWebsiteRedirectLocation(websiteRedirect); err != nil {
+		return storage.Object{}, err
 	}
 
 	var tags map[string]string
@@ -1500,26 +1513,27 @@ func (b *Backend) copyObjectStreaming(ctx context.Context, in storage.CopyObject
 	}
 
 	dstObj, err := b.PutObject(ctx, storage.PutObjectInput{
-		Bucket:               in.DestBucket,
-		Key:                  in.DestKey,
-		ContentLength:        getOut.Object.Size,
-		Body:                 getOut.Body,
-		ContentType:          contentType,
-		CacheControl:         cacheControl,
-		ContentDisposition:   contentDisposition,
-		ContentEncoding:      contentEncoding,
-		ContentLanguage:      contentLanguage,
-		Expires:              expires,
-		UserMetadata:         userMeta,
-		Tags:                 tags,
-		Preconditions:        in.DestPreconditions,
-		Checksum:             storage.ChecksumSpec{Algorithm: targetChecksumAlg},
-		Retention:            in.Retention,
-		LegalHold:            in.LegalHold,
-		SSEAlgorithm:         in.SSEAlgorithm,
-		SSECustomerAlgorithm: in.SSECustomerAlgorithm,
-		SSECustomerKey:       in.SSECustomerKey,
-		SSECustomerKeyMD5:    in.SSECustomerKeyMD5,
+		Bucket:                  in.DestBucket,
+		Key:                     in.DestKey,
+		ContentLength:           getOut.Object.Size,
+		Body:                    getOut.Body,
+		ContentType:             contentType,
+		CacheControl:            cacheControl,
+		ContentDisposition:      contentDisposition,
+		ContentEncoding:         contentEncoding,
+		ContentLanguage:         contentLanguage,
+		Expires:                 expires,
+		UserMetadata:            userMeta,
+		Tags:                    tags,
+		Preconditions:           in.DestPreconditions,
+		Checksum:                storage.ChecksumSpec{Algorithm: targetChecksumAlg},
+		Retention:               in.Retention,
+		LegalHold:               in.LegalHold,
+		SSEAlgorithm:            in.SSEAlgorithm,
+		SSECustomerAlgorithm:    in.SSECustomerAlgorithm,
+		SSECustomerKey:          in.SSECustomerKey,
+		SSECustomerKeyMD5:       in.SSECustomerKeyMD5,
+		WebsiteRedirectLocation: websiteRedirect,
 	})
 	if err != nil {
 		return storage.Object{}, err
@@ -1649,24 +1663,40 @@ func resolveCopyObjectMetadata(
 	replaceContentType, replaceMetaJSON string,
 ) (string, string, objectHTTPHeaders, error) {
 	if in.ReplaceMetadata {
+		websiteRedirect := ""
+		if in.HasWebsiteRedirectLocation {
+			websiteRedirect = in.WebsiteRedirectLocation
+		}
+		if err := storage.ValidateWebsiteRedirectLocation(websiteRedirect); err != nil {
+			return "", "", objectHTTPHeaders{}, err
+		}
 		return replaceContentType, replaceMetaJSON, objectHTTPHeaders{
-			cacheControl:       in.CacheControl,
-			contentDisposition: in.ContentDisposition,
-			contentEncoding:    in.ContentEncoding,
-			contentLanguage:    in.ContentLanguage,
-			expires:            in.Expires,
+			cacheControl:            in.CacheControl,
+			contentDisposition:      in.ContentDisposition,
+			contentEncoding:         in.ContentEncoding,
+			contentLanguage:         in.ContentLanguage,
+			expires:                 in.Expires,
+			websiteRedirectLocation: websiteRedirect,
 		}, nil
+	}
+	websiteRedirect := srcObj.WebsiteRedirectLocation
+	if in.HasWebsiteRedirectLocation {
+		websiteRedirect = in.WebsiteRedirectLocation
+	}
+	if err := storage.ValidateWebsiteRedirectLocation(websiteRedirect); err != nil {
+		return "", "", objectHTTPHeaders{}, err
 	}
 	metaJSON, err := encodeUserMetadata(srcObj.UserMetadata)
 	if err != nil {
 		return "", "", objectHTTPHeaders{}, err
 	}
 	return srcObj.ContentType, metaJSON, objectHTTPHeaders{
-		cacheControl:       srcObj.CacheControl,
-		contentDisposition: srcObj.ContentDisposition,
-		contentEncoding:    srcObj.ContentEncoding,
-		contentLanguage:    srcObj.ContentLanguage,
-		expires:            srcObj.Expires,
+		cacheControl:            srcObj.CacheControl,
+		contentDisposition:      srcObj.ContentDisposition,
+		contentEncoding:         srcObj.ContentEncoding,
+		contentLanguage:         srcObj.ContentLanguage,
+		expires:                 srcObj.Expires,
+		websiteRedirectLocation: websiteRedirect,
 	}, nil
 }
 
@@ -1994,6 +2024,9 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 	}
 
 	return sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) (storage.MultipartUpload, error) {
+		if err := storage.ValidateWebsiteRedirectLocation(in.WebsiteRedirectLocation); err != nil {
+			return storage.MultipartUpload{}, err
+		}
 		bucket, err := selectCASBucketByName(txCtx, in.Bucket)
 		if err != nil {
 			return storage.MultipartUpload{}, err
@@ -2024,29 +2057,30 @@ func (b *Backend) CreateMultipartUpload(ctx context.Context, in storage.CreateMu
 		}
 
 		id, err := db.Table("multipart_uploads").InsertGetID(txCtx, db.Values{
-			"upload_id":              uploadID,
-			"bucket_id":              bucket.ID,
-			"key":                    in.Key,
-			"content_type":           contentType,
-			"user_metadata":          metaJSON,
-			"tags_json":              tagsJSON,
-			"cache_control":          optionalStringPtr(in.CacheControl),
-			"content_disposition":    optionalStringPtr(in.ContentDisposition),
-			"content_encoding":       optionalStringPtr(in.ContentEncoding),
-			"content_language":       optionalStringPtr(in.ContentLanguage),
-			"expires_at_http":        optionalStringPtr(in.Expires),
-			"checksum_algorithm":     optionalStringPtr(string(checksumAlg)),
-			"checksum_type":          optionalStringPtr(string(checksumType)),
-			"retention_mode":         retMode,
-			"retain_until_date":      retainUntil,
-			"legal_hold_status":      optionalStringPtr(in.LegalHold),
-			"sse_algorithm":          optionalStringPtr(sseAlg),
-			"sse_customer_algorithm": optionalStringPtr(sseCustAlg),
-			"sse_customer_key_md5":   optionalStringPtr(sseCustMD5),
-			"staged_bytes":           int64(0),
-			"expires_at":             expiresAt,
-			"created_at":             now,
-			"updated_at":             now,
+			"upload_id":                 uploadID,
+			"bucket_id":                 bucket.ID,
+			"key":                       in.Key,
+			"content_type":              contentType,
+			"user_metadata":             metaJSON,
+			"tags_json":                 tagsJSON,
+			"cache_control":             optionalStringPtr(in.CacheControl),
+			"content_disposition":       optionalStringPtr(in.ContentDisposition),
+			"content_encoding":          optionalStringPtr(in.ContentEncoding),
+			"content_language":          optionalStringPtr(in.ContentLanguage),
+			"expires_at_http":           optionalStringPtr(in.Expires),
+			"checksum_algorithm":        optionalStringPtr(string(checksumAlg)),
+			"checksum_type":             optionalStringPtr(string(checksumType)),
+			"retention_mode":            retMode,
+			"retain_until_date":         retainUntil,
+			"legal_hold_status":         optionalStringPtr(in.LegalHold),
+			"sse_algorithm":             optionalStringPtr(sseAlg),
+			"sse_customer_algorithm":    optionalStringPtr(sseCustAlg),
+			"sse_customer_key_md5":      optionalStringPtr(sseCustMD5),
+			"website_redirect_location": in.WebsiteRedirectLocation,
+			"staged_bytes":              int64(0),
+			"expires_at":                expiresAt,
+			"created_at":                now,
+			"updated_at":                now,
 		})
 		if err != nil {
 			return storage.MultipartUpload{}, err
@@ -3090,11 +3124,12 @@ func completeMultipartTx(
 		metaJSON:    metaJSON,
 		tagsJSON:    tagsJSON,
 		hdrs: objectHTTPHeaders{
-			cacheControl:       upload.CacheControl,
-			contentDisposition: upload.ContentDisposition,
-			contentEncoding:    upload.ContentEncoding,
-			contentLanguage:    upload.ContentLanguage,
-			expires:            upload.Expires,
+			cacheControl:            upload.CacheControl,
+			contentDisposition:      upload.ContentDisposition,
+			contentEncoding:         upload.ContentEncoding,
+			contentLanguage:         upload.ContentLanguage,
+			expires:                 upload.Expires,
+			websiteRedirectLocation: upload.WebsiteRedirectLocation,
 		},
 		checksum:             finalChecksum,
 		retention:            resolvedRetention,
@@ -3979,6 +4014,50 @@ func (b *Backend) DeletePublicAccessBlock(ctx context.Context, bucket string) er
 	})
 }
 
+// GetBucketWebsite returns the bucket's Static Website Hosting configuration
+// or storage.ErrNoSuchWebsiteConfiguration when unset.
+func (b *Backend) GetBucketWebsite(ctx context.Context, bucket string) (storage.WebsiteConfig, error) {
+	bkt, err := selectCASBucketByName(ctx, bucket)
+	if err != nil {
+		return storage.WebsiteConfig{}, err
+	}
+	if bkt.WebsiteConfig == nil {
+		return storage.WebsiteConfig{}, storage.ErrNoSuchWebsiteConfiguration
+	}
+	return *bkt.WebsiteConfig.Clone(), nil
+}
+
+// PutBucketWebsite validates and persists the bucket's Static Website Hosting configuration.
+func (b *Backend) PutBucketWebsite(ctx context.Context, bucket string, cfg storage.WebsiteConfig) error {
+	if err := storage.ValidateWebsiteConfig(cfg); err != nil {
+		return err
+	}
+	encoded, err := storage.EncodeWebsiteConfigJSON(&cfg)
+	if err != nil {
+		return err
+	}
+	return b.gate.Write(ctx, func(txCtx context.Context) error {
+		bkt, err := selectCASBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET website_config = ?, updated_at = ? WHERE id = ?", encoded, date.Now(txCtx).UTC(), bkt.ID)
+		return err
+	})
+}
+
+// DeleteBucketWebsite clears the bucket's Static Website Hosting configuration idempotently.
+func (b *Backend) DeleteBucketWebsite(ctx context.Context, bucket string) error {
+	return b.gate.Write(ctx, func(txCtx context.Context) error {
+		bkt, err := selectCASBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET website_config = '', updated_at = ? WHERE id = ?", date.Now(txCtx).UTC(), bkt.ID)
+		return err
+	})
+}
+
 // --- Staging, Disk Promotion, and Eager Unlink Helpers ---
 
 type stagedBlob struct {
@@ -4533,7 +4612,7 @@ func derefString(p *string) string {
 	return *p
 }
 
-const bucketSelectColumns = `id, name, storage_type, owner_id, anonymous_access, cors_rules, versioning_status, object_lock_enabled, object_lock_default_mode, object_lock_default_days, object_lock_default_years, default_sse_algorithm, public_access_block_config, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan, created_at, updated_at`
+const bucketSelectColumns = `id, name, storage_type, owner_id, anonymous_access, cors_rules, versioning_status, object_lock_enabled, object_lock_default_mode, object_lock_default_days, object_lock_default_years, default_sse_algorithm, public_access_block_config, website_config, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan, created_at, updated_at`
 
 type bucketRow struct {
 	ID                      int64     `db:"id"`
@@ -4549,6 +4628,7 @@ type bucketRow struct {
 	ObjectLockDefaultYears  *int      `db:"object_lock_default_years"`
 	DefaultSSEAlgorithm     *string   `db:"default_sse_algorithm"`
 	PublicAccessBlockConfig string    `db:"public_access_block_config"`
+	WebsiteConfig           string    `db:"website_config"`
 	TagsJSON                string    `db:"tags_json"`
 	LifecycleJSON           *string   `db:"lifecycle_json"`
 	MaxBytes                int64     `db:"max_bytes"`
@@ -4562,6 +4642,7 @@ type bucketRow struct {
 
 func (r bucketRow) toStorageBucket() storage.Bucket {
 	pab, _ := storage.DecodePublicAccessBlockJSON(r.PublicAccessBlockConfig)
+	websiteCfg, _ := storage.DecodeWebsiteConfigJSON(r.WebsiteConfig)
 	return storage.Bucket{
 		ID:                  r.ID,
 		Name:                r.Name,
@@ -4574,6 +4655,7 @@ func (r bucketRow) toStorageBucket() storage.Bucket {
 		ObjectLockDefault:   storage.ObjectLockDefaultFromColumns(r.ObjectLockDefaultMode, r.ObjectLockDefaultDays, r.ObjectLockDefaultYears),
 		DefaultSSEAlgorithm: derefString(r.DefaultSSEAlgorithm),
 		PublicAccessBlock:   pab,
+		WebsiteConfig:       websiteCfg,
 		LifecycleJSON:       derefString(r.LifecycleJSON),
 		MaxBytes:            r.MaxBytes,
 		MaxObjects:          r.MaxObjects,
@@ -4586,38 +4668,39 @@ func (r bucketRow) toStorageBucket() storage.Bucket {
 }
 
 type objectRow struct {
-	ID                   int64      `db:"id"`
-	BucketID             int64      `db:"bucket_id"`
-	Key                  string     `db:"key"`
-	VersionID            string     `db:"version_id"`
-	IsLatest             bool       `db:"is_latest"`
-	IsDeleteMarker       bool       `db:"is_delete_marker"`
-	NoncurrentSince      *time.Time `db:"noncurrent_since"`
-	Size                 int64      `db:"size"`
-	ETag                 string     `db:"etag"`
-	SHA256               *string    `db:"sha256"`
-	ContentType          string     `db:"content_type"`
-	CacheControl         *string    `db:"cache_control"`
-	ContentDisposition   *string    `db:"content_disposition"`
-	ContentEncoding      *string    `db:"content_encoding"`
-	ContentLanguage      *string    `db:"content_language"`
-	ExpiresAtHTTP        *string    `db:"expires_at_http"`
-	UserMetadata         string     `db:"user_metadata"`
-	TagsJSON             string     `db:"tags_json"`
-	FileMtimeNs          *int64     `db:"file_mtime_ns"`
-	CorruptedAt          *time.Time `db:"corrupted_at"`
-	LastVerifiedAt       *time.Time `db:"last_verified_at"`
-	ChecksumAlgorithm    *string    `db:"checksum_algorithm"`
-	ChecksumType         *string    `db:"checksum_type"`
-	ChecksumValue        *string    `db:"checksum_value"`
-	RetentionMode        *string    `db:"retention_mode"`
-	RetainUntilDate      *time.Time `db:"retain_until_date"`
-	LegalHoldStatus      *string    `db:"legal_hold_status"`
-	SSEAlgorithm         *string    `db:"sse_algorithm"`
-	SSECustomerAlgorithm *string    `db:"sse_customer_algorithm"`
-	SSECustomerKeyMD5    *string    `db:"sse_customer_key_md5"`
-	CreatedAt            time.Time  `db:"created_at"`
-	UpdatedAt            time.Time  `db:"updated_at"`
+	ID                      int64      `db:"id"`
+	BucketID                int64      `db:"bucket_id"`
+	Key                     string     `db:"key"`
+	VersionID               string     `db:"version_id"`
+	IsLatest                bool       `db:"is_latest"`
+	IsDeleteMarker          bool       `db:"is_delete_marker"`
+	NoncurrentSince         *time.Time `db:"noncurrent_since"`
+	Size                    int64      `db:"size"`
+	ETag                    string     `db:"etag"`
+	SHA256                  *string    `db:"sha256"`
+	ContentType             string     `db:"content_type"`
+	CacheControl            *string    `db:"cache_control"`
+	ContentDisposition      *string    `db:"content_disposition"`
+	ContentEncoding         *string    `db:"content_encoding"`
+	ContentLanguage         *string    `db:"content_language"`
+	ExpiresAtHTTP           *string    `db:"expires_at_http"`
+	UserMetadata            string     `db:"user_metadata"`
+	TagsJSON                string     `db:"tags_json"`
+	FileMtimeNs             *int64     `db:"file_mtime_ns"`
+	CorruptedAt             *time.Time `db:"corrupted_at"`
+	LastVerifiedAt          *time.Time `db:"last_verified_at"`
+	ChecksumAlgorithm       *string    `db:"checksum_algorithm"`
+	ChecksumType            *string    `db:"checksum_type"`
+	ChecksumValue           *string    `db:"checksum_value"`
+	RetentionMode           *string    `db:"retention_mode"`
+	RetainUntilDate         *time.Time `db:"retain_until_date"`
+	LegalHoldStatus         *string    `db:"legal_hold_status"`
+	SSEAlgorithm            *string    `db:"sse_algorithm"`
+	SSECustomerAlgorithm    *string    `db:"sse_customer_algorithm"`
+	SSECustomerKeyMD5       *string    `db:"sse_customer_key_md5"`
+	WebsiteRedirectLocation string     `db:"website_redirect_location"`
+	CreatedAt               time.Time  `db:"created_at"`
+	UpdatedAt               time.Time  `db:"updated_at"`
 }
 
 func (r objectRow) toStorageObject() (storage.Object, error) {
@@ -4656,41 +4739,43 @@ func (r objectRow) toStorageObject() (storage.Object, error) {
 			Type:      storage.ChecksumType(derefString(r.ChecksumType)),
 			Value:     derefString(r.ChecksumValue),
 		},
-		Retention:            storage.ObjectRetentionFromColumns(r.RetentionMode, r.RetainUntilDate),
-		LegalHold:            derefString(r.LegalHoldStatus),
-		SSEAlgorithm:         derefString(r.SSEAlgorithm),
-		SSECustomerAlgorithm: derefString(r.SSECustomerAlgorithm),
-		SSECustomerKeyMD5:    derefString(r.SSECustomerKeyMD5),
-		CreatedAt:            r.CreatedAt,
-		UpdatedAt:            r.UpdatedAt,
+		Retention:               storage.ObjectRetentionFromColumns(r.RetentionMode, r.RetainUntilDate),
+		LegalHold:               derefString(r.LegalHoldStatus),
+		SSEAlgorithm:            derefString(r.SSEAlgorithm),
+		SSECustomerAlgorithm:    derefString(r.SSECustomerAlgorithm),
+		SSECustomerKeyMD5:       derefString(r.SSECustomerKeyMD5),
+		WebsiteRedirectLocation: r.WebsiteRedirectLocation,
+		CreatedAt:               r.CreatedAt,
+		UpdatedAt:               r.UpdatedAt,
 	}, nil
 }
 
 type multipartUploadRow struct {
-	ID                   int64      `db:"id"`
-	UploadID             string     `db:"upload_id"`
-	BucketID             int64      `db:"bucket_id"`
-	Key                  string     `db:"key"`
-	ContentType          string     `db:"content_type"`
-	CacheControl         *string    `db:"cache_control"`
-	ContentDisposition   *string    `db:"content_disposition"`
-	ContentEncoding      *string    `db:"content_encoding"`
-	ContentLanguage      *string    `db:"content_language"`
-	ExpiresAtHTTP        *string    `db:"expires_at_http"`
-	UserMetadata         string     `db:"user_metadata"`
-	TagsJSON             string     `db:"tags_json"`
-	ChecksumAlgorithm    *string    `db:"checksum_algorithm"`
-	ChecksumType         *string    `db:"checksum_type"`
-	RetentionMode        *string    `db:"retention_mode"`
-	RetainUntilDate      *time.Time `db:"retain_until_date"`
-	LegalHoldStatus      *string    `db:"legal_hold_status"`
-	SSEAlgorithm         *string    `db:"sse_algorithm"`
-	SSECustomerAlgorithm *string    `db:"sse_customer_algorithm"`
-	SSECustomerKeyMD5    *string    `db:"sse_customer_key_md5"`
-	StagedBytes          int64      `db:"staged_bytes"`
-	ExpiresAt            time.Time  `db:"expires_at"`
-	CreatedAt            time.Time  `db:"created_at"`
-	UpdatedAt            time.Time  `db:"updated_at"`
+	ID                      int64      `db:"id"`
+	UploadID                string     `db:"upload_id"`
+	BucketID                int64      `db:"bucket_id"`
+	Key                     string     `db:"key"`
+	ContentType             string     `db:"content_type"`
+	CacheControl            *string    `db:"cache_control"`
+	ContentDisposition      *string    `db:"content_disposition"`
+	ContentEncoding         *string    `db:"content_encoding"`
+	ContentLanguage         *string    `db:"content_language"`
+	ExpiresAtHTTP           *string    `db:"expires_at_http"`
+	UserMetadata            string     `db:"user_metadata"`
+	TagsJSON                string     `db:"tags_json"`
+	ChecksumAlgorithm       *string    `db:"checksum_algorithm"`
+	ChecksumType            *string    `db:"checksum_type"`
+	RetentionMode           *string    `db:"retention_mode"`
+	RetainUntilDate         *time.Time `db:"retain_until_date"`
+	LegalHoldStatus         *string    `db:"legal_hold_status"`
+	SSEAlgorithm            *string    `db:"sse_algorithm"`
+	SSECustomerAlgorithm    *string    `db:"sse_customer_algorithm"`
+	SSECustomerKeyMD5       *string    `db:"sse_customer_key_md5"`
+	WebsiteRedirectLocation string     `db:"website_redirect_location"`
+	StagedBytes             int64      `db:"staged_bytes"`
+	ExpiresAt               time.Time  `db:"expires_at"`
+	CreatedAt               time.Time  `db:"created_at"`
+	UpdatedAt               time.Time  `db:"updated_at"`
 }
 
 func (r multipartUploadRow) toStorageUpload(bucketName string) (storage.MultipartUpload, error) {
@@ -4703,30 +4788,31 @@ func (r multipartUploadRow) toStorageUpload(bucketName string) (storage.Multipar
 		return storage.MultipartUpload{}, err
 	}
 	return storage.MultipartUpload{
-		ID:                   r.ID,
-		UploadID:             r.UploadID,
-		BucketID:             r.BucketID,
-		Bucket:               bucketName,
-		Key:                  r.Key,
-		ContentType:          r.ContentType,
-		CacheControl:         derefString(r.CacheControl),
-		ContentDisposition:   derefString(r.ContentDisposition),
-		ContentEncoding:      derefString(r.ContentEncoding),
-		ContentLanguage:      derefString(r.ContentLanguage),
-		Expires:              derefString(r.ExpiresAtHTTP),
-		UserMetadata:         meta,
-		Tags:                 tags,
-		ChecksumAlgorithm:    storage.ChecksumAlgorithm(derefString(r.ChecksumAlgorithm)),
-		ChecksumType:         storage.ChecksumType(derefString(r.ChecksumType)),
-		Retention:            storage.ObjectRetentionFromColumns(r.RetentionMode, r.RetainUntilDate),
-		LegalHold:            derefString(r.LegalHoldStatus),
-		SSEAlgorithm:         derefString(r.SSEAlgorithm),
-		SSECustomerAlgorithm: derefString(r.SSECustomerAlgorithm),
-		SSECustomerKeyMD5:    derefString(r.SSECustomerKeyMD5),
-		StagedBytes:          r.StagedBytes,
-		ExpiresAt:            r.ExpiresAt,
-		CreatedAt:            r.CreatedAt,
-		UpdatedAt:            r.UpdatedAt,
+		ID:                      r.ID,
+		UploadID:                r.UploadID,
+		BucketID:                r.BucketID,
+		Bucket:                  bucketName,
+		Key:                     r.Key,
+		ContentType:             r.ContentType,
+		CacheControl:            derefString(r.CacheControl),
+		ContentDisposition:      derefString(r.ContentDisposition),
+		ContentEncoding:         derefString(r.ContentEncoding),
+		ContentLanguage:         derefString(r.ContentLanguage),
+		Expires:                 derefString(r.ExpiresAtHTTP),
+		UserMetadata:            meta,
+		Tags:                    tags,
+		ChecksumAlgorithm:       storage.ChecksumAlgorithm(derefString(r.ChecksumAlgorithm)),
+		ChecksumType:            storage.ChecksumType(derefString(r.ChecksumType)),
+		Retention:               storage.ObjectRetentionFromColumns(r.RetentionMode, r.RetainUntilDate),
+		LegalHold:               derefString(r.LegalHoldStatus),
+		SSEAlgorithm:            derefString(r.SSEAlgorithm),
+		SSECustomerAlgorithm:    derefString(r.SSECustomerAlgorithm),
+		SSECustomerKeyMD5:       derefString(r.SSECustomerKeyMD5),
+		WebsiteRedirectLocation: r.WebsiteRedirectLocation,
+		StagedBytes:             r.StagedBytes,
+		ExpiresAt:               r.ExpiresAt,
+		CreatedAt:               r.CreatedAt,
+		UpdatedAt:               r.UpdatedAt,
 	}, nil
 }
 
@@ -4827,7 +4913,7 @@ func selectCASBucketByName(ctx context.Context, name string) (storage.Bucket, er
 	return row.toStorageBucket(), nil
 }
 
-const objectSelectColumns = `id, bucket_id, key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, sha256, content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http, user_metadata, tags_json, file_mtime_ns, corrupted_at, last_verified_at, checksum_algorithm, checksum_type, checksum_value, retention_mode, retain_until_date, legal_hold_status, sse_algorithm, sse_customer_algorithm, sse_customer_key_md5, created_at, updated_at`
+const objectSelectColumns = `id, bucket_id, key, version_id, is_latest, is_delete_marker, noncurrent_since, size, etag, sha256, content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http, user_metadata, tags_json, file_mtime_ns, corrupted_at, last_verified_at, checksum_algorithm, checksum_type, checksum_value, retention_mode, retain_until_date, legal_hold_status, sse_algorithm, sse_customer_algorithm, sse_customer_key_md5, website_redirect_location, created_at, updated_at`
 
 func selectLatestObjectOptional(ctx context.Context, bucketID int64, key string) (*storage.Object, error) {
 	row, err := db.SelectOne[objectRow](ctx, `
@@ -5029,7 +5115,7 @@ func writeVersionedObjectRowTx(
 			    tags_json = ?, cache_control = ?, content_disposition = ?, content_encoding = ?, content_language = ?, expires_at_http = ?,
 			    checksum_algorithm = ?, checksum_type = ?, checksum_value = ?,
 			    retention_mode = ?, retain_until_date = ?, legal_hold_status = ?,
-			    sse_algorithm = ?, sse_customer_algorithm = ?, sse_customer_key_md5 = ?,
+			    sse_algorithm = ?, sse_customer_algorithm = ?, sse_customer_key_md5 = ?, website_redirect_location = ?,
 			    corrupted_at = NULL, updated_at = ?
 			WHERE id = ?
 		`, p.size, p.etag, p.sha256, p.contentType, p.metaJSON,
@@ -5037,7 +5123,7 @@ func writeVersionedObjectRowTx(
 			optionalStringPtr(p.hdrs.contentEncoding), optionalStringPtr(p.hdrs.contentLanguage), optionalStringPtr(p.hdrs.expires),
 			optionalStringPtr(string(p.checksum.Algorithm)), optionalStringPtr(string(p.checksum.Type)), optionalStringPtr(p.checksum.Value),
 			retMode, retainUntil, optionalStringPtr(p.legalHold),
-			optionalStringPtr(p.sseAlgorithm), optionalStringPtr(p.sseCustomerAlgorithm), optionalStringPtr(p.sseCustomerKeyMD5),
+			optionalStringPtr(p.sseAlgorithm), optionalStringPtr(p.sseCustomerAlgorithm), optionalStringPtr(p.sseCustomerKeyMD5), p.hdrs.websiteRedirectLocation,
 			now, plan.replacedObj.ID); err != nil {
 			return 0, err
 		}
@@ -5066,34 +5152,35 @@ func writeVersionedObjectRowTx(
 	}
 
 	return db.Table("objects").InsertGetID(txCtx, db.Values{
-		"bucket_id":              bucketID,
-		"key":                    key,
-		"version_id":             plan.versionID,
-		"is_latest":              true,
-		"is_delete_marker":       false,
-		"noncurrent_since":       nil,
-		"size":                   p.size,
-		"etag":                   p.etag,
-		"sha256":                 p.sha256,
-		"content_type":           p.contentType,
-		"user_metadata":          p.metaJSON,
-		"tags_json":              p.tagsJSON,
-		"cache_control":          optionalStringPtr(p.hdrs.cacheControl),
-		"content_disposition":    optionalStringPtr(p.hdrs.contentDisposition),
-		"content_encoding":       optionalStringPtr(p.hdrs.contentEncoding),
-		"content_language":       optionalStringPtr(p.hdrs.contentLanguage),
-		"expires_at_http":        optionalStringPtr(p.hdrs.expires),
-		"checksum_algorithm":     optionalStringPtr(string(p.checksum.Algorithm)),
-		"checksum_type":          optionalStringPtr(string(p.checksum.Type)),
-		"checksum_value":         optionalStringPtr(p.checksum.Value),
-		"retention_mode":         retMode,
-		"retain_until_date":      retainUntil,
-		"legal_hold_status":      optionalStringPtr(p.legalHold),
-		"sse_algorithm":          optionalStringPtr(p.sseAlgorithm),
-		"sse_customer_algorithm": optionalStringPtr(p.sseCustomerAlgorithm),
-		"sse_customer_key_md5":   optionalStringPtr(p.sseCustomerKeyMD5),
-		"created_at":             now,
-		"updated_at":             now,
+		"bucket_id":                 bucketID,
+		"key":                       key,
+		"version_id":                plan.versionID,
+		"is_latest":                 true,
+		"is_delete_marker":          false,
+		"noncurrent_since":          nil,
+		"size":                      p.size,
+		"etag":                      p.etag,
+		"sha256":                    p.sha256,
+		"content_type":              p.contentType,
+		"user_metadata":             p.metaJSON,
+		"tags_json":                 p.tagsJSON,
+		"cache_control":             optionalStringPtr(p.hdrs.cacheControl),
+		"content_disposition":       optionalStringPtr(p.hdrs.contentDisposition),
+		"content_encoding":          optionalStringPtr(p.hdrs.contentEncoding),
+		"content_language":          optionalStringPtr(p.hdrs.contentLanguage),
+		"expires_at_http":           optionalStringPtr(p.hdrs.expires),
+		"checksum_algorithm":        optionalStringPtr(string(p.checksum.Algorithm)),
+		"checksum_type":             optionalStringPtr(string(p.checksum.Type)),
+		"checksum_value":            optionalStringPtr(p.checksum.Value),
+		"retention_mode":            retMode,
+		"retain_until_date":         retainUntil,
+		"legal_hold_status":         optionalStringPtr(p.legalHold),
+		"sse_algorithm":             optionalStringPtr(p.sseAlgorithm),
+		"sse_customer_algorithm":    optionalStringPtr(p.sseCustomerAlgorithm),
+		"sse_customer_key_md5":      optionalStringPtr(p.sseCustomerKeyMD5),
+		"website_redirect_location": p.hdrs.websiteRedirectLocation,
+		"created_at":                now,
+		"updated_at":                now,
 	})
 }
 
@@ -5533,7 +5620,7 @@ func selectObjectVersionBatch(ctx context.Context, bucketID int64, prefix string
 	return append(out, nextRows...), nil
 }
 
-const multipartUploadSelectColumns = `id, upload_id, bucket_id, key, content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http, user_metadata, tags_json, checksum_algorithm, checksum_type, retention_mode, retain_until_date, legal_hold_status, sse_algorithm, sse_customer_algorithm, sse_customer_key_md5, staged_bytes, expires_at, created_at, updated_at`
+const multipartUploadSelectColumns = `id, upload_id, bucket_id, key, content_type, cache_control, content_disposition, content_encoding, content_language, expires_at_http, user_metadata, tags_json, checksum_algorithm, checksum_type, retention_mode, retain_until_date, legal_hold_status, sse_algorithm, sse_customer_algorithm, sse_customer_key_md5, website_redirect_location, staged_bytes, expires_at, created_at, updated_at`
 
 func selectMultipartUploadListBatch(ctx context.Context, bucketID int64, prefix, keyMarker, uploadIDMarker string, limit int, includeExpired bool) ([]multipartUploadRow, error) {
 	where := "bucket_id = ?"
