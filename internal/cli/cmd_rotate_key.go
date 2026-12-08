@@ -226,8 +226,12 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 		return encryptionRotateResult{}, fmt.Errorf("initialize S3 credential codec: %w", err)
 	}
 
+	dbURL := "sqlite://" + filepath.ToSlash(dbPath)
+	if cfg.DryRun {
+		dbURL += "?_pragma=query_only(1)"
+	}
 	database, err := db.Open(db.Config{
-		URL:            "sqlite://" + filepath.ToSlash(dbPath),
+		URL:            dbURL,
 		MaxConnections: 2,
 	}, sqlite.Driver)
 	if err != nil {
@@ -333,7 +337,7 @@ func preflightOfflineSQLiteSidecars(dbPath string, dryRun bool) error {
 		_ = f.Close()
 	}
 	if len(errs) > 0 {
-		return fmt.Errorf("tighten SQLite file permissions: %w", errors.Join(errs...))
+		return fmt.Errorf("pre-flight SQLite file check: %w", errors.Join(errs...))
 	}
 	return nil
 }

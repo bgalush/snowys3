@@ -3524,8 +3524,14 @@ func (b *Backend) validateObjectReadSSE(mo *memObject, custAlg string, custKey [
 		return err
 	}
 	if mo.obj.SSEAlgorithm != "" && !b.keyRing.CanEncrypt() {
+		// Only canonical 0-byte SSE-S3 objects (which reference the unencrypted 0-byte
+		// raw blob with no wrappedDEK) remain readable without the master keyring.
+		// Non-empty SSE-S3 objects must fail closed even if blob metadata is corrupt.
+		if mo.obj.Size != 0 {
+			return fmt.Errorf("%w: SSE-S3 secret key is not configured", storage.ErrCorruptedObject)
+		}
 		for _, seg := range mo.segments {
-			if seg.blob != nil && seg.blob.wrappedDEK != "" {
+			if seg.size != 0 || (seg.blob != nil && (seg.blob.wrappedDEK != "" || seg.blob.encoding != sse.EncodingRaw || seg.blob.size != 0)) {
 				return fmt.Errorf("%w: SSE-S3 secret key is not configured", storage.ErrCorruptedObject)
 			}
 		}

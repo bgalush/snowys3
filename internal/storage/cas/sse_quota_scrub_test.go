@@ -395,6 +395,18 @@ func TestCASOpenRangeRejectsConflictingSSEMetadataAndAllowsZeroByteWithoutKeyRin
 	if _, err := beNoKey.HeadObject(env.ctx, storage.HeadObjectInput{Bucket: "edge-sse", Key: "nonempty.bin"}); !errors.Is(err, storage.ErrCorruptedObject) {
 		t.Fatalf("HeadObject non-empty SSE-S3 without keyring err = %v, want ErrCorruptedObject", err)
 	}
+
+	// Non-empty SSE-S3 object with corrupt metadata pointing at a raw blob (no wrapped_dek)
+	// must still fail closed when the keyring is unavailable.
+	if _, err := db.Exec(env.ctx, `UPDATE blobs SET encoding = 'raw', wrapped_dek = NULL, nonce_prefix = NULL WHERE id = ?`, encCand.ID); err != nil {
+		t.Fatalf("corrupt blob metadata: %v", err)
+	}
+	if _, err := beNoKey.HeadObject(env.ctx, storage.HeadObjectInput{Bucket: "edge-sse", Key: "nonempty.bin"}); !errors.Is(err, storage.ErrCorruptedObject) {
+		t.Fatalf("HeadObject non-empty SSE-S3 with missing envelope err = %v, want ErrCorruptedObject", err)
+	}
+	if _, err := beNoKey.GetObject(env.ctx, storage.GetObjectInput{Bucket: "edge-sse", Key: "nonempty.bin"}); !errors.Is(err, storage.ErrCorruptedObject) {
+		t.Fatalf("GetObject non-empty SSE-S3 with missing envelope err = %v, want ErrCorruptedObject", err)
+	}
 }
 
 func TestCASRotationDoesNotInvalidateInFlightScrubVerification(t *testing.T) {

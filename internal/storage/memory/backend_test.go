@@ -1503,6 +1503,20 @@ func TestMemoryEncryptedRoundTripNoDedupSSECAndZeroByteWithoutKeyRing(t *testing
 	if _, err := b.HeadObject(ctx, storage.HeadObjectInput{Bucket: "mem-sse", Key: "s3-a.bin"}); !errors.Is(err, storage.ErrCorruptedObject) {
 		t.Fatalf("HeadObject non-empty SSE-S3 with disabled keyring err = %v, want ErrCorruptedObject", err)
 	}
+
+	// Non-empty SSE-S3 object with corrupt metadata pointing at a raw blob (no wrappedDEK)
+	// must still fail closed when the keyring is disabled.
+	b.mu.Lock()
+	blobA.encoding = sse.EncodingRaw
+	blobA.wrappedDEK = ""
+	blobA.noncePrefix = nil
+	b.mu.Unlock()
+	if _, err := b.HeadObject(ctx, storage.HeadObjectInput{Bucket: "mem-sse", Key: "s3-a.bin"}); !errors.Is(err, storage.ErrCorruptedObject) {
+		t.Fatalf("HeadObject non-empty SSE-S3 with missing envelope err = %v, want ErrCorruptedObject", err)
+	}
+	if _, err := b.GetObject(ctx, storage.GetObjectInput{Bucket: "mem-sse", Key: "s3-a.bin"}); !errors.Is(err, storage.ErrCorruptedObject) {
+		t.Fatalf("GetObject non-empty SSE-S3 with missing envelope err = %v, want ErrCorruptedObject", err)
+	}
 }
 
 func TestMemoryZeroCopyErrorPreservesRefCountsAndGlobalMemUsed(t *testing.T) {

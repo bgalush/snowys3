@@ -1402,21 +1402,25 @@ func (b *Backend) validateObjectReadSSE(ctx context.Context, obj storage.Object,
 		return err
 	}
 	if obj.SSEAlgorithm != "" && !b.keyRing.CanEncrypt() {
-		// Key off actual blob envelopes rather than object metadata so canonical 0-byte
-		// SSE-S3 objects (which reference the unencrypted empty blob with wrapped_dek IS NULL)
-		// remain readable even when the master keyring is unavailable.
-		hasWrappedBlob, err := db.SelectOne[int](ctx, `
+		// Only canonical 0-byte SSE-S3 objects (which reference the unencrypted 0-byte
+		// raw blob with no wrapped_dek) remain readable without the master keyring.
+		// Non-empty SSE-S3 objects must fail closed even if blob metadata is corrupt.
+		if obj.Size != 0 {
+			return fmt.Errorf("%w: SSE-S3 secret key is not configured", storage.ErrCorruptedObject)
+		}
+		hasNonEmptyOrWrappedBlob, err := db.SelectOne[int](ctx, `
 			SELECT EXISTS(
 				SELECT 1
 				FROM object_segments os
 				JOIN blobs b ON b.id = os.blob_id
-				WHERE os.object_id = ? AND b.wrapped_dek IS NOT NULL
+				WHERE os.object_id = ?
+				  AND (b.wrapped_dek IS NOT NULL OR b.encoding != ? OR b.size != 0 OR os.size != 0)
 			)
-		`, obj.ID)
+		`, obj.ID, sse.EncodingRaw)
 		if err != nil {
 			return err
 		}
-		if hasWrappedBlob != 0 {
+		if hasNonEmptyOrWrappedBlob != 0 {
 			return fmt.Errorf("%w: SSE-S3 secret key is not configured", storage.ErrCorruptedObject)
 		}
 	}

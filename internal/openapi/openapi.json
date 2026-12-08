@@ -2449,10 +2449,14 @@
           "failed_credentials": { "type": "integer", "format": "int64", "minimum": 0 },
           "failed_blob_ids": {
             "type": "array",
+            "maxItems": 100,
+            "description": "Up to 100 failed blob IDs; failed_blobs always reports the exact total.",
             "items": { "type": "integer", "format": "int64" }
           },
           "failed_credential_ids": {
             "type": "array",
+            "maxItems": 100,
+            "description": "Up to 100 failed credential IDs; failed_credentials always reports the exact total.",
             "items": { "type": "integer", "format": "int64" }
           }
         }
@@ -2469,10 +2473,14 @@
           "failed_credentials": { "type": "integer", "format": "int64", "minimum": 0 },
           "failed_blob_ids": {
             "type": "array",
+            "maxItems": 100,
+            "description": "Up to 100 failed blob IDs; failed_blobs always reports the exact total.",
             "items": { "type": "integer", "format": "int64" }
           },
           "failed_credential_ids": {
             "type": "array",
+            "maxItems": 100,
+            "description": "Up to 100 failed credential IDs; failed_credentials always reports the exact total.",
             "items": { "type": "integer", "format": "int64" }
           }
         }
