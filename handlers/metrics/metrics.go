@@ -44,17 +44,20 @@ func Handler(metricsPublic bool, reg *imetrics.Registry) http.Handler {
 
 		if svc := services.From(ctx); svc != nil && svc.Store != nil {
 			if err := activeReg.RefreshBuckets(ctx, svc.Store); err != nil {
+				logMetricsError(ctx, "refresh bucket metrics failed", err)
 				writeJSONError(w, r, http.StatusInternalServerError, "Internal Server Error.")
 				return
 			}
 		}
 		if _, err := activeReg.RefreshIntegrity(ctx); err != nil {
+			logMetricsError(ctx, "refresh integrity metrics failed", err)
 			writeJSONError(w, r, http.StatusInternalServerError, "Internal Server Error.")
 			return
 		}
 
 		var buf bytes.Buffer
 		if err := activeReg.WritePrometheus(&buf); err != nil {
+			logMetricsError(ctx, "encode prometheus metrics failed", err)
 			writeJSONError(w, r, http.StatusInternalServerError, "Internal Server Error.")
 			return
 		}
@@ -93,6 +96,7 @@ func authorizeMetricsScrape(w http.ResponseWriter, r *http.Request, reg *imetric
 
 	user, err := actions.AuthenticateBearerToken(r.Context(), rawToken)
 	if err != nil {
+		logMetricsError(r.Context(), "metrics bearer authentication failed", err)
 		reg.RecordAuthOutcome(imetrics.AuthMechanismBearer, imetrics.AuthOutcomeError)
 		writeJSONError(w, r, http.StatusInternalServerError, "Internal Server Error.")
 		return false
@@ -138,4 +142,10 @@ func writeJSONError(w http.ResponseWriter, r *http.Request, status int, message 
 		return
 	}
 	_, _ = w.Write(payload)
+}
+
+func logMetricsError(ctx context.Context, msg string, err error) {
+	if svc := services.From(ctx); svc != nil && svc.Logger != nil {
+		svc.Logger.ErrorContext(ctx, msg, "error", err)
+	}
 }

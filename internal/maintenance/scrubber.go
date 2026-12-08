@@ -34,6 +34,7 @@ type ScrubberConfig struct {
 
 // ScrubReport summarizes a completed or partial bit-rot scrubber run.
 type ScrubReport struct {
+	RunID            string
 	BlobsChecked     int
 	BlobsValid       int
 	BlobsHealed      int
@@ -124,6 +125,8 @@ func (s *Scrubber) Run(ctx context.Context) (ScrubReport, error) {
 		return report, ctx.Err()
 	}
 
+	start := time.Now()
+	report.RunID = newMaintenanceRunID("scrub")
 	runStart := scrubberNowUTC(ctx)
 	limiter := newByteRateLimiter(s.budgetBytesPerSec, s.nowFn, s.sleepFn)
 
@@ -177,6 +180,46 @@ func (s *Scrubber) Run(ctx context.Context) (ScrubReport, error) {
 	}
 
 	s.updateMetricsAfterRun(ctx, &report, runErr)
+	durationMS := time.Since(start).Milliseconds()
+	switch {
+	case runErr != nil:
+		s.logger.ErrorContext(ctx, "storage integrity scrub finished with error",
+			"run_id", report.RunID,
+			"blobs_checked", report.BlobsChecked,
+			"blobs_corrupted", report.BlobsCorrupted,
+			"blobs_missing", report.BlobsMissing,
+			"blobs_healed", report.BlobsHealed,
+			"objects_checked", report.ObjectsChecked,
+			"objects_corrupted", report.ObjectsCorrupted,
+			"objects_healed", report.ObjectsHealed,
+			"bytes_read", report.BytesRead,
+			"duration_ms", durationMS,
+			"error", runErr,
+		)
+	case report.TotalCorrupted() > 0:
+		s.logger.WarnContext(ctx, "storage integrity scrub detected corruption",
+			"run_id", report.RunID,
+			"blobs_checked", report.BlobsChecked,
+			"blobs_corrupted", report.BlobsCorrupted,
+			"blobs_missing", report.BlobsMissing,
+			"blobs_healed", report.BlobsHealed,
+			"objects_checked", report.ObjectsChecked,
+			"objects_corrupted", report.ObjectsCorrupted,
+			"objects_healed", report.ObjectsHealed,
+			"bytes_read", report.BytesRead,
+			"duration_ms", durationMS,
+		)
+	default:
+		s.logger.InfoContext(ctx, "storage integrity scrub completed",
+			"run_id", report.RunID,
+			"blobs_checked", report.BlobsChecked,
+			"blobs_healed", report.BlobsHealed,
+			"objects_checked", report.ObjectsChecked,
+			"objects_healed", report.ObjectsHealed,
+			"bytes_read", report.BytesRead,
+			"duration_ms", durationMS,
+		)
+	}
 	return report, runErr
 }
 
@@ -208,7 +251,8 @@ func (s *Scrubber) processCASBlob(
 		report.BlobsValid++
 		if res.Healed {
 			report.BlobsHealed++
-			s.logger.Info("scrubber verified previously corrupted CAS blob as healthy",
+			s.logger.InfoContext(ctx, "scrubber verified previously corrupted CAS blob as healthy",
+				"run_id", report.RunID,
 				"blob_id", res.BlobID,
 				"sha256", res.SHA256,
 			)
@@ -216,7 +260,8 @@ func (s *Scrubber) processCASBlob(
 	case cas.ScrubOutcomeCorrupted:
 		report.BlobsChecked++
 		report.BlobsCorrupted++
-		s.logger.Error("scrubber detected corrupted CAS blob",
+		s.logger.ErrorContext(ctx, "scrubber detected corrupted CAS blob",
+			"run_id", report.RunID,
 			"blob_id", res.BlobID,
 			"sha256", res.SHA256,
 			"reason", res.Reason,
@@ -224,7 +269,8 @@ func (s *Scrubber) processCASBlob(
 	case cas.ScrubOutcomeMissing:
 		report.BlobsChecked++
 		report.BlobsMissing++
-		s.logger.Error("scrubber detected missing CAS blob",
+		s.logger.ErrorContext(ctx, "scrubber detected missing CAS blob",
+			"run_id", report.RunID,
 			"blob_id", res.BlobID,
 			"sha256", res.SHA256,
 			"reason", res.Reason,
@@ -266,17 +312,21 @@ func (s *Scrubber) processFiletreeObject(
 		report.ObjectsValid++
 		if res.Healed {
 			report.ObjectsHealed++
-			s.logger.Info("scrubber verified previously corrupted filetree object as healthy",
+			s.logger.InfoContext(ctx, "scrubber verified previously corrupted filetree object as healthy",
+				"run_id", report.RunID,
 				"object_id", res.ObjectID,
 				"bucket", res.Bucket,
+				"key", cand.Key,
 			)
 		}
 	case filetree.ScrubOutcomeCorrupted:
 		report.ObjectsChecked++
 		report.ObjectsCorrupted++
-		s.logger.Error("scrubber detected corrupted filetree object",
+		s.logger.ErrorContext(ctx, "scrubber detected corrupted filetree object",
+			"run_id", report.RunID,
 			"object_id", res.ObjectID,
 			"bucket", res.Bucket,
+			"key", cand.Key,
 			"reason", res.Reason,
 		)
 	case filetree.ScrubOutcomeSkipped:
@@ -295,14 +345,14 @@ func (s *Scrubber) updateMetricsAfterRun(ctx context.Context, report *ScrubRepor
 	if runErr == nil {
 		s.metrics.SetScrubberLastRun(report.CompletedAt)
 		if _, err := s.metrics.RefreshIntegrity(ctx); err != nil {
-			s.logger.Warn("scrubber failed to refresh integrity metrics", "error", err)
+			s.logger.WarnContext(ctx, "scrubber failed to refresh integrity metrics", "run_id", report.RunID, "error", err)
 		}
 		return
 	}
 
 	if report.TotalCorrupted() > 0 {
 		if _, err := s.metrics.RefreshIntegrity(context.WithoutCancel(ctx)); err != nil {
-			s.logger.Warn("scrubber failed to refresh integrity metrics after interrupted run", "error", err)
+			s.logger.WarnContext(ctx, "scrubber failed to refresh integrity metrics after interrupted run", "run_id", report.RunID, "error", err)
 		}
 	}
 }

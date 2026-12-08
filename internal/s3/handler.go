@@ -401,10 +401,13 @@ func (rc *requestContext) writeError(err error) {
 	rc.applyBucketCORS(nil)
 	apiErr := MapError(err)
 	if apiErr != nil && apiErr.Status >= http.StatusInternalServerError && rc.h.cfg.Logger != nil {
-		rc.h.cfg.Logger.Error("s3 request internal error",
+		rc.h.cfg.Logger.ErrorContext(rc.ctx(), "s3 request internal error",
 			"request_id", rc.reqID,
 			"operation", rc.op,
 			"method", rc.r.Method,
+			"bucket", rc.target.Bucket,
+			"status_code", apiErr.Status,
+			"error_code", apiErr.Code,
 			"error", err,
 		)
 	}

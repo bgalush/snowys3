@@ -2,6 +2,8 @@ package maintenance
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"time"
@@ -26,9 +28,11 @@ type SweeperConfig struct {
 
 // SweepReport summarizes crash-orphan artifacts reclaimed in a single sweep run.
 type SweepReport struct {
+	RunID                       string
 	CASStagingFilesRemoved      int
 	CASBlobRowsRemoved          int
 	CASBlobFilesRemoved         int
+	CASRemovedBlobHashes        []string
 	FiletreeStagingFilesRemoved int
 	FiletreeStagingDirsRemoved  int
 }
@@ -98,12 +102,16 @@ func (s *Sweeper) Run(ctx context.Context) (SweepReport, error) {
 		return report, ctx.Err()
 	}
 
+	start := time.Now()
+	report.RunID = newMaintenanceRunID("sweep")
+
 	var errs []error
 	if s.cas != nil {
 		casRes, err := s.cas.SweepOrphansBefore(ctx, s.bootWatermark)
 		report.CASStagingFilesRemoved = casRes.StagingFilesRemoved
 		report.CASBlobRowsRemoved = casRes.BlobRowsRemoved
 		report.CASBlobFilesRemoved = casRes.BlobFilesRemoved
+		report.CASRemovedBlobHashes = casRes.RemovedBlobHashes
 		if err != nil {
 			if ctx.Err() != nil {
 				return report, err
@@ -124,15 +132,41 @@ func (s *Sweeper) Run(ctx context.Context) (SweepReport, error) {
 		}
 	}
 
-	if report.TotalRemoved() > 0 {
-		s.logger.Info("storage orphan sweep reclaimed pre-boot artifacts",
+	joinedErr := errors.Join(errs...)
+	durationMS := time.Since(start).Milliseconds()
+	if joinedErr != nil {
+		s.logger.ErrorContext(ctx, "storage orphan sweep completed with errors",
+			"run_id", report.RunID,
 			"cas_staging_removed", report.CASStagingFilesRemoved,
 			"cas_blob_rows_removed", report.CASBlobRowsRemoved,
 			"cas_blob_files_removed", report.CASBlobFilesRemoved,
 			"filetree_staging_files_removed", report.FiletreeStagingFilesRemoved,
 			"filetree_staging_dirs_removed", report.FiletreeStagingDirsRemoved,
+			"duration_ms", durationMS,
+			"error", joinedErr,
+		)
+	} else if report.TotalRemoved() > 0 {
+		s.logger.InfoContext(ctx, "storage orphan sweep reclaimed pre-boot artifacts",
+			"run_id", report.RunID,
+			"cas_staging_removed", report.CASStagingFilesRemoved,
+			"cas_blob_rows_removed", report.CASBlobRowsRemoved,
+			"cas_blob_files_removed", report.CASBlobFilesRemoved,
+			"filetree_staging_files_removed", report.FiletreeStagingFilesRemoved,
+			"filetree_staging_dirs_removed", report.FiletreeStagingDirsRemoved,
+			"duration_ms", durationMS,
+		)
+	} else {
+		s.logger.DebugContext(ctx, "storage orphan sweep completed with no orphans",
+			"run_id", report.RunID,
+			"duration_ms", durationMS,
 		)
 	}
 
-	return report, errors.Join(errs...)
+	return report, joinedErr
+}
+
+func newMaintenanceRunID(prefix string) string {
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	return prefix + "-" + hex.EncodeToString(raw[:])
 }

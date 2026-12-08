@@ -2,8 +2,11 @@ package lifecycle
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -33,11 +36,13 @@ type Engine struct {
 	Now                 func() time.Time
 	BatchSize           int
 	MaxActionsPerBucket int
+	Logger              *slog.Logger
 }
 
 // RunOptions configures a single lifecycle evaluation pass.
 type RunOptions struct {
 	DryRun bool
+	RunID  string
 }
 
 // BucketRunResult summarizes the outcome of evaluating lifecycle rules on one bucket.
@@ -103,6 +108,11 @@ func (e *Engine) RunBucket(ctx context.Context, bucketName string, opts RunOptio
 		return BucketRunResult{}, err
 	}
 
+	start := time.Now()
+	if opts.RunID == "" {
+		opts.RunID = newLifecycleRunID()
+	}
+
 	bkt, err := e.Store.GetBucket(ctx, bucketName)
 	if err != nil {
 		return BucketRunResult{}, err
@@ -118,6 +128,11 @@ func (e *Engine) RunBucket(ctx context.Context, bucketName string, opts RunOptio
 
 	cfg, err := DecodeConfigurationJSON(bkt.LifecycleJSON)
 	if err != nil {
+		e.log().ErrorContext(ctx, "lifecycle configuration decode failed",
+			"run_id", opts.RunID,
+			"bucket", bkt.Name,
+			"error", err,
+		)
 		return res, fmt.Errorf("decode bucket %q lifecycle configuration: %w", bkt.Name, err)
 	}
 
@@ -132,14 +147,58 @@ func (e *Engine) RunBucket(ctx context.Context, bucketName string, opts RunOptio
 
 	if plan.needsObjectScan() && !e.reachedActionCap(res) {
 		if err := e.evaluateObjects(ctx, bkt, plan, now, opts, &res); err != nil {
+			e.log().ErrorContext(ctx, "lifecycle object evaluation failed",
+				"run_id", opts.RunID,
+				"bucket", bkt.Name,
+				"dry_run", opts.DryRun,
+				"expired_objects", res.ExpiredObjects,
+				"expired_delete_markers", res.ExpiredDeleteMarkers,
+				"expired_noncurrent_versions", res.ExpiredNoncurrentVersions,
+				"skipped_locked_versions", res.SkippedLockedVersions,
+				"duration_ms", time.Since(start).Milliseconds(),
+				"error", err,
+			)
 			return res, err
 		}
 	}
 
 	if len(plan.multipart) > 0 && !e.reachedActionCap(res) {
 		if err := e.evaluateMultiparts(ctx, bkt.Name, plan.multipart, now, opts, &res); err != nil {
+			e.log().ErrorContext(ctx, "lifecycle multipart evaluation failed",
+				"run_id", opts.RunID,
+				"bucket", bkt.Name,
+				"dry_run", opts.DryRun,
+				"aborted_multiparts", res.AbortedMultiparts,
+				"duration_ms", time.Since(start).Milliseconds(),
+				"error", err,
+			)
 			return res, err
 		}
+	}
+
+	durationMS := time.Since(start).Milliseconds()
+	if res.TotalActions() > 0 || res.SkippedLockedVersions > 0 {
+		e.log().InfoContext(ctx, "lifecycle bucket evaluation completed",
+			"run_id", opts.RunID,
+			"bucket", bkt.Name,
+			"dry_run", opts.DryRun,
+			"rules_evaluated", res.RulesEvaluated,
+			"expired_objects", res.ExpiredObjects,
+			"expired_delete_markers", res.ExpiredDeleteMarkers,
+			"expired_noncurrent_versions", res.ExpiredNoncurrentVersions,
+			"skipped_locked_versions", res.SkippedLockedVersions,
+			"aborted_multiparts", res.AbortedMultiparts,
+			"bytes_reclaimed", res.BytesReclaimed,
+			"duration_ms", durationMS,
+		)
+	} else {
+		e.log().DebugContext(ctx, "lifecycle bucket evaluation completed with no expirations",
+			"run_id", opts.RunID,
+			"bucket", bkt.Name,
+			"dry_run", opts.DryRun,
+			"rules_evaluated", res.RulesEvaluated,
+			"duration_ms", durationMS,
+		)
 	}
 
 	return res, nil
@@ -156,6 +215,9 @@ func (e *Engine) RunAll(ctx context.Context, opts RunOptions) ([]BucketRunResult
 		return nil, err
 	}
 
+	if opts.RunID == "" {
+		opts.RunID = newLifecycleRunID()
+	}
 	buckets, err := e.Store.ListBuckets(ctx)
 	if err != nil {
 		return nil, err
@@ -617,4 +679,17 @@ func derefTime(p *time.Time) time.Time {
 		return time.Time{}
 	}
 	return *p
+}
+
+func (e *Engine) log() *slog.Logger {
+	if e != nil && e.Logger != nil {
+		return e.Logger
+	}
+	return slog.Default()
+}
+
+func newLifecycleRunID() string {
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	return "lifecycle-" + hex.EncodeToString(raw[:])
 }

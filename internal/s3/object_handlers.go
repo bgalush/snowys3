@@ -424,7 +424,7 @@ func (rc *requestContext) handleGetObject() error {
 	readErr, writeErr := streamObjectBodyWithIdleTimeout(rc.w, firstChunk, remBody, rc.h.cfg.IdleTimeout)
 	if readErr != nil {
 		if rc.h.cfg.Logger != nil {
-			rc.h.cfg.Logger.Warn("s3 get object stream read failed",
+			rc.h.cfg.Logger.WarnContext(rc.ctx(), "s3 get object stream read failed",
 				"request_id", rc.reqID,
 				"bucket", bkt.Name,
 				"error", readErr,
@@ -433,7 +433,7 @@ func (rc *requestContext) handleGetObject() error {
 		panic(http.ErrAbortHandler)
 	}
 	if writeErr != nil && rc.h.cfg.Logger != nil {
-		rc.h.cfg.Logger.Warn("s3 get object stream interrupted",
+		rc.h.cfg.Logger.WarnContext(rc.ctx(), "s3 get object stream interrupted",
 			"request_id", rc.reqID,
 			"bucket", bkt.Name,
 			"error", writeErr,

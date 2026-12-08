@@ -61,6 +61,8 @@ type Options struct {
 	Watcher                   *watch.Watcher
 	MetricsPublic             bool
 	Metrics                   *metrics.Registry
+	LogLevel                  string
+	LogFormat                 string
 	Logger                    *slog.Logger
 }
 
@@ -95,6 +97,9 @@ type Services struct {
 	Watcher                   *watch.Watcher
 	MetricsPublic             bool
 	Metrics                   *metrics.Registry
+	LogLevel                  string
+	LogFormat                 string
+	Logger                    *slog.Logger
 }
 
 func New(env *config.Env, app *laravel.App) Services {
@@ -121,6 +126,10 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 		reg := opts.Metrics
 		if reg == nil {
 			reg = metrics.NewRegistry()
+		}
+		logger := opts.Logger
+		if logger == nil {
+			logger = slog.Default()
 		}
 		sweeper := initSweeper(opts, casB, ftB)
 		scrubber := initScrubber(opts, casB, ftB, reg)
@@ -158,6 +167,9 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			Watcher:                   watcher,
 			MetricsPublic:             opts.MetricsPublic,
 			Metrics:                   reg,
+			LogLevel:                  opts.LogLevel,
+			LogFormat:                 opts.LogFormat,
+			Logger:                    logger,
 		}
 	}
 }
@@ -326,6 +338,7 @@ func initBackups(opts Options, dirs layout.Dirs, qm *quota.Manager) *backups.Man
 		DiskMinFreeBytes: opts.DiskMinFreeBytes,
 		Retention:        opts.BackupRetention,
 		DevMode:          opts.Dev,
+		Logger:           opts.Logger,
 	})
 	if err != nil {
 		return nil

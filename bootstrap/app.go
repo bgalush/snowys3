@@ -85,6 +85,9 @@ type Config struct {
 	WatchDebounce             time.Duration
 	MetricsPublic             bool
 	Metrics                   *metrics.Registry
+	LogLevel                  string
+	LogFormat                 string
+	LogWriter                 io.Writer
 	Logger                    *slog.Logger
 }
 
@@ -181,15 +184,22 @@ func New(cfg Config) (*laravel.App, error) {
 		return nil, fmt.Errorf("invalid trusted proxies: %w", err)
 	}
 
+	logger, logLevel, logFormat, err := ResolveLogger(LogConfig{
+		Level:  cfg.LogLevel,
+		Format: cfg.LogFormat,
+		Dev:    cfg.Dev,
+		Writer: cfg.LogWriter,
+		Logger: cfg.Logger,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	allowedHosts, appURL, wildcardWithoutExternalHost, err := resolveHostsAndURL(cfg)
 	if err != nil {
 		return nil, err
 	}
 	if !cfg.Dev && wildcardWithoutExternalHost {
-		logger := cfg.Logger
-		if logger == nil {
-			logger = slog.Default()
-		}
 		logger.Warn("listening on wildcard address in production without --public-url or --allowed-hosts; non-loopback Control-Plane Host headers will be rejected with 400")
 	}
 
@@ -250,14 +260,14 @@ func New(cfg Config) (*laravel.App, error) {
 	sweeper := maintenance.NewSweeper(maintenance.SweeperConfig{
 		CAS:      casBackend,
 		Filetree: ftBackend,
-		Logger:   cfg.Logger,
+		Logger:   logger,
 	})
 	scrubber := maintenance.NewScrubber(maintenance.ScrubberConfig{
 		CAS:               casBackend,
 		Filetree:          ftBackend,
 		Metrics:           metricsReg,
 		BudgetBytesPerSec: cfg.ScrubberBudgetBytesPerSec,
-		Logger:            cfg.Logger,
+		Logger:            logger,
 	})
 	backupMgr, err := backups.New(backups.Config{
 		Dirs:             dirs,
@@ -265,6 +275,7 @@ func New(cfg Config) (*laravel.App, error) {
 		DiskMinFreeBytes: cfg.DiskMinFreeBytes,
 		Retention:        cfg.BackupRetention,
 		DevMode:          cfg.Dev,
+		Logger:           logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init backups manager: %w", err)
@@ -275,7 +286,7 @@ func New(cfg Config) (*laravel.App, error) {
 		Store:      store,
 		Reconciler: watch.NewFiletreeReconciler(dirs, gate),
 		Debounce:   cfg.WatchDebounce,
-		Logger:     cfg.Logger,
+		Logger:     logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init filetree watcher: %w", err)
@@ -326,12 +337,14 @@ func New(cfg Config) (*laravel.App, error) {
 		Watcher:                   watcher,
 		MetricsPublic:             cfg.MetricsPublic,
 		Metrics:                   metricsReg,
-		Logger:                    cfg.Logger,
+		LogLevel:                  logLevel,
+		LogFormat:                 logFormat,
+		Logger:                    logger,
 	}
 
 	opts := buildOptions(allowedHosts, proxies, svcOpts)
 	opts.Config = lcfg
-	opts.Logger = cfg.Logger
+	opts.Logger = logger
 
 	app, err := laravel.New(opts)
 	if err != nil {

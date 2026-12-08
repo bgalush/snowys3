@@ -3,8 +3,11 @@ package backups
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -51,6 +54,7 @@ type Config struct {
 	DiskMinFreeBytes int64
 	Retention        int // 0 keeps all snapshots
 	DevMode          bool
+	Logger           *slog.Logger
 	FreeSpaceFunc    func(dir string) (int64, error) // optional override for tests; defaults to layout.FreeSpace
 }
 
@@ -60,6 +64,7 @@ type Manager struct {
 	diskMinFreeBytes int64
 	retention        int
 	devMode          bool
+	logger           *slog.Logger
 	freeSpace        func(dir string) (int64, error)
 
 	mu sync.Mutex
@@ -111,12 +116,17 @@ func New(cfg Config) (*Manager, error) {
 	if freeFn == nil {
 		freeFn = layout.FreeSpace
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 
 	return &Manager{
 		backupDir:        absDir,
 		diskMinFreeBytes: cfg.DiskMinFreeBytes,
 		retention:        cfg.Retention,
 		devMode:          cfg.DevMode,
+		logger:           logger,
 		freeSpace:        freeFn,
 	}, nil
 }
@@ -143,48 +153,68 @@ func (m *Manager) Create(ctx context.Context) (BackupInfo, error) {
 		return BackupInfo{}, err
 	}
 
+	start := time.Now()
+	runID := newBackupRunID()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if err := ensureBackupDir(m.backupDir); err != nil {
+		m.logger.ErrorContext(ctx, "sqlite backup failed", "run_id", runID, "error", err)
 		return BackupInfo{}, err
 	}
 	if err := m.checkDiskFloor(); err != nil {
+		m.logger.ErrorContext(ctx, "sqlite backup aborted by disk floor", "run_id", runID, "error", err)
 		return BackupInfo{}, err
 	}
 
 	now := nowUTC(ctx).Truncate(time.Second)
 	finalName, err := m.chooseSnapshotNameLocked(now)
 	if err != nil {
+		m.logger.ErrorContext(ctx, "sqlite backup failed", "run_id", runID, "error", err)
 		return BackupInfo{}, err
 	}
 
 	absFinalPath := filepath.Join(m.backupDir, finalName)
 	absTmpPath := absFinalPath + ".tmp"
 	if err := m.writeVacuumSnapshot(ctx, absTmpPath); err != nil {
+		m.logger.ErrorContext(ctx, "sqlite backup failed", "run_id", runID, "name", finalName, "error", err)
 		return BackupInfo{}, fmt.Errorf("create backup %s: %w", finalName, err)
 	}
 
 	if err := m.promoteSnapshot(absTmpPath, absFinalPath); err != nil {
+		m.logger.ErrorContext(ctx, "sqlite backup promotion failed", "run_id", runID, "name", finalName, "error", err)
 		return BackupInfo{}, fmt.Errorf("promote backup %s: %w", finalName, err)
 	}
 
 	info, err := os.Stat(absFinalPath)
 	if err != nil {
+		m.logger.ErrorContext(ctx, "sqlite backup stat failed", "run_id", runID, "name", finalName, "error", err)
 		return BackupInfo{}, fmt.Errorf("stat backup %s: %w", finalName, err)
 	}
 
+	pruned := 0
 	if m.retention > 0 {
-		if err := m.pruneLocked(); err != nil {
+		pruned, err = m.pruneLocked()
+		if err != nil {
+			m.logger.ErrorContext(ctx, "sqlite backup pruning failed", "run_id", runID, "name", finalName, "error", err)
 			return BackupInfo{}, fmt.Errorf("prune backups: %w", err)
 		}
 	}
 
-	return BackupInfo{
+	result := BackupInfo{
 		Name:      finalName,
 		Size:      info.Size(),
 		CreatedAt: snapshotCreatedAt(finalName, info.ModTime()),
-	}, nil
+	}
+	m.logger.InfoContext(ctx, "sqlite backup created",
+		"run_id", runID,
+		"name", result.Name,
+		"size", result.Size,
+		"pruned", pruned,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return result, nil
 }
 
 // List returns valid SQLite snapshots in BackupDir sorted newest-first.
@@ -370,29 +400,35 @@ func (m *Manager) promoteSnapshot(absTmpPath, absFinalPath string) error {
 	return nil
 }
 
-func (m *Manager) pruneLocked() error {
+func (m *Manager) pruneLocked() (int, error) {
 	snapshots, err := m.readSnapshots()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if len(snapshots) <= m.retention {
-		return nil
+		return 0, nil
 	}
 
-	removedAny := false
+	pruned := 0
 	for _, snap := range snapshots[m.retention:] {
 		target := filepath.Join(m.backupDir, snap.info.Name)
 		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove expired backup %s: %w", snap.info.Name, err)
+			return pruned, fmt.Errorf("remove expired backup %s: %w", snap.info.Name, err)
 		}
-		removedAny = true
+		pruned++
 	}
-	if removedAny && !m.devMode {
+	if pruned > 0 && !m.devMode {
 		if err := layout.SyncDir(m.backupDir); err != nil {
-			return fmt.Errorf("sync backup dir after prune: %w", err)
+			return pruned, fmt.Errorf("sync backup dir after prune: %w", err)
 		}
 	}
-	return nil
+	return pruned, nil
+}
+
+func newBackupRunID() string {
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	return "backup-" + hex.EncodeToString(raw[:])
 }
 
 type snapshotEntry struct {

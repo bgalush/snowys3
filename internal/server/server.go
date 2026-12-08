@@ -73,6 +73,9 @@ type Config struct {
 	WatchDebounce             time.Duration
 	ShutdownTimeout           time.Duration
 	ShutdownBackupTimeout     time.Duration
+	LogLevel                  string
+	LogFormat                 string
+	LogWriter                 io.Writer
 	Logger                    *slog.Logger
 	S3Handler                 http.Handler
 }
@@ -83,6 +86,7 @@ type Server struct {
 	Dirs          layout.Dirs
 	ProxyResolver *ProxyResolver
 	Metrics       *imetrics.Registry
+	Logger        *slog.Logger
 
 	cfg            Config
 	s3Domain       string
@@ -176,11 +180,29 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		WatchSpec:                 watchSpec,
 		WatchDebounce:             cfg.WatchDebounce,
 		MetricsPublic:             cfg.MetricsPublic,
+		LogLevel:                  cfg.LogLevel,
+		LogFormat:                 cfg.LogFormat,
+		LogWriter:                 cfg.LogWriter,
 		Logger:                    cfg.Logger,
 	})
 	if err != nil {
 		_ = lock.Release()
 		return nil, fmt.Errorf("init control plane: %w", err)
+	}
+
+	resolvedLogger := cfg.Logger
+	var metricsReg *imetrics.Registry
+	if svc := services.From(app.Context(ctx)); svc != nil {
+		if svc.Logger != nil {
+			resolvedLogger = svc.Logger
+		}
+		metricsReg = svc.Metrics
+	}
+	if resolvedLogger == nil {
+		resolvedLogger = slog.Default()
+	}
+	if metricsReg == nil {
+		metricsReg = imetrics.NewRegistry()
 	}
 
 	if err := bootstrap.Migrate(ctx, app); err != nil {
@@ -200,7 +222,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("startup bootstrap: %w", err)
 	}
 
-	if err := runStartupOrphanSweep(ctx, app, cfg.Logger); err != nil {
+	if err := runStartupOrphanSweep(ctx, app, resolvedLogger); err != nil {
 		_ = app.Close()
 		_ = lock.Release()
 		return nil, err
@@ -212,19 +234,12 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 
-	var metricsReg *imetrics.Registry
-	if svc := services.From(app.Context(ctx)); svc != nil {
-		metricsReg = svc.Metrics
-	}
-	if metricsReg == nil {
-		metricsReg = imetrics.NewRegistry()
-	}
-
 	srv := &Server{
 		App:            app,
 		Dirs:           dirs,
 		ProxyResolver:  proxyResolver,
 		Metrics:        metricsReg,
+		Logger:         resolvedLogger,
 		cfg:            cfg,
 		s3Domain:       s3Domain,
 		metricsHandler: metricshandler.Handler(cfg.MetricsPublic, metricsReg),
@@ -238,7 +253,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 			S3Domain: s3Domain,
 			BaseURL:  proxyResolver.EffectiveBaseURL,
 			DevMode:  cfg.Dev,
-			Logger:   cfg.Logger,
+			Logger:   resolvedLogger,
 		})
 	}
 	srv.Handler = http.HandlerFunc(srv.dispatch)
@@ -653,8 +668,13 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 }
 
 func (s *Server) logger() *slog.Logger {
-	if s != nil && s.cfg.Logger != nil {
-		return s.cfg.Logger
+	if s != nil {
+		if s.Logger != nil {
+			return s.Logger
+		}
+		if s.cfg.Logger != nil {
+			return s.cfg.Logger
+		}
 	}
 	return slog.Default()
 }
@@ -678,10 +698,10 @@ func (s *Server) runShutdownBackup() {
 	info, err := svc.Backups.Create(s.App.Context(backupCtx))
 	logger := s.logger()
 	if err != nil {
-		logger.Warn("graceful shutdown sqlite backup failed", "error", err)
+		logger.WarnContext(backupCtx, "graceful shutdown sqlite backup failed", "error", err)
 		return
 	}
-	logger.Info("created graceful shutdown sqlite backup", "name", info.Name, "size", info.Size)
+	logger.InfoContext(backupCtx, "created graceful shutdown sqlite backup", "name", info.Name, "size", info.Size)
 }
 
 func runStartupOrphanSweep(ctx context.Context, app *laravel.App, logger *slog.Logger) error {
@@ -697,7 +717,7 @@ func runStartupOrphanSweep(ctx context.Context, app *laravel.App, logger *slog.L
 		if logger == nil {
 			logger = slog.Default()
 		}
-		logger.Warn("startup storage orphan sweep completed with errors", "error", err)
+		logger.WarnContext(appCtx, "startup storage orphan sweep completed with errors", "error", err)
 	}
 	return nil
 }
