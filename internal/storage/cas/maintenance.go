@@ -576,8 +576,17 @@ func (b *Backend) verifyEncryptedBlobForScrub(
 		)
 	}
 
+	hasWrappedDEK := cand.WrappedDEK != nil && strings.TrimSpace(*cand.WrappedDEK) != ""
+	hasCustomerMD5 := cand.SSECustomerKeyMD5 != nil && strings.TrimSpace(*cand.SSECustomerKeyMD5) != ""
+	if hasWrappedDEK == hasCustomerMD5 {
+		if hasWrappedDEK {
+			return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "encrypted blob has conflicting SSE-S3 and SSE-C metadata")
+		}
+		return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "encrypted blob missing wrapped_dek and sse_customer_key_md5")
+	}
+
 	var dek []byte
-	if cand.WrappedDEK != nil {
+	if hasWrappedDEK {
 		if b.keyRing == nil || !b.keyRing.CanEncrypt() {
 			res.Outcome = ScrubOutcomeSkipped
 			res.Reason = "secret key not configured for SSE-S3 verification"

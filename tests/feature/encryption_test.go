@@ -257,3 +257,63 @@ func fetchStoredSecretForTest(t *testing.T, ctx context.Context, accessKeyID str
 	}
 	return stored
 }
+
+func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
+	dataDir := t.TempDir()
+	key1 := randomMasterKeyB64(t)
+
+	srv, err := server.New(t.Context(), server.Config{
+		DataDir:                dataDir,
+		SecretKey:              key1,
+		BootstrapAdminUsername: "rot-bad-admin",
+		BootstrapAdminPassword: "very-strong-password-123",
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	// Login to obtain admin Bearer token.
+	loginRec := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/login", "", `{"username":"rot-bad-admin","password":"very-strong-password-123"}`)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status = %d: %s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginResp struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil {
+		t.Fatalf("decode login: %v", err)
+	}
+
+	appCtx := srv.App.Context(t.Context())
+	svc := services.From(appCtx)
+
+	// Insert a blob row with malformed wrapped_dek (triggers sse.ErrInvalidWrappedDEK -> 422).
+	if err := svc.WriterGate.Write(appCtx, func(txCtx context.Context) error {
+		_, execErr := db.Exec(txCtx, `
+			INSERT INTO blobs (sha256, size, stored_size, encoding, storage_key, wrapped_dek, chunk_size, nonce_prefix, created_at, updated_at)
+			VALUES (?, 16, 32, 'aes256gcm-v1', 'aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 65536, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+		`, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "malformed-wrapped-dek", "AAAAAAAAAAA=")
+		return execErr
+	}); err != nil {
+		t.Fatalf("insert malformed wrapped_dek blob: %v", err)
+	}
+
+	rec1 := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/encryption/rotate", loginResp.Token, "")
+	if rec1.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("rotate with invalid wrapped_dek status = %d, want 422: %s", rec1.Code, rec1.Body.String())
+	}
+
+	// Update the same blob to have invalid base64 nonce_prefix (triggers sse.ErrInvalidNoncePrefix -> 422).
+	if err := svc.WriterGate.Write(appCtx, func(txCtx context.Context) error {
+		_, execErr := db.Exec(txCtx, `UPDATE blobs SET nonce_prefix = ? WHERE sha256 = ?`, "!!!not-base64!!!", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+		return execErr
+	}); err != nil {
+		t.Fatalf("update invalid nonce_prefix blob: %v", err)
+	}
+
+	rec2 := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/encryption/rotate", loginResp.Token, "")
+	if rec2.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("rotate with invalid nonce_prefix status = %d, want 422: %s", rec2.Code, rec2.Body.String())
+	}
+}

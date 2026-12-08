@@ -38,7 +38,10 @@ func RotateEncryptionKeys(ctx context.Context) (sse.RotateResult, error) {
 		switch {
 		case errors.Is(err, sse.ErrRotationRequiresPersistentKey):
 			return sse.RotateResult{}, web.Errorf(http.StatusUnprocessableEntity, "Encryption key rotation requires a persistent --secret-key.")
-		case errors.Is(err, sse.ErrDEKDecryptFailed), errors.Is(err, s3auth.ErrSecretDecrypt):
+		case errors.Is(err, sse.ErrDEKDecryptFailed),
+			errors.Is(err, sse.ErrInvalidWrappedDEK),
+			errors.Is(err, sse.ErrInvalidNoncePrefix),
+			errors.Is(err, s3auth.ErrSecretDecrypt):
 			return sse.RotateResult{}, web.Errorf(http.StatusUnprocessableEntity, "Unable to decrypt one or more stored keys with the configured current and previous secret keys.")
 		default:
 			return sse.RotateResult{}, err

@@ -22,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"go.laravel.com/db"
 
+	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/cas"
 	"github.com/bgalush/snowys3/services"
@@ -981,6 +982,83 @@ func TestEncryptionKeyRotationEndToEndS3AndControlPlane(t *testing.T) {
 		_ = out.Body.Close()
 		if string(got) != tc.want {
 			t.Fatalf("GetObject(%s) = %q, want %q", tc.key, string(got), tc.want)
+		}
+	}
+}
+
+func TestS3EncryptionTamperedCiphertextReturns500AndAbortsMidStream(t *testing.T) {
+	ctx := context.Background()
+	env := startTestServer(t, withExplicitSecretKeys(generateMasterKeyB64(t)), withTLS())
+	client := env.s3Client(env.adminKey)
+	env.createBucketCP(env.adminToken, "tamper-enc", storage.StorageCAS)
+
+	// 1. Single-chunk SSE-S3 object: flip a byte on disk WITHOUT running the scrubber.
+	// First-chunk priming must authenticate GCM before committing HTTP 200 and return 500 InternalError.
+	smallData := makePatternBytes(4096, 0xA1)
+	if _, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:               aws.String("tamper-enc"),
+		Key:                  aws.String("small.bin"),
+		Body:                 bytes.NewReader(smallData),
+		ServerSideEncryption: types.ServerSideEncryptionAes256,
+	}); err != nil {
+		t.Fatalf("PutObject(small): %v", err)
+	}
+
+	// 2. Multi-chunk SSE-S3 object (3 chunks = 192 KiB): flip a byte in chunk 2 (offset > 128 KiB).
+	// Chunk 0/1 stream under HTTP 200, then chunk 2 GCM failure must abort the HTTP stream cleanly.
+	bigData := makePatternBytes(3*sse.DefaultChunkSize, 0xB2)
+	if _, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:               aws.String("tamper-enc"),
+		Key:                  aws.String("big.bin"),
+		Body:                 bytes.NewReader(bigData),
+		ServerSideEncryption: types.ServerSideEncryptionAes256,
+	}); err != nil {
+		t.Fatalf("PutObject(big): %v", err)
+	}
+
+	appCtx := env.srv.App.Context(ctx)
+	svc := services.From(appCtx)
+	candidates, err := svc.CAS.ListBlobsForScrub(appCtx, svc.CAS.BootWatermark().Add(1e15), nil, 0, false, 100)
+	if err != nil || len(candidates) != 2 {
+		t.Fatalf("ListBlobsForScrub = %d, err=%v", len(candidates), err)
+	}
+	for _, cand := range candidates {
+		blobPath := filepath.Join(env.srv.Dirs.CASBlobsDir(), filepath.FromSlash(cand.StorageKey))
+		raw, rErr := os.ReadFile(blobPath)
+		if rErr != nil {
+			t.Fatalf("read blob %s: %v", cand.SHA256, rErr)
+		}
+		if cand.Size == int64(len(smallData)) {
+			raw[0] ^= 0xFF
+		} else {
+			chunk2Offset := 2*(sse.DefaultChunkSize+sse.GCMTagSize) + 10
+			raw[chunk2Offset] ^= 0xFF
+		}
+		if err := os.Chmod(blobPath, 0o600); err != nil {
+			t.Fatalf("chmod blob %s: %v", cand.SHA256, err)
+		}
+		if wErr := os.WriteFile(blobPath, raw, 0o600); wErr != nil {
+			t.Fatalf("tamper blob %s: %v", cand.SHA256, wErr)
+		}
+	}
+
+	// Single-chunk tampered ciphertext -> 500 InternalError (NOT 200 + truncated body!).
+	_, err = client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("tamper-enc"),
+		Key:    aws.String("small.bin"),
+	})
+	assertS3Error(t, err, http.StatusInternalServerError, "InternalError")
+
+	// Multi-chunk tampered chunk 2 -> stream must abort with an error instead of returning truncated data cleanly.
+	bigOut, err := client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String("tamper-enc"),
+		Key:    aws.String("big.bin"),
+	})
+	if err == nil {
+		body, readErr := io.ReadAll(bigOut.Body)
+		_ = bigOut.Body.Close()
+		if readErr == nil {
+			t.Fatalf("expected aborted stream error on tampered chunk 2, got clean EOF with %d/%d bytes", len(body), len(bigData))
 		}
 	}
 }

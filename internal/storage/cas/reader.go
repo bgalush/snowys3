@@ -92,10 +92,7 @@ func (b *Backend) openEncryptedRange(blob storage.Blob, offset, length int64) (i
 		return nil, fmt.Errorf("%w: encrypted blob %s invalid chunk_size %d", storage.ErrCorruptedObject, blob.SHA256, chunkSize)
 	}
 
-	var (
-		key    []byte
-		isSSEC bool
-	)
+	var key []byte
 	if blob.WrappedDEK != nil {
 		if b.keyRing == nil || !b.keyRing.CanEncrypt() {
 			return nil, fmt.Errorf("%w: SSE-S3 secret key is not configured", storage.ErrCorruptedObject)
@@ -107,7 +104,6 @@ func (b *Backend) openEncryptedRange(blob storage.Blob, offset, length int64) (i
 		defer clear(dek)
 		key = dek
 	} else {
-		isSSEC = true
 		if blob.SSECustomerKeyMD5 == nil || *blob.SSECustomerKeyMD5 == "" {
 			return nil, fmt.Errorf("%w: SSE-C blob %s missing customer key MD5", storage.ErrCorruptedObject, blob.SHA256)
 		}
@@ -157,7 +153,6 @@ func (b *Backend) openEncryptedRange(blob storage.Blob, offset, length int64) (i
 		f:      f,
 		rr:     rr,
 		sha256: blob.SHA256,
-		isSSEC: isSSEC,
 	}, nil
 }
 
@@ -165,7 +160,6 @@ type encryptedRangeReadCloser struct {
 	f      *os.File
 	rr     io.ReadCloser
 	sha256 string
-	isSSEC bool
 	closed bool
 }
 
@@ -176,9 +170,6 @@ func (r *encryptedRangeReadCloser) Read(p []byte) (int, error) {
 	n, err := r.rr.Read(p)
 	if err != nil && !errors.Is(err, io.EOF) {
 		if errors.Is(err, sse.ErrDecryptFailed) {
-			if r.isSSEC {
-				return n, fmt.Errorf("%w: decrypt blob %s: %w", storage.ErrCorruptedObject, r.sha256, err)
-			}
 			return n, fmt.Errorf("%w: decrypt blob %s: %w", storage.ErrCorruptedObject, r.sha256, err)
 		}
 	}

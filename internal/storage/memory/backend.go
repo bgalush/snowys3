@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -715,11 +716,12 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 	}
 
 	res, err := b.qm.Reserve(ctx, quota.ReserveRequest{
-		BucketID:      bucketID,
-		StorageType:   storage.StorageMemory,
-		ContentLength: in.ContentLength,
-		ExistingBytes: existingBytes,
-		IsNewObject:   isNewObj,
+		BucketID:              bucketID,
+		StorageType:           storage.StorageMemory,
+		ContentLength:         in.ContentLength,
+		PhysicalContentLength: encryptedMemPhysicalLength(in.ContentLength, resolvedSSE),
+		ExistingBytes:         existingBytes,
+		IsNewObject:           isNewObj,
 	}, b.snapshotFn(in.Bucket))
 	if err != nil {
 		return storage.Object{}, err
@@ -751,6 +753,10 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 		return storage.Object{}, err
 	}
 	newSize := int64(len(data))
+	if err := reserveMemEncryptedOverhead(res, in.ContentLength, newSize, resolvedSSE); err != nil {
+		clear(data)
+		return storage.Object{}, err
+	}
 
 	prepared, err := b.buildPreparedMemBlob(data, sum256[:], resolvedSSE)
 	if err != nil {
@@ -1926,11 +1932,12 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 	}
 
 	res, err := b.qm.Reserve(ctx, quota.ReserveRequest{
-		BucketID:      bucketID,
-		StorageType:   storage.StorageMemory,
-		ContentLength: in.ContentLength,
-		ExistingBytes: existingPartBytes,
-		IsNewObject:   false,
+		BucketID:              bucketID,
+		StorageType:           storage.StorageMemory,
+		ContentLength:         in.ContentLength,
+		PhysicalContentLength: encryptedMemPhysicalLength(in.ContentLength, partSSE),
+		ExistingBytes:         existingPartBytes,
+		IsNewObject:           false,
 	}, b.snapshotFn(in.Bucket))
 	if err != nil {
 		return storage.MultipartPart{}, err
@@ -1962,6 +1969,10 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 		return storage.MultipartPart{}, err
 	}
 	newSize := int64(len(data))
+	if err := reserveMemEncryptedOverhead(res, in.ContentLength, newSize, partSSE); err != nil {
+		clear(data)
+		return storage.MultipartPart{}, err
+	}
 
 	prepared, err := b.buildPreparedMemBlob(data, sum256[:], partSSE)
 	if err != nil {
@@ -3617,8 +3628,30 @@ func (b *Backend) acquirePreparedBlobLocked(p preparedMemBlob) *memBlob {
 		refCount:          1,
 	}
 	b.blobs[p.sha256] = nb
-	b.globalMemUsed += p.size
+	b.globalMemUsed += p.storedSize
 	return nb
+}
+
+func encryptedMemPhysicalLength(contentLength int64, resolvedSSE storage.ResolvedSSE) int64 {
+	if resolvedSSE.Mode == storage.SSEModeNone || contentLength <= 0 {
+		return contentLength
+	}
+	enc := sse.EncryptedSize(contentLength, sse.DefaultChunkSize)
+	if enc < contentLength {
+		return math.MaxInt64
+	}
+	return enc
+}
+
+func reserveMemEncryptedOverhead(res *quota.Reservation, declaredLen, plainLen int64, resolvedSSE storage.ResolvedSSE) error {
+	if declaredLen >= 0 || resolvedSSE.Mode == storage.SSEModeNone || plainLen <= 0 {
+		return nil
+	}
+	cipherLen := encryptedMemPhysicalLength(plainLen, resolvedSSE)
+	if excess := cipherLen - res.ReservedBytes(); excess > 0 {
+		return res.ConsumePhysical(excess)
+	}
+	return nil
 }
 
 func (b *Backend) ensureBucket(ctx context.Context, name string) (*memBucket, error) {
@@ -3718,10 +3751,11 @@ func (b *Backend) acquireBlobLocked(shaHex string, data []byte, size int64) *mem
 		return existing
 	}
 	nb := &memBlob{
-		sha256:   shaHex,
-		data:     data,
-		size:     size,
-		refCount: 1,
+		sha256:     shaHex,
+		data:       data,
+		size:       size,
+		storedSize: size,
+		refCount:   1,
 	}
 	b.blobs[shaHex] = nb
 	b.globalMemUsed += size
@@ -3733,7 +3767,7 @@ func (b *Backend) releaseSegmentsLocked(segs []memSegment) {
 		seg.blob.refCount--
 		if seg.blob.refCount == 0 {
 			delete(b.blobs, seg.blob.sha256)
-			b.globalMemUsed -= seg.blob.size
+			b.globalMemUsed -= seg.blob.storedSize
 		}
 	}
 }

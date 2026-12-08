@@ -25,11 +25,12 @@ type Config struct {
 
 // ReserveRequest describes an upload/copy reservation before payload streaming.
 type ReserveRequest struct {
-	BucketID      int64
-	StorageType   storage.StorageType
-	ContentLength int64 // >= 0 if known, < 0 if unknown/chunked
-	ExistingBytes int64 // logical size of existing object/part being replaced (>= 0)
-	IsNewObject   bool  // true for new key PutObject/CopyObject, false for overwrite / UploadPart
+	BucketID              int64
+	StorageType           storage.StorageType
+	ContentLength         int64 // >= 0 if known, < 0 if unknown/chunked (logical plaintext bytes)
+	PhysicalContentLength int64 // optional physical byte override for known-length encrypted writes (<= 0 defaults to ContentLength)
+	ExistingBytes         int64 // logical size of existing object/part being replaced (>= 0)
+	IsNewObject           bool  // true for new key PutObject/CopyObject, false for overwrite / UploadPart
 }
 
 // Snapshot supplies current committed usage read atomically under Manager.mu.
@@ -128,24 +129,28 @@ func (m *Manager) Reserve(ctx context.Context, req ReserveRequest, snapFn func(c
 		return nil, err
 	}
 
-	knownBytes := max(req.ContentLength, 0)
+	knownLogical := max(req.ContentLength, 0)
+	knownPhysical := knownLogical
+	if req.ContentLength >= 0 && req.PhysicalContentLength > knownPhysical {
+		knownPhysical = req.PhysicalContentLength
+	}
 	existingBytes := max(req.ExistingBytes, 0)
-	netBucketBytes := max(knownBytes-existingBytes, 0)
+	netBucketBytes := max(knownLogical-existingBytes, 0)
 
 	// 1. Disk Free-Space Floor (persistent kinds cas & filetree when DiskMinFreeBytes > 0).
 	if m.cfg.DiskMinFreeBytes > 0 && req.StorageType != storage.StorageMemory {
-		if err := m.checkDiskFloorLocked(req.StorageType, knownBytes); err != nil {
+		if err := m.checkDiskFloorLocked(req.StorageType, knownPhysical); err != nil {
 			return nil, err
 		}
 	}
 
 	// 2. Global Cap (physical bytes coexist during staging before old payload is released).
 	if req.StorageType == storage.StorageMemory {
-		if m.cfg.MemoryMaxBytes > 0 && knownBytes > m.cfg.MemoryMaxBytes-snap.GlobalMemUsed-m.inFlightMemBytes {
+		if m.cfg.MemoryMaxBytes > 0 && knownPhysical > m.cfg.MemoryMaxBytes-snap.GlobalMemUsed-m.inFlightMemBytes {
 			return nil, storage.ErrQuotaExceeded
 		}
 	} else {
-		if m.cfg.DiskMaxBytes > 0 && knownBytes > m.cfg.DiskMaxBytes-snap.GlobalDiskUsed-m.inFlightDiskBytesLocked() {
+		if m.cfg.DiskMaxBytes > 0 && knownPhysical > m.cfg.DiskMaxBytes-snap.GlobalDiskUsed-m.inFlightDiskBytesLocked() {
 			return nil, storage.ErrQuotaExceeded
 		}
 	}
@@ -169,11 +174,11 @@ func (m *Manager) Reserve(ctx context.Context, req ReserveRequest, snapFn func(c
 
 	switch req.StorageType {
 	case storage.StorageMemory:
-		m.inFlightMemBytes += knownBytes
+		m.inFlightMemBytes += knownPhysical
 	case storage.StorageCAS:
-		m.inFlightCASBytes += knownBytes
+		m.inFlightCASBytes += knownPhysical
 	case storage.StorageFiletree:
-		m.inFlightBucketsBytes += knownBytes
+		m.inFlightBucketsBytes += knownPhysical
 	}
 	if netBucketBytes > 0 {
 		m.inFlightBucketBytes[req.BucketID] += netBucketBytes
@@ -190,7 +195,7 @@ func (m *Manager) Reserve(ctx context.Context, req ReserveRequest, snapFn func(c
 		knownLength:         req.ContentLength >= 0,
 		declaredLength:      req.ContentLength,
 		existingBytes:       existingBytes,
-		reservedBytes:       knownBytes,
+		reservedBytes:       knownPhysical,
 		bucketReservedBytes: netBucketBytes,
 		reservedObjects:     reservedObjects,
 		snapshot:            snap,
@@ -404,6 +409,65 @@ func (r *Reservation) Consume(n int64) error {
 	}
 	r.reservedBytes += n
 	r.consumedBytes += n
+	return nil
+}
+
+// ConsumePhysical records n additional physical storage bytes (such as encryption
+// authentication tags on unknown-length streams) against disk free-space floors and
+// global caps without affecting per-bucket logical byte quotas or declaredLength.
+func (r *Reservation) ConsumePhysical(n int64) error {
+	if n == 0 {
+		return nil
+	}
+	if n < 0 {
+		return storage.ErrInvalidArgument
+	}
+	if r == nil || r.manager == nil {
+		return errors.New("nil quota reservation")
+	}
+
+	m := r.manager
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if r.released {
+		return errors.New("quota reservation already released")
+	}
+
+	if r.snapFn != nil && r.lastSnapSeq != m.commitSeq {
+		snap, err := r.snapFn(r.ctx)
+		if err != nil {
+			return err
+		}
+		r.snapshot = snap
+		r.lastSnapSeq = m.commitSeq
+	}
+
+	if m.cfg.DiskMinFreeBytes > 0 && r.storageType != storage.StorageMemory {
+		if err := m.checkDiskFloorLocked(r.storageType, n); err != nil {
+			return err
+		}
+	}
+
+	if r.storageType == storage.StorageMemory {
+		if m.cfg.MemoryMaxBytes > 0 && n > m.cfg.MemoryMaxBytes-r.snapshot.GlobalMemUsed-m.inFlightMemBytes {
+			return storage.ErrQuotaExceeded
+		}
+	} else {
+		if m.cfg.DiskMaxBytes > 0 && n > m.cfg.DiskMaxBytes-r.snapshot.GlobalDiskUsed-m.inFlightDiskBytesLocked() {
+			return storage.ErrQuotaExceeded
+		}
+	}
+
+	switch r.storageType {
+	case storage.StorageMemory:
+		m.inFlightMemBytes += n
+	case storage.StorageCAS:
+		m.inFlightCASBytes += n
+	case storage.StorageFiletree:
+		m.inFlightBucketsBytes += n
+	}
+	r.reservedBytes += n
 	return nil
 }
 

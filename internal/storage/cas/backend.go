@@ -13,6 +13,7 @@ import (
 	"hash"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -465,11 +466,12 @@ func (b *Backend) PutObject(ctx context.Context, in storage.PutObjectInput) (sto
 		return storage.Object{}, err
 	}
 	res, err := b.quota.Reserve(ctx, quota.ReserveRequest{
-		BucketID:      bucket.ID,
-		StorageType:   storage.StorageCAS,
-		ContentLength: in.ContentLength,
-		ExistingBytes: existingBytes,
-		IsNewObject:   isNewObj,
+		BucketID:              bucket.ID,
+		StorageType:           storage.StorageCAS,
+		ContentLength:         in.ContentLength,
+		PhysicalContentLength: encryptedPhysicalLength(in.ContentLength, resolvedSSE),
+		ExistingBytes:         existingBytes,
+		IsNewObject:           isNewObj,
 	}, b.quotaSnapshotFn(bucket.ID))
 	if err != nil {
 		return storage.Object{}, err
@@ -2082,11 +2084,12 @@ func (b *Backend) UploadPart(ctx context.Context, in storage.UploadPartInput) (s
 	}
 
 	res, err := b.quota.Reserve(ctx, quota.ReserveRequest{
-		BucketID:      bucket.ID,
-		StorageType:   storage.StorageCAS,
-		ContentLength: in.ContentLength,
-		ExistingBytes: existingPartBytes,
-		IsNewObject:   false,
+		BucketID:              bucket.ID,
+		StorageType:           storage.StorageCAS,
+		ContentLength:         in.ContentLength,
+		PhysicalContentLength: encryptedPhysicalLength(in.ContentLength, partSSE),
+		ExistingBytes:         existingPartBytes,
+		IsNewObject:           false,
 	}, b.quotaSnapshotFn(bucket.ID))
 	if err != nil {
 		return storage.MultipartPart{}, err
@@ -4077,7 +4080,7 @@ func (b *Backend) stageEncryptedPayload(
 	plainTee := io.TeeReader(res.BoundedReader(body), io.MultiWriter(plainWriters...))
 
 	cipherSHAH := sha256.New()
-	cipherDst := io.MultiWriter(f, cipherSHAH)
+	cipherDst := io.MultiWriter(&physicalQuotaWriter{dst: f, res: res}, cipherSHAH)
 
 	plainSize, cipherSize, err := sse.EncryptStream(cipherDst, plainTee, encKey, noncePrefix, sse.DefaultChunkSize)
 	if err != nil {
@@ -4154,6 +4157,41 @@ func (b *Backend) stageEncryptedPayload(
 	}
 
 	return out, nil
+}
+
+func encryptedPhysicalLength(contentLength int64, resolvedSSE storage.ResolvedSSE) int64 {
+	if resolvedSSE.Mode == storage.SSEModeNone || contentLength <= 0 {
+		return contentLength
+	}
+	enc := sse.EncryptedSize(contentLength, sse.DefaultChunkSize)
+	if enc < contentLength {
+		return math.MaxInt64
+	}
+	return enc
+}
+
+// physicalQuotaWriter ensures unknown-length encrypted streams reserve per-chunk GCM
+// authentication tag overhead against physical disk caps and free-space floors before
+// ciphertext bytes are written to disk.
+type physicalQuotaWriter struct {
+	dst     io.Writer
+	res     *quota.Reservation
+	written int64
+}
+
+func (w *physicalQuotaWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	target := w.written + int64(len(p))
+	if excess := target - w.res.ReservedBytes(); excess > 0 {
+		if err := w.res.ConsumePhysical(excess); err != nil {
+			return 0, err
+		}
+	}
+	n, err := w.dst.Write(p)
+	w.written += int64(n)
+	return n, err
 }
 
 func (b *Backend) ensureBlobOnDiskLocked(ctx context.Context, staged *stagedBlob) (bool, error) {

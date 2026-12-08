@@ -26,6 +26,7 @@ import (
 
 	"github.com/bgalush/snowys3/database/migrations"
 	"github.com/bgalush/snowys3/internal/sqlitex"
+	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/storage/quota"
@@ -1228,4 +1229,95 @@ func TestMemoryContentLengthMismatchAndUploadPartCopyETagAndOverwriteAtCeiling(t
 	}
 	close(start)
 	wg.Wait()
+}
+
+func TestMemoryEncryptedGlobalMemQuotaAndRelease(t *testing.T) {
+	ctx := context.Background()
+	kr, err := sse.NewEphemeralKeyRing()
+	if err != nil {
+		t.Fatalf("NewEphemeralKeyRing: %v", err)
+	}
+
+	// MemoryMaxBytes = 110: 100B plaintext -> 116B ciphertext (> 110B), 94B plaintext -> 110B ciphertext (== 110B).
+	qm := quota.NewManager(quota.Config{MemoryMaxBytes: 110})
+	b := NewWithOptions(nil, qm, 0, kr)
+	if _, err := b.CreateBucket(ctx, storage.CreateBucketInput{Name: "mem-enc", MaxBytes: 100}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	// 1. Known-length 100B SSE-S3 (116B ciphertext > 110B cap) fails ErrQuotaExceeded.
+	if _, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "mem-enc",
+		Key:           "over-known.bin",
+		ContentLength: 100,
+		Body:          bytes.NewReader(bytes.Repeat([]byte("a"), 100)),
+		SSEAlgorithm:  sse.AlgorithmAES256,
+	}); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("known-length encrypted PutObject err = %v, want ErrQuotaExceeded", err)
+	}
+	if b.globalMemUsed != 0 {
+		t.Fatalf("globalMemUsed = %d after rejected known-length write, want 0", b.globalMemUsed)
+	}
+
+	// 2. Unknown-length 100B SSE-S3 (116B ciphertext > 110B cap) fails ErrQuotaExceeded.
+	if _, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "mem-enc",
+		Key:           "over-stream.bin",
+		ContentLength: -1,
+		Body:          bytes.NewReader(bytes.Repeat([]byte("b"), 100)),
+		SSEAlgorithm:  sse.AlgorithmAES256,
+	}); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("unknown-length encrypted PutObject err = %v, want ErrQuotaExceeded", err)
+	}
+	if b.globalMemUsed != 0 {
+		t.Fatalf("globalMemUsed = %d after rejected unknown-length write, want 0", b.globalMemUsed)
+	}
+
+	// 3. Unknown-length 94B SSE-S3 (110B ciphertext == 110B cap) succeeds: globalMemUsed=110, LogicalBytes=94.
+	if _, err := b.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "mem-enc",
+		Key:           "exact.bin",
+		ContentLength: -1,
+		Body:          bytes.NewReader(bytes.Repeat([]byte("c"), 94)),
+		SSEAlgorithm:  sse.AlgorithmAES256,
+	}); err != nil {
+		t.Fatalf("unknown-length 94B encrypted PutObject: %v", err)
+	}
+	if b.globalMemUsed != 110 {
+		t.Fatalf("globalMemUsed = %d, want 110 (ciphertext storedSize)", b.globalMemUsed)
+	}
+	bkt, err := b.GetBucket(ctx, "mem-enc")
+	if err != nil {
+		t.Fatalf("GetBucket: %v", err)
+	}
+	if bkt.LogicalBytes != 94 {
+		t.Fatalf("bucket LogicalBytes = %d, want 94 (plaintext)", bkt.LogicalBytes)
+	}
+
+	// 4. Delete releases exact storedSize (110 -> 0).
+	if _, err := b.DeleteObject(ctx, storage.DeleteObjectInput{Bucket: "mem-enc", Key: "exact.bin"}); err != nil {
+		t.Fatalf("DeleteObject: %v", err)
+	}
+	if b.globalMemUsed != 0 {
+		t.Fatalf("globalMemUsed = %d after delete, want 0", b.globalMemUsed)
+	}
+
+	// 5. Bucket logical quota stays on plaintext bytes when MemoryMaxBytes is generous.
+	qm2 := quota.NewManager(quota.Config{MemoryMaxBytes: 1000})
+	b2 := NewWithOptions(nil, qm2, 0, kr)
+	if _, err := b2.CreateBucket(ctx, storage.CreateBucketInput{Name: "mem-logical", MaxBytes: 100}); err != nil {
+		t.Fatalf("CreateBucket(2): %v", err)
+	}
+	if _, err := b2.PutObject(ctx, storage.PutObjectInput{
+		Bucket:        "mem-logical",
+		Key:           "fit.bin",
+		ContentLength: 100,
+		Body:          bytes.NewReader(bytes.Repeat([]byte("d"), 100)),
+		SSEAlgorithm:  sse.AlgorithmAES256,
+	}); err != nil {
+		t.Fatalf("100B SSE-S3 inside 100B bucket logical quota: %v", err)
+	}
+	if b2.globalMemUsed != 116 {
+		t.Fatalf("globalMemUsed = %d, want 116", b2.globalMemUsed)
+	}
 }
