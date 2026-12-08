@@ -270,6 +270,55 @@ class SnowyNukeBucketTests(unittest.TestCase):
         op_names = [name for name, _ in client.calls]
         self.assertIn("list_objects_v2", op_names)
 
+    def test_deselect_exact_parameterized_nodeid_preserves_siblings(self) -> None:
+        items = [
+            types.SimpleNamespace(
+                nodeid="s3tests/functional/test_s3.py::test_copy_part_enc[sse-s3-sse-s3-STANDARD-STANDARD-8388608]"
+            ),
+            types.SimpleNamespace(
+                nodeid="s3tests/functional/test_s3.py::test_copy_part_enc[sse-s3-sse-c-STANDARD-STANDARD-8388608]"
+            ),
+            types.SimpleNamespace(
+                nodeid="s3tests/functional/test_s3.py::test_copy_part_enc[sse-c-sse-s3-STANDARD-STANDARD-8388608]"
+            ),
+            types.SimpleNamespace(
+                nodeid="s3tests/functional/test_s3.py::test_copy_part_enc[sse-c-sse-c-STANDARD-STANDARD-8388608]"
+            ),
+        ]
+        deselected_calls: list[list[str]] = []
+        config = types.SimpleNamespace(
+            getoption=lambda name: [
+                "s3tests/functional/test_s3.py::test_copy_part_enc[sse-s3-sse-c-STANDARD-STANDARD-8388608]",
+                "s3tests/functional/test_s3.py::test_copy_part_enc[sse-c-sse-c-STANDARD-STANDARD-8388608]",
+            ]
+            if name == "--snowy-deselect-exact"
+            else [],
+            hook=types.SimpleNamespace(
+                pytest_deselected=lambda items: deselected_calls.append(
+                    [it.nodeid for it in items]
+                )
+            ),
+        )
+
+        plugin.pytest_collection_modifyitems(config, items)
+
+        self.assertEqual(
+            [it.nodeid for it in items],
+            [
+                "s3tests/functional/test_s3.py::test_copy_part_enc[sse-s3-sse-s3-STANDARD-STANDARD-8388608]",
+                "s3tests/functional/test_s3.py::test_copy_part_enc[sse-c-sse-s3-STANDARD-STANDARD-8388608]",
+            ],
+        )
+        self.assertEqual(
+            deselected_calls,
+            [
+                [
+                    "s3tests/functional/test_s3.py::test_copy_part_enc[sse-s3-sse-c-STANDARD-STANDARD-8388608]",
+                    "s3tests/functional/test_s3.py::test_copy_part_enc[sse-c-sse-c-STANDARD-STANDARD-8388608]",
+                ]
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

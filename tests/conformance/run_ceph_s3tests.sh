@@ -3,11 +3,12 @@ set -euo pipefail
 
 # Runs the pinned Ceph `s3-tests` (s3tests/functional) conformance suite
 # against an ephemeral `snowy serve --dev` instance configured with either the
-# `cas` or `filetree` default bucket backend, enforcing the committed v0.4.0
+# `cas` or `filetree` default bucket backend, enforcing the committed v0.5.0
 # exclusion manifest as a ratchet (any unexcluded test failure fails the run).
-# Versioning and Object Lock tests run on `cas` and are automatically excluded
-# on `filetree` (which intentionally rejects PutBucketVersioning and Object
-# Lock with 400 InvalidBucketState).
+# Versioning, Object Lock, and SSE-S3/SSE-C/bucket encryption tests run on `cas`
+# and are automatically excluded on `filetree` (which intentionally rejects
+# PutBucketVersioning, Object Lock, PutBucketEncryption, and SSE headers with
+# 400 InvalidBucketState).
 #
 # Usage:
 #   STORAGE_BACKEND=cas ./tests/conformance/run_ceph_s3tests.sh
@@ -41,6 +42,7 @@ import sys
 path = sys.argv[1]
 backend = sys.argv[2]
 token_re = re.compile(r"^[A-Za-z0-9_.:/\-]+$")
+exact_nodeid_re = re.compile(r"^[A-Za-z0-9_.:/\[\]\-]+$")
 base_sentinels = (
     "s3tests/functional/test_s3.py",
     "s3tests_boto3/functional/test_s3.py",
@@ -114,8 +116,27 @@ object_lock_sentinels = (
     "s3tests/functional/test_s3.py::test_object_lock_delete_object_with_legal_hold_on",
     "s3tests/functional/test_s3.py::test_object_lock_uploading_obj",
 )
-all_sentinels = base_sentinels + versioning_sentinels + object_lock_sentinels
-filetree_unversioned_tokens = (
+encryption_sentinels = (
+    "s3tests/functional/test_s3.py::test_put_bucket_encryption_s3",
+    "s3tests/functional/test_s3.py::test_get_bucket_encryption_s3",
+    "s3tests/functional/test_s3.py::test_delete_bucket_encryption_s3",
+    "s3tests/functional/test_s3.py::test_sse_s3_default_upload_1kb",
+    "s3tests/functional/test_s3.py::test_sse_s3_default_method_head",
+    "s3tests/functional/test_s3.py::test_sse_s3_default_multipart_upload",
+    "s3tests/functional/test_s3.py::test_sse_s3_encrypted_upload_1mb",
+    "s3tests/functional/test_s3.py::test_encrypted_transfer_1kb",
+    "s3tests/functional/test_s3.py::test_encryption_sse_c_method_head",
+    "s3tests/functional/test_s3.py::test_encryption_sse_c_present",
+    "s3tests/functional/test_s3.py::test_encryption_sse_c_multipart_upload",
+    "s3tests/functional/test_s3.py::test_encryption_sse_c_unaligned_multipart_upload",
+    "s3tests/functional/test_s3.py::test_get_sse_c_encrypted_object_attributes",
+    "s3tests/functional/test_s3.py::test_put_obj_enc_conflict_c_s3",
+    "s3tests/functional/test_s3.py::test_copy_enc[sse-s3-sse-c-STANDARD-STANDARD-1024]",
+    "s3tests/functional/test_s3.py::test_copy_enc[sse-c-sse-c-STANDARD-STANDARD-1024]",
+    "s3tests/functional/test_s3.py::test_copy_part_enc[sse-c-sse-s3-STANDARD-STANDARD-8388608]",
+)
+all_sentinels = base_sentinels + versioning_sentinels + object_lock_sentinels + encryption_sentinels
+filetree_excluded_tokens = (
     "versioning",
     "version_id",
     "versioned",
@@ -127,6 +148,16 @@ filetree_unversioned_tokens = (
     "legal_hold",
     "retention",
     "bypass_governance",
+    "sse_",
+    "ssec",
+    "sse_c",
+    "sse_s3",
+    "encryption",
+    "encrypted",
+    "customer_key",
+    "copy_enc",
+    "copy_part_enc",
+    "enc_conflict",
 )
 patterns = []
 exact_deselects = []
@@ -137,14 +168,15 @@ with open(path, "r", encoding="utf-8") as fh:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        if not token_re.match(line):
+        is_exact = "::" in line
+        validator = exact_nodeid_re if is_exact else token_re
+        if not validator.match(line):
             print(
                 f"ERROR: invalid exclusion pattern on line {lineno} of {path}: {line!r}",
                 file=sys.stderr,
             )
             sys.exit(2)
         lowered = line.lower()
-        is_exact = "::" in line
         for sentinel in all_sentinels:
             matched = (lowered == sentinel.lower()) if is_exact else (lowered in sentinel.lower())
             if matched:
@@ -167,11 +199,12 @@ with open(path, "r", encoding="utf-8") as fh:
             patterns.append(line)
 
 if backend == "filetree":
-    # POSIX filetree buckets intentionally remain unversioned and reject both
-    # PutBucketVersioning and Object Lock with 400 InvalidBucketState; exclude
-    # versioning and Object Lock tests only on filetree while preserving all
-    # tagging, lifecycle, and core S3 tests.
-    for token in filetree_unversioned_tokens:
+    # POSIX filetree buckets intentionally remain unversioned and plain POSIX,
+    # rejecting PutBucketVersioning, Object Lock, PutBucketEncryption, and SSE
+    # headers with 400 InvalidBucketState; exclude versioning, Object Lock, and
+    # SSE/encryption tests only on filetree while preserving all tagging,
+    # lifecycle, and core S3 tests.
+    for token in filetree_excluded_tokens:
         for sentinel in base_sentinels:
             if token.lower() in sentinel.lower():
                 print(

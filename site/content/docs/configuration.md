@@ -3,7 +3,7 @@ title: Configuration Reference
 weight: 2
 ---
 
-SnowyS3 strictly separates **server configuration** (`snowy serve` / `snowy restore`) from **client configuration** (remote Control-Plane and `snowy s3` commands):
+SnowyS3 strictly separates **host/server configuration** (`snowy serve` / `snowy restore` / `snowy rotate-key`) from **client configuration** (remote Control-Plane and `snowy s3` commands):
 
 - **Server (`snowy serve`):** Configured exclusively via CLI flags mapped 1:1 to `SNOWY_SERVER_*` environment variables (with `*_FILE` support for secrets). There is no `server.yaml` file and SnowyS3 never loads unprefixed `.env` globals.
 - **Client (`snowy <cmd>` / `snowy s3`):** Configured via CLI flags, `SNOWY_*` environment variables, and `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`~/.config/snowy/profiles.yaml`).
@@ -16,7 +16,7 @@ Configuration resolves in strict order (highest to lowest):
 
 1. Explicit CLI flag (`--listen`, `--secret-key`, etc.)
 2. `SNOWY_SERVER_<NAME>` environment variable
-3. `SNOWY_SERVER_<NAME>_FILE` environment variable (supported for secret inputs: `SNOWY_SERVER_SECRET_KEY_FILE` and `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE`; whitespace is trimmed)
+3. `SNOWY_SERVER_<NAME>_FILE` environment variable (supported for secret inputs: `SNOWY_SERVER_SECRET_KEY_FILE`, `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE`, and `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE`; whitespace is trimmed)
 4. Built-in default
 
 ### Client (`snowy` Control-Plane & `snowy s3`)
@@ -40,7 +40,7 @@ Configuration resolves in strict order (highest to lowest):
 | CLI Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--listen` | `SNOWY_SERVER_LISTEN` | `127.0.0.1:9000` | TCP bind address for the unified S3 + `/snowy` HTTP listener (`:9000` in OCI/systemd). |
-| `--dev` | `SNOWY_SERVER_DEV` | `false` | Ephemeral dev mode: temp data dir (unless `--data-dir` set), `memory` default bucket type, auto-seeded dev admin printed to `stderr`, skips `fsync` and shutdown backup. |
+| `--dev` | `SNOWY_SERVER_DEV` | `false` | Ephemeral dev mode: temp data dir (unless `--data-dir` set), `memory` default bucket type, auto-seeded dev admin printed to `stderr`, ephemeral random 32-byte `SSE-S3` KEK, plaintext HTTP `SSE-C` allowed, skips `fsync` and shutdown backup. |
 | `--data-dir` | `SNOWY_SERVER_DATA_DIR` | `./data` | Root data directory containing `db/`, `cas/`, `buckets/`, and `backups/`. |
 | `--db-dir` | `SNOWY_SERVER_DB_DIR` | `<data-dir>/db` | Override directory for `snowy.sqlite` and `snowy.lock` (e.g., fast local NVMe). |
 | `--cas-dir` | `SNOWY_SERVER_CAS_DIR` | `<data-dir>/cas` | Override directory for CAS blobs (`blobs/`) and staging (`staging/`). |
@@ -54,7 +54,8 @@ Configuration resolves in strict order (highest to lowest):
 
 | CLI Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--secret-key` | `SNOWY_SERVER_SECRET_KEY` / `*_FILE` | *(unset)* | Persistent server encryption key. When set, S3 `secret_access_key` rows are encrypted at rest with AES-256-GCM (`encv1:`). |
+| `--secret-key` | `SNOWY_SERVER_SECRET_KEY` / `*_FILE` | *(unset)* | Persistent master encryption key (redacted from logs/errors). Derives domain-separated HKDF-SHA256 subkeys for S3 `secret_access_key` rows (`"snowy-s3-credential-v1"`) and `SSE-S3` blob DEKs (`"snowy-sse-s3-kek-v1"`, `encv1:`). Required in production for `SSE-S3` and key rotation. |
+| `--previous-secret-keys` | `SNOWY_SERVER_PREVIOUS_SECRET_KEYS` / `*_FILE` | *(unset)* | Comma-separated prior master keys (redacted from logs/errors) for zero-downtime decryption of existing `s3_credentials.secret_access_key` and `blobs.wrapped_dek` during master key rotation. Requires `--secret-key` to be set. |
 | `--bootstrap-admin-username` | `SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME` | *(unset)* | Declarative first-boot `human` `admin` username (must be paired with `--bootstrap-admin-password`). |
 | `--bootstrap-admin-password` | `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD` / `*_FILE` | *(unset)* | Declarative first-boot `human` `admin` password (must be paired with `--bootstrap-admin-username`). |
 | `--allow-member-bucket-create` | `SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE` | `true` | Allow `member` principals to create buckets (becoming `owner_id` with default bucket quotas). |
@@ -93,21 +94,36 @@ Configuration resolves in strict order (highest to lowest):
 | `--tls-key` | `SNOWY_SERVER_TLS_KEY` | *(unset)* | Path to PEM TLS private key file (must be paired with `--tls-cert`). |
 
 {{< callout type="warning" >}}
-`--tls-cert` and `--tls-key` must always be configured together. Likewise, `--bootstrap-admin-username` and `--bootstrap-admin-password` must be set together. Mismatched pairs fail fast before binding the listener.
+`--tls-cert` and `--tls-key` must always be configured together. Likewise, `--bootstrap-admin-username` and `--bootstrap-admin-password` must be set together, and `--previous-secret-keys` requires `--secret-key`. Mismatched pairs fail fast before binding the listener.
 {{< /callout >}}
+
+### Production Encryption Guards vs. `--dev` Mode
+
+Outside `--dev` mode, SnowyS3 fails closed on unsafe encryption configurations:
+
+- **`SSE-C` Requires HTTPS in Production:** Any S3 request carrying `x-amz-server-side-encryption-customer-*` or `x-amz-copy-source-server-side-encryption-customer-*` headers MUST arrive over HTTPS—either via direct TLS (`--tls-cert`/`--tls-key`), an unambiguous `X-Forwarded-Proto: https` header from a peer inside `--trusted-proxies`, or an `https://` `--public-url`. Plaintext HTTP `SSE-C` requests are rejected with `400 InvalidRequest` (`"Requests specifying Server Side Encryption with Customer provided keys must be made over a secure connection."`).
+- **`SSE-S3` Requires Persistent `--secret-key` in Production:** Enabling bucket default encryption (`PutBucketEncryption`) or performing `SSE-S3` writes/reads without a configured `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `*_FILE`) fails closed rather than wrapping object DEKs under an unrecoverable ephemeral key.
+- **`--dev` Mode Ergonomics:** `snowy serve --dev` automatically generates an ephemeral random 32-byte `SSE-S3` KEK in memory at boot and permits plaintext HTTP `SSE-C` requests so local development, CI, Tigris, and Ceph `s3-tests` work out of the box against `http://127.0.0.1`.
 
 ---
 
-## Offline Restore Flags (`snowy restore`)
+## Offline Host Flags (`snowy restore` & `snowy rotate-key`)
 
-`snowy restore <snapshot-file>` accepts the same split-volume flags and `SNOWY_SERVER_*_DIR` environment variables as `snowy serve`, plus `-y/--yes`:
+Both offline host commands accept the same split-volume directory flags and `SNOWY_SERVER_*_DIR` environment variables as `snowy serve` (and never inherit client `--addr`, `--token`, or `--profile` flags):
 
 - `--data-dir` (`SNOWY_SERVER_DATA_DIR`)
 - `--db-dir` (`SNOWY_SERVER_DB_DIR`)
 - `--cas-dir` (`SNOWY_SERVER_CAS_DIR`)
 - `--buckets-dir` (`SNOWY_SERVER_BUCKETS_DIR`)
 - `--backup-dir` (`SNOWY_SERVER_BACKUP_DIR`)
-- `-y`, `--yes` — Confirm restore without interactive prompt.
+
+Additional command-specific flags:
+
+- **`snowy restore <snapshot-file>`:** `-y`, `--yes` — Confirm restore without interactive prompt.
+- **`snowy rotate-key`:**
+  - `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `SNOWY_SERVER_SECRET_KEY_FILE`) — New persistent master key to wrap envelopes onto (required; redacted from logs/errors).
+  - `--previous-secret-keys` (`SNOWY_SERVER_PREVIOUS_SECRET_KEYS` / `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE`) — Comma-separated previous master key(s) used to unwrap existing envelopes (required; redacted from logs/errors).
+  - `-o`, `--output` (`table` | `json` | `yaml`, default `table`) — Rotation summary output format.
 
 ---
 

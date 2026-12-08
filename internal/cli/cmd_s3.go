@@ -160,6 +160,9 @@ type s3StatResult struct {
 	ObjectLockMode            string            `json:"object_lock_mode,omitempty" yaml:"object_lock_mode,omitempty"`
 	ObjectLockRetainUntilDate string            `json:"object_lock_retain_until_date,omitempty" yaml:"object_lock_retain_until_date,omitempty"`
 	ObjectLockLegalHoldStatus string            `json:"object_lock_legal_hold_status,omitempty" yaml:"object_lock_legal_hold_status,omitempty"`
+	SSEAlgorithm              string            `json:"sse_algorithm,omitempty" yaml:"sse_algorithm,omitempty"`
+	SSECustomerAlgorithm      string            `json:"sse_customer_algorithm,omitempty" yaml:"sse_customer_algorithm,omitempty"`
+	SSECustomerKeyMD5         string            `json:"sse_customer_key_md5,omitempty" yaml:"sse_customer_key_md5,omitempty"`
 	Metadata                  map[string]string `json:"metadata,omitempty" yaml:"metadata,omitempty"`
 }
 
@@ -405,7 +408,11 @@ func runS3LsVersions(cmd *cobra.Command, client *s3.Client, uri S3URI, recursive
 }
 
 func newS3StatCmd(rt *s3Runtime) *cobra.Command {
-	var versionID string
+	var (
+		versionID   string
+		sseCKey     string
+		sseCKeyFile string
+	)
 
 	cmd := &cobra.Command{
 		Use:               "stat s3://<bucket>/<key>",
@@ -421,6 +428,16 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			sseCustomerKey, err := parseSSECKeyInput(
+				"--sse-c-key", "--sse-c-key-file",
+				cmd.Flags().Changed("sse-c-key"), sseCKey,
+				cmd.Flags().Changed("sse-c-key-file"), sseCKeyFile,
+			)
+			if err != nil {
+				return err
+			}
+			defer sseCustomerKey.Clear()
+
 			_, client, cleanup, err := rt.connect(cmd)
 			if err != nil {
 				return err
@@ -435,6 +452,7 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 			if trimmedVID := strings.TrimSpace(versionID); trimmedVID != "" {
 				input.VersionId = aws.String(trimmedVID)
 			}
+			applyHeadObjectSSEC(input, sseCustomerKey)
 
 			resp, err := client.HeadObject(cmd.Context(), input)
 			if err != nil {
@@ -447,7 +465,7 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 			}
 			etag := strings.Trim(aws.ToString(resp.ETag), "\"")
 			csAlg, csType, csVal := extractHeadObjectChecksum(resp)
-			partsCount := resolveStatPartsCount(cmd.Context(), client, uri, input.VersionId, resp, etag, csType)
+			partsCount := resolveStatPartsCount(cmd.Context(), client, uri, input.VersionId, sseCustomerKey, resp, etag, csType)
 			var lockRetainUntil string
 			if resp.ObjectLockRetainUntilDate != nil {
 				lockRetainUntil = resp.ObjectLockRetainUntilDate.UTC().Format(time.RFC3339)
@@ -469,6 +487,9 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 				ObjectLockMode:            string(resp.ObjectLockMode),
 				ObjectLockRetainUntilDate: lockRetainUntil,
 				ObjectLockLegalHoldStatus: string(resp.ObjectLockLegalHoldStatus),
+				SSEAlgorithm:              string(resp.ServerSideEncryption),
+				SSECustomerAlgorithm:      aws.ToString(resp.SSECustomerAlgorithm),
+				SSECustomerKeyMD5:         aws.ToString(resp.SSECustomerKeyMD5),
 				Metadata:                  resp.Metadata,
 			}
 
@@ -480,6 +501,8 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Inspect a specific object version ID")
+	cmd.Flags().StringVar(&sseCKey, "sse-c-key", "", "Base64-encoded 32-byte AES-256 customer key for SSE-C")
+	cmd.Flags().StringVar(&sseCKeyFile, "sse-c-key-file", "", "Path to file containing 32 raw bytes or base64-encoded 32-byte AES-256 customer key for SSE-C")
 	return cmd
 }
 
@@ -522,6 +545,7 @@ func resolveStatPartsCount(
 	client *s3.Client,
 	uri S3URI,
 	requestedVersionID *string,
+	sseCustomerKey *cliSSECustomerKey,
 	headResp *s3.HeadObjectOutput,
 	etag, checksumType string,
 ) int32 {
@@ -541,6 +565,7 @@ func resolveStatPartsCount(
 	} else if aws.ToString(headResp.VersionId) != "" {
 		partInput.VersionId = headResp.VersionId
 	}
+	applyHeadObjectSSEC(partInput, sseCustomerKey)
 	partResp, err := client.HeadObject(ctx, partInput)
 	if err != nil {
 		return 0
@@ -582,6 +607,15 @@ func writeS3StatTable(out io.Writer, res s3StatResult) error {
 	}
 	if res.ObjectLockLegalHoldStatus != "" {
 		_, _ = fmt.Fprintf(tw, "ObjectLockLegalHoldStatus:\t%s\n", sanitizeDisplayText(res.ObjectLockLegalHoldStatus))
+	}
+	if res.SSEAlgorithm != "" {
+		_, _ = fmt.Fprintf(tw, "SSEAlgorithm:\t%s\n", sanitizeDisplayText(res.SSEAlgorithm))
+	}
+	if res.SSECustomerAlgorithm != "" {
+		_, _ = fmt.Fprintf(tw, "SSECustomerAlgorithm:\t%s\n", sanitizeDisplayText(res.SSECustomerAlgorithm))
+	}
+	if res.SSECustomerKeyMD5 != "" {
+		_, _ = fmt.Fprintf(tw, "SSECustomerKeyMD5:\t%s\n", sanitizeDisplayText(res.SSECustomerKeyMD5))
 	}
 	if len(res.Metadata) > 0 {
 		keys := make([]string, 0, len(res.Metadata))

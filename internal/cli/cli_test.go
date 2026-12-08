@@ -229,9 +229,15 @@ func TestHostCommandsDoNotAdvertiseClientFlags(t *testing.T) {
 		}
 	}
 
-	for _, cmdName := range []string{"serve", "restore"} {
+	for _, cmdName := range []string{"serve", "restore", "rotate-key"} {
 		cmd := findSubcommand(t, root, cmdName)
 		for _, flagName := range forbidden {
+			if cmdName == "rotate-key" && flagName == "output" {
+				if f := cmd.InheritedFlags().Lookup(flagName); f != nil {
+					t.Errorf("host command %q must not inherit client flag --%s", cmdName, flagName)
+				}
+				continue
+			}
 			if f := cmd.Flags().Lookup(flagName); f != nil {
 				t.Errorf("host command %q must not advertise client flag --%s", cmdName, flagName)
 			}
@@ -246,8 +252,8 @@ func TestHostCommandsDoNotAdvertiseClientFlags(t *testing.T) {
 
 	// Verify full Control-Plane and S3 command tree is wired onto root.
 	for _, expected := range []string{
-		"version", "serve", "restore", "completion",
-		"init", "login", "logout", "whoami", "status",
+		"version", "serve", "restore", "rotate-key", "completion",
+		"init", "login", "logout", "whoami", "status", "encryption",
 		"user", "bucket", "key", "token", "backup", "profile", "s3",
 	} {
 		_ = findSubcommand(t, root, expected)

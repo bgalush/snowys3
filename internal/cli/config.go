@@ -318,6 +318,7 @@ func resolveStringFlag(fs *pflag.FlagSet, lookup envLookup, flagName, envName, f
 	if err != nil {
 		return "", false, fmt.Errorf("read %s (%s): %w", fileVar, path, err)
 	}
+	defer clear(data)
 	return strings.TrimSpace(string(data)), true, nil
 }
 

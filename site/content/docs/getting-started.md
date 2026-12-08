@@ -70,6 +70,7 @@ In `--dev` mode:
 - A temporary data directory is created automatically and removed on exit (unless `--data-dir` / `SNOWY_SERVER_DATA_DIR` is explicitly set).
 - Default bucket type is `memory` (override with `--default-bucket-type cas` or `filetree`).
 - An ephemeral dev `admin` account is seeded and printed to `stderr` on startup.
+- An ephemeral random 32-byte `SSE-S3` KEK is generated in memory and plaintext HTTP `SSE-C` is permitted for local testing (in production, `SSE-S3` requires persistent `--secret-key` and `SSE-C` requires HTTPS).
 
 Endpoints served on the single HTTP port (`127.0.0.1:9000` by default):
 - **Status Landing Page:** `http://127.0.0.1:9000/snowy`
@@ -144,6 +145,11 @@ snowy s3 presign s3://artifacts/hello.txt --ttl 15m
 # 7. (Optional) Create an immutable WORM backup bucket with Object Lock (cas or memory)
 snowy bucket create backups --type cas --object-lock
 snowy bucket lock set-default backups --mode GOVERNANCE --days 30
+
+# 8. (Optional) Enable default SSE-S3 (AES256) encryption on a CAS bucket
+snowy bucket encryption enable artifacts
+snowy s3 cp --sse AES256 ./secret.bin s3://artifacts/secret.bin
+snowy s3 stat s3://artifacts/secret.bin
 ```
 
 {{< callout type="info" >}}
@@ -151,5 +157,5 @@ snowy bucket lock set-default backups --mode GOVERNANCE --days 30
 {{< /callout >}}
 
 {{< callout type="tip" >}}
-New in `v0.4.0`: **S3 Object Lock / WORM** on `cas` and `memory` buckets provides `GOVERNANCE`/`COMPLIANCE` retention, `LegalHold`, bucket `<DefaultRetention>`, lock-aware lifecycle sweeps, and backup-safe RBAC so compromised backup keys cannot weaken retention or lift legal holds. See [S3 Compatibility & Conformance](../s3-compatibility/) and [Authentication, Users & RBAC](../authentication-and-rbac/).
+New in `v0.5.0`: **At-Rest Object Encryption (`SSE-S3` & `SSE-C`) & Master Key Rotation** on `cas` and `memory` buckets provides seekable 64 KiB `AES-256-GCM` (`aes256gcm-v1`) envelope encryption, ciphertext-SHA256 blob naming, zero-persistence `SSE-C`, fail-closed production HTTPS and `--secret-key` guards, encryption-aware bit-rot scrubbing, and both zero-downtime (`--previous-secret-keys` + `snowy encryption rotate`) and offline (`snowy rotate-key`) key rotation. See [Storage Backends](../storage-backends/), [Operations, Backups & Integrity](../operations/), and [S3 Compatibility & Conformance](../s3-compatibility/).
 {{< /callout >}}

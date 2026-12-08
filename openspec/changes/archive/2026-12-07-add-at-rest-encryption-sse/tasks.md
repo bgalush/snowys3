@@ -12,10 +12,10 @@
 
 ## 2. PR 7B — CLI Controls, Live Conformance Ratchet, Documentation, OpenSpec Archive & Release `0.5.0`
 
-- [ ] 2.1 Implement offline host command `snowy rotate-key` (`--data-dir` / split-dir overrides, `--secret-key` / `*_FILE`, `--previous-secret-keys` / `*_FILE`, exclusive `db/snowy.lock` check, deterministic summary), online `snowy encryption rotate`, `snowy bucket encryption get|enable|delete`, `snowy s3 cp` (`--sse AES256`, `--sse-c-key`, `--sse-c-key-file`), and `snowy s3 stat` (`--sse-c-key`, `--sse-c-key-file`, SSE fields in `table`/`json`/`yaml`); verify with unit and isolated `.txtar` tests (`go test -race ./internal/cli/... ./tests/cli/...`).
-- [ ] 2.2 Un-exclude `sse_`, `ssec`, `sse_c`, `sse_s3`, `encryption`, and `customer_key` in `tests/conformance/ceph_s3_tests_exclusions.txt` (keeping `sse_kms`/`kms` excluded and auto-excluding SSE on `STORAGE_BACKEND=filetree`), ratchet `tests/conformance/tigris_passlist.txt` upward, and run live Tigris + Ceph `s3-tests` (`cas` & `filetree`) verifying 100% green passes.
-- [ ] 2.3 Update `README.md` and Hugo documentation (`site/` — including dedicated encryption and key-rotation operations guide, `--previous-secret-keys`, `snowy rotate-key`, and `s3-compatibility.md`); verify with `mise run docs:build`.
-- [ ] 2.4 Sync PR `7B` `cli-and-config` and `s3-protocol` conformance ratchet requirements into canonical `openspec/specs/{cli-and-config,s3-protocol}/spec.md` and verify full repo checks (`mise run check`).
+- [x] 2.1 Implement offline host command `snowy rotate-key` (`--data-dir` / split-dir overrides, `--secret-key` / `*_FILE`, `--previous-secret-keys` / `*_FILE`, exclusive `db/snowy.lock` check, deterministic summary), online `snowy encryption rotate`, `snowy bucket encryption get|enable|delete`, `snowy s3 cp` (`--sse AES256`, `--sse-c-key`, `--sse-c-key-file`), and `snowy s3 stat` (`--sse-c-key`, `--sse-c-key-file`, SSE fields in `table`/`json`/`yaml`); verify with unit and isolated `.txtar` tests (`go test -race ./internal/cli/... ./tests/cli/...`).
+- [x] 2.2 Un-exclude `sse_`, `ssec`, `sse_c`, `sse_s3`, `encryption`, and `customer_key` in `tests/conformance/ceph_s3_tests_exclusions.txt` (keeping `sse_kms`/`kms` excluded and auto-excluding SSE on `STORAGE_BACKEND=filetree`), ratchet `tests/conformance/tigris_passlist.txt` upward, and run live Tigris + Ceph `s3-tests` (`cas` & `filetree`) verifying 100% green passes.
+- [x] 2.3 Update `README.md` and Hugo documentation (`site/` — including dedicated encryption and key-rotation operations guide, `--previous-secret-keys`, `snowy rotate-key`, and `s3-compatibility.md`); verify with `mise run docs:build`.
+- [x] 2.4 Sync PR `7B` `cli-and-config` and `s3-protocol` conformance ratchet requirements into canonical `openspec/specs/{cli-and-config,s3-protocol}/spec.md` and verify full repo checks (`mise run check`).
 
 ## Workflow follow-up
 

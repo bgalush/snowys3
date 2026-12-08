@@ -3,7 +3,65 @@ title: Operations, Backups & Integrity
 weight: 6
 ---
 
-SnowyS3 is designed for safe, low-maintenance single-node operation with built-in SQLite backups, offline disaster recovery, scheduled bucket lifecycle sweeps, background integrity verification, and Prometheus observability.
+SnowyS3 is designed for safe, low-maintenance single-node operation with built-in SQLite backups, offline disaster recovery, zero-downtime and offline master key rotation, scheduled bucket lifecycle sweeps, encryption-aware background integrity verification, and Prometheus observability.
+
+## Master Key Rotation Runbook
+
+When `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `SNOWY_SERVER_SECRET_KEY_FILE`) is configured, SnowyS3 derives two domain-separated HKDF-SHA256 subkeys: one for encrypting S3 `secret_access_key` rows (`"snowy-s3-credential-v1"`) and one KEK for wrapping per-blob `SSE-S3` DEKs (`"snowy-sse-s3-kek-v1"`). Because DEK wrapping is pure envelope encryption in SQLite, rotating the master key **never rewrites a single blob file on disk**.
+
+### Option A: Zero-Downtime Online Rotation (`--previous-secret-keys` + `snowy encryption rotate`)
+
+1. **Create a safety snapshot first:**
+   ```sh
+   snowy backup create
+   ```
+2. **Generate a new master secret key and keep the old key in `--previous-secret-keys`:**
+   Update your secret files (recommended via `*_FILE` env vars, or flags) so `--secret-key` holds the **new** key and `--previous-secret-keys` holds the **old** key (comma-separated if retiring multiple keys):
+   ```sh
+   # Example /etc/snowy/snowy.env (mode 0640)
+   SNOWY_SERVER_SECRET_KEY_FILE=/etc/snowy/master-key-v2
+   SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE=/etc/snowy/master-key-v1
+   ```
+   Restart `snowy serve`. All existing S3 credentials and `SSE-S3` objects remain readable immediately with zero downtime, while every newly created credential and `SSE-S3` blob is wrapped under the new key.
+3. **Re-wrap existing envelopes online (`admin` only):**
+   ```sh
+   snowy encryption rotate -o json
+   ```
+   This calls `POST /snowy/api/v1/encryption/rotate`, re-wrapping every `blobs.wrapped_dek` (including active multipart upload part blobs) and `encv1:` `s3_credentials.secret_access_key` encrypted under any previous key onto the current `--secret-key` in bounded batches (releasing SQLite write locks between batches so live S3 traffic is never starved):
+   ```json
+   {
+     "rewrapped_blobs": 1420,
+     "rewrapped_credentials": 8,
+     "skipped_current": 12
+   }
+   ```
+4. **Verify idempotency and retire the old key:**
+   Run `snowy encryption rotate -o json` once more and confirm `"rewrapped_blobs": 0` and `"rewrapped_credentials": 0`. Then remove `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE` (`--previous-secret-keys`), restart `snowy serve`, and securely destroy the retired key material.
+
+### Option B: Offline / Incident Rotation (`snowy rotate-key`)
+
+For planned maintenance windows or incident recovery where `snowy serve` is stopped, rotate directly on the host using the offline `snowy rotate-key` command:
+
+```sh
+# 1. Stop snowy serve so db/snowy.lock is released
+sudo systemctl stop snowy.service
+
+# 2. Re-wrap all DEKs and S3 credential envelopes offline (supports split-dir flags too)
+SNOWY_SERVER_SECRET_KEY_FILE=/etc/snowy/master-key-v2 \
+SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE=/etc/snowy/master-key-v1 \
+snowy rotate-key --data-dir /var/lib/snowy -o json
+
+# 3. Point /etc/snowy/snowy.env solely at master-key-v2 and start snowy serve
+sudo systemctl start snowy.service
+```
+
+- `snowy rotate-key` acquires the exclusive `<DBDir>/snowy.lock` (failing fast if `snowy serve` is still running), requires persistent `--secret-key` and `--previous-secret-keys`, never logs or prints raw key material, and outputs `{rewrapped_blobs, rewrapped_credentials, skipped_current}`.
+
+{{< callout type="info" >}}
+**What about `SSE-C` objects?** Because SnowyS3 never persists customer-provided keys (`wrapped_dek IS NULL`), `SSE-C` objects are unaffected by server master key rotation. To rotate a customer's `SSE-C` key, issue an S3 `CopyObject` supplying both `--sse-c-copy-source-key-file` (old key) and `--sse-c-key-file` (new key).
+{{< /callout >}}
+
+---
 
 ## Bucket Lifecycle Execution
 
@@ -97,7 +155,7 @@ For split-volume deployments, pass the same `--db-dir`, `--cas-dir`, `--buckets-
 4. **Storage Drift Reconciliation:**
    - **`cas` buckets:** Prunes dangling `objects` (across current and noncurrent versions), `blobs`, `multipart_parts`, and `multipart_uploads` rows whose backing blob files were deleted after the snapshot, promoting remaining versions as needed.
    - **`filetree` buckets:** Reconciles **bidirectionally**—prunes rows for files missing on disk, re-hashes modified files, and indexes files added after the snapshot.
-   - **`memory` buckets:** Preserves bucket definitions (including versioning status, Object Lock configuration, bucket tags, and lifecycle configuration) while zeroing `logical_bytes` and `object_count` and pruning stale multipart rows.
+   - **`memory` buckets:** Preserves bucket definitions (including versioning status, Object Lock configuration, default encryption `default_sse_algorithm`, bucket tags, and lifecycle configuration) while zeroing `logical_bytes` and `object_count` and pruning stale multipart rows.
 5. **Version-Aware Quota Recomputation:** Recomputes all bucket `logical_bytes` and `object_count` counters accurately across current versions, noncurrent versions, and delete markers (`0` bytes / `1` object count) and prints a recovery summary.
 
 ---
@@ -114,7 +172,10 @@ Runs at startup and periodically to clean up artifacts left by unclean crashes (
 
 Verifies stored data in the background ordered by oldest `last_verified_at`:
 - Controlled by `--scrubber-interval` (default `24h`; `0` disables) and `--scrubber-budget` (default `100MiB/min`; `0` = unlimited).
-- **`cas` blobs:** Re-hashes each blob file (including blobs referenced only by noncurrent object versions) and flags `corrupted_at` if missing or SHA-256 mismatches; delete markers carry no blob segments and are skipped without error.
+- **`cas` blobs:** Checks every blob file (including blobs referenced only by noncurrent object versions) based on its encoding; delete markers carry no blob segments and are skipped without error:
+  - **Unencrypted (`encoding = 'raw'`):** Verifies plaintext `SHA-256` against `blobs.sha256` and flags `corrupted_at` if missing or mismatched.
+  - **`SSE-S3` (`encoding = 'aes256gcm-v1'`, `wrapped_dek IS NOT NULL`):** Verifies ciphertext `SHA-256` against `blobs.sha256`, unwraps `blobs.wrapped_dek` via the active/previous `KeyRing`, **and** authenticates every 64 KiB `AES-256-GCM` chunk tag against its nonce and per-chunk AAD (`corrupted_at` flagged if digest, unwrap, or any chunk tag fails).
+  - **`SSE-C` (`encoding = 'aes256gcm-v1'`, `wrapped_dek IS NULL`, `sse_customer_key_md5 IS NOT NULL`):** Verifies ciphertext `SHA-256` against `blobs.sha256`, detecting physical disk bit-rot on customer-encrypted blobs without needing the customer key (encrypted blobs missing both or carrying conflicting key metadata are immediately flagged corrupted).
 - **`filetree` objects:** Flags `corrupted_at` if `size` and `mtime` still match SQLite while SHA-256 mismatches (indicating silent media corruption rather than an intentional out-of-band edit).
 - **Fail-Closed Reads:** Corrupted objects return `500 InternalError` instead of silently serving corrupt bytes as `200 OK`.
 - **Degraded Status Visibility:** Any detected corruption immediately surfaces on:
@@ -140,13 +201,13 @@ Verifies stored data in the background ordered by oldest `last_verified_at`:
 
 ### Prometheus Metrics (`/snowy/metrics`)
 
-All labels use strictly bounded enums or bucket names—never S3 object keys, user IDs, or client IPs. Deleted bucket series are pruned automatically.
+All labels use strictly bounded enums or bucket names—never S3 object keys, encryption keys, customer key MD5s, user IDs, or client IPs. Deleted bucket series are pruned automatically.
 
 | Metric | Type | Labels | Description |
 | :--- | :--- | :--- | :--- |
 | `snowy_http_requests_total` | Counter | `method`, `plane`, `status_class` | Total HTTP requests handled by SnowyS3. |
 | `snowy_http_request_duration_seconds` | Histogram | `method`, `plane` | HTTP request latency in seconds. |
-| `snowy_s3_operations_total` | Counter | `operation`, `status` | Total S3 API operations processed (bounded `S3Op*` labels, including Object Lock operations `GetObjectLockConfiguration`, `PutObjectLockConfiguration`, `GetObjectRetention`, `PutObjectRetention`, `GetObjectLegalHold`, and `PutObjectLegalHold`). |
+| `snowy_s3_operations_total` | Counter | `operation`, `status` | Total S3 API operations processed (bounded `S3Op*` labels, including Object Lock operations `GetObjectLockConfiguration`, `PutObjectLockConfiguration`, `GetObjectRetention`, `PutObjectRetention`, `GetObjectLegalHold`, `PutObjectLegalHold`, and bucket encryption operations `GetBucketEncryption`, `PutBucketEncryption`, `DeleteBucketEncryption`). |
 | `snowy_bucket_logical_bytes` | Gauge | `bucket`, `storage_type` | Logical bytes stored per bucket (across current/noncurrent versions and active staged multipart parts). |
 | `snowy_bucket_objects` | Gauge | `bucket`, `storage_type` | Committed object versions and delete markers per bucket. |
 | `snowy_auth_outcomes_total` | Counter | `mechanism`, `outcome` | Authentication and authorization outcomes. |

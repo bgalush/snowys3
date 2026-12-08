@@ -8,7 +8,7 @@
 # - Do NOT remove passing operations to hide regressions; add newly passing
 #   operations in alphabetical order to ratchet compatibility monotonically.
 # - Out-of-scope operations (multi-grantee ACL grants, full IAM policies,
-#   encryption/SSE, notifications, accelerate, request payment,
+#   SSE-KMS, notifications, accelerate, request payment,
 #   storage classes, STS federation) remain excluded from this list.
 
 AbortMultipartUpload
@@ -22,6 +22,7 @@ CreateBucket
 CreateMultipartUpload
 DeleteBucket
 DeleteBucketCors
+DeleteBucketEncryption
 DeleteBucketLifecycle
 DeleteBucketTagging
 DeleteObject
@@ -36,6 +37,7 @@ DeleteObjects_LockedVersion
 DeleteObjects_Quiet
 GetBucketAcl
 GetBucketCors
+GetBucketEncryption
 GetBucketLifecycle
 GetBucketLocation
 GetBucketTagging
@@ -74,6 +76,7 @@ PresignPutObject
 PresignUploadPart
 PutBucketAcl
 PutBucketCors
+PutBucketEncryption
 PutBucketLifecycle
 PutBucketTagging
 PutBucketVersioning
@@ -94,6 +97,7 @@ PutObject_IfMatch
 PutObject_IfNoneMatch
 PutObject_LockHeaders
 PutObject_Metadata
+PutObject_SSE_S3
 PutObject_Versioned
 RenameObject
 RenameObject_IfNoneMatch
