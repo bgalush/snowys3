@@ -7,11 +7,15 @@ Defines the Vault-style boundary between host commands (`snowy serve`, `snowy re
 ## Requirements
 
 ### Requirement: Strict Host versus Client Command Boundary
-`snowy serve` and `snowy restore` SHALL be the sole commands that accept `--data-dir` (or split-volume `--db-dir`, `--cas-dir`, `--buckets-dir`, `--backup-dir` / `SNOWY_SERVER_*_DIR`) or access local SQLite and storage directories, and MUST NOT advertise `--addr`, `--token`, or `--profile`. Every other command SHALL act strictly as a remote HTTP/S3 client with no `--local` database bypass mode.
+`snowy serve`, `snowy restore`, and `snowy rotate-key` SHALL be the sole commands that accept `--data-dir` (or split-volume `--db-dir`, `--cas-dir`, `--buckets-dir`, `--backup-dir` / `SNOWY_SERVER_*_DIR`) or access local SQLite and storage directories, and MUST NOT advertise `--addr`, `--token`, or `--profile`. Every other command SHALL act strictly as a remote HTTP/S3 client with no `--local` database bypass mode.
 
 #### Scenario: Client command runs without touching local server files
 - **WHEN** a user runs `snowy bucket list` or `snowy user list` in a directory containing server data
 - **THEN** the CLI communicates exclusively over HTTP with `SNOWY_ADDR` and never opens local SQLite files
+
+#### Scenario: Offline snowy rotate-key operates locally under exclusive database lock
+- **WHEN** an operator runs `snowy rotate-key --data-dir /var/lib/snowy --secret-key <new> --previous-secret-keys <old>` while `snowy serve` is stopped versus while `snowy serve` is running
+- **THEN** when stopped, `snowy rotate-key` acquires the exclusive `db/snowy.lock`, re-wraps previous-key envelopes onto `--secret-key`, and prints the rotation summary; when `snowy serve` holds the lock, `snowy rotate-key` fails fast without corrupting SQLite
 
 ### Requirement: YAML-Free 1:1 Server Flag and Environment Configuration
 `snowy serve` SHALL NOT load a `server.yaml` file; every server flag `--<flag-name>` MUST map 1:1 to `SNOWY_SERVER_<FLAG_NAME>` (flag overrides env var, which overrides defaults), and secret-bearing server variables MUST also accept a `*_FILE` path variant for mounted secrets.
@@ -28,7 +32,7 @@ Remote client commands SHALL resolve target server and credentials in order: (1)
 - **THEN** `snowy serve` reads only `SNOWY_SERVER_*` and `snowy status` reads only `SNOWY_ADDR` / `SNOWY_TOKEN` / `SNOWY_PROFILE`
 
 ### Requirement: Positional Target Grammar and Resource CRUD Surface
-Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), while flags supply attributes. Commands SHALL be: `serve`, `restore <snapshot>`, `init`, `login`, `logout`, `whoami`, `status`, `version` (`--version`/`-v`), `completion`, `user`, `bucket` (`create --object-lock`, `delete --force --bypass-governance`, `scan`, `grant`/`ungrant`/`grants`, `versioning`, `lifecycle`, `lock`), `key`, `token`, `backup`, and `profile`.
+Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), while flags supply attributes. Commands SHALL be: `serve`, `restore <snapshot>`, `rotate-key`, `init`, `login`, `logout`, `whoami`, `status`, `version` (`--version`/`-v`), `completion`, `encryption` (`rotate`), `user`, `bucket` (`create --object-lock`, `delete --force --bypass-governance`, `scan`, `grant`/`ungrant`/`grants`, `versioning`, `lifecycle`, `lock`, `encryption`), `key`, `token`, `backup`, and `profile`.
 
 #### Scenario: Resource updates use uniform positional subject and attribute flags
 - **WHEN** an admin changes user `alice`'s role and deletes S3 key `SNOWYABC123`
@@ -46,8 +50,12 @@ Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), w
 - **WHEN** an operator runs `snowy bucket create backups --object-lock`, `snowy bucket lock set-default backups --mode GOVERNANCE --days 30`, `snowy bucket lock get backups`, `snowy bucket lock enable existing-versioned`, and `snowy bucket delete backups --force --bypass-governance -y`
 - **THEN** `create --object-lock` provisions an Object Lock-enabled bucket, `lock set-default`/`get`/`enable` manage S3 Object Lock configuration, and `delete --force --bypass-governance` sends `?force=true&bypass_governance=true` to the Control Plane
 
+#### Scenario: Online encryption rotate and bucket encryption subcommands manage SSE
+- **WHEN** an admin runs `snowy bucket encryption enable vault`, `snowy bucket encryption get vault`, `snowy bucket encryption delete vault`, and `snowy encryption rotate -o json`
+- **THEN** the `bucket encryption` commands manage S3 default `AES256` encryption on `vault`, and `snowy encryption rotate` invokes `POST /snowy/api/v1/encryption/rotate` and prints `{rewrapped_blobs, rewrapped_credentials, skipped_current}` in `table`/`json`/`yaml`
+
 ### Requirement: Dedicated snowy s3 Data-Plane Command Group and Tab Completion
-The `snowy` CLI SHALL group S3 commands under `snowy s3`—`ls` (`--versions`), `cp` (local↔S3, `-`, S3→S3, `--recursive`, `--version-id`, `--tags`, `--checksum-algorithm`, `--lock-*`), `mv` (`RenameObject` with copy+delete fallback), `stat` (`--version-id`, checksums, `parts_count`, lock fields), `rm` (`--recursive`, `--version-id`, `--all-versions`, `--bypass-governance`), `tag`, `lock` (`get|set-retention|set-legal-hold`), and `presign`—with `s3://` URIs and tab completion.
+The `snowy` CLI SHALL group S3 commands under `snowy s3`—`ls` (`--versions`), `cp` (local↔S3, `-`, S3→S3, `--recursive`, `--version-id`, `--tags`, `--checksum-algorithm`, `--lock-*`, `--sse`, `--sse-c-key*`), `mv` (`RenameObject` + fallback), `stat` (`--version-id`, `--sse-c-key*`, checksums, `parts_count`, lock/SSE fields), `rm` (`--recursive`, `--version-id`, `--all-versions`, `--bypass-governance`), `tag`, `lock`, and `presign`—with `s3://` URIs and completion.
 
 #### Scenario: Uploading and presigning an object via snowy s3
 - **WHEN** an operator runs `snowy s3 cp ./guide.pdf s3://docs/guide.pdf` followed by `snowy s3 presign s3://docs/guide.pdf --ttl 15m`
@@ -68,6 +76,10 @@ The `snowy` CLI SHALL group S3 commands under `snowy s3`—`ls` (`--versions`), 
 #### Scenario: snowy s3 cp, stat, lock, and rm manage Object Lock retention and legal holds
 - **WHEN** an operator uploads via `snowy s3 cp --lock-mode GOVERNANCE --lock-retain-until <rfc3339> --lock-legal-hold ON ./snap.tar s3://backups/snap.tar`, inspects it with `snowy s3 stat s3://backups/snap.tar -o json` and `snowy s3 lock get s3://backups/snap.tar`, updates it with `snowy s3 lock set-legal-hold` / `snowy s3 lock set-retention --bypass-governance`, and deletes a version via `snowy s3 rm --version-id <id> --bypass-governance`
 - **THEN** `stat` displays `object_lock_mode`, `object_lock_retain_until_date`, and `object_lock_legal_hold_status` across `table`/`json`/`yaml`, `lock` subcommands read and mutate retention and legal holds, and `rm --bypass-governance` passes `BypassGovernanceRetention` cleanly
+
+#### Scenario: snowy s3 cp and stat support SSE-S3 and SSE-C flags and metadata
+- **WHEN** an operator uploads with `snowy s3 cp --sse AES256 ./a.bin s3://vault/a.bin` and with `snowy s3 cp --sse-c-key-file ./key.bin ./b.bin s3://vault/b.bin`, then inspects both with `snowy s3 stat` (`--sse-c-key-file ./key.bin` for `b.bin`)
+- **THEN** `cp` sends the corresponding `SSE-S3` or `SSE-C` headers (computing base64 key and MD5 automatically without logging raw key material), downloads decrypt cleanly when matching `--sse-c-key*` is supplied, and `stat` prints deterministic `snake_case` SSE fields across `table`/`json`/`yaml`
 
 ### Requirement: Deterministic Table Columns and Explicit Structured Output
 Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANSI stripped when `!isatty` or `NO_COLOR`), including when stdout is piped, switching to `json` or `yaml` only via `-o json|yaml` or `SNOWY_OUTPUT` (supported on `list`, `get`, and mutations). `list` tables MUST place primary identifier first (`NAME`/`ACCESS_KEY`), state/kind second, IEC bytes (omitted for non-byte resources) in the middle, and UTC `RFC3339` `CREATED` last.
@@ -120,8 +132,12 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** `/snowy/metrics` serves Prometheus metrics without requiring a Bearer token
 
 ### Requirement: Offline Restore Flag Surface and Client Output Schemas
-`snowy restore <snapshot-file>` MUST accept `--data-dir`, `--db-dir`, `--cas-dir`, `--buckets-dir`, `--backup-dir` (1:1 with `SNOWY_SERVER_*_DIR`), and `-y`/`--yes`. `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`0700` dir, `0600` file) MUST store `active_profile` and `profiles.<slug>` (`addr`, `token`, `access_key_id`, `secret_access_key`, `session_token`, `ca_cert`, `insecure`). `-o json|yaml` MUST emit deterministic `snake_case` fields (`[]` when empty).
+`snowy restore <snapshot-file>` and `snowy rotate-key` MUST accept `--data-dir` and split-dir `--*-dir` flags (plus `-y` on `restore`; `--secret-key`/`--previous-secret-keys` with `*_FILE` on `rotate-key`). `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`0700`/`0600`) MUST store `active_profile` and `profiles.<slug>` (`addr`, `token`, `access_key_id`, `secret_access_key`, `session_token`, `ca_cert`, `insecure`). `-o json|yaml` MUST emit deterministic `snake_case` (`[]` when empty).
 
 #### Scenario: Profile creation writes restricted permissions and snake_case JSON
 - **WHEN** `snowy login` stores a profile and `snowy bucket list -o json` runs against an empty server
 - **THEN** `profiles.yaml` is created with `0600` permissions inside a `0700` directory and `snowy bucket list -o json` prints `[]` to stdout
+
+#### Scenario: Offline snowy rotate-key requires persistent keys and exclusive DB lock
+- **WHEN** an operator invokes `snowy rotate-key` without `--secret-key` or without `--previous-secret-keys`
+- **THEN** the command fails validation without modifying SQLite, whereas with valid persistent keys and an unlocked database it re-wraps envelopes and prints a deterministic rotation summary

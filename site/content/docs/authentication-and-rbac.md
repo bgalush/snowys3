@@ -35,7 +35,7 @@ Every principal holds one of three fixed Control-Plane roles:
 
 | Role | Control Plane (`/snowy/api/v1/*`) | `/snowy/metrics` | S3 Data Plane (`/`) |
 | :--- | :--- | :--- | :--- |
-| **`admin`** | Full control over users, buckets, quotas, grants, keys, tokens, scans, and backups. | Allowed | Implicit full S3 access on all buckets. |
+| **`admin`** | Full control over users, buckets, quotas, grants, keys, tokens, scans, backups, and master key rotation (`POST /snowy/api/v1/encryption/rotate`). | Allowed | Implicit full S3 access on all buckets. |
 | **`member`** | Manages own tokens, S3 keys, owned buckets (creating buckets when `--allow-member-bucket-create=true`), and grants on owned buckets. | `403 Forbidden` | Full access on owned buckets + granted permissions via `bucket_grants`. |
 | **`auditor`** | Read-only visibility into users, buckets, and quotas with all secret material omitted. | Allowed | No implicit S3 object access (only explicit `bucket_grants`). |
 
@@ -65,7 +65,7 @@ snowy token create ci-deploy --user ci-bot --expires 30d
 
 Every S3 access key belongs to a principal (`user_id`):
 
-- **Secret encryption at rest:** When `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `*_FILE`) is set, S3 `secret_access_key` values are encrypted with AES-256-GCM (`encv1:`) using an HKDF-SHA256 subkey and row-bound AAD `(user_id, access_key_id)`. Without a persistent `--secret-key` (or in `--dev` mode), secrets are stored with a `plain:` prefix. Decoding `encv1:` without the persistent `--secret-key` fails closed.
+- **Secret encryption at rest & rotation:** When `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `*_FILE`) is set, S3 `secret_access_key` values are encrypted with AES-256-GCM (`encv1:`) using a domain-separated HKDF-SHA256 subkey (`"snowy-s3-credential-v1"`, strictly separate from `"snowy-sse-s3-kek-v1"` used for `SSE-S3` blob DEKs) and row-bound AAD `(user_id, access_key_id)`. Pass `--previous-secret-keys` (`SNOWY_SERVER_PREVIOUS_SECRET_KEYS` / `*_FILE`) for zero-downtime decryption during master key rotation, and re-wrap rows onto the current key via `POST /snowy/api/v1/encryption/rotate` (`admin` only) or offline `snowy rotate-key`. Without a persistent `--secret-key` (or in `--dev` mode), credential secrets are stored with a `plain:` prefix; decoding `encv1:` without the matching persistent key fails closed.
 - **Expiration:** Keys support optional `expires_at`; expired keys return `403 ExpiredToken` and are reaped in the background.
 - **Session tokens:** Temporary credentials with `session_token` verify `X-Amz-Security-Token` in constant time; long-term keys reject unexpected `X-Amz-Security-Token` headers.
 - **Default bucket type:** Keys can optionally override `default_bucket_type` (`cas`, `filetree`, or `memory`) for S3 `CreateBucket`.
@@ -127,7 +127,12 @@ snowy key create team-a-ro --grants 'shared/team-a/:read,list'
 | `ListObjects`, `ListObjectsV2`, `ListObjectVersions`, `HeadBucket`, `GetBucketLocation` | `list` matching requested `prefix` |
 | `ListBuckets` (`GET /`) | Returns `200 OK` filtered to buckets where the key has any effective action |
 | `PutBucketPolicy`, `PutBucketCors`, `ListBucketMultipartUploads`, `AbortMultipartUpload` | `manage` on bucket |
-| `Get/PutBucketVersioning`, `Get/PutObjectLockConfiguration`, `Get/Put/DeleteBucketTagging`, `Get/Put/DeleteBucketLifecycleConfiguration` | `admin` or bucket owner (`owner_id`) **only** (`403 AccessDenied` for collaborators) |
+| `Get/PutBucketVersioning`, `Get/PutObjectLockConfiguration`, `Get/Put/DeleteBucketEncryption`, `Get/Put/DeleteBucketTagging`, `Get/Put/DeleteBucketLifecycleConfiguration` | `admin` or bucket owner (`owner_id`) **only** (`403 AccessDenied` for collaborators) |
+
+### Encryption & Key Rotation RBAC
+
+- **Bucket Default Encryption (`?encryption`):** `GetBucketEncryption`, `PutBucketEncryption`, and `DeleteBucketEncryption` are restricted strictly to `admin` and the bucket's `owner_id` (`403 AccessDenied` for delegated collaborators, even with `manage`).
+- **Online Master Key Rotation (`POST /snowy/api/v1/encryption/rotate`):** Strictly **`admin` only** (`401 Unauthorized` when unauthenticated, `403 Forbidden` for `member` and `auditor`, and `422 Unprocessable Entity` if the server is running without a persistent `--secret-key` or cannot decrypt stored rows with the configured current and previous keys).
 
 ### Backup-Safe Object Lock RBAC
 

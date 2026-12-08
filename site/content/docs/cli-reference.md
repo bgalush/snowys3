@@ -43,6 +43,18 @@ All remote commands resolve settings in strict order:
 
 ---
 
+## Host Commands (`snowy serve`, `snowy restore`, `snowy rotate-key`)
+
+Host commands operate directly on local server directories (`--data-dir` / split-dir `--db-dir`, `--cas-dir`, `--buckets-dir`, `--backup-dir`) and **never** inherit client flags (`--addr`, `--token`, `--profile`):
+
+| Command | Description |
+| :--- | :--- |
+| `snowy serve [flags]` | Start the single-port S3 Data-Plane and `/snowy` Control-Plane server. See [Configuration Reference](../configuration/). |
+| `snowy restore <snapshot-file> [--data-dir ...] [-y]` | Offline SQLite snapshot restore and storage drift reconciliation while `snowy serve` is stopped. |
+| `snowy rotate-key [--data-dir ...] --secret-key <new> --previous-secret-keys <old,...> [-o table\|json\|yaml]` | Offline master key rotation (acquires exclusive `db/snowy.lock`, requires persistent `--secret-key` and `--previous-secret-keys` via flags or `SNOWY_SERVER_*` / `*_FILE`, re-wraps `blobs.wrapped_dek` and `s3_credentials.secret_access_key` in bounded batches without touching blob files, never prints key material, and outputs `{rewrapped_blobs, rewrapped_credentials, skipped_current}`). |
+
+---
+
 ## Control-Plane Commands
 
 ### Authentication & Server Status
@@ -66,7 +78,7 @@ All remote commands resolve settings in strict order:
 | `snowy user update <user> [--role ...] [--password ...] [--disabled=true\|false]` | Update role, password, or disable/re-enable a principal (`admin`). |
 | `snowy user delete <user> [-y]` | Delete a principal (`admin`; last enabled `human` `admin` is protected). |
 
-### Buckets, Grants, Versioning, Object Lock, Lifecycle & Filetree Scans (`snowy bucket`)
+### Buckets, Grants, Versioning, Object Lock, Encryption, Lifecycle & Filetree Scans (`snowy bucket`)
 
 | Command | Description |
 | :--- | :--- |
@@ -82,6 +94,9 @@ All remote commands resolve settings in strict order:
 | `snowy bucket lock get <bucket>` | Show the bucket's S3 Object Lock configuration and `<DefaultRetention>` (`table`, `json`, or `yaml`). |
 | `snowy bucket lock enable <bucket>` | Enable S3 Object Lock on an existing `Enabled` versioned `cas` or `memory` bucket (`PutObjectLockConfiguration`). |
 | `snowy bucket lock set-default <bucket> --mode GOVERNANCE\|COMPLIANCE (--days N \| --years N)` | Configure or update the bucket's `<DefaultRetention>` rule (`Days` and `Years` are mutually exclusive positive integers). |
+| `snowy bucket encryption get <bucket>` | Show the bucket's default S3 server-side encryption configuration (`AES256` or clear unset status; `table`, `json`, or `yaml`). |
+| `snowy bucket encryption enable <bucket>` | Enable default `SSE-S3` (`AES256`) encryption on a `cas` or `memory` bucket (`PutBucketEncryption`; rejected with `400 InvalidBucketState` on `filetree`). |
+| `snowy bucket encryption delete <bucket>` | Remove default server-side encryption from a bucket (`DeleteBucketEncryption`). |
 | `snowy bucket lifecycle get <bucket>` | Display the bucket's current S3 Lifecycle configuration (`table`, `json`, `yaml`, or `xml`). |
 | `snowy bucket lifecycle set <bucket> -f/--file <path\|->` | Upload an S3 Lifecycle XML configuration from a local file or `stdin` (`-`). |
 | `snowy bucket lifecycle delete <bucket> [-y]` | Remove the bucket's S3 Lifecycle configuration. |
@@ -89,6 +104,12 @@ All remote commands resolve settings in strict order:
 | `snowy bucket grants <bucket>` | List collaborator grants on a bucket. |
 | `snowy bucket grant <bucket> <user> --permissions read,write,delete,list,manage` | Grant or update a principal's permissions on a bucket. |
 | `snowy bucket ungrant <bucket> <user>` | Revoke a principal's grant on a bucket. |
+
+### Encryption Key Rotation (`snowy encryption`)
+
+| Command | Description |
+| :--- | :--- |
+| `snowy encryption rotate [-o table\|json\|yaml]` | Trigger online master key rotation (`POST /snowy/api/v1/encryption/rotate`, `admin` only). Re-wraps all `blobs.wrapped_dek` and `s3_credentials.secret_access_key` rows encrypted under `--previous-secret-keys` onto the active persistent `--secret-key` in bounded batches without modifying blob files on disk, and prints `{rewrapped_blobs, rewrapped_credentials, skipped_current}`. |
 
 ### S3 Keys (`snowy key`) & Bearer Tokens (`snowy token`)
 
@@ -137,9 +158,9 @@ All remote commands resolve settings in strict order:
 | Command | Description |
 | :--- | :--- |
 | `snowy s3 ls [s3://bucket[/prefix]] [-r/--recursive] [--versions]` | List buckets (no arg), current objects/common prefixes (`-r` omits `/` delimiter), or all object versions and delete markers (`--versions` via `ListObjectVersions`). |
-| `snowy s3 cp <src> <dst> [-r/--recursive] [--version-id <id>] [--tags k1=v1[,k2=v2]] [--checksum-algorithm CRC32\|CRC32C\|SHA1\|SHA256\|CRC64NVME] [--lock-mode GOVERNANCE\|COMPLIANCE] [--lock-retain-until <rfc3339>] [--lock-legal-hold ON\|OFF]` | Copy local ↔ S3, S3 ↔ S3, or stream stdin/stdout using `-`. `--version-id` targets a specific S3 source version; `--tags` attaches `x-amz-tagging` on upload or copy; `--checksum-algorithm` computes, verifies, and persists the requested S3 Additional Checksum on uploads (including multipart stdin); `--lock-mode`/`--lock-retain-until` (paired) and `--lock-legal-hold` attach Object Lock headers on writes. |
+| `snowy s3 cp <src> <dst> [-r/--recursive] [--version-id <id>] [--tags k1=v1[,k2=v2]] [--checksum-algorithm CRC32\|CRC32C\|SHA1\|SHA256\|CRC64NVME] [--lock-mode GOVERNANCE\|COMPLIANCE] [--lock-retain-until <rfc3339>] [--lock-legal-hold ON\|OFF] [--sse AES256] [--sse-c-key <b64> \| --sse-c-key-file <path>] [--sse-c-copy-source-key <b64> \| --sse-c-copy-source-key-file <path>]` | Copy local ↔ S3, S3 ↔ S3, or stream stdin/stdout using `-`. `--version-id` targets a specific S3 source version; `--tags` attaches `x-amz-tagging` on upload or copy; `--checksum-algorithm` computes, verifies, and persists the requested S3 Additional Checksum on uploads (including multipart stdin); `--lock-mode`/`--lock-retain-until` (paired) and `--lock-legal-hold` attach Object Lock headers on writes; `--sse AES256` enables `SSE-S3`; `--sse-c-key` (base64 32-byte key) or `--sse-c-key-file` (raw 32-byte or base64 key file) sends `SSE-C` headers (automatically computing MD5 and zeroing key slices) on uploads, multipart stdin, downloads, and copy destinations; `--sse-c-copy-source-key*` supplies the source `SSE-C` key for S3→S3 copies. Simultaneous `--sse` and `--sse-c-key*` are rejected. |
 | `snowy s3 mv <src> <dst> [-r/--recursive]` | Move objects: uses atomic `RenameObject` for same-bucket S3→S3 moves on unversioned buckets (zero payload copy), automatically falls back to `CopyObject` + `DeleteObject` across buckets or when `RenameObject` returns `400 InvalidBucketState` on versioned/suspended buckets, and streams + deletes source for local ↔ S3 moves. |
-| `snowy s3 stat s3://<bucket>/<key> [--version-id <id>]` | Display object metadata (`HeadObject` with `x-amz-checksum-mode: ENABLED`: size, ETag, Content-Type, Last-Modified, `VersionId`, `TagCount`, persisted checksum algorithm/type/value, multipart `PartsCount` / `parts_count`, Object Lock `object_lock_mode` / `object_lock_retain_until_date` / `object_lock_legal_hold_status`, and user metadata) for the latest or targeted version in `table`, `json`, or `yaml`. |
+| `snowy s3 stat s3://<bucket>/<key> [--version-id <id>] [--sse-c-key <b64> \| --sse-c-key-file <path>]` | Display object metadata (`HeadObject` with `x-amz-checksum-mode: ENABLED`: size, ETag, Content-Type, Last-Modified, `VersionId`, `TagCount`, persisted checksum algorithm/type/value, multipart `PartsCount` / `parts_count`, Object Lock `object_lock_mode` / `object_lock_retain_until_date` / `object_lock_legal_hold_status`, SSE `sse_algorithm` / `sse_customer_algorithm` / `sse_customer_key_md5`, and user metadata) for the latest or targeted version in `table`, `json`, or `yaml`. Pass `--sse-c-key` or `--sse-c-key-file` when inspecting an `SSE-C` object. |
 | `snowy s3 rm s3://<bucket>[/<key>] [-r/--recursive] [--version-id <id>] [--all-versions] [--bypass-governance] [-y/--yes]` | Delete a single object (inserts a delete marker on versioned buckets), permanently delete a specific version or delete marker (`--version-id`), or permanently delete all versions and delete markers (`--all-versions`, requires confirmation or `-y`). `--bypass-governance` passes `x-amz-bypass-governance-retention: true` (`admin`/owner only). |
 | `snowy s3 tag get s3://<bucket>/<key> [--version-id <id>]` | Display object tags (`GetObjectTagging`) in `table`, `json`, or `yaml`. |
 | `snowy s3 tag set s3://<bucket>/<key> <k1=v1> [k2=v2 ...] [--version-id <id>]` | Replace object tags (`PutObjectTagging`) on the latest or targeted version. |
@@ -149,7 +170,7 @@ All remote commands resolve settings in strict order:
 | `snowy s3 lock set-legal-hold s3://<bucket>/<key> --status ON\|OFF [--version-id <id>]` | Enable or lift an object version's legal hold (`PutObjectLegalHold`, `admin`/owner only). |
 | `snowy s3 presign s3://<bucket>/<key> [--ttl 15m] [--method GET\|PUT]` | Generate a SigV4 presigned URL (default `15m`, `GET`). |
 
-### Streaming, Checksums, Versioning, Object Lock, Tagging & Lifecycle Examples
+### Streaming, Encryption, Checksums, Versioning, Object Lock, Tagging & Lifecycle Examples
 
 `snowy s3 cp - s3://...` streams directly via multipart upload chunks without buffering the entire input into RAM:
 
@@ -200,6 +221,28 @@ snowy s3 lock set-legal-hold s3://backups/snapshot.tar.zst --status OFF
 snowy s3 lock set-retention s3://backups/snapshot.tar.zst \
   --mode GOVERNANCE --retain-until 2026-12-15T00:00:00Z --bypass-governance
 snowy s3 rm s3://backups/snapshot.tar.zst --version-id <version-id> --bypass-governance
+
+# Enable default SSE-S3 (AES256) encryption on a CAS bucket and upload/inspect objects
+snowy bucket encryption enable vault
+snowy bucket encryption get vault
+snowy s3 cp --sse AES256 ./secret.bin s3://vault/secret.bin
+snowy s3 stat s3://vault/secret.bin -o json
+
+# Upload, inspect, download, and re-key an SSE-C object using a 32-byte key file
+openssl rand 32 > ./customer.key
+snowy s3 cp --sse-c-key-file ./customer.key ./private.bin s3://vault/private.bin
+snowy s3 stat --sse-c-key-file ./customer.key s3://vault/private.bin -o json
+snowy s3 cp --sse-c-key-file ./customer.key s3://vault/private.bin ./private-out.bin
+
+# Rotate an SSE-C object onto a new customer key via S3 CopyObject
+openssl rand 32 > ./customer-new.key
+snowy s3 cp \
+  --sse-c-copy-source-key-file ./customer.key \
+  --sse-c-key-file ./customer-new.key \
+  s3://vault/private.bin s3://vault/private-rekeyed.bin
+
+# Trigger online master key rotation (admin, after booting with --previous-secret-keys)
+snowy encryption rotate -o json
 ```
 
 ---
