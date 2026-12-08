@@ -175,7 +175,7 @@ Verifies stored data in the background ordered by oldest `last_verified_at`:
 - **`cas` blobs:** Checks every blob file (including blobs referenced only by noncurrent object versions) based on its encoding; delete markers carry no blob segments and are skipped without error:
   - **Unencrypted (`encoding = 'raw'`):** Verifies plaintext `SHA-256` against `blobs.sha256` and flags `corrupted_at` if missing or mismatched.
   - **`SSE-S3` (`encoding = 'aes256gcm-v1'`, `wrapped_dek IS NOT NULL`):** Verifies ciphertext `SHA-256` against `blobs.sha256`, unwraps `blobs.wrapped_dek` via the active/previous `KeyRing`, **and** authenticates every 64 KiB `AES-256-GCM` chunk tag against its nonce and per-chunk AAD (`corrupted_at` flagged if digest, unwrap, or any chunk tag fails).
-  - **`SSE-C` (`encoding = 'aes256gcm-v1'`, `wrapped_dek IS NULL`):** Verifies ciphertext `SHA-256` against `blobs.sha256`, detecting physical disk bit-rot on customer-encrypted blobs without needing the customer key.
+  - **`SSE-C` (`encoding = 'aes256gcm-v1'`, `wrapped_dek IS NULL`, `sse_customer_key_md5 IS NOT NULL`):** Verifies ciphertext `SHA-256` against `blobs.sha256`, detecting physical disk bit-rot on customer-encrypted blobs without needing the customer key (encrypted blobs missing both or carrying conflicting key metadata are immediately flagged corrupted).
 - **`filetree` objects:** Flags `corrupted_at` if `size` and `mtime` still match SQLite while SHA-256 mismatches (indicating silent media corruption rather than an intentional out-of-band edit).
 - **Fail-Closed Reads:** Corrupted objects return `500 InternalError` instead of silently serving corrupt bytes as `200 OK`.
 - **Degraded Status Visibility:** Any detected corruption immediately surfaces on:

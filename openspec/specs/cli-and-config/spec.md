@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the Vault-style boundary between host commands (`snowy serve`, `snowy restore`) and remote client commands, YAML-free `SNOWY_SERVER_*` configuration, the complete `<noun> <verb>` and top-level S3 command surface, and deterministic table/JSON output rules.
+Defines the Vault-style boundary between host commands (`snowy serve`, `snowy restore`, `snowy rotate-key`) and remote client commands, YAML-free `SNOWY_SERVER_*` configuration, the complete `<noun> <verb>` and top-level S3 command surface, and deterministic table/JSON output rules.
 
 ## Requirements
 

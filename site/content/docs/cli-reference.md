@@ -96,7 +96,7 @@ Host commands operate directly on local server directories (`--data-dir` / split
 | `snowy bucket lock set-default <bucket> --mode GOVERNANCE\|COMPLIANCE (--days N \| --years N)` | Configure or update the bucket's `<DefaultRetention>` rule (`Days` and `Years` are mutually exclusive positive integers). |
 | `snowy bucket encryption get <bucket>` | Show the bucket's default S3 server-side encryption configuration (`AES256` or clear unset status; `table`, `json`, or `yaml`). |
 | `snowy bucket encryption enable <bucket>` | Enable default `SSE-S3` (`AES256`) encryption on a `cas` or `memory` bucket (`PutBucketEncryption`; rejected with `400 InvalidBucketState` on `filetree`). |
-| `snowy bucket encryption delete <bucket>` | Remove default server-side encryption from a bucket (`DeleteBucketEncryption`). |
+| `snowy bucket encryption delete <bucket> [-y]` | Remove default server-side encryption from a bucket (`DeleteBucketEncryption`). |
 | `snowy bucket lifecycle get <bucket>` | Display the bucket's current S3 Lifecycle configuration (`table`, `json`, `yaml`, or `xml`). |
 | `snowy bucket lifecycle set <bucket> -f/--file <path\|->` | Upload an S3 Lifecycle XML configuration from a local file or `stdin` (`-`). |
 | `snowy bucket lifecycle delete <bucket> [-y]` | Remove the bucket's S3 Lifecycle configuration. |
