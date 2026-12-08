@@ -341,6 +341,7 @@ func (rc *requestContext) handlePutObject() error {
 	setWriteVersionHeader(rc.w, bkt, obj.VersionID)
 	emitComputedChecksumHeader(rc.w, obj.Checksum)
 	writeObjectSSEResponseHeaders(rc.w.Header(), obj)
+	rc.setExpirationHeader(bkt, obj, tags, true)
 	rc.w.WriteHeader(http.StatusOK)
 	return nil
 }
@@ -419,6 +420,7 @@ func (rc *requestContext) handleGetObject() error {
 	rc.recordAuditObject(out.Object)
 	status := writeObjectHeaders(rc.w, out.Object, out.ContentRange, ov, partNumber, rc.verified != nil, includeChecksum)
 	setReadVersionHeader(rc.w, bkt, out.Object.VersionID)
+	rc.setExpirationHeader(bkt, out.Object, nil, false)
 	rc.w.WriteHeader(status)
 
 	var remBody io.Reader
@@ -507,6 +509,7 @@ func (rc *requestContext) handleHeadObject() error {
 	rc.recordAuditObject(obj)
 	status := writeObjectHeaders(rc.w, obj, resolvedRange, ov, partNumber, rc.verified != nil, includeChecksum)
 	setReadVersionHeader(rc.w, bkt, obj.VersionID)
+	rc.setExpirationHeader(bkt, obj, nil, false)
 	rc.w.WriteHeader(status)
 	return nil
 }
@@ -782,6 +785,7 @@ func (rc *requestContext) handleCopyObject() error {
 	}
 	setWriteVersionHeader(rc.w, dstBkt, obj.VersionID)
 	writeObjectSSEResponseHeaders(rc.w.Header(), obj)
+	rc.setExpirationHeader(dstBkt, obj, tags, replaceTags)
 	return rc.writeXML(http.StatusOK, BuildCopyObjectResult(obj))
 }
 
