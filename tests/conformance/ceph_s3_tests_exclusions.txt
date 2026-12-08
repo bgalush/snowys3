@@ -1,4 +1,4 @@
-# SnowyS3 v0.5.0 Ceph s3-tests exclusion manifest.
+# SnowyS3 v0.7.0 Ceph s3-tests exclusion manifest.
 #
 # Upstream suite: https://github.com/ceph/s3-tests (s3tests/functional)
 # Pinned commit:  5b3987116eca0b4b8fa57d6b10f3db57bab196b6
@@ -27,7 +27,8 @@
 #   persisted Cache-Control/Expires HTTP headers, flexible S3 checksums
 #   (CRC32/CRC32C/SHA1/SHA256/CRC64NVME COMPOSITE & FULL_OBJECT),
 #   completed-object GET/HEAD ?partNumber=N, GetObjectAttributes (?attributes),
-#   and ListBuckets pagination).
+#   ListBuckets pagination, Bucket Public Access Block (?publicAccessBlock),
+#   and Static Website Hosting (?website & x-amz-website-redirect-location)).
 # - Remove exclusion patterns as SnowyS3 implements additional S3 subresources
 #   in future releases.
 
@@ -156,10 +157,14 @@ sse_kms
 kms
 
 # -----------------------------------------------------------------------------
-# 7. Static Website Hosting (?website)
-# Not in the closed subresource allowlist (returns 501 NotImplemented).
+# 7. Static Website Hosting (?website & x-amz-website-redirect-location)
+# Static Website Hosting (?website CRUD, x-amz-website-redirect-location across
+# Put/Multipart/Copy/POST/Get/Head, and live single-port HTTP static-site
+# serving) is SUPPORTED across cas, filetree, and memory and is no longer
+# excluded. (Pinned upstream ceph/s3-tests @ 5b3987116e does not ship boto3
+# website tests, so website serving and CRUD are verified by SnowyS3's own
+# integration suite and Tigris S3 API compatibility ratchet.)
 # -----------------------------------------------------------------------------
-website
 
 # -----------------------------------------------------------------------------
 # 8. Logging (?logging), Notifications (?notification) & Replication (?replication)
