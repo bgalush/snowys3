@@ -146,7 +146,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err := ValidatePublicURLAndS3Domain(cfg.PublicURL, s3Domain); err != nil {
 		return nil, err
 	}
-	websiteDomain, websiteCustomList, err := ValidateWebsiteRoutingConfig(s3Domain, cfg.WebsiteDomain, cfg.WebsiteCustomDomains)
+	websiteDomain, websiteCustomList, err := ValidateWebsiteRoutingConfig(cfg.PublicURL, s3Domain, cfg.WebsiteDomain, cfg.WebsiteCustomDomains)
 	if err != nil {
 		return nil, err
 	}
@@ -340,8 +340,8 @@ func ValidatePublicURLAndS3Domain(publicURL, s3Domain string) error {
 }
 
 // ValidateWebsiteRoutingConfig normalizes and validates --website-domain and --website-custom-domains
-// against --s3-domain so website host routing stays unambiguous and safe.
-func ValidateWebsiteRoutingConfig(s3Domain, websiteDomain string, customDomains []string) (string, []string, error) {
+// against --public-url and --s3-domain so website host routing stays unambiguous and safe.
+func ValidateWebsiteRoutingConfig(publicURL, s3Domain, websiteDomain string, customDomains []string) (string, []string, error) {
 	s3Domain = strings.ToLower(strings.Trim(strings.TrimSpace(s3Domain), "."))
 	normWeb := strings.ToLower(strings.Trim(strings.TrimSpace(websiteDomain), "."))
 	if normWeb != "" {
@@ -350,6 +350,14 @@ func ValidateWebsiteRoutingConfig(s3Domain, websiteDomain string, customDomains 
 		}
 		if s3Domain != "" && (normWeb == s3Domain || strings.HasSuffix(normWeb, "."+s3Domain)) {
 			return "", nil, fmt.Errorf("website-domain %q conflicts with s3-domain %q (virtual-hosted S3 routing takes precedence)", normWeb, s3Domain)
+		}
+		if rawPub := strings.TrimSpace(publicURL); rawPub != "" {
+			if parsed, err := url.Parse(rawPub); err == nil {
+				pubHost := strings.ToLower(strings.TrimRight(strings.TrimSpace(parsed.Hostname()), "."))
+				if pubHost != "" && (pubHost == normWeb || strings.HasSuffix(pubHost, "."+normWeb)) {
+					return "", nil, fmt.Errorf("website-domain %q conflicts with public-url host %q (primary control-plane routing takes precedence)", normWeb, pubHost)
+				}
+			}
 		}
 	}
 
@@ -500,9 +508,13 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 
 	// 2. Primary Control Plane / bare s3-domain / loopback hosts never route to Website.
 	if !s.isPrimaryControlHost(reqHost) {
-		// 3. <bucket>.<website-domain> -> Website Handler (never exposes /snowy*).
+		// 3. <bucket>.<website-domain> and bare <website-domain> -> Website Handler (never exposes /snowy*).
 		if webBucket, isWebsiteVH := extractVirtualHostedBucket(r.Host, s.websiteDomain); isWebsiteVH {
 			s.serveWebsite(w, r, webBucket, nil)
+			return
+		}
+		if s.websiteDomain != "" && reqHost == s.websiteDomain {
+			s.serveWebsite(w, r, "", nil)
 			return
 		}
 
@@ -763,6 +775,7 @@ func extractVirtualHostedBucket(host, s3Domain string) (string, bool) {
 		hostname = h
 	}
 	hostname = strings.ToLower(strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(hostname), "]"), "["))
+	hostname = strings.TrimRight(hostname, ".")
 
 	bucket, ok := strings.CutSuffix(hostname, "."+s3Domain)
 	if !ok || bucket == "" {

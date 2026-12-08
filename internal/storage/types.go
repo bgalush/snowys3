@@ -693,8 +693,6 @@ type UploadPartCopyInput struct {
 	CopySourceSSECustomerAlgorithm string
 	CopySourceSSECustomerKey       []byte // ephemeral; caller MUST clear via defer clear(...)
 	CopySourceSSECustomerKeyMD5    string
-	WebsiteRedirectLocation        string
-	HasWebsiteRedirectLocation     bool
 }
 
 type MultipartPart struct {

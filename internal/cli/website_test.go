@@ -104,6 +104,23 @@ func TestResolveServeConfigWebsiteFlags(t *testing.T) {
 			t.Fatal("expected error when website-domain collides with s3-domain")
 		}
 	})
+
+	t.Run("collision with public-url host is rejected", func(t *testing.T) {
+		for _, pubURL := range []string{"https://sites.example.test", "https://control.sites.example.test:8443"} {
+			fs := pflag.NewFlagSet("serve", pflag.ContinueOnError)
+			var f serveFlagValues
+			f.bind(fs)
+			if err := fs.Parse([]string{
+				"--public-url=" + pubURL,
+				"--website-domain=sites.example.test",
+			}); err != nil {
+				t.Fatalf("parse flags (%s): %v", pubURL, err)
+			}
+			if _, err := ResolveServeConfig(fs, &f, func(string) (string, bool) { return "", false }); err == nil {
+				t.Fatalf("expected error when website-domain conflicts with public-url %q", pubURL)
+			}
+		}
+	})
 }
 
 func TestBucketWebsiteCLICommands(t *testing.T) {

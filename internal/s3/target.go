@@ -89,6 +89,7 @@ func extractVirtualHostedBucket(host, s3Domain string) (string, bool) {
 		hostname = h
 	}
 	hostname = strings.ToLower(strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(hostname), "]"), "["))
+	hostname = strings.TrimRight(hostname, ".")
 
 	bucket, ok := strings.CutSuffix(hostname, "."+s3Domain)
 	if !ok || bucket == "" {

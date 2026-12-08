@@ -576,7 +576,7 @@ func (r *serveFlagResolver) resolveNetworkAndTLSFlags(flags *serveFlagValues) {
 	if rawWebCustom != "" {
 		customDomains = parseCSV(rawWebCustom)
 	}
-	normWebDomain, normCustomDomains, err := server.ValidateWebsiteRoutingConfig(cfg.S3Domain, cfg.WebsiteDomain, customDomains)
+	normWebDomain, normCustomDomains, err := server.ValidateWebsiteRoutingConfig(cfg.PublicURL, cfg.S3Domain, cfg.WebsiteDomain, customDomains)
 	if err != nil {
 		r.err = err
 		return

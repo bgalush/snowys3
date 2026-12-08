@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -16,7 +17,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/storage"
@@ -636,26 +636,54 @@ func TestLiveWebsiteServingPrecedenceSecurityAndSemantics(t *testing.T) {
 
 	// Host-routing precedence & /snowy* isolation.
 	t.Run("host-precedence-and-snowy-isolation", func(t *testing.T) {
-		// Tier 1: <bucket>.s3.example.test -> S3 REST virtual-hosted API (NOT website rewrite).
-		resp, body := doHost(http.MethodGet, "site-cas.s3.example.test", "/", nil)
-		if strings.Contains(body, "<h1>Home cas</h1>") {
-			t.Fatalf("Tier 1 S3 virtual host served website index.html! status=%d body=%q", resp.StatusCode, body)
+		// Tier 1: <bucket>.s3.example.test (including trailing-dot FQDN) -> S3 REST virtual-hosted API (NOT website rewrite).
+		for _, s3Host := range []string{"site-cas.s3.example.test", "site-cas.s3.example.test."} {
+			resp, body := doHost(http.MethodGet, s3Host, "/", nil)
+			if strings.Contains(body, "<h1>Home cas</h1>") {
+				t.Fatalf("Tier 1 S3 virtual host %s served website index.html! status=%d body=%q", s3Host, resp.StatusCode, body)
+			}
 		}
 
 		// Tier 2: primary --public-url host, bare --s3-domain, and loopback serve Control Plane /snowy/healthz.
 		for _, cpHost := range []string{"control.example.test", "s3.example.test", "127.0.0.1:" + env.port} {
-			resp, _ = doHost(http.MethodGet, cpHost, "/snowy/healthz", nil)
+			resp, _ := doHost(http.MethodGet, cpHost, "/snowy/healthz", nil)
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("Tier 2 host %s /snowy/healthz = %d, want 200", cpHost, resp.StatusCode)
 			}
 		}
 
-		// Tier 3: <bucket>.sites.example.test NEVER serves /snowy* Control Plane endpoints!
-		for _, cpPath := range []string{"/snowy", "/snowy/healthz", "/snowy/readyz", "/snowy/metrics", "/snowy/api/v1/status"} {
-			resp, body := doHost(http.MethodGet, "site-cas.sites.example.test", cpPath, nil)
-			if resp.StatusCode != http.StatusNotFound {
-				t.Fatalf("website host served %s with status %d (body=%q), want 404", cpPath, resp.StatusCode, body)
+		// Tier 3: <bucket>.sites.example.test, trailing-dot FQDN, and bare sites.example.test NEVER serve /snowy* Control Plane endpoints!
+		resp, body := doHost(http.MethodGet, "site-cas.sites.example.test.", "/", nil)
+		if resp.StatusCode != http.StatusOK || body != "<h1>Home cas</h1>" {
+			t.Fatalf("trailing-dot website host GET / = %d %q", resp.StatusCode, body)
+		}
+		for _, webHost := range []string{
+			"site-cas.sites.example.test",
+			"site-cas.sites.example.test.",
+			"sites.example.test",
+			"sites.example.test.",
+		} {
+			for _, cpPath := range []string{"/snowy", "/snowy/healthz", "/snowy/readyz", "/snowy/metrics", "/snowy/api/v1/status"} {
+				resp, body := doHost(http.MethodGet, webHost, cpPath, nil)
+				if resp.StatusCode != http.StatusNotFound {
+					t.Fatalf("website host %s served %s with status %d (body=%q), want 404", webHost, cpPath, resp.StatusCode, body)
+				}
 			}
+		}
+
+		// Unauthorized exact-FQDN bucket (NOT in --website-custom-domains or --allowed-hosts) cannot hijack exact-FQDN website serving.
+		env.createBucketCP(env.adminToken, "rogue.acme.test", storage.StorageCAS)
+		env.doControlJSON(http.MethodPatch, "/snowy/api/v1/buckets/rogue.acme.test", env.adminToken, map[string]any{"anonymous_access": "download"}, http.StatusOK, nil)
+		_, _ = adminS3.PutBucketWebsite(ctx, &s3.PutBucketWebsiteInput{
+			Bucket:               aws.String("rogue.acme.test"),
+			WebsiteConfiguration: &types.WebsiteConfiguration{IndexDocument: &types.IndexDocument{Suffix: aws.String("index.html")}},
+		})
+		_, _ = adminS3.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String("rogue.acme.test"), Key: aws.String("index.html"), Body: strings.NewReader("<h1>ROGUE</h1>"), ContentType: aws.String("text/html"),
+		})
+		resp, body = doHost(http.MethodGet, "rogue.acme.test", "/", nil)
+		if strings.Contains(body, "<h1>ROGUE</h1>") {
+			t.Fatalf("unauthorized exact-FQDN host rogue.acme.test hijacked website serving! status=%d body=%q", resp.StatusCode, body)
 		}
 
 		// Tier 4a: --website-custom-domains (www.acme.test) serves bucket named www.acme.test and isolates /snowy*.
@@ -826,11 +854,17 @@ func TestLiveWebsiteServingPrecedenceSecurityAndSemantics(t *testing.T) {
 		}
 	})
 
-	// Zero SQLite writes on website GET/HEAD reads.
+	// Zero SQLite writes on website GET/HEAD reads, verified via an independent read-only SQLite connection.
 	t.Run("zero-sqlite-writes-on-website-reads", func(t *testing.T) {
-		appCtx := env.srv.App.Context(ctx)
-		beforeVer, err := db.SelectOne[int64](appCtx, "PRAGMA data_version")
+		roDB, err := sql.Open("sqlite", "file:"+env.srv.Dirs.DBPath()+"?mode=ro")
 		if err != nil {
+			t.Fatalf("sql.Open(ro): %v", err)
+		}
+		defer func() { _ = roDB.Close() }()
+		roDB.SetMaxOpenConns(1)
+
+		var beforeVer int64
+		if err := roDB.QueryRowContext(ctx, "PRAGMA data_version").Scan(&beforeVer); err != nil {
 			t.Fatalf("PRAGMA data_version before: %v", err)
 		}
 		for range 5 {
@@ -843,8 +877,8 @@ func TestLiveWebsiteServingPrecedenceSecurityAndSemantics(t *testing.T) {
 				t.Fatalf("HEAD /hello.txt status = %d", resp.StatusCode)
 			}
 		}
-		afterVer, err := db.SelectOne[int64](appCtx, "PRAGMA data_version")
-		if err != nil {
+		var afterVer int64
+		if err := roDB.QueryRowContext(ctx, "PRAGMA data_version").Scan(&afterVer); err != nil {
 			t.Fatalf("PRAGMA data_version after: %v", err)
 		}
 		if beforeVer != afterVer {
