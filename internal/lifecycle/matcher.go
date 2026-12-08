@@ -23,6 +23,13 @@ type VersionRef struct {
 //
 // All configured predicates are combined with logical AND. An empty filter matches all objects.
 func (f Filter) MatchesObject(key string, size int64, tags map[string]string) bool {
+	if !f.matchesKeyAndSize(key, size) {
+		return false
+	}
+	return f.matchesTags(tags)
+}
+
+func (f Filter) matchesKeyAndSize(key string, size int64) bool {
 	if f.Prefix != "" && !strings.HasPrefix(key, f.Prefix) {
 		return false
 	}
@@ -32,6 +39,10 @@ func (f Filter) MatchesObject(key string, size int64, tags map[string]string) bo
 	if f.ObjectSizeLessThan != nil && size >= *f.ObjectSizeLessThan {
 		return false
 	}
+	return true
+}
+
+func (f Filter) matchesTags(tags map[string]string) bool {
 	for _, want := range f.Tags {
 		got, ok := tags[want.Key]
 		if !ok || got != want.Value {

@@ -354,6 +354,7 @@ func (rc *requestContext) handleCompleteMultipartUpload() error {
 	} else {
 		writeObjectSSEResponseHeaders(rc.w.Header(), obj)
 	}
+	rc.setExpirationHeader(bkt, obj, nil, false)
 	location := rc.objectLocationForKey(rc.target.Key)
 	return rc.writeXML(http.StatusOK, BuildCompleteMultipartUploadResult(location, bkt.Name, obj))
 }

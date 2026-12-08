@@ -76,6 +76,10 @@ base_sentinels = (
     "s3tests/functional/test_s3.py::test_lifecycle_delete",
     "s3tests/functional/test_s3.py::test_lifecycle_set_filter",
     "s3tests/functional/test_s3.py::test_lifecycle_set_multipart",
+    "s3tests/functional/test_s3.py::test_lifecycle_expiration_header_put",
+    "s3tests/functional/test_s3.py::test_lifecycle_expiration_header_head",
+    "s3tests/functional/test_s3.py::test_lifecycle_expiration_header_tags_head",
+    "s3tests/functional/test_s3.py::test_lifecycle_expiration_header_and_tags_head",
     "s3tests/functional/test_s3.py::test_multipart_use_cksum_helper_crc32",
     "s3tests/functional/test_s3.py::test_multipart_use_cksum_helper_crc32c",
     "s3tests/functional/test_s3.py::test_multipart_use_cksum_helper_sha1",
@@ -248,8 +252,8 @@ verify_junit_xml() {
 	local backend="$2"
 	local min_executed
 	case "$backend" in
-	cas) min_executed=349 ;;
-	filetree) min_executed=227 ;;
+	cas) min_executed=353 ;;
+	filetree) min_executed=231 ;;
 	*) min_executed=1 ;;
 	esac
 

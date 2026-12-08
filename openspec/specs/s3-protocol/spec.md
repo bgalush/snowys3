@@ -206,6 +206,13 @@ The S3 data plane SHALL implement `Get/Put/DeleteBucketLifecycleConfiguration` (
 - **WHEN** a `NoncurrentVersionExpiration` rule evaluates an Object Lock-enabled bucket containing both expired unlocked noncurrent versions and noncurrent versions protected by active `GOVERNANCE`, active `COMPLIANCE`, or `LegalHold: ON`
 - **THEN** the lifecycle evaluator deletes the expired unlocked noncurrent versions, skips every actively locked noncurrent version without aborting the sweep, and counts the skipped versions in `SkippedLockedVersions`
 
+### Requirement: Dynamic Lifecycle Expiration Response Header
+Across `cas`, `filetree`, and `memory`, `PutObject`, `HeadObject`, `GetObject`, `CopyObject`, `CompleteMultipartUpload`, and browser `POST` responses MUST dynamically emit `x-amz-expiration` (`expiry-date="<RFC1123 UTC midnight>", rule-id="<url-encoded-id>"`) for current non-delete-marker objects matching an `Enabled` `<Expiration>` rule (`Days` rounded to next-day UTC midnight or `Date`; earliest match wins), while keeping `GET`/`HEAD` write-free on SQLite.
+
+#### Scenario: Matching current objects emit dynamic x-amz-expiration across write and read operations
+- **WHEN** a bucket has an `Enabled` current-object `<Expiration>` rule (`Days` or `Date`, optionally filtered by prefix, size bounds, or tags) and a client executes `PutObject`, `HeadObject`, `GetObject`, `CopyObject`, `CompleteMultipartUpload`, or browser `POST` on a matching current object
+- **THEN** the response includes `x-amz-expiration` formatted with the earliest matching UTC-midnight `expiry-date` and URL-encoded `rule-id`, `GET` and `HEAD` perform zero SQLite writes (skipping parsing when unconfigured and using lazy read-only tag lookup only when required), and disabled, noncurrent-only, delete-marker-only rules or noncurrent versions queried via `?versionId=` omit `x-amz-expiration`
+
 ### Requirement: Persisted Flexible S3 Additional Checksums
 The S3 data plane SHALL persist `CRC32`, `CRC32C`, `SHA1`, `SHA256`, and `CRC64NVME` checksums (`FULL_OBJECT` and `COMPOSITE`) across `PutObject`, `CopyObject`, and multipart uploads (`CreateMultipartUpload`, `UploadPart`, `UploadPartCopy`, `ListParts`, `CompleteMultipartUpload`) on `cas`, `filetree`, and `memory`. `GetObject` and `HeadObject` MUST emit `x-amz-checksum-<alg>` and `x-amz-checksum-type` strictly when `x-amz-checksum-mode: ENABLED` is supplied.
 

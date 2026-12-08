@@ -63,7 +63,7 @@ Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), w
 - **THEN** `table`, `json`, and `yaml` outputs display the server's audit level, mode, PII redaction setting, active sink names, health boolean, and drop/error counters
 
 ### Requirement: Dedicated snowy s3 Data-Plane Command Group and Tab Completion
-The `snowy` CLI SHALL group S3 commands under `snowy s3`—`ls` (`--versions`), `cp` (local↔S3, `-`, S3→S3, `--recursive`, `--version-id`, `--tags`, `--checksum-algorithm`, `--lock-*`, `--sse`, `--sse-c-key*`), `mv` (`RenameObject` + fallback), `stat` (`--version-id`, `--sse-c-key*`, checksums, `parts_count`, lock/SSE fields), `rm` (`--recursive`, `--version-id`, `--all-versions`, `--bypass-governance`), `tag`, `lock`, and `presign`—with `s3://` URIs and completion.
+The `snowy` CLI SHALL group S3 commands under `snowy s3`—`ls` (`--versions`), `cp` (local↔S3, `-`, S3→S3, `--recursive`, `--version-id`, `--tags`, `--checksum-algorithm`, `--lock-*`, `--sse`, `--sse-c-key*`), `mv` (`RenameObject` + fallback), `stat` (`--version-id`, `--sse-c-key*`, `expiration`, checksums, `parts_count`, lock/SSE), `rm` (`--recursive`, `--version-id`, `--all-versions`, `--bypass-governance`), `tag`, `lock`, and `presign`—with `s3://` URIs and completion.
 
 #### Scenario: Uploading and presigning an object via snowy s3
 - **WHEN** an operator runs `snowy s3 cp ./guide.pdf s3://docs/guide.pdf` followed by `snowy s3 presign s3://docs/guide.pdf --ttl 15m`
@@ -72,6 +72,10 @@ The `snowy` CLI SHALL group S3 commands under `snowy s3`—`ls` (`--versions`), 
 #### Scenario: snowy s3 cp with checksum-algorithm and snowy s3 stat output
 - **WHEN** an operator runs `snowy s3 cp --checksum-algorithm CRC32C ./guide.pdf s3://docs/guide.pdf` and then `snowy s3 stat s3://docs/guide.pdf -o json`
 - **THEN** `cp` uploads with `CRC32C` checksum verification and persistence, and `stat` sends `x-amz-checksum-mode: ENABLED` and prints checksum algorithm, checksum type, checksum value, and (when multipart) `parts_count` in deterministic `snake_case` JSON (and aligned `table`/`yaml`)
+
+#### Scenario: snowy s3 stat displays dynamic lifecycle expiration when present
+- **WHEN** an operator runs `snowy s3 stat` in `table`, `json`, or `yaml` output against an object matched by an enabled bucket lifecycle `<Expiration>` rule versus an unmatched object
+- **THEN** `stat` displays `Expiration` in table output and `expiration` in `json`/`yaml` for the matched object and omits the field when no lifecycle expiration header is returned
 
 #### Scenario: snowy s3 mv falls back cleanly on versioned buckets
 - **WHEN** an operator runs `snowy s3 mv s3://versioned/a.txt s3://versioned/b.txt` and the server rejects `RenameObject` with `400 InvalidBucketState`

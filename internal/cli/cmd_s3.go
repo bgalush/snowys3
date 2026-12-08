@@ -152,6 +152,7 @@ type s3StatResult struct {
 	ETag                      string            `json:"etag" yaml:"etag"`
 	ContentType               string            `json:"content_type" yaml:"content_type"`
 	LastModified              string            `json:"last_modified" yaml:"last_modified"`
+	Expiration                string            `json:"expiration,omitempty" yaml:"expiration,omitempty"`
 	ChecksumAlgorithm         string            `json:"checksum_algorithm,omitempty" yaml:"checksum_algorithm,omitempty"`
 	ChecksumType              string            `json:"checksum_type,omitempty" yaml:"checksum_type,omitempty"`
 	ChecksumValue             string            `json:"checksum_value,omitempty" yaml:"checksum_value,omitempty"`
@@ -479,6 +480,7 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 				ETag:                      etag,
 				ContentType:               aws.ToString(resp.ContentType),
 				LastModified:              lastMod,
+				Expiration:                aws.ToString(resp.Expiration),
 				ChecksumAlgorithm:         csAlg,
 				ChecksumType:              csType,
 				ChecksumValue:             csVal,
@@ -584,6 +586,9 @@ func writeS3StatTable(out io.Writer, res s3StatResult) error {
 	_, _ = fmt.Fprintf(tw, "ETag:\t%s\n", sanitizeDisplayText(res.ETag))
 	_, _ = fmt.Fprintf(tw, "Content-Type:\t%s\n", sanitizeDisplayText(res.ContentType))
 	_, _ = fmt.Fprintf(tw, "Last-Modified:\t%s\n", sanitizeDisplayText(res.LastModified))
+	if res.Expiration != "" {
+		_, _ = fmt.Fprintf(tw, "Expiration:\t%s\n", sanitizeDisplayText(res.Expiration))
+	}
 	if res.ChecksumAlgorithm != "" {
 		_, _ = fmt.Fprintf(tw, "ChecksumAlgorithm:\t%s\n", sanitizeDisplayText(res.ChecksumAlgorithm))
 	}
