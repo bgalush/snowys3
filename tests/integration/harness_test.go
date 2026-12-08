@@ -65,33 +65,34 @@ type s3Cred struct {
 }
 
 type serverOptions struct {
-	s3Domain                string
-	useTLS                  bool
-	devMode                 bool
-	defaultBucketType       storage.StorageType
-	allowMemberBucketCreate bool
-	persistentSecretKey     bool
-	secretKey               string
-	previousSecretKeys      []string
-	dataDir                 string
-	trustedProxies          []string
-	publicURL               string
-	skipBootstrap           bool
-	logLevel                string
-	logFormat               string
-	logWriter               io.Writer
-	useDefaultLogger        bool
-	auditLevel              string
-	auditMode               string
-	auditLogPath            string
-	auditStdout             bool
-	auditLogMaxSize         *int64
-	auditLogMaxBackups      *int
-	auditLogMaxAge          *time.Duration
-	auditLogCompress        *bool
-	auditRedactPII          string
-	auditStdoutWriter       io.Writer
-	auditSinks              []audit.Sink
+	s3Domain                 string
+	useTLS                   bool
+	devMode                  bool
+	defaultBucketType        storage.StorageType
+	allowMemberBucketCreate  bool
+	defaultBlockPublicAccess bool
+	persistentSecretKey      bool
+	secretKey                string
+	previousSecretKeys       []string
+	dataDir                  string
+	trustedProxies           []string
+	publicURL                string
+	skipBootstrap            bool
+	logLevel                 string
+	logFormat                string
+	logWriter                io.Writer
+	useDefaultLogger         bool
+	auditLevel               string
+	auditMode                string
+	auditLogPath             string
+	auditStdout              bool
+	auditLogMaxSize          *int64
+	auditLogMaxBackups       *int
+	auditLogMaxAge           *time.Duration
+	auditLogCompress         *bool
+	auditRedactPII           string
+	auditStdoutWriter        io.Writer
+	auditSinks               []audit.Sink
 }
 
 type serverOpt func(*serverOptions)
@@ -114,6 +115,10 @@ func withDefaultBucketType(st storage.StorageType) serverOpt {
 
 func withAllowMemberBucketCreate(allow bool) serverOpt {
 	return func(o *serverOptions) { o.allowMemberBucketCreate = allow }
+}
+
+func withDefaultBlockPublicAccess(enabled bool) serverOpt {
+	return func(o *serverOptions) { o.defaultBlockPublicAccess = enabled }
 }
 
 func withPersistentSecretKey() serverOpt {
@@ -244,36 +249,37 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 	}
 
 	srv, err := server.New(srvCtx, server.Config{
-		DataDir:                 dataDir,
-		ListenAddr:              addr,
-		PublicURL:               cfgOpts.publicURL,
-		S3Domain:                cfgOpts.s3Domain,
-		SecretKey:               secretKey,
-		PreviousSecretKeys:      cfgOpts.previousSecretKeys,
-		TrustedProxies:          cfgOpts.trustedProxies,
-		BootstrapStderr:         &bootstrapBuf,
-		TLSCert:                 certPath,
-		TLSKey:                  keyPath,
-		Dev:                     cfgOpts.devMode,
-		WorkerConcurrency:       2,
-		DefaultBucketType:       cfgOpts.defaultBucketType,
-		AllowMemberBucketCreate: cfgOpts.allowMemberBucketCreate,
-		ShutdownTimeout:         5 * time.Second,
-		LogLevel:                cfgOpts.logLevel,
-		LogFormat:               cfgOpts.logFormat,
-		LogWriter:               cfgOpts.logWriter,
-		Logger:                  logger,
-		AuditLevel:              cfgOpts.auditLevel,
-		AuditMode:               cfgOpts.auditMode,
-		AuditLogPath:            cfgOpts.auditLogPath,
-		AuditStdout:             cfgOpts.auditStdout,
-		AuditLogMaxSize:         cfgOpts.auditLogMaxSize,
-		AuditLogMaxBackups:      cfgOpts.auditLogMaxBackups,
-		AuditLogMaxAge:          cfgOpts.auditLogMaxAge,
-		AuditLogCompress:        cfgOpts.auditLogCompress,
-		AuditRedactPII:          cfgOpts.auditRedactPII,
-		AuditStdoutWriter:       auditStdoutWriter,
-		AuditSinks:              cfgOpts.auditSinks,
+		DataDir:                  dataDir,
+		ListenAddr:               addr,
+		PublicURL:                cfgOpts.publicURL,
+		S3Domain:                 cfgOpts.s3Domain,
+		SecretKey:                secretKey,
+		PreviousSecretKeys:       cfgOpts.previousSecretKeys,
+		TrustedProxies:           cfgOpts.trustedProxies,
+		BootstrapStderr:          &bootstrapBuf,
+		TLSCert:                  certPath,
+		TLSKey:                   keyPath,
+		Dev:                      cfgOpts.devMode,
+		WorkerConcurrency:        2,
+		DefaultBucketType:        cfgOpts.defaultBucketType,
+		AllowMemberBucketCreate:  cfgOpts.allowMemberBucketCreate,
+		DefaultBlockPublicAccess: cfgOpts.defaultBlockPublicAccess,
+		ShutdownTimeout:          5 * time.Second,
+		LogLevel:                 cfgOpts.logLevel,
+		LogFormat:                cfgOpts.logFormat,
+		LogWriter:                cfgOpts.logWriter,
+		Logger:                   logger,
+		AuditLevel:               cfgOpts.auditLevel,
+		AuditMode:                cfgOpts.auditMode,
+		AuditLogPath:             cfgOpts.auditLogPath,
+		AuditStdout:              cfgOpts.auditStdout,
+		AuditLogMaxSize:          cfgOpts.auditLogMaxSize,
+		AuditLogMaxBackups:       cfgOpts.auditLogMaxBackups,
+		AuditLogMaxAge:           cfgOpts.auditLogMaxAge,
+		AuditLogCompress:         cfgOpts.auditLogCompress,
+		AuditRedactPII:           cfgOpts.auditRedactPII,
+		AuditStdoutWriter:        auditStdoutWriter,
+		AuditSinks:               cfgOpts.auditSinks,
 	})
 	if err != nil {
 		cancel()

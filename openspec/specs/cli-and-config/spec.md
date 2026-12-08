@@ -36,7 +36,7 @@ Remote client commands SHALL resolve target server and credentials in order: (1)
 - **THEN** `snowy serve` reads only `SNOWY_SERVER_*` and `snowy status` reads only `SNOWY_ADDR` / `SNOWY_TOKEN` / `SNOWY_PROFILE`
 
 ### Requirement: Positional Target Grammar and Resource CRUD Surface
-Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), while flags supply attributes. Commands SHALL be: `serve`, `restore <snapshot>`, `rotate-key`, `audit` (`hash`), `init`, `login`, `logout`, `whoami`, `status` (with audit summary), `version` (`--version`/`-v`), `completion`, `encryption` (`rotate`), `user`, `bucket` (`create`, `delete`, `scan`, `grant*`, `versioning`, `lifecycle`, `lock`, `encryption`), `key`, `token`, `backup`, and `profile`.
+Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), while flags supply attributes. Commands SHALL be: `serve`, `restore <snapshot>`, `rotate-key`, `audit` (`hash`), `init`, `login`, `logout`, `whoami`, `status` (with audit summary), `version` (`--version`/`-v`), `completion`, `encryption` (`rotate`), `user`, `bucket` (`create`, `delete`, `scan`, `grant*`, `versioning`, `lifecycle`, `lock`, `encryption`, `public-access-block`), `key`, `token`, `backup`, and `profile`.
 
 #### Scenario: Resource updates use uniform positional subject and attribute flags
 - **WHEN** an admin changes user `alice`'s role and deletes S3 key `SNOWYABC123`
@@ -61,6 +61,10 @@ Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), w
 #### Scenario: snowy status renders audit configuration and health across table, json, and yaml
 - **WHEN** an operator runs `snowy status` and `snowy status -o json` against a running server
 - **THEN** `table`, `json`, and `yaml` outputs display the server's audit level, mode, PII redaction setting, active sink names, health boolean, and drop/error counters
+
+#### Scenario: Bucket public-access-block CLI subcommands manage PAB flags via Control Plane
+- **WHEN** an operator runs `snowy bucket public-access-block set <bucket> --all`, `snowy bucket public-access-block set <bucket> --block-public-policy=false --restrict-public-buckets=true`, `snowy bucket public-access-block get <bucket> -o json`, and `snowy bucket public-access-block delete <bucket> -y`
+- **THEN** `set` and `get` manage the four flags across `table`/`json`/`yaml` via `/snowy/api/v1/buckets/{bucket}/public-access-block`, and `delete` requires confirmation or `-y` before removing the configuration
 
 ### Requirement: Dedicated snowy s3 Data-Plane Command Group and Tab Completion
 The `snowy` CLI SHALL group S3 commands under `snowy s3`—`ls` (`--versions`), `cp` (local↔S3, `-`, S3→S3, `--recursive`, `--version-id`, `--tags`, `--checksum-algorithm`, `--lock-*`, `--sse`, `--sse-c-key*`), `mv` (`RenameObject` + fallback), `stat` (`--version-id`, `--sse-c-key*`, `expiration`, checksums, `parts_count`, lock/SSE), `rm` (`--recursive`, `--version-id`, `--all-versions`, `--bypass-governance`), `tag`, `lock`, and `presign`—with `s3://` URIs and completion.
@@ -119,7 +123,7 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** `snowy serve` starts in dev mode while placing SQLite inside `/nvme/db`
 
 ### Requirement: Auth Bootstrap and Secret Configuration Flags
-`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--secret-key` (`*_FILE`), `--previous-secret-keys` (`*_FILE`, comma-separated old keys, redacted), `--bootstrap-admin-username` (unset), `--bootstrap-admin-password` (`*_FILE`, unset), and `--allow-member-bucket-create` (`true`).
+`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--secret-key` (`*_FILE`), `--previous-secret-keys` (`*_FILE`, comma-separated old keys, redacted), `--bootstrap-admin-username` (unset), `--bootstrap-admin-password` (`*_FILE`, unset), `--allow-member-bucket-create` (`true`), and `--default-block-public-access` (`false`).
 
 #### Scenario: Bootstrap admin password loaded via mounted secret file
 - **WHEN** `SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME=admin` and `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE` point to a secret file
@@ -128,6 +132,10 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 #### Scenario: Previous secret keys loaded via mounted secret file
 - **WHEN** `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE` points to a file containing comma-separated prior master keys
 - **THEN** `snowy serve` reads and trims the keys for zero-downtime decryption of existing credentials and `SSE-S3` DEKs without printing key material to logs
+
+#### Scenario: Default block public access flag auto-protects newly created buckets
+- **WHEN** `snowy serve` runs with `--default-block-public-access` or `SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS=true` and a client creates a new bucket via S3 `CreateBucket` or Control-Plane `POST /snowy/api/v1/buckets`
+- **THEN** the newly created bucket automatically persists all four Public Access Block flags as `true` (and explicit CLI flags override `SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS`)
 
 ### Requirement: Storage Capacity and Maintenance Server Knobs
 `snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--memory-max-bytes` (`512MiB`), `--disk-max-bytes` (`0`), `--disk-min-free-bytes` (`1GiB`), `--default-bucket-max-bytes` (`0`), `--default-bucket-max-objects` (`0`), `--multipart-ttl` (`168h`), `--scrubber-interval` (`24h`), `--scrubber-budget` (`100MiB/min`), `--backup-interval` (`24h`), `--backup-retention` (`7`), and `--lifecycle-interval` (`1h`, `0` disables).

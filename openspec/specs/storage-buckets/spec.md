@@ -14,7 +14,7 @@ The system SHALL support three bucket kinds—`cas` (persistent content-addressa
 - **THEN** the system rejects the request with a validation error and leaves `storage_type` unchanged
 
 ### Requirement: Pure In-RAM State for Memory Buckets
-For `memory` buckets, the system SHALL persist only the `buckets` row in SQLite (ownership, grants, `versioning_status`, `object_lock_*`, `default_sse_algorithm`, `tags_json`, `lifecycle_json`), storing all object versions, delete markers, tags, HTTP headers, lock/SSE metadata, checksums, `object_parts`, manifests, multiparts, and blobs (`raw`/`aes256gcm-v1`) in Go RAM bounded by `memory_max_bytes` (`403 QuotaExceeded` without eviction).
+For `memory` buckets, the system SHALL persist only the `buckets` row in SQLite (ownership, grants, `versioning_status`, `object_lock_*`, `default_sse_algorithm`, `public_access_block_config`, `tags_json`, `lifecycle_json`), storing all object versions, delete markers, tags, HTTP headers, lock/SSE metadata, checksums, `object_parts`, manifests, multiparts, and blobs (`raw`/`aes256gcm-v1`) in Go RAM bounded by `memory_max_bytes` (`403 QuotaExceeded` without eviction).
 
 #### Scenario: Memory bucket uploads perform zero disk writes and reset on restart
 - **WHEN** versioned, Object Lock-protected, encrypted (`SSE-S3` or `SSE-C`), checksummed, or multipart objects are uploaded to a `memory` bucket and the server later restarts
@@ -101,3 +101,14 @@ SQLite storage tables (`buckets`, `objects`, `object_segments`, `object_parts`, 
 #### Scenario: Forward additive migration 0007 preserves existing v0.4.0 databases
 - **WHEN** an existing `v0.4.0` SQLite database (`0001..0006`) upgrades through migration `0007`
 - **THEN** `buckets` gains nullable `default_sse_algorithm` (`AES256`); `blobs` gains nullable `wrapped_dek`, `chunk_size` (`NOT NULL DEFAULT 0`, `>= 0`), nullable `nonce_prefix`, and nullable `sse_customer_key_md5`; `objects` and `multipart_uploads` gain nullable `sse_algorithm` (`AES256`), `sse_customer_algorithm` (`AES256`), and `sse_customer_key_md5`, preserving all pre-existing rows without data loss
+
+#### Scenario: Forward additive migration 0008 preserves existing v0.6.0 databases
+- **WHEN** an existing `v0.6.0` SQLite database (`0001..0007`) upgrades through migration `0008`
+- **THEN** `buckets` gains `public_access_block_config TEXT NOT NULL DEFAULT ''`, existing bucket rows default to `''` (unset), and all pre-existing rows remain intact without data loss
+
+### Requirement: Uniform Public Access Block Persistence and Atomic Policy Guard
+Across `cas`, `filetree`, and `memory` buckets, `buckets.public_access_block_config` SHALL default to `''` (unset) unless `DefaultBlockPublicAccess` is enabled (in which case newly created buckets atomically persist all four flags as `true`). Storage `CreateBucket` and `UpdateBucket` write transactions MUST atomically reject setting `anonymous_access` to `download` or `public` when `BlockPublicPolicy=true`.
+
+#### Scenario: Storage layer enforces BlockPublicPolicy across cas, filetree, and memory
+- **WHEN** a bucket on `cas`, `filetree`, or `memory` has `BlockPublicPolicy=true` and an update attempts to set `anonymous_access` to `download` or `public`
+- **THEN** the storage backend rejects the update atomically with `ErrPublicPolicyBlocked` without modifying `anonymous_access`

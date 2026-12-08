@@ -25,7 +25,7 @@ All non-S3 endpoints MUST live under `/snowy` on non-virtual-hosted requests so 
 - **THEN** the server responds with `200 OK` and a valid OpenAPI 3.1 JSON document covering the Control-Plane API
 
 ### Requirement: Protected Prometheus Metrics at /snowy/metrics
-`GET /snowy/metrics` SHALL export `snowy_*` HTTP, S3 (Object Lock & encryption `S3Op*`), bucket, auth, scrubber, lifecycle, and audit (`snowy_audit_events_total{category,outcome}`, `snowy_audit_dropped_total`, `snowy_audit_sink_errors_total{sink}`) metrics with bounded labels (NEVER keys, key MD5s, user IDs, IPs, or paths), pruning deleted buckets. Unless `--metrics-public`, it MUST return `401` unauth, `403` for `member`, `200` for `auditor`/`admin`.
+`GET /snowy/metrics` SHALL export `snowy_*` HTTP, S3 (Object Lock, encryption, and Public Access Block/PolicyStatus `S3Op*`), bucket, auth, scrubber, lifecycle, and audit (`snowy_audit_events_total{category,outcome}`, `snowy_audit_dropped_total`, `snowy_audit_sink_errors_total{sink}`) metrics with bounded labels (NEVER keys, key MD5s, user IDs, IPs, or paths), pruning deleted buckets. Unless `--metrics-public`, it MUST return `401` unauth, `403` for `member`, `200` for `auditor`/`admin`.
 
 #### Scenario: Unauthenticated metrics scrape rejected by default
 - **WHEN** `--metrics-public` is false and an unauthenticated caller requests `GET /snowy/metrics`
@@ -47,6 +47,10 @@ All non-S3 endpoints MUST live under `/snowy` on non-virtual-hosted requests so 
 - **WHEN** clients execute `GetBucketEncryption`, `PutBucketEncryption`, and `DeleteBucketEncryption`
 - **THEN** `/snowy/metrics` records each call under its bounded `operation` label without emitting key material, customer key MD5s, object keys, or caller IP labels
 
+#### Scenario: Public Access Block and Policy Status S3 operations export bounded operation labels
+- **WHEN** clients execute `GetPublicAccessBlock`, `PutPublicAccessBlock`, `DeletePublicAccessBlock`, and `GetBucketPolicyStatus`
+- **THEN** `/snowy/metrics` records each call under its bounded `operation` label without emitting bucket names, object keys, user IDs, or caller IP labels
+
 #### Scenario: Audit operations and sink failures export strictly bounded audit metrics
 - **WHEN** audited operations complete or an audit sink returns a write error
 - **THEN** `/snowy/metrics` increments `snowy_audit_events_total{category,outcome}`, `snowy_audit_sink_errors_total{sink}`, and (when all sinks fail) `snowy_audit_dropped_total` using only bounded enum labels without emitting object keys, user IDs, client IPs, or filesystem paths
@@ -63,7 +67,7 @@ Effective external base URL and client IP resolution MUST follow across `/snowy*
 - **THEN** the server exits non-zero before binding the listener
 
 ### Requirement: Control-Plane REST Resource Endpoints and Error Envelope
-`/snowy/api/v1/*` SHALL expose OpenAPI 3.1 endpoints for `bootstrap`, `login`, `logout`, `whoami`, `status` (with `audit` config/health), `auth/tokens`, `users`, `keys`, `buckets` (`object_lock_enabled`, `versioning_status`, `scan`, `grants`, `POST /buckets/{bucket}/lifecycle/run`, `DELETE ?force=true` with `bypass_governance`), `backups`, and `admin`-only `POST /encryption/rotate`, with uniform JSON errors and bidirectional OpenAPI parity.
+`/snowy/api/v1/*` SHALL expose OpenAPI 3.1 endpoints for `bootstrap`, `login`, `logout`, `whoami`, `status` (with `audit` config/health), `auth/tokens`, `users`, `keys`, `buckets` (`object_lock_enabled`, `versioning_status`, `scan`, `grants`, `public-access-block`, `POST /buckets/{bucket}/lifecycle/run`, `DELETE ?force=true` with `bypass_governance`), `backups`, and `admin`-only `POST /encryption/rotate`, with uniform JSON errors and bidirectional OpenAPI parity.
 
 #### Scenario: Bidirectional OpenAPI coverage matches all registered Control-Plane routes
 - **WHEN** automated feature tests compare registered `/snowy/api/v1/*` routes against `/snowy/api/v1/openapi.json`
@@ -92,6 +96,10 @@ Effective external base URL and client IP resolution MUST follow across `/snowy*
 #### Scenario: Admin online encryption key rotation re-wraps envelopes and restricts non-admin callers
 - **WHEN** an `admin` sends `POST /snowy/api/v1/encryption/rotate` on a server running with a persistent `--secret-key` and `--previous-secret-keys` versus a `member`/`auditor` caller, a server without a persistent `--secret-key`, or a database containing an undecryptable row alongside valid previous-key rows
 - **THEN** the `admin` receives `200 OK` with `{rewrapped_blobs, rewrapped_credentials, skipped_current}` when all rows succeed, receives `422 Unprocessable Entity` containing both `message` and committed progress plus `failed_blobs`/`failed_credentials` and up to 100 sample IDs per category in `failed_blob_ids`/`failed_credential_ids` when valid rows rotated and one or more rows could not be decrypted, non-`admin` callers receive `403 Forbidden`, and unkeyed/ephemeral servers reject rotation without mutating envelopes
+
+#### Scenario: Control-Plane public-access-block CRUD enforces RBAC, BlockPublicPolicy, and strict audit
+- **WHEN** an `admin`, bucket owner, `auditor`, or non-owner collaborator calls `GET`, `PUT`, and `DELETE /snowy/api/v1/buckets/{bucket}/public-access-block`, or attempts `POST`/`PATCH /snowy/api/v1/buckets` setting `anonymous_access` to `download`/`public` while `BlockPublicPolicy=true` or `--default-block-public-access=true`
+- **THEN** `admin` and owner can read/write/delete (`404` when unset on `GET`, `204` on idempotent `DELETE`), `auditor` holds read-only `GET` (`403` on `PUT`/`DELETE`), non-owner collaborators receive `403`, public `anonymous_access` mutations fail with `403 Forbidden`, and all calls emit `control` audit events (failing closed with `503` in `strict` mode)
 
 ### Requirement: Zero-Downtime Previous Secret Keys Configuration
 `snowy serve` SHALL accept `--previous-secret-keys` (`SNOWY_SERVER_PREVIOUS_SECRET_KEYS` / `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE`, comma-separated old master keys, redacted from logs and error responses) to decrypt existing `s3_credentials.secret_access_key` (`internal/s3auth.SecretCodec`) and `blobs.wrapped_dek` (`internal/sse.KeyRing`) rows during master key rotation while encrypting all newly created credentials and DEKs under the current `--secret-key`.
