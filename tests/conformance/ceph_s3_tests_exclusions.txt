@@ -92,19 +92,19 @@ test_head_object_404_with_policy_prefix
 s3tests/functional/test_s3.py::test_delete_tags_obj_public
 
 # -----------------------------------------------------------------------------
-# 4. Bucket Lifecycle Transitions, RGW Debug-Interval Execution & Expiration Header
-# Bucket Lifecycle Configuration CRUD & validation (?lifecycle: Expiration,
-# NoncurrentVersionExpiration, ExpiredObjectDeleteMarker,
-# AbortIncompleteMultipartUpload, prefix/tag/size filters) are SUPPORTED and
-# active across both cas and filetree in v0.2.0.
+# 4. Bucket Lifecycle Transitions & RGW Debug-Interval Execution
+# Bucket Lifecycle Configuration CRUD, validation, and dynamic `x-amz-expiration`
+# response headers (?lifecycle: Expiration, NoncurrentVersionExpiration,
+# ExpiredObjectDeleteMarker, AbortIncompleteMultipartUpload, prefix/tag/size
+# filters, and per-request `x-amz-expiration` headers across Put/Head/Get/Copy/
+# CompleteMultipartUpload/POST) are SUPPORTED and active across both cas and
+# filetree.
 # Excluded here:
 # - transition: storage-class transitions (501 NotImplemented by design).
 # - RGW debug-interval lifecycle execution tests: upstream Ceph s3-tests sleep
 #   expecting Ceph RGW's `rgw_lc_debug_interval` (1 lifecycle day == 10s) to
 #   trigger server-side expiration during the test; SnowyS3 lifecycle execution
 #   is verified via deterministic time-travel integration tests instead.
-# - test_lifecycle_expiration_header_*: expect per-request `x-amz-expiration`
-#   response headers computed dynamically on PutObject/HeadObject.
 # - test_lifecycle_get / test_lifecycle_get_no_id: assert legacy S3 v1
 #   top-level `<Prefix>` in GetBucketLifecycleConfiguration XML whereas
 #   SnowyS3 normalizes rules to canonical S3 v2 `<Filter><Prefix>`.
@@ -123,7 +123,6 @@ test_lifecycle_noncur_expiration
 test_lifecycle_deletemarker_expiration
 test_lifecycle_multipart_expiration
 test_delete_marker_expiration
-test_lifecycle_expiration_header_
 s3tests/functional/test_s3.py::test_lifecycle_get
 s3tests/functional/test_s3.py::test_lifecycle_get_no_id
 
