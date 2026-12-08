@@ -1,4 +1,4 @@
-# SnowyS3 v0.4.0 Ceph s3-tests exclusion manifest.
+# SnowyS3 v0.5.0 Ceph s3-tests exclusion manifest.
 #
 # Upstream suite: https://github.com/ceph/s3-tests (s3tests/functional)
 # Pinned commit:  5b3987116eca0b4b8fa57d6b10f3db57bab196b6
@@ -13,19 +13,21 @@
 #   (strict nodeid equality via snowy_s3tests_plugin, avoiding pytest `--deselect`
 #   prefix matching) so sibling tests sharing a prefix remain active.
 # - When STORAGE_BACKEND=filetree, run_ceph_s3tests.sh additionally excludes
-#   versioning and Object Lock tests because filetree buckets intentionally
-#   remain unversioned (rejecting PutBucketVersioning and Object Lock with
+#   versioning, Object Lock, and SSE/encryption tests because filetree buckets
+#   intentionally remain unversioned and plain POSIX (rejecting
+#   PutBucketVersioning, Object Lock, PutBucketEncryption, and SSE headers with
 #   400 InvalidBucketState).
 #
 # Ratchet rules:
 # - Do NOT add new exclusions to mask regressions in supported S3 operations
 #   (buckets, objects, ranges, preconditions, multipart, copy, delete-objects,
 #   listing v1/v2, CORS, presigned URLs, SigV4 POST, Content-MD5/SHA256,
-#   object versioning and Object Lock WORM/Legal Hold on cas, object/bucket
-#   tagging, bucket lifecycle config, persisted Cache-Control/Expires HTTP
-#   headers, flexible S3 checksums (CRC32/CRC32C/SHA1/SHA256/CRC64NVME
-#   COMPOSITE & FULL_OBJECT), completed-object GET/HEAD ?partNumber=N,
-#   GetObjectAttributes (?attributes), and ListBuckets pagination).
+#   object versioning, Object Lock WORM/Legal Hold, and SSE-S3/SSE-C/bucket
+#   default encryption on cas, object/bucket tagging, bucket lifecycle config,
+#   persisted Cache-Control/Expires HTTP headers, flexible S3 checksums
+#   (CRC32/CRC32C/SHA1/SHA256/CRC64NVME COMPOSITE & FULL_OBJECT),
+#   completed-object GET/HEAD ?partNumber=N, GetObjectAttributes (?attributes),
+#   and ListBuckets pagination).
 # - Remove exclusion patterns as SnowyS3 implements additional S3 subresources
 #   in future releases.
 
@@ -134,17 +136,15 @@ s3tests/functional/test_s3.py::test_lifecycle_get_no_id
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------
-# 6. Server-Side Encryption (SSE-S3, SSE-C, SSE-KMS, ?encryption)
-# Server-side encryption is out of scope (501 NotImplemented).
+# 6. Server-Side Encryption: SSE-KMS (SSE-S3, SSE-C & ?encryption are SUPPORTED on cas)
+# SSE-S3 (AES256), SSE-C (customer-provided AES-256 keys), and Bucket Default
+# Encryption (?encryption) are active on cas (and automatically excluded on
+# filetree by run_ceph_s3tests.sh because filetree rejects SSE with
+# 400 InvalidBucketState).
+# SSE-KMS (aws:kms / aws:kms:dsse) remains out of scope (501 NotImplemented).
 # -----------------------------------------------------------------------------
-sse_
-ssec
-sse_c
 sse_kms
-sse_s3
-encryption
 kms
-customer_key
 
 # -----------------------------------------------------------------------------
 # 7. Static Website Hosting (?website)
@@ -197,11 +197,16 @@ directory_bucket
 # 11. Legacy SigV2 Authentication & Virtual-Hosted Subdomain DNS Tests
 # SnowyS3 requires AWS Signature Version 4 (no SigV2), and CI runs path-style
 # against 127.0.0.1 without wildcard DNS records.
+# - test_encryption_sse_c_post_object_authenticated_request and
+#   test_sse_s3_default_post_object_authenticated_request use legacy SigV2 POST
+#   form fields (AWSAccessKeyId + HMAC-SHA1 signature) rather than SigV4 POST.
 # -----------------------------------------------------------------------------
 sigv2
 s3v2
 aws2
 test_post_object_
+s3tests/functional/test_s3.py::test_encryption_sse_c_post_object_authenticated_request
+s3tests/functional/test_s3.py::test_sse_s3_default_post_object_authenticated_request
 subdomain
 virtual_host
 dns_name
@@ -241,11 +246,25 @@ dedup
 # - test_multipart_resend_first_finishes_last: upstream passes duplicate
 #   PartNumber=1 twice in CompleteMultipartUpload, rejected with InvalidPartOrder.
 # - test_multipart_get_part / test_multipart_single_get_part /
-#   test_non_multipart_get_part: all valid HEAD/GET ?partNumber=1..N assertions
-#   pass, but upstream asserts Ceph RGW's 400 InvalidPart for out-of-range
-#   partNumber whereas SnowyS3 follows AWS S3 (416 InvalidRange per spec);
-#   completed-object GET ?partNumber=1..3 stays active via the 5
-#   test_multipart_use_cksum_helper_* tests.
+#   test_non_multipart_get_part / test_multipart_sse_c_get_part /
+#   test_non_multipart_sse_c_get_part: all valid HEAD/GET ?partNumber=1..N
+#   assertions pass, but upstream asserts Ceph RGW's 400 InvalidPart for
+#   out-of-range partNumber (and checks partNumber before SSE-C headers on
+#   PartNumber=5 without SSE-C headers) whereas SnowyS3 validates SSE-C headers
+#   first (400 BadRequest) and follows AWS S3 (416 InvalidRange per spec) for
+#   out-of-range partNumber; completed-object GET ?partNumber=1..3 stays active
+#   via the 5 test_multipart_use_cksum_helper_* tests.
+# - test_encryption_sse_c_other_key / test_encryption_sse_c_multipart_bad_download /
+#   test_copy_part_enc[sse-s3-sse-c-...] / test_copy_part_enc[sse-c-sse-c-...]:
+#   all positive SSE-C upload, multipart, copy, range-read, and matching-key
+#   assertions pass, but upstream asserts Ceph RGW's 400 on wrong SSE-C customer
+#   keys (GetObject and UploadPart) and requires SSE-C headers on
+#   CompleteMultipartUpload, whereas SnowyS3 follows AWS S3 and OpenSpec
+#   returning 403 AccessDenied for wrong SSE-C customer keys and allowing
+#   CompleteMultipartUpload without SSE-C headers when no checksum/policy
+#   demands them. All 16 test_copy_enc[...] cases, test_copy_part_enc for
+#   sse-s3->sse-s3 and sse-c->sse-s3, test_encryption_sse_c_multipart_upload,
+#   and test_encryption_sse_c_unaligned_multipart_upload stay active.
 # - test_object_checksum_sha256 / test_object_checksum_crc64nvme /
 #   test_multipart_checksum_sha256: all positive checksum assertions pass, but
 #   upstream sends malformed 3-char 'bad' checksum headers asserting Ceph RGW's
@@ -269,6 +288,12 @@ test_multipart_resend_first_finishes_last
 s3tests/functional/test_s3.py::test_multipart_get_part
 s3tests/functional/test_s3.py::test_multipart_single_get_part
 s3tests/functional/test_s3.py::test_non_multipart_get_part
+s3tests/functional/test_s3.py::test_multipart_sse_c_get_part
+s3tests/functional/test_s3.py::test_non_multipart_sse_c_get_part
+s3tests/functional/test_s3.py::test_encryption_sse_c_other_key
+s3tests/functional/test_s3.py::test_encryption_sse_c_multipart_bad_download
+s3tests/functional/test_s3.py::test_copy_part_enc[sse-s3-sse-c-STANDARD-STANDARD-8388608]
+s3tests/functional/test_s3.py::test_copy_part_enc[sse-c-sse-c-STANDARD-STANDARD-8388608]
 s3tests/functional/test_s3.py::test_object_checksum_sha256
 s3tests/functional/test_s3.py::test_object_checksum_crc64nvme
 s3tests/functional/test_s3.py::test_multipart_checksum_sha256
