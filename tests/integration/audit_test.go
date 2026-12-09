@@ -17,7 +17,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/sse"
@@ -216,6 +215,7 @@ func TestS3AuditLevelsAndFieldsAndZeroSecretLeakage(t *testing.T) {
 			withPersistentSecretKey(),
 			withTrustedProxies([]string{"127.0.0.1/8"}),
 			withDevMode(),
+			withDisableBackgroundWorkers(),
 			withAuditLevel("all"),
 			withAuditStdoutWriter(&auditBuf),
 			withDiagnosticLog("debug", "json", &logBuf),
@@ -276,12 +276,9 @@ func TestS3AuditLevelsAndFieldsAndZeroSecretLeakage(t *testing.T) {
 			t.Fatalf("PutObject(public): %v", err)
 		}
 
-		// Record SQLite schema/data version before lock-free GET reads.
-		appCtx := env.srv.App.Context(ctx)
-		beforeChanges, err := db.SelectOne[int64](appCtx, "PRAGMA data_version")
-		if err != nil {
-			t.Fatalf("PRAGMA data_version before: %v", err)
-		}
+		// Record SQLite data_version via an independent single-connection read-only observer before GET reads.
+		readDataVersion := env.openDataVersionObserver(t)
+		beforeChanges := readDataVersion(ctx)
 
 		// 1) Authenticated SigV4 GetObject (SSE-C)
 		getOut, err := client.GetObject(ctx, &s3.GetObjectInput{
@@ -332,10 +329,7 @@ func TestS3AuditLevelsAndFieldsAndZeroSecretLeakage(t *testing.T) {
 		}
 
 		// Verify zero SQLite writes happened during GET reads under --audit-level=all!
-		afterChanges, err := db.SelectOne[int64](appCtx, "PRAGMA data_version")
-		if err != nil {
-			t.Fatalf("PRAGMA data_version after: %v", err)
-		}
+		afterChanges := readDataVersion(ctx)
 		if afterChanges != beforeChanges {
 			t.Fatalf("SQLite data_version changed from %d to %d during S3 GET reads!", beforeChanges, afterChanges)
 		}

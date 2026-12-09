@@ -62,6 +62,7 @@ type Config struct {
 	MetricsPublic             bool
 	Dev                       bool
 	WorkerConcurrency         int
+	DisableBackgroundWorkers  bool
 	DefaultBucketType         storage.StorageType
 	AllowMemberBucketCreate   bool
 	DefaultBlockPublicAccess  bool
@@ -892,12 +893,14 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	}
 
 	var bgWG sync.WaitGroup
-	bgWG.Go(func() {
-		_ = bootstrap.RunWorker(bgCtx, s.App, s.cfg.WorkerConcurrency)
-	})
-	bgWG.Go(func() {
-		_ = bootstrap.RunScheduler(bgCtx, s.App)
-	})
+	if !s.cfg.DisableBackgroundWorkers {
+		bgWG.Go(func() {
+			_ = bootstrap.RunWorker(bgCtx, s.App, s.cfg.WorkerConcurrency)
+		})
+		bgWG.Go(func() {
+			_ = bootstrap.RunScheduler(bgCtx, s.App)
+		})
+	}
 
 	reqBaseCtx, cancelReqs := context.WithCancel(context.Background())
 	defer cancelReqs()
