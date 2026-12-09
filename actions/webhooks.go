@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/date"
@@ -152,6 +153,11 @@ func CreateWebhook(ctx context.Context, in CreateWebhookInput) (WebhookView, err
 			return WebhookView{}, err
 		}
 	}
+	if in.AuthToken != "" {
+		if err := validateWebhookAuthToken(in.AuthToken); err != nil {
+			return WebhookView{}, err
+		}
+	}
 
 	encSecret, err := encryptWebhookField(svc, in.Name, webhook.SecretFieldSigning, in.Secret)
 	if err != nil {
@@ -232,6 +238,11 @@ func UpdateWebhook(ctx context.Context, name string, in UpdateWebhookInput) (Web
 	}
 	if in.SetSecret {
 		if err := validateWebhookSigningSecret(in.Secret); err != nil {
+			return WebhookView{}, err
+		}
+	}
+	if in.SetAuthToken {
+		if err := validateWebhookAuthToken(in.AuthToken); err != nil {
 			return WebhookView{}, err
 		}
 	}
@@ -480,6 +491,20 @@ func validateWebhookSigningSecret(secret string) error {
 	clear(decoded)
 	if err != nil {
 		return invalidField("secret", err.Error())
+	}
+	return nil
+}
+
+func validateWebhookAuthToken(token string) error {
+	for i := range len(token) {
+		if token[i] <= 0x1f || token[i] == 0x7f {
+			return invalidField("auth_token", "The auth_token field must not contain control characters.")
+		}
+	}
+	for _, r := range token {
+		if unicode.IsControl(r) {
+			return invalidField("auth_token", "The auth_token field must not contain control characters.")
+		}
 	}
 	return nil
 }

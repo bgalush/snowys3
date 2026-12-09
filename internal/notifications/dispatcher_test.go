@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -753,4 +755,80 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 			t.Fatalf("expected failed delivery metric, got:\n%s", prom.String())
 		}
 	})
+}
+
+type syncBufWriter struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (w *syncBufWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *syncBufWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestDispatcherFailureLogsAndHistoryNeverDiscloseDestinationURL(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	closedAddr := ln.Addr().String()
+	_, closedPort, _ := net.SplitHostPort(closedAddr)
+	_ = ln.Close()
+
+	var logBuf syncBufWriter
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+	client := newTestWebhookClient(2 * time.Second)
+	defer client.CloseIdleConnections()
+
+	disp := notifications.NewDispatcher(notifications.Config{
+		Client: client,
+		Resolver: notifications.TargetResolverFunc(func(_ context.Context, name string) (notifications.ResolvedTarget, bool, error) {
+			return notifications.ResolvedTarget{
+				Name:    name,
+				URL:     "http://" + closedAddr + "/secret-ingest/v2?api_key=never-leak-token",
+				Enabled: true,
+			}, true, nil
+		}),
+		Backoffs: []time.Duration{0},
+		Logger:   logger,
+	})
+	defer func() { _ = disp.Close(context.Background()) }()
+
+	bkt := storage.Bucket{
+		Name:               "redact-bkt",
+		NotificationConfig: encodeBucketNotif(t, storage.NotificationRule{TargetName: "secret-hook", Events: []string{storage.EventObjectCreatedPut}}),
+	}
+	disp.Emit(bkt, notifications.Event{EventName: storage.EmittedObjectCreatedPut, ObjectKey: "file.txt"})
+
+	waitForCondition(t, 15*time.Second, func() bool {
+		recs := disp.RecentDeliveries("secret-hook")
+		return len(recs) == 1 && recs[0].Status == notifications.StatusFailed
+	})
+
+	rec := disp.RecentDeliveries("secret-hook")[0]
+	if !strings.Contains(strings.ToLower(rec.LastError), "connection refused") {
+		t.Fatalf("expected connection refused reason in LastError, got %q", rec.LastError)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "bucket event notification delivery failed") {
+		t.Fatalf("expected failure warning in logs, got %q", logs)
+	}
+
+	for _, forbidden := range []string{"127.0.0.1", closedPort, "/secret-ingest/v2", "never-leak-token", "http://"} {
+		if strings.Contains(rec.LastError, forbidden) {
+			t.Fatalf("delivery history LastError disclosed %q: %q", forbidden, rec.LastError)
+		}
+		if strings.Contains(logs, forbidden) {
+			t.Fatalf("failure log disclosed %q: %s", forbidden, logs)
+		}
+	}
 }

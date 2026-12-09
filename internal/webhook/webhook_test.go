@@ -541,10 +541,121 @@ func TestRedirectBlockingOversizedResponseDrainAndTimeout(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) && !strings.Contains(strings.ToLower(err.Error()), "timeout") {
 			t.Fatalf("expected deadline/timeout error, got: %v", err)
 		}
-		// Ensure query params are stripped from error text.
-		if strings.Contains(err.Error(), "supersecret") {
-			t.Fatalf("error leaked URL query parameter: %v", err)
+		// Ensure destination URL, host, path, and query params never leak into error text.
+		errMsg := err.Error()
+		for _, forbidden := range []string{"supersecret", "/slow", "http://", strings.TrimPrefix(ts.URL, "http://")} {
+			if strings.Contains(errMsg, forbidden) {
+				t.Fatalf("timeout error leaked %q: %v", forbidden, err)
+			}
 		}
+	})
+}
+
+func TestTransportErrorsNeverDiscloseDestinationURL(t *testing.T) {
+	t.Parallel()
+
+	assertNoLeak := func(t *testing.T, err error, wantSubstr string, forbidden ...string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected error containing %q, got nil", wantSubstr)
+		}
+		msg := err.Error()
+		if !strings.Contains(strings.ToLower(msg), strings.ToLower(wantSubstr)) {
+			t.Fatalf("error %q does not contain %q", msg, wantSubstr)
+		}
+		for _, bad := range forbidden {
+			if bad != "" && strings.Contains(msg, bad) {
+				t.Fatalf("error %q disclosed forbidden destination fragment %q", msg, bad)
+			}
+		}
+	}
+
+	t.Run("DNS lookup failure hides target host and path", func(t *testing.T) {
+		res := newSequenceResolver(map[string][][]netip.Addr{})
+		client := webhook.NewClient(webhook.ClientConfig{
+			AllowHTTP: false,
+			Resolver:  res,
+			Timeout:   2 * time.Second,
+		})
+		defer client.CloseIdleConnections()
+
+		_, err := client.Post(t.Context(), webhook.Request{
+			URL:  "https://private-siem.internal.corp/ingest/v1?api_key=dns-secret",
+			Body: []byte(`{}`),
+		})
+		assertNoLeak(t, err, "dns", "private-siem.internal.corp", "/ingest/v1", "dns-secret", "https://")
+	})
+
+	t.Run("dial-time SSRF block hides target host, resolved IP, and path", func(t *testing.T) {
+		res := newSequenceResolver(map[string][][]netip.Addr{
+			"rebind-secret.corp": {{netip.MustParseAddr("169.254.169.254")}},
+		})
+		client := webhook.NewClient(webhook.ClientConfig{
+			AllowHTTP: true,
+			Resolver:  res,
+			Timeout:   2 * time.Second,
+		})
+		defer client.CloseIdleConnections()
+
+		_, err := client.Post(t.Context(), webhook.Request{
+			URL:  "http://rebind-secret.corp/internal-hook?token=ssrf-secret",
+			Body: []byte(`{}`),
+		})
+		if !errors.Is(err, webhook.ErrBlockedIP) {
+			t.Fatalf("expected ErrBlockedIP, got %v", err)
+		}
+		assertNoLeak(t, err, "blocked", "rebind-secret.corp", "169.254.169.254", "/internal-hook", "ssrf-secret", "http://")
+	})
+
+	t.Run("connection refused hides target IP, port, and path", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		closedAddr := ln.Addr().String()
+		_, port, _ := net.SplitHostPort(closedAddr)
+		_ = ln.Close()
+
+		client := webhook.NewClient(webhook.ClientConfig{
+			AllowHTTP:    true,
+			AllowedCIDRs: webhook.DevLoopbackCIDRs(),
+			Timeout:      2 * time.Second,
+		})
+		defer client.CloseIdleConnections()
+
+		_, err = client.Post(t.Context(), webhook.Request{
+			URL:  "http://" + closedAddr + "/private-receiver?key=connrefused-secret",
+			Body: []byte(`{}`),
+		})
+		assertNoLeak(t, err, "connection refused", "127.0.0.1", port, "/private-receiver", "connrefused-secret", "http://")
+	})
+
+	t.Run("TLS untrusted certificate hides target host and path", func(t *testing.T) {
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer ts.Close()
+
+		_, port, err := net.SplitHostPort(strings.TrimPrefix(ts.URL, "https://"))
+		if err != nil {
+			t.Fatalf("split host port: %v", err)
+		}
+		res := newSequenceResolver(map[string][][]netip.Addr{
+			"tls-secret.internal": {{netip.MustParseAddr("127.0.0.1")}},
+		})
+		client := webhook.NewClient(webhook.ClientConfig{
+			AllowHTTP:    false,
+			AllowedCIDRs: webhook.DevLoopbackCIDRs(),
+			Resolver:     res,
+			Timeout:      2 * time.Second,
+		})
+		defer client.CloseIdleConnections()
+
+		_, err = client.Post(t.Context(), webhook.Request{
+			URL:  "https://tls-secret.internal:" + port + "/tls-path?tok=tls-secret",
+			Body: []byte(`{}`),
+		})
+		assertNoLeak(t, err, "tls", "tls-secret.internal", "127.0.0.1", port, "/tls-path", "tls-secret", "https://")
 	})
 }
 

@@ -5,18 +5,23 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"go.laravel.com/db"
 	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/database/factories"
 	"github.com/bgalush/snowys3/internal/audit"
+	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/server"
+	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/tests"
 )
@@ -107,6 +112,23 @@ func TestWebhookTargetsCRUDRBACAndValidation(t *testing.T) {
 		"url":    "https://hooks.example.com/s3",
 		"secret": "whsec_!!!not-base64!!!",
 	}).AssertStatus(http.StatusUnprocessableEntity)
+	for _, badTok := range []string{
+		"canary-tok-never-echo\r\nX-Inject: 1",
+		"canary-tok-never-echo\nline2",
+		"canary-tok-never-echo\x00nul",
+		"canary-tok-never-echo\x1funitsep",
+		"canary-tok-never-echo\x7fdel",
+	} {
+		resp := client.ActingAs(&admin).PostJSON("/snowy/api/v1/webhooks", map[string]any{
+			"name":       "bad-token",
+			"url":        "https://hooks.example.com/s3",
+			"auth_token": badTok,
+		})
+		resp.AssertStatus(http.StatusUnprocessableEntity)
+		if strings.Contains(resp.Body, "canary-tok-never-echo") {
+			t.Fatalf("POST invalid auth_token echoed raw token in response: %s", resp.Body)
+		}
+	}
 
 	// Admin creates webhook target -> 201 Created.
 	createResp := client.ActingAs(&admin).PostJSON("/snowy/api/v1/webhooks", map[string]any{
@@ -200,6 +222,19 @@ func TestWebhookTargetsCRUDRBACAndValidation(t *testing.T) {
 	client.ActingAs(&admin).PatchJSON("/snowy/api/v1/webhooks/ops-alerts", map[string]any{
 		"url": "https://169.254.169.254/latest",
 	}).AssertStatus(http.StatusUnprocessableEntity)
+	for _, badTok := range []string{
+		"patch-canary-never-echo\r\nX-Inject: 1",
+		"patch-canary-never-echo\x00nul",
+		"patch-canary-never-echo\x7fdel",
+	} {
+		resp := client.ActingAs(&admin).PatchJSON("/snowy/api/v1/webhooks/ops-alerts", map[string]any{
+			"auth_token": badTok,
+		})
+		resp.AssertStatus(http.StatusUnprocessableEntity)
+		if strings.Contains(resp.Body, "patch-canary-never-echo") {
+			t.Fatalf("PATCH invalid auth_token echoed raw token in response: %s", resp.Body)
+		}
+	}
 
 	client.ActingAs(&admin).PatchJSON("/snowy/api/v1/webhooks/ops-alerts", map[string]any{
 		"url":              "https://hooks.example.com/v2",
@@ -362,6 +397,126 @@ func TestWebhookControlAuditAndStrictFailClosed(t *testing.T) {
 	}
 	if cnt != 0 {
 		t.Fatalf("expected 0 rows after strict audit 503, found %d", cnt)
+	}
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestWebhookDeliveriesAndFailureLogsNeverDiscloseTargetURL(t *testing.T) {
+	t.Parallel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	closedAddr := ln.Addr().String()
+	_, closedPort, _ := net.SplitHostPort(closedAddr)
+	_ = ln.Close()
+
+	var logBuf syncLogBuffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+	srv, err := server.New(t.Context(), server.Config{
+		HashingRounds:          hash.MinRounds,
+		DataDir:                t.TempDir(),
+		Dev:                    true,
+		BootstrapAdminUsername: "delivadmin",
+		BootstrapAdminPassword: "delivadmin-password-123",
+		WebhookBackoffs:        []time.Duration{0},
+		Logger:                 logger,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	adminToken := loginServerAdmin(t, srv, "delivadmin", "delivadmin-password-123")
+
+	// Create an auditor service user & token to verify non-admin delivery inspection.
+	rec := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/users", adminToken, `{"username":"deliv-auditor","kind":"service","role":"auditor"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /users = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/auth/tokens", adminToken, `{"name":"aud-tok","user":"deliv-auditor"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /auth/tokens = %d %s", rec.Code, rec.Body.String())
+	}
+	var tokResp struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &tokResp); err != nil || tokResp.Token == "" {
+		t.Fatalf("decode auditor token: err=%v body=%s", err, rec.Body.String())
+	}
+
+	targetURL := "http://" + closedAddr + "/private-webhook/v1?secret=never-expose-query"
+	rec = doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/webhooks", adminToken, `{"name":"opaque-target","url":"`+targetURL+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /webhooks = %d %s", rec.Code, rec.Body.String())
+	}
+
+	notifJSON, err := storage.EncodeNotificationConfigJSON(storage.NotificationConfig{
+		Rules: []storage.NotificationRule{{
+			ID:         "r1",
+			TargetName: "opaque-target",
+			Events:     []string{storage.EventObjectCreatedPut},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("EncodeNotificationConfigJSON: %v", err)
+	}
+	srv.Notifications.Emit(storage.Bucket{
+		Name:               "audit-test-bkt",
+		NotificationConfig: notifJSON,
+	}, notifications.Event{
+		EventName: storage.EmittedObjectCreatedPut,
+		ObjectKey: "trigger.txt",
+	})
+
+	var deliveries []notifications.DeliveryRecord
+	var rawBody string
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		rec = doEncServerJSON(t, srv, http.MethodGet, "/snowy/api/v1/webhooks/opaque-target/deliveries", tokResp.Token, ``)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("auditor GET /deliveries = %d %s", rec.Code, rec.Body.String())
+		}
+		rawBody = rec.Body.String()
+		deliveries = nil
+		if err := json.Unmarshal(rec.Body.Bytes(), &deliveries); err == nil && len(deliveries) == 1 && deliveries[0].Status == notifications.StatusFailed {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(deliveries) != 1 || deliveries[0].Status != notifications.StatusFailed {
+		t.Fatalf("expected 1 failed delivery record, got %+v", deliveries)
+	}
+	if !strings.Contains(strings.ToLower(deliveries[0].LastError), "connection refused") {
+		t.Fatalf("expected clean connection refused reason in last_error, got %q", deliveries[0].LastError)
+	}
+
+	logs := logBuf.String()
+	for _, forbidden := range []string{"127.0.0.1", closedPort, "/private-webhook/v1", "never-expose-query", "http://"} {
+		if strings.Contains(rawBody, forbidden) {
+			t.Fatalf("auditor GET /deliveries disclosed %q: %s", forbidden, rawBody)
+		}
+		if strings.Contains(logs, forbidden) {
+			t.Fatalf("server failure logs disclosed %q: %s", forbidden, logs)
+		}
 	}
 }
 
