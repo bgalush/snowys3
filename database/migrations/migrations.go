@@ -13,4 +13,5 @@ var All = []db.Migration{
 	{Name: "0008_01_01_000000_add_public_access_block", Run: addPublicAccessBlock},
 	{Name: "0009_01_01_000000_add_static_website_hosting", Run: addStaticWebsiteHosting},
 	{Name: "0010_01_01_000000_add_webhook_targets", Run: addWebhookTargets},
+	{Name: "0011_01_01_000000_add_bucket_notifications", Run: addBucketNotifications},
 }

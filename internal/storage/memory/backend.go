@@ -109,6 +109,7 @@ type bucketRow struct {
 	DefaultSSEAlgorithm     *string   `db:"default_sse_algorithm"`
 	PublicAccessBlockConfig string    `db:"public_access_block_config"`
 	WebsiteConfig           string    `db:"website_config"`
+	NotificationConfig      string    `db:"notification_config"`
 	TagsJSON                string    `db:"tags_json"`
 	LifecycleJSON           *string   `db:"lifecycle_json"`
 	MaxBytes                int64     `db:"max_bytes"`
@@ -347,7 +348,7 @@ func (b *Backend) ListBuckets(ctx context.Context) ([]storage.Bucket, error) {
 			SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
 			       versioning_status, object_lock_enabled, object_lock_default_mode,
 			       object_lock_default_days, object_lock_default_years, default_sse_algorithm,
-			       public_access_block_config, website_config, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes,
+			       public_access_block_config, website_config, notification_config, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes,
 			       object_count, dirty_scan, created_at, updated_at
 			FROM buckets
 			WHERE storage_type = ?
@@ -3779,6 +3780,110 @@ func (b *Backend) DeleteBucketWebsite(ctx context.Context, bucket string) error 
 	return nil
 }
 
+// GetBucketNotification returns the bucket's event notification configuration
+// (returning an empty rule slice when unset).
+func (b *Backend) GetBucketNotification(ctx context.Context, bucket string) (storage.NotificationConfig, error) {
+	if err := ctx.Err(); err != nil {
+		return storage.NotificationConfig{}, err
+	}
+	if _, err := b.ensureBucket(ctx, bucket); err != nil {
+		return storage.NotificationConfig{}, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return storage.NotificationConfig{}, storage.ErrNoSuchBucket
+	}
+	return storage.DecodeNotificationConfigJSON(mb.bucket.NotificationConfig)
+}
+
+// PutBucketNotification validates and persists the bucket's event notification configuration to SQLite (if attached) and RAM.
+func (b *Backend) PutBucketNotification(ctx context.Context, bucket string, cfg storage.NotificationConfig) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	encoded, err := storage.EncodeNotificationConfigJSON(cfg)
+	if err != nil {
+		return err
+	}
+	if _, err := b.ensureBucket(ctx, bucket); err != nil {
+		return err
+	}
+
+	now := nowUTC(ctx)
+	if b.gate != nil {
+		if err := b.gate.Write(ctx, func(txCtx context.Context) error {
+			res, err := db.Exec(txCtx, `
+				UPDATE buckets
+				SET notification_config = ?, updated_at = ?
+				WHERE name = ? AND storage_type = ?
+			`, encoded, now, bucket, string(storage.StorageMemory))
+			if err != nil {
+				return err
+			}
+			affected, _ := res.RowsAffected()
+			if affected == 0 {
+				return storage.ErrNoSuchBucket
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return storage.ErrNoSuchBucket
+	}
+	mb.bucket.NotificationConfig = encoded
+	mb.bucket.UpdatedAt = now
+	return nil
+}
+
+// DeleteBucketNotification clears the bucket's event notification configuration idempotently.
+func (b *Backend) DeleteBucketNotification(ctx context.Context, bucket string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := b.ensureBucket(ctx, bucket); err != nil {
+		return err
+	}
+
+	now := nowUTC(ctx)
+	if b.gate != nil {
+		if err := b.gate.Write(ctx, func(txCtx context.Context) error {
+			res, err := db.Exec(txCtx, `
+				UPDATE buckets
+				SET notification_config = '', updated_at = ?
+				WHERE name = ? AND storage_type = ?
+			`, now, bucket, string(storage.StorageMemory))
+			if err != nil {
+				return err
+			}
+			affected, _ := res.RowsAffected()
+			if affected == 0 {
+				return storage.ErrNoSuchBucket
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	mb, exists := b.buckets[bucket]
+	if !exists || mb.deleting {
+		return storage.ErrNoSuchBucket
+	}
+	mb.bucket.NotificationConfig = ""
+	mb.bucket.UpdatedAt = now
+	return nil
+}
+
 func memObjectSSEMode(obj storage.Object) string {
 	if obj.SSECustomerAlgorithm != "" {
 		return storage.SSEModeSSEC
@@ -4016,7 +4121,7 @@ func (b *Backend) selectBucketRow(ctx context.Context, name string) (bucketRow, 
 		`SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
 		        versioning_status, object_lock_enabled, object_lock_default_mode,
 		        object_lock_default_days, object_lock_default_years, default_sse_algorithm,
-		        public_access_block_config, website_config, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes,
+		        public_access_block_config, website_config, notification_config, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes,
 		        object_count, dirty_scan, created_at, updated_at
 		 FROM buckets WHERE name = ?`,
 		name,
@@ -4397,6 +4502,7 @@ func bucketFromRow(row bucketRow) (storage.Bucket, error) {
 		DefaultSSEAlgorithm: defaultSSE,
 		PublicAccessBlock:   pab,
 		WebsiteConfig:       websiteCfg,
+		NotificationConfig:  row.NotificationConfig,
 		LifecycleJSON:       lifecycle,
 		MaxBytes:            row.MaxBytes,
 		MaxObjects:          row.MaxObjects,

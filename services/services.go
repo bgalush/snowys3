@@ -10,12 +10,14 @@ import (
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
+	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/backups"
 	"github.com/bgalush/snowys3/internal/build"
 	"github.com/bgalush/snowys3/internal/maintenance"
 	"github.com/bgalush/snowys3/internal/metrics"
+	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/sse"
@@ -73,6 +75,10 @@ type Options struct {
 	LogFormat                 string
 	Logger                    *slog.Logger
 	WebhookClient             *webhook.Client
+	WebhookQueueSize          int
+	WebhookConcurrency        int
+	WebhookBackoffs           []time.Duration
+	Notifications             *notifications.Dispatcher
 }
 
 type Services struct {
@@ -114,6 +120,7 @@ type Services struct {
 	LogFormat                 string
 	Logger                    *slog.Logger
 	WebhookClient             *webhook.Client
+	Notifications             *notifications.Dispatcher
 }
 
 func New(env *config.Env, app *laravel.App) Services {
@@ -170,6 +177,10 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 				AllowedCIDRs: allowed,
 			})
 		}
+		notifDisp := opts.Notifications
+		if notifDisp == nil {
+			notifDisp = initNotificationsDispatcher(opts, app, webhookClient, webhookCodec, reg, logger)
+		}
 
 		return Services{
 			DataDir:                   dirs.DataDir,
@@ -210,6 +221,7 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			LogFormat:                 opts.LogFormat,
 			Logger:                    logger,
 			WebhookClient:             webhookClient,
+			Notifications:             notifDisp,
 		}
 	}
 }
@@ -505,4 +517,55 @@ func (s *Services) PruneBucketMetrics(name string) {
 
 func From(ctx context.Context) *Services {
 	return laravel.ServicesOf[*Services](ctx)
+}
+
+type webhookTargetRow struct {
+	Name               string `db:"name"`
+	URL                string `db:"url"`
+	EncryptedSecret    string `db:"encrypted_secret"`
+	EncryptedAuthToken string `db:"encrypted_auth_token"`
+	Enabled            bool   `db:"enabled"`
+}
+
+func initNotificationsDispatcher(
+	opts Options,
+	app *laravel.App,
+	client *webhook.Client,
+	codec *webhook.SecretCodec,
+	reg *metrics.Registry,
+	logger *slog.Logger,
+) *notifications.Dispatcher {
+	resolver := notifications.TargetResolverFunc(func(ctx context.Context, name string) (notifications.ResolvedTarget, bool, error) {
+		if app == nil {
+			return notifications.ResolvedTarget{}, false, nil
+		}
+		row, err := db.SelectOne[webhookTargetRow](app.Context(ctx), `
+			SELECT name, url, encrypted_secret, encrypted_auth_token, enabled
+			FROM webhooks
+			WHERE name = ?
+		`, name)
+		if err != nil {
+			if db.IsNotFound(err) {
+				return notifications.ResolvedTarget{}, false, nil
+			}
+			return notifications.ResolvedTarget{}, false, err
+		}
+		return notifications.ResolvedTarget{
+			Name:               row.Name,
+			URL:                row.URL,
+			EncryptedSecret:    row.EncryptedSecret,
+			EncryptedAuthToken: row.EncryptedAuthToken,
+			Enabled:            row.Enabled,
+		}, true, nil
+	})
+	return notifications.NewDispatcher(notifications.Config{
+		Client:      client,
+		SecretCodec: codec,
+		Resolver:    resolver,
+		QueueSize:   opts.WebhookQueueSize,
+		Concurrency: opts.WebhookConcurrency,
+		Backoffs:    opts.WebhookBackoffs,
+		Metrics:     reg,
+		Logger:      logger,
+	})
 }

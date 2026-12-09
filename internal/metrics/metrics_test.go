@@ -718,6 +718,41 @@ func TestAuditMetricsBoundedLabels(t *testing.T) {
 	}
 }
 
+func TestWebhookNotificationMetricsBoundedLabels(t *testing.T) {
+	reg := metrics.NewRegistry()
+	reg.RecordS3Operation(metrics.S3OpGetBucketNotification, metrics.S3StatusOK)
+	reg.RecordS3Operation(metrics.S3OpPutBucketNotification, metrics.S3StatusOK)
+	reg.RecordWebhookDelivery(metrics.WebhookDeliverySucceeded)
+	reg.RecordWebhookDelivery(metrics.WebhookDeliveryRetrying)
+	reg.RecordWebhookDelivery(metrics.WebhookDeliveryFailed)
+	reg.RecordWebhookDelivery(metrics.WebhookDeliverySkipped)
+	reg.RecordWebhookDelivery("https://untrusted-target.example.com/secret")
+	reg.RecordWebhookDropped()
+	reg.RecordWebhookDropped()
+	reg.SetWebhookQueueDepth(7)
+
+	out := renderPrometheus(t, reg)
+	validatePrometheusText(t, out)
+	for _, want := range []string{
+		`snowy_s3_operations_total{operation="GetBucketNotificationConfiguration",status="ok"} 1`,
+		`snowy_s3_operations_total{operation="PutBucketNotificationConfiguration",status="ok"} 1`,
+		`snowy_webhook_deliveries_total{status="succeeded"} 1`,
+		`snowy_webhook_deliveries_total{status="retrying"} 1`,
+		`snowy_webhook_deliveries_total{status="failed"} 1`,
+		`snowy_webhook_deliveries_total{status="skipped"} 1`,
+		`snowy_webhook_deliveries_total{status="other"} 1`,
+		`snowy_webhook_dropped_total 2`,
+		`snowy_webhook_queue_depth 7`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing expected webhook metric %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "untrusted-target.example.com") {
+		t.Fatalf("unbounded target leaked into Prometheus metrics:\n%s", out)
+	}
+}
+
 func TestRecordHTTPRecords5xxOnAbortHandlerPanicAndUnverifiableBlobsGauge(t *testing.T) {
 	reg := metrics.NewRegistry()
 	reg.SetScrubberUnverifiableBlobs(4)

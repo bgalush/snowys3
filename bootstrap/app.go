@@ -31,6 +31,7 @@ import (
 	"github.com/bgalush/snowys3/internal/backups"
 	"github.com/bgalush/snowys3/internal/maintenance"
 	"github.com/bgalush/snowys3/internal/metrics"
+	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/sse"
@@ -108,7 +109,11 @@ type Config struct {
 	WebhookAllowedCIDRs       []string
 	WebhookAllowHTTP          *bool
 	WebhookTimeout            time.Duration
+	WebhookQueueSize          int
+	WebhookConcurrency        int
+	WebhookBackoffs           []time.Duration
 	WebhookClient             *webhook.Client
+	NotificationDispatcher    *notifications.Dispatcher
 	AuditWebhookURL           string
 	AuditWebhookSecret        string
 	AuditWebhookToken         string
@@ -390,6 +395,10 @@ func New(cfg Config) (*laravel.App, error) {
 		LogFormat:                 logFormat,
 		Logger:                    logger,
 		WebhookClient:             webhookClient,
+		WebhookQueueSize:          cfg.WebhookQueueSize,
+		WebhookConcurrency:        cfg.WebhookConcurrency,
+		WebhookBackoffs:           cfg.WebhookBackoffs,
+		Notifications:             cfg.NotificationDispatcher,
 	}
 
 	opts := buildOptions(allowedHosts, proxies, svcOpts)

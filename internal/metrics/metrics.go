@@ -72,6 +72,8 @@ const (
 	S3OpPutBucketWebsite           = "PutBucketWebsite"
 	S3OpDeleteBucketWebsite        = "DeleteBucketWebsite"
 	S3OpWebsiteServe               = "WebsiteServe"
+	S3OpGetBucketNotification      = "GetBucketNotificationConfiguration"
+	S3OpPutBucketNotification      = "PutBucketNotificationConfiguration"
 	S3OpListObjects                = "ListObjects"
 	S3OpListObjectsV2              = "ListObjectsV2"
 	S3OpPutObject                  = "PutObject"
@@ -167,6 +169,15 @@ const (
 	AuditSinkOther   = "other"
 )
 
+// Bounded outbound bucket event webhook delivery status label values.
+const (
+	WebhookDeliverySucceeded = "succeeded"
+	WebhookDeliveryRetrying  = "retrying"
+	WebhookDeliveryFailed    = "failed"
+	WebhookDeliverySkipped   = "skipped"
+	WebhookDeliveryOther     = "other"
+)
+
 var httpDurationBuckets = []float64{
 	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
 }
@@ -216,6 +227,8 @@ var allowedS3Operations = map[string]struct{}{
 	S3OpPutBucketWebsite:           {},
 	S3OpDeleteBucketWebsite:        {},
 	S3OpWebsiteServe:               {},
+	S3OpGetBucketNotification:      {},
+	S3OpPutBucketNotification:      {},
 	S3OpListObjects:                {},
 	S3OpListObjectsV2:              {},
 	S3OpPutObject:                  {},
@@ -364,6 +377,9 @@ type Registry struct {
 	auditEvents       map[auditEventKey]uint64
 	auditDropped      uint64
 	auditSinkErrors   map[string]uint64
+	webhookDeliveries map[string]uint64
+	webhookDropped    uint64
+	webhookQueueDepth int64
 	corruptedObjects  int64
 	corruptedBlobs    int64
 	unverifiableBlobs int64
@@ -373,15 +389,16 @@ type Registry struct {
 // NewRegistry creates an empty SnowyS3 Prometheus metrics registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		httpRequests:     make(map[httpReqKey]uint64),
-		httpDurations:    make(map[httpDurKey]*histogramSeries),
-		s3Operations:     make(map[s3OpKey]uint64),
-		authOutcomes:     make(map[authKey]uint64),
-		buckets:          make(map[string]bucketStats),
-		lifecycleRuns:    make(map[string]uint64),
-		lifecycleBuckets: make(map[string]lifecycleBucketStats),
-		auditEvents:      make(map[auditEventKey]uint64),
-		auditSinkErrors:  make(map[string]uint64),
+		httpRequests:      make(map[httpReqKey]uint64),
+		httpDurations:     make(map[httpDurKey]*histogramSeries),
+		s3Operations:      make(map[s3OpKey]uint64),
+		authOutcomes:      make(map[authKey]uint64),
+		buckets:           make(map[string]bucketStats),
+		lifecycleRuns:     make(map[string]uint64),
+		lifecycleBuckets:  make(map[string]lifecycleBucketStats),
+		auditEvents:       make(map[auditEventKey]uint64),
+		auditSinkErrors:   make(map[string]uint64),
+		webhookDeliveries: make(map[string]uint64),
 	}
 }
 
@@ -614,6 +631,40 @@ func (r *Registry) RecordAuditSinkError(sinkName string) {
 	r.mu.Unlock()
 }
 
+// RecordWebhookDelivery increments snowy_webhook_deliveries_total using a strictly bounded status enum.
+func (r *Registry) RecordWebhookDelivery(status string) {
+	if r == nil {
+		return
+	}
+	norm := normalizeWebhookDeliveryStatus(status)
+	r.mu.Lock()
+	r.webhookDeliveries[norm]++
+	r.mu.Unlock()
+}
+
+// RecordWebhookDropped increments snowy_webhook_dropped_total when an event cannot be queued.
+func (r *Registry) RecordWebhookDropped() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.webhookDropped++
+	r.mu.Unlock()
+}
+
+// SetWebhookQueueDepth updates snowy_webhook_queue_depth to the current in-memory queue depth.
+func (r *Registry) SetWebhookQueueDepth(depth int64) {
+	if r == nil {
+		return
+	}
+	if depth < 0 {
+		depth = 0
+	}
+	r.mu.Lock()
+	r.webhookQueueDepth = depth
+	r.mu.Unlock()
+}
+
 // SyncBuckets replaces all bucket-labeled gauges with the supplied snapshot,
 // automatically pruning any bucket series that no longer exist.
 func (r *Registry) SyncBuckets(buckets []storage.Bucket) {
@@ -837,6 +888,9 @@ type registrySnapshot struct {
 	auditEvents       []auditEventSample
 	auditDropped      uint64
 	auditSinkErrors   []auditSinkErrorSample
+	webhookDeliveries []webhookDeliverySample
+	webhookDropped    uint64
+	webhookQueueDepth int64
 	corruptedObjects  int64
 	corruptedBlobs    int64
 	unverifiableBlobs int64
@@ -851,6 +905,11 @@ type auditEventSample struct {
 type auditSinkErrorSample struct {
 	sink  string
 	value uint64
+}
+
+type webhookDeliverySample struct {
+	status string
+	value  uint64
 }
 
 type lifecycleRunSample struct {
@@ -905,6 +964,9 @@ func (r *Registry) snapshot() registrySnapshot {
 		auditEvents:       make([]auditEventSample, 0, len(r.auditEvents)),
 		auditDropped:      r.auditDropped,
 		auditSinkErrors:   make([]auditSinkErrorSample, 0, len(r.auditSinkErrors)),
+		webhookDeliveries: make([]webhookDeliverySample, 0, len(r.webhookDeliveries)),
+		webhookDropped:    r.webhookDropped,
+		webhookQueueDepth: r.webhookQueueDepth,
 		corruptedObjects:  r.corruptedObjects,
 		corruptedBlobs:    r.corruptedBlobs,
 		unverifiableBlobs: r.unverifiableBlobs,
@@ -945,6 +1007,9 @@ func (r *Registry) snapshot() registrySnapshot {
 	}
 	for sink, v := range r.auditSinkErrors {
 		snap.auditSinkErrors = append(snap.auditSinkErrors, auditSinkErrorSample{sink: sink, value: v})
+	}
+	for status, v := range r.webhookDeliveries {
+		snap.webhookDeliveries = append(snap.webhookDeliveries, webhookDeliverySample{status: status, value: v})
 	}
 
 	sortSnapshot(&snap)
@@ -995,6 +1060,9 @@ func sortSnapshot(snap *registrySnapshot) {
 	slices.SortFunc(snap.auditSinkErrors, func(a, b auditSinkErrorSample) int {
 		return cmp.Compare(a.sink, b.sink)
 	})
+	slices.SortFunc(snap.webhookDeliveries, func(a, b webhookDeliverySample) int {
+		return cmp.Compare(a.status, b.status)
+	})
 }
 
 // WritePrometheus writes all SnowyS3 and Go runtime metrics in Prometheus text format 0.0.4.
@@ -1013,6 +1081,7 @@ func (r *Registry) WritePrometheus(w io.Writer) error {
 	writeIntegrityMetrics(&buf, snap.corruptedObjects, snap.corruptedBlobs, snap.unverifiableBlobs, snap.scrubberLastRun)
 	writeLifecycleMetrics(&buf, snap.lifecycleRuns, snap.lifecycleBuckets)
 	writeAuditMetrics(&buf, snap.auditEvents, snap.auditDropped, snap.auditSinkErrors)
+	writeWebhookMetrics(&buf, snap.webhookDeliveries, snap.webhookDropped, snap.webhookQueueDepth)
 
 	_, err := w.Write(buf.Bytes())
 	return err
@@ -1217,6 +1286,28 @@ func writeAuditMetrics(buf *bytes.Buffer, events []auditEventSample, dropped uin
 	writeMetricHeader(buf, "snowy_audit_sink_errors_total", "Total number of audit sink write or reopen errors by bounded sink name.", "counter")
 	for _, se := range sinkErrors {
 		fmt.Fprintf(buf, "snowy_audit_sink_errors_total{sink=\"%s\"} %d\n", escapeLabelValue(se.sink), se.value)
+	}
+}
+
+func writeWebhookMetrics(buf *bytes.Buffer, deliveries []webhookDeliverySample, dropped uint64, queueDepth int64) {
+	writeMetricHeader(buf, "snowy_webhook_deliveries_total", "Total number of outbound bucket event webhook deliveries by bounded status.", "counter")
+	for _, d := range deliveries {
+		fmt.Fprintf(buf, "snowy_webhook_deliveries_total{status=\"%s\"} %d\n", escapeLabelValue(d.status), d.value)
+	}
+
+	writeMetricHeader(buf, "snowy_webhook_dropped_total", "Total number of bucket event notifications dropped because the in-memory delivery queue was full or closed.", "counter")
+	fmt.Fprintf(buf, "snowy_webhook_dropped_total %d\n", dropped)
+
+	writeMetricHeader(buf, "snowy_webhook_queue_depth", "Current number of bucket event notifications queued in memory awaiting delivery.", "gauge")
+	fmt.Fprintf(buf, "snowy_webhook_queue_depth %d\n", queueDepth)
+}
+
+func normalizeWebhookDeliveryStatus(status string) string {
+	switch status {
+	case WebhookDeliverySucceeded, WebhookDeliveryRetrying, WebhookDeliveryFailed, WebhookDeliverySkipped:
+		return status
+	default:
+		return WebhookDeliveryOther
 	}
 }
 
