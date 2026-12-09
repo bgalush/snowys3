@@ -38,8 +38,8 @@ jobs:
           want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
           want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
           prebaked_go="false"
-          if command -v go >/dev/null 2>&1; then
-            have_go=$(go env GOVERSION | sed 's/^go//')
+          if command -v go >/dev/null 2>&1 && raw_go=$(go env GOVERSION 2>/dev/null) && [ -n "$raw_go" ]; then
+            have_go=${raw_go#go}
             have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
             if [ "$have_mm" = "$want_mm" ]; then
               if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
@@ -54,14 +54,14 @@ jobs:
           echo "prebaked_go=${prebaked_go}" >> "$GITHUB_OUTPUT"
 
           prebaked_lint="false"
-          if command -v golangci-lint >/dev/null 2>&1 && golangci-lint version 2>/dev/null | grep -q '2\.15\.0'; then
+          if command -v golangci-lint >/dev/null 2>&1 && golangci-lint version 2>/dev/null | grep -Eq '(^|[^0-9])v?2\.15\.0([^0-9]|$)'; then
             prebaked_lint="true"
             echo "Using pre-baked golangci-lint 2.15.0"
           fi
           echo "prebaked_lint=${prebaked_lint}" >> "$GITHUB_OUTPUT"
 
           prebaked_openspec="false"
-          if command -v openspec >/dev/null 2>&1; then
+          if command -v openspec >/dev/null 2>&1 && openspec --version >/dev/null 2>&1; then
             prebaked_openspec="true"
             echo "Using pre-baked openspec"
           fi
@@ -126,7 +126,7 @@ jobs:
 
       - name: Run govulncheck
         run: |
-          if command -v govulncheck >/dev/null 2>&1; then
+          if command -v govulncheck >/dev/null 2>&1 && govulncheck -version 2>/dev/null | grep -Eq '(^|[^0-9])v?1\.10\.0([^0-9]|$)'; then
             govulncheck ./...
           else
             go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
@@ -134,7 +134,7 @@ jobs:
 
       - name: Validate OpenSpec specifications
         run: |
-          if command -v openspec >/dev/null 2>&1; then
+          if command -v openspec >/dev/null 2>&1 && openspec --version >/dev/null 2>&1; then
             openspec validate --all --strict
           else
             npx --yes @fission-ai/openspec validate --all --strict
@@ -153,8 +153,8 @@ jobs:
           want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
           want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
           prebaked_go="false"
-          if command -v go >/dev/null 2>&1; then
-            have_go=$(go env GOVERSION | sed 's/^go//')
+          if command -v go >/dev/null 2>&1 && raw_go=$(go env GOVERSION 2>/dev/null) && [ -n "$raw_go" ]; then
+            have_go=${raw_go#go}
             have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
             if [ "$have_mm" = "$want_mm" ]; then
               if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
@@ -208,8 +208,8 @@ jobs:
           want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
           want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
           prebaked_go="false"
-          if command -v go >/dev/null 2>&1; then
-            have_go=$(go env GOVERSION | sed 's/^go//')
+          if command -v go >/dev/null 2>&1 && raw_go=$(go env GOVERSION 2>/dev/null) && [ -n "$raw_go" ]; then
+            have_go=${raw_go#go}
             have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
             if [ "$have_mm" = "$want_mm" ]; then
               if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
@@ -257,8 +257,8 @@ jobs:
           want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
           want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
           prebaked_go="false"
-          if command -v go >/dev/null 2>&1; then
-            have_go=$(go env GOVERSION | sed 's/^go//')
+          if command -v go >/dev/null 2>&1 && raw_go=$(go env GOVERSION 2>/dev/null) && [ -n "$raw_go" ]; then
+            have_go=${raw_go#go}
             have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
             if [ "$have_mm" = "$want_mm" ]; then
               if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
@@ -306,8 +306,8 @@ jobs:
           want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
           want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
           prebaked_go="false"
-          if command -v go >/dev/null 2>&1; then
-            have_go=$(go env GOVERSION | sed 's/^go//')
+          if command -v go >/dev/null 2>&1 && raw_go=$(go env GOVERSION 2>/dev/null) && [ -n "$raw_go" ]; then
+            have_go=${raw_go#go}
             have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
             if [ "$have_mm" = "$want_mm" ]; then
               if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
@@ -355,8 +355,8 @@ jobs:
           want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
           want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
           prebaked_go="false"
-          if command -v go >/dev/null 2>&1; then
-            have_go=$(go env GOVERSION | sed 's/^go//')
+          if command -v go >/dev/null 2>&1 && raw_go=$(go env GOVERSION 2>/dev/null) && [ -n "$raw_go" ]; then
+            have_go=${raw_go#go}
             have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
             if [ "$have_mm" = "$want_mm" ]; then
               if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
