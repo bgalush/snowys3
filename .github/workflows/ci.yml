@@ -65,15 +65,7 @@ jobs:
       - name: Validate OpenSpec specifications
         run: npx --yes @fission-ai/openspec validate --all --strict
 
-      - name: Setup Zig (C compiler for Go race detector)
-        uses: mlugg/setup-zig@v2
-        with:
-          version: "0.14.1"
-
       - name: Run Go test suite with race detector
-        env:
-          CC: zig cc
-          CXX: zig c++
         run: go test -race -timeout 20m ./...
 
       - name: Build static binary
