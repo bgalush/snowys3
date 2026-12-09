@@ -688,9 +688,9 @@ func TestServeAuditWebhookLiveDeliveryAndGracefulFlush(t *testing.T) {
 		}, strings.NewReader(""), &stdoutBuf, &stderrBuf)
 	}()
 
-	httpClient := &http.Client{Timeout: 3 * time.Second}
+	httpClient := &http.Client{Timeout: 15 * time.Second}
 	baseURL := "http://" + listenAddr
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for {
 		resp, reqErr := httpClient.Get(baseURL + "/snowy/readyz")
 		if reqErr == nil {

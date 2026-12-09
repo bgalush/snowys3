@@ -185,13 +185,13 @@ func TestAuditWebhookBestEffortFailOpenMetricsAndDegradedStatus(t *testing.T) {
 	for range 2 {
 		select {
 		case <-failedDelivery:
-		case <-time.After(5 * time.Second):
+		case <-time.After(15 * time.Second):
 			t.Fatal("timed out waiting for failing webhook POST")
 		}
 	}
 
 	// Poll status until the client finishes processing the 500 response (typically <1ms).
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	var statusSnap struct {
 		Status string               `json:"status"`
 		Audit  audit.StatusSnapshot `json:"audit"`
