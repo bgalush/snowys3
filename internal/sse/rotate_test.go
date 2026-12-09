@@ -17,6 +17,7 @@ import (
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/sse"
+	"github.com/bgalush/snowys3/internal/webhook"
 	"github.com/bgalush/snowys3/tests"
 )
 
@@ -476,4 +477,108 @@ func TestRotateDatabaseKeysWorksOnPre0007SchemaWithoutWrappedDEK(t *testing.T) {
 		t.Fatalf("decode rotated pre-0007 cred failed: %q err=%v", string(dec), err)
 	}
 	clear(dec)
+}
+
+func TestRotateDatabaseKeysWebhooksDryRunIdempotentAndPartial(t *testing.T) {
+	client := tests.New(t)
+	ctx := client.Context()
+	gate := sqlitex.NewWriterGate()
+
+	kOld := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
+	kNew := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
+	kRogue := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
+
+	ringRotate, _ := sse.NewKeyRing(true, kNew, kOld)
+	credRotate, _ := s3auth.NewSecretCodec(true, kNew, kOld)
+
+	whOld, _ := webhook.NewSecretCodec(true, kOld)
+	whNew, _ := webhook.NewSecretCodec(true, kNew)
+	whRogue, _ := webhook.NewSecretCodec(true, kRogue)
+	whRotate, _ := webhook.NewSecretCodec(true, kNew, kOld)
+
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. Old key target (both secret and auth_token)
+	oldSec, _ := whOld.EncodeSecret("alpha", webhook.SecretFieldSigning, []byte("whsec_YWxwaGE="))
+	oldTok, _ := whOld.EncodeSecret("alpha", webhook.SecretFieldAuthToken, []byte("tok-alpha"))
+	// 2. Already-current key target
+	curSec, _ := whNew.EncodeSecret("bravo", webhook.SecretFieldSigning, []byte("whsec_YnJhdm8="))
+	// 3. No secrets target (should be ignored)
+	// 4. Undecryptable rogue target (should be counted in FailedWebhooks without blocking alpha)
+	rogueSec, _ := whRogue.EncodeSecret("charlie", webhook.SecretFieldSigning, []byte("whsec_cm9ndWU="))
+
+	for _, row := range []struct {
+		name, url, sec, tok string
+	}{
+		{"alpha", "https://hooks.example.com/a", oldSec, oldTok},
+		{"bravo", "https://hooks.example.com/b", curSec, ""},
+		{"empty", "https://hooks.example.com/e", "", ""},
+		{"charlie", "https://hooks.example.com/c", rogueSec, ""},
+	} {
+		if _, err := db.Exec(ctx, `
+			INSERT INTO webhooks (name, url, encrypted_secret, encrypted_auth_token, enabled, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 1, ?, ?)
+		`, row.name, row.url, row.sec, row.tok, now, now); err != nil {
+			t.Fatalf("insert webhook %s: %v", row.name, err)
+		}
+	}
+
+	// Dry-run counts without modifying rows.
+	dryRes, dryErr := sse.RotateDatabaseKeysWithOptions(ctx, gate, ringRotate, credRotate, sse.RotateOptions{
+		BatchSize:    2,
+		DryRun:       true,
+		WebhookCodec: whRotate,
+	})
+	if !errors.Is(dryErr, sse.ErrPartialRotation) {
+		t.Fatalf("dry-run err = %v, want ErrPartialRotation", dryErr)
+	}
+	if dryRes.RewrappedWebhooks != 1 || dryRes.SkippedCurrent != 1 || dryRes.FailedWebhooks != 1 || len(dryRes.FailedWebhookNames) != 1 || dryRes.FailedWebhookNames[0] != "charlie" {
+		t.Fatalf("dry-run res = %+v", dryRes)
+	}
+
+	// Real pass commits alpha and reports charlie failure.
+	res, err := sse.RotateDatabaseKeysWithOptions(ctx, gate, ringRotate, credRotate, sse.RotateOptions{
+		BatchSize:    2,
+		WebhookCodec: whRotate,
+	})
+	if !errors.Is(err, sse.ErrPartialRotation) {
+		t.Fatalf("real pass err = %v, want ErrPartialRotation", err)
+	}
+	if res.RewrappedWebhooks != 1 || res.SkippedCurrent != 1 || res.FailedWebhooks != 1 || len(res.FailedWebhookNames) != 1 || res.FailedWebhookNames[0] != "charlie" {
+		t.Fatalf("real pass res = %+v", res)
+	}
+
+	// Verify alpha now decrypts with kNew ONLY.
+	alphaRow, err := db.SelectOne[struct {
+		Sec string `db:"encrypted_secret"`
+		Tok string `db:"encrypted_auth_token"`
+	}](ctx, `SELECT encrypted_secret, encrypted_auth_token FROM webhooks WHERE name = 'alpha'`)
+	if err != nil {
+		t.Fatalf("select alpha: %v", err)
+	}
+	decSec, err := whNew.DecodeSecret("alpha", webhook.SecretFieldSigning, alphaRow.Sec)
+	if err != nil || string(decSec) != "whsec_YWxwaGE=" {
+		t.Fatalf("alpha secret under kNew = (%q, %v)", decSec, err)
+	}
+	clear(decSec)
+	decTok, err := whNew.DecodeSecret("alpha", webhook.SecretFieldAuthToken, alphaRow.Tok)
+	if err != nil || string(decTok) != "tok-alpha" {
+		t.Fatalf("alpha token under kNew = (%q, %v)", decTok, err)
+	}
+	clear(decTok)
+
+	// Delete rogue row and verify second pass is clean & idempotent.
+	if _, err := db.Exec(ctx, `DELETE FROM webhooks WHERE name = 'charlie'`); err != nil {
+		t.Fatalf("delete charlie: %v", err)
+	}
+	res2, err := sse.RotateDatabaseKeysWithOptions(ctx, gate, ringRotate, credRotate, sse.RotateOptions{
+		BatchSize:    2,
+		WebhookCodec: whRotate,
+	})
+	if err != nil {
+		t.Fatalf("second pass err = %v", err)
+	}
+	if res2.RewrappedWebhooks != 0 || res2.SkippedCurrent != 2 || res2.FailedWebhooks != 0 {
+		t.Fatalf("second pass res = %+v, want RewrappedWebhooks=0 SkippedCurrent=2", res2)
+	}
 }

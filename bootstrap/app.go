@@ -197,7 +197,7 @@ func New(cfg Config) (*laravel.App, error) {
 	if err != nil {
 		return nil, err
 	}
-	svcSecretKey, sseKeyRing, secretCodec, err := initEncryptionServices(cfg, secretKey, persistentKey)
+	svcSecretKey, sseKeyRing, secretCodec, webhookCodec, err := initEncryptionServices(cfg, secretKey, persistentKey)
 	if err != nil {
 		return nil, err
 	}
@@ -355,6 +355,7 @@ func New(cfg Config) (*laravel.App, error) {
 		SecretKey:                 svcSecretKey,
 		PreviousSecretKeys:        cfg.PreviousSecretKeys,
 		S3SecretCodec:             secretCodec,
+		WebhookSecretCodec:        webhookCodec,
 		SSEKeyRing:                sseKeyRing,
 		Dev:                       cfg.Dev,
 		WriterGate:                gate,
@@ -437,14 +438,15 @@ func resolveSecretKey(raw string) (string, bool, error) {
 	return "", false, errors.New("invalid secret key: must be a base64:-encoded 32-byte key, 64-char hex key, or 32 raw bytes")
 }
 
-func initEncryptionServices(cfg Config, secretKey string, persistentKey bool) (string, *sse.KeyRing, *s3auth.SecretCodec, error) {
+func initEncryptionServices(cfg Config, secretKey string, persistentKey bool) (string, *sse.KeyRing, *s3auth.SecretCodec, *webhook.SecretCodec, error) {
 	if len(cfg.PreviousSecretKeys) > 0 && !persistentKey {
-		return "", nil, nil, errors.New("previous-secret-keys requires a persistent secret-key")
+		return "", nil, nil, nil, errors.New("previous-secret-keys requires a persistent secret-key")
 	}
 
 	var (
 		svcSecretKey string
 		sseKeyRing   *sse.KeyRing
+		webhookCodec *webhook.SecretCodec
 		err          error
 	)
 	switch {
@@ -457,14 +459,26 @@ func initEncryptionServices(cfg Config, secretKey string, persistentKey bool) (s
 		sseKeyRing, err = sse.NewKeyRing(false, "")
 	}
 	if err != nil {
-		return "", nil, nil, fmt.Errorf("init sse keyring: %w", err)
+		return "", nil, nil, nil, fmt.Errorf("init sse keyring: %w", err)
 	}
 
 	secretCodec, err := s3auth.NewSecretCodec(persistentKey, svcSecretKey, cfg.PreviousSecretKeys...)
 	if err != nil {
-		return "", nil, nil, fmt.Errorf("init s3 secret codec: %w", err)
+		return "", nil, nil, nil, fmt.Errorf("init s3 secret codec: %w", err)
 	}
-	return svcSecretKey, sseKeyRing, secretCodec, nil
+
+	switch {
+	case persistentKey:
+		webhookCodec, err = webhook.NewSecretCodec(true, svcSecretKey, cfg.PreviousSecretKeys...)
+	case cfg.Dev:
+		webhookCodec, err = webhook.NewEphemeralSecretCodec()
+	default:
+		webhookCodec, err = webhook.NewSecretCodec(false, "")
+	}
+	if err != nil {
+		return "", nil, nil, nil, fmt.Errorf("init webhook secret codec: %w", err)
+	}
+	return svcSecretKey, sseKeyRing, secretCodec, webhookCodec, nil
 }
 
 func resolveHostsAndURL(cfg Config) ([]string, string, bool, error) {

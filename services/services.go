@@ -37,6 +37,7 @@ type Options struct {
 	SecretKey                 string
 	PreviousSecretKeys        []string
 	S3SecretCodec             *s3auth.SecretCodec
+	WebhookSecretCodec        *webhook.SecretCodec
 	SSEKeyRing                *sse.KeyRing
 	RotateMu                  *sync.Mutex
 	Dev                       bool
@@ -80,6 +81,7 @@ type Services struct {
 	Version                   string
 	HasPersistentSecretKey    bool
 	S3SecretCodec             *s3auth.SecretCodec
+	WebhookSecretCodec        *webhook.SecretCodec
 	SSEKeyRing                *sse.KeyRing
 	RotateMu                  *sync.Mutex
 	Dev                       bool
@@ -135,6 +137,7 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 		keyRing := initSSEKeyRing(opts)
 		casB, ftB, memB, store := initStorage(opts, dirs, gate, qm, keyRing, ttl)
 		codec := initSecretCodec(opts)
+		webhookCodec := initWebhookSecretCodec(opts)
 		reg := opts.Metrics
 		if reg == nil {
 			reg = metrics.NewRegistry()
@@ -174,6 +177,7 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			Version:                   build.Version,
 			HasPersistentSecretKey:    opts.HasPersistentSecretKey,
 			S3SecretCodec:             codec,
+			WebhookSecretCodec:        webhookCodec,
 			SSEKeyRing:                keyRing,
 			RotateMu:                  rotateMu,
 			Dev:                       opts.Dev,
@@ -327,6 +331,31 @@ func initSecretCodec(opts Options) *s3auth.SecretCodec {
 	codec, err := s3auth.NewSecretCodec(opts.HasPersistentSecretKey, opts.SecretKey, opts.PreviousSecretKeys...)
 	if err != nil {
 		panic(fmt.Errorf("services: initialize S3 secret codec: %w", err))
+	}
+	return codec
+}
+
+func initWebhookSecretCodec(opts Options) *webhook.SecretCodec {
+	if opts.WebhookSecretCodec != nil {
+		return opts.WebhookSecretCodec
+	}
+	if opts.HasPersistentSecretKey && opts.SecretKey != "" {
+		codec, err := webhook.NewSecretCodec(true, opts.SecretKey, opts.PreviousSecretKeys...)
+		if err != nil {
+			panic(fmt.Errorf("services: initialize webhook secret codec: %w", err))
+		}
+		return codec
+	}
+	if opts.Dev {
+		codec, err := webhook.NewEphemeralSecretCodec()
+		if err != nil {
+			panic(fmt.Errorf("services: initialize ephemeral webhook secret codec: %w", err))
+		}
+		return codec
+	}
+	codec, err := webhook.NewSecretCodec(false, "")
+	if err != nil {
+		panic(fmt.Errorf("services: initialize disabled webhook secret codec: %w", err))
 	}
 	return codec
 }

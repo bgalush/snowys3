@@ -1984,8 +1984,8 @@ func TestMigration0009UpgradeFrom0008AndRoundTrip(t *testing.T) {
 		t.Fatalf("insert 0008 multipart_upload: %v", err)
 	}
 
-	// Step 2: Run full Migrator (applies 0009 cleanly with existing rows).
-	fullMigrator := db.Migrator{DB: conn, Migrations: All}
+	// Step 2: Run Migrator up through 0009 (applies 0009 cleanly with existing rows).
+	fullMigrator := db.Migrator{DB: conn, Migrations: All[:9]}
 	ran, err = fullMigrator.Migrate(ctx)
 	if err != nil {
 		t.Fatalf("upgrade Migrate 0009: %v", err)
@@ -2070,5 +2070,114 @@ func TestMigration0009UpgradeFrom0008AndRoundTrip(t *testing.T) {
 	}
 	if got, err := db.SelectOne[string](ctx, "SELECT website_config FROM buckets WHERE id = ?", bucketID); err != nil || got != "" {
 		t.Fatalf("buckets.website_config after re-up = %q (err=%v), want ''", got, err)
+	}
+}
+
+func TestMigration0010UpgradeFrom0009AndRoundTrip(t *testing.T) {
+	conn, ctx := openMigrationTestDB(t)
+
+	// Step 1: Migrate only 0001..0009 to simulate an existing 0009 SQLite database.
+	v0009Migrator := db.Migrator{DB: conn, Migrations: All[:9]}
+	ran, err := v0009Migrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("0009 Migrate: %v", err)
+	}
+	if ran != 9 {
+		t.Fatalf("0009 Migrate ran = %d, want 9", ran)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	bucketID, err := db.Table("buckets").InsertGetID(ctx, db.Values{
+		"name":             "v0009-existing-bucket",
+		"storage_type":     "cas",
+		"anonymous_access": "private",
+		"created_at":       now,
+		"updated_at":       now,
+	})
+	if err != nil {
+		t.Fatalf("insert 0009 bucket: %v", err)
+	}
+
+	// Step 2: Run full Migrator (applies 0010 cleanly while preserving pre-existing data).
+	fullMigrator := db.Migrator{DB: conn, Migrations: All}
+	ran, err = fullMigrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("upgrade Migrate 0010: %v", err)
+	}
+	if ran != 1 {
+		t.Fatalf("upgrade Migrate 0010 ran = %d, want 1", ran)
+	}
+
+	if gotName, err := db.SelectOne[string](ctx, "SELECT name FROM buckets WHERE id = ?", bucketID); err != nil || gotName != "v0009-existing-bucket" {
+		t.Fatalf("pre-existing bucket after 0010 upgrade = %q (err=%v), want v0009-existing-bucket", gotName, err)
+	}
+
+	hasTable, err := conn.Schema().HasTable(ctx, "webhooks")
+	if err != nil || !hasTable {
+		t.Fatalf("HasTable(webhooks) = %v (err=%v), want true", hasTable, err)
+	}
+
+	// Step 3: Verify defaults (encrypted_secret='', encrypted_auth_token='', enabled=1).
+	if _, err := db.Exec(ctx, `
+		INSERT INTO webhooks (name, url, created_at, updated_at)
+		VALUES (?, ?, ?, ?)
+	`, "ops-alerts", "https://hooks.example.com/s3", now, now); err != nil {
+		t.Fatalf("insert webhook with defaults: %v", err)
+	}
+
+	type webhookRow struct {
+		Name               string `db:"name"`
+		URL                string `db:"url"`
+		EncryptedSecret    string `db:"encrypted_secret"`
+		EncryptedAuthToken string `db:"encrypted_auth_token"`
+		Enabled            int    `db:"enabled"`
+	}
+	got, err := db.SelectOne[webhookRow](ctx, `
+		SELECT name, url, encrypted_secret, encrypted_auth_token, enabled
+		FROM webhooks WHERE name = ?
+	`, "ops-alerts")
+	if err != nil {
+		t.Fatalf("select webhook: %v", err)
+	}
+	if got.URL != "https://hooks.example.com/s3" || got.EncryptedSecret != "" || got.EncryptedAuthToken != "" || got.Enabled != 1 {
+		t.Fatalf("webhook defaults = %+v, want url=https://hooks.example.com/s3 encrypted_secret='' encrypted_auth_token='' enabled=1", got)
+	}
+
+	// Step 4: Verify PRIMARY KEY uniqueness and NOT NULL constraints.
+	if _, err := db.Exec(ctx, `
+		INSERT INTO webhooks (name, url, created_at, updated_at)
+		VALUES (?, ?, ?, ?)
+	`, "ops-alerts", "https://hooks.example.com/dup", now, now); err == nil {
+		t.Fatal("expected PRIMARY KEY violation on duplicate webhooks.name")
+	}
+	for _, stmt := range []string{
+		`INSERT INTO webhooks (name, url, created_at, updated_at) VALUES ('null-url', NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00')`,
+		`UPDATE webhooks SET encrypted_secret = NULL WHERE name = 'ops-alerts'`,
+		`UPDATE webhooks SET encrypted_auth_token = NULL WHERE name = 'ops-alerts'`,
+		`UPDATE webhooks SET enabled = NULL WHERE name = 'ops-alerts'`,
+	} {
+		if _, err := db.Exec(ctx, stmt); err == nil {
+			t.Fatalf("expected NOT NULL constraint error for %s", stmt)
+		}
+	}
+
+	// Step 5: Verify Down -> Up round-trip of migration 0010.
+	if err := dropWebhookTargets(ctx); err != nil {
+		t.Fatalf("dropWebhookTargets: %v", err)
+	}
+	hasTable, err = conn.Schema().HasTable(ctx, "webhooks")
+	if err != nil {
+		t.Fatalf("HasTable(webhooks) after drop: %v", err)
+	}
+	if hasTable {
+		t.Fatal("webhooks table still exists after dropWebhookTargets")
+	}
+
+	if err := addWebhookTargets(ctx); err != nil {
+		t.Fatalf("addWebhookTargets (Up after Down): %v", err)
+	}
+	hasTable, err = conn.Schema().HasTable(ctx, "webhooks")
+	if err != nil || !hasTable {
+		t.Fatalf("webhooks table missing after re-up: has=%v err=%v", hasTable, err)
 	}
 }
