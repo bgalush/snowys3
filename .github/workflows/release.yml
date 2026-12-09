@@ -11,7 +11,7 @@ permissions:
 jobs:
   release-please:
     name: Release Please
-    runs-on: ubuntu-latest
+    runs-on: alvo-gvisor
     permissions:
       contents: write
       pull-requests: write

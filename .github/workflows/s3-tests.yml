@@ -25,7 +25,7 @@ concurrency:
 jobs:
   ceph-s3-tests:
     name: Ceph s3-tests (${{ matrix.backend }})
-    runs-on: ubuntu-latest
+    runs-on: alvo-gvisor
     timeout-minutes: 30
     strategy:
       fail-fast: false

@@ -1,0 +1,35 @@
+name: Test alvo-gvisor ARC runner
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: alvo-gvisor
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify gVisor kernel & workspace
+        run: |
+          uname -a
+          df -h /home/runner/_work
+
+      - name: Verify no Kubernetes ServiceAccount token is mounted
+        run: |
+          if [ -d /var/run/secrets/kubernetes.io/serviceaccount ]; then
+            echo "ERROR: SA token is mounted!" >&2
+            exit 1
+          fi
+          echo "OK: no SA token mounted"
+
+      - name: Verify public internet works & LAN egress is blocked
+        run: |
+          curl -fsSI https://api.github.com | head -n 1
+          if curl -s --max-time 3 http://10.80.0.251 >/dev/null 2>&1; then
+            echo "ERROR: LAN 10.80.0.251 was reachable!" >&2
+            exit 1
+          fi
+          echo "OK: LAN egress blocked by CiliumNetworkPolicy"

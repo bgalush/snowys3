@@ -13,7 +13,7 @@ jobs:
   pr-title:
     name: Conventional PR Title
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: alvo-gvisor
     permissions:
       pull-requests: read
     steps:
@@ -23,7 +23,7 @@ jobs:
 
   verify:
     name: Lint, Validate Specs, Test & Build
-    runs-on: ubuntu-latest
+    runs-on: alvo-gvisor
     steps:
       - uses: actions/checkout@v7
 
@@ -65,6 +65,12 @@ jobs:
       - name: Validate OpenSpec specifications
         run: npx --yes @fission-ai/openspec validate --all --strict
 
+      - name: Ensure C compiler for Go race detector
+        run: |
+          if ! command -v gcc >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc libc6-dev
+          fi
+
       - name: Run Go test suite with race detector
         run: go test -race -timeout 20m ./...
 
@@ -77,7 +83,7 @@ jobs:
 
   s3-conformance:
     name: S3 Compatibility Ratchet (Tigris)
-    runs-on: ubuntu-latest
+    runs-on: alvo-gvisor
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -86,6 +92,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Build static binary
         env:
