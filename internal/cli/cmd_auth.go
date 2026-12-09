@@ -84,6 +84,7 @@ func newClientCommands() []*cobra.Command {
 		newKeyCmd(),
 		newTokenCmd(),
 		newBackupCmd(),
+		newWebhookCmd(),
 		newProfileCmd(),
 	}
 }

@@ -1,0 +1,409 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/spf13/cobra"
+)
+
+type apiWebhook struct {
+	Name         string  `json:"name" yaml:"name"`
+	ARN          string  `json:"arn" yaml:"arn"`
+	URL          *string `json:"url,omitempty" yaml:"url,omitempty"`
+	Enabled      bool    `json:"enabled" yaml:"enabled"`
+	HasSecret    *bool   `json:"has_secret,omitempty" yaml:"has_secret,omitempty"`
+	HasAuthToken *bool   `json:"has_auth_token,omitempty" yaml:"has_auth_token,omitempty"`
+	CreatedAt    string  `json:"created_at" yaml:"created_at"`
+	UpdatedAt    string  `json:"updated_at" yaml:"updated_at"`
+}
+
+type apiWebhookTestResult struct {
+	Delivered  bool   `json:"delivered" yaml:"delivered"`
+	StatusCode int    `json:"status_code" yaml:"status_code"`
+	LatencyMS  int64  `json:"latency_ms" yaml:"latency_ms"`
+	Error      string `json:"error" yaml:"error"`
+}
+
+func newWebhookCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "webhook",
+		Short: "Manage admin-configured outbound webhook targets",
+	}
+	cmd.AddCommand(
+		newWebhookListCmd(),
+		newWebhookGetCmd(),
+		newWebhookCreateCmd(),
+		newWebhookUpdateCmd(),
+		newWebhookDeleteCmd(),
+		newWebhookTestCmd(),
+	)
+	return cmd
+}
+
+func newWebhookListCmd() *cobra.Command {
+	var cFlags clientFlagValues
+
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "List configured webhook targets",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			if err != nil {
+				return err
+			}
+			var targets []apiWebhook
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, "/snowy/api/v1/webhooks", nil, &targets); err != nil {
+				return err
+			}
+			if len(targets) == 0 {
+				return WriteEmptyList(cmd, cfg.Output, "webhooks")
+			}
+			if cfg.Output != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, targets)
+			}
+
+			isAdminView := targets[0].URL != nil
+			if isAdminView {
+				rows := make([][]string, len(targets))
+				for i, w := range targets {
+					rows[i] = []string{
+						w.Name,
+						w.ARN,
+						derefString(w.URL),
+						strconv.FormatBool(w.Enabled),
+						formatOptionalBool(w.HasSecret),
+						formatOptionalBool(w.HasAuthToken),
+						FormatTimestamp(w.CreatedAt),
+					}
+				}
+				return WriteTable(
+					cmd.OutOrStdout(),
+					os.LookupEnv,
+					[]string{"NAME", "ARN", "URL", "ENABLED", "SECRET", "AUTH_TOKEN", "CREATED"},
+					rows,
+				)
+			}
+
+			rows := make([][]string, len(targets))
+			for i, w := range targets {
+				rows[i] = []string{
+					w.Name,
+					w.ARN,
+					strconv.FormatBool(w.Enabled),
+					FormatTimestamp(w.CreatedAt),
+				}
+			}
+			return WriteTable(cmd.OutOrStdout(), os.LookupEnv, []string{"NAME", "ARN", "ENABLED", "CREATED"}, rows)
+		},
+	}
+
+	cFlags.bind(cmd.Flags())
+	return cmd
+}
+
+func newWebhookGetCmd() *cobra.Command {
+	var cFlags clientFlagValues
+
+	cmd := &cobra.Command{
+		Use:   "get <name>",
+		Short: "Get details for a webhook target",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			if err != nil {
+				return err
+			}
+			var target apiWebhook
+			path := "/snowy/api/v1/webhooks/" + url.PathEscape(args[0])
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &target); err != nil {
+				return err
+			}
+			return renderWebhookDetail(cmd, cfg.Output, target)
+		},
+	}
+
+	cFlags.bind(cmd.Flags())
+	return cmd
+}
+
+func newWebhookCreateCmd() *cobra.Command {
+	var cFlags clientFlagValues
+	var targetURL, secret, secretFile, authToken, authTokenFile string
+	var enabled, disabled bool
+
+	cmd := &cobra.Command{
+		Use:   "create <name>",
+		Short: "Create an admin-managed webhook target",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			if err != nil {
+				return err
+			}
+
+			if strings.TrimSpace(targetURL) == "" {
+				return errors.New("--url is required")
+			}
+			if cmd.Flags().Changed("enabled") && cmd.Flags().Changed("disabled") {
+				return errors.New("--enabled and --disabled cannot be set together")
+			}
+
+			resolvedSecret, hasSecret, err := resolveWebhookCredentialFlag(cmd, "secret", "secret-file", secret, secretFile)
+			if err != nil {
+				return err
+			}
+			resolvedToken, hasToken, err := resolveWebhookCredentialFlag(cmd, "auth-token", "auth-token-file", authToken, authTokenFile)
+			if err != nil {
+				return err
+			}
+
+			payload := map[string]any{
+				"name": args[0],
+				"url":  targetURL,
+			}
+			if hasSecret {
+				payload["secret"] = resolvedSecret
+			}
+			if hasToken {
+				payload["auth_token"] = resolvedToken
+			}
+			if cmd.Flags().Changed("disabled") {
+				payload["enabled"] = !disabled
+			} else if cmd.Flags().Changed("enabled") {
+				payload["enabled"] = enabled
+			}
+
+			var target apiWebhook
+			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/webhooks", payload, &target); err != nil {
+				return err
+			}
+			return renderWebhookDetail(cmd, cfg.Output, target)
+		},
+	}
+
+	cFlags.bind(cmd.Flags())
+	cmd.Flags().StringVar(&targetURL, "url", "", "Destination HTTP(S) webhook URL (required)")
+	cmd.Flags().StringVar(&secret, "secret", "", "Optional Standard Webhooks signing secret (raw or whsec_<base64>)")
+	cmd.Flags().StringVar(&secretFile, "secret-file", "", "Read signing secret from a file (mutually exclusive with --secret)")
+	cmd.Flags().StringVar(&authToken, "auth-token", "", "Optional Bearer authorization token")
+	cmd.Flags().StringVar(&authTokenFile, "auth-token-file", "", "Read Bearer authorization token from a file (mutually exclusive with --auth-token)")
+	cmd.Flags().BoolVar(&enabled, "enabled", true, "Enable the webhook target")
+	cmd.Flags().BoolVar(&disabled, "disabled", false, "Create the webhook target in a disabled state")
+	return cmd
+}
+
+func newWebhookUpdateCmd() *cobra.Command {
+	var cFlags clientFlagValues
+	var targetURL, secret, secretFile, authToken, authTokenFile string
+	var clearSecret, clearAuthToken, enabled, disabled bool
+
+	cmd := &cobra.Command{
+		Use:   "update <name>",
+		Short: "Update a webhook target's URL, enabled state, or encrypted credentials",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			if err != nil {
+				return err
+			}
+
+			if cmd.Flags().Changed("enabled") && cmd.Flags().Changed("disabled") {
+				return errors.New("--enabled and --disabled cannot be set together")
+			}
+
+			secretSet := cmd.Flags().Changed("secret") || cmd.Flags().Changed("secret-file")
+			if secretSet && clearSecret {
+				return errors.New("--clear-secret cannot be combined with --secret or --secret-file")
+			}
+			tokenSet := cmd.Flags().Changed("auth-token") || cmd.Flags().Changed("auth-token-file")
+			if tokenSet && clearAuthToken {
+				return errors.New("--clear-auth-token cannot be combined with --auth-token or --auth-token-file")
+			}
+
+			resolvedSecret, hasSecret, err := resolveWebhookCredentialFlag(cmd, "secret", "secret-file", secret, secretFile)
+			if err != nil {
+				return err
+			}
+			resolvedToken, hasToken, err := resolveWebhookCredentialFlag(cmd, "auth-token", "auth-token-file", authToken, authTokenFile)
+			if err != nil {
+				return err
+			}
+
+			payload := make(map[string]any)
+			if cmd.Flags().Changed("url") {
+				payload["url"] = targetURL
+			}
+			if cmd.Flags().Changed("disabled") {
+				payload["enabled"] = !disabled
+			} else if cmd.Flags().Changed("enabled") {
+				payload["enabled"] = enabled
+			}
+			if hasSecret {
+				payload["secret"] = resolvedSecret
+			} else if clearSecret {
+				payload["clear_secret"] = true
+			}
+			if hasToken {
+				payload["auth_token"] = resolvedToken
+			} else if clearAuthToken {
+				payload["clear_auth_token"] = true
+			}
+			if len(payload) == 0 {
+				return errors.New("at least one of --url, --enabled, --disabled, --secret, --secret-file, --clear-secret, --auth-token, --auth-token-file, or --clear-auth-token must be specified")
+			}
+
+			var target apiWebhook
+			path := "/snowy/api/v1/webhooks/" + url.PathEscape(args[0])
+			if _, err := client.DoJSON(cmd.Context(), http.MethodPatch, path, payload, &target); err != nil {
+				return err
+			}
+			return renderWebhookDetail(cmd, cfg.Output, target)
+		},
+	}
+
+	cFlags.bind(cmd.Flags())
+	cmd.Flags().StringVar(&targetURL, "url", "", "Updated destination HTTP(S) webhook URL")
+	cmd.Flags().StringVar(&secret, "secret", "", "Replacement Standard Webhooks signing secret")
+	cmd.Flags().StringVar(&secretFile, "secret-file", "", "Read replacement signing secret from a file")
+	cmd.Flags().BoolVar(&clearSecret, "clear-secret", false, "Remove any stored signing secret")
+	cmd.Flags().StringVar(&authToken, "auth-token", "", "Replacement Bearer authorization token")
+	cmd.Flags().StringVar(&authTokenFile, "auth-token-file", "", "Read replacement Bearer token from a file")
+	cmd.Flags().BoolVar(&clearAuthToken, "clear-auth-token", false, "Remove any stored Bearer authorization token")
+	cmd.Flags().BoolVar(&enabled, "enabled", false, "Enable (true) or disable (false) the webhook target")
+	cmd.Flags().BoolVar(&disabled, "disabled", false, "Disable (true) or enable (false) the webhook target")
+	return cmd
+}
+
+func newWebhookDeleteCmd() *cobra.Command {
+	var cFlags clientFlagValues
+	var yes bool
+
+	cmd := &cobra.Command{
+		Use:   "delete <name>",
+		Short: "Delete a webhook target",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			if err != nil {
+				return err
+			}
+			if err := ConfirmDestructive(cmd, yes, fmt.Sprintf("Delete webhook %q?", args[0])); err != nil {
+				return err
+			}
+			path := "/snowy/api/v1/webhooks/" + url.PathEscape(args[0])
+			if _, err := client.DoJSON(cmd.Context(), http.MethodDelete, path, nil, nil); err != nil {
+				return err
+			}
+			if cfg.Output != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": args[0]})
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted webhook %s.\n", args[0])
+			return err
+		},
+	}
+
+	cFlags.bind(cmd.Flags())
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
+	return cmd
+}
+
+func newWebhookTestCmd() *cobra.Command {
+	var cFlags clientFlagValues
+
+	cmd := &cobra.Command{
+		Use:   "test <name>",
+		Short: "Send a live s3:TestEvent ping to a webhook target",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			if err != nil {
+				return err
+			}
+			var res apiWebhookTestResult
+			path := "/snowy/api/v1/webhooks/" + url.PathEscape(args[0]) + "/test"
+			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, path, nil, &res); err != nil {
+				return err
+			}
+			if cfg.Output != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, res)
+			}
+			rows := [][2]string{
+				{"DELIVERED", strconv.FormatBool(res.Delivered)},
+				{"STATUS_CODE", strconv.Itoa(res.StatusCode)},
+				{"LATENCY_MS", strconv.FormatInt(res.LatencyMS, 10)},
+			}
+			if res.Error != "" {
+				rows = append(rows, [2]string{"ERROR", res.Error})
+			}
+			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, rows)
+		},
+	}
+
+	cFlags.bind(cmd.Flags())
+	return cmd
+}
+
+func resolveWebhookCredentialFlag(cmd *cobra.Command, valFlag, fileFlag, valRaw, fileRaw string) (string, bool, error) {
+	valChanged := cmd.Flags().Changed(valFlag)
+	fileChanged := cmd.Flags().Changed(fileFlag)
+	if valChanged && fileChanged {
+		return "", false, fmt.Errorf("--%s and --%s cannot be set together", valFlag, fileFlag)
+	}
+	if fileChanged {
+		v, err := readSecretKeyFile("--"+fileFlag, fileRaw)
+		if err != nil {
+			return "", false, err
+		}
+		return v, true, nil
+	}
+	if valChanged {
+		return valRaw, true, nil
+	}
+	return "", false, nil
+}
+
+func renderWebhookDetail(cmd *cobra.Command, format OutputFormat, w apiWebhook) error {
+	if format != OutputTable {
+		return WriteStructured(cmd.OutOrStdout(), format, w)
+	}
+	rows := [][2]string{
+		{"NAME", w.Name},
+		{"ARN", w.ARN},
+	}
+	if w.URL != nil {
+		rows = append(rows, [2]string{"URL", *w.URL})
+	}
+	rows = append(rows, [2]string{"ENABLED", strconv.FormatBool(w.Enabled)})
+	if w.HasSecret != nil {
+		rows = append(rows, [2]string{"HAS_SECRET", strconv.FormatBool(*w.HasSecret)})
+	}
+	if w.HasAuthToken != nil {
+		rows = append(rows, [2]string{"HAS_AUTH_TOKEN", strconv.FormatBool(*w.HasAuthToken)})
+	}
+	rows = append(rows,
+		[2]string{"CREATED", FormatTimestamp(w.CreatedAt)},
+		[2]string{"UPDATED", FormatTimestamp(w.UpdatedAt)},
+	)
+	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, rows)
+}
+
+func derefString(s *string) string {
+	if s == nil {
+		return "-"
+	}
+	return *s
+}
+
+func formatOptionalBool(b *bool) string {
+	if b == nil {
+		return "-"
+	}
+	return strconv.FormatBool(*b)
+}
