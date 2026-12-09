@@ -348,6 +348,7 @@ func (rc *requestContext) handleCompleteMultipartUpload() error {
 
 	rc.audit.bytesIn = obj.Size
 	rc.recordAuditObject(obj)
+	rc.emitObjectCreatedNotification(bkt, storage.EmittedObjectCreatedCompleteMultipartUpload, obj)
 	rc.w.Header().Set("ETag", QuoteETag(obj.ETag))
 	setWriteVersionHeader(rc.w, bkt, obj.VersionID)
 	if obj.SSECustomerAlgorithm != "" {

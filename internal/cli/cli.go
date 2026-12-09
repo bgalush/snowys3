@@ -164,6 +164,8 @@ func newServeCmd() *cobra.Command {
 				WebhookAllowedCIDRs:       cfg.WebhookAllowedCIDRs,
 				WebhookAllowHTTP:          &cfg.WebhookAllowHTTP,
 				WebhookTimeout:            cfg.WebhookTimeout,
+				WebhookQueueSize:          cfg.WebhookQueueSize,
+				WebhookConcurrency:        cfg.WebhookConcurrency,
 				AuditWebhookURL:           cfg.AuditWebhookURL,
 				AuditWebhookSecret:        cfg.AuditWebhookSecret,
 				AuditWebhookToken:         cfg.AuditWebhookToken,

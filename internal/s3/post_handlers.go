@@ -118,6 +118,7 @@ func (rc *requestContext) handlePostObject() error {
 	}
 	rc.audit.bytesIn = obj.Size
 	rc.recordAuditObject(obj)
+	rc.emitObjectCreatedNotification(bkt, storage.EmittedObjectCreatedPost, obj)
 
 	return rc.writePostUploadResponse(bkt, upload, obj, tags)
 }

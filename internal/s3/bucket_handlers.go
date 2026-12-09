@@ -1017,6 +1017,7 @@ func (rc *requestContext) deleteSingleBatchItem(cred *s3auth.Credential, bkt *st
 			Message:   apiErr.Message,
 		}
 	}
+	rc.emitObjectRemovedNotification(*bkt, item.Key, item.VersionID, out)
 	delObj := DeletedObject{
 		Key:       item.Key,
 		VersionID: item.VersionID,

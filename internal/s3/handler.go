@@ -117,6 +117,8 @@ func buildRouteTable() map[routeKey]routeEntry {
 		{targetBucket, http.MethodGet, subWebsite}:              {metrics.S3OpGetBucketWebsite, (*requestContext).handleGetBucketWebsite},
 		{targetBucket, http.MethodPut, subWebsite}:              {metrics.S3OpPutBucketWebsite, (*requestContext).handlePutBucketWebsite},
 		{targetBucket, http.MethodDelete, subWebsite}:           {metrics.S3OpDeleteBucketWebsite, (*requestContext).handleDeleteBucketWebsite},
+		{targetBucket, http.MethodGet, subNotification}:         {metrics.S3OpGetBucketNotification, (*requestContext).handleGetBucketNotification},
+		{targetBucket, http.MethodPut, subNotification}:         {metrics.S3OpPutBucketNotification, (*requestContext).handlePutBucketNotification},
 		{targetBucket, http.MethodGet, subPolicy}:               {metrics.S3OpGetBucketPolicy, (*requestContext).handleGetBucketPolicy},
 		{targetBucket, http.MethodPut, subPolicy}:               {metrics.S3OpPutBucketPolicy, (*requestContext).handlePutBucketPolicy},
 		{targetBucket, http.MethodDelete, subPolicy}:            {metrics.S3OpDeleteBucketPolicy, (*requestContext).handleDeleteBucketPolicy},
@@ -267,7 +269,7 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 	case targetBucket:
 		switch sub {
 		case subNone, subListType, subUploads, subLocation, subVersioning, subVersions, subTagging, subLifecycle,
-			subObjectLock, subEncryption, subPublicAccessBlock, subPolicyStatus, subWebsite, subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
+			subObjectLock, subEncryption, subPublicAccessBlock, subPolicyStatus, subWebsite, subNotification, subPolicy, subCORS, subDelete, subOwnershipControls, subACL:
 			return true
 		case subRetention, subLegalHold, subUploadID, subPartNumber, subPartNumberUploadID, subAttributes, subRenameObject:
 			return false
@@ -278,7 +280,7 @@ func subresourceValidForTarget(kind targetKind, sub subresourceKind) bool {
 		switch sub {
 		case subNone, subUploads, subTagging, subRetention, subLegalHold, subACL, subUploadID, subPartNumber, subPartNumberUploadID, subAttributes, subRenameObject:
 			return true
-		case subListType, subLocation, subVersioning, subVersions, subLifecycle, subObjectLock, subEncryption, subPublicAccessBlock, subPolicyStatus, subWebsite, subPolicy, subCORS, subDelete, subOwnershipControls:
+		case subListType, subLocation, subVersioning, subVersions, subLifecycle, subObjectLock, subEncryption, subPublicAccessBlock, subPolicyStatus, subWebsite, subNotification, subPolicy, subCORS, subDelete, subOwnershipControls:
 			return false
 		default:
 			return false
@@ -313,7 +315,7 @@ func validateVersionIDParam(target requestTarget, method string) error {
 	case subTagging, subRetention, subLegalHold, subACL, subAttributes:
 		return nil
 	case subListType, subUploads, subLocation, subVersioning, subVersions, subLifecycle,
-		subObjectLock, subEncryption, subPublicAccessBlock, subPolicyStatus, subWebsite, subPolicy, subCORS, subDelete, subOwnershipControls,
+		subObjectLock, subEncryption, subPublicAccessBlock, subPolicyStatus, subWebsite, subNotification, subPolicy, subCORS, subDelete, subOwnershipControls,
 		subUploadID, subPartNumberUploadID, subRenameObject:
 		return invalidArgError("versionId query parameter is not valid for this subresource.")
 	default:

@@ -12,6 +12,7 @@ import (
 	"github.com/bgalush/snowys3/handlers/bootstrap"
 	"github.com/bgalush/snowys3/handlers/bucketgrants"
 	"github.com/bgalush/snowys3/handlers/bucketlifecycle"
+	"github.com/bgalush/snowys3/handlers/bucketnotifications"
 	"github.com/bgalush/snowys3/handlers/bucketpab"
 	"github.com/bgalush/snowys3/handlers/buckets"
 	"github.com/bgalush/snowys3/handlers/bucketscan"
@@ -22,6 +23,7 @@ import (
 	"github.com/bgalush/snowys3/handlers/status"
 	"github.com/bgalush/snowys3/handlers/tokens"
 	"github.com/bgalush/snowys3/handlers/users"
+	"github.com/bgalush/snowys3/handlers/webhookdeliveries"
 	"github.com/bgalush/snowys3/handlers/webhooks"
 	"github.com/bgalush/snowys3/handlers/webhooktests"
 	"github.com/bgalush/snowys3/internal/openapi"
@@ -71,6 +73,9 @@ func API(route *routing.Router, _ *config.Config) {
 		route.Get("/buckets/{bucket}/website", bucketwebsite.Show)
 		route.Put("/buckets/{bucket}/website", bucketwebsite.Update)
 		route.Delete("/buckets/{bucket}/website", bucketwebsite.Destroy)
+		route.Get("/buckets/{bucket}/notifications", bucketnotifications.Show)
+		route.Put("/buckets/{bucket}/notifications", bucketnotifications.Update)
+		route.Delete("/buckets/{bucket}/notifications", bucketnotifications.Destroy)
 		route.Post("/buckets/{bucket}/scan", bucketscan.Store)
 		route.Get("/buckets/{bucket}/scan/{run_id}", bucketscan.Show)
 		route.Post("/buckets/{bucket}/lifecycle/run", bucketlifecycle.Store)
@@ -86,6 +91,7 @@ func API(route *routing.Router, _ *config.Config) {
 		route.Patch("/webhooks/{name}", webhooks.Update)
 		route.Delete("/webhooks/{name}", webhooks.Destroy)
 		route.Post("/webhooks/{name}/test", webhooktests.Store)
+		route.Get("/webhooks/{name}/deliveries", webhookdeliveries.Index)
 
 		route.Post("/encryption/rotate", encryption.Rotate)
 	})

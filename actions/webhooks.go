@@ -14,7 +14,9 @@ import (
 	"go.laravel.com/db"
 	"go.laravel.com/web"
 
+	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/sqlitex"
+	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/webhook"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
@@ -294,13 +296,41 @@ func UpdateWebhook(ctx context.Context, name string, in UpdateWebhookInput) (Web
 	return webhookViewForUser(row, models.CurrentUser(ctx)), nil
 }
 
-// DeleteWebhook deletes an admin-managed webhook target.
+// DeleteWebhook deletes an admin-managed webhook target, returning 409 Conflict
+// if any bucket's notification_config still references the target.
 func DeleteWebhook(ctx context.Context, name string) error {
 	if err := auth.Authorize(ctx, models.ManageWebhooks()); err != nil {
 		return err
 	}
 
-	return writerGate(ctx).Write(ctx, func(txCtx context.Context) error {
+	err := writerGate(ctx).Write(ctx, func(txCtx context.Context) error {
+		if _, err := findWebhookByName(txCtx, name); err != nil {
+			return err
+		}
+
+		type bucketNotifRow struct {
+			Name               string `db:"name"`
+			NotificationConfig string `db:"notification_config"`
+		}
+		rows, err := db.Select[bucketNotifRow](txCtx, `
+			SELECT name, notification_config
+			FROM buckets
+			WHERE notification_config != ''
+			ORDER BY name ASC
+		`)
+		if err != nil {
+			return fmt.Errorf("delete webhook: check bucket notification references: %w", err)
+		}
+		var refs []string
+		for _, row := range rows {
+			if storage.ReferencesWebhookTarget(row.NotificationConfig, name) {
+				refs = append(refs, row.Name)
+			}
+		}
+		if len(refs) > 0 {
+			return conflictErr(fmt.Sprintf("Webhook target %q is still referenced by bucket notification rules on: %s.", name, strings.Join(refs, ", ")))
+		}
+
 		deleted, err := db.Table("webhooks").Where("name", "=", name).Delete(txCtx)
 		if err != nil {
 			return fmt.Errorf("delete webhook: %w", err)
@@ -310,6 +340,13 @@ func DeleteWebhook(ctx context.Context, name string) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if svc := services.From(ctx); svc != nil && svc.Notifications != nil {
+		svc.Notifications.PruneTarget(name)
+	}
+	return nil
 }
 
 // TestWebhook sends a synchronous signed AWS S3 s3:TestEvent with CloudEvents v1.0 Binary
@@ -390,6 +427,22 @@ func TestWebhook(ctx context.Context, name, requestID string) (WebhookTestResult
 		LatencyMS:  resp.Duration.Milliseconds(),
 		Error:      "",
 	}, nil
+}
+
+// ListWebhookDeliveries returns the bounded in-memory recent delivery ring for
+// webhook target name ordered newest-first (admin or auditor only; zero SQLite writes).
+func ListWebhookDeliveries(ctx context.Context, name string) ([]notifications.DeliveryRecord, error) {
+	if err := auth.Authorize(ctx, models.ViewWebhookDeliveries()); err != nil {
+		return nil, err
+	}
+	if _, err := findWebhookByName(ctx, name); err != nil {
+		return nil, err
+	}
+	svc := services.From(ctx)
+	if svc == nil || svc.Notifications == nil {
+		return []notifications.DeliveryRecord{}, nil
+	}
+	return svc.Notifications.RecentDeliveries(name), nil
 }
 
 func findWebhookByName(ctx context.Context, name string) (models.Webhook, error) {

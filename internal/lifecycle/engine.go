@@ -13,6 +13,7 @@ import (
 	"go.laravel.com/date"
 
 	"github.com/bgalush/snowys3/internal/audit"
+	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/storage"
 )
 
@@ -38,6 +39,7 @@ type Engine struct {
 	BatchSize           int
 	MaxActionsPerBucket int
 	Audit               *audit.Dispatcher
+	Notifications       *notifications.Dispatcher
 	Logger              *slog.Logger
 }
 
@@ -327,7 +329,7 @@ func (e *Engine) evaluateKeyGroup(
 	var deletedNoncurrent map[string]struct{}
 	if len(plan.noncurrent) > 0 && len(noncurrent) > 0 {
 		var err error
-		deletedNoncurrent, err = e.evaluateNoncurrent(ctx, bkt.Name, group.Key, noncurrent, plan.noncurrent, now, opts, res)
+		deletedNoncurrent, err = e.evaluateNoncurrent(ctx, bkt, group.Key, noncurrent, plan.noncurrent, now, opts, res)
 		if err != nil {
 			return err
 		}
@@ -341,7 +343,7 @@ func (e *Engine) evaluateKeyGroup(
 	// and zero noncurrent versions remain beneath it).
 	if len(plan.deleteMarker) > 0 && latest.IsDeleteMarker {
 		remainingNoncurrent := len(noncurrent) - len(deletedNoncurrent)
-		if err := e.evaluateDeleteMarker(ctx, bkt.Name, group.Key, *latest, remainingNoncurrent > 0, plan.deleteMarker, opts, res); err != nil {
+		if err := e.evaluateDeleteMarker(ctx, bkt, group.Key, *latest, remainingNoncurrent > 0, plan.deleteMarker, now, opts, res); err != nil {
 			return err
 		}
 	}
@@ -362,7 +364,7 @@ func (e *Engine) evaluateKeyGroup(
 
 func (e *Engine) evaluateNoncurrent(
 	ctx context.Context,
-	bucketName string,
+	bkt storage.Bucket,
 	key string,
 	noncurrent []storage.LifecycleObjectVersion,
 	rules []Rule,
@@ -370,6 +372,7 @@ func (e *Engine) evaluateNoncurrent(
 	opts RunOptions,
 	res *BucketRunResult,
 ) (map[string]struct{}, error) {
+	bucketName := bkt.Name
 	// Deduplicate across all matching rules so each version ID is deleted at most once.
 	toDelete := make(map[string]struct{})
 	for _, rule := range rules {
@@ -438,6 +441,12 @@ func (e *Engine) evaluateNoncurrent(
 				continue
 			}
 			e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "")
+			var sizePtr *int64
+			if !v.IsDeleteMarker {
+				sz := v.Size
+				sizePtr = &sz
+			}
+			e.emitLifecycleNotification(bkt, storage.EmittedLifecycleExpirationDelete, key, v.VersionID, v.ETag, sizePtr, now, opts.RunID)
 		}
 		deleted[v.VersionID] = struct{}{}
 		res.ExpiredNoncurrentVersions++
@@ -450,14 +459,16 @@ func (e *Engine) evaluateNoncurrent(
 
 func (e *Engine) evaluateDeleteMarker(
 	ctx context.Context,
-	bucketName string,
+	bkt storage.Bucket,
 	key string,
 	latest storage.LifecycleObjectVersion,
 	hasNoncurrent bool,
 	rules []Rule,
+	now time.Time,
 	opts RunOptions,
 	res *BucketRunResult,
 ) error {
+	bucketName := bkt.Name
 	matched := false
 	for _, rule := range rules {
 		if rule.ShouldExpireDeleteMarker(latest.IsLatest, hasNoncurrent) && rule.Filter.MatchesObject(key, 0, nil) {
@@ -495,6 +506,7 @@ func (e *Engine) evaluateDeleteMarker(
 			return nil
 		}
 		e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireDeleteMarker", bucketName, key, latest.VersionID, "")
+		e.emitLifecycleNotification(bkt, storage.EmittedLifecycleExpirationDelete, key, latest.VersionID, "", nil, now, opts.RunID)
 	}
 	res.ExpiredDeleteMarkers++
 	return nil
@@ -559,6 +571,12 @@ func (e *Engine) evaluateCurrent(
 			verID = delOut.VersionID
 		}
 		e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireObject", bkt.Name, latest.Key, verID, "")
+		if delOut.DeleteMarker {
+			e.emitLifecycleNotification(bkt, storage.EmittedLifecycleExpirationDeleteMarkerCreated, latest.Key, verID, "", nil, now, opts.RunID)
+		} else {
+			sz := latest.Size
+			e.emitLifecycleNotification(bkt, storage.EmittedLifecycleExpirationDelete, latest.Key, verID, latest.ETag, &sz, now, opts.RunID)
+		}
 	}
 	res.ExpiredObjects++
 	res.BytesReclaimed += reclaimed
@@ -783,5 +801,22 @@ func (e *Engine) emitLifecycleOutcome(ctx context.Context, runID, action, bucket
 		Key:       key,
 		VersionID: versionID,
 		ErrorCode: errCode,
+	})
+}
+
+func (e *Engine) emitLifecycleNotification(bkt storage.Bucket, eventName, key, versionID, etag string, size *int64, eventTime time.Time, runID string) {
+	if e == nil || e.Notifications == nil || bkt.NotificationConfig == "" {
+		return
+	}
+	e.Notifications.Emit(bkt, notifications.Event{
+		EventName:       eventName,
+		EventTime:       eventTime.UTC(),
+		Bucket:          bkt.Name,
+		ObjectKey:       key,
+		ObjectSize:      size,
+		ObjectETag:      etag,
+		ObjectVersionID: versionID,
+		PrincipalID:     "snowy:lifecycle",
+		RequestID:       runID,
 	})
 }
