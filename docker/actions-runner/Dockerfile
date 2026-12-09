@@ -47,7 +47,8 @@ RUN mise trust /tmp/mise-root/mise.toml && mise trust /tmp/mise-site/mise.toml \
     && mise reshim \
     && mise use -g go:golang.org/x/vuln/cmd/govulncheck@v1.10.0 npm:@fission-ai/openspec@2.3.0 \
     && mise reshim \
-    && rm -rf /tmp/mise-root /tmp/mise-site /home/runner/.cache/mise /home/runner/.npm /home/runner/go/pkg/mod /home/runner/.cache/go-build
+    && go clean -modcache \
+    && rm -rf /tmp/mise-root /tmp/mise-site /home/runner/.cache/mise /home/runner/.npm /home/runner/.cache/go-build
 
 # Verify every pre-baked shim works outside /tmp/mise-* before pushing the image.
 RUN cd /tmp \
