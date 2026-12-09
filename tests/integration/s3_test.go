@@ -22,6 +22,8 @@ import (
 )
 
 func TestS3BucketOperationsAllBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 
@@ -146,6 +148,8 @@ func TestS3BucketOperationsAllBackends(t *testing.T) {
 }
 
 func TestS3ObjectLifecycleAndListingsAllBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t)
 	ctx := context.Background()
 	client := env.s3Client(env.adminKey)
@@ -550,6 +554,8 @@ func (c *chunkedCaptureTransport) last() capturedWireHeaders {
 }
 
 func TestS3CrossKindCopyAndStreamingChecksums(t *testing.T) {
+	t.Parallel()
+
 	// Use TLS so aws-sdk-go-v2 exercises real streaming aws-chunked trailing checksums!
 	env := startTestServer(t, withTLS(), withPersistentSecretKey())
 	ctx := context.Background()
@@ -717,6 +723,8 @@ func TestS3CrossKindCopyAndStreamingChecksums(t *testing.T) {
 }
 
 func TestS3MultipartLifecycleAllBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t)
 	ctx := context.Background()
 	client := env.s3Client(env.adminKey)
@@ -898,6 +906,8 @@ func TestS3MultipartLifecycleAllBackends(t *testing.T) {
 }
 
 func TestS3VirtualHostedRouting(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withS3Domain("s3.snowy.test"))
 	ctx := context.Background()
 
@@ -963,6 +973,8 @@ func TestS3VirtualHostedRouting(t *testing.T) {
 }
 
 func TestS3PresignedURLsAndBrowserPostUpload(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t)
 	ctx := context.Background()
 	client := env.s3Client(env.adminKey)
@@ -1163,6 +1175,8 @@ func TestS3PresignedURLsAndBrowserPostUpload(t *testing.T) {
 }
 
 func TestS3RenameObjectAndRBAC(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t)
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)

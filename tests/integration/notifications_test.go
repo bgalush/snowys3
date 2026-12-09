@@ -86,6 +86,8 @@ func waitForEvent(t *testing.T, col *eventCollector, timeout time.Duration, pred
 }
 
 func TestS3BucketNotificationsAllBackendsAndEvents(t *testing.T) {
+	t.Parallel()
+
 	signingSecret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("integ-notifications-hmac-32byte!"))
 	authToken := "integ-bearer-secret-42"
 
@@ -510,6 +512,8 @@ func TestS3BucketNotificationsAllBackendsAndEvents(t *testing.T) {
 }
 
 func TestS3VersionedDeleteMarkerAndLifecycleExpirationNotifications(t *testing.T) {
+	t.Parallel()
+
 	collector := &eventCollector{}
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -675,6 +679,8 @@ func TestS3VersionedDeleteMarkerAndLifecycleExpirationNotifications(t *testing.T
 }
 
 func TestS3NotificationsFaultInjectionAndGracefulDrain(t *testing.T) {
+	t.Parallel()
+
 	var (
 		flakyHits atomic.Int32
 		badHits   atomic.Int32

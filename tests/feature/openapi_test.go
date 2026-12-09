@@ -12,6 +12,8 @@ import (
 )
 
 func TestOpenAPISpecEndpointAndRouteCoverage(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 
 	client.GetJSON("/snowy/api/v1/openapi.json").
@@ -79,6 +81,8 @@ func TestOpenAPISpecEndpointAndRouteCoverage(t *testing.T) {
 }
 
 func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
+	t.Parallel()
+
 	var rawDoc map[string]any
 	if err := json.Unmarshal(openapi.Spec, &rawDoc); err != nil {
 		t.Fatalf("unmarshal openapi.Spec: %v", err)
@@ -208,6 +212,8 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 }
 
 func TestOpenAPILinkedFromLandingPage(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 
 	client.Get("/snowy").

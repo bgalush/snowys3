@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"go.laravel.com/hash"
+
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/webhook"
 )
@@ -142,6 +144,7 @@ func TestWebhookCLILiveCRUDTestAndRoleCatalog(t *testing.T) {
 	srv, err := server.New(ctx, server.Config{
 		DataDir:                t.TempDir(),
 		Dev:                    true,
+		HashingRounds:          hash.MinRounds,
 		BootstrapAdminUsername: "admin",
 		BootstrapAdminPassword: "cli-admin-password-123",
 		WebhookAllowHTTP:       &allowHTTP,

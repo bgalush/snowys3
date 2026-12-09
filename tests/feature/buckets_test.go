@@ -23,6 +23,8 @@ func newBucketsTestClient(t testing.TB, with ...laraveltest.Option) *laraveltest
 }
 
 func TestBucketsUnauthenticatedAndRBACCRUD(t *testing.T) {
+	t.Parallel()
+
 	client := newBucketsTestClient(t)
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "ops-admin" })
@@ -295,6 +297,8 @@ func TestBucketsUnauthenticatedAndRBACCRUD(t *testing.T) {
 }
 
 func TestBucketsMemberCreationFlagAndQuotaCeilings(t *testing.T) {
+	t.Parallel()
+
 	client := newBucketsTestClient(t)
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "ops-admin" })
@@ -422,6 +426,8 @@ func TestBucketsMemberCreationFlagAndQuotaCeilings(t *testing.T) {
 }
 
 func TestBucketsMemoryRAMSyncAndNonEmptyDelete(t *testing.T) {
+	t.Parallel()
+
 	client := newBucketsTestClient(t)
 
 	alice := client.Create(factories.User, func(u *models.User) { u.Username = "alice" })
@@ -521,6 +527,8 @@ func TestBucketsMemoryRAMSyncAndNonEmptyDelete(t *testing.T) {
 }
 
 func TestBucketsForceDeleteAcrossBackendsAndRBAC(t *testing.T) {
+	t.Parallel()
+
 	client := newBucketsTestClient(t)
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "force-admin" })
@@ -628,6 +636,8 @@ func TestBucketsForceDeleteAcrossBackendsAndRBAC(t *testing.T) {
 }
 
 func TestBucketsForceDeleteWithExpiredMultipartUpload(t *testing.T) {
+	t.Parallel()
+
 	client := newBucketsTestClient(t)
 
 	alice := client.Create(factories.User, func(u *models.User) { u.Username = "expired-mp-alice" })
@@ -679,6 +689,8 @@ func TestBucketsForceDeleteWithExpiredMultipartUpload(t *testing.T) {
 }
 
 func TestBucketsObjectLockCreateFieldsAndForceDeleteGuardrails(t *testing.T) {
+	t.Parallel()
+
 	client := newBucketsTestClient(t)
 	ctx := client.Context()
 	svc := services.From(ctx)

@@ -11,6 +11,8 @@ import (
 )
 
 func TestBucketWebsiteControlPlaneCRUDRBACAndValidation(t *testing.T) {
+	t.Parallel()
+
 	client := newBucketsTestClient(t)
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "web-admin" })
@@ -117,6 +119,8 @@ func TestBucketWebsiteControlPlaneCRUDRBACAndValidation(t *testing.T) {
 }
 
 func TestBucketWebsiteControlPlaneStrictAuditModeFailClosed(t *testing.T) {
+	t.Parallel()
+
 	client := newBucketsTestClient(t)
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "web-strict-admin" })
 

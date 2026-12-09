@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/spf13/pflag"
+	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/internal/server"
 )
@@ -30,6 +31,8 @@ func lookupFromMap(m map[string]string) func(string) (string, bool) {
 }
 
 func TestServeWebhookQueueAndConcurrencyConfigResolution(t *testing.T) {
+	t.Parallel()
+
 	// Defaults.
 	fs := pflag.NewFlagSet("serve", pflag.ContinueOnError)
 	var flags serveFlagValues
@@ -116,6 +119,7 @@ func TestBucketNotificationAndWebhookDeliveriesCLILive(t *testing.T) {
 	srv, err := server.New(ctx, server.Config{
 		DataDir:                t.TempDir(),
 		Dev:                    true,
+		HashingRounds:          hash.MinRounds,
 		BootstrapAdminUsername: "admin",
 		BootstrapAdminPassword: "cli-notif-password-123",
 		WebhookAllowHTTP:       &allowHTTP,

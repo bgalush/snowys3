@@ -399,6 +399,8 @@ func (m *casObjectLockMachine) Check(t *rapid.T) {
 }
 
 func TestCASObjectLockRapidProperties(t *testing.T) {
+	t.Parallel()
+
 	base := t.TempDir()
 	dirs, err := layout.Resolve(layout.Options{DataDir: base})
 	if err != nil {

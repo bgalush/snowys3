@@ -58,20 +58,22 @@ func DefaultTrustedProxies() []string {
 }
 
 type Config struct {
-	DataDir                   string
-	DBDir                     string
-	CASDir                    string
-	BucketsDir                string
-	BackupDir                 string
-	ListenAddr                string
-	PublicURL                 string
-	S3Domain                  string
-	SecretKey                 string
-	PreviousSecretKeys        []string
-	AllowedHosts              []string
-	TrustedProxies            []string
-	Dev                       bool
-	WorkerConcurrency         int
+	DataDir            string
+	DBDir              string
+	CASDir             string
+	BucketsDir         string
+	BackupDir          string
+	ListenAddr         string
+	PublicURL          string
+	S3Domain           string
+	SecretKey          string
+	PreviousSecretKeys []string
+	AllowedHosts       []string
+	TrustedProxies     []string
+	Dev                bool
+	WorkerConcurrency  int
+	// HashingRounds overrides the bcrypt cost factor when > 0 (test-only; never expose via CLI flags or env vars).
+	HashingRounds             int
 	DefaultBucketType         storage.StorageType
 	AllowMemberBucketCreate   bool
 	DefaultBlockPublicAccess  bool
@@ -251,6 +253,9 @@ func New(cfg Config) (*laravel.App, error) {
 	lcfg.Workflow.Store = "database"
 	lcfg.Cache.Store = "memory"
 	lcfg.Session.Driver = "memory"
+	if cfg.HashingRounds > 0 {
+		lcfg.Hashing.Rounds = cfg.HashingRounds
+	}
 
 	gate := sqlitex.NewWriterGate()
 	qm := quota.NewManager(quota.Config{

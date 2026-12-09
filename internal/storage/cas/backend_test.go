@@ -188,6 +188,8 @@ func md5HexBytes(data []byte) string {
 }
 
 func TestBucketLifecycleStagingRegistryAndErrors(t *testing.T) {
+	t.Parallel()
+
 	env := newTestEnv(t, true, nil)
 
 	if env.backend.Kind() != storage.StorageCAS {
@@ -279,6 +281,8 @@ func TestBucketLifecycleStagingRegistryAndErrors(t *testing.T) {
 }
 
 func TestPutGetDedup0444AndEagerUnlink(t *testing.T) {
+	t.Parallel()
+
 	// Test with DevMode: false to exercise Sync + SyncDir durability paths.
 	env := newTestEnv(t, false, nil)
 	mustCreateBucket(t, env, "bucket-a", 0, 0)
@@ -407,6 +411,8 @@ func TestPutGetDedup0444AndEagerUnlink(t *testing.T) {
 }
 
 func TestZeroByteObjectAndDiscontinuousRangeReads(t *testing.T) {
+	t.Parallel()
+
 	env := newTestEnv(t, true, nil)
 	mustCreateBucket(t, env, "range-bucket", 0, 0)
 
@@ -508,6 +514,8 @@ func TestZeroByteObjectAndDiscontinuousRangeReads(t *testing.T) {
 }
 
 func TestMultipartLifecycleBoundsAndCleanup(t *testing.T) {
+	t.Parallel()
+
 	env := newTestEnv(t, true, nil)
 	mustCreateBucket(t, env, "mp-bucket", 0, 1)
 
@@ -748,6 +756,8 @@ func TestMultipartLifecycleBoundsAndCleanup(t *testing.T) {
 }
 
 func TestZeroCopyCopyObjectAndUploadPartCopy(t *testing.T) {
+	t.Parallel()
+
 	env := newTestEnv(t, true, nil)
 	mustCreateBucket(t, env, "src", 0, 0)
 	mustCreateBucket(t, env, "dst", 0, 0)
@@ -933,6 +943,8 @@ func TestZeroCopyCopyObjectAndUploadPartCopy(t *testing.T) {
 }
 
 func TestRenameObjectPreconditionsAndOverwrite(t *testing.T) {
+	t.Parallel()
+
 	env := newTestEnv(t, true, nil)
 	mustCreateBucket(t, env, "ren", 0, 2)
 
@@ -1024,6 +1036,8 @@ func TestRenameObjectPreconditionsAndOverwrite(t *testing.T) {
 }
 
 func TestCorruptedBlobHealingAndMissingBlobDetection(t *testing.T) {
+	t.Parallel()
+
 	env := newTestEnv(t, true, nil)
 	mustCreateBucket(t, env, "heal", 0, 0)
 
@@ -1102,6 +1116,8 @@ func TestCorruptedBlobHealingAndMissingBlobDetection(t *testing.T) {
 }
 
 func TestListObjectsV2CollateBinaryAndDelimiter(t *testing.T) {
+	t.Parallel()
+
 	env := newTestEnv(t, true, nil)
 	mustCreateBucket(t, env, "list-b", 0, 0)
 
@@ -1204,6 +1220,8 @@ func TestListObjectsV2CollateBinaryAndDelimiter(t *testing.T) {
 }
 
 func TestConcurrentDedupVsEagerUnlinkAndPreconditions(t *testing.T) {
+	t.Parallel()
+
 	env := newTestEnv(t, true, nil)
 	mustCreateBucket(t, env, "race-a", 0, 0)
 	mustCreateBucket(t, env, "race-b", 0, 0)
@@ -1303,6 +1321,8 @@ func TestConcurrentDedupVsEagerUnlinkAndPreconditions(t *testing.T) {
 }
 
 func TestQuotaAndDiskFloorIntegration(t *testing.T) {
+	t.Parallel()
+
 	freeMap := map[string]int64{
 		"db":  5000,
 		"cas": 5000,
@@ -1389,6 +1409,8 @@ func (r *chunkGateReader) Read(p []byte) (int, error) {
 }
 
 func TestConcurrentPutObjectAndCopyObjectMaxBytes(t *testing.T) {
+	t.Parallel()
+
 	env := newTestEnv(t, true, nil)
 	mustCreateBucket(t, env, "src-cap", 0, 0)
 	mustCreateBucket(t, env, "dst-cap", 100, 0)
@@ -1451,6 +1473,8 @@ func TestConcurrentPutObjectAndCopyObjectMaxBytes(t *testing.T) {
 }
 
 func TestConcurrentUnknownLengthPutAndUploadPartCopyMaxBytes(t *testing.T) {
+	t.Parallel()
+
 	env := newTestEnv(t, true, nil)
 	mustCreateBucket(t, env, "src-mp", 0, 0)
 	mustCreateBucket(t, env, "dst-mp", 100, 0)
@@ -1591,6 +1615,8 @@ func TestConcurrentUnknownLengthPutAndUploadPartCopyMaxBytes(t *testing.T) {
 }
 
 func TestGetObjectPreconditionPrecedenceOverRange(t *testing.T) {
+	t.Parallel()
+
 	env := newTestEnv(t, true, nil)
 	mustCreateBucket(t, env, "prec-b", 0, 0)
 
@@ -1636,6 +1662,8 @@ func TestGetObjectPreconditionPrecedenceOverRange(t *testing.T) {
 }
 
 func TestCASUploadPartCopyPayloadMD5AndOverwriteAtCeiling(t *testing.T) {
+	t.Parallel()
+
 	env := newTestEnv(t, true, nil)
 	mustCreateBucket(t, env, "src-b", 0, 0)
 	mustCreateBucket(t, env, "dst-b", 0, 0)
@@ -1768,6 +1796,8 @@ func TestCASUploadPartCopyPayloadMD5AndOverwriteAtCeiling(t *testing.T) {
 }
 
 func TestCASMultiSegmentReaderPinnedAcrossConcurrentDelete(t *testing.T) {
+	t.Parallel()
+
 	env := newTestEnv(t, true, nil)
 	mustCreateBucket(t, env, "pin-b", 0, 0)
 

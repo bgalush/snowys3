@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"go.laravel.com/db"
+	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/database/factories"
 	statushandler "github.com/bgalush/snowys3/handlers/status"
@@ -33,6 +34,8 @@ func randomMasterKeyB64(t *testing.T) string {
 }
 
 func TestEncryptionRotateAPIRBACAndUnkeyedRejection(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "rot-admin" })
@@ -71,12 +74,15 @@ func doEncServerJSON(t *testing.T, srv *server.Server, method, path, token, body
 }
 
 func TestEncryptionRotateAPIZeroDowntimeAndRewrapLifecycle(t *testing.T) {
+	t.Parallel()
+
 	dataDir := t.TempDir()
 	key1 := randomMasterKeyB64(t)
 	key2 := randomMasterKeyB64(t)
 
 	// Phase 1: Boot with key1, create admin token, encrypted S3 credential, and SSE-S3 object.
 	srv1, err := server.New(t.Context(), server.Config{
+		HashingRounds:          hash.MinRounds,
 		DataDir:                dataDir,
 		SecretKey:              key1,
 		BootstrapAdminUsername: "rotadmin",
@@ -142,6 +148,7 @@ func TestEncryptionRotateAPIZeroDowntimeAndRewrapLifecycle(t *testing.T) {
 
 	// Phase 2: Restart with key2 + previous=[key1]; verify zero-downtime read + rotate re-wrap.
 	srv2, err := server.New(t.Context(), server.Config{
+		HashingRounds:      hash.MinRounds,
 		DataDir:            dataDir,
 		SecretKey:          key2,
 		PreviousSecretKeys: []string{key1},
@@ -213,8 +220,9 @@ func TestEncryptionRotateAPIZeroDowntimeAndRewrapLifecycle(t *testing.T) {
 
 	// Phase 3: Restart with ONLY key2 (key1 removed!) — BOTH objects & cred1 remain readable!
 	srv3, err := server.New(t.Context(), server.Config{
-		DataDir:   dataDir,
-		SecretKey: key2,
+		HashingRounds: hash.MinRounds,
+		DataDir:       dataDir,
+		SecretKey:     key2,
 	})
 	if err != nil {
 		t.Fatalf("server.New(key2 only): %v", err)
@@ -262,12 +270,15 @@ func fetchStoredSecretForTest(t *testing.T, ctx context.Context, accessKeyID str
 }
 
 func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
+	t.Parallel()
+
 	dataDir := t.TempDir()
 	key1 := randomMasterKeyB64(t)
 	key2 := randomMasterKeyB64(t)
 
 	// 1. Seed a valid SSE-S3 object and S3 credential under key1.
 	srv1, err := server.New(t.Context(), server.Config{
+		HashingRounds:          hash.MinRounds,
 		DataDir:                dataDir,
 		SecretKey:              key1,
 		BootstrapAdminUsername: "rot-bad-admin",
@@ -313,6 +324,7 @@ func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
 
 	// 2. Restart with key2 + previous key1 and insert a malformed blob row (id before/after valid row).
 	srv, err := server.New(t.Context(), server.Config{
+		HashingRounds:      hash.MinRounds,
 		DataDir:            dataDir,
 		SecretKey:          key2,
 		PreviousSecretKeys: []string{key1},
@@ -381,12 +393,15 @@ func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
 }
 
 func TestScrubberWrongMasterKeySurfacesUnverifiableNotCorrupted(t *testing.T) {
+	t.Parallel()
+
 	dataDir := t.TempDir()
 	key1 := randomMasterKeyB64(t)
 	keyWrong := randomMasterKeyB64(t)
 
 	// 1. Boot with key1 and write an SSE-S3 object.
 	srv1, err := server.New(t.Context(), server.Config{
+		HashingRounds:          hash.MinRounds,
 		DataDir:                dataDir,
 		SecretKey:              key1,
 		BootstrapAdminUsername: "scrub-enc-admin",
@@ -413,6 +428,7 @@ func TestScrubberWrongMasterKeySurfacesUnverifiableNotCorrupted(t *testing.T) {
 
 	// 2. Boot with wrong key (simulating fat-fingered --previous-secret-keys) and run scrubber job.
 	srv2, err := server.New(t.Context(), server.Config{
+		HashingRounds: hash.MinRounds,
 		DataDir:       dataDir,
 		SecretKey:     keyWrong,
 		MetricsPublic: true,

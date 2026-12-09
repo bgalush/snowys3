@@ -15,6 +15,8 @@ import (
 )
 
 func TestParsers(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		in   string
 		want int64
@@ -74,6 +76,8 @@ func TestParsers(t *testing.T) {
 }
 
 func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
+	t.Parallel()
+
 	secretFile := filepath.Join(t.TempDir(), "secret.txt")
 	if err := os.WriteFile(secretFile, []byte("  super-secret-value-at-least-32-chars!! \n"), 0o600); err != nil {
 		t.Fatalf("write secret file: %v", err)
@@ -188,6 +192,8 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 }
 
 func TestServeConfigValidationFailures(t *testing.T) {
+	t.Parallel()
+
 	cases := []struct {
 		name string
 		args []string
@@ -220,6 +226,8 @@ func TestServeConfigValidationFailures(t *testing.T) {
 }
 
 func TestHostCommandsDoNotAdvertiseClientFlags(t *testing.T) {
+	t.Parallel()
+
 	root := cli.NewRootCmd(strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
 
 	forbidden := []string{"addr", "token", "profile", "access-key", "ca-cert", "insecure", "output", "version"}
@@ -323,6 +331,8 @@ func TestServeRejectsInvalidWatchSpec(t *testing.T) {
 }
 
 func TestServeAllFlagsActivated(t *testing.T) {
+	t.Parallel()
+
 	cfg, err := parseServeFlags(t, []string{
 		"--default-bucket-type=filetree",
 		"--watch=photos,media",
@@ -389,6 +399,8 @@ func TestServeAllFlagsActivated(t *testing.T) {
 }
 
 func TestServeConfigPreviousSecretKeysPrecedenceAndRedaction(t *testing.T) {
+	t.Parallel()
+
 	kCur := strings.Repeat("a", 64)
 	kPrev1 := strings.Repeat("b", 64)
 	kPrev2 := strings.Repeat("c", 64)

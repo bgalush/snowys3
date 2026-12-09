@@ -57,6 +57,8 @@ func doControlPlaneJSON(t *testing.T, client *http.Client, method, url, token st
 }
 
 func TestWebhookTargetLiveTestEventSigningCloudEventsAndFaults(t *testing.T) {
+	t.Parallel()
+
 	signingSecret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("live-test-event-hmac-secret-32b!"))
 	authToken := "bearer-live-test-token-99"
 	querySecret := "never-leak-query-param-xyz"
@@ -215,6 +217,8 @@ func TestWebhookTargetLiveTestEventSigningCloudEventsAndFaults(t *testing.T) {
 }
 
 func TestWebhookTargetSSRFFailureReportingAndMasterKeyRotation(t *testing.T) {
+	t.Parallel()
+
 	key1 := randomIntegrationMasterKey(t)
 	key2 := randomIntegrationMasterKey(t)
 	key3 := randomIntegrationMasterKey(t)

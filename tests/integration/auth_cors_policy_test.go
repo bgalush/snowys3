@@ -18,6 +18,8 @@ import (
 )
 
 func TestS3ScopedCredentialsAndResticPrefixRBAC(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withAllowMemberBucketCreate(false))
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
@@ -227,6 +229,8 @@ func TestS3ScopedCredentialsAndResticPrefixRBAC(t *testing.T) {
 }
 
 func TestS3BucketPolicyAnonymousAndNoFallback(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t)
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
@@ -411,6 +415,8 @@ func TestS3BucketPolicyAnonymousAndNoFallback(t *testing.T) {
 }
 
 func TestS3BucketCORSAndUnsignedPreflight(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t)
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
@@ -560,6 +566,8 @@ func TestS3BucketCORSAndUnsignedPreflight(t *testing.T) {
 }
 
 func TestS3ExpiredTokenAndUnsupportedSubresources(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t)
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
@@ -615,6 +623,8 @@ func TestS3ExpiredTokenAndUnsupportedSubresources(t *testing.T) {
 }
 
 func TestS3MetricsAndDeletedBucketPruning(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t)
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)

@@ -16,6 +16,8 @@ import (
 )
 
 func TestFeatureHarnessIsolatesStorageDirs(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	ctx := client.Context()
 	svc := services.From(ctx)
@@ -36,6 +38,8 @@ func TestFeatureHarnessIsolatesStorageDirs(t *testing.T) {
 }
 
 func TestMultipartTTLExpiryEnforcementAndReaperJob(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	svc := services.From(client.Context())
 	if svc == nil || svc.Store == nil {

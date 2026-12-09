@@ -23,6 +23,8 @@ import (
 )
 
 func TestS3BucketWebsiteCRUDAndRBACAcrossBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withDevMode(), withAllowMemberBucketCreate(true))
 	ctx := context.Background()
 
@@ -166,6 +168,8 @@ func TestS3BucketWebsiteCRUDAndRBACAcrossBackends(t *testing.T) {
 }
 
 func TestS3ObjectWebsiteRedirectLocationAllPaths(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withDevMode())
 	ctx := context.Background()
 	adminS3 := env.s3Client(env.adminKey)
@@ -411,6 +415,8 @@ func TestS3ObjectWebsiteRedirectLocationAllPaths(t *testing.T) {
 }
 
 func TestLiveWebsiteServingPrecedenceSecurityAndSemantics(t *testing.T) {
+	t.Parallel()
+
 	sink := &pabRecordingAuditSink{}
 	env := startTestServer(t,
 		withDevMode(),
@@ -926,6 +932,8 @@ func TestLiveWebsiteServingPrecedenceSecurityAndSemantics(t *testing.T) {
 }
 
 func TestS3WebsiteStrictAuditClassification(t *testing.T) {
+	t.Parallel()
+
 	sink := &pabRecordingAuditSink{}
 	env := startTestServer(t,
 		withDevMode(),

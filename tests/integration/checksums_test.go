@@ -85,6 +85,8 @@ func assertNoGetChecksum(t *testing.T, g *s3.GetObjectOutput, label string) {
 }
 
 func TestS3FlexibleChecksumsSinglePartAndCopyAllBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 	client := env.s3Client(env.adminKey, func(o *s3.Options) {
@@ -252,6 +254,8 @@ func TestS3FlexibleChecksumsSinglePartAndCopyAllBackends(t *testing.T) {
 }
 
 func TestS3FlexibleChecksumsMultipartAllBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 	client := env.s3Client(env.adminKey, func(o *s3.Options) {
@@ -561,6 +565,8 @@ func runFullObjectMultipartChecksumCase(
 }
 
 func TestS3FiletreeOutOfBandScanInvalidatesChecksumsAndParts(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageFiletree))
 	ctx := context.Background()
 	client := env.s3Client(env.adminKey, func(o *s3.Options) {

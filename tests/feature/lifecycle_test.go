@@ -19,6 +19,8 @@ import (
 )
 
 func TestControlPlaneLifecycleRunRBACDryRunTimeTravelAndMetrics(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	ctx := client.Context()
 	svc := services.From(ctx)
@@ -203,6 +205,8 @@ func TestControlPlaneLifecycleRunRBACDryRunTimeTravelAndMetrics(t *testing.T) {
 }
 
 func TestControlPlaneLifecycleRunRecordsPartialMetricsOnError(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	ctx := client.Context()
 	svc := services.From(ctx)
@@ -275,6 +279,8 @@ func TestControlPlaneLifecycleRunRecordsPartialMetricsOnError(t *testing.T) {
 }
 
 func TestControlPlaneLifecycleRunSkipsLockedVersionsWithTimeTravel(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	ctx := client.Context()
 	svc := services.From(ctx)

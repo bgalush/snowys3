@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"go.laravel.com/db"
+	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/database/factories"
 	"github.com/bgalush/snowys3/internal/audit"
@@ -60,6 +61,8 @@ func (s *memoryAuditSink) snapshot() ([]audit.Event, [][]byte) {
 }
 
 func TestWebhookTargetsCRUDRBACAndValidation(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "wh-admin" })
@@ -221,7 +224,10 @@ func TestWebhookTargetsCRUDRBACAndValidation(t *testing.T) {
 }
 
 func TestWebhookProductionUnkeyedRejectsSecretsAndHTTP(t *testing.T) {
+	t.Parallel()
+
 	srv, err := server.New(t.Context(), server.Config{
+		HashingRounds:          hash.MinRounds,
 		DataDir:                t.TempDir(),
 		Dev:                    false,
 		BootstrapAdminUsername: "prodadmin",
@@ -274,8 +280,11 @@ func TestWebhookProductionUnkeyedRejectsSecretsAndHTTP(t *testing.T) {
 }
 
 func TestWebhookControlAuditAndStrictFailClosed(t *testing.T) {
+	t.Parallel()
+
 	sink := &memoryAuditSink{}
 	srv, err := server.New(t.Context(), server.Config{
+		HashingRounds:          hash.MinRounds,
 		DataDir:                t.TempDir(),
 		Dev:                    true,
 		BootstrapAdminUsername: "auditadmin",

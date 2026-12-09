@@ -17,6 +17,8 @@ import (
 )
 
 func TestS3BucketLifecycleConfigurationAndRunAllBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
@@ -175,6 +177,8 @@ func TestS3BucketLifecycleConfigurationAndRunAllBackends(t *testing.T) {
 }
 
 func TestS3BucketLifecycleRBAC(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withAllowMemberBucketCreate(true))
 	ctx := context.Background()
 
@@ -240,6 +244,8 @@ func TestS3BucketLifecycleRBAC(t *testing.T) {
 }
 
 func TestS3LifecycleExpirationHeaderAllOperationsAndBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
@@ -606,6 +612,8 @@ func TestS3LifecycleExpirationHeaderAllOperationsAndBackends(t *testing.T) {
 }
 
 func TestS3LifecycleExpirationHeaderVersionedCurrentVsNoncurrent(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
@@ -728,6 +736,8 @@ func TestS3LifecycleExpirationHeaderVersionedCurrentVsNoncurrent(t *testing.T) {
 }
 
 func TestS3LifecycleExpirationHeaderZeroSQLiteWritesOnRead(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS), withDisableBackgroundWorkers())
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)

@@ -17,6 +17,8 @@ import (
 )
 
 func TestLoginSuccessUniformRejectionsAndTokenNameValidation(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	alice := client.Create(factories.User, func(u *models.User) {
 		u.Username = "alice"
@@ -105,6 +107,8 @@ func TestLoginSuccessUniformRejectionsAndTokenNameValidation(t *testing.T) {
 }
 
 func TestLoginDualKeyRateLimitingAndTravelRecovery(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	alice := client.Create(factories.User, func(u *models.User) {
 		u.Username = "alice"
@@ -180,6 +184,8 @@ func TestLoginDualKeyRateLimitingAndTravelRecovery(t *testing.T) {
 }
 
 func TestLogoutRevokesOnlyPresentingTokenAndWhoami(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	alice := client.Create(factories.User, func(u *models.User) {
 		u.Username = "alice"

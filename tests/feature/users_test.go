@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"go.laravel.com/db"
+	"go.laravel.com/hash"
 	"go.laravel.com/model"
 
 	"github.com/bgalush/snowys3/actions"
@@ -23,6 +24,8 @@ import (
 )
 
 func TestUsersRBACServiceConstraintsAndSelfPasswordUpdate(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 
 	admin := client.Create(factories.Admin, func(u *models.User) {
@@ -185,6 +188,8 @@ func TestUsersRBACServiceConstraintsAndSelfPasswordUpdate(t *testing.T) {
 }
 
 func TestLastHumanAdminConflictProtectionAndBucketOwnershipRestrict(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 
 	soleAdmin := client.Create(factories.Admin, func(u *models.User) {
@@ -230,7 +235,10 @@ func TestLastHumanAdminConflictProtectionAndBucketOwnershipRestrict(t *testing.T
 }
 
 func TestConcurrentLastHumanAdminDemotionAndDeletionRace(t *testing.T) {
+	t.Parallel()
+
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:          hash.MinRounds,
 		DataDir:                t.TempDir(),
 		WorkerConcurrency:      1,
 		Dev:                    false,

@@ -14,6 +14,8 @@ import (
 )
 
 func TestReapExpiredS3CredentialsJob(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	client.FreezeSecond()
 

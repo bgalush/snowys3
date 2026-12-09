@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"go.laravel.com/db"
+	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/internal/server"
@@ -22,8 +23,11 @@ import (
 )
 
 func TestProductionBootstrapTokenRedemptionAndRejection(t *testing.T) {
+	t.Parallel()
+
 	var stderr bytes.Buffer
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		WorkerConcurrency: 1,
 		Dev:               false,
@@ -127,8 +131,11 @@ func TestProductionBootstrapTokenRedemptionAndRejection(t *testing.T) {
 }
 
 func TestConcurrentBootstrapRace(t *testing.T) {
+	t.Parallel()
+
 	var stderr bytes.Buffer
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		WorkerConcurrency: 1,
 		Dev:               false,
@@ -195,10 +202,13 @@ func TestConcurrentBootstrapRace(t *testing.T) {
 }
 
 func TestDeclarativeBootstrapAdminIdempotentOnRestart(t *testing.T) {
+	t.Parallel()
+
 	dataDir := t.TempDir()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	srv1, err := server.New(context.Background(), server.Config{
+		HashingRounds:          hash.MinRounds,
 		DataDir:                dataDir,
 		WorkerConcurrency:      1,
 		Dev:                    false,
@@ -224,6 +234,7 @@ func TestDeclarativeBootstrapAdminIdempotentOnRestart(t *testing.T) {
 
 	// Restart on the same DataDir with a different bootstrap password: must be a no-op.
 	srv2, err := server.New(context.Background(), server.Config{
+		HashingRounds:          hash.MinRounds,
 		DataDir:                dataDir,
 		WorkerConcurrency:      1,
 		Dev:                    false,
@@ -259,8 +270,11 @@ func TestDeclarativeBootstrapAdminIdempotentOnRestart(t *testing.T) {
 }
 
 func TestDevBootstrapAdminStderrSeeding(t *testing.T) {
+	t.Parallel()
+
 	var stderr bytes.Buffer
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		WorkerConcurrency: 1,
 		Dev:               true,

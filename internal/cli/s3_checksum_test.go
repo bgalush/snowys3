@@ -21,6 +21,8 @@ import (
 )
 
 func TestParseS3ChecksumAlgorithmAndFlagValidation(t *testing.T) {
+	t.Parallel()
+
 	validCases := []struct {
 		raw  string
 		want types.ChecksumAlgorithm
@@ -94,6 +96,8 @@ func TestParseS3ChecksumAlgorithmAndFlagValidation(t *testing.T) {
 }
 
 func TestS3StatChecksumExtractionAndTableSanitization(t *testing.T) {
+	t.Parallel()
+
 	if alg, typ, val := extractHeadObjectChecksum(nil); alg != "" || typ != "" || val != "" {
 		t.Fatalf("extractHeadObjectChecksum(nil) = (%q, %q, %q), want empty", alg, typ, val)
 	}

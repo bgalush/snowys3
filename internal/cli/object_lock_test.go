@@ -135,6 +135,8 @@ func TestObjectLockFlagValidationAndParsers(t *testing.T) {
 }
 
 func TestS3StatLockTableSanitizationAndOmission(t *testing.T) {
+	t.Parallel()
+
 	// Empty lock fields are omitted from both table and JSON.
 	var plainBuf bytes.Buffer
 	plain := s3StatResult{

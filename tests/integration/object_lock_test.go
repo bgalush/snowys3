@@ -23,6 +23,8 @@ import (
 )
 
 func TestS3ObjectLockCoreLifecycleAndBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
@@ -500,6 +502,8 @@ func TestS3ObjectLockCoreLifecycleAndBackends(t *testing.T) {
 }
 
 func TestS3ObjectLockFiletreeRejection(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageFiletree))
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
@@ -528,6 +532,8 @@ func TestS3ObjectLockFiletreeRejection(t *testing.T) {
 }
 
 func TestS3ObjectLockBackupSafeRBACAndAnonymousOmission(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withAllowMemberBucketCreate(true))
 	ctx := context.Background()
 
@@ -705,6 +711,8 @@ func TestS3ObjectLockBackupSafeRBACAndAnonymousOmission(t *testing.T) {
 }
 
 func TestS3ObjectLockIntegrityHeaderEnforcement(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey())
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)

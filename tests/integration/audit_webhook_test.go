@@ -30,6 +30,8 @@ type capturedWebhookBatch struct {
 }
 
 func TestAuditWebhookBestEffortBatchHMACBearerAndShutdownFlush(t *testing.T) {
+	t.Parallel()
+
 	secret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("audit-webhook-integration-secret!"))
 	token := "siem-bearer-token-42"
 	batches := make(chan capturedWebhookBatch, 16)
@@ -151,6 +153,8 @@ func TestAuditWebhookBestEffortBatchHMACBearerAndShutdownFlush(t *testing.T) {
 }
 
 func TestAuditWebhookBestEffortFailOpenMetricsAndDegradedStatus(t *testing.T) {
+	t.Parallel()
+
 	failedDelivery := make(chan struct{}, 16)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -241,6 +245,8 @@ func TestAuditWebhookBestEffortFailOpenMetricsAndDegradedStatus(t *testing.T) {
 }
 
 func TestAuditWebhookStrictFailClosedAndMultiSinkQuorum(t *testing.T) {
+	t.Parallel()
+
 	t.Run("strict webhook-only rejects PutObject with 503 before mutating when receiver fails", func(t *testing.T) {
 		var returnCode atomic.Int32
 		returnCode.Store(http.StatusOK)

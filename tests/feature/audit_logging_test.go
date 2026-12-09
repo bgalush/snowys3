@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"go.laravel.com/hash"
+
 	statushandler "github.com/bgalush/snowys3/handlers/status"
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/lifecycle"
@@ -172,10 +174,13 @@ func bootstrapTestServerAdmin(t *testing.T, srv *server.Server, bootstrapStderr 
 }
 
 func TestAuditConfigDefaultsAndValidation(t *testing.T) {
+	t.Parallel()
+
 	// Prod defaults: AuditLevel=mutations, AuditMode=best-effort, LogFormat=json.
 	var prodLog syncBuffer
 	var prodAudit syncBuffer
 	prodSrv, err := server.New(t.Context(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		Dev:               false,
 		BootstrapStderr:   io.Discard,
@@ -204,6 +209,7 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 
 	// Dev defaults: AuditLevel=off, LogFormat=text.
 	devSrv, err := server.New(t.Context(), server.Config{
+		HashingRounds:   hash.MinRounds,
 		DataDir:         t.TempDir(),
 		Dev:             true,
 		BootstrapStderr: io.Discard,
@@ -226,6 +232,7 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 	// hmac PII redaction MUST fail startup without a persistent --secret-key (both prod and dev).
 	for _, dev := range []bool{false, true} {
 		_, err := server.New(t.Context(), server.Config{
+			HashingRounds:     hash.MinRounds,
 			DataDir:           t.TempDir(),
 			Dev:               dev,
 			BootstrapStderr:   io.Discard,
@@ -241,6 +248,7 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 
 	// Invalid log level/format rejected eagerly.
 	if _, err := server.New(t.Context(), server.Config{
+		HashingRounds:   hash.MinRounds,
 		DataDir:         t.TempDir(),
 		Dev:             true,
 		BootstrapStderr: io.Discard,
@@ -249,6 +257,7 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 		t.Fatal("expected error for invalid LogLevel")
 	}
 	if _, err := server.New(t.Context(), server.Config{
+		HashingRounds:   hash.MinRounds,
 		DataDir:         t.TempDir(),
 		Dev:             true,
 		BootstrapStderr: io.Discard,
@@ -259,12 +268,15 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 }
 
 func TestControlPlaneAuditTraceparentTrustedIPAndZeroSecretLeakage(t *testing.T) {
+	t.Parallel()
+
 	var auditBuf syncBuffer
 	var logBuf syncBuffer
 	var bootBuf bytes.Buffer
 
 	secretKey, _ := newTestMasterKey(t)
 	srv, err := server.New(t.Context(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		SecretKey:         secretKey,
 		TrustedProxies:    []string{"127.0.0.1/8"},
@@ -392,11 +404,14 @@ func TestControlPlaneAuditTraceparentTrustedIPAndZeroSecretLeakage(t *testing.T)
 }
 
 func TestControlPlaneStrictModePreMutation503ProbeExemptionAndMultiSinkQuorum(t *testing.T) {
+	t.Parallel()
+
 	sinkA := &toggleSink{name: "file"}
 	sinkB := &toggleSink{name: "stdout"}
 	var bootBuf bytes.Buffer
 
 	srv, err := server.New(t.Context(), server.Config{
+		HashingRounds:   hash.MinRounds,
 		DataDir:         t.TempDir(),
 		BootstrapStderr: &bootBuf,
 		AuditLevel:      "control",
@@ -493,11 +508,14 @@ func TestControlPlaneStrictModePreMutation503ProbeExemptionAndMultiSinkQuorum(t 
 }
 
 func TestBestEffortFailOpenAndFileSinkReopen(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	auditPath := filepath.Join(dir, "audit-logs", "audit.jsonl")
 	var bootBuf bytes.Buffer
 
 	srv, err := server.New(t.Context(), server.Config{
+		HashingRounds:   hash.MinRounds,
 		DataDir:         filepath.Join(dir, "data"),
 		BootstrapStderr: &bootBuf,
 		AuditLevel:      "control",
@@ -574,6 +592,7 @@ func TestBestEffortFailOpenAndFileSinkReopen(t *testing.T) {
 	var failBoot bytes.Buffer
 	var failLog syncBuffer
 	beSrv, err := server.New(t.Context(), server.Config{
+		HashingRounds:   hash.MinRounds,
 		DataDir:         filepath.Join(dir, "data-be"),
 		BootstrapStderr: &failBoot,
 		AuditLevel:      "control",
@@ -612,11 +631,14 @@ func TestBestEffortFailOpenAndFileSinkReopen(t *testing.T) {
 }
 
 func TestBackgroundMutatorsAuditAndStrictPauseGuard(t *testing.T) {
+	t.Parallel()
+
 	sink := &toggleSink{name: "file"}
 	var logBuf syncBuffer
 	var bootBuf bytes.Buffer
 
 	srv, err := server.New(t.Context(), server.Config{
+		HashingRounds:   hash.MinRounds,
 		DataDir:         t.TempDir(),
 		BootstrapStderr: &bootBuf,
 		AuditLevel:      "mutations",
@@ -758,6 +780,8 @@ func TestBackgroundMutatorsAuditAndStrictPauseGuard(t *testing.T) {
 }
 
 func TestAuditWebhookSinkRoutingAndStatusRedaction(t *testing.T) {
+	t.Parallel()
+
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.WriteHeader(http.StatusOK)
@@ -797,6 +821,7 @@ func TestAuditWebhookSinkRoutingAndStatusRedaction(t *testing.T) {
 				logPath = filepath.Join(dir, tc.logPath)
 			}
 			srv, err := server.New(t.Context(), server.Config{
+				HashingRounds:       hash.MinRounds,
 				DataDir:             filepath.Join(dir, "data"),
 				BootstrapStderr:     &bootBuf,
 				AuditLevel:          "control",
@@ -837,6 +862,7 @@ func TestAuditWebhookSinkRoutingAndStatusRedaction(t *testing.T) {
 
 	// Production server rejects http:// audit webhook URL without AllowHTTP.
 	if _, err := server.New(t.Context(), server.Config{
+		HashingRounds:   hash.MinRounds,
 		DataDir:         t.TempDir(),
 		AuditLevel:      "mutations",
 		AuditWebhookURL: "http://hooks.example.com/audit",

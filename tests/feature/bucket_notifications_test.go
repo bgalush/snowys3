@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.laravel.com/hash"
+
 	"github.com/bgalush/snowys3/database/factories"
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/server"
@@ -17,6 +19,8 @@ import (
 )
 
 func TestBucketNotificationsControlPlaneCRUDRBACAndDeleteGuard(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "bn-admin" })
@@ -120,6 +124,8 @@ func TestBucketNotificationsControlPlaneCRUDRBACAndDeleteGuard(t *testing.T) {
 }
 
 func TestBucketNotificationsControlAuditAndStrictMode503(t *testing.T) {
+	t.Parallel()
+
 	sink := &memoryAuditSink{}
 	disp, err := audit.NewDispatcher(audit.Config{
 		Level: audit.LevelControl,
@@ -132,6 +138,7 @@ func TestBucketNotificationsControlAuditAndStrictMode503(t *testing.T) {
 	defer func() { _ = disp.Close() }()
 
 	srv, err := server.New(t.Context(), server.Config{
+		HashingRounds:          hash.MinRounds,
 		DataDir:                t.TempDir(),
 		Dev:                    true,
 		BootstrapAdminUsername: "admin",

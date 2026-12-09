@@ -68,6 +68,8 @@ func makePatternBytes(size int, seed byte) []byte {
 }
 
 func TestEncryptionBucketConfigAndSSES3AcrossCASAndMemory(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withTLS())
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
@@ -373,6 +375,8 @@ func verifySSES3MultipartAndCopy(t *testing.T, ctx context.Context, client *s3.C
 }
 
 func TestEncryptionSSECAcrossCASAndMemory(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withTLS())
 	ctx := context.Background()
 	client := env.s3Client(env.adminKey)
@@ -733,6 +737,8 @@ func verifySSECMultipartAndCopyPart(t *testing.T, ctx context.Context, client *s
 }
 
 func TestEncryptionFiletreeRejectedWithInvalidBucketState(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withTLS())
 	ctx := context.Background()
 	client := env.s3Client(env.adminKey)
@@ -781,6 +787,8 @@ func TestEncryptionFiletreeRejectedWithInvalidBucketState(t *testing.T) {
 }
 
 func TestEncryptionProductionTransportAndSecretKeyGuardsVsDev(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 	custKey := generateTestSSECKey(t)
 
@@ -917,6 +925,8 @@ func doRawSSECPut(t *testing.T, env *testEnv, bucket, key string, custKey testSS
 }
 
 func TestEncryptionCASScrubberDetectsBitRotOnSSES3AndSSEC(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withTLS())
 	ctx := context.Background()
 	client := env.s3Client(env.adminKey)
@@ -992,6 +1002,8 @@ func TestEncryptionCASScrubberDetectsBitRotOnSSES3AndSSEC(t *testing.T) {
 }
 
 func TestEncryptionKeyRotationEndToEndS3AndControlPlane(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 	dataDir := filepath.Join(t.TempDir(), "data")
 	key1 := generateMasterKeyB64(t)
@@ -1081,6 +1093,8 @@ func TestEncryptionKeyRotationEndToEndS3AndControlPlane(t *testing.T) {
 }
 
 func TestS3EncryptionTamperedCiphertextReturns500AndAbortsMidStream(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 	env := startTestServer(t, withExplicitSecretKeys(generateMasterKeyB64(t)), withTLS())
 	client := env.s3Client(env.adminKey)
