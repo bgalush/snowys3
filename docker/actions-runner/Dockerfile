@@ -36,7 +36,7 @@ ENV MISE_YES=1 \
 COPY --chown=runner:runner mise.toml /tmp/mise-root/mise.toml
 COPY --chown=runner:runner site/mise.toml /tmp/mise-site/mise.toml
 
-RUN mise trust /tmp/mise-root/mise.toml /tmp/mise-site/mise.toml \
+RUN mise trust /tmp/mise-root/mise.toml && mise trust /tmp/mise-site/mise.toml \
     && mise -C /tmp/mise-root install \
     && mise -C /tmp/mise-site install \
     && mapfile -t repo_tools < <( \

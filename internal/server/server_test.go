@@ -38,6 +38,7 @@ import (
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/watch"
+	"github.com/bgalush/snowys3/internal/webhook"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 )
@@ -1776,6 +1777,66 @@ func TestServerServeListenerClosesListenerWhenWatcherStartFailsOrCanceled(t *tes
 		if _, acceptErr := ln.Accept(); !errors.Is(acceptErr, net.ErrClosed) {
 			t.Fatalf("expected closed listener after canceled watcher.Start, Accept err = %v", acceptErr)
 		}
+	})
+}
+
+func TestServerCloseClosesIdleWebhookConnections(t *testing.T) {
+	t.Parallel()
+
+	var idleConns, closedConns atomic.Int32
+	receiver := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	receiver.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateIdle:
+			idleConns.Add(1)
+		case http.StateClosed:
+			closedConns.Add(1)
+		case http.StateNew, http.StateActive, http.StateHijacked:
+		}
+	}
+	receiver.Start()
+	defer receiver.Close()
+
+	srv, err := server.New(t.Context(), server.Config{
+		DataDir:                  t.TempDir(),
+		Dev:                      true,
+		HashingRounds:            hash.MinRounds,
+		DisableBackgroundWorkers: true,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	svc := services.From(srv.App.Context(t.Context()))
+	if svc == nil || svc.WebhookClient == nil {
+		_ = srv.Close()
+		t.Fatal("expected initialized WebhookClient in services")
+	}
+
+	if _, err := svc.WebhookClient.Post(t.Context(), webhook.Request{
+		URL:  receiver.URL + "/keepalive",
+		Body: []byte(`{"ok":true}`),
+	}); err != nil {
+		_ = srv.Close()
+		t.Fatalf("WebhookClient.Post: %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "webhook keep-alive connection to become idle", func() bool {
+		return idleConns.Load() >= 1
+	})
+	if closedConns.Load() != 0 {
+		_ = srv.Close()
+		t.Fatalf("expected keep-alive connection to stay open while server runs, closed=%d", closedConns.Load())
+	}
+
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close(): %v", err)
+	}
+
+	waitForCondition(t, 5*time.Second, "idle webhook connection to close on Server.Close", func() bool {
+		return closedConns.Load() >= 1
 	})
 }
 

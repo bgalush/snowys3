@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -12,8 +13,22 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 )
+
+var errDNSNoAddresses = errors.New("webhook: DNS lookup returned no addresses")
+
+// sanitizedError wraps an underlying error for errors.Is/errors.As matching while
+// exposing a strictly sanitized message free of target URLs, hosts, IPs, paths,
+// query strings, or credentials.
+type sanitizedError struct {
+	msg string
+	err error
+}
+
+func (e *sanitizedError) Error() string { return e.msg }
+func (e *sanitizedError) Unwrap() error { return e.err }
 
 const (
 	// DefaultTimeout is the default per-delivery HTTP timeout for outbound webhooks.
@@ -214,7 +229,7 @@ func (c *Client) Post(ctx context.Context, req Request) (Response, error) {
 
 	parsedURL, err := c.ValidateURL(req.URL)
 	if err != nil {
-		return Response{}, err
+		return Response{}, sanitizeTransportError(err)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
@@ -222,7 +237,7 @@ func (c *Client) Post(ctx context.Context, req Request) (Response, error) {
 
 	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, parsedURL.String(), bytes.NewReader(req.Body))
 	if err != nil {
-		return Response{}, fmt.Errorf("webhook: build request: %w", err)
+		return Response{}, sanitizeTransportError(err)
 	}
 	httpReq.ContentLength = int64(len(req.Body))
 
@@ -303,7 +318,7 @@ func (c *Client) Post(ctx context.Context, req Request) (Response, error) {
 func (c *Client) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, fmt.Errorf("webhook: invalid dial address %q: %w", addr, err)
+		return nil, fmt.Errorf("webhook: invalid dial address: %w", err)
 	}
 
 	var candidates []netip.Addr
@@ -315,16 +330,16 @@ func (c *Client) dialContext(ctx context.Context, network, addr string) (net.Con
 	} else {
 		ips, lookupErr := c.resolver.LookupNetIP(ctx, "ip", host)
 		if lookupErr != nil {
-			return nil, fmt.Errorf("webhook: DNS lookup failed for %q: %w", host, lookupErr)
+			return nil, fmt.Errorf("webhook: DNS lookup failed: %w", lookupErr)
 		}
 		if len(ips) == 0 {
-			return nil, fmt.Errorf("webhook: DNS lookup returned no addresses for %q", host)
+			return nil, errDNSNoAddresses
 		}
 		// Fail closed if ANY resolved record points to a blocked IP range.
 		candidates = make([]netip.Addr, 0, len(ips))
 		for _, ip := range ips {
 			if err := CheckIP(ip, c.policy.AllowedCIDRs); err != nil {
-				return nil, fmt.Errorf("webhook: host %q resolved to blocked address: %w", host, err)
+				return nil, fmt.Errorf("webhook: resolved to blocked address: %w", err)
 			}
 			candidates = append(candidates, ip.Unmap())
 		}
@@ -342,18 +357,120 @@ func (c *Client) dialContext(ctx context.Context, network, addr string) (net.Con
 	return nil, lastErr
 }
 
-// sanitizeTransportError removes URL query strings and credentials from *url.Error
-// messages so webhook URL secrets never leak into logs or status errors.
+// sanitizeTransportError removes destination URLs, hosts, IPs, paths, query strings,
+// and credentials from outbound webhook transport/policy errors so failure logs and
+// delivery status endpoints never disclose target endpoints.
 func sanitizeTransportError(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr != nil {
-		safeTarget := urlErr.URL
-		if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil && parsed.Host != "" {
-			safeTarget = parsed.Scheme + "://" + parsed.Host + parsed.Path
-		}
-		return fmt.Errorf("webhook %s %s: %w", urlErr.Op, safeTarget, urlErr.Err)
+	if err == nil {
+		return nil
 	}
-	return err
+	// Preserve top-level URL/policy sentinels (e.g. ValidateURL wraps *url.Error
+	// alongside ErrInvalidURL) before unwrapping *url.Error for transport errors.
+	switch {
+	case errors.Is(err, ErrBlockedIP):
+		return &sanitizedError{
+			msg: "webhook request failed: destination IP is blocked by SSRF policy",
+			err: ErrBlockedIP,
+		}
+	case errors.Is(err, ErrHTTPNotAllowed):
+		return &sanitizedError{
+			msg: "webhook request failed: http:// URLs require --webhook-allow-http (or --dev)",
+			err: ErrHTTPNotAllowed,
+		}
+	case errors.Is(err, ErrInvalidURL):
+		return &sanitizedError{
+			msg: "webhook request failed: invalid destination URL",
+			err: ErrInvalidURL,
+		}
+	}
+	inner := err
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr != nil && urlErr.Err != nil {
+		inner = urlErr.Err
+	}
+	return &sanitizedError{
+		msg: "webhook request failed: " + classifyTransportError(inner),
+		err: inner,
+	}
+}
+
+func classifyTransportError(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "request timeout"
+	case errors.Is(err, context.Canceled):
+		return "request canceled"
+	case errors.Is(err, errDNSNoAddresses):
+		return "DNS lookup returned no addresses"
+	}
+
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr != nil {
+		if dnsErr.IsTimeout {
+			return "DNS lookup timeout"
+		}
+		if dnsErr.IsNotFound {
+			return "DNS lookup failed: host not found"
+		}
+		return "DNS lookup failed"
+	}
+
+	var hostErr x509.HostnameError
+	if errors.As(err, &hostErr) {
+		return "TLS certificate hostname mismatch"
+	}
+	var unkAuthErr x509.UnknownAuthorityError
+	if errors.As(err, &unkAuthErr) {
+		return "TLS certificate signed by unknown authority"
+	}
+	var certInvalidErr x509.CertificateInvalidError
+	if errors.As(err, &certInvalidErr) {
+		return "TLS certificate invalid"
+	}
+	var tlsRecErr tls.RecordHeaderError
+	if errors.As(err, &tlsRecErr) {
+		return "TLS handshake failed"
+	}
+	var tlsAlertErr tls.AlertError
+	if errors.As(err, &tlsAlertErr) {
+		return "TLS handshake failed: " + tlsAlertErr.Error()
+	}
+
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr != nil {
+		switch {
+		case errors.Is(opErr, syscall.ECONNREFUSED):
+			return "connection refused"
+		case errors.Is(opErr, syscall.ECONNRESET):
+			return "connection reset by peer"
+		case errors.Is(opErr, syscall.EHOSTUNREACH):
+			return "no route to host"
+		case errors.Is(opErr, syscall.ENETUNREACH):
+			return "network is unreachable"
+		case errors.Is(opErr, syscall.EPIPE):
+			return "broken pipe"
+		case errors.Is(opErr, io.EOF), errors.Is(opErr, io.ErrUnexpectedEOF):
+			return "connection closed unexpectedly"
+		}
+		if opErr.Timeout() {
+			return "request timeout"
+		}
+		if opErr.Op != "" {
+			return opErr.Op + " error"
+		}
+		return "network error"
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "request timeout"
+	}
+
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "connection closed unexpectedly"
+	}
+
+	return "transport error"
 }
 
 func truncateSnippet(b []byte, maxLen int) string {

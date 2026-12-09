@@ -135,6 +135,7 @@ type Server struct {
 	websiteHandler       *s3.WebsiteHandler
 	metricsHandler       http.Handler
 	tlsConfig            *tls.Config
+	webhookClient        *webhook.Client
 	lock                 *layout.FileLock
 
 	closeOnce sync.Once
@@ -267,6 +268,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	var metricsReg *imetrics.Registry
 	var auditDisp *audit.Dispatcher
 	var notifDisp *notifications.Dispatcher
+	var webhookClient *webhook.Client
 	if svc := services.From(app.Context(ctx)); svc != nil {
 		if svc.Logger != nil {
 			resolvedLogger = svc.Logger
@@ -274,6 +276,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		metricsReg = svc.Metrics
 		auditDisp = svc.Audit
 		notifDisp = svc.Notifications
+		webhookClient = svc.WebhookClient
 	}
 	if resolvedLogger == nil {
 		resolvedLogger = slog.Default()
@@ -294,6 +297,9 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		_ = app.Close()
 		if cfg.AuditDispatcher == nil {
 			_ = auditDisp.Close()
+		}
+		if webhookClient != nil && cfg.WebhookClient == nil {
+			webhookClient.CloseIdleConnections()
 		}
 		_ = lock.Release()
 	}
@@ -339,6 +345,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		primaryControlHosts:  buildPrimaryControlHostSet(cfg.ListenAddr, cfg.PublicURL, s3Domain),
 		metricsHandler:       metricshandler.HandlerWithClientIP(cfg.MetricsPublic, metricsReg, proxyResolver.ClientIP),
 		tlsConfig:            tlsCfg,
+		webhookClient:        webhookClient,
 		lock:                 lock,
 	}
 	s3Cfg := s3.Config{
@@ -521,7 +528,8 @@ func (s *Server) ReopenAudit() error {
 }
 
 // Close drains in-memory bucket event notifications, closes the embedded Laravel
-// application, flushes/closes audit sinks, and releases <DBDir>/snowy.lock.
+// application, flushes/closes audit sinks, closes idle outbound webhook connections,
+// and releases <DBDir>/snowy.lock.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		var notifErr, appErr, auditErr, lockErr error
@@ -539,6 +547,9 @@ func (s *Server) Close() error {
 		}
 		if s.Audit != nil && s.cfg.AuditDispatcher == nil {
 			auditErr = s.Audit.Close()
+		}
+		if s.webhookClient != nil && s.cfg.WebhookClient == nil {
+			s.webhookClient.CloseIdleConnections()
 		}
 		if s.lock != nil {
 			lockErr = s.lock.Release()
