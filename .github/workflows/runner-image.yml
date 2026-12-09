@@ -1,0 +1,81 @@
+name: Build ARC Runner Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_version:
+        description: "Base ghcr.io/actions/actions-runner tag (leave blank to use Dockerfile default)"
+        required: false
+        default: ""
+  push:
+    branches:
+      - main
+    paths:
+      - "docker/actions-runner/**"
+      - ".github/workflows/runner-image.yml"
+  schedule:
+    - cron: "0 3 * * 0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    name: Build & Push Runner Image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve runner version
+        id: version
+        run: |
+          ver="${{ inputs.runner_version }}"
+          if [ -z "$ver" ]; then
+            ver=$(sed -n 's/^ARG RUNNER_VERSION=//p' docker/actions-runner/Dockerfile | head -n 1)
+          fi
+          if [ -z "$ver" ]; then
+            echo "Failed to resolve RUNNER_VERSION" >&2
+            exit 1
+          fi
+          echo "runner_version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/actions-runner
+          file: docker/actions-runner/Dockerfile
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            RUNNER_VERSION=${{ steps.version.outputs.runner_version }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/snowys3-runner:${{ steps.version.outputs.runner_version }}
+            ghcr.io/${{ github.repository_owner }}/snowys3-runner:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Attest image build provenance
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/snowys3-runner
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
