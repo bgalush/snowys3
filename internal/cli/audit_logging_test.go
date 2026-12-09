@@ -2,12 +2,17 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +22,7 @@ import (
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/cli"
 	"github.com/bgalush/snowys3/internal/sse"
+	"github.com/bgalush/snowys3/internal/webhook"
 )
 
 func isolateCLIHome(t *testing.T) {
@@ -492,5 +498,274 @@ func createMinimalRestoreSnapshot(t *testing.T, path string) {
 	`
 	if _, err := conn.Exec(ddl); err != nil {
 		t.Fatalf("create minimal snapshot schema: %v", err)
+	}
+}
+
+func TestServeWebhookAndAuditWebhookConfigParsingAndValidation(t *testing.T) {
+	tmp := t.TempDir()
+	secretVal := "whsec_" + base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	tokenVal := "cli-bearer-token-123"
+	secretFile := filepath.Join(tmp, "webhook.secret")
+	tokenFile := filepath.Join(tmp, "webhook.token")
+	emptyFile := filepath.Join(tmp, "empty.secret")
+	if err := os.WriteFile(secretFile, []byte(secretVal+"\n"), 0o600); err != nil {
+		t.Fatalf("write secret file: %v", err)
+	}
+	if err := os.WriteFile(tokenFile, []byte(tokenVal+"\n"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	if err := os.WriteFile(emptyFile, []byte("   \n"), 0o600); err != nil {
+		t.Fatalf("write empty file: %v", err)
+	}
+
+	// 1. Production defaults.
+	cfg, err := parseServeFlags(t, nil, map[string]string{})
+	if err != nil {
+		t.Fatalf("prod defaults: %v", err)
+	}
+	if cfg.WebhookAllowHTTP ||
+		len(cfg.WebhookAllowedCIDRs) != 0 ||
+		cfg.WebhookTimeout != 10*time.Second ||
+		cfg.AuditWebhookURL != "" ||
+		cfg.AuditWebhookSecret != "" ||
+		cfg.AuditWebhookToken != "" ||
+		cfg.AuditWebhookBatchSize != 100 ||
+		cfg.AuditWebhookFlushInterval != 2*time.Second {
+		t.Fatalf("unexpected prod webhook defaults: %+v", cfg)
+	}
+
+	// 2. --dev defaults auto-enable http:// and loopback CIDRs.
+	cfg, err = parseServeFlags(t, []string{"--dev", "--audit-webhook-url=http://127.0.0.1:8080/ingest"}, map[string]string{})
+	if err != nil {
+		t.Fatalf("dev http loopback webhook should succeed: %v", err)
+	}
+	if !cfg.WebhookAllowHTTP || cfg.AuditWebhookURL != "http://127.0.0.1:8080/ingest" {
+		t.Fatalf("unexpected dev webhook config: %+v", cfg)
+	}
+
+	// 3. Env vars including *_FILE loading.
+	cfg, err = parseServeFlags(t, nil, map[string]string{
+		"SNOWY_SERVER_WEBHOOK_ALLOWED_CIDRS":        "10.0.0.0/8,127.0.0.0/8",
+		"SNOWY_SERVER_WEBHOOK_ALLOW_HTTP":           "true",
+		"SNOWY_SERVER_WEBHOOK_TIMEOUT":              "15s",
+		"SNOWY_SERVER_AUDIT_WEBHOOK_URL":            "http://10.1.2.3:8080/audit",
+		"SNOWY_SERVER_AUDIT_WEBHOOK_SECRET_FILE":    secretFile,
+		"SNOWY_SERVER_AUDIT_WEBHOOK_TOKEN_FILE":     tokenFile,
+		"SNOWY_SERVER_AUDIT_WEBHOOK_BATCH_SIZE":     "50",
+		"SNOWY_SERVER_AUDIT_WEBHOOK_FLUSH_INTERVAL": "5s",
+	})
+	if err != nil {
+		t.Fatalf("env overrides: %v", err)
+	}
+	if !cfg.WebhookAllowHTTP ||
+		!slices.Equal(cfg.WebhookAllowedCIDRs, []string{"10.0.0.0/8", "127.0.0.0/8"}) ||
+		cfg.WebhookTimeout != 15*time.Second ||
+		cfg.AuditWebhookURL != "http://10.1.2.3:8080/audit" ||
+		cfg.AuditWebhookSecret != secretVal ||
+		cfg.AuditWebhookToken != tokenVal ||
+		cfg.AuditWebhookBatchSize != 50 ||
+		cfg.AuditWebhookFlushInterval != 5*time.Second {
+		t.Fatalf("unexpected env webhook overrides: %+v", cfg)
+	}
+
+	// 4. Explicit CLI flags override env vars (including --*-file flags).
+	cfg, err = parseServeFlags(t, []string{
+		"--webhook-allowed-cidrs=192.168.0.0/16",
+		"--webhook-allow-http=false",
+		"--webhook-timeout=4s",
+		"--audit-webhook-url=https://192.168.1.10/audit",
+		"--audit-webhook-secret-file=" + secretFile,
+		"--audit-webhook-token-file=" + tokenFile,
+		"--audit-webhook-batch-size=25",
+		"--audit-webhook-flush-interval=500ms",
+	}, map[string]string{
+		"SNOWY_SERVER_WEBHOOK_ALLOW_HTTP":           "true",
+		"SNOWY_SERVER_WEBHOOK_TIMEOUT":              "30s",
+		"SNOWY_SERVER_AUDIT_WEBHOOK_SECRET":         "env-secret",
+		"SNOWY_SERVER_AUDIT_WEBHOOK_TOKEN":          "env-token",
+		"SNOWY_SERVER_AUDIT_WEBHOOK_BATCH_SIZE":     "200",
+		"SNOWY_SERVER_AUDIT_WEBHOOK_FLUSH_INTERVAL": "9s",
+	})
+	if err != nil {
+		t.Fatalf("flag overrides: %v", err)
+	}
+	if cfg.WebhookAllowHTTP ||
+		!slices.Equal(cfg.WebhookAllowedCIDRs, []string{"192.168.0.0/16"}) ||
+		cfg.WebhookTimeout != 4*time.Second ||
+		cfg.AuditWebhookURL != "https://192.168.1.10/audit" ||
+		cfg.AuditWebhookSecret != secretVal ||
+		cfg.AuditWebhookToken != tokenVal ||
+		cfg.AuditWebhookBatchSize != 25 ||
+		cfg.AuditWebhookFlushInterval != 500*time.Millisecond {
+		t.Fatalf("unexpected flag webhook overrides: %+v", cfg)
+	}
+
+	// 5. Validation failures.
+	badCases := []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{"invalid cidr", []string{"--webhook-allowed-cidrs=not-a-cidr"}, nil},
+		{"http in prod without allow-http", []string{"--audit-webhook-url=http://hooks.example.com/audit"}, nil},
+		{"metadata IP in dev", []string{"--dev", "--audit-webhook-url=http://169.254.169.254/latest/meta-data"}, nil},
+		{"userinfo in url", []string{"--audit-webhook-url=https://user:pass@hooks.example.com/audit"}, nil},
+		{"secret and secret-file together", []string{"--audit-webhook-secret=abc", "--audit-webhook-secret-file=" + secretFile}, nil},
+		{"token and token-file together", []string{"--audit-webhook-token=abc", "--audit-webhook-token-file=" + tokenFile}, nil},
+		{"missing secret file", []string{"--audit-webhook-secret-file=" + filepath.Join(tmp, "nope.secret")}, nil},
+		{"empty secret file", []string{"--audit-webhook-secret-file=" + emptyFile}, nil},
+		{"missing token file via env", nil, map[string]string{"SNOWY_SERVER_AUDIT_WEBHOOK_TOKEN_FILE": filepath.Join(tmp, "nope.token")}},
+		{"malformed whsec secret", []string{"--audit-webhook-secret=whsec_!!!bad!!!"}, nil},
+		{"zero batch size", []string{"--audit-webhook-batch-size=0"}, nil},
+		{"zero flush interval", []string{"--audit-webhook-flush-interval=0s"}, nil},
+		{"zero webhook timeout", []string{"--webhook-timeout=0s"}, nil},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseServeFlags(t, tc.args, tc.env); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestServeAuditWebhookLiveDeliveryAndGracefulFlush(t *testing.T) {
+	isolateCLIHome(t)
+
+	tmp := t.TempDir()
+	secretVal := "whsec_" + base64.StdEncoding.EncodeToString([]byte("live-cli-webhook-signing-key-32b"))
+	tokenVal := "live-cli-bearer-token"
+	secretFile := filepath.Join(tmp, "audit.secret")
+	tokenFile := filepath.Join(tmp, "audit.token")
+	if err := os.WriteFile(secretFile, []byte(secretVal+"\n"), 0o600); err != nil {
+		t.Fatalf("write secret file: %v", err)
+	}
+	if err := os.WriteFile(tokenFile, []byte(tokenVal+"\n"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+
+	type gotDelivery struct {
+		headers http.Header
+		body    []byte
+	}
+	delivered := make(chan gotDelivery, 8)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		delivered <- gotDelivery{headers: r.Header.Clone(), body: body}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer receiver.Close()
+
+	// Pick an unused local TCP port for snowy serve.
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	listenAddr := probeLn.Addr().String()
+	_ = probeLn.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.ExecuteContext(ctx, []string{
+			"serve",
+			"--data-dir=" + filepath.Join(tmp, "data"),
+			"--listen=" + listenAddr,
+			"--bootstrap-admin-username=admin",
+			"--bootstrap-admin-password=supersecretpass",
+			"--audit-level=control",
+			"--audit-mode=best-effort",
+			"--webhook-allowed-cidrs=127.0.0.0/8,::1/128",
+			"--webhook-allow-http=true",
+			"--audit-webhook-url=" + receiver.URL + "/audit",
+			"--audit-webhook-secret-file=" + secretFile,
+			"--audit-webhook-token-file=" + tokenFile,
+			"--audit-webhook-batch-size=10",
+			"--audit-webhook-flush-interval=10s",
+		}, strings.NewReader(""), &stdoutBuf, &stderrBuf)
+	}()
+
+	httpClient := &http.Client{Timeout: 15 * time.Second}
+	baseURL := "http://" + listenAddr
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		resp, reqErr := httpClient.Get(baseURL + "/snowy/readyz")
+		if reqErr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("server did not become ready in time; stderr:\n%s", stderrBuf.String())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Verify /snowy/api/v1/status reports safe sink name ["webhook"] and never leaks URL/secrets.
+	stResp, err := httpClient.Get(baseURL + "/snowy/api/v1/status")
+	if err != nil {
+		t.Fatalf("GET status: %v", err)
+	}
+	stBody, _ := io.ReadAll(stResp.Body)
+	_ = stResp.Body.Close()
+	if stResp.StatusCode != http.StatusOK {
+		t.Fatalf("status HTTP %d: %s", stResp.StatusCode, string(stBody))
+	}
+	for _, secretStr := range []string{receiver.URL, secretVal, tokenVal} {
+		if strings.Contains(string(stBody), secretStr) {
+			t.Fatalf("status leaked %q: %s", secretStr, string(stBody))
+		}
+	}
+	if !strings.Contains(string(stBody), `"sinks":["webhook"]`) {
+		t.Fatalf("expected sinks=[\"webhook\"] in status: %s", string(stBody))
+	}
+
+	// Trigger a control-plane audit event (login).
+	loginResp, err := httpClient.Post(
+		baseURL+"/snowy/api/v1/login",
+		"application/json",
+		strings.NewReader(`{"username":"admin","password":"supersecretpass"}`),
+	)
+	if err != nil {
+		t.Fatalf("POST login: %v", err)
+	}
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login status = %d, want 200", loginResp.StatusCode)
+	}
+
+	// Shut down cleanly -> must flush buffered audit batch to webhook receiver!
+	cancel()
+	if code := <-done; code != 0 {
+		t.Fatalf("snowy serve exited with %d; stderr:\n%s", code, stderrBuf.String())
+	}
+	// Verify stdout stayed empty (webhook replaced default stdout) and secrets never logged to stderr.
+	if strings.TrimSpace(stdoutBuf.String()) != "" {
+		t.Fatalf("expected empty stdout when --audit-webhook-url replaces default stdout, got:\n%s", stdoutBuf.String())
+	}
+	for _, secretStr := range []string{secretVal, tokenVal} {
+		if strings.Contains(stderrBuf.String(), secretStr) {
+			t.Fatalf("stderr leaked secret %q:\n%s", secretStr, stderrBuf.String())
+		}
+	}
+
+	select {
+	case d := <-delivered:
+		if got := d.headers.Get("Authorization"); got != "Bearer "+tokenVal {
+			t.Fatalf("Authorization = %q, want Bearer %s", got, tokenVal)
+		}
+		if err := webhook.VerifySignature(d.headers, []byte(secretVal), d.body, time.Now(), 5*time.Minute); err != nil {
+			t.Fatalf("VerifySignature failed: %v", err)
+		}
+		if !strings.Contains(string(d.body), `"category":"control"`) {
+			t.Fatalf("expected control audit record in webhook batch, got:\n%s", string(d.body))
+		}
+	default:
+		t.Fatal("expected graceful shutdown to flush audit webhook batch")
 	}
 }

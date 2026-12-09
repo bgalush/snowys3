@@ -56,8 +56,8 @@ All non-S3 endpoints MUST live under `/snowy` on non-virtual-hosted requests so 
 - **THEN** `/snowy/metrics` records each call under its bounded `operation` label without emitting hostnames, bucket names, object keys, or caller IP labels
 
 #### Scenario: Audit operations and sink failures export strictly bounded audit metrics
-- **WHEN** audited operations complete or an audit sink returns a write error
-- **THEN** `/snowy/metrics` increments `snowy_audit_events_total{category,outcome}`, `snowy_audit_sink_errors_total{sink}`, and (when all sinks fail) `snowy_audit_dropped_total` using only bounded enum labels without emitting object keys, user IDs, client IPs, or filesystem paths
+- **WHEN** audited operations complete or an audit sink (`stdout`, `file`, or `webhook`) returns a write or delivery error
+- **THEN** `/snowy/metrics` increments `snowy_audit_events_total{category,outcome}`, `snowy_audit_sink_errors_total{sink}`, and (when all sinks fail) `snowy_audit_dropped_total` using only bounded enum labels without emitting object keys, user IDs, client IPs, webhook URLs, or filesystem paths
 
 ### Requirement: Trusted Reverse Proxy URL Resolution and Optional Static TLS
 Effective external base URL and client IP resolution MUST follow across `/snowy*` and `/` S3 handlers: (1) `--public-url`, (2) unambiguous `X-Forwarded-*` ONLY from `--trusted-proxies` (default `127.0.0.1/8,::1/128`), (3) `Host` (enforcing explicit `TrustHosts` from `--public-url`/`--allowed-hosts`, never `*` in production). `--tls-cert` and `--tls-key` MUST be paired or startup MUST fail, serving HTTPS with TLS 1.2+.
@@ -79,7 +79,7 @@ Effective external base URL and client IP resolution MUST follow across `/snowy*
 
 #### Scenario: Status endpoint reports audit configuration and sink health without leaking paths or secrets
 - **WHEN** a client requests `GET /snowy/api/v1/status`
-- **THEN** the response returns an `audit` object containing `level`, `mode`, `redact_pii`, `sinks` (safe sink names such as `["stdout"]` or `["file"]`, never raw paths), `healthy`, `dropped_total`, and `sink_errors_total`, matching the OpenAPI 3.1 schema
+- **THEN** the response returns an `audit` object containing `level`, `mode`, `redact_pii`, `sinks` (safe sink names such as `["stdout"]`, `["file"]`, or `["webhook"]`, never raw paths, URLs, or secrets), `healthy`, `dropped_total`, and `sink_errors_total`, matching the OpenAPI 3.1 schema
 
 #### Scenario: Control-Plane bucket creation with object_lock_enabled auto-enables versioning and rejects filetree
 - **WHEN** an authenticated caller sends `POST /snowy/api/v1/buckets` with `"object_lock_enabled": true` for a `cas` or `memory` bucket versus a `filetree` bucket
@@ -153,16 +153,27 @@ Every audit JSONL record SHALL emit `schema_version: 1`, `"stream": "audit"`, UT
 - **WHEN** an audited HTTP request includes a valid W3C `traceparent` header (or an active OpenTelemetry span context)
 - **THEN** the emitted audit JSONL record populates `trace_id` and `span_id` matching that context, and omits both fields when no valid trace context is present
 
-### Requirement: Composable Audit Sinks, Pure-Go Rotation, and SIGHUP Reopen
-The audit subsystem SHALL dispatch through a pluggable `Sink` interface (`Name`, `Write(line, sync)`, `Reopen`, `Close`). Without `--audit-log-path`, audit JSONL SHALL write to `stdout`; with `--audit-log-path`, it SHALL switch exclusively to a zero-dependency pure-Go rotating file sink (`0750` dir, `0600` file, size/backups/age/gzip rotation, `SIGHUP` reopen, and `fsync` under `strict`) unless `--audit-stdout=true` is also set.
+### Requirement: Composable Audit Sinks, Pure-Go Rotation, HTTP Webhook Delivery, and SIGHUP Reopen
+Audit dispatch SHALL route through `Sink` (`stdout` default unless `--audit-log-path` `file` or `--audit-webhook-url` `webhook` is set; `--audit-stdout=true` mirrors `stdout`). `file` SHALL enforce `0750`/`0600` rotation, `SIGHUP`, and `strict` `fsync`; `webhook` SHALL batch NDJSON asynchronously under `best-effort` (queue `4096`, graceful drain, async error/health hooks), POST synchronously per event under `strict` quorum, and zero secrets on `Close()`.
 
-#### Scenario: File sink replaces stdout by default unless --audit-stdout=true is enabled
-- **WHEN** `--audit-log-path` is set with `--audit-stdout=false` versus `--audit-stdout=true`
-- **THEN** `--audit-stdout=false` writes JSONL audit records solely to the `0600` file sink (keeping `stdout` silent), whereas `--audit-stdout=true` writes each audit record to both `file` and `stdout` sinks
+#### Scenario: File and webhook sinks replace stdout by default unless --audit-stdout=true is enabled
+- **WHEN** `--audit-log-path` or `--audit-webhook-url` is set with `--audit-stdout=false` versus `--audit-stdout=true`
+- **THEN** `--audit-stdout=false` writes audit records solely to the configured `file` and/or `webhook` sink(s) (keeping `stdout` silent), whereas `--audit-stdout=true` mirrors records to `stdout` alongside them
 
 #### Scenario: Rotating file sink rotates, compresses, enforces retention, and reopens on SIGHUP
 - **WHEN** audit writes exceed `--audit-log-max-size`, or an external rotator renames the active audit file and triggers `Reopen()` (`SIGHUP`)
 - **THEN** the sink rotates the active file with `0600` permissions, gzips rotated backups when `--audit-log-compress=true`, prunes backups beyond `--audit-log-max-backups` or `--audit-log-max-age`, and on `Reopen()` writes subsequent events to a newly opened file at `--audit-log-path`
+
+#### Scenario: Audit webhook sink delivers signed NDJSON batches in best-effort mode and enforces strict quorum
+- **WHEN** `--audit-webhook-url` is configured with a Standard Webhooks signing secret and/or Bearer token under `--audit-mode=best-effort` (healthy vs. `500` receiver) and under `--audit-mode=strict` (alone vs. paired with `--audit-log-path`)
+- **THEN** `best-effort` delivers signed `application/x-ndjson` batches (and drains on graceful shutdown) while failing open on receiver `500` by incrementing `snowy_audit_sink_errors_total{sink="webhook"}` and `snowy_audit_dropped_total` and marking `audit.healthy: false`; `strict` fails closed with `503` pre-mutation when `webhook` is the sole failing sink and succeeds via quorum when paired with a healthy `file` sink
+
+### Requirement: Shared SSRF-Hardened Outbound Webhook Engine
+Outbound webhooks SHALL use `internal/webhook.Client` enforcing HTTPS-by-default (`--webhook-allow-http` or `--dev` for `http://`), dial-time DNS validation rejecting non-public/reserved/unmapped IPs unless matched by `--webhook-allowed-cidrs` (`--dev` auto-allows loopback), literal-IP dialing with TLS 1.2+ SNI, disabled redirects (`3xx` fails), `--webhook-timeout`, `64 KiB` drain, Standard Webhooks HMAC-SHA256, Bearer auth, and CloudEvents v1.0 Binary headers.
+
+#### Scenario: Dial-time SSRF protection blocks private ranges, DNS rebinding, and redirects while honoring allowed CIDRs
+- **WHEN** an outbound webhook targets a blocked IP, a hostname resolving to a private/metadata IP (including IPv4-mapped IPv6 or a DNS-rebinding second lookup), or a server responding with `302 Found` to a metadata endpoint, versus an endpoint inside `--webhook-allowed-cidrs`
+- **THEN** every blocked IP, rebinding lookup, and `3xx` redirect fails closed without contacting forbidden targets, while endpoints inside `--webhook-allowed-cidrs` succeed with TLS SNI preserved and response reads capped at `64 KiB`
 
 ### Requirement: Audit Delivery Modes, Multi-Sink Quorum, and Strict Fail-Closed Guards
 `--audit-mode` SHALL support `best-effort` (default, 1-stage `outcome`, fail-open with drop/error counters, rate-limited `slog.Error`, and `audit.healthy: false`) and `strict` (2-stage `intent` with file `fsync` before execution plus `outcome` after). Multi-sink quorum succeeds if at least one sink succeeds; if all sinks fail on `intent` under `strict`, HTTP requests MUST fail pre-mutation with `503 Service Unavailable` (S3 XML or JSON) while `/snowy/healthz` and `/snowy/readyz` remain exempt.

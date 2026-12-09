@@ -12,6 +12,15 @@ const SinkNameStdout = "stdout"
 // SinkNameFile is the safe status/metrics name for the rotating local file sink.
 const SinkNameFile = "file"
 
+// SinkNameWebhook is the safe status/metrics name for the HTTP webhook audit sink.
+const SinkNameWebhook = "webhook"
+
+// AsyncSinkObserver is optionally implemented by asynchronous sinks so Dispatcher
+// can record background delivery failures, drops, and recoveries without blocking callers.
+type AsyncSinkObserver interface {
+	SetAsyncObserver(onFailure func(droppedEvents int, err error), onSuccess func())
+}
+
 // Sink is a pluggable destination for single-line JSONL audit records.
 type Sink interface {
 	// Name returns a safe, bounded identifier for metrics and status (e.g., "stdout" or "file"),

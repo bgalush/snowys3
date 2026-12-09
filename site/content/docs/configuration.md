@@ -90,13 +90,26 @@ Configuration resolves in strict order (highest to lowest):
 | `--log-format` | `SNOWY_SERVER_LOG_FORMAT` | `json` (`text` in `--dev`) | Diagnostic `slog` format on `stderr`: `json` or `text`. |
 | `--audit-level` | `SNOWY_SERVER_AUDIT_LEVEL` | `mutations` (`off` in `--dev`) | Tiered audit scope: `off`, `control`, `mutations` (control + client S3 writes + background system mutations), or `all` (adds S3 `data_read` events with zero SQLite writes). |
 | `--audit-mode` | `SNOWY_SERVER_AUDIT_MODE` | `best-effort` | Audit delivery mode: `best-effort` (1-stage `outcome`, fail-open) or `strict` (Vault-style 2-stage synchronous `intent` + `outcome` with file `fsync` and fail-closed `503` / destructive background mutator pause when all sinks fail). |
-| `--audit-log-path` | `SNOWY_SERVER_AUDIT_LOG_PATH` | *(unset)* | File path for append-only JSONL audit records (`0750` parent dir, `0600` files, `SIGHUP` reopen). When unset, audit JSONL writes to `stdout`; when set, switches exclusively to the file sink unless `--audit-stdout=true` is also set. |
-| `--audit-stdout` | `SNOWY_SERVER_AUDIT_STDOUT` | `false` | When `--audit-log-path` is set, also mirror audit JSONL records to `stdout` for dual-sink redundancy (`file` + `stdout` quorum). |
+| `--audit-log-path` | `SNOWY_SERVER_AUDIT_LOG_PATH` | *(unset)* | File path for append-only JSONL audit records (`0750` parent dir, `0600` files, `SIGHUP` reopen). When neither `--audit-log-path` nor `--audit-webhook-url` is set, audit JSONL writes to `stdout`; setting either switches away from `stdout` unless `--audit-stdout=true` is also set. |
+| `--audit-stdout` | `SNOWY_SERVER_AUDIT_STDOUT` | `false` | When `--audit-log-path` or `--audit-webhook-url` is set, also mirror audit JSONL records to `stdout` for multi-sink redundancy/quorum. |
 | `--audit-log-max-size` | `SNOWY_SERVER_AUDIT_LOG_MAX_SIZE` | `100MiB` | Maximum size of the active audit log file before built-in rotation (`0` disables built-in size rotation for external `logrotate` + `SIGHUP`). |
 | `--audit-log-max-backups` | `SNOWY_SERVER_AUDIT_LOG_MAX_BACKUPS` | `10` | Maximum number of rotated audit log files to retain (`0` keeps all rotated files). |
 | `--audit-log-max-age` | `SNOWY_SERVER_AUDIT_LOG_MAX_AGE` | `30d` | Maximum age of rotated audit log files before pruning (`0` disables age pruning). |
 | `--audit-log-compress` | `SNOWY_SERVER_AUDIT_LOG_COMPRESS` | `true` | Gzip-compress rotated audit log backups (`.gz`, mode `0600`). |
 | `--audit-redact-pii` | `SNOWY_SERVER_AUDIT_REDACT_PII` | `none` | Redaction mode for `key` and `source_ip` in audit records: `none` (verbatim), `hmac` (deterministic HKDF-SHA256 `hmac-sha256:<hex>` requiring persistent `--secret-key`), or `omit`. |
+| `--audit-webhook-url` | `SNOWY_SERVER_AUDIT_WEBHOOK_URL` | *(unset)* | HTTP(S) webhook destination for NDJSON (`application/x-ndjson`) audit delivery. Switches away from default `stdout` unless `--audit-stdout=true` is set; combinable with `--audit-log-path` and/or `--audit-stdout=true`. Requires `https://` in production unless `--webhook-allow-http` is set. |
+| `--audit-webhook-secret` / `--audit-webhook-secret-file` | `SNOWY_SERVER_AUDIT_WEBHOOK_SECRET` / `*_FILE` | *(unset)* | Optional Standard Webhooks HMAC-SHA256 signing secret (raw string or `whsec_<base64>`, always redacted; prefer `*_FILE` over argv). |
+| `--audit-webhook-token` / `--audit-webhook-token-file` | `SNOWY_SERVER_AUDIT_WEBHOOK_TOKEN` / `*_FILE` | *(unset)* | Optional Bearer token sent in `Authorization: Bearer <token>` on audit webhook POSTs (always redacted; prefer `*_FILE` over argv). |
+| `--audit-webhook-batch-size` | `SNOWY_SERVER_AUDIT_WEBHOOK_BATCH_SIZE` | `100` | Maximum NDJSON audit events per async `best-effort` webhook POST batch. |
+| `--audit-webhook-flush-interval` | `SNOWY_SERVER_AUDIT_WEBHOOK_FLUSH_INTERVAL` | `2s` | Maximum wait before flushing a partial `best-effort` audit webhook batch. |
+
+### Outbound Webhooks & SSRF Policy
+
+| CLI Flag | Environment Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--webhook-allowed-cidrs` | `SNOWY_SERVER_WEBHOOK_ALLOWED_CIDRS` | *(unset; loopback in `--dev`)* | Comma-separated CIDRs permitted for outbound webhooks in addition to public IPs (e.g., `10.0.0.0/8,172.16.0.0/12` for LAN/Docker-Compose collectors). Loopback (`127.0.0.0/8,::1/128`), private, link-local/metadata (`169.254.0.0/16`, `fe80::/10`), CGNAT, and reserved ranges are blocked at dial time by default; `--dev` automatically allows loopback. |
+| `--webhook-allow-http` | `SNOWY_SERVER_WEBHOOK_ALLOW_HTTP` | `false` (`true` in `--dev`) | Allow plain `http://` outbound webhook URLs in addition to `https://` (auto-enabled in `--dev`). |
+| `--webhook-timeout` | `SNOWY_SERVER_WEBHOOK_TIMEOUT` | `10s` | Per-delivery outbound webhook HTTP timeout (positive duration). |
 
 ### Networking, Reverse Proxy, Metrics & TLS
 

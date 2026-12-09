@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -753,5 +754,94 @@ func TestBackgroundMutatorsAuditAndStrictPauseGuard(t *testing.T) {
 	if !sawSweepOutcome || !sawLifecycleIntent || !sawLifecycleOutcome || !sawBackupCreate {
 		t.Fatalf("missing system_mutation audit events: sweep=%v lcIntent=%v lcOutcome=%v backup=%v",
 			sawSweepOutcome, sawLifecycleIntent, sawLifecycleOutcome, sawBackupCreate)
+	}
+}
+
+func TestAuditWebhookSinkRoutingAndStatusRedaction(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	allowHTTP := true
+	cases := []struct {
+		name      string
+		logPath   string
+		stdout    bool
+		wantSinks []string
+	}{
+		{
+			name:      "webhook replaces default stdout",
+			wantSinks: []string{"webhook"},
+		},
+		{
+			name:      "webhook plus explicit stdout",
+			stdout:    true,
+			wantSinks: []string{"webhook", "stdout"},
+		},
+		{
+			name:      "file plus webhook plus stdout",
+			logPath:   "audit.jsonl",
+			stdout:    true,
+			wantSinks: []string{"file", "webhook", "stdout"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var bootBuf, stdoutBuf bytes.Buffer
+			logPath := ""
+			if tc.logPath != "" {
+				logPath = filepath.Join(dir, tc.logPath)
+			}
+			srv, err := server.New(t.Context(), server.Config{
+				DataDir:             filepath.Join(dir, "data"),
+				BootstrapStderr:     &bootBuf,
+				AuditLevel:          "control",
+				AuditMode:           "best-effort",
+				AuditLogPath:        logPath,
+				AuditStdout:         tc.stdout,
+				AuditStdoutWriter:   &stdoutBuf,
+				WebhookAllowedCIDRs: []string{"127.0.0.0/8", "::1/128"},
+				WebhookAllowHTTP:    &allowHTTP,
+				AuditWebhookURL:     ts.URL + "/secret-ingest-path",
+				AuditWebhookSecret:  "super-secret-signing-key",
+				AuditWebhookToken:   "super-secret-bearer-token",
+				Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+			})
+			if err != nil {
+				t.Fatalf("server.New: %v", err)
+			}
+			defer func() { _ = srv.Close() }()
+
+			stRec := doAuditServerJSON(t, srv.Handler, http.MethodGet, "/snowy/api/v1/status", "", nil, nil)
+			if stRec.Code != http.StatusOK {
+				t.Fatalf("status HTTP %d: %s", stRec.Code, stRec.Body.String())
+			}
+			for _, forbidden := range []string{ts.URL, "secret-ingest-path", "super-secret-signing-key", "super-secret-bearer-token"} {
+				if strings.Contains(stRec.Body.String(), forbidden) {
+					t.Fatalf("status leaked %q: %s", forbidden, stRec.Body.String())
+				}
+			}
+			var st statushandler.Response
+			if err := json.Unmarshal(stRec.Body.Bytes(), &st); err != nil {
+				t.Fatalf("unmarshal status: %v", err)
+			}
+			if !slices.Equal(st.Audit.Sinks, tc.wantSinks) {
+				t.Fatalf("status sinks = %v, want %v", st.Audit.Sinks, tc.wantSinks)
+			}
+		})
+	}
+
+	// Production server rejects http:// audit webhook URL without AllowHTTP.
+	if _, err := server.New(t.Context(), server.Config{
+		DataDir:         t.TempDir(),
+		AuditLevel:      "mutations",
+		AuditWebhookURL: "http://hooks.example.com/audit",
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}); err == nil {
+		t.Fatal("expected server.New to reject http:// audit webhook URL in prod")
 	}
 }
