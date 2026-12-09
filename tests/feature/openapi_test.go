@@ -112,6 +112,7 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 		"/snowy/api/v1/buckets/{bucket}/grants/{user}":       {"put", "delete"},
 		"/snowy/api/v1/buckets/{bucket}/public-access-block": {"get", "put", "delete"},
 		"/snowy/api/v1/buckets/{bucket}/website":             {"get", "put", "delete"},
+		"/snowy/api/v1/buckets/{bucket}/notifications":       {"get", "put", "delete"},
 		"/snowy/api/v1/buckets/{bucket}/scan":                {"post"},
 		"/snowy/api/v1/buckets/{bucket}/scan/{run_id}":       {"get"},
 		"/snowy/api/v1/backups":                              {"get", "post"},
@@ -119,6 +120,7 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 		"/snowy/api/v1/webhooks":                             {"get", "post"},
 		"/snowy/api/v1/webhooks/{name}":                      {"get", "patch", "delete"},
 		"/snowy/api/v1/webhooks/{name}/test":                 {"post"},
+		"/snowy/api/v1/webhooks/{name}/deliveries":           {"get"},
 		"/snowy/api/v1/encryption/rotate":                    {"post"},
 	}
 	for path, wantMethods := range expectedOps {

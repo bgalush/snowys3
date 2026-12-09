@@ -99,6 +99,9 @@ type serverOptions struct {
 	webhookAllowedCIDRs      []string
 	webhookAllowHTTP         *bool
 	webhookTimeout           time.Duration
+	webhookQueueSize         int
+	webhookConcurrency       int
+	webhookBackoffs          []time.Duration
 	auditWebhookURL          string
 	auditWebhookSecret       string
 	auditWebhookToken        string
@@ -210,6 +213,19 @@ func withWebhookPolicy(allowHTTP bool, allowedCIDRs ...string) serverOpt {
 		v := allowHTTP
 		o.webhookAllowHTTP = &v
 		o.webhookAllowedCIDRs = allowedCIDRs
+	}
+}
+
+func withWebhookBackoffs(backoffs ...time.Duration) serverOpt {
+	return func(o *serverOptions) {
+		o.webhookBackoffs = backoffs
+	}
+}
+
+func withWebhookQueueConfig(queueSize, concurrency int) serverOpt {
+	return func(o *serverOptions) {
+		o.webhookQueueSize = queueSize
+		o.webhookConcurrency = concurrency
 	}
 }
 
@@ -331,6 +347,9 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 		WebhookAllowedCIDRs:       cfgOpts.webhookAllowedCIDRs,
 		WebhookAllowHTTP:          cfgOpts.webhookAllowHTTP,
 		WebhookTimeout:            cfgOpts.webhookTimeout,
+		WebhookQueueSize:          cfgOpts.webhookQueueSize,
+		WebhookConcurrency:        cfgOpts.webhookConcurrency,
+		WebhookBackoffs:           cfgOpts.webhookBackoffs,
 		AuditWebhookURL:           cfgOpts.auditWebhookURL,
 		AuditWebhookSecret:        cfgOpts.auditWebhookSecret,
 		AuditWebhookToken:         cfgOpts.auditWebhookToken,

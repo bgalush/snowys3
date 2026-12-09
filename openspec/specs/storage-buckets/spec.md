@@ -110,6 +110,10 @@ SQLite storage tables (`buckets`, `objects`, `object_segments`, `object_parts`, 
 - **WHEN** an existing SQLite database (`0001..0008`) upgrades through migration `0009`
 - **THEN** `buckets` gains `website_config TEXT NOT NULL DEFAULT ''`, `objects` gains `website_redirect_location TEXT NOT NULL DEFAULT ''`, and `multipart_uploads` gains `website_redirect_location TEXT NOT NULL DEFAULT ''`, defaulting existing rows to `''` without data loss
 
+#### Scenario: Forward additive migration 0011 preserves existing databases
+- **WHEN** an existing SQLite database (`0001..0010`) upgrades through migration `0011`
+- **THEN** `buckets` gains `notification_config TEXT NOT NULL DEFAULT ''`, existing bucket rows default to `''` without data loss, and `NULL` writes are rejected by `NOT NULL` enforcement
+
 ### Requirement: Uniform Public Access Block Persistence and Atomic Policy Guard
 Across `cas`, `filetree`, and `memory` buckets, `buckets.public_access_block_config` SHALL default to `''` (unset) unless `DefaultBlockPublicAccess` is enabled (in which case newly created buckets atomically persist all four flags as `true`). Storage `CreateBucket` and `UpdateBucket` write transactions MUST atomically reject setting `anonymous_access` to `download` or `public` when `BlockPublicPolicy=true`.
 
@@ -123,3 +127,10 @@ Across `cas`, `filetree`, and `memory` buckets, `buckets.website_config` SHALL p
 #### Scenario: Website config and object redirect location round-trip across cas, filetree, and memory
 - **WHEN** callers store, read, and delete `WebsiteConfig` and write, copy, and complete multipart objects with `WebsiteRedirectLocation` across `cas`, `filetree`, and `memory`
 - **THEN** all three backends return identical configuration and redirect metadata, and `filetree` buckets remain pure POSIX without sidecar files
+
+### Requirement: Uniform Bucket Notification Configuration Persistence
+Across `cas`, `filetree`, and `memory` buckets, `buckets.notification_config` SHALL persist validated JSON bucket event notification rules (`''` when unset or cleared, returning an empty rule slice on read) and expose `NotificationConfig` on `storage.Bucket` returned by `GetBucket` and `ListBuckets` so hot-path mutation hooks skip unconfigured buckets with zero overhead.
+
+#### Scenario: Bucket notification configuration persists and clears uniformly across cas, filetree, and memory
+- **WHEN** callers put, read, list, clear via empty rule set, and delete `NotificationConfig` on `cas`, `filetree`, and `memory` buckets
+- **THEN** all three backends persist and return identical rules, expose `NotificationConfig` on `GetBucket`/`ListBuckets`, and store `''` when cleared or deleted idempotently

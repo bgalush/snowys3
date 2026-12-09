@@ -104,6 +104,9 @@ Host commands operate locally on the host and **never** inherit client flags (`-
 | `snowy bucket website get <bucket>` | Show the bucket's Static Website Hosting configuration (`table`, `json`, or `yaml`; `admin`, `auditor`, or bucket owner; returns `404` when unset). |
 | `snowy bucket website set <bucket> [--index <suffix>] [--error <key>] [--redirect-all-host <host> [--redirect-all-protocol http\|https]] [--file <path\|->]` | Configure Static Website Hosting on a bucket via the Control Plane (`admin` or bucket owner; `--file` loads full JSON including `routing_rules` from disk or `-` for stdin). |
 | `snowy bucket website delete <bucket> [-y]` | Remove Static Website Hosting configuration from a bucket idempotently (`admin` or bucket owner). |
+| `snowy bucket notification get <bucket> [-o table\|json\|yaml]` | Show S3 event notification rules configured on a bucket (`admin`, `auditor`, or bucket owner). |
+| `snowy bucket notification set <bucket> (--target <name> --event <pattern>... [--id ...] [--prefix ...] [--suffix ...] \| --file <path\|->)` | Replace S3 event notification rules on a bucket (`admin` or bucket owner; every referenced webhook target must exist and be enabled). |
+| `snowy bucket notification delete <bucket> [-y]` | Clear all S3 event notification rules from a bucket idempotently (`admin` or bucket owner). |
 | `snowy bucket lifecycle get <bucket>` | Display the bucket's current S3 Lifecycle configuration (`table`, `json`, `yaml`, or `xml`). |
 | `snowy bucket lifecycle set <bucket> -f/--file <path\|->` | Upload an S3 Lifecycle XML configuration from a local file or `stdin` (`-`). |
 | `snowy bucket lifecycle delete <bucket> [-y]` | Remove the bucket's S3 Lifecycle configuration. |
@@ -126,8 +129,9 @@ Host commands operate locally on the host and **never** inherit client flags (`-
 | `snowy webhook get <name> [-o table\|json\|yaml]` | Inspect a single webhook target (`admin` sees URL and credential presence flags; non-admins receive the safe catalog view). Raw signing secrets and auth tokens are never returned. |
 | `snowy webhook create <name> --url <url> [--secret ... \| --secret-file ...] [--auth-token ... \| --auth-token-file ...] [--enabled \| --disabled]` | Register an admin-managed webhook target (`admin` only) with deterministic ARN `arn:snowy:webhook::<name>`, SSRF URL validation, and AES-256-GCM at-rest encryption (`HKDF-SHA256` `"snowy-webhook-secret-v1"`) for optional secrets/tokens. |
 | `snowy webhook update <name> [--url ...] [--enabled \| --disabled] [--secret ... \| --secret-file ... \| --clear-secret] [--auth-token ... \| --auth-token-file ... \| --clear-auth-token]` | Update a webhook target's URL, enabled state, or encrypted credentials (`admin` only). |
-| `snowy webhook delete <name> [-y]` | Delete a webhook target (`admin` only). |
+| `snowy webhook delete <name> [-y]` | Delete a webhook target (`admin` only; returns `409 Conflict` if any bucket's notification rules still reference the target). |
 | `snowy webhook test <name> [-o table\|json\|yaml]` | Send a synchronous AWS S3 `s3:TestEvent` JSON ping with CloudEvents v1.0 Binary headers (`ce-specversion`, `ce-id`, `ce-source`, `ce-type: s3.TestEvent`, `ce-time`), optional Standard Webhooks HMAC-SHA256 signature, and optional Bearer token through the SSRF-hardened webhook client (`admin` only), printing `{delivered, status_code, latency_ms, error}`. |
+| `snowy webhook deliveries <name> [-o table\|json\|yaml]` | Inspect up to 100 recent in-memory bucket event deliveries for a webhook target newest-first (`admin` or `auditor`; zero SQLite writes). |
 
 ### S3 Keys (`snowy key`) & Bearer Tokens (`snowy token`)
 

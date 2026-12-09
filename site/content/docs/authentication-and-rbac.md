@@ -127,7 +127,7 @@ snowy key create team-a-ro --grants 'shared/team-a/:read,list'
 | `ListObjects`, `ListObjectsV2`, `ListObjectVersions`, `HeadBucket`, `GetBucketLocation` | `list` matching requested `prefix` |
 | `ListBuckets` (`GET /`) | Returns `200 OK` filtered to buckets where the key has any effective action |
 | `PutBucketPolicy`, `PutBucketCors`, `ListBucketMultipartUploads`, `AbortMultipartUpload` | `manage` on bucket |
-| `Get/PutBucketVersioning`, `Get/PutObjectLockConfiguration`, `Get/Put/DeleteBucketEncryption`, `Get/Put/DeletePublicAccessBlock`, `GetBucketPolicyStatus`, `Get/Put/DeleteBucketWebsite`, `Get/Put/DeleteBucketTagging`, `Get/Put/DeleteBucketLifecycleConfiguration` | `admin` or bucket owner (`owner_id`) **only** (`403 AccessDenied` for collaborators) |
+| `Get/PutBucketVersioning`, `Get/PutObjectLockConfiguration`, `Get/Put/DeleteBucketEncryption`, `Get/Put/DeletePublicAccessBlock`, `GetBucketPolicyStatus`, `Get/Put/DeleteBucketWebsite`, `Get/PutBucketNotificationConfiguration`, `Get/Put/DeleteBucketTagging`, `Get/Put/DeleteBucketLifecycleConfiguration` | `admin` or bucket owner (`owner_id`) **only** (`403 AccessDenied` for collaborators) |
 
 ### Encryption & Key Rotation RBAC
 
@@ -141,6 +141,8 @@ snowy key create team-a-ro --grants 'shared/team-a/:read,list'
   - `admin` receives `{name, arn, url, enabled, has_secret, has_auth_token, created_at, updated_at}`.
   - Authenticated `member` and `auditor` receive a safe non-secret catalog `{name, arn, enabled, created_at, updated_at}` that omits `url`, `has_secret`, and `has_auth_token`.
   - Raw `secret` and `auth_token` values are encrypted at rest and **never** returned by any endpoint to any role.
+- **Recent Delivery Inspection (`GET /snowy/api/v1/webhooks/{name}/deliveries`):** Restricted to `admin` and `auditor` (`403 Forbidden` for `member`, `404 Not Found` for nonexistent targets).
+- **Bucket Event Notification Rules (`GET/PUT/DELETE /snowy/api/v1/buckets/{bucket}/notifications` and S3 `?notification`):** `admin` and bucket owner (`owner_id`) may read, create/replace, and delete rules; `auditor` has read-only `GET` access on the Control Plane; non-owner collaborators (even with `manage` grants) are denied with `403`. Non-admin bucket owners can only bind to existing, `enabled` admin-managed targets—they can never register arbitrary URLs.
 
 ### Backup-Safe Object Lock RBAC
 
