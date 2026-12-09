@@ -25,6 +25,8 @@ type Dispatcher struct {
 	hmacKey          []byte
 	sinks            []Sink
 	sinkNames        []string
+	sinkHealthy      []atomic.Bool
+	sinkIsAsync      []bool
 	logger           *slog.Logger
 	metrics          MetricsHook
 	now              func() time.Time
@@ -84,12 +86,30 @@ func NewDispatcher(cfg Config) (*Dispatcher, error) {
 		hmacKey:          hmacKey,
 		sinks:            sinks,
 		sinkNames:        sinkNames,
+		sinkHealthy:      make([]atomic.Bool, len(sinks)),
+		sinkIsAsync:      make([]bool, len(sinks)),
 		logger:           logger,
 		metrics:          cfg.Metrics,
 		now:              nowFn,
 		errorLogInterval: errInterval,
 	}
 	d.healthy.Store(true)
+	for i, s := range sinks {
+		d.sinkHealthy[i].Store(true)
+		if obs, ok := s.(AsyncSinkObserver); ok {
+			d.sinkIsAsync[i] = true
+			idx := i
+			sinkName := s.Name()
+			obs.SetAsyncObserver(
+				func(droppedEvents int, err error) {
+					d.handleAsyncSinkFailure(idx, sinkName, droppedEvents, err)
+				},
+				func() {
+					d.handleAsyncSinkSuccess(idx)
+				},
+			)
+		}
+	}
 	return d, nil
 }
 
@@ -175,9 +195,10 @@ func (d *Dispatcher) emit(ctx context.Context, ev Event, stage Stage, syncWrite 
 		succeeded int
 		errs      []error
 	)
-	for _, s := range d.sinks {
+	for i, s := range d.sinks {
 		if writeErr := s.Write(line, syncWrite); writeErr != nil {
 			d.sinkErrorsTotal.Add(1)
+			d.sinkHealthy[i].Store(false)
 			d.healthy.Store(false)
 			if d.metrics.OnSinkError != nil {
 				d.metrics.OnSinkError(s.Name())
@@ -186,6 +207,9 @@ func (d *Dispatcher) emit(ctx context.Context, ev Event, stage Stage, syncWrite 
 			errs = append(errs, fmt.Errorf("sink %s: %w", s.Name(), writeErr))
 			continue
 		}
+		if syncWrite || !d.sinkIsAsync[i] {
+			d.sinkHealthy[i].Store(true)
+		}
 		succeeded++
 	}
 
@@ -193,13 +217,49 @@ func (d *Dispatcher) emit(ctx context.Context, ev Event, stage Stage, syncWrite 
 		return d.handleAllFailed(ctx, stage, errors.Join(errs...), len(errs) > 0)
 	}
 
-	if len(errs) == 0 {
-		d.healthy.Store(true)
-	}
+	d.recomputeHealth()
 	if d.metrics.OnEvent != nil {
 		d.metrics.OnEvent(prepared.Category, stage, ClassifyOutcome(prepared))
 	}
 	return nil
+}
+
+func (d *Dispatcher) handleAsyncSinkFailure(idx int, sinkName string, droppedEvents int, err error) {
+	d.sinkErrorsTotal.Add(1)
+	if idx >= 0 && idx < len(d.sinkHealthy) {
+		d.sinkHealthy[idx].Store(false)
+	}
+	d.healthy.Store(false)
+	if d.metrics.OnSinkError != nil {
+		d.metrics.OnSinkError(sinkName)
+	}
+	d.logSinkError(context.Background(), sinkName, StageOutcome, err)
+	if droppedEvents > 0 && len(d.sinks) == 1 {
+		d.droppedTotal.Add(uint64(droppedEvents))
+		if d.metrics.OnDropped != nil {
+			for range droppedEvents {
+				d.metrics.OnDropped()
+			}
+		}
+	}
+}
+
+func (d *Dispatcher) handleAsyncSinkSuccess(idx int) {
+	if idx >= 0 && idx < len(d.sinkHealthy) {
+		d.sinkHealthy[idx].Store(true)
+	}
+	d.recomputeHealth()
+}
+
+func (d *Dispatcher) recomputeHealth() {
+	allHealthy := true
+	for i := range d.sinkHealthy {
+		if !d.sinkHealthy[i].Load() {
+			allHealthy = false
+			break
+		}
+	}
+	d.healthy.Store(allHealthy)
 }
 
 func (d *Dispatcher) handleAllFailed(ctx context.Context, stage Stage, cause error, alreadyLogged bool) error {
@@ -338,19 +398,20 @@ func (d *Dispatcher) Reopen() error {
 	}
 
 	var errs []error
-	for _, s := range d.sinks {
+	for i, s := range d.sinks {
 		if err := s.Reopen(); err != nil {
 			d.sinkErrorsTotal.Add(1)
+			d.sinkHealthy[i].Store(false)
 			d.healthy.Store(false)
 			if d.metrics.OnSinkError != nil {
 				d.metrics.OnSinkError(s.Name())
 			}
 			errs = append(errs, fmt.Errorf("reopen sink %s: %w", s.Name(), err))
+		} else if !d.sinkIsAsync[i] {
+			d.sinkHealthy[i].Store(true)
 		}
 	}
-	if len(errs) == 0 {
-		d.healthy.Store(true)
-	}
+	d.recomputeHealth()
 	return errors.Join(errs...)
 }
 

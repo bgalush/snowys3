@@ -143,6 +143,11 @@ func IsSecretField(name string) bool {
 		"session_token",
 		"private_key",
 		"api_key",
+		"auth_token",
+		"webhook_secret",
+		"webhook_token",
+		"audit_webhook_secret",
+		"audit_webhook_token",
 		"credential",
 		"credentials":
 		return true
@@ -151,7 +156,9 @@ func IsSecretField(name string) bool {
 		strings.Contains(lower, "secret_key") ||
 		strings.Contains(lower, "customer-key") ||
 		strings.Contains(lower, "customer_key") ||
-		strings.Contains(lower, "authorization")
+		strings.Contains(lower, "authorization") ||
+		strings.Contains(lower, "webhook_secret") ||
+		strings.Contains(lower, "webhook_token")
 }
 
 // SanitizeQueryString redacts all secret query parameters (such as X-Amz-Signature and
@@ -190,6 +197,7 @@ func RedactSecretString(s string) string {
 		return ""
 	}
 	out := redactPrefixToken(s, "bearer ")
+	out = redactPrefixToken(out, "whsec_")
 	out = redactHeaderToken(out, "authorization:")
 	out = redactHeaderToken(out, "x-amz-security-token:")
 	out = redactHeaderToken(out, "x-amz-server-side-encryption-customer-key:")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/bgalush/snowys3/internal/storage/memory"
 	"github.com/bgalush/snowys3/internal/storage/quota"
 	"github.com/bgalush/snowys3/internal/watch"
+	"github.com/bgalush/snowys3/internal/webhook"
 )
 
 const defaultMultipartTTL = 7 * 24 * time.Hour
@@ -69,6 +71,7 @@ type Options struct {
 	LogLevel                  string
 	LogFormat                 string
 	Logger                    *slog.Logger
+	WebhookClient             *webhook.Client
 }
 
 type Services struct {
@@ -108,6 +111,7 @@ type Services struct {
 	LogLevel                  string
 	LogFormat                 string
 	Logger                    *slog.Logger
+	WebhookClient             *webhook.Client
 }
 
 func New(env *config.Env, app *laravel.App) Services {
@@ -152,6 +156,17 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 		if rotateMu == nil {
 			rotateMu = &sync.Mutex{}
 		}
+		webhookClient := opts.WebhookClient
+		if webhookClient == nil {
+			var allowed []netip.Prefix
+			if opts.Dev {
+				allowed = webhook.DevLoopbackCIDRs()
+			}
+			webhookClient = webhook.NewClient(webhook.ClientConfig{
+				AllowHTTP:    opts.Dev,
+				AllowedCIDRs: allowed,
+			})
+		}
 
 		return Services{
 			DataDir:                   dirs.DataDir,
@@ -190,6 +205,7 @@ func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
 			LogLevel:                  opts.LogLevel,
 			LogFormat:                 opts.LogFormat,
 			Logger:                    logger,
+			WebhookClient:             webhookClient,
 		}
 	}
 }

@@ -161,9 +161,10 @@ const (
 	AuditOutcomeError   = "error"
 	AuditOutcomeOther   = "other"
 
-	AuditSinkStdout = "stdout"
-	AuditSinkFile   = "file"
-	AuditSinkOther  = "other"
+	AuditSinkStdout  = "stdout"
+	AuditSinkFile    = "file"
+	AuditSinkWebhook = "webhook"
+	AuditSinkOther   = "other"
 )
 
 var httpDurationBuckets = []float64{
@@ -1335,6 +1336,8 @@ func normalizeAuditSink(sink string) string {
 		return AuditSinkStdout
 	case AuditSinkFile:
 		return AuditSinkFile
+	case AuditSinkWebhook:
+		return AuditSinkWebhook
 	default:
 		return AuditSinkOther
 	}

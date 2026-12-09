@@ -29,6 +29,7 @@ import (
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/watch"
+	"github.com/bgalush/snowys3/internal/webhook"
 	"github.com/bgalush/snowys3/services"
 )
 
@@ -94,6 +95,15 @@ type Config struct {
 	AuditStdoutWriter         io.Writer
 	AuditSinks                []audit.Sink
 	AuditDispatcher           *audit.Dispatcher
+	WebhookAllowedCIDRs       []string
+	WebhookAllowHTTP          *bool
+	WebhookTimeout            time.Duration
+	WebhookClient             *webhook.Client
+	AuditWebhookURL           string
+	AuditWebhookSecret        string
+	AuditWebhookToken         string
+	AuditWebhookBatchSize     int
+	AuditWebhookFlushInterval time.Duration
 	S3Handler                 http.Handler
 }
 
@@ -224,6 +234,15 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		AuditStdoutWriter:         cfg.AuditStdoutWriter,
 		AuditSinks:                cfg.AuditSinks,
 		AuditDispatcher:           cfg.AuditDispatcher,
+		WebhookAllowedCIDRs:       cfg.WebhookAllowedCIDRs,
+		WebhookAllowHTTP:          cfg.WebhookAllowHTTP,
+		WebhookTimeout:            cfg.WebhookTimeout,
+		WebhookClient:             cfg.WebhookClient,
+		AuditWebhookURL:           cfg.AuditWebhookURL,
+		AuditWebhookSecret:        cfg.AuditWebhookSecret,
+		AuditWebhookToken:         cfg.AuditWebhookToken,
+		AuditWebhookBatchSize:     cfg.AuditWebhookBatchSize,
+		AuditWebhookFlushInterval: cfg.AuditWebhookFlushInterval,
 	})
 	if err != nil {
 		_ = lock.Release()

@@ -161,6 +161,14 @@ func newServeCmd() *cobra.Command {
 				AuditLogCompress:          &cfg.AuditLogCompress,
 				AuditRedactPII:            cfg.AuditRedactPII,
 				AuditStdoutWriter:         cmd.OutOrStdout(),
+				WebhookAllowedCIDRs:       cfg.WebhookAllowedCIDRs,
+				WebhookAllowHTTP:          &cfg.WebhookAllowHTTP,
+				WebhookTimeout:            cfg.WebhookTimeout,
+				AuditWebhookURL:           cfg.AuditWebhookURL,
+				AuditWebhookSecret:        cfg.AuditWebhookSecret,
+				AuditWebhookToken:         cfg.AuditWebhookToken,
+				AuditWebhookBatchSize:     cfg.AuditWebhookBatchSize,
+				AuditWebhookFlushInterval: cfg.AuditWebhookFlushInterval,
 			})
 			if err != nil {
 				return err

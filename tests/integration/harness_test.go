@@ -96,6 +96,14 @@ type serverOptions struct {
 	auditRedactPII           string
 	auditStdoutWriter        io.Writer
 	auditSinks               []audit.Sink
+	webhookAllowedCIDRs      []string
+	webhookAllowHTTP         *bool
+	webhookTimeout           time.Duration
+	auditWebhookURL          string
+	auditWebhookSecret       string
+	auditWebhookToken        string
+	auditWebhookBatchSize    int
+	auditWebhookFlush        time.Duration
 }
 
 type serverOpt func(*serverOptions)
@@ -183,6 +191,28 @@ func withAuditSinks(sinks ...audit.Sink) serverOpt {
 	return func(o *serverOptions) { o.auditSinks = sinks }
 }
 
+func withAuditLogPath(path string) serverOpt {
+	return func(o *serverOptions) { o.auditLogPath = path }
+}
+
+func withAuditWebhook(url, secret, token string, batchSize int, flushInterval time.Duration) serverOpt {
+	return func(o *serverOptions) {
+		o.auditWebhookURL = url
+		o.auditWebhookSecret = secret
+		o.auditWebhookToken = token
+		o.auditWebhookBatchSize = batchSize
+		o.auditWebhookFlush = flushInterval
+	}
+}
+
+func withWebhookPolicy(allowHTTP bool, allowedCIDRs ...string) serverOpt {
+	return func(o *serverOptions) {
+		v := allowHTTP
+		o.webhookAllowHTTP = &v
+		o.webhookAllowedCIDRs = allowedCIDRs
+	}
+}
+
 func withDiagnosticLog(level, format string, w io.Writer) serverOpt {
 	return func(o *serverOptions) {
 		o.logLevel = level
@@ -264,40 +294,48 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 	}
 
 	srv, err := server.New(srvCtx, server.Config{
-		DataDir:                  dataDir,
-		ListenAddr:               addr,
-		PublicURL:                cfgOpts.publicURL,
-		S3Domain:                 cfgOpts.s3Domain,
-		WebsiteDomain:            cfgOpts.websiteDomain,
-		WebsiteCustomDomains:     cfgOpts.websiteCustomDomains,
-		AllowedHosts:             cfgOpts.allowedHosts,
-		SecretKey:                secretKey,
-		PreviousSecretKeys:       cfgOpts.previousSecretKeys,
-		TrustedProxies:           cfgOpts.trustedProxies,
-		BootstrapStderr:          &bootstrapBuf,
-		TLSCert:                  certPath,
-		TLSKey:                   keyPath,
-		Dev:                      cfgOpts.devMode,
-		WorkerConcurrency:        2,
-		DefaultBucketType:        cfgOpts.defaultBucketType,
-		AllowMemberBucketCreate:  cfgOpts.allowMemberBucketCreate,
-		DefaultBlockPublicAccess: cfgOpts.defaultBlockPublicAccess,
-		ShutdownTimeout:          5 * time.Second,
-		LogLevel:                 cfgOpts.logLevel,
-		LogFormat:                cfgOpts.logFormat,
-		LogWriter:                cfgOpts.logWriter,
-		Logger:                   logger,
-		AuditLevel:               cfgOpts.auditLevel,
-		AuditMode:                cfgOpts.auditMode,
-		AuditLogPath:             cfgOpts.auditLogPath,
-		AuditStdout:              cfgOpts.auditStdout,
-		AuditLogMaxSize:          cfgOpts.auditLogMaxSize,
-		AuditLogMaxBackups:       cfgOpts.auditLogMaxBackups,
-		AuditLogMaxAge:           cfgOpts.auditLogMaxAge,
-		AuditLogCompress:         cfgOpts.auditLogCompress,
-		AuditRedactPII:           cfgOpts.auditRedactPII,
-		AuditStdoutWriter:        auditStdoutWriter,
-		AuditSinks:               cfgOpts.auditSinks,
+		DataDir:                   dataDir,
+		ListenAddr:                addr,
+		PublicURL:                 cfgOpts.publicURL,
+		S3Domain:                  cfgOpts.s3Domain,
+		WebsiteDomain:             cfgOpts.websiteDomain,
+		WebsiteCustomDomains:      cfgOpts.websiteCustomDomains,
+		AllowedHosts:              cfgOpts.allowedHosts,
+		SecretKey:                 secretKey,
+		PreviousSecretKeys:        cfgOpts.previousSecretKeys,
+		TrustedProxies:            cfgOpts.trustedProxies,
+		BootstrapStderr:           &bootstrapBuf,
+		TLSCert:                   certPath,
+		TLSKey:                    keyPath,
+		Dev:                       cfgOpts.devMode,
+		WorkerConcurrency:         2,
+		DefaultBucketType:         cfgOpts.defaultBucketType,
+		AllowMemberBucketCreate:   cfgOpts.allowMemberBucketCreate,
+		DefaultBlockPublicAccess:  cfgOpts.defaultBlockPublicAccess,
+		ShutdownTimeout:           5 * time.Second,
+		LogLevel:                  cfgOpts.logLevel,
+		LogFormat:                 cfgOpts.logFormat,
+		LogWriter:                 cfgOpts.logWriter,
+		Logger:                    logger,
+		AuditLevel:                cfgOpts.auditLevel,
+		AuditMode:                 cfgOpts.auditMode,
+		AuditLogPath:              cfgOpts.auditLogPath,
+		AuditStdout:               cfgOpts.auditStdout,
+		AuditLogMaxSize:           cfgOpts.auditLogMaxSize,
+		AuditLogMaxBackups:        cfgOpts.auditLogMaxBackups,
+		AuditLogMaxAge:            cfgOpts.auditLogMaxAge,
+		AuditLogCompress:          cfgOpts.auditLogCompress,
+		AuditRedactPII:            cfgOpts.auditRedactPII,
+		AuditStdoutWriter:         auditStdoutWriter,
+		AuditSinks:                cfgOpts.auditSinks,
+		WebhookAllowedCIDRs:       cfgOpts.webhookAllowedCIDRs,
+		WebhookAllowHTTP:          cfgOpts.webhookAllowHTTP,
+		WebhookTimeout:            cfgOpts.webhookTimeout,
+		AuditWebhookURL:           cfgOpts.auditWebhookURL,
+		AuditWebhookSecret:        cfgOpts.auditWebhookSecret,
+		AuditWebhookToken:         cfgOpts.auditWebhookToken,
+		AuditWebhookBatchSize:     cfgOpts.auditWebhookBatchSize,
+		AuditWebhookFlushInterval: cfgOpts.auditWebhookFlush,
 	})
 	if err != nil {
 		cancel()

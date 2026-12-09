@@ -692,6 +692,8 @@ func TestAuditMetricsBoundedLabels(t *testing.T) {
 	reg.RecordAuditDropped()
 	reg.RecordAuditDropped()
 	reg.RecordAuditSinkError(metrics.AuditSinkFile)
+	reg.RecordAuditSinkError(metrics.AuditSinkWebhook)
+	reg.RecordAuditSinkError("https://secret-collector.example.com/ingest?token=abc")
 	reg.RecordAuditSinkError("/var/log/secret/audit.jsonl")
 
 	out := renderPrometheus(t, reg)
@@ -702,13 +704,14 @@ func TestAuditMetricsBoundedLabels(t *testing.T) {
 		`snowy_audit_events_total{category="other",outcome="other"} 1`,
 		`snowy_audit_dropped_total 2`,
 		`snowy_audit_sink_errors_total{sink="file"} 1`,
-		`snowy_audit_sink_errors_total{sink="other"} 1`,
+		`snowy_audit_sink_errors_total{sink="webhook"} 1`,
+		`snowy_audit_sink_errors_total{sink="other"} 2`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing expected audit metric %q in:\n%s", want, out)
 		}
 	}
-	for _, forbidden := range []string{"untrusted-category", "untrusted-outcome", "/var/log/secret/audit.jsonl"} {
+	for _, forbidden := range []string{"untrusted-category", "untrusted-outcome", "/var/log/secret/audit.jsonl", "secret-collector.example.com"} {
 		if strings.Contains(out, forbidden) {
 			t.Fatalf("unbounded value %q leaked into Prometheus metrics:\n%s", forbidden, out)
 		}

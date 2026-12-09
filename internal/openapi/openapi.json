@@ -2442,7 +2442,7 @@
           "redact_pii": { "type": "string", "enum": ["none", "hmac", "omit"] },
           "sinks": {
             "type": "array",
-            "items": { "type": "string", "enum": ["stdout", "file"] }
+            "items": { "type": "string", "enum": ["stdout", "file", "webhook"] }
           },
           "healthy": { "type": "boolean" },
           "dropped_total": { "type": "integer", "format": "int64", "minimum": 0 },

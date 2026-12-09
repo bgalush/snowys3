@@ -41,6 +41,7 @@ import (
 	"github.com/bgalush/snowys3/internal/storage/memory"
 	"github.com/bgalush/snowys3/internal/storage/quota"
 	"github.com/bgalush/snowys3/internal/watch"
+	"github.com/bgalush/snowys3/internal/webhook"
 	"github.com/bgalush/snowys3/jobs"
 	snowymw "github.com/bgalush/snowys3/middleware"
 	"github.com/bgalush/snowys3/routes"
@@ -104,6 +105,15 @@ type Config struct {
 	AuditStdoutWriter         io.Writer
 	AuditSinks                []audit.Sink
 	AuditDispatcher           *audit.Dispatcher
+	WebhookAllowedCIDRs       []string
+	WebhookAllowHTTP          *bool
+	WebhookTimeout            time.Duration
+	WebhookClient             *webhook.Client
+	AuditWebhookURL           string
+	AuditWebhookSecret        string
+	AuditWebhookToken         string
+	AuditWebhookBatchSize     int
+	AuditWebhookFlushInterval time.Duration
 }
 
 func Options() laravel.Options {
@@ -273,7 +283,11 @@ func New(cfg Config) (*laravel.App, error) {
 	if metricsReg == nil {
 		metricsReg = metrics.NewRegistry()
 	}
-	auditDisp, err := initAuditDispatcher(cfg, persistentKey, svcSecretKey, logger, metricsReg)
+	webhookClient, err := initWebhookClient(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("init webhook client: %w", err)
+	}
+	auditDisp, err := initAuditDispatcher(cfg, persistentKey, svcSecretKey, logger, metricsReg, webhookClient)
 	if err != nil {
 		return nil, fmt.Errorf("init audit dispatcher: %w", err)
 	}
@@ -374,6 +388,7 @@ func New(cfg Config) (*laravel.App, error) {
 		LogLevel:                  logLevel,
 		LogFormat:                 logFormat,
 		Logger:                    logger,
+		WebhookClient:             webhookClient,
 	}
 
 	opts := buildOptions(allowedHosts, proxies, svcOpts)

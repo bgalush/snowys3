@@ -18,81 +18,93 @@ import (
 	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/watch"
+	"github.com/bgalush/snowys3/internal/webhook"
 )
 
 const (
-	DefaultListenAddr               = "127.0.0.1:9000"
-	DefaultWorkerConcurrency        = 4
-	DefaultMemoryMaxBytes           = "512MiB"
-	DefaultDiskMaxBytes             = "0"
-	DefaultDiskMinFreeBytes         = "1GiB"
-	DefaultBucketMaxBytes           = "0"
-	DefaultBucketMaxObjects   int64 = 0
-	DefaultMultipartTTL             = "168h"
-	DefaultScrubberInterval         = "24h"
-	DefaultScrubberBudget           = "100MiB/min"
-	DefaultBackupInterval           = "24h"
-	DefaultBackupRetention          = 7
-	DefaultLifecycleInterval        = "1h"
-	DefaultLogLevel                 = "info"
-	DefaultAuditMode                = string(audit.ModeBestEffort)
-	DefaultAuditLogMaxSize          = "100MiB"
-	DefaultAuditLogMaxBackups       = audit.DefaultMaxBackups
-	DefaultAuditLogMaxAge           = "30d"
-	DefaultAuditLogCompress         = true
-	DefaultAuditRedactPII           = string(audit.RedactNone)
+	DefaultListenAddr                      = "127.0.0.1:9000"
+	DefaultWorkerConcurrency               = 4
+	DefaultMemoryMaxBytes                  = "512MiB"
+	DefaultDiskMaxBytes                    = "0"
+	DefaultDiskMinFreeBytes                = "1GiB"
+	DefaultBucketMaxBytes                  = "0"
+	DefaultBucketMaxObjects          int64 = 0
+	DefaultMultipartTTL                    = "168h"
+	DefaultScrubberInterval                = "24h"
+	DefaultScrubberBudget                  = "100MiB/min"
+	DefaultBackupInterval                  = "24h"
+	DefaultBackupRetention                 = 7
+	DefaultLifecycleInterval               = "1h"
+	DefaultLogLevel                        = "info"
+	DefaultAuditMode                       = string(audit.ModeBestEffort)
+	DefaultAuditLogMaxSize                 = "100MiB"
+	DefaultAuditLogMaxBackups              = audit.DefaultMaxBackups
+	DefaultAuditLogMaxAge                  = "30d"
+	DefaultAuditLogCompress                = true
+	DefaultAuditRedactPII                  = string(audit.RedactNone)
+	DefaultWebhookTimeout                  = "10s"
+	DefaultAuditWebhookBatchSize           = audit.DefaultWebhookBatchSize
+	DefaultAuditWebhookFlushInterval       = "2s"
 )
 
 // ServeConfig holds the fully resolved and validated configuration for `snowy serve`.
 type ServeConfig struct {
-	ListenAddr               string
-	Dev                      bool
-	DataDir                  string
-	DataDirExplicit          bool
-	DBDir                    string
-	CASDir                   string
-	BucketsDir               string
-	BackupDir                string
-	DefaultBucketType        string
-	WorkerConcurrency        int
-	Watch                    string
-	SecretKey                string
-	PreviousSecretKeys       []string
-	BootstrapAdminUsername   string
-	BootstrapAdminPassword   string
-	AllowMemberBucketCreate  bool
-	DefaultBlockPublicAccess bool
-	MemoryMaxBytes           int64
-	DiskMaxBytes             int64
-	DiskMinFreeBytes         int64
-	DefaultBucketMaxBytes    int64
-	DefaultBucketMaxObjects  int64
-	MultipartTTL             time.Duration
-	ScrubberInterval         time.Duration
-	ScrubberBudget           ByteRate
-	BackupInterval           time.Duration
-	BackupRetention          int
-	LifecycleInterval        time.Duration
-	S3Domain                 string
-	WebsiteDomain            string
-	WebsiteCustomDomains     []string
-	PublicURL                string
-	AllowedHosts             []string
-	TrustedProxies           []string
-	MetricsPublic            bool
-	TLSCert                  string
-	TLSKey                   string
-	LogLevel                 string
-	LogFormat                string
-	AuditLevel               string
-	AuditMode                string
-	AuditLogPath             string
-	AuditStdout              bool
-	AuditLogMaxSize          int64
-	AuditLogMaxBackups       int
-	AuditLogMaxAge           time.Duration
-	AuditLogCompress         bool
-	AuditRedactPII           string
+	ListenAddr                string
+	Dev                       bool
+	DataDir                   string
+	DataDirExplicit           bool
+	DBDir                     string
+	CASDir                    string
+	BucketsDir                string
+	BackupDir                 string
+	DefaultBucketType         string
+	WorkerConcurrency         int
+	Watch                     string
+	SecretKey                 string
+	PreviousSecretKeys        []string
+	BootstrapAdminUsername    string
+	BootstrapAdminPassword    string
+	AllowMemberBucketCreate   bool
+	DefaultBlockPublicAccess  bool
+	MemoryMaxBytes            int64
+	DiskMaxBytes              int64
+	DiskMinFreeBytes          int64
+	DefaultBucketMaxBytes     int64
+	DefaultBucketMaxObjects   int64
+	MultipartTTL              time.Duration
+	ScrubberInterval          time.Duration
+	ScrubberBudget            ByteRate
+	BackupInterval            time.Duration
+	BackupRetention           int
+	LifecycleInterval         time.Duration
+	S3Domain                  string
+	WebsiteDomain             string
+	WebsiteCustomDomains      []string
+	PublicURL                 string
+	AllowedHosts              []string
+	TrustedProxies            []string
+	MetricsPublic             bool
+	TLSCert                   string
+	TLSKey                    string
+	LogLevel                  string
+	LogFormat                 string
+	AuditLevel                string
+	AuditMode                 string
+	AuditLogPath              string
+	AuditStdout               bool
+	AuditLogMaxSize           int64
+	AuditLogMaxBackups        int
+	AuditLogMaxAge            time.Duration
+	AuditLogCompress          bool
+	AuditRedactPII            string
+	WebhookAllowedCIDRs       []string
+	WebhookAllowHTTP          bool
+	WebhookTimeout            time.Duration
+	AuditWebhookURL           string
+	AuditWebhookSecret        string
+	AuditWebhookToken         string
+	AuditWebhookBatchSize     int
+	AuditWebhookFlushInterval time.Duration
 
 	// UnimplementedOverrides lists explicitly configured flags/env vars whose runtime
 	// consumers are scheduled for Phases 1-3 so `snowy serve` fails fast rather than ignoring them.
@@ -100,53 +112,63 @@ type ServeConfig struct {
 }
 
 type serveFlagValues struct {
-	listen                   string
-	dev                      bool
-	dataDir                  string
-	dbDir                    string
-	casDir                   string
-	bucketsDir               string
-	backupDir                string
-	defaultBucketType        string
-	workerConcurrency        int
-	watch                    string
-	secretKey                string
-	previousSecretKeys       string
-	bootstrapAdminUsername   string
-	bootstrapAdminPassword   string
-	allowMemberBucketCreate  bool
-	defaultBlockPublicAccess bool
-	memoryMaxBytes           string
-	diskMaxBytes             string
-	diskMinFreeBytes         string
-	defaultBucketMaxBytes    string
-	defaultBucketMaxObjects  int64
-	multipartTTL             string
-	scrubberInterval         string
-	scrubberBudget           string
-	backupInterval           string
-	backupRetention          int
-	lifecycleInterval        string
-	s3Domain                 string
-	websiteDomain            string
-	websiteCustomDomains     string
-	publicURL                string
-	allowedHosts             string
-	trustedProxies           string
-	metricsPublic            bool
-	tlsCert                  string
-	tlsKey                   string
-	logLevel                 string
-	logFormat                string
-	auditLevel               string
-	auditMode                string
-	auditLogPath             string
-	auditStdout              bool
-	auditLogMaxSize          string
-	auditLogMaxBackups       int
-	auditLogMaxAge           string
-	auditLogCompress         bool
-	auditRedactPII           string
+	listen                    string
+	dev                       bool
+	dataDir                   string
+	dbDir                     string
+	casDir                    string
+	bucketsDir                string
+	backupDir                 string
+	defaultBucketType         string
+	workerConcurrency         int
+	watch                     string
+	secretKey                 string
+	previousSecretKeys        string
+	bootstrapAdminUsername    string
+	bootstrapAdminPassword    string
+	allowMemberBucketCreate   bool
+	defaultBlockPublicAccess  bool
+	memoryMaxBytes            string
+	diskMaxBytes              string
+	diskMinFreeBytes          string
+	defaultBucketMaxBytes     string
+	defaultBucketMaxObjects   int64
+	multipartTTL              string
+	scrubberInterval          string
+	scrubberBudget            string
+	backupInterval            string
+	backupRetention           int
+	lifecycleInterval         string
+	s3Domain                  string
+	websiteDomain             string
+	websiteCustomDomains      string
+	publicURL                 string
+	allowedHosts              string
+	trustedProxies            string
+	metricsPublic             bool
+	tlsCert                   string
+	tlsKey                    string
+	logLevel                  string
+	logFormat                 string
+	auditLevel                string
+	auditMode                 string
+	auditLogPath              string
+	auditStdout               bool
+	auditLogMaxSize           string
+	auditLogMaxBackups        int
+	auditLogMaxAge            string
+	auditLogCompress          bool
+	auditRedactPII            string
+	webhookAllowedCIDRs       string
+	webhookAllowHTTP          bool
+	webhookTimeout            string
+	auditWebhookURL           string
+	auditWebhookSecret        string
+	auditWebhookSecretFile    string
+	auditWebhookToken         string
+	auditWebhookTokenFile     string
+	auditWebhookBatchSize     int
+	auditWebhookFlushInterval string
 }
 
 func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
@@ -191,12 +213,22 @@ func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.auditLevel, "audit-level", "", "Audit log scope: off, control, mutations, or all; defaults to mutations in prod, off in --dev (SNOWY_SERVER_AUDIT_LEVEL)")
 	fs.StringVar(&f.auditMode, "audit-mode", DefaultAuditMode, "Audit delivery mode: best-effort or strict (SNOWY_SERVER_AUDIT_MODE)")
 	fs.StringVar(&f.auditLogPath, "audit-log-path", "", "Dedicated JSONL audit log file path; switches away from stdout unless --audit-stdout=true (SNOWY_SERVER_AUDIT_LOG_PATH)")
-	fs.BoolVar(&f.auditStdout, "audit-stdout", false, "Also emit JSONL audit events to stdout when --audit-log-path is set (SNOWY_SERVER_AUDIT_STDOUT)")
+	fs.BoolVar(&f.auditStdout, "audit-stdout", false, "Also emit JSONL audit events to stdout when --audit-log-path or --audit-webhook-url is set (SNOWY_SERVER_AUDIT_STDOUT)")
 	fs.StringVar(&f.auditLogMaxSize, "audit-log-max-size", DefaultAuditLogMaxSize, "Maximum audit log file size before rotation, 0 to disable (SNOWY_SERVER_AUDIT_LOG_MAX_SIZE)")
 	fs.IntVar(&f.auditLogMaxBackups, "audit-log-max-backups", DefaultAuditLogMaxBackups, "Maximum number of rotated audit log backups to retain, 0 for unlimited (SNOWY_SERVER_AUDIT_LOG_MAX_BACKUPS)")
 	fs.StringVar(&f.auditLogMaxAge, "audit-log-max-age", DefaultAuditLogMaxAge, "Maximum age of rotated audit log backups, 0 to disable (SNOWY_SERVER_AUDIT_LOG_MAX_AGE)")
 	fs.BoolVar(&f.auditLogCompress, "audit-log-compress", DefaultAuditLogCompress, "Gzip-compress rotated audit log backups (SNOWY_SERVER_AUDIT_LOG_COMPRESS)")
 	fs.StringVar(&f.auditRedactPII, "audit-redact-pii", DefaultAuditRedactPII, "Audit PII redaction for key and source_ip: none, hmac, or omit (SNOWY_SERVER_AUDIT_REDACT_PII)")
+	fs.StringVar(&f.webhookAllowedCIDRs, "webhook-allowed-cidrs", "", "Comma-separated CIDRs permitted for outbound webhooks in addition to public IPs (SNOWY_SERVER_WEBHOOK_ALLOWED_CIDRS)")
+	fs.BoolVar(&f.webhookAllowHTTP, "webhook-allow-http", false, "Allow plain http:// outbound webhook URLs; auto-enabled in --dev (SNOWY_SERVER_WEBHOOK_ALLOW_HTTP)")
+	fs.StringVar(&f.webhookTimeout, "webhook-timeout", DefaultWebhookTimeout, "Per-delivery outbound webhook HTTP timeout (SNOWY_SERVER_WEBHOOK_TIMEOUT)")
+	fs.StringVar(&f.auditWebhookURL, "audit-webhook-url", "", "HTTP(S) webhook URL for NDJSON audit log delivery; switches away from stdout unless --audit-stdout=true (SNOWY_SERVER_AUDIT_WEBHOOK_URL)")
+	fs.StringVar(&f.auditWebhookSecret, "audit-webhook-secret", "", "Standard Webhooks HMAC-SHA256 signing secret for audit webhook (prefer --audit-webhook-secret-file or SNOWY_SERVER_AUDIT_WEBHOOK_SECRET_FILE)")
+	fs.StringVar(&f.auditWebhookSecretFile, "audit-webhook-secret-file", "", "Path to file containing audit webhook HMAC signing secret (SNOWY_SERVER_AUDIT_WEBHOOK_SECRET_FILE)")
+	fs.StringVar(&f.auditWebhookToken, "audit-webhook-token", "", "Bearer auth token for audit webhook (prefer --audit-webhook-token-file or SNOWY_SERVER_AUDIT_WEBHOOK_TOKEN_FILE)")
+	fs.StringVar(&f.auditWebhookTokenFile, "audit-webhook-token-file", "", "Path to file containing audit webhook Bearer auth token (SNOWY_SERVER_AUDIT_WEBHOOK_TOKEN_FILE)")
+	fs.IntVar(&f.auditWebhookBatchSize, "audit-webhook-batch-size", DefaultAuditWebhookBatchSize, "Maximum NDJSON audit events per best-effort webhook batch (SNOWY_SERVER_AUDIT_WEBHOOK_BATCH_SIZE)")
+	fs.StringVar(&f.auditWebhookFlushInterval, "audit-webhook-flush-interval", DefaultAuditWebhookFlushInterval, "Maximum wait before flushing a partial best-effort audit webhook batch (SNOWY_SERVER_AUDIT_WEBHOOK_FLUSH_INTERVAL)")
 }
 
 type envLookup func(string) (string, bool)
@@ -222,53 +254,63 @@ func ResolveServeConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (string,
 	}
 
 	flags := serveFlagValues{
-		listen:                   str("listen"),
-		dev:                      boolean("dev"),
-		dataDir:                  str("data-dir"),
-		dbDir:                    str("db-dir"),
-		casDir:                   str("cas-dir"),
-		bucketsDir:               str("buckets-dir"),
-		backupDir:                str("backup-dir"),
-		defaultBucketType:        str("default-bucket-type"),
-		workerConcurrency:        intVal("worker-concurrency"),
-		watch:                    str("watch"),
-		secretKey:                str("secret-key"),
-		previousSecretKeys:       str("previous-secret-keys"),
-		bootstrapAdminUsername:   str("bootstrap-admin-username"),
-		bootstrapAdminPassword:   str("bootstrap-admin-password"),
-		allowMemberBucketCreate:  boolean("allow-member-bucket-create"),
-		defaultBlockPublicAccess: boolean("default-block-public-access"),
-		memoryMaxBytes:           str("memory-max-bytes"),
-		diskMaxBytes:             str("disk-max-bytes"),
-		diskMinFreeBytes:         str("disk-min-free-bytes"),
-		defaultBucketMaxBytes:    str("default-bucket-max-bytes"),
-		defaultBucketMaxObjects:  int64Val("default-bucket-max-objects"),
-		multipartTTL:             str("multipart-ttl"),
-		scrubberInterval:         str("scrubber-interval"),
-		scrubberBudget:           str("scrubber-budget"),
-		backupInterval:           str("backup-interval"),
-		backupRetention:          intVal("backup-retention"),
-		lifecycleInterval:        str("lifecycle-interval"),
-		s3Domain:                 str("s3-domain"),
-		websiteDomain:            str("website-domain"),
-		websiteCustomDomains:     str("website-custom-domains"),
-		publicURL:                str("public-url"),
-		allowedHosts:             str("allowed-hosts"),
-		trustedProxies:           str("trusted-proxies"),
-		metricsPublic:            boolean("metrics-public"),
-		tlsCert:                  str("tls-cert"),
-		tlsKey:                   str("tls-key"),
-		logLevel:                 str("log-level"),
-		logFormat:                str("log-format"),
-		auditLevel:               str("audit-level"),
-		auditMode:                str("audit-mode"),
-		auditLogPath:             str("audit-log-path"),
-		auditStdout:              boolean("audit-stdout"),
-		auditLogMaxSize:          str("audit-log-max-size"),
-		auditLogMaxBackups:       intVal("audit-log-max-backups"),
-		auditLogMaxAge:           str("audit-log-max-age"),
-		auditLogCompress:         boolean("audit-log-compress"),
-		auditRedactPII:           str("audit-redact-pii"),
+		listen:                    str("listen"),
+		dev:                       boolean("dev"),
+		dataDir:                   str("data-dir"),
+		dbDir:                     str("db-dir"),
+		casDir:                    str("cas-dir"),
+		bucketsDir:                str("buckets-dir"),
+		backupDir:                 str("backup-dir"),
+		defaultBucketType:         str("default-bucket-type"),
+		workerConcurrency:         intVal("worker-concurrency"),
+		watch:                     str("watch"),
+		secretKey:                 str("secret-key"),
+		previousSecretKeys:        str("previous-secret-keys"),
+		bootstrapAdminUsername:    str("bootstrap-admin-username"),
+		bootstrapAdminPassword:    str("bootstrap-admin-password"),
+		allowMemberBucketCreate:   boolean("allow-member-bucket-create"),
+		defaultBlockPublicAccess:  boolean("default-block-public-access"),
+		memoryMaxBytes:            str("memory-max-bytes"),
+		diskMaxBytes:              str("disk-max-bytes"),
+		diskMinFreeBytes:          str("disk-min-free-bytes"),
+		defaultBucketMaxBytes:     str("default-bucket-max-bytes"),
+		defaultBucketMaxObjects:   int64Val("default-bucket-max-objects"),
+		multipartTTL:              str("multipart-ttl"),
+		scrubberInterval:          str("scrubber-interval"),
+		scrubberBudget:            str("scrubber-budget"),
+		backupInterval:            str("backup-interval"),
+		backupRetention:           intVal("backup-retention"),
+		lifecycleInterval:         str("lifecycle-interval"),
+		s3Domain:                  str("s3-domain"),
+		websiteDomain:             str("website-domain"),
+		websiteCustomDomains:      str("website-custom-domains"),
+		publicURL:                 str("public-url"),
+		allowedHosts:              str("allowed-hosts"),
+		trustedProxies:            str("trusted-proxies"),
+		metricsPublic:             boolean("metrics-public"),
+		tlsCert:                   str("tls-cert"),
+		tlsKey:                    str("tls-key"),
+		logLevel:                  str("log-level"),
+		logFormat:                 str("log-format"),
+		auditLevel:                str("audit-level"),
+		auditMode:                 str("audit-mode"),
+		auditLogPath:              str("audit-log-path"),
+		auditStdout:               boolean("audit-stdout"),
+		auditLogMaxSize:           str("audit-log-max-size"),
+		auditLogMaxBackups:        intVal("audit-log-max-backups"),
+		auditLogMaxAge:            str("audit-log-max-age"),
+		auditLogCompress:          boolean("audit-log-compress"),
+		auditRedactPII:            str("audit-redact-pii"),
+		webhookAllowedCIDRs:       str("webhook-allowed-cidrs"),
+		webhookAllowHTTP:          boolean("webhook-allow-http"),
+		webhookTimeout:            str("webhook-timeout"),
+		auditWebhookURL:           str("audit-webhook-url"),
+		auditWebhookSecret:        str("audit-webhook-secret"),
+		auditWebhookSecretFile:    str("audit-webhook-secret-file"),
+		auditWebhookToken:         str("audit-webhook-token"),
+		auditWebhookTokenFile:     str("audit-webhook-token-file"),
+		auditWebhookBatchSize:     intVal("audit-webhook-batch-size"),
+		auditWebhookFlushInterval: str("audit-webhook-flush-interval"),
 	}
 	return ResolveServeConfig(fs, &flags, lookup)
 }
@@ -439,6 +481,7 @@ func ResolveServeConfig(fs *pflag.FlagSet, flags *serveFlagValues, lookup envLoo
 	r.resolveStorageAndMaintenanceFlags(flags)
 	r.resolveNetworkAndTLSFlags(flags)
 	r.resolveLoggingAndAuditFlags(flags)
+	r.resolveWebhookFlags(flags)
 
 	if r.err != nil {
 		return ServeConfig{}, r.err
@@ -707,6 +750,114 @@ func (r *serveFlagResolver) resolveLoggingAndAuditFlags(flags *serveFlagValues) 
 			return
 		}
 	}
+}
+
+func (r *serveFlagResolver) resolveWebhookFlags(flags *serveFlagValues) {
+	if r.err != nil {
+		return
+	}
+	cfg := r.cfg
+
+	rawCIDRs, _ := r.stringVal("webhook-allowed-cidrs", "SNOWY_SERVER_WEBHOOK_ALLOWED_CIDRS", flags.webhookAllowedCIDRs, "", false)
+	if r.err != nil {
+		return
+	}
+	if strings.TrimSpace(rawCIDRs) != "" {
+		cfg.WebhookAllowedCIDRs = parseCSV(rawCIDRs)
+	}
+	parsedCIDRs, err := webhook.ParseAllowedCIDRs(cfg.WebhookAllowedCIDRs)
+	if err != nil {
+		r.err = fmt.Errorf("invalid webhook-allowed-cidrs: %w", err)
+		return
+	}
+
+	cfg.WebhookAllowHTTP = r.boolVal("webhook-allow-http", "SNOWY_SERVER_WEBHOOK_ALLOW_HTTP", flags.webhookAllowHTTP, cfg.Dev)
+	cfg.WebhookTimeout = r.durationVal("webhook-timeout", "SNOWY_SERVER_WEBHOOK_TIMEOUT", flags.webhookTimeout, DefaultWebhookTimeout, true)
+	if r.err != nil {
+		return
+	}
+
+	rawWebhookURL, _ := r.stringVal("audit-webhook-url", "SNOWY_SERVER_AUDIT_WEBHOOK_URL", flags.auditWebhookURL, "", false)
+	if r.err != nil {
+		return
+	}
+	cfg.AuditWebhookURL = strings.TrimSpace(rawWebhookURL)
+	if cfg.AuditWebhookURL != "" {
+		effectiveCIDRs := parsedCIDRs
+		if cfg.Dev {
+			effectiveCIDRs = webhook.MergeAllowedCIDRs(parsedCIDRs, webhook.DevLoopbackCIDRs())
+		}
+		if _, err := webhook.ValidateURL(cfg.AuditWebhookURL, webhook.PolicyOptions{
+			AllowHTTP:    cfg.WebhookAllowHTTP,
+			AllowedCIDRs: effectiveCIDRs,
+		}); err != nil {
+			r.err = fmt.Errorf("invalid audit-webhook-url: %w", err)
+			return
+		}
+	}
+
+	cfg.AuditWebhookSecret, err = resolveOptionalSecretFlag(
+		r.fs, r.lookup,
+		"audit-webhook-secret", "audit-webhook-secret-file",
+		"SNOWY_SERVER_AUDIT_WEBHOOK_SECRET",
+		flags.auditWebhookSecret, flags.auditWebhookSecretFile,
+	)
+	if err != nil {
+		r.err = err
+		return
+	}
+	if cfg.AuditWebhookSecret != "" {
+		decoded, decErr := webhook.DecodeSecret([]byte(cfg.AuditWebhookSecret))
+		clear(decoded)
+		if decErr != nil {
+			r.err = fmt.Errorf("invalid audit-webhook-secret: %w", decErr)
+			return
+		}
+	}
+
+	cfg.AuditWebhookToken, err = resolveOptionalSecretFlag(
+		r.fs, r.lookup,
+		"audit-webhook-token", "audit-webhook-token-file",
+		"SNOWY_SERVER_AUDIT_WEBHOOK_TOKEN",
+		flags.auditWebhookToken, flags.auditWebhookTokenFile,
+	)
+	if err != nil {
+		r.err = err
+		return
+	}
+
+	cfg.AuditWebhookBatchSize = r.intVal("audit-webhook-batch-size", "SNOWY_SERVER_AUDIT_WEBHOOK_BATCH_SIZE", flags.auditWebhookBatchSize, DefaultAuditWebhookBatchSize)
+	if r.err == nil && cfg.AuditWebhookBatchSize < 1 {
+		r.err = fmt.Errorf("audit-webhook-batch-size must be >= 1, got %d", cfg.AuditWebhookBatchSize)
+		return
+	}
+	cfg.AuditWebhookFlushInterval = r.durationVal("audit-webhook-flush-interval", "SNOWY_SERVER_AUDIT_WEBHOOK_FLUSH_INTERVAL", flags.auditWebhookFlushInterval, DefaultAuditWebhookFlushInterval, true)
+}
+
+func resolveOptionalSecretFlag(
+	fs *pflag.FlagSet,
+	lookup envLookup,
+	valFlag, fileFlag, envName, valRaw, fileRaw string,
+) (string, error) {
+	valChanged := fs.Changed(valFlag)
+	fileChanged := fs.Changed(fileFlag)
+	if valChanged && fileChanged {
+		return "", fmt.Errorf("--%s and --%s cannot be set together", valFlag, fileFlag)
+	}
+	if valChanged {
+		return strings.TrimSpace(valRaw), nil
+	}
+	if fileChanged {
+		return readSecretKeyFile("--"+fileFlag, fileRaw)
+	}
+	if v, ok := lookup(envName); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v), nil
+	}
+	fileEnv := envName + "_FILE"
+	if path, ok := lookup(fileEnv); ok && strings.TrimSpace(path) != "" {
+		return readSecretKeyFile(fileEnv, path)
+	}
+	return "", nil
 }
 
 // RestoreConfig holds resolved split-volume directory and logging/audit inputs for `snowy restore`.
