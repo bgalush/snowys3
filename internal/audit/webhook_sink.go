@@ -226,7 +226,10 @@ func (s *WebhookSink) Reopen() error {
 }
 
 // Close stops accepting new events, drains buffered async events within ShutdownTimeout,
-// and zeroes secret and auth token byte slices in memory. Close is idempotent.
+// and zeroes secret and auth token byte slices in memory. Close acquires the write lock
+// before starting the ShutdownTimeout drain window, so any in-flight synchronous strict-mode
+// POST (bounded by the webhook client timeout, default 10s) completes before draining begins.
+// Close is idempotent.
 func (s *WebhookSink) Close() error {
 	s.mu.Lock()
 	if s.closed {

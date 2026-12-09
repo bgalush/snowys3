@@ -205,19 +205,16 @@ func TestCheckIPBlockedRangesAndAllowlist(t *testing.T) {
 		t.Fatalf("expected 169.254.169.254 to remain blocked, got %v", err)
 	}
 
-	// Regression: IPv4-mapped IPv6 prefixes with mask < /96 must NOT clamp to 0.0.0.0/0.
-	t.Run("ipv4-mapped prefixes shorter than /96 do not widen to 0.0.0.0/0", func(t *testing.T) {
-		shortMapped, err := webhook.ParseAllowedCIDRsCSV("::ffff:10.0.0.0/8, ::ffff:10.0.0.1/64")
-		if err != nil {
-			t.Fatalf("ParseAllowedCIDRsCSV: %v", err)
-		}
-		for _, ip := range []string{"127.0.0.1", "169.254.169.254", "10.0.0.1", "::ffff:127.0.0.1", "::ffff:169.254.169.254"} {
-			if err := webhook.CheckIP(netip.MustParseAddr(ip), shortMapped); !errors.Is(err, webhook.ErrBlockedIP) {
-				t.Fatalf("CheckIP(%s) with %v = %v, want ErrBlockedIP", ip, shortMapped, err)
+	// Regression: IPv4-mapped IPv6 prefixes with mask < /96 must be rejected rather than
+	// masking into ::/8 or ::/64 (which would silently allow IPv6 loopback ::1) or clamping to 0.0.0.0/0.
+	t.Run("ipv4-mapped prefixes shorter than /96 are rejected and /104 keeps ::1 blocked", func(t *testing.T) {
+		for _, bad := range []string{"::ffff:10.0.0.0/8", "::ffff:10.0.0.1/64", "::ffff:192.168.1.0/95"} {
+			if _, err := webhook.ParseAllowedCIDRsCSV(bad); !errors.Is(err, webhook.ErrInvalidCIDR) {
+				t.Fatalf("ParseAllowedCIDRsCSV(%q) err = %v, want ErrInvalidCIDR", bad, err)
 			}
 		}
 
-		// Valid /104 IPv4-mapped prefix unmaps cleanly to 10.0.0.0/8 without allowing metadata/loopback.
+		// Valid /104 IPv4-mapped prefix unmaps cleanly to 10.0.0.0/8 without allowing metadata or loopback.
 		mapped104, err := webhook.ParseAllowedCIDRsCSV("::ffff:10.0.0.0/104")
 		if err != nil {
 			t.Fatalf("ParseAllowedCIDRsCSV(/104): %v", err)
@@ -228,7 +225,7 @@ func TestCheckIPBlockedRangesAndAllowlist(t *testing.T) {
 		if err := webhook.CheckIP(netip.MustParseAddr("::ffff:10.1.2.3"), mapped104); err != nil {
 			t.Fatalf("CheckIP(::ffff:10.1.2.3) with ::ffff:10.0.0.0/104 unexpected error: %v", err)
 		}
-		for _, ip := range []string{"127.0.0.1", "169.254.169.254"} {
+		for _, ip := range []string{"127.0.0.1", "::1", "169.254.169.254"} {
 			if err := webhook.CheckIP(netip.MustParseAddr(ip), mapped104); !errors.Is(err, webhook.ErrBlockedIP) {
 				t.Fatalf("CheckIP(%s) with ::ffff:10.0.0.0/104 = %v, want ErrBlockedIP", ip, err)
 			}

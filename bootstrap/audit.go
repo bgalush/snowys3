@@ -170,10 +170,10 @@ func validateAuditWebhookConfig(cfg Config, webhookClient *webhook.Client) error
 		}
 	}
 	if cfg.AuditWebhookBatchSize < 0 {
-		return fmt.Errorf("audit-webhook-batch-size must be >= 1, got %d", cfg.AuditWebhookBatchSize)
+		return fmt.Errorf("audit-webhook-batch-size must be >= 0 (0 uses default), got %d", cfg.AuditWebhookBatchSize)
 	}
 	if cfg.AuditWebhookFlushInterval < 0 {
-		return fmt.Errorf("audit-webhook-flush-interval must be positive, got %v", cfg.AuditWebhookFlushInterval)
+		return fmt.Errorf("audit-webhook-flush-interval must be >= 0 (0 uses default), got %v", cfg.AuditWebhookFlushInterval)
 	}
 	return nil
 }

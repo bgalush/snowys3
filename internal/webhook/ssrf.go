@@ -100,6 +100,9 @@ func parseSingleCIDR(raw string) (netip.Prefix, error) {
 		if err != nil {
 			return netip.Prefix{}, fmt.Errorf("%w %q: %w", ErrInvalidCIDR, raw, err)
 		}
+		if p.Addr().Is4In6() && p.Bits() < 96 {
+			return netip.Prefix{}, fmt.Errorf("%w %q: IPv4-mapped IPv6 prefix must have prefix length >= 96", ErrInvalidCIDR, raw)
+		}
 		return normalizePrefix(p), nil
 	}
 	addr, err := netip.ParseAddr(raw)
