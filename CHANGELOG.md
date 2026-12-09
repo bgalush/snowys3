@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.7.0](https://github.com/bgalush/snowys3/compare/v0.6.1...v0.7.0) (2026-12-08)
+
+
+### Features
+
+* **lifecycle:** add dynamic x-amz-expiration response header ([#44](https://github.com/bgalush/snowys3/issues/44)) ([3a3eab5](https://github.com/bgalush/snowys3/commit/3a3eab5a23d63d589d35bf8c927e2136df0de987aae777c6793a09118698567c))
+* **s3:** add bucket PublicAccessBlock and PolicyStatus ([#46](https://github.com/bgalush/snowys3/issues/46)) ([bf2145a](https://github.com/bgalush/snowys3/commit/bf2145a5fcf674b98bcff5dda7050b409cbb5ddaa1a364b5d9f5b0ddfc85e4fb))
+* **website:** add S3 Static Website Hosting and live serving ([#47](https://github.com/bgalush/snowys3/issues/47)) ([de57691](https://github.com/bgalush/snowys3/commit/de57691f0057f3a0598e490ebc8f7f00b1d31babca00897a61418d0a9a39d16f))
+
 ## [0.6.1](https://github.com/bgalush/snowys3/compare/v0.6.0...v0.6.1) (2026-12-08)
 
 
