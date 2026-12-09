@@ -11,6 +11,7 @@ import (
 	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/sqlitex"
+	"github.com/bgalush/snowys3/internal/webhook"
 )
 
 // DefaultRotateBatchSize is the default number of rows processed per bounded
@@ -27,28 +28,34 @@ var ErrPartialRotation = errors.New("sse: one or more stored keys could not be r
 
 // RotateOptions configures a database key-rotation pass.
 type RotateOptions struct {
-	BatchSize int
-	DryRun    bool
+	BatchSize    int
+	DryRun       bool
+	WebhookCodec WebhookRewrapper
 }
 
 // RotateResult summarizes the outcome of a database key-rotation pass.
 type RotateResult struct {
-	RewrappedBlobs       int64   `json:"rewrapped_blobs"`
-	RewrappedCredentials int64   `json:"rewrapped_credentials"`
-	SkippedCurrent       int64   `json:"skipped_current"`
-	FailedBlobs          int64   `json:"failed_blobs,omitempty"`
-	FailedCredentials    int64   `json:"failed_credentials,omitempty"`
-	FailedBlobIDs        []int64 `json:"failed_blob_ids,omitempty"`
-	FailedCredentialIDs  []int64 `json:"failed_credential_ids,omitempty"`
+	RewrappedBlobs       int64    `json:"rewrapped_blobs"`
+	RewrappedCredentials int64    `json:"rewrapped_credentials"`
+	RewrappedWebhooks    int64    `json:"rewrapped_webhooks"`
+	SkippedCurrent       int64    `json:"skipped_current"`
+	FailedBlobs          int64    `json:"failed_blobs,omitempty"`
+	FailedCredentials    int64    `json:"failed_credentials,omitempty"`
+	FailedWebhooks       int64    `json:"failed_webhooks,omitempty"`
+	FailedBlobIDs        []int64  `json:"failed_blob_ids,omitempty"`
+	FailedCredentialIDs  []int64  `json:"failed_credential_ids,omitempty"`
+	FailedWebhookNames   []string `json:"failed_webhook_names,omitempty"`
 }
 
 // HasProgressOrFailures reports whether any rows were inspected, re-wrapped, or failed.
 func (r RotateResult) HasProgressOrFailures() bool {
 	return r.RewrappedBlobs > 0 ||
 		r.RewrappedCredentials > 0 ||
+		r.RewrappedWebhooks > 0 ||
 		r.SkippedCurrent > 0 ||
 		r.FailedBlobs > 0 ||
-		r.FailedCredentials > 0
+		r.FailedCredentials > 0 ||
+		r.FailedWebhooks > 0
 }
 
 // CredentialRewrapper re-wraps an encv1: S3 credential secret onto the current master key.
@@ -56,6 +63,13 @@ func (r RotateResult) HasProgressOrFailures() bool {
 type CredentialRewrapper interface {
 	HasPersistentKey() bool
 	ReencodeSecret(accessKeyID string, userID int64, stored string) (newStored string, rotated bool, err error)
+}
+
+// WebhookRewrapper re-wraps an encv1: webhook signing secret or auth token onto the current master key.
+// Implemented by *webhook.SecretCodec.
+type WebhookRewrapper interface {
+	HasPersistentKey() bool
+	ReencodeSecret(name, field, stored string) (newStored string, rotated bool, err error)
 }
 
 type blobRotateRow struct {
@@ -81,6 +95,20 @@ type credRotateUpdate struct {
 	id        int64
 	oldStored string
 	newStored string
+}
+
+type webhookRotateRow struct {
+	Name               string `db:"name"`
+	EncryptedSecret    string `db:"encrypted_secret"`
+	EncryptedAuthToken string `db:"encrypted_auth_token"`
+}
+
+type webhookRotateUpdate struct {
+	name      string
+	oldSecret string
+	newSecret string
+	oldToken  string
+	newToken  string
 }
 
 type sqliteTableColumn struct {
@@ -123,6 +151,9 @@ func RotateDatabaseKeysWithOptions(
 	if keyRing == nil || !keyRing.HasPersistentKey() || credCodec == nil || !credCodec.HasPersistentKey() {
 		return res, ErrRotationRequiresPersistentKey
 	}
+	if opts.WebhookCodec != nil && !opts.WebhookCodec.HasPersistentKey() {
+		return res, ErrRotationRequiresPersistentKey
+	}
 	if err := ctx.Err(); err != nil {
 		return res, err
 	}
@@ -155,7 +186,23 @@ func RotateDatabaseKeysWithOptions(
 		firstRowErr = credRowErr
 	}
 
-	if res.FailedBlobs > 0 || res.FailedCredentials > 0 {
+	if opts.WebhookCodec != nil {
+		hasWebhooksTable, err := tableHasColumn(ctx, "webhooks", "encrypted_secret")
+		if err != nil {
+			return res, fmt.Errorf("sse: inspect webhooks schema: %w", err)
+		}
+		if hasWebhooksTable {
+			webhookRowErr, err := rotateWebhookBatchLoop(ctx, gate, opts.WebhookCodec, batchSize, opts.DryRun, &res)
+			if err != nil {
+				return res, err
+			}
+			if webhookRowErr != nil && firstRowErr == nil {
+				firstRowErr = webhookRowErr
+			}
+		}
+	}
+
+	if res.FailedBlobs > 0 || res.FailedCredentials > 0 || res.FailedWebhooks > 0 {
 		if firstRowErr != nil {
 			return res, fmt.Errorf("%w: %w", ErrPartialRotation, firstRowErr)
 		}
@@ -413,6 +460,132 @@ func appendCappedIDs(dst, src []int64, limit int) []int64 {
 		src = src[:remaining]
 	}
 	return append(dst, src...)
+}
+
+func appendCappedStrings(dst, src []string, limit int) []string {
+	if len(dst) >= limit || len(src) == 0 {
+		return dst
+	}
+	remaining := limit - len(dst)
+	if len(src) > remaining {
+		src = src[:remaining]
+	}
+	return append(dst, src...)
+}
+
+func rotateWebhookBatchLoop(
+	ctx context.Context,
+	gate *sqlitex.WriterGate,
+	webhookCodec WebhookRewrapper,
+	batchSize int,
+	dryRun bool,
+	res *RotateResult,
+) (firstRowErr error, fatalErr error) {
+	lastName := ""
+	for {
+		if err := ctx.Err(); err != nil {
+			return firstRowErr, err
+		}
+
+		rows, err := db.Select[webhookRotateRow](ctx, `
+			SELECT name, encrypted_secret, encrypted_auth_token
+			FROM webhooks
+			WHERE (encrypted_secret != '' OR encrypted_auth_token != '') AND name > ?
+			ORDER BY name ASC
+			LIMIT ?
+		`, lastName, batchSize)
+		if err != nil {
+			return firstRowErr, fmt.Errorf("sse: query encrypted webhooks: %w", err)
+		}
+		if len(rows) == 0 {
+			return firstRowErr, nil
+		}
+
+		updates, skipped, failedNames, rowErr := prepareWebhookUpdates(webhookCodec, rows)
+		res.SkippedCurrent += skipped
+		if len(failedNames) > 0 {
+			res.FailedWebhooks += int64(len(failedNames))
+			res.FailedWebhookNames = appendCappedStrings(res.FailedWebhookNames, failedNames, maxRecordedFailedIDs)
+		}
+		if rowErr != nil && firstRowErr == nil {
+			firstRowErr = rowErr
+		}
+
+		if len(updates) > 0 {
+			if dryRun {
+				res.RewrappedWebhooks += int64(len(updates))
+			} else {
+				applied, err := applyWebhookUpdates(ctx, gate, updates)
+				if err != nil {
+					return firstRowErr, err
+				}
+				res.RewrappedWebhooks += applied
+			}
+		}
+
+		lastName = rows[len(rows)-1].Name
+		if len(rows) < batchSize {
+			return firstRowErr, nil
+		}
+	}
+}
+
+func prepareWebhookUpdates(codec WebhookRewrapper, rows []webhookRotateRow) (updates []webhookRotateUpdate, skipped int64, failedNames []string, firstErr error) {
+	updates = make([]webhookRotateUpdate, 0, len(rows))
+
+	for _, row := range rows {
+		newSecret, secretRotated, err := codec.ReencodeSecret(row.Name, webhook.SecretFieldSigning, row.EncryptedSecret)
+		if err != nil {
+			failedNames = append(failedNames, row.Name)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("sse: rewrap webhook %q secret: %w", row.Name, err)
+			}
+			continue
+		}
+		newToken, tokenRotated, err := codec.ReencodeSecret(row.Name, webhook.SecretFieldAuthToken, row.EncryptedAuthToken)
+		if err != nil {
+			failedNames = append(failedNames, row.Name)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("sse: rewrap webhook %q auth_token: %w", row.Name, err)
+			}
+			continue
+		}
+		if !secretRotated && !tokenRotated {
+			skipped++
+			continue
+		}
+		updates = append(updates, webhookRotateUpdate{
+			name:      row.Name,
+			oldSecret: row.EncryptedSecret,
+			newSecret: newSecret,
+			oldToken:  row.EncryptedAuthToken,
+			newToken:  newToken,
+		})
+	}
+	return updates, skipped, failedNames, firstErr
+}
+
+func applyWebhookUpdates(ctx context.Context, gate *sqlitex.WriterGate, updates []webhookRotateUpdate) (int64, error) {
+	now := rotateNowUTC(ctx)
+	return sqlitex.WriteValue(ctx, gate, func(txCtx context.Context) (int64, error) {
+		var applied int64
+		for _, u := range updates {
+			execRes, err := db.Exec(txCtx, `
+				UPDATE webhooks
+				SET encrypted_secret = ?, encrypted_auth_token = ?, updated_at = ?
+				WHERE name = ? AND encrypted_secret = ? AND encrypted_auth_token = ?
+			`, u.newSecret, u.newToken, now, u.name, u.oldSecret, u.oldToken)
+			if err != nil {
+				return applied, fmt.Errorf("sse: update webhook %q secrets: %w", u.name, err)
+			}
+			affected, err := execRes.RowsAffected()
+			if err != nil {
+				return applied, fmt.Errorf("sse: webhook %q rows affected: %w", u.name, err)
+			}
+			applied += affected
+		}
+		return applied, nil
+	})
 }
 
 func rotateNowUTC(ctx context.Context) (t time.Time) {

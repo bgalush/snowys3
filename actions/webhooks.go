@@ -1,0 +1,468 @@
+package actions
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"go.laravel.com/auth"
+	"go.laravel.com/date"
+	"go.laravel.com/db"
+	"go.laravel.com/web"
+
+	"github.com/bgalush/snowys3/internal/sqlitex"
+	"github.com/bgalush/snowys3/internal/webhook"
+	"github.com/bgalush/snowys3/models"
+	"github.com/bgalush/snowys3/services"
+)
+
+// WebhookView is the Control-Plane JSON representation of a webhook target.
+// URL, HasSecret, and HasAuthToken are populated only for admin callers and
+// omitted for non-admin catalog views. Raw secret/token values are never returned.
+type WebhookView struct {
+	Name         string    `json:"name"`
+	ARN          string    `json:"arn"`
+	URL          *string   `json:"url,omitempty"`
+	Enabled      bool      `json:"enabled"`
+	HasSecret    *bool     `json:"has_secret,omitempty"`
+	HasAuthToken *bool     `json:"has_auth_token,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// CreateWebhookInput carries fields for POST /snowy/api/v1/webhooks.
+type CreateWebhookInput struct {
+	Name       string
+	URL        string
+	Secret     string
+	AuthToken  string
+	SetEnabled bool
+	Enabled    bool
+}
+
+// UpdateWebhookInput carries mutable fields for PATCH /snowy/api/v1/webhooks/{name}.
+type UpdateWebhookInput struct {
+	SetURL         bool
+	URL            string
+	SetEnabled     bool
+	Enabled        bool
+	SetSecret      bool
+	Secret         string
+	ClearSecret    bool
+	SetAuthToken   bool
+	AuthToken      string
+	ClearAuthToken bool
+}
+
+// WebhookTestResult summarizes a synchronous POST /snowy/api/v1/webhooks/{name}/test ping.
+type WebhookTestResult struct {
+	Delivered  bool   `json:"delivered"`
+	StatusCode int    `json:"status_code"`
+	LatencyMS  int64  `json:"latency_ms"`
+	Error      string `json:"error"`
+}
+
+type s3TestEventPayload struct {
+	Service   string `json:"Service"`
+	Event     string `json:"Event"`
+	Time      string `json:"Time"`
+	Bucket    string `json:"Bucket"`
+	RequestID string `json:"RequestId"`
+	HostID    string `json:"HostId"`
+}
+
+func webhookViewForUser(row models.Webhook, user *models.User) WebhookView {
+	view := WebhookView{
+		Name:      row.Name,
+		ARN:       webhook.TargetARN(row.Name),
+		Enabled:   row.Enabled,
+		CreatedAt: row.CreatedAt.UTC(),
+		UpdatedAt: row.UpdatedAt.UTC(),
+	}
+	if user != nil && user.Role == models.RoleAdmin {
+		urlVal := row.URL
+		hasSecret := row.EncryptedSecret != ""
+		hasAuthToken := row.EncryptedAuthToken != ""
+		view.URL = &urlVal
+		view.HasSecret = &hasSecret
+		view.HasAuthToken = &hasAuthToken
+	}
+	return view
+}
+
+// ListWebhooks lists all webhook targets ordered by name ASC.
+// Admins receive URL and credential presence flags; members and auditors receive a safe catalog view.
+func ListWebhooks(ctx context.Context) ([]WebhookView, error) {
+	if err := auth.Authorize(ctx, models.ViewAnyWebhook()); err != nil {
+		return nil, err
+	}
+
+	rows, err := db.Select[models.Webhook](ctx, `
+		SELECT name, url, encrypted_secret, encrypted_auth_token, enabled, created_at, updated_at
+		FROM webhooks
+		ORDER BY name ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list webhooks: %w", err)
+	}
+
+	user := models.CurrentUser(ctx)
+	views := make([]WebhookView, 0, len(rows))
+	for _, row := range rows {
+		views = append(views, webhookViewForUser(row, user))
+	}
+	return views, nil
+}
+
+// GetWebhook retrieves a single webhook target by name.
+// Admins receive URL and credential presence flags; members and auditors receive a safe catalog view.
+func GetWebhook(ctx context.Context, name string) (WebhookView, error) {
+	if err := auth.Authorize(ctx, models.ViewWebhook()); err != nil {
+		return WebhookView{}, err
+	}
+
+	row, err := findWebhookByName(ctx, name)
+	if err != nil {
+		return WebhookView{}, err
+	}
+	return webhookViewForUser(row, models.CurrentUser(ctx)), nil
+}
+
+// CreateWebhook validates and creates a new admin-managed webhook target.
+func CreateWebhook(ctx context.Context, in CreateWebhookInput) (WebhookView, error) {
+	if err := auth.Authorize(ctx, models.ManageWebhooks()); err != nil {
+		return WebhookView{}, err
+	}
+	if !webhook.ValidTargetName(in.Name) {
+		return WebhookView{}, invalidField("name", "The name must be 1-63 lowercase letters, digits, or hyphens, starting and ending with a letter or digit.")
+	}
+
+	svc := services.From(ctx)
+	if err := validateWebhookURL(svc, in.URL); err != nil {
+		return WebhookView{}, err
+	}
+	if in.Secret != "" {
+		if err := validateWebhookSigningSecret(in.Secret); err != nil {
+			return WebhookView{}, err
+		}
+	}
+
+	encSecret, err := encryptWebhookField(svc, in.Name, webhook.SecretFieldSigning, in.Secret)
+	if err != nil {
+		return WebhookView{}, err
+	}
+	encToken, err := encryptWebhookField(svc, in.Name, webhook.SecretFieldAuthToken, in.AuthToken)
+	if err != nil {
+		return WebhookView{}, err
+	}
+
+	enabled := true
+	if in.SetEnabled {
+		enabled = in.Enabled
+	}
+
+	row, err := sqlitex.WriteValue(ctx, writerGate(ctx), func(txCtx context.Context) (models.Webhook, error) {
+		exists, err := db.SelectOne[int](txCtx, `SELECT COUNT(*) FROM webhooks WHERE name = ?`, in.Name)
+		if err != nil {
+			return models.Webhook{}, fmt.Errorf("create webhook: check uniqueness: %w", err)
+		}
+		if exists > 0 {
+			return models.Webhook{}, conflictErr("Webhook target already exists.")
+		}
+
+		now := date.Now(txCtx).UTC()
+		enabledInt := 0
+		if enabled {
+			enabledInt = 1
+		}
+		if _, err := db.Exec(txCtx, `
+			INSERT INTO webhooks (name, url, encrypted_secret, encrypted_auth_token, enabled, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+		`, in.Name, in.URL, encSecret, encToken, enabledInt, now, now); err != nil {
+			if db.FailureOf(err) == db.UniqueViolation {
+				return models.Webhook{}, conflictErr("Webhook target already exists.")
+			}
+			return models.Webhook{}, fmt.Errorf("create webhook: %w", err)
+		}
+		return models.Webhook{
+			Name:               in.Name,
+			URL:                in.URL,
+			EncryptedSecret:    encSecret,
+			EncryptedAuthToken: encToken,
+			Enabled:            enabled,
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		}, nil
+	})
+	if err != nil {
+		return WebhookView{}, err
+	}
+	return webhookViewForUser(row, models.CurrentUser(ctx)), nil
+}
+
+// UpdateWebhook updates mutable fields of an admin-managed webhook target.
+func UpdateWebhook(ctx context.Context, name string, in UpdateWebhookInput) (WebhookView, error) {
+	if err := auth.Authorize(ctx, models.ManageWebhooks()); err != nil {
+		return WebhookView{}, err
+	}
+	if in.SetSecret && in.ClearSecret {
+		return WebhookView{}, invalidField("secret", "Cannot specify both secret and clear_secret.")
+	}
+	if in.SetSecret && in.Secret == "" {
+		return WebhookView{}, invalidField("secret", "The secret field must not be empty; use clear_secret to remove it.")
+	}
+	if in.SetAuthToken && in.ClearAuthToken {
+		return WebhookView{}, invalidField("auth_token", "Cannot specify both auth_token and clear_auth_token.")
+	}
+	if in.SetAuthToken && in.AuthToken == "" {
+		return WebhookView{}, invalidField("auth_token", "The auth_token field must not be empty; use clear_auth_token to remove it.")
+	}
+
+	svc := services.From(ctx)
+	if in.SetURL {
+		if err := validateWebhookURL(svc, in.URL); err != nil {
+			return WebhookView{}, err
+		}
+	}
+	if in.SetSecret {
+		if err := validateWebhookSigningSecret(in.Secret); err != nil {
+			return WebhookView{}, err
+		}
+	}
+
+	var encSecret string
+	if in.SetSecret {
+		var err error
+		encSecret, err = encryptWebhookField(svc, name, webhook.SecretFieldSigning, in.Secret)
+		if err != nil {
+			return WebhookView{}, err
+		}
+	}
+	var encToken string
+	if in.SetAuthToken {
+		var err error
+		encToken, err = encryptWebhookField(svc, name, webhook.SecretFieldAuthToken, in.AuthToken)
+		if err != nil {
+			return WebhookView{}, err
+		}
+	}
+
+	row, err := sqlitex.WriteValue(ctx, writerGate(ctx), func(txCtx context.Context) (models.Webhook, error) {
+		current, err := findWebhookByName(txCtx, name)
+		if err != nil {
+			return models.Webhook{}, err
+		}
+
+		values := db.Values{}
+		if in.SetURL {
+			values["url"] = in.URL
+		}
+		if in.SetEnabled {
+			if in.Enabled {
+				values["enabled"] = 1
+			} else {
+				values["enabled"] = 0
+			}
+		}
+		if in.SetSecret {
+			values["encrypted_secret"] = encSecret
+		} else if in.ClearSecret {
+			values["encrypted_secret"] = ""
+		}
+		if in.SetAuthToken {
+			values["encrypted_auth_token"] = encToken
+		} else if in.ClearAuthToken {
+			values["encrypted_auth_token"] = ""
+		}
+		if len(values) == 0 {
+			return current, nil
+		}
+
+		values["updated_at"] = date.Now(txCtx).UTC()
+		if _, err := db.Table("webhooks").Where("name", "=", name).Update(txCtx, values); err != nil {
+			return models.Webhook{}, fmt.Errorf("update webhook: %w", err)
+		}
+		return findWebhookByName(txCtx, name)
+	})
+	if err != nil {
+		return WebhookView{}, err
+	}
+	return webhookViewForUser(row, models.CurrentUser(ctx)), nil
+}
+
+// DeleteWebhook deletes an admin-managed webhook target.
+func DeleteWebhook(ctx context.Context, name string) error {
+	if err := auth.Authorize(ctx, models.ManageWebhooks()); err != nil {
+		return err
+	}
+
+	return writerGate(ctx).Write(ctx, func(txCtx context.Context) error {
+		deleted, err := db.Table("webhooks").Where("name", "=", name).Delete(txCtx)
+		if err != nil {
+			return fmt.Errorf("delete webhook: %w", err)
+		}
+		if deleted == 0 {
+			return notFoundErr("Webhook target not found.")
+		}
+		return nil
+	})
+}
+
+// TestWebhook sends a synchronous signed AWS S3 s3:TestEvent with CloudEvents v1.0 Binary
+// headers to the configured webhook target using the server's SSRF-hardened webhook.Client.
+func TestWebhook(ctx context.Context, name, requestID string) (WebhookTestResult, error) {
+	if err := auth.Authorize(ctx, models.ManageWebhooks()); err != nil {
+		return WebhookTestResult{}, err
+	}
+
+	target, err := findWebhookByName(ctx, name)
+	if err != nil {
+		return WebhookTestResult{}, err
+	}
+
+	svc := services.From(ctx)
+	if svc == nil || svc.WebhookClient == nil {
+		return WebhookTestResult{}, errors.New("webhook client is not initialized")
+	}
+
+	secretBytes, err := decryptWebhookField(svc, target.Name, webhook.SecretFieldSigning, "signing secret", target.EncryptedSecret)
+	if err != nil {
+		return WebhookTestResult{}, err
+	}
+	defer clear(secretBytes)
+
+	tokenBytes, err := decryptWebhookField(svc, target.Name, webhook.SecretFieldAuthToken, "auth token", target.EncryptedAuthToken)
+	if err != nil {
+		return WebhookTestResult{}, err
+	}
+	defer clear(tokenBytes)
+
+	now := date.Now(ctx).UTC()
+	deliveryID := webhook.GenerateDeliveryID()
+	reqID := strings.TrimSpace(requestID)
+	if reqID == "" {
+		reqID = deliveryID
+	}
+
+	body, err := json.Marshal(s3TestEventPayload{
+		Service:   "Amazon S3",
+		Event:     "s3:TestEvent",
+		Time:      now.Format(time.RFC3339),
+		Bucket:    "",
+		RequestID: reqID,
+		HostID:    "snowys3",
+	})
+	if err != nil {
+		return WebhookTestResult{}, fmt.Errorf("marshal s3:TestEvent: %w", err)
+	}
+
+	resp, postErr := svc.WebhookClient.Post(ctx, webhook.Request{
+		URL:         target.URL,
+		ContentType: "application/json",
+		Body:        body,
+		Secret:      secretBytes,
+		AuthToken:   tokenBytes,
+		DeliveryID:  deliveryID,
+		Timestamp:   now,
+		CloudEvents: &webhook.CloudEventsMeta{
+			ID:     deliveryID,
+			Source: webhook.TargetARN(target.Name),
+			Type:   "s3.TestEvent",
+			Time:   now,
+		},
+	})
+	if postErr != nil {
+		return WebhookTestResult{
+			Delivered:  false,
+			StatusCode: resp.StatusCode,
+			LatencyMS:  resp.Duration.Milliseconds(),
+			Error:      postErr.Error(),
+		}, nil
+	}
+
+	return WebhookTestResult{
+		Delivered:  true,
+		StatusCode: resp.StatusCode,
+		LatencyMS:  resp.Duration.Milliseconds(),
+		Error:      "",
+	}, nil
+}
+
+func findWebhookByName(ctx context.Context, name string) (models.Webhook, error) {
+	row, err := db.SelectOne[models.Webhook](ctx, `
+		SELECT name, url, encrypted_secret, encrypted_auth_token, enabled, created_at, updated_at
+		FROM webhooks
+		WHERE name = ?
+	`, name)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return models.Webhook{}, notFoundErr("Webhook target not found.")
+		}
+		return models.Webhook{}, err
+	}
+	return row, nil
+}
+
+func validateWebhookURL(svc *services.Services, rawURL string) error {
+	var err error
+	if svc != nil && svc.WebhookClient != nil {
+		_, err = svc.WebhookClient.ValidateURL(rawURL)
+	} else {
+		_, err = webhook.ValidateURL(rawURL, webhook.PolicyOptions{})
+	}
+	if err != nil {
+		return invalidField("url", err.Error())
+	}
+	return nil
+}
+
+func validateWebhookSigningSecret(secret string) error {
+	raw := []byte(secret)
+	defer clear(raw)
+	decoded, err := webhook.DecodeSecret(raw)
+	clear(decoded)
+	if err != nil {
+		return invalidField("secret", err.Error())
+	}
+	return nil
+}
+
+func encryptWebhookField(svc *services.Services, name, field, plaintext string) (string, error) {
+	if plaintext == "" {
+		return "", nil
+	}
+	if svc == nil || svc.WebhookSecretCodec == nil || !svc.WebhookSecretCodec.Enabled() {
+		return "", web.Errorf(http.StatusUnprocessableEntity, "Storing encrypted webhook secrets or auth tokens requires a persistent --secret-key.")
+	}
+	raw := []byte(plaintext)
+	defer clear(raw)
+	encoded, err := svc.WebhookSecretCodec.EncodeSecret(name, field, raw)
+	if err != nil {
+		if errors.Is(err, webhook.ErrMissingSecretKey) {
+			return "", web.Errorf(http.StatusUnprocessableEntity, "Storing encrypted webhook secrets or auth tokens requires a persistent --secret-key.")
+		}
+		return "", fmt.Errorf("encrypt webhook %s: %w", field, err)
+	}
+	return encoded, nil
+}
+
+func decryptWebhookField(svc *services.Services, name, field, label, stored string) ([]byte, error) {
+	if stored == "" {
+		return nil, nil
+	}
+	if svc == nil || svc.WebhookSecretCodec == nil || !svc.WebhookSecretCodec.Enabled() {
+		return nil, web.Errorf(http.StatusUnprocessableEntity, "Unable to decrypt webhook %s: no secret key is configured.", label)
+	}
+	plain, err := svc.WebhookSecretCodec.DecodeSecret(name, field, stored)
+	if err != nil {
+		if errors.Is(err, webhook.ErrMissingSecretKey) {
+			return nil, web.Errorf(http.StatusUnprocessableEntity, "Unable to decrypt webhook %s: no secret key is configured.", label)
+		}
+		return nil, web.Errorf(http.StatusUnprocessableEntity, "Unable to decrypt webhook %s with the configured current or previous secret keys.", label)
+	}
+	return plain, nil
+}

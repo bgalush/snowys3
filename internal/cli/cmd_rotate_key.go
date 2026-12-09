@@ -17,6 +17,7 @@ import (
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/internal/webhook"
 )
 
 // RotateKeyConfig holds the resolved and validated inputs for offline `snowy rotate-key`.
@@ -158,7 +159,7 @@ func newRotateKeyCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "rotate-key",
-		Short: "Re-wrap stored SSE-S3 DEKs and S3 credentials offline onto a new master secret key",
+		Short: "Re-wrap stored SSE-S3 DEKs, S3 credentials, and webhook secrets offline onto a new master secret key",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := ResolveRotateKeyConfig(cmd.Flags(), &flags, os.LookupEnv)
@@ -225,6 +226,10 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 	if err != nil {
 		return encryptionRotateResult{}, fmt.Errorf("initialize S3 credential codec: %w", err)
 	}
+	webhookCodec, err := webhook.NewSecretCodec(true, cfg.SecretKey, cfg.PreviousSecretKeys...)
+	if err != nil {
+		return encryptionRotateResult{}, fmt.Errorf("initialize webhook secret codec: %w", err)
+	}
 
 	dbURL := "sqlite://" + filepath.ToSlash(dbPath)
 	if cfg.DryRun {
@@ -249,16 +254,20 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 
 	gate := sqlitex.NewWriterGate()
 	rawRes, rotateErr := sse.RotateDatabaseKeysWithOptions(database.Context(cmd.Context()), gate, keyRing, credCodec, sse.RotateOptions{
-		DryRun: cfg.DryRun,
+		DryRun:       cfg.DryRun,
+		WebhookCodec: webhookCodec,
 	})
 	out := encryptionRotateResult{
 		RewrappedBlobs:       rawRes.RewrappedBlobs,
 		RewrappedCredentials: rawRes.RewrappedCredentials,
+		RewrappedWebhooks:    rawRes.RewrappedWebhooks,
 		SkippedCurrent:       rawRes.SkippedCurrent,
 		FailedBlobs:          rawRes.FailedBlobs,
 		FailedCredentials:    rawRes.FailedCredentials,
+		FailedWebhooks:       rawRes.FailedWebhooks,
 		FailedBlobIDs:        rawRes.FailedBlobIDs,
 		FailedCredentialIDs:  rawRes.FailedCredentialIDs,
+		FailedWebhookNames:   rawRes.FailedWebhookNames,
 		DryRun:               cfg.DryRun,
 	}
 
@@ -282,7 +291,9 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 			errors.Is(rotateErr, sse.ErrInvalidWrappedDEK),
 			errors.Is(rotateErr, sse.ErrInvalidNoncePrefix),
 			errors.Is(rotateErr, s3auth.ErrSecretDecrypt),
-			errors.Is(rotateErr, s3auth.ErrInvalidSecretFormat):
+			errors.Is(rotateErr, s3auth.ErrInvalidSecretFormat),
+			errors.Is(rotateErr, webhook.ErrSecretDecrypt),
+			errors.Is(rotateErr, webhook.ErrInvalidSecretFormat):
 			return out, fmt.Errorf(
 				"unable to decrypt one or more stored keys with the configured --secret-key and --previous-secret-keys (%s)",
 				formatPartialRotationSummary(out),

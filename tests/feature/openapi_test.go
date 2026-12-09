@@ -116,6 +116,10 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 		"/snowy/api/v1/buckets/{bucket}/scan/{run_id}":       {"get"},
 		"/snowy/api/v1/backups":                              {"get", "post"},
 		"/snowy/api/v1/backups/{backup}":                     {"get", "delete"},
+		"/snowy/api/v1/webhooks":                             {"get", "post"},
+		"/snowy/api/v1/webhooks/{name}":                      {"get", "patch", "delete"},
+		"/snowy/api/v1/webhooks/{name}/test":                 {"post"},
+		"/snowy/api/v1/encryption/rotate":                    {"post"},
 	}
 	for path, wantMethods := range expectedOps {
 		item, ok := paths[path].(map[string]any)
@@ -276,7 +280,8 @@ func validateOperationRequestBody(t *testing.T, path, method string, op map[stri
 		path != "/snowy/api/v1/logout" &&
 		path != "/snowy/api/v1/backups" &&
 		path != "/snowy/api/v1/buckets/{bucket}/lifecycle/run" &&
-		path != "/snowy/api/v1/encryption/rotate"
+		path != "/snowy/api/v1/encryption/rotate" &&
+		path != "/snowy/api/v1/webhooks/{name}/test"
 	if needsBody && !hasReqBody {
 		t.Errorf("%s missing required requestBody schema", opLabel)
 		return

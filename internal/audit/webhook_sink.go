@@ -365,7 +365,7 @@ func (s *WebhookSink) postBatch(ctx context.Context, lines [][]byte) error {
 		ContentType: ndjsonContentType,
 		Body:        payload,
 		Secret:      s.secret,
-		AuthToken:   string(s.authToken),
+		AuthToken:   s.authToken,
 		DeliveryID:  webhook.GenerateDeliveryID(),
 		Timestamp:   s.now().UTC(),
 	})

@@ -134,6 +134,14 @@ snowy key create team-a-ro --grants 'shared/team-a/:read,list'
 - **Bucket Default Encryption (`?encryption`):** `GetBucketEncryption`, `PutBucketEncryption`, and `DeleteBucketEncryption` are restricted strictly to `admin` and the bucket's `owner_id` (`403 AccessDenied` for delegated collaborators, even with `manage`).
 - **Online Master Key Rotation (`POST /snowy/api/v1/encryption/rotate`):** Strictly **`admin` only** (`401 Unauthorized` when unauthenticated, `403 Forbidden` for `member` and `auditor`, and `422 Unprocessable Entity` if the server is running without a persistent `--secret-key` or cannot decrypt stored rows with the configured current and previous keys).
 
+### Webhook Target RBAC
+
+- **Target Management & Live Ping (`POST/PATCH/DELETE /snowy/api/v1/webhooks*`, `POST /snowy/api/v1/webhooks/{name}/test`):** Strictly **`admin` only** (`401 Unauthorized` when unauthenticated, `403 Forbidden` for `member` and `auditor`). Non-admins can never register arbitrary outbound URLs or trigger outbound HTTP probes.
+- **Role-Scoped Target Discovery (`GET /snowy/api/v1/webhooks`, `GET /snowy/api/v1/webhooks/{name}`):**
+  - `admin` receives `{name, arn, url, enabled, has_secret, has_auth_token, created_at, updated_at}`.
+  - Authenticated `member` and `auditor` receive a safe non-secret catalog `{name, arn, enabled, created_at, updated_at}` that omits `url`, `has_secret`, and `has_auth_token`.
+  - Raw `secret` and `auth_token` values are encrypted at rest and **never** returned by any endpoint to any role.
+
 ### Backup-Safe Object Lock RBAC
 
 SnowyS3 intentionally separates **locking** from **unlocking** so backup tools (`restic`, `kopia`, `borg`) can write immutable backups without holding credentials capable of defeating them:

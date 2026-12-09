@@ -84,6 +84,24 @@ SNOWY_SERVER_AUDIT_LOG_PATH=/var/log/snowy/audit.jsonl \
 snowy serve --data-dir /var/lib/snowy --audit-level mutations
 ```
 
+### Admin-Managed Webhook Targets & Live `s3:TestEvent` Ping
+
+Administrators can pre-register named outbound webhook destinations (`arn:snowy:webhook::<name>`) via `POST /snowy/api/v1/webhooks` or `snowy webhook create` so outbound URLs and credentials stay strictly under admin control while authenticated `member` and `auditor` principals can discover available target ARNs via a safe catalog view:
+
+- **SSRF & URL Policy:** Every create/update validates the target URL against the server's `--webhook-allow-http` and `--webhook-allowed-cidrs` policy (`--dev` auto-allows `http://` and loopback `127.0.0.0/8,::1/128`), and every delivery re-enforces dial-time DNS/IP blocking and disabled redirects (`3xx` fails closed).
+- **Encrypted Credentials at Rest:** Optional Standard Webhooks HMAC signing secrets (`secret`, raw or `whsec_<base64>`) and Bearer tokens (`auth_token`) are encrypted in SQLite (`webhooks.{encrypted_secret,encrypted_auth_token}`) using AES-256-GCM with a domain-separated HKDF-SHA256 subkey (`"snowy-webhook-secret-v1"`) derived from `--secret-key`. In production (`!Dev`), storing a secret or auth token without a persistent `--secret-key` fails cleanly with HTTP `422` (ephemeral in-process encryption is allowed in `--dev`). Decrypted plaintext bytes are zeroed immediately after signing/dispatch, and raw secrets are never returned by any API endpoint or logged to audit trails.
+- **Live Verification Ping:** `POST /snowy/api/v1/webhooks/{name}/test` (`snowy webhook test <name>`, `admin` only) sends a synchronous AWS S3 `s3:TestEvent` JSON payload with CloudEvents v1.0 Binary headers (`ce-specversion: 1.0`, `ce-id`, `ce-source: arn:snowy:webhook::<name>`, `ce-type: s3.TestEvent`, `ce-time`), optional Standard Webhooks `webhook-*` HMAC headers, and optional `Authorization: Bearer ...` header, returning `{delivered, status_code, latency_ms, error}` with sanitized transport/SSRF errors that never leak secrets or URL query parameters.
+
+```sh
+# Register a signed webhook target reading credentials from files and verify connectivity
+snowy webhook create ops-alerts \
+  --url https://hooks.example.com/snowy \
+  --secret-file /etc/snowy/ops-webhook.secret \
+  --auth-token-file /etc/snowy/ops-webhook.token
+
+snowy webhook test ops-alerts -o json
+```
+
 ### Built-In Audit Rotation & `SIGHUP` External `logrotate`
 
 When `--audit-log-path` is configured, SnowyS3 creates parent directories (`0750`) and active/rotated files (`0600`) and rotates automatically using pure-Go stdlib code controlled by `--audit-log-max-size` (default `100MiB`), `--audit-log-max-backups` (default `10`), `--audit-log-max-age` (default `30d`), and `--audit-log-compress` (default `true`).
@@ -110,7 +128,7 @@ To delegate rotation to system `logrotate` instead, disable built-in size rotati
 
 ## Master Key Rotation Runbook
 
-When `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `SNOWY_SERVER_SECRET_KEY_FILE`) is configured, SnowyS3 derives two domain-separated HKDF-SHA256 subkeys: one for encrypting S3 `secret_access_key` rows (`"snowy-s3-credential-v1"`) and one KEK for wrapping per-blob `SSE-S3` DEKs (`"snowy-sse-s3-kek-v1"`). Because DEK wrapping is pure envelope encryption in SQLite, rotating the master key **never rewrites a single blob file on disk**.
+When `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `SNOWY_SERVER_SECRET_KEY_FILE`) is configured, SnowyS3 derives three domain-separated HKDF-SHA256 subkeys: one for encrypting S3 `secret_access_key` rows (`"snowy-s3-credential-v1"`), one KEK for wrapping per-blob `SSE-S3` DEKs (`"snowy-sse-s3-kek-v1"`), and one for encrypting webhook signing secrets and Bearer tokens (`"snowy-webhook-secret-v1"`). Because DEK and secret wrapping is pure envelope encryption in SQLite, rotating the master key **never rewrites a single blob file on disk**.
 
 ### Option A: Zero-Downtime Online Rotation (`--previous-secret-keys` + `snowy encryption rotate`)
 
@@ -130,16 +148,17 @@ When `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `SNOWY_SERVER_SECRET_KEY_FILE`)
    ```sh
    snowy encryption rotate -o json
    ```
-   This calls `POST /snowy/api/v1/encryption/rotate`, re-wrapping every `blobs.wrapped_dek` (including active multipart upload part blobs) and `encv1:` `s3_credentials.secret_access_key` encrypted under any previous key onto the current `--secret-key` in bounded batches (releasing SQLite write locks between batches so live S3 traffic is never starved):
+   This calls `POST /snowy/api/v1/encryption/rotate`, re-wrapping every `blobs.wrapped_dek` (including active multipart upload part blobs), `encv1:` `s3_credentials.secret_access_key`, and `webhooks.{encrypted_secret,encrypted_auth_token}` encrypted under any previous key onto the current `--secret-key` in bounded batches (releasing SQLite write locks between batches so live S3 traffic is never starved):
    ```json
    {
      "rewrapped_blobs": 1420,
      "rewrapped_credentials": 8,
+     "rewrapped_webhooks": 3,
      "skipped_current": 12
    }
    ```
 4. **Verify idempotency and retire the old key:**
-   Run `snowy encryption rotate -o json` once more and confirm `"rewrapped_blobs": 0` and `"rewrapped_credentials": 0`. Then remove `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE` (`--previous-secret-keys`), restart `snowy serve`, and securely destroy the retired key material.
+   Run `snowy encryption rotate -o json` once more and confirm `"rewrapped_blobs": 0`, `"rewrapped_credentials": 0`, and `"rewrapped_webhooks": 0`. Then remove `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE` (`--previous-secret-keys`), restart `snowy serve`, and securely destroy the retired key material.
 
 ### Option B: Offline / Incident Rotation (`snowy rotate-key`)
 
@@ -158,7 +177,7 @@ snowy rotate-key --data-dir /var/lib/snowy -o json
 sudo systemctl start snowy.service
 ```
 
-- `snowy rotate-key` acquires the exclusive `<DBDir>/snowy.lock` (failing fast if `snowy serve` is still running), runs pre-flight regular-file/symlink/permission checks before opening SQLite, requires distinct persistent `--secret-key` and `--previous-secret-keys` (prefer `SNOWY_SERVER_SECRET_KEY_FILE` and `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE` over argv flags to avoid exposing keys in process listings or shell history), supports `--dry-run` (opening SQLite in `query_only` mode with no row updates or file-mode changes), continues past undecryptable rows while reporting committed progress and up to 100 failed row IDs per category on stderr, and outputs `{rewrapped_blobs, rewrapped_credentials, skipped_current}`.
+- `snowy rotate-key` acquires the exclusive `<DBDir>/snowy.lock` (failing fast if `snowy serve` is still running), runs pre-flight regular-file/symlink/permission checks before opening SQLite, requires distinct persistent `--secret-key` and `--previous-secret-keys` (prefer `SNOWY_SERVER_SECRET_KEY_FILE` and `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE` over argv flags to avoid exposing keys in process listings or shell history), supports `--dry-run` (opening SQLite in `query_only` mode with no row updates or file-mode changes), continues past undecryptable rows while reporting committed progress and up to 100 failed row IDs/names per category on stderr, and outputs `{rewrapped_blobs, rewrapped_credentials, rewrapped_webhooks, skipped_current}`.
 
 {{< callout type="info" >}}
 **What about `SSE-C` objects and `--audit-redact-pii=hmac`?** Because SnowyS3 never persists customer-provided keys (`wrapped_dek IS NULL`), `SSE-C` objects are unaffected by server master key rotation—rotate a customer's `SSE-C` key via S3 `CopyObject` with `--sse-c-copy-source-key-file` and `--sse-c-key-file`. Note that `--audit-redact-pii=hmac` derives its HMAC key from the active `--secret-key`, so after rotating `--secret-key` new audit records will hash under the new key; pass either the current or archived key to `snowy audit hash` when searching historical logs.
