@@ -116,7 +116,18 @@ Host commands operate locally on the host and **never** inherit client flags (`-
 
 | Command | Description |
 | :--- | :--- |
-| `snowy encryption rotate [-o table\|json\|yaml]` | Trigger online master key rotation (`POST /snowy/api/v1/encryption/rotate`, `admin` only). Re-wraps all decryptable `blobs.wrapped_dek` and `s3_credentials.secret_access_key` rows encrypted under `--previous-secret-keys` onto the active persistent `--secret-key` in bounded batches without modifying blob files on disk, printing `{rewrapped_blobs, rewrapped_credentials, skipped_current}` (and reporting partial progress plus `failed_blobs`/`failed_credentials`/`failed_blob_ids`/`failed_credential_ids` on stderr if any row cannot be decrypted). |
+| `snowy encryption rotate [-o table\|json\|yaml]` | Trigger online master key rotation (`POST /snowy/api/v1/encryption/rotate`, `admin` only). Re-wraps all decryptable `blobs.wrapped_dek`, `s3_credentials.secret_access_key`, and `webhooks.{encrypted_secret,encrypted_auth_token}` rows encrypted under `--previous-secret-keys` onto the active persistent `--secret-key` in bounded batches without modifying blob files on disk, printing `{rewrapped_blobs, rewrapped_credentials, rewrapped_webhooks, skipped_current}` (and reporting partial progress plus failed counts/IDs/names on stderr if any row cannot be decrypted). |
+
+### Webhook Targets (`snowy webhook`)
+
+| Command | Description |
+| :--- | :--- |
+| `snowy webhook list [-o table\|json\|yaml]` | List admin-managed webhook targets. `admin` sees `{name, arn, url, enabled, has_secret, has_auth_token, created_at, updated_at}`; `member` and `auditor` receive a safe non-secret catalog `{name, arn, enabled, created_at, updated_at}` omitting target URLs and credential flags. |
+| `snowy webhook get <name> [-o table\|json\|yaml]` | Inspect a single webhook target (`admin` sees URL and credential presence flags; non-admins receive the safe catalog view). Raw signing secrets and auth tokens are never returned. |
+| `snowy webhook create <name> --url <url> [--secret ... \| --secret-file ...] [--auth-token ... \| --auth-token-file ...] [--enabled \| --disabled]` | Register an admin-managed webhook target (`admin` only) with deterministic ARN `arn:snowy:webhook::<name>`, SSRF URL validation, and AES-256-GCM at-rest encryption (`HKDF-SHA256` `"snowy-webhook-secret-v1"`) for optional secrets/tokens. |
+| `snowy webhook update <name> [--url ...] [--enabled \| --disabled] [--secret ... \| --secret-file ... \| --clear-secret] [--auth-token ... \| --auth-token-file ... \| --clear-auth-token]` | Update a webhook target's URL, enabled state, or encrypted credentials (`admin` only). |
+| `snowy webhook delete <name> [-y]` | Delete a webhook target (`admin` only). |
+| `snowy webhook test <name> [-o table\|json\|yaml]` | Send a synchronous AWS S3 `s3:TestEvent` JSON ping with CloudEvents v1.0 Binary headers (`ce-specversion`, `ce-id`, `ce-source`, `ce-type: s3.TestEvent`, `ce-time`), optional Standard Webhooks HMAC-SHA256 signature, and optional Bearer token through the SSRF-hardened webhook client (`admin` only), printing `{delivered, status_code, latency_ms, error}`. |
 
 ### S3 Keys (`snowy key`) & Bearer Tokens (`snowy token`)
 
