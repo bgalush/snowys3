@@ -813,6 +813,9 @@ func TestDispatcherFailureLogsAndHistoryNeverDiscloseDestinationURL(t *testing.T
 		recs := disp.RecentDeliveries("secret-hook")
 		return len(recs) == 1 && recs[0].Status == notifications.StatusFailed
 	})
+	waitForCondition(t, 15*time.Second, func() bool {
+		return strings.Contains(logBuf.String(), "bucket event notification delivery failed")
+	})
 
 	rec := disp.RecentDeliveries("secret-hook")[0]
 	if !strings.Contains(strings.ToLower(rec.LastError), "connection refused") {

@@ -570,6 +570,23 @@ func TestTransportErrorsNeverDiscloseDestinationURL(t *testing.T) {
 		}
 	}
 
+	t.Run("malformed URL escape preserves ErrInvalidURL without leaking URL", func(t *testing.T) {
+		client := webhook.NewClient(webhook.ClientConfig{
+			AllowHTTP: false,
+			Timeout:   2 * time.Second,
+		})
+		defer client.CloseIdleConnections()
+
+		_, err := client.Post(t.Context(), webhook.Request{
+			URL:  "https://secret-invalid.corp/bad/%zz?tok=parse-secret",
+			Body: []byte(`{}`),
+		})
+		if !errors.Is(err, webhook.ErrInvalidURL) {
+			t.Fatalf("expected ErrInvalidURL, got %v", err)
+		}
+		assertNoLeak(t, err, "invalid destination url", "secret-invalid.corp", "/bad", "%zz", "parse-secret", "https://")
+	})
+
 	t.Run("DNS lookup failure hides target host and path", func(t *testing.T) {
 		res := newSequenceResolver(map[string][][]netip.Addr{})
 		client := webhook.NewClient(webhook.ClientConfig{

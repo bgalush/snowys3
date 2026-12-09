@@ -509,7 +509,18 @@ func TestWebhookDeliveriesAndFailureLogsNeverDiscloseTargetURL(t *testing.T) {
 		t.Fatalf("expected clean connection refused reason in last_error, got %q", deliveries[0].LastError)
 	}
 
-	logs := logBuf.String()
+	var logs string
+	logDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(logDeadline) {
+		logs = logBuf.String()
+		if strings.Contains(logs, "bucket event notification delivery failed") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(logs, "bucket event notification delivery failed") {
+		t.Fatalf("expected failure warning in server logs, got %q", logs)
+	}
 	for _, forbidden := range []string{"127.0.0.1", closedPort, "/private-webhook/v1", "never-expose-query", "http://"} {
 		if strings.Contains(rawBody, forbidden) {
 			t.Fatalf("auditor GET /deliveries disclosed %q: %s", forbidden, rawBody)

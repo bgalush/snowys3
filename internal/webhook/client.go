@@ -364,6 +364,25 @@ func sanitizeTransportError(err error) error {
 	if err == nil {
 		return nil
 	}
+	// Preserve top-level URL/policy sentinels (e.g. ValidateURL wraps *url.Error
+	// alongside ErrInvalidURL) before unwrapping *url.Error for transport errors.
+	switch {
+	case errors.Is(err, ErrBlockedIP):
+		return &sanitizedError{
+			msg: "webhook request failed: destination IP is blocked by SSRF policy",
+			err: ErrBlockedIP,
+		}
+	case errors.Is(err, ErrHTTPNotAllowed):
+		return &sanitizedError{
+			msg: "webhook request failed: http:// URLs require --webhook-allow-http (or --dev)",
+			err: ErrHTTPNotAllowed,
+		}
+	case errors.Is(err, ErrInvalidURL):
+		return &sanitizedError{
+			msg: "webhook request failed: invalid destination URL",
+			err: ErrInvalidURL,
+		}
+	}
 	inner := err
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) && urlErr != nil && urlErr.Err != nil {
@@ -377,12 +396,6 @@ func sanitizeTransportError(err error) error {
 
 func classifyTransportError(err error) string {
 	switch {
-	case errors.Is(err, ErrBlockedIP):
-		return "destination IP is blocked by SSRF policy"
-	case errors.Is(err, ErrHTTPNotAllowed):
-		return "http:// URLs require --webhook-allow-http (or --dev)"
-	case errors.Is(err, ErrInvalidURL):
-		return "invalid destination URL"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "request timeout"
 	case errors.Is(err, context.Canceled):

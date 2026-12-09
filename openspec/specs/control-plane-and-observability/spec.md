@@ -216,6 +216,10 @@ SnowyS3 SHALL persist admin-managed webhook targets in `webhooks` (Migration `00
 - **WHEN** `snowy serve` runs without `--dev` and without `--secret-key` and an `admin` calls `POST /snowy/api/v1/webhooks` or `PATCH /snowy/api/v1/webhooks/{name}` supplying `secret` or `auth_token`
 - **THEN** the Control Plane rejects the request with `422 Unprocessable Entity` without persisting plaintext credentials, while still allowing unauthenticated HTTPS webhook targets with empty `secret` and `auth_token`
 
+#### Scenario: Webhook auth_token rejects control characters without echoing the token
+- **WHEN** an `admin` calls `POST /snowy/api/v1/webhooks` or `PATCH /snowy/api/v1/webhooks/{name}` with an `auth_token` containing ASCII or Unicode control characters (`\r`, `\n`, `\x00`..`\x1f`, `\x7f`)
+- **THEN** the Control Plane rejects the request with `422 Unprocessable Entity` without persisting the token or echoing its raw value in the error response
+
 ### Requirement: Synchronous Live Webhook Test Ping
 `POST /snowy/api/v1/webhooks/{name}/test` (`admin` only) SHALL send a synchronous AWS S3 `s3:TestEvent` JSON body with CloudEvents v1.0 Binary headers (`ce-specversion`, `ce-id`, `ce-source`, `ce-type: s3.TestEvent`, `ce-time`), optional Standard Webhooks HMAC signature, and optional Bearer token via the SSRF-hardened `webhook.Client`, returning `200 OK` `{delivered, status_code, latency_ms, error}` without leaking secrets or query credentials.
 
@@ -229,3 +233,7 @@ SnowyS3 SHALL deliver bucket event notifications via a pure in-memory dispatcher
 #### Scenario: In-memory dispatcher handles retries, fast-fail, redirect block, read-only SQLite, graceful drain, and 409 delete guard
 - **WHEN** S3 events match bucket rules targeting healthy, `500`, `429` (`Retry-After`), `400`, `302`, disabled, and read-only SQLite-backed webhook targets, an operator queries `/snowy/api/v1/webhooks/{name}/deliveries` and `/snowy/metrics`, attempts `DELETE /snowy/api/v1/webhooks/{name}` while referenced, and initiates graceful shutdown
 - **THEN** dispatch performs zero SQLite writes, retries transient `500`/`429` errors to success, fast-fails `400` and blocked `302` after one attempt, skips disabled targets cleanly, drains queued deliveries on shutdown, exposes bounded ring records and Prometheus counters/gauges, and rejects deleting referenced targets with `409 Conflict` until bucket rules are cleared
+
+#### Scenario: Webhook transport failures never disclose destination URLs in delivery history, test responses, or failure logs
+- **WHEN** an outbound webhook delivery or `POST /snowy/api/v1/webhooks/{name}/test` encounters a transport or policy failure (DNS failure, timeout, connection refused, TLS failure, invalid URL, or dial-time SSRF block) and an `admin` or `auditor` inspects `GET /snowy/api/v1/webhooks/{name}/deliveries`, the `/test` response, or structured server failure logs
+- **THEN** `last_error`, `/test` `error`, and failure logs report only a generic failure reason category without exposing the destination scheme, host, IP, port, path, query string, or credentials
