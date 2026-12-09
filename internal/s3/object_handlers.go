@@ -345,6 +345,7 @@ func (rc *requestContext) handlePutObject() error {
 
 	rc.audit.bytesIn = obj.Size
 	rc.recordAuditObject(obj)
+	rc.emitObjectCreatedNotification(bkt, storage.EmittedObjectCreatedPut, obj)
 	rc.w.Header().Set("ETag", QuoteETag(obj.ETag))
 	setWriteVersionHeader(rc.w, bkt, obj.VersionID)
 	emitComputedChecksumHeader(rc.w, obj.Checksum)
@@ -639,15 +640,17 @@ func (rc *requestContext) handleDeleteObject() error {
 		}
 	}
 
+	reqVersionID := rc.target.Query.Get("versionId")
 	out, err := rc.svc.Store.DeleteObject(rc.ctx(), storage.DeleteObjectInput{
 		Bucket:                    bkt.Name,
 		Key:                       rc.target.Key,
-		VersionID:                 rc.target.Query.Get("versionId"),
+		VersionID:                 reqVersionID,
 		BypassGovernanceRetention: bypass,
 	})
 	if err != nil {
 		return err
 	}
+	rc.emitObjectRemovedNotification(bkt, rc.target.Key, reqVersionID, out)
 	if out.DeleteMarker {
 		rc.w.Header().Set("x-amz-delete-marker", "true")
 	}
@@ -794,6 +797,7 @@ func (rc *requestContext) handleCopyObject() error {
 
 	rc.audit.bytesIn = obj.Size
 	rc.recordAuditObject(obj)
+	rc.emitObjectCreatedNotification(dstBkt, storage.EmittedObjectCreatedCopy, obj)
 	if obj.CopySourceVersionID != "" {
 		rc.w.Header().Set("x-amz-copy-source-version-id", obj.CopySourceVersionID)
 	}
@@ -897,6 +901,7 @@ func (rc *requestContext) handlePutObjectTagging() error {
 	if out.VersionID != "" {
 		rc.audit.versionID = out.VersionID
 	}
+	rc.emitObjectTaggingNotification(bkt, storage.EmittedObjectTaggingPut, rc.target.Key, out.VersionID)
 	setReadVersionHeader(rc.w, bkt, out.VersionID)
 	rc.w.WriteHeader(http.StatusOK)
 	return nil
@@ -929,6 +934,7 @@ func (rc *requestContext) handleDeleteObjectTagging() error {
 	if out.VersionID != "" {
 		rc.audit.versionID = out.VersionID
 	}
+	rc.emitObjectTaggingNotification(bkt, storage.EmittedObjectTaggingDelete, rc.target.Key, out.VersionID)
 	setReadVersionHeader(rc.w, bkt, out.VersionID)
 	rc.w.WriteHeader(http.StatusNoContent)
 	return nil
@@ -983,6 +989,7 @@ func (rc *requestContext) handleRenameObject() error {
 	}
 
 	rc.recordAuditObject(obj)
+	rc.emitObjectRenameNotification(bkt, srcKey, obj)
 	rc.w.Header().Set("ETag", QuoteETag(obj.ETag))
 	rc.w.WriteHeader(http.StatusOK)
 	return nil

@@ -124,6 +124,8 @@ func classifyS3Operation(op string) audit.Category {
 		metrics.S3OpGetBucketWebsite,
 		metrics.S3OpPutBucketWebsite,
 		metrics.S3OpDeleteBucketWebsite,
+		metrics.S3OpGetBucketNotification,
+		metrics.S3OpPutBucketNotification,
 		metrics.S3OpGetBucketLifecycle,
 		metrics.S3OpPutBucketLifecycle,
 		metrics.S3OpDeleteBucketLifecycle,

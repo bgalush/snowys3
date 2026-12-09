@@ -13,6 +13,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -71,6 +72,7 @@ type serverOptions struct {
 	allowedHosts             []string
 	useTLS                   bool
 	devMode                  bool
+	disableBackgroundWorkers bool
 	defaultBucketType        storage.StorageType
 	allowMemberBucketCreate  bool
 	defaultBlockPublicAccess bool
@@ -99,6 +101,9 @@ type serverOptions struct {
 	webhookAllowedCIDRs      []string
 	webhookAllowHTTP         *bool
 	webhookTimeout           time.Duration
+	webhookQueueSize         int
+	webhookConcurrency       int
+	webhookBackoffs          []time.Duration
 	auditWebhookURL          string
 	auditWebhookSecret       string
 	auditWebhookToken        string
@@ -130,6 +135,10 @@ func withTLS() serverOpt {
 
 func withDevMode() serverOpt {
 	return func(o *serverOptions) { o.devMode = true }
+}
+
+func withDisableBackgroundWorkers() serverOpt {
+	return func(o *serverOptions) { o.disableBackgroundWorkers = true }
 }
 
 func withDefaultBucketType(st storage.StorageType) serverOpt {
@@ -213,6 +222,19 @@ func withWebhookPolicy(allowHTTP bool, allowedCIDRs ...string) serverOpt {
 	}
 }
 
+func withWebhookBackoffs(backoffs ...time.Duration) serverOpt {
+	return func(o *serverOptions) {
+		o.webhookBackoffs = backoffs
+	}
+}
+
+func withWebhookQueueConfig(queueSize, concurrency int) serverOpt {
+	return func(o *serverOptions) {
+		o.webhookQueueSize = queueSize
+		o.webhookConcurrency = concurrency
+	}
+}
+
 func withDiagnosticLog(level, format string, w io.Writer) serverOpt {
 	return func(o *serverOptions) {
 		o.logLevel = level
@@ -235,6 +257,28 @@ type testEnv struct {
 	adminToken string
 	adminKey   s3Cred
 	shutdown   func()
+}
+
+// openDataVersionObserver opens an independent single-connection read-only SQLite
+// handle to observe PRAGMA data_version deterministically across read-only tests.
+// Querying PRAGMA data_version on the server's multi-connection pool is invalid
+// because data_version is tracked per SQLite connection.
+func (e *testEnv) openDataVersionObserver(t *testing.T) func(context.Context) int64 {
+	t.Helper()
+	roDB, err := sql.Open("sqlite", "file:"+e.srv.Dirs.DBPath()+"?mode=ro")
+	if err != nil {
+		t.Fatalf("sql.Open(ro): %v", err)
+	}
+	roDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = roDB.Close() })
+	return func(ctx context.Context) int64 {
+		t.Helper()
+		var ver int64
+		if err := roDB.QueryRowContext(ctx, "PRAGMA data_version").Scan(&ver); err != nil {
+			t.Fatalf("PRAGMA data_version: %v", err)
+		}
+		return ver
+	}
 }
 
 func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
@@ -309,6 +353,7 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 		TLSKey:                    keyPath,
 		Dev:                       cfgOpts.devMode,
 		WorkerConcurrency:         2,
+		DisableBackgroundWorkers:  cfgOpts.disableBackgroundWorkers,
 		DefaultBucketType:         cfgOpts.defaultBucketType,
 		AllowMemberBucketCreate:   cfgOpts.allowMemberBucketCreate,
 		DefaultBlockPublicAccess:  cfgOpts.defaultBlockPublicAccess,
@@ -331,6 +376,9 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 		WebhookAllowedCIDRs:       cfgOpts.webhookAllowedCIDRs,
 		WebhookAllowHTTP:          cfgOpts.webhookAllowHTTP,
 		WebhookTimeout:            cfgOpts.webhookTimeout,
+		WebhookQueueSize:          cfgOpts.webhookQueueSize,
+		WebhookConcurrency:        cfgOpts.webhookConcurrency,
+		WebhookBackoffs:           cfgOpts.webhookBackoffs,
 		AuditWebhookURL:           cfgOpts.auditWebhookURL,
 		AuditWebhookSecret:        cfgOpts.auditWebhookSecret,
 		AuditWebhookToken:         cfgOpts.auditWebhookToken,

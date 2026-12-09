@@ -1889,6 +1889,172 @@
         }
       }
     },
+    "/snowy/api/v1/buckets/{bucket}/notifications": {
+      "get": {
+        "tags": ["Buckets", "Webhooks"],
+        "operationId": "getBucketNotifications",
+        "summary": "Get S3 bucket event notification rules for a bucket (owner, admin, or auditor)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Bucket name",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bucket event notification rules",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BucketNotifications" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (only admins, auditors, and bucket owner may view notification rules)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": ["Buckets", "Webhooks"],
+        "operationId": "putBucketNotifications",
+        "summary": "Create or replace S3 bucket event notification rules referencing enabled admin-managed webhook targets (owner or admin only)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Bucket name",
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateBucketNotificationsRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Bucket event notification rules saved",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BucketNotifications" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (only admins and bucket owner may manage notification rules)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (invalid rule, unsupported event, or missing/disabled webhook target)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": ["Buckets", "Webhooks"],
+        "operationId": "deleteBucketNotifications",
+        "summary": "Clear all S3 bucket event notification rules on a bucket (owner or admin only, idempotent)",
+        "security": [
+          { "bearerAuth": [] }
+        ],
+        "parameters": [
+          {
+            "name": "bucket",
+            "in": "path",
+            "required": true,
+            "description": "Bucket name",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Bucket event notification rules cleared"
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (only admins and bucket owner may manage notification rules)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Bucket not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/snowy/api/v1/buckets/{bucket}/lifecycle/run": {
       "post": {
         "operationId": "runBucketLifecycle",
@@ -2530,6 +2696,14 @@
                 "schema": { "$ref": "#/components/schemas/ErrorResponse" }
               }
             }
+          },
+          "409": {
+            "description": "Webhook target is still referenced by one or more bucket notification rules",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
           }
         }
       }
@@ -2584,6 +2758,60 @@
           },
           "422": {
             "description": "Stored webhook credentials could not be decrypted with the configured secret key",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/snowy/api/v1/webhooks/{name}/deliveries": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "Webhook target slug",
+          "schema": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" }
+        }
+      ],
+      "get": {
+        "tags": ["Webhooks"],
+        "operationId": "listWebhookDeliveries",
+        "summary": "List up to 100 recent in-memory event deliveries for a webhook target newest-first (admin or auditor)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Recent in-memory event deliveries for this webhook target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/WebhookDeliveryRecord" }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (admin or auditor role required)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Webhook target not found",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ErrorResponse" }
@@ -3116,6 +3344,60 @@
           "status_code": { "type": "integer", "description": "Remote HTTP status code, or 0 on transport/SSRF failure" },
           "latency_ms": { "type": "integer", "format": "int64", "minimum": 0 },
           "error": { "type": "string", "description": "Sanitized failure reason, or empty string on success" }
+        }
+      },
+      "NotificationRule": {
+        "type": "object",
+        "required": ["id", "target_name", "events"],
+        "properties": {
+          "id": { "type": "string", "maxLength": 255, "description": "Unique rule identifier within the bucket (auto-assigned if omitted on PUT)" },
+          "target_name": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", "description": "Name of an enabled admin-managed webhook target" },
+          "events": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" },
+            "description": "Supported S3 event patterns (e.g. s3:ObjectCreated:*, s3:ObjectRemoved:Delete, s3:ObjectTagging:*, s3:LifecycleExpiration:*)"
+          },
+          "prefix": { "type": "string", "maxLength": 1024, "description": "Optional object key prefix filter" },
+          "suffix": { "type": "string", "maxLength": 1024, "description": "Optional object key suffix filter" }
+        }
+      },
+      "BucketNotifications": {
+        "type": "object",
+        "required": ["bucket", "rules"],
+        "properties": {
+          "bucket": { "type": "string" },
+          "rules": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/NotificationRule" }
+          }
+        }
+      },
+      "UpdateBucketNotificationsRequest": {
+        "type": "object",
+        "required": ["rules"],
+        "properties": {
+          "rules": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/NotificationRule" }
+          }
+        }
+      },
+      "WebhookDeliveryRecord": {
+        "type": "object",
+        "required": ["delivery_id", "webhook_name", "bucket", "event_name", "object_key", "status", "attempts", "last_http_status", "last_error", "created_at", "last_attempt_at"],
+        "properties": {
+          "delivery_id": { "type": "string" },
+          "webhook_name": { "type": "string" },
+          "bucket": { "type": "string" },
+          "event_name": { "type": "string" },
+          "object_key": { "type": "string" },
+          "status": { "type": "string", "enum": ["succeeded", "retrying", "failed"] },
+          "attempts": { "type": "integer", "minimum": 0 },
+          "last_http_status": { "type": "integer", "minimum": 0 },
+          "last_error": { "type": "string" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "last_attempt_at": { "type": "string", "format": "date-time" }
         }
       },
       "EncryptionRotateResult": {

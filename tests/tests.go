@@ -1,13 +1,16 @@
 package tests
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"go.laravel.com/crypt"
 	"go.laravel.com/laraveltest"
 
 	"github.com/bgalush/snowys3/bootstrap"
+	"github.com/bgalush/snowys3/services"
 )
 
 func New(t testing.TB, with ...laraveltest.Option) *laraveltest.Client {
@@ -32,5 +35,13 @@ func New(t testing.TB, with ...laraveltest.Option) *laraveltest.Client {
 		laraveltest.RefreshDatabase,
 	}
 
-	return laraveltest.New(t, bootstrap.OptionsForTesting(dataDir), append(defaults, with...)...)
+	client := laraveltest.New(t, bootstrap.OptionsForTesting(dataDir), append(defaults, with...)...)
+	t.Cleanup(func() {
+		if svc := services.From(client.Context()); svc != nil && svc.Notifications != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = svc.Notifications.Close(ctx)
+			cancel()
+		}
+	})
+	return client
 }

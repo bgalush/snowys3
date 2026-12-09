@@ -102,6 +102,27 @@ snowy webhook create ops-alerts \
 snowy webhook test ops-alerts -o json
 ```
 
+### S3 Bucket Event Notifications & Pure In-Memory Delivery
+
+Once an administrator registers an enabled webhook target (`arn:snowy:webhook::<name>`), administrators and bucket owners can bind bucket notification rules via either S3 `?notification` XML (`PutBucketNotificationConfiguration` `<TopicConfiguration>`) or the Control Plane (`PUT /snowy/api/v1/buckets/{bucket}/notifications` / `snowy bucket notification set`):
+
+- **Zero Hot-Path SQLite Writes:** Event matching and delivery execute purely in RAM using a bounded queue (`--webhook-queue-size`, default `4096`) and worker pool (`--webhook-concurrency`, default `8`) with graceful shutdown drain. Buckets with no notification rules (`notification_config == ""`) short-circuit immediately with zero overhead, and target metadata/secrets are resolved strictly read-only from SQLite.
+- **Payload & Headers:** Every delivery posts canonical AWS S3 Event Notification JSON (`{"Records":[...]}` with `eventVersion: "2.1"`, `eventSource: "aws:s3"`, `eventName`, `userIdentity`, `requestParameters`, `responseElements`, and `s3.{s3SchemaVersion, configurationId, bucket, object}`), paired with CloudEvents v1.0 Binary headers (`ce-specversion: 1.0`, `ce-id`, `ce-source: arn:aws:s3:::<bucket>`, `ce-type: s3.<eventName>`, `ce-time`, RFC 3986-safe `ce-subject`), optional Standard Webhooks HMAC-SHA256 headers, and optional `Authorization: Bearer ...` header.
+- **In-Memory Retries & Delivery Ring:** Transient failures (network errors, timeouts, `408`, `429`, `5xx`) retry up to 5 attempts in memory (`0s`, `2s`, `10s`, `30s`, `2m`, honoring capped `Retry-After` headers); non-retryable `4xx` and blocked `3xx` redirects fast-fail immediately. The most recent 100 deliveries per target are held in RAM and inspectable via `GET /snowy/api/v1/webhooks/{name}/deliveries` (`snowy webhook deliveries <name>`, `admin`/`auditor`).
+- **Delete Safety:** `DELETE /snowy/api/v1/webhooks/{name}` returns `409 Conflict` while any bucket still references that target, and disabled targets are skipped cleanly during dispatch.
+
+```sh
+# Bind bucket uploads matching images/*.png to ops-alerts and inspect recent deliveries
+snowy bucket notification set media \
+  --id img-uploads \
+  --target ops-alerts \
+  --event 's3:ObjectCreated:*' \
+  --prefix images/ \
+  --suffix .png
+
+snowy webhook deliveries ops-alerts
+```
+
 ### Built-In Audit Rotation & `SIGHUP` External `logrotate`
 
 When `--audit-log-path` is configured, SnowyS3 creates parent directories (`0750`) and active/rotated files (`0600`) and rotates automatically using pure-Go stdlib code controlled by `--audit-log-max-size` (default `100MiB`), `--audit-log-max-backups` (default `10`), `--audit-log-max-age` (default `30d`), and `--audit-log-compress` (default `true`).
@@ -329,7 +350,7 @@ All labels use strictly bounded enums or bucket names—never S3 object keys, en
 | :--- | :--- | :--- | :--- |
 | `snowy_http_requests_total` | Counter | `method`, `plane`, `status_class` | Total HTTP requests handled by SnowyS3. |
 | `snowy_http_request_duration_seconds` | Histogram | `method`, `plane` | HTTP request latency in seconds. |
-| `snowy_s3_operations_total` | Counter | `operation`, `status` | Total S3 API operations processed (bounded `S3Op*` labels, including Object Lock operations `GetObjectLockConfiguration`, `PutObjectLockConfiguration`, `GetObjectRetention`, `PutObjectRetention`, `GetObjectLegalHold`, `PutObjectLegalHold`, and bucket encryption operations `GetBucketEncryption`, `PutBucketEncryption`, `DeleteBucketEncryption`). |
+| `snowy_s3_operations_total` | Counter | `operation`, `status` | Total S3 API operations processed (bounded `S3Op*` labels, including Object Lock, bucket encryption, website hosting, and bucket notification operations `GetBucketNotificationConfiguration` and `PutBucketNotificationConfiguration`). |
 | `snowy_bucket_logical_bytes` | Gauge | `bucket`, `storage_type` | Logical bytes stored per bucket (across current/noncurrent versions and active staged multipart parts). |
 | `snowy_bucket_objects` | Gauge | `bucket`, `storage_type` | Committed object versions and delete markers per bucket. |
 | `snowy_auth_outcomes_total` | Counter | `mechanism`, `outcome` | Authentication and authorization outcomes. |
@@ -344,6 +365,9 @@ All labels use strictly bounded enums or bucket names—never S3 object keys, en
 | `snowy_audit_events_total` | Counter | `category`, `outcome` | Total audit events recorded (`category` ∈ `control\|data_mutation\|data_read\|system_mutation`, `outcome` ∈ `success\|denied\|error`). |
 | `snowy_audit_dropped_total` | Counter | — | Total audit events dropped because all configured audit sinks failed. |
 | `snowy_audit_sink_errors_total` | Counter | `sink` | Total audit sink write or reopen errors by bounded sink name (`stdout`, `file`, or `webhook`). |
+| `snowy_webhook_deliveries_total` | Counter | `status` | Total outbound bucket event webhook deliveries by bounded status (`succeeded`, `retrying`, `failed`, or `skipped`). |
+| `snowy_webhook_dropped_total` | Counter | — | Total bucket event notifications dropped because the bounded in-memory delivery queue was full or shutting down. |
+| `snowy_webhook_queue_depth` | Gauge | — | Current number of bucket event notifications queued in RAM awaiting delivery. |
 
 Standard Go runtime metrics (`go_info`, `go_goroutines`, `go_threads`, `go_memstats_*`, `go_gc_duration_seconds`) are also exported.
 

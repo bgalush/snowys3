@@ -20,9 +20,10 @@ func (EvaluateBucketLifecycle) Handle(ctx context.Context) error {
 	}
 
 	engine := &lifecycle.Engine{
-		Store:  svc.Store,
-		Audit:  svc.Audit,
-		Logger: svc.Logger,
+		Store:         svc.Store,
+		Audit:         svc.Audit,
+		Notifications: svc.Notifications,
+		Logger:        svc.Logger,
 	}
 	results, runErr := engine.RunAll(ctx, lifecycle.RunOptions{DryRun: false})
 

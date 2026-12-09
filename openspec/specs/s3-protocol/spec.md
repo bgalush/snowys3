@@ -7,10 +7,10 @@ Defines SnowyS3's S3 HTTP protocol surface, strict subresource routing safety, p
 ## Requirements
 
 ### Requirement: Closed Subresource Routing Allowlist
-S3 MUST allowlist implemented subresources (`list-type`, `uploads`, `location`, `versioning`, `versions`, `versionId`, `tagging`, `lifecycle`, `object-lock`, `retention`, `legal-hold`, `encryption`, `publicAccessBlock`, `policyStatus`, `website`, `policy`, `cors`, `delete`, `ownershipControls`, `acl`, `uploadId`, `partNumber`, `attributes`, `renameObject`), standard listing and `response-*` params, `X-Amz-*`, and `x-id`; all others MUST return `501 NotImplemented`.
+S3 MUST allowlist implemented subresources (`list-type`, `uploads`, `location`, `versioning`, `versions`, `versionId`, `tagging`, `lifecycle`, `object-lock`, `retention`, `legal-hold`, `encryption`, `publicAccessBlock`, `policyStatus`, `website`, `notification`, `policy`, `cors`, `delete`, `ownershipControls`, `acl`, `uploadId`, `partNumber`, `attributes`, `renameObject`), standard listing and `response-*` params, `X-Amz-*`, and `x-id`; all others MUST return `501 NotImplemented`.
 
 #### Scenario: Unsupported bucket subresource delete does not delete bucket
-- **WHEN** an S3 client sends `DELETE /{bucket}?replication` or `DELETE /{bucket}?notification`
+- **WHEN** an S3 client sends `DELETE /{bucket}?replication` or `DELETE /{bucket}?logging`
 - **THEN** the server responds with `501 NotImplemented` and leaves `{bucket}` and its objects completely intact
 
 #### Scenario: Unsupported bucket subresource GET does not return ListBucketResult
@@ -40,6 +40,10 @@ S3 MUST allowlist implemented subresources (`list-type`, `uploads`, `location`, 
 #### Scenario: Bucket website subresource dispatches cleanly
 - **WHEN** an authorized client sends `GET`, `PUT`, or `DELETE /{bucket}?website`
 - **THEN** the S3 dispatcher routes the request to `GetBucketWebsite`, `PutBucketWebsite`, or `DeleteBucketWebsite` rather than returning `501 NotImplemented`
+
+#### Scenario: Bucket notification subresource dispatches cleanly
+- **WHEN** an authorized client sends `GET` or `PUT /{bucket}?notification` versus `DELETE /{bucket}?notification`
+- **THEN** `GET` and `PUT` route to `GetBucketNotificationConfiguration` and `PutBucketNotificationConfiguration`, while `DELETE` returns `405 MethodNotAllowed` without modifying the bucket
 
 ### Requirement: Path-Style and Virtual-Hosted-Style Addressing
 The S3 router SHALL always accept path-style requests (`/{bucket}/{key}`) and, when `SNOWY_SERVER_S3_DOMAIN` (`--s3-domain`) is configured, SHALL strip optional `:port` from `Host`, extract `<bucket>` by matching the `.<s3-domain>` suffix (supporting dotted bucket names), route virtual-hosted `GET /` to `ListObjects` on `<bucket>`, and verify SigV4 `host` against the raw `Host` header.
@@ -458,3 +462,10 @@ Single-port HTTP routing MUST enforce 4-tier host precedence isolating `--websit
 #### Scenario: Private or RestrictPublicBuckets website bucket returns 403 HTML without leaks
 - **WHEN** an anonymous or credential-bearing request arrives at a website host whose bucket has `anonymous_access == private` or `PublicAccessBlock.RestrictPublicBuckets == true`
 - **THEN** the Website Handler immediately returns `403 Forbidden` HTML without executing redirects or serving private objects or private error documents
+
+### Requirement: S3 Bucket Event Notifications Subresource and Mutation Event Hooks
+Across `cas`, `filetree`, and `memory`, S3 SHALL implement `GET`/`PUT /{bucket}?notification` (`<TopicConfiguration>` targeting enabled `arn:snowy:webhook::<name>` targets, `prefix`/`suffix` filters, empty `<NotificationConfiguration/>` clear, `400 InvalidArgument` on unsupported blocks or disabled/unknown targets, `admin`/owner RBAC, `control` audit) and emit post-commit S3 and lifecycle events with zero overhead when unset.
+
+#### Scenario: S3 ?notification XML CRUD validates targets and emits matching events across backends
+- **WHEN** an owner or `admin` configures `<TopicConfiguration>` rules via `PutBucketNotificationConfiguration` across `cas`, `filetree`, and `memory` and performs `PutObject`, `POST`, `CopyObject`, `CompleteMultipartUpload`, `DeleteObject`, `DeleteObjects`, `Put/DeleteObjectTagging`, `RenameObject`, and Lifecycle expirations (plus non-matching keys and unsupported `<QueueConfiguration>` or disabled targets)
+- **THEN** unsupported configs and disabled/missing targets fail with `400 InvalidArgument`, matching mutations deliver AWS S3 Event Notification JSON with CloudEvents v1.0 Binary headers and Standard Webhooks HMAC signatures, non-matching keys emit nothing, and empty `<NotificationConfiguration/>` clears rules

@@ -25,6 +25,7 @@ import (
 	"github.com/bgalush/snowys3/internal/audit"
 	imetrics "github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/naming"
+	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/s3"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
@@ -61,6 +62,7 @@ type Config struct {
 	MetricsPublic             bool
 	Dev                       bool
 	WorkerConcurrency         int
+	DisableBackgroundWorkers  bool
 	DefaultBucketType         storage.StorageType
 	AllowMemberBucketCreate   bool
 	DefaultBlockPublicAccess  bool
@@ -98,7 +100,11 @@ type Config struct {
 	WebhookAllowedCIDRs       []string
 	WebhookAllowHTTP          *bool
 	WebhookTimeout            time.Duration
+	WebhookQueueSize          int
+	WebhookConcurrency        int
+	WebhookBackoffs           []time.Duration
 	WebhookClient             *webhook.Client
+	NotificationDispatcher    *notifications.Dispatcher
 	AuditWebhookURL           string
 	AuditWebhookSecret        string
 	AuditWebhookToken         string
@@ -114,6 +120,7 @@ type Server struct {
 	ProxyResolver *ProxyResolver
 	Metrics       *imetrics.Registry
 	Audit         *audit.Dispatcher
+	Notifications *notifications.Dispatcher
 	Logger        *slog.Logger
 
 	cfg                  Config
@@ -237,7 +244,11 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		WebhookAllowedCIDRs:       cfg.WebhookAllowedCIDRs,
 		WebhookAllowHTTP:          cfg.WebhookAllowHTTP,
 		WebhookTimeout:            cfg.WebhookTimeout,
+		WebhookQueueSize:          cfg.WebhookQueueSize,
+		WebhookConcurrency:        cfg.WebhookConcurrency,
+		WebhookBackoffs:           cfg.WebhookBackoffs,
 		WebhookClient:             cfg.WebhookClient,
+		NotificationDispatcher:    cfg.NotificationDispatcher,
 		AuditWebhookURL:           cfg.AuditWebhookURL,
 		AuditWebhookSecret:        cfg.AuditWebhookSecret,
 		AuditWebhookToken:         cfg.AuditWebhookToken,
@@ -252,12 +263,14 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	resolvedLogger := cfg.Logger
 	var metricsReg *imetrics.Registry
 	var auditDisp *audit.Dispatcher
+	var notifDisp *notifications.Dispatcher
 	if svc := services.From(app.Context(ctx)); svc != nil {
 		if svc.Logger != nil {
 			resolvedLogger = svc.Logger
 		}
 		metricsReg = svc.Metrics
 		auditDisp = svc.Audit
+		notifDisp = svc.Notifications
 	}
 	if resolvedLogger == nil {
 		resolvedLogger = slog.Default()
@@ -270,6 +283,11 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 
 	cleanupOnErr := func() {
+		if notifDisp != nil && cfg.NotificationDispatcher == nil {
+			drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = notifDisp.Close(drainCtx)
+			cancel()
+		}
 		_ = app.Close()
 		if cfg.AuditDispatcher == nil {
 			_ = auditDisp.Close()
@@ -308,6 +326,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		ProxyResolver:        proxyResolver,
 		Metrics:              metricsReg,
 		Audit:                auditDisp,
+		Notifications:        notifDisp,
 		Logger:               resolvedLogger,
 		cfg:                  cfg,
 		s3Domain:             s3Domain,
@@ -498,10 +517,20 @@ func (s *Server) ReopenAudit() error {
 	return nil
 }
 
-// Close closes the embedded Laravel application, flushes/closes audit sinks, and releases <DBDir>/snowy.lock.
+// Close drains in-memory bucket event notifications, closes the embedded Laravel
+// application, flushes/closes audit sinks, and releases <DBDir>/snowy.lock.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
-		var appErr, auditErr, lockErr error
+		var notifErr, appErr, auditErr, lockErr error
+		if s.Notifications != nil && s.cfg.NotificationDispatcher == nil {
+			timeout := s.cfg.ShutdownTimeout
+			if timeout <= 0 {
+				timeout = defaultShutdownTimeout
+			}
+			drainCtx, cancel := context.WithTimeout(context.Background(), timeout)
+			notifErr = s.Notifications.Close(drainCtx)
+			cancel()
+		}
 		if s.App != nil {
 			appErr = s.App.Close()
 		}
@@ -511,7 +540,7 @@ func (s *Server) Close() error {
 		if s.lock != nil {
 			lockErr = s.lock.Release()
 		}
-		s.closeErr = errors.Join(appErr, auditErr, lockErr)
+		s.closeErr = errors.Join(notifErr, appErr, auditErr, lockErr)
 	})
 	return s.closeErr
 }
@@ -689,7 +718,7 @@ func hasS3BucketQuery(r *http.Request) bool {
 	q := r.URL.Query()
 	for _, key := range []string{
 		"list-type", "uploads", "uploadId", "partNumber", "location", "versioning",
-		"encryption", "policy", "publicAccessBlock", "policyStatus", "website", "cors", "delete", "ownershipControls", "acl", "renameObject",
+		"encryption", "policy", "publicAccessBlock", "policyStatus", "website", "notification", "cors", "delete", "ownershipControls", "acl", "renameObject",
 		"prefix", "delimiter", "marker", "max-keys", "max-uploads", "max-parts",
 		"key-marker", "upload-id-marker", "part-number-marker", "continuation-token",
 		"start-after", "encoding-type", "fetch-owner", "x-id",
@@ -864,12 +893,14 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	}
 
 	var bgWG sync.WaitGroup
-	bgWG.Go(func() {
-		_ = bootstrap.RunWorker(bgCtx, s.App, s.cfg.WorkerConcurrency)
-	})
-	bgWG.Go(func() {
-		_ = bootstrap.RunScheduler(bgCtx, s.App)
-	})
+	if !s.cfg.DisableBackgroundWorkers {
+		bgWG.Go(func() {
+			_ = bootstrap.RunWorker(bgCtx, s.App, s.cfg.WorkerConcurrency)
+		})
+		bgWG.Go(func() {
+			_ = bootstrap.RunScheduler(bgCtx, s.App)
+		})
+	}
 
 	reqBaseCtx, cancelReqs := context.WithCancel(context.Background())
 	defer cancelReqs()

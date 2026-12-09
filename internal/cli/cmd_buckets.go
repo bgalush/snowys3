@@ -118,6 +118,7 @@ func newBucketCmd() *cobra.Command {
 		newBucketEncryptionCmd(),
 		newBucketPublicAccessBlockCmd(),
 		newBucketWebsiteCmd(),
+		newBucketNotificationCmd(),
 	)
 	return cmd
 }

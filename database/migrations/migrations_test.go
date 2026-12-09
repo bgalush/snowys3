@@ -100,7 +100,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"versioning_status", "tags_json", "lifecycle_json",
 			"object_lock_enabled", "object_lock_default_mode",
 			"object_lock_default_days", "object_lock_default_years",
-			"default_sse_algorithm", "public_access_block_config", "website_config",
+			"default_sse_algorithm", "public_access_block_config", "website_config", "notification_config",
 		},
 		"blobs": {
 			"id", "sha256", "size", "stored_size", "encoding", "storage_key",
@@ -2098,8 +2098,8 @@ func TestMigration0010UpgradeFrom0009AndRoundTrip(t *testing.T) {
 		t.Fatalf("insert 0009 bucket: %v", err)
 	}
 
-	// Step 2: Run full Migrator (applies 0010 cleanly while preserving pre-existing data).
-	fullMigrator := db.Migrator{DB: conn, Migrations: All}
+	// Step 2: Run Migrator up through 0010 (applies 0010 cleanly while preserving pre-existing data).
+	fullMigrator := db.Migrator{DB: conn, Migrations: All[:10]}
 	ran, err = fullMigrator.Migrate(ctx)
 	if err != nil {
 		t.Fatalf("upgrade Migrate 0010: %v", err)
@@ -2179,5 +2179,82 @@ func TestMigration0010UpgradeFrom0009AndRoundTrip(t *testing.T) {
 	hasTable, err = conn.Schema().HasTable(ctx, "webhooks")
 	if err != nil || !hasTable {
 		t.Fatalf("webhooks table missing after re-up: has=%v err=%v", hasTable, err)
+	}
+}
+
+func TestMigration0011UpgradeFrom0010AndRoundTrip(t *testing.T) {
+	conn, ctx := openMigrationTestDB(t)
+
+	// Step 1: Migrate only 0001..0010 to simulate an existing 0010 SQLite database.
+	v0010Migrator := db.Migrator{DB: conn, Migrations: All[:10]}
+	ran, err := v0010Migrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("0010 Migrate: %v", err)
+	}
+	if ran != 10 {
+		t.Fatalf("0010 Migrate ran = %d, want 10", ran)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	bucketID, err := db.Table("buckets").InsertGetID(ctx, db.Values{
+		"name":             "v0010-existing-bucket",
+		"storage_type":     "cas",
+		"anonymous_access": "private",
+		"created_at":       now,
+		"updated_at":       now,
+	})
+	if err != nil {
+		t.Fatalf("insert 0010 bucket: %v", err)
+	}
+
+	// Step 2: Run full Migrator (applies 0011 cleanly while preserving pre-existing rows).
+	fullMigrator := db.Migrator{DB: conn, Migrations: All}
+	ran, err = fullMigrator.Migrate(ctx)
+	if err != nil {
+		t.Fatalf("upgrade Migrate 0011: %v", err)
+	}
+	if ran != 1 {
+		t.Fatalf("upgrade Migrate 0011 ran = %d, want 1", ran)
+	}
+
+	// Step 3: Verify pre-existing row is preserved and defaults to "".
+	gotNotif, err := db.SelectOne[string](ctx, "SELECT notification_config FROM buckets WHERE id = ?", bucketID)
+	if err != nil || gotNotif != "" {
+		t.Fatalf("upgraded buckets.notification_config = %q (err=%v), want ''", gotNotif, err)
+	}
+
+	// Step 4: Verify round-trip writes and NOT NULL enforcement.
+	wantNotif := `{"rules":[{"id":"r1","target_name":"ops-alerts","events":["s3:ObjectCreated:*"],"prefix":"uploads/","suffix":".png"}]}`
+	if _, err := db.Exec(ctx, "UPDATE buckets SET notification_config = ? WHERE id = ?", wantNotif, bucketID); err != nil {
+		t.Fatalf("update notification_config: %v", err)
+	}
+	if got, err := db.SelectOne[string](ctx, "SELECT notification_config FROM buckets WHERE id = ?", bucketID); err != nil || got != wantNotif {
+		t.Fatalf("notification_config = %q (err=%v), want %q", got, err, wantNotif)
+	}
+	if _, err := db.Exec(ctx, "UPDATE buckets SET notification_config = NULL WHERE id = ?", bucketID); err == nil {
+		t.Fatal("expected NOT NULL constraint error when setting buckets.notification_config = NULL")
+	}
+
+	// Step 5: Verify Down -> Up round-trip of migration 0011.
+	if err := dropBucketNotifications(ctx); err != nil {
+		t.Fatalf("dropBucketNotifications: %v", err)
+	}
+	hasCol, err := conn.Schema().HasColumn(ctx, "buckets", "notification_config")
+	if err != nil {
+		t.Fatalf("HasColumn(buckets.notification_config) after drop: %v", err)
+	}
+	if hasCol {
+		t.Fatal("buckets.notification_config still exists after dropBucketNotifications")
+	}
+
+	if err := addBucketNotifications(ctx); err != nil {
+		t.Fatalf("addBucketNotifications (Up after Down): %v", err)
+	}
+	hasCol, err = conn.Schema().HasColumn(ctx, "buckets", "notification_config")
+	if err != nil || !hasCol {
+		t.Fatalf("buckets.notification_config missing after re-up: has=%v err=%v", hasCol, err)
+	}
+	if got, err := db.SelectOne[string](ctx, "SELECT notification_config FROM buckets WHERE id = ?", bucketID); err != nil || got != "" {
+		t.Fatalf("buckets.notification_config after re-up = %q (err=%v), want ''", got, err)
 	}
 }

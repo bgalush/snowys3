@@ -41,3 +41,11 @@ func ManageWebhooks() auth.Ability[User] {
 		return auth.Allow(user != nil && user.Role == RoleAdmin)
 	}
 }
+
+// ViewWebhookDeliveries allows admins and auditors to inspect a webhook target's
+// bounded in-memory recent delivery ring; denies regular members.
+func ViewWebhookDeliveries() auth.Ability[User] {
+	return func(_ context.Context, user *User) error {
+		return auth.Allow(user != nil && (user.Role == RoleAdmin || user.Role == RoleAuditor))
+	}
+}

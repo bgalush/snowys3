@@ -71,4 +71,8 @@ type Backend interface {
 	GetBucketWebsite(ctx context.Context, bucket string) (WebsiteConfig, error)
 	PutBucketWebsite(ctx context.Context, bucket string, cfg WebsiteConfig) error
 	DeleteBucketWebsite(ctx context.Context, bucket string) error
+
+	GetBucketNotification(ctx context.Context, bucket string) (NotificationConfig, error)
+	PutBucketNotification(ctx context.Context, bucket string, cfg NotificationConfig) error
+	DeleteBucketNotification(ctx context.Context, bucket string) error
 }

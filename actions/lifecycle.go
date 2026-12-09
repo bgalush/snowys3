@@ -33,9 +33,10 @@ func RunBucketLifecycle(ctx context.Context, bucketName string, dryRun bool) (li
 	}
 
 	engine := &lifecycle.Engine{
-		Store:  svc.Store,
-		Audit:  svc.Audit,
-		Logger: svc.Logger,
+		Store:         svc.Store,
+		Audit:         svc.Audit,
+		Notifications: svc.Notifications,
+		Logger:        svc.Logger,
 	}
 	res, runErr := engine.RunBucket(ctx, bkt.Name, lifecycle.RunOptions{DryRun: dryRun})
 	if !dryRun && svc.Metrics != nil {

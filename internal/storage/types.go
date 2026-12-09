@@ -78,6 +78,7 @@ type Bucket struct {
 	DefaultSSEAlgorithm string // "" | "AES256"
 	PublicAccessBlock   *PublicAccessBlock
 	WebsiteConfig       *WebsiteConfig
+	NotificationConfig  string
 	LifecycleJSON       string
 	MaxBytes            int64
 	MaxObjects          int64

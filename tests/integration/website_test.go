@@ -414,6 +414,7 @@ func TestLiveWebsiteServingPrecedenceSecurityAndSemantics(t *testing.T) {
 	sink := &pabRecordingAuditSink{}
 	env := startTestServer(t,
 		withDevMode(),
+		withDisableBackgroundWorkers(),
 		withPublicURL("http://control.example.test"),
 		withS3Domain("s3.example.test"),
 		withWebsiteDomain("sites.example.test"),

@@ -97,3 +97,10 @@ Mutating or testing webhook targets (`POST/PATCH/DELETE /snowy/api/v1/webhooks*`
 #### Scenario: Member and auditor receive redacted webhook catalog and cannot mutate or probe targets
 - **WHEN** an authenticated `member` or `auditor` calls `GET /snowy/api/v1/webhooks`, `GET /snowy/api/v1/webhooks/{name}`, and mutating/test webhook endpoints
 - **THEN** `GET` endpoints return `200 OK` containing only `{name, arn, enabled, created_at, updated_at}` without `url`, `has_secret`, `has_auth_token`, or raw secrets, while `POST`, `PATCH`, `DELETE`, and `/test` return `403 Forbidden`
+
+### Requirement: Bucket Event Notification and Webhook Delivery History RBAC
+`GET/PUT/DELETE /snowy/api/v1/buckets/{bucket}/notifications` and S3 `GET/PUT /{bucket}?notification` SHALL allow `admin` and bucket owner (`owner_id`) to read and mutate rules binding to existing `enabled` admin-managed webhook targets, allow `auditor` read-only Control-Plane `GET`, and deny non-owner collaborators (`403`). `GET /snowy/api/v1/webhooks/{name}/deliveries` SHALL allow `admin` and `auditor` and deny `member` (`403`).
+
+#### Scenario: Bucket owner configures notifications against admin targets while collaborators and members respect RBAC boundaries
+- **WHEN** a bucket owner, `admin`, `auditor`, and collaborator with `manage` grant call bucket notification and webhook delivery endpoints
+- **THEN** owner and `admin` can read/put/delete bucket notification rules referencing enabled targets, `auditor` can read notifications and webhook deliveries (`403` on mutations), collaborators receive `403` on bucket notifications, and `member` callers receive `403` on `/webhooks/{name}/deliveries`

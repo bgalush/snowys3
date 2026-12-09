@@ -110,6 +110,8 @@ Configuration resolves in strict order (highest to lowest):
 | `--webhook-allowed-cidrs` | `SNOWY_SERVER_WEBHOOK_ALLOWED_CIDRS` | *(unset; loopback in `--dev`)* | Comma-separated CIDRs permitted for outbound webhooks in addition to public IPs (e.g., `10.0.0.0/8,172.16.0.0/12` for LAN/Docker-Compose collectors). Loopback (`127.0.0.0/8,::1/128`), private, link-local/metadata (`169.254.0.0/16`, `fe80::/10`), CGNAT, and reserved ranges are blocked at dial time by default; `--dev` automatically allows loopback. |
 | `--webhook-allow-http` | `SNOWY_SERVER_WEBHOOK_ALLOW_HTTP` | `false` (`true` in `--dev`) | Allow plain `http://` outbound webhook URLs in addition to `https://` (auto-enabled in `--dev`). |
 | `--webhook-timeout` | `SNOWY_SERVER_WEBHOOK_TIMEOUT` | `10s` | Per-delivery outbound webhook HTTP timeout (positive duration). |
+| `--webhook-queue-size` | `SNOWY_SERVER_WEBHOOK_QUEUE_SIZE` | `4096` | Bounded in-memory queue capacity for bucket event webhook notifications (must be `>= 1`; overflows drop non-blockingly and increment `snowy_webhook_dropped_total`). |
+| `--webhook-concurrency` | `SNOWY_SERVER_WEBHOOK_CONCURRENCY` | `8` | Number of concurrent worker goroutines delivering bucket event webhook notifications (must be `>= 1`). |
 
 ### Networking, Reverse Proxy, Metrics & TLS
 

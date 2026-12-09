@@ -167,6 +167,7 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 		DefaultSSEAlgorithm     *string   `db:"default_sse_algorithm"`
 		PublicAccessBlockConfig string    `db:"public_access_block_config"`
 		WebsiteConfig           string    `db:"website_config"`
+		NotificationConfig      string    `db:"notification_config"`
 		LifecycleJSON           *string   `db:"lifecycle_json"`
 		MaxBytes                int64     `db:"max_bytes"`
 		MaxObjects              int64     `db:"max_objects"`
@@ -181,7 +182,7 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
 		       versioning_status, object_lock_enabled, object_lock_default_mode,
 		       object_lock_default_days, object_lock_default_years, default_sse_algorithm,
-		       public_access_block_config, website_config, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
+		       public_access_block_config, website_config, notification_config, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
 		ORDER BY name COLLATE BINARY ASC
@@ -225,6 +226,7 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 			DefaultSSEAlgorithm: defaultSSE,
 			PublicAccessBlock:   pab,
 			WebsiteConfig:       websiteCfg,
+			NotificationConfig:  r.NotificationConfig,
 			LifecycleJSON:       lifecycle,
 			MaxBytes:            r.MaxBytes,
 			MaxObjects:          r.MaxObjects,
@@ -910,4 +912,35 @@ func (s *Store) DeleteBucketWebsite(ctx context.Context, bucket string) error {
 		return err
 	}
 	return b.DeleteBucketWebsite(ctx, bucket)
+}
+
+// GetBucketNotification routes bucket event notification configuration lookup to the bucket's backend.
+func (s *Store) GetBucketNotification(ctx context.Context, bucket string) (NotificationConfig, error) {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return NotificationConfig{}, err
+	}
+	return b.GetBucketNotification(ctx, bucket)
+}
+
+// PutBucketNotification validates cfg and routes bucket event notification updates to the bucket's backend.
+func (s *Store) PutBucketNotification(ctx context.Context, bucket string, cfg NotificationConfig) error {
+	norm, err := NormalizeAndValidateNotificationConfig(cfg)
+	if err != nil {
+		return err
+	}
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.PutBucketNotification(ctx, bucket, norm)
+}
+
+// DeleteBucketNotification clears the bucket's event notification configuration idempotently.
+func (s *Store) DeleteBucketNotification(ctx context.Context, bucket string) error {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.DeleteBucketNotification(ctx, bucket)
 }

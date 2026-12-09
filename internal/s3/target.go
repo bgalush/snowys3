@@ -35,6 +35,7 @@ const (
 	subPublicAccessBlock
 	subPolicyStatus
 	subWebsite
+	subNotification
 	subPolicy
 	subCORS
 	subDelete
@@ -267,6 +268,7 @@ var allowedSubresourceParams = map[string]subresourceKind{
 	"publicAccessBlock": subPublicAccessBlock,
 	"policyStatus":      subPolicyStatus,
 	"website":           subWebsite,
+	"notification":      subNotification,
 	"policy":            subPolicy,
 	"cors":              subCORS,
 	"delete":            subDelete,

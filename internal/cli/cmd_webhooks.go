@@ -30,6 +30,20 @@ type apiWebhookTestResult struct {
 	Error      string `json:"error" yaml:"error"`
 }
 
+type apiWebhookDelivery struct {
+	DeliveryID     string `json:"delivery_id" yaml:"delivery_id"`
+	WebhookName    string `json:"webhook_name" yaml:"webhook_name"`
+	Bucket         string `json:"bucket" yaml:"bucket"`
+	EventName      string `json:"event_name" yaml:"event_name"`
+	ObjectKey      string `json:"object_key" yaml:"object_key"`
+	Status         string `json:"status" yaml:"status"`
+	Attempts       int    `json:"attempts" yaml:"attempts"`
+	LastHTTPStatus int    `json:"last_http_status" yaml:"last_http_status"`
+	LastError      string `json:"last_error" yaml:"last_error"`
+	CreatedAt      string `json:"created_at" yaml:"created_at"`
+	LastAttemptAt  string `json:"last_attempt_at" yaml:"last_attempt_at"`
+}
+
 func newWebhookCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "webhook",
@@ -42,6 +56,7 @@ func newWebhookCmd() *cobra.Command {
 		newWebhookUpdateCmd(),
 		newWebhookDeleteCmd(),
 		newWebhookTestCmd(),
+		newWebhookDeliveriesCmd(),
 	)
 	return cmd
 }
@@ -355,6 +370,65 @@ func newWebhookTestCmd() *cobra.Command {
 				return fmt.Errorf("webhook test delivery failed (HTTP %d)", res.StatusCode)
 			}
 			return nil
+		},
+	}
+
+	cFlags.bind(cmd.Flags())
+	return cmd
+}
+
+func newWebhookDeliveriesCmd() *cobra.Command {
+	var cFlags clientFlagValues
+
+	cmd := &cobra.Command{
+		Use:   "deliveries <name>",
+		Short: "List recent in-memory event deliveries for a webhook target",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			if err != nil {
+				return err
+			}
+			var items []apiWebhookDelivery
+			path := "/snowy/api/v1/webhooks/" + url.PathEscape(args[0]) + "/deliveries"
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &items); err != nil {
+				return err
+			}
+			if len(items) == 0 {
+				return WriteEmptyList(cmd, cfg.Output, "deliveries")
+			}
+			if cfg.Output != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, items)
+			}
+
+			rows := make([][]string, len(items))
+			for i, d := range items {
+				httpStatus := "-"
+				if d.LastHTTPStatus > 0 {
+					httpStatus = strconv.Itoa(d.LastHTTPStatus)
+				}
+				errText := "-"
+				if d.LastError != "" {
+					errText = sanitizeDisplayText(d.LastError)
+				}
+				rows[i] = []string{
+					sanitizeDisplayText(d.DeliveryID),
+					sanitizeDisplayText(d.Bucket),
+					sanitizeDisplayText(d.EventName),
+					sanitizeDisplayText(d.ObjectKey),
+					sanitizeDisplayText(d.Status),
+					strconv.Itoa(d.Attempts),
+					httpStatus,
+					FormatTimestamp(d.LastAttemptAt),
+					errText,
+				}
+			}
+			return WriteTable(
+				cmd.OutOrStdout(),
+				os.LookupEnv,
+				[]string{"DELIVERY_ID", "BUCKET", "EVENT", "KEY", "STATUS", "ATTEMPTS", "HTTP_STATUS", "LAST_ATTEMPT", "ERROR"},
+				rows,
+			)
 		},
 	}
 

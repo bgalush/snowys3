@@ -235,6 +235,9 @@ func classifyControlPlaneAction(method, rawPath string) string {
 		if len(parts) >= 3 && parts[2] == "test" && method == http.MethodPost {
 			return "ControlPlane.TestWebhook"
 		}
+		if len(parts) >= 3 && parts[2] == "deliveries" && method == http.MethodGet {
+			return "ControlPlane.ListWebhookDeliveries"
+		}
 		return classifyCRUDAction(method, len(parts) == 1, "Webhooks", "Webhook")
 	case "buckets":
 		return classifyBucketControlAction(method, parts)
@@ -282,6 +285,15 @@ func classifyBucketControlAction(method string, parts []string) string {
 			return "ControlPlane.PutBucketWebsite"
 		case http.MethodDelete:
 			return "ControlPlane.DeleteBucketWebsite"
+		}
+	case "notifications":
+		switch method {
+		case http.MethodGet:
+			return "ControlPlane.GetBucketNotifications"
+		case http.MethodPut:
+			return "ControlPlane.PutBucketNotifications"
+		case http.MethodDelete:
+			return "ControlPlane.DeleteBucketNotifications"
 		}
 	}
 	return "ControlPlane." + method + ".buckets"

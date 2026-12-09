@@ -11,7 +11,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/lifecycle"
 	"github.com/bgalush/snowys3/internal/storage"
@@ -729,7 +728,7 @@ func TestS3LifecycleExpirationHeaderVersionedCurrentVsNoncurrent(t *testing.T) {
 }
 
 func TestS3LifecycleExpirationHeaderZeroSQLiteWritesOnRead(t *testing.T) {
-	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
+	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS), withDisableBackgroundWorkers())
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
 
@@ -764,11 +763,8 @@ func TestS3LifecycleExpirationHeaderZeroSQLiteWritesOnRead(t *testing.T) {
 		t.Fatalf("PutObject: %v", err)
 	}
 
-	appCtx := env.srv.App.Context(ctx)
-	beforeVer, err := db.SelectOne[int64](appCtx, "PRAGMA data_version")
-	if err != nil {
-		t.Fatalf("PRAGMA data_version before: %v", err)
-	}
+	readDataVersion := env.openDataVersionObserver(t)
+	beforeVer := readDataVersion(ctx)
 
 	headOut, err := adminClient.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(bucket),
@@ -793,10 +789,7 @@ func TestS3LifecycleExpirationHeaderZeroSQLiteWritesOnRead(t *testing.T) {
 		t.Fatal("expected GetObject to emit x-amz-expiration")
 	}
 
-	afterVer, err := db.SelectOne[int64](appCtx, "PRAGMA data_version")
-	if err != nil {
-		t.Fatalf("PRAGMA data_version after: %v", err)
-	}
+	afterVer := readDataVersion(ctx)
 	if afterVer != beforeVer {
 		t.Fatalf("SQLite data_version changed from %d to %d during lifecycle-evaluated GET/HEAD reads!", beforeVer, afterVer)
 	}

@@ -262,7 +262,7 @@ func (fb *FiletreeBackend) GetBucket(ctx context.Context, name string) (storage.
 func (fb *FiletreeBackend) ListBuckets(ctx context.Context) ([]storage.Bucket, error) {
 	rows, err := db.Select[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
-		       versioning_status, public_access_block_config, website_config, tags_json, lifecycle_json,
+		       versioning_status, public_access_block_config, website_config, notification_config, tags_json, lifecycle_json,
 		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
@@ -3507,6 +3507,53 @@ func (fb *FiletreeBackend) DeleteBucketWebsite(ctx context.Context, bucket strin
 	})
 }
 
+func (fb *FiletreeBackend) GetBucketNotification(ctx context.Context, bucket string) (storage.NotificationConfig, error) {
+	bkt, err := fb.getBucket(ctx, bucket)
+	if err != nil {
+		return storage.NotificationConfig{}, err
+	}
+	return storage.DecodeNotificationConfigJSON(bkt.NotificationConfig)
+}
+
+func (fb *FiletreeBackend) PutBucketNotification(ctx context.Context, bucket string, cfg storage.NotificationConfig) error {
+	norm, err := storage.NormalizeAndValidateNotificationConfig(cfg)
+	if err != nil {
+		return err
+	}
+	encoded, err := storage.EncodeNotificationConfigJSON(norm)
+	if err != nil {
+		return err
+	}
+	return fb.gate.Write(ctx, func(txCtx context.Context) error {
+		cur, err := selectBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		if cur.StorageType != storage.StorageFiletree {
+			return fmt.Errorf("%w: bucket %q is %q, not filetree", storage.ErrConflict, bucket, cur.StorageType)
+		}
+		if err := storage.ValidateEnabledWebhookTargets(txCtx, norm); err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET notification_config = ?, updated_at = ? WHERE id = ?", encoded, nowUTC(txCtx), cur.ID)
+		return err
+	})
+}
+
+func (fb *FiletreeBackend) DeleteBucketNotification(ctx context.Context, bucket string) error {
+	return fb.gate.Write(ctx, func(txCtx context.Context) error {
+		cur, err := selectBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		if cur.StorageType != storage.StorageFiletree {
+			return fmt.Errorf("%w: bucket %q is %q, not filetree", storage.ErrConflict, bucket, cur.StorageType)
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET notification_config = '', updated_at = ? WHERE id = ?", nowUTC(txCtx), cur.ID)
+		return err
+	})
+}
+
 func (fb *FiletreeBackend) bucketDir(bucketName string) string {
 	return filepath.Join(fb.dirs.BucketsDir, bucketName)
 }
@@ -3815,6 +3862,7 @@ type bucketRow struct {
 	VersioningStatus        string    `db:"versioning_status"`
 	PublicAccessBlockConfig string    `db:"public_access_block_config"`
 	WebsiteConfig           string    `db:"website_config"`
+	NotificationConfig      string    `db:"notification_config"`
 	TagsJSON                string    `db:"tags_json"`
 	LifecycleJSON           *string   `db:"lifecycle_json"`
 	MaxBytes                int64     `db:"max_bytes"`
@@ -3836,30 +3884,31 @@ func (r bucketRow) toStorage() (storage.Bucket, error) {
 		return storage.Bucket{}, fmt.Errorf("decode website_config for bucket %q: %w", r.Name, err)
 	}
 	return storage.Bucket{
-		ID:                r.ID,
-		Name:              r.Name,
-		StorageType:       storage.StorageType(r.StorageType),
-		OwnerID:           r.OwnerID,
-		AnonymousAccess:   storage.AnonymousAccess(r.AnonymousAccess),
-		CORSRules:         derefString(r.CORSRules),
-		VersioningStatus:  r.VersioningStatus,
-		PublicAccessBlock: pab,
-		WebsiteConfig:     websiteCfg,
-		LifecycleJSON:     derefString(r.LifecycleJSON),
-		MaxBytes:          r.MaxBytes,
-		MaxObjects:        r.MaxObjects,
-		LogicalBytes:      r.LogicalBytes,
-		ObjectCount:       r.ObjectCount,
-		DirtyScan:         r.DirtyScan,
-		CreatedAt:         r.CreatedAt,
-		UpdatedAt:         r.UpdatedAt,
+		ID:                 r.ID,
+		Name:               r.Name,
+		StorageType:        storage.StorageType(r.StorageType),
+		OwnerID:            r.OwnerID,
+		AnonymousAccess:    storage.AnonymousAccess(r.AnonymousAccess),
+		CORSRules:          derefString(r.CORSRules),
+		VersioningStatus:   r.VersioningStatus,
+		PublicAccessBlock:  pab,
+		WebsiteConfig:      websiteCfg,
+		NotificationConfig: r.NotificationConfig,
+		LifecycleJSON:      derefString(r.LifecycleJSON),
+		MaxBytes:           r.MaxBytes,
+		MaxObjects:         r.MaxObjects,
+		LogicalBytes:       r.LogicalBytes,
+		ObjectCount:        r.ObjectCount,
+		DirtyScan:          r.DirtyScan,
+		CreatedAt:          r.CreatedAt,
+		UpdatedAt:          r.UpdatedAt,
 	}, nil
 }
 
 func selectBucketRowByName(ctx context.Context, name string) (bucketRow, error) {
 	row, err := db.SelectOne[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
-		       versioning_status, public_access_block_config, website_config, tags_json, lifecycle_json,
+		       versioning_status, public_access_block_config, website_config, notification_config, tags_json, lifecycle_json,
 		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets
@@ -3884,7 +3933,7 @@ func selectBucketByName(ctx context.Context, name string) (storage.Bucket, error
 func selectBucketByID(ctx context.Context, id int64) (storage.Bucket, error) {
 	row, err := db.SelectOne[bucketRow](ctx, `
 		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
-		       versioning_status, public_access_block_config, website_config, tags_json, lifecycle_json,
+		       versioning_status, public_access_block_config, website_config, notification_config, tags_json, lifecycle_json,
 		       max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 		       created_at, updated_at
 		FROM buckets

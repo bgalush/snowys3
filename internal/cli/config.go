@@ -14,6 +14,7 @@ import (
 	"github.com/bgalush/snowys3/bootstrap"
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/naming"
+	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage/layout"
@@ -43,6 +44,8 @@ const (
 	DefaultAuditLogCompress                = true
 	DefaultAuditRedactPII                  = string(audit.RedactNone)
 	DefaultWebhookTimeout                  = "10s"
+	DefaultWebhookQueueSize                = notifications.DefaultQueueSize
+	DefaultWebhookConcurrency              = notifications.DefaultConcurrency
 	DefaultAuditWebhookBatchSize           = audit.DefaultWebhookBatchSize
 	DefaultAuditWebhookFlushInterval       = "2s"
 )
@@ -100,6 +103,8 @@ type ServeConfig struct {
 	WebhookAllowedCIDRs       []string
 	WebhookAllowHTTP          bool
 	WebhookTimeout            time.Duration
+	WebhookQueueSize          int
+	WebhookConcurrency        int
 	AuditWebhookURL           string
 	AuditWebhookSecret        string
 	AuditWebhookToken         string
@@ -162,6 +167,8 @@ type serveFlagValues struct {
 	webhookAllowedCIDRs       string
 	webhookAllowHTTP          bool
 	webhookTimeout            string
+	webhookQueueSize          int
+	webhookConcurrency        int
 	auditWebhookURL           string
 	auditWebhookSecret        string
 	auditWebhookSecretFile    string
@@ -222,6 +229,8 @@ func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.webhookAllowedCIDRs, "webhook-allowed-cidrs", "", "Comma-separated CIDRs permitted for outbound webhooks in addition to public IPs (SNOWY_SERVER_WEBHOOK_ALLOWED_CIDRS)")
 	fs.BoolVar(&f.webhookAllowHTTP, "webhook-allow-http", false, "Allow plain http:// outbound webhook URLs; auto-enabled in --dev (SNOWY_SERVER_WEBHOOK_ALLOW_HTTP)")
 	fs.StringVar(&f.webhookTimeout, "webhook-timeout", DefaultWebhookTimeout, "Per-delivery outbound webhook HTTP timeout (SNOWY_SERVER_WEBHOOK_TIMEOUT)")
+	fs.IntVar(&f.webhookQueueSize, "webhook-queue-size", DefaultWebhookQueueSize, "Bounded in-memory queue capacity for bucket event webhook notifications (SNOWY_SERVER_WEBHOOK_QUEUE_SIZE)")
+	fs.IntVar(&f.webhookConcurrency, "webhook-concurrency", DefaultWebhookConcurrency, "Number of concurrent worker goroutines delivering bucket event webhooks (SNOWY_SERVER_WEBHOOK_CONCURRENCY)")
 	fs.StringVar(&f.auditWebhookURL, "audit-webhook-url", "", "HTTP(S) webhook URL for NDJSON audit log delivery; switches away from stdout unless --audit-stdout=true (SNOWY_SERVER_AUDIT_WEBHOOK_URL)")
 	fs.StringVar(&f.auditWebhookSecret, "audit-webhook-secret", "", "Standard Webhooks HMAC-SHA256 signing secret for audit webhook (prefer --audit-webhook-secret-file or SNOWY_SERVER_AUDIT_WEBHOOK_SECRET_FILE)")
 	fs.StringVar(&f.auditWebhookSecretFile, "audit-webhook-secret-file", "", "Path to file containing audit webhook HMAC signing secret (SNOWY_SERVER_AUDIT_WEBHOOK_SECRET_FILE)")
@@ -304,6 +313,8 @@ func ResolveServeConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (string,
 		webhookAllowedCIDRs:       str("webhook-allowed-cidrs"),
 		webhookAllowHTTP:          boolean("webhook-allow-http"),
 		webhookTimeout:            str("webhook-timeout"),
+		webhookQueueSize:          intVal("webhook-queue-size"),
+		webhookConcurrency:        intVal("webhook-concurrency"),
 		auditWebhookURL:           str("audit-webhook-url"),
 		auditWebhookSecret:        str("audit-webhook-secret"),
 		auditWebhookSecretFile:    str("audit-webhook-secret-file"),
@@ -773,6 +784,16 @@ func (r *serveFlagResolver) resolveWebhookFlags(flags *serveFlagValues) {
 
 	cfg.WebhookAllowHTTP = r.boolVal("webhook-allow-http", "SNOWY_SERVER_WEBHOOK_ALLOW_HTTP", flags.webhookAllowHTTP, cfg.Dev)
 	cfg.WebhookTimeout = r.durationVal("webhook-timeout", "SNOWY_SERVER_WEBHOOK_TIMEOUT", flags.webhookTimeout, DefaultWebhookTimeout, true)
+	cfg.WebhookQueueSize = r.intVal("webhook-queue-size", "SNOWY_SERVER_WEBHOOK_QUEUE_SIZE", flags.webhookQueueSize, DefaultWebhookQueueSize)
+	if r.err == nil && cfg.WebhookQueueSize < 1 {
+		r.err = fmt.Errorf("webhook-queue-size must be >= 1, got %d", cfg.WebhookQueueSize)
+		return
+	}
+	cfg.WebhookConcurrency = r.intVal("webhook-concurrency", "SNOWY_SERVER_WEBHOOK_CONCURRENCY", flags.webhookConcurrency, DefaultWebhookConcurrency)
+	if r.err == nil && cfg.WebhookConcurrency < 1 {
+		r.err = fmt.Errorf("webhook-concurrency must be >= 1, got %d", cfg.WebhookConcurrency)
+		return
+	}
 	if r.err != nil {
 		return
 	}

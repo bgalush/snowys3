@@ -4062,6 +4062,51 @@ func (b *Backend) DeleteBucketWebsite(ctx context.Context, bucket string) error 
 	})
 }
 
+// GetBucketNotification returns the bucket's event notification configuration
+// (returning an empty rule slice when unset).
+func (b *Backend) GetBucketNotification(ctx context.Context, bucket string) (storage.NotificationConfig, error) {
+	bkt, err := selectCASBucketByName(ctx, bucket)
+	if err != nil {
+		return storage.NotificationConfig{}, err
+	}
+	return storage.DecodeNotificationConfigJSON(bkt.NotificationConfig)
+}
+
+// PutBucketNotification validates and persists the bucket's event notification configuration.
+func (b *Backend) PutBucketNotification(ctx context.Context, bucket string, cfg storage.NotificationConfig) error {
+	norm, err := storage.NormalizeAndValidateNotificationConfig(cfg)
+	if err != nil {
+		return err
+	}
+	encoded, err := storage.EncodeNotificationConfigJSON(norm)
+	if err != nil {
+		return err
+	}
+	return b.gate.Write(ctx, func(txCtx context.Context) error {
+		bkt, err := selectCASBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		if err := storage.ValidateEnabledWebhookTargets(txCtx, norm); err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET notification_config = ?, updated_at = ? WHERE id = ?", encoded, date.Now(txCtx).UTC(), bkt.ID)
+		return err
+	})
+}
+
+// DeleteBucketNotification clears the bucket's event notification configuration idempotently.
+func (b *Backend) DeleteBucketNotification(ctx context.Context, bucket string) error {
+	return b.gate.Write(ctx, func(txCtx context.Context) error {
+		bkt, err := selectCASBucketByName(txCtx, bucket)
+		if err != nil {
+			return err
+		}
+		_, err = db.Exec(txCtx, "UPDATE buckets SET notification_config = '', updated_at = ? WHERE id = ?", date.Now(txCtx).UTC(), bkt.ID)
+		return err
+	})
+}
+
 // --- Staging, Disk Promotion, and Eager Unlink Helpers ---
 
 type stagedBlob struct {
@@ -4616,7 +4661,7 @@ func derefString(p *string) string {
 	return *p
 }
 
-const bucketSelectColumns = `id, name, storage_type, owner_id, anonymous_access, cors_rules, versioning_status, object_lock_enabled, object_lock_default_mode, object_lock_default_days, object_lock_default_years, default_sse_algorithm, public_access_block_config, website_config, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan, created_at, updated_at`
+const bucketSelectColumns = `id, name, storage_type, owner_id, anonymous_access, cors_rules, versioning_status, object_lock_enabled, object_lock_default_mode, object_lock_default_days, object_lock_default_years, default_sse_algorithm, public_access_block_config, website_config, notification_config, tags_json, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan, created_at, updated_at`
 
 type bucketRow struct {
 	ID                      int64     `db:"id"`
@@ -4633,6 +4678,7 @@ type bucketRow struct {
 	DefaultSSEAlgorithm     *string   `db:"default_sse_algorithm"`
 	PublicAccessBlockConfig string    `db:"public_access_block_config"`
 	WebsiteConfig           string    `db:"website_config"`
+	NotificationConfig      string    `db:"notification_config"`
 	TagsJSON                string    `db:"tags_json"`
 	LifecycleJSON           *string   `db:"lifecycle_json"`
 	MaxBytes                int64     `db:"max_bytes"`
@@ -4666,6 +4712,7 @@ func (r bucketRow) toStorageBucket() (storage.Bucket, error) {
 		DefaultSSEAlgorithm: derefString(r.DefaultSSEAlgorithm),
 		PublicAccessBlock:   pab,
 		WebsiteConfig:       websiteCfg,
+		NotificationConfig:  r.NotificationConfig,
 		LifecycleJSON:       derefString(r.LifecycleJSON),
 		MaxBytes:            r.MaxBytes,
 		MaxObjects:          r.MaxObjects,
