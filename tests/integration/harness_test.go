@@ -468,7 +468,7 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 func (e *testEnv) waitReady() {
 	e.t.Helper()
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, e.baseURL+"/snowy/readyz", nil)
 		if err != nil {

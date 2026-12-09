@@ -281,4 +281,14 @@ func TestDefaultHashingRoundsPreservesProductionCost(t *testing.T) {
 	if !hash.Check("test-secret-pass", fastHashed) {
 		t.Fatal("hash.Check failed for MinRounds hash")
 	}
+
+	for _, badRounds := range []int{-1, hash.MinRounds - 1, hash.MaxRounds + 1} {
+		if _, err := bootstrap.New(bootstrap.Config{
+			DataDir:       t.TempDir(),
+			Dev:           false,
+			HashingRounds: badRounds,
+		}); err == nil {
+			t.Fatalf("bootstrap.New(HashingRounds=%d) succeeded, want error", badRounds)
+		}
+	}
 }

@@ -22,6 +22,7 @@ import (
 	"go.laravel.com/crypt"
 	"go.laravel.com/db"
 	"go.laravel.com/db/sqlite"
+	"go.laravel.com/hash"
 	"go.laravel.com/middleware"
 	"go.laravel.com/web"
 
@@ -253,7 +254,10 @@ func New(cfg Config) (*laravel.App, error) {
 	lcfg.Workflow.Store = "database"
 	lcfg.Cache.Store = "memory"
 	lcfg.Session.Driver = "memory"
-	if cfg.HashingRounds > 0 {
+	if cfg.HashingRounds != 0 {
+		if cfg.HashingRounds < hash.MinRounds || cfg.HashingRounds > hash.MaxRounds {
+			return nil, fmt.Errorf("invalid hashing rounds %d: must be between %d and %d", cfg.HashingRounds, hash.MinRounds, hash.MaxRounds)
+		}
 		lcfg.Hashing.Rounds = cfg.HashingRounds
 	}
 

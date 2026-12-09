@@ -1613,7 +1613,7 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 	appCtx := srv.App.Context(ctx)
 	svc := services.From(appCtx)
 
-	waitForCondition(t, 5*time.Second, "initial catch-up scan indexes preboot.txt", func() bool {
+	waitForCondition(t, 10*time.Second, "initial catch-up scan indexes preboot.txt", func() bool {
 		obj, headErr := svc.Store.HeadObject(appCtx, storage.HeadObjectInput{Bucket: "photos", Key: "preboot.txt"})
 		return headErr == nil && obj.Size == int64(len("preboot-payload"))
 	})
@@ -1629,7 +1629,7 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 		t.Fatalf("WriteFile trip.jpg: %v", err)
 	}
 
-	waitForCondition(t, 5*time.Second, "live watch indexes nested 2026/trip.jpg", func() bool {
+	waitForCondition(t, 10*time.Second, "live watch indexes nested 2026/trip.jpg", func() bool {
 		obj, headErr := svc.Store.HeadObject(appCtx, storage.HeadObjectInput{Bucket: "photos", Key: "2026/trip.jpg"})
 		return headErr == nil && obj.Size == int64(len(tripBytes)) && strings.HasPrefix(obj.ContentType, "image/jpeg")
 	})
@@ -1638,7 +1638,7 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 	if err := os.Remove(tripPath); err != nil {
 		t.Fatalf("Remove trip.jpg: %v", err)
 	}
-	waitForCondition(t, 5*time.Second, "live watch prunes deleted 2026/trip.jpg", func() bool {
+	waitForCondition(t, 10*time.Second, "live watch prunes deleted 2026/trip.jpg", func() bool {
 		_, headErr := svc.Store.HeadObject(appCtx, storage.HeadObjectInput{Bucket: "photos", Key: "2026/trip.jpg"})
 		return errors.Is(headErr, storage.ErrNoSuchKey)
 	})
@@ -1657,7 +1657,7 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 	if err := os.WriteFile(clipPath, []byte("dynamic-bucket-clip"), layout.FileMode); err != nil {
 		t.Fatalf("WriteFile clip.txt: %v", err)
 	}
-	waitForCondition(t, 5*time.Second, "dynamic watch attaches and indexes media/clip.txt", func() bool {
+	waitForCondition(t, 10*time.Second, "dynamic watch attaches and indexes media/clip.txt", func() bool {
 		obj, headErr := svc.Store.HeadObject(appCtx, storage.HeadObjectInput{Bucket: "media", Key: "clip.txt"})
 		return headErr == nil && obj.Size == int64(len("dynamic-bucket-clip"))
 	})

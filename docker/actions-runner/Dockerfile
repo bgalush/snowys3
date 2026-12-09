@@ -1,5 +1,10 @@
 ARG RUNNER_VERSION=2.338.2
+ARG MISE_VERSION=2026.12.2
+ARG MISE_SHA256=dac16fb5eb713f043378f016d1c0b62119e19023e6a469e56504f0f10cb1bab5
 FROM ghcr.io/actions/actions-runner:${RUNNER_VERSION}
+
+ARG MISE_VERSION
+ARG MISE_SHA256
 
 LABEL org.opencontainers.image.source="https://github.com/bgalush/snowys3"
 LABEL org.opencontainers.image.description="GitHub Actions ARC runner image for snowys3 on alvo-gvisor"
@@ -18,7 +23,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xz-utils \
     zstd \
     && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh \
+    && curl -fsSL -o /usr/local/bin/mise "https://github.com/jdx/mise/releases/download/v${MISE_VERSION}/mise-v${MISE_VERSION}-linux-x64" \
+    && echo "${MISE_SHA256}  /usr/local/bin/mise" | sha256sum --check - \
     && chmod 0755 /usr/local/bin/mise
 
 USER runner
@@ -39,7 +45,7 @@ RUN mise trust /tmp/mise-root/mise.toml /tmp/mise-site/mise.toml \
     ) \
     && mise use -g "${repo_tools[@]}" node@24 python@3.12 \
     && mise reshim \
-    && mise use -g go:golang.org/x/vuln/cmd/govulncheck@v1.10.0 npm:@fission-ai/openspec \
+    && mise use -g go:golang.org/x/vuln/cmd/govulncheck@v1.10.0 npm:@fission-ai/openspec@2.3.0 \
     && mise reshim \
     && rm -rf /tmp/mise-root /tmp/mise-site /home/runner/.cache/mise /home/runner/.npm /home/runner/go/pkg/mod /home/runner/.cache/go-build
 

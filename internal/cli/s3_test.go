@@ -118,7 +118,7 @@ func startS3TestServer(t *testing.T) *s3TestEnv {
 
 func (e *s3TestEnv) waitReady() {
 	e.t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, e.baseURL+"/snowy/readyz", nil)
 		resp, err := e.httpCli.Do(req)

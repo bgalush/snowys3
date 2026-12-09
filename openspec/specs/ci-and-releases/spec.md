@@ -26,10 +26,10 @@ Pull request review automation (`.github/workflows/opencode-review.yml`) SHALL e
 
 #### Scenario: Feature PR auto-reviews with fast model unless escalated
 - **WHEN** a contributor opens or marks ready a non-draft feature PR without the `deep-review` label
-- **THEN** OpenCode reviews it once with `opencode-go/muse-ember-1.1-free`, does not re-run automatically on subsequent `synchronize` pushes, and switches to `opencode-go/glm-5.3` if labeled `deep-review` or invoked via `/oc-deep`
+- **THEN** OpenCode reviews it once with `opencode-go/muse-ember-1.1-free`, does not re-run automatically on subsequent `synchronize` pushes, and runs `opencode-go/glm-5.3` when labeled `deep-review` or invoked via `/oc-deep`
 
 #### Scenario: Release Please PR triggers holistic pre-release audit on updates
-- **WHEN** `github-actions[bot]` opens or updates `release-please--branches--main`
+- **WHEN** `github-actions[bot]` or a maintainer opens or updates `release-please--branches--main`
 - **THEN** OpenCode checks out full git history and tags (`fetch-depth: 0`) and audits the cumulative commit and diff delta since the previous `v*` tag using `opencode-go/glm-5.3`
 
 #### Scenario: Maintainer comment triggers select the matching review model

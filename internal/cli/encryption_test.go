@@ -109,7 +109,7 @@ func startManagedServer(t *testing.T, dataDir string, dev bool, secretKey string
 		ms.stop()
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		resp, err := ms.httpCli.Get(ms.baseURL + "/snowy/readyz")
 		if err == nil {

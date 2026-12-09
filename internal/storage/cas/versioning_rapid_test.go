@@ -13,7 +13,6 @@ import (
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
-	"go.laravel.com/console"
 	"go.laravel.com/crypt"
 	"go.laravel.com/db"
 	"go.laravel.com/db/sqlite"
@@ -45,7 +44,7 @@ type casVersioningMachine struct {
 	pool    [][]byte
 }
 
-func newCASVersioningMachine(t *rapid.T) *casVersioningMachine {
+func newCASVersioningMachine(t *rapid.T, templateDB []byte) *casVersioningMachine {
 	dataDir, err := os.MkdirTemp("", "snowy-cas-ver-rapid-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -58,6 +57,10 @@ func newCASVersioningMachine(t *rapid.T) *casVersioningMachine {
 	if err := dirs.Ensure(); err != nil {
 		_ = os.RemoveAll(dataDir)
 		t.Fatalf("dirs.Ensure: %v", err)
+	}
+	if err := os.WriteFile(dirs.DBPath(), templateDB, 0o600); err != nil {
+		_ = os.RemoveAll(dataDir)
+		t.Fatalf("WriteFile(template db): %v", err)
 	}
 
 	lcfg := config.Default()
@@ -78,11 +81,6 @@ func newCASVersioningMachine(t *rapid.T) *casVersioningMachine {
 		t.Fatalf("laravel.New: %v", err)
 	}
 	ctx := app.Context(context.Background())
-	if err := app.Call(ctx, console.New(nil, io.Discard, io.Discard), "migrate", "--force"); err != nil {
-		_ = app.Close()
-		_ = os.RemoveAll(dataDir)
-		t.Fatalf("migrate: %v", err)
-	}
 
 	be, err := cas.New(cas.Config{
 		Dirs:    dirs,
@@ -463,8 +461,9 @@ func TestCASVersioningStateMachineRapid(t *testing.T) {
 		t.Skip("SKIP_RAPID=1")
 	}
 	t.Parallel()
+	templateDB := createMigratedTemplateDB(t)
 	rapid.Check(t, func(t *rapid.T) {
-		m := newCASVersioningMachine(t)
+		m := newCASVersioningMachine(t, templateDB)
 		defer m.cleanup()
 		t.Repeat(rapid.StateMachineActions(m))
 	})
