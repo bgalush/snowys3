@@ -22,6 +22,8 @@ import (
 	"github.com/bgalush/snowys3/handlers/status"
 	"github.com/bgalush/snowys3/handlers/tokens"
 	"github.com/bgalush/snowys3/handlers/users"
+	"github.com/bgalush/snowys3/handlers/webhooks"
+	"github.com/bgalush/snowys3/handlers/webhooktests"
 	"github.com/bgalush/snowys3/internal/openapi"
 	"github.com/bgalush/snowys3/middleware"
 )
@@ -77,6 +79,13 @@ func API(route *routing.Router, _ *config.Config) {
 		route.Post("/backups", backups.Store)
 		route.Get("/backups/{backup}", backups.Show)
 		route.Delete("/backups/{backup}", backups.Destroy)
+
+		route.Get("/webhooks", webhooks.Index)
+		route.Post("/webhooks", webhooks.Store)
+		route.Get("/webhooks/{name}", webhooks.Show)
+		route.Patch("/webhooks/{name}", webhooks.Update)
+		route.Delete("/webhooks/{name}", webhooks.Destroy)
+		route.Post("/webhooks/{name}/test", webhooktests.Store)
 
 		route.Post("/encryption/rotate", encryption.Rotate)
 	})

@@ -231,6 +231,11 @@ func classifyControlPlaneAction(method, rawPath string) string {
 			return "ControlPlane.DownloadBackup"
 		}
 		return classifyCRUDAction(method, len(parts) == 1, "Backups", "Backup")
+	case "webhooks":
+		if len(parts) >= 3 && parts[2] == "test" && method == http.MethodPost {
+			return "ControlPlane.TestWebhook"
+		}
+		return classifyCRUDAction(method, len(parts) == 1, "Webhooks", "Webhook")
 	case "buckets":
 		return classifyBucketControlAction(method, parts)
 	}

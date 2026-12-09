@@ -2315,11 +2315,289 @@
         }
       }
     },
+    "/snowy/api/v1/webhooks": {
+      "get": {
+        "tags": ["Webhooks"],
+        "operationId": "listWebhooks",
+        "summary": "List admin-managed webhook targets (admins see URL and credential presence flags; non-admins receive a safe catalog view)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "List of webhook targets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/WebhookTarget" }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": ["Webhooks"],
+        "operationId": "createWebhook",
+        "summary": "Create an admin-managed webhook target (admin only)",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateWebhookRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Webhook target created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookTarget" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (admin role required)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "409": {
+            "description": "Webhook target already exists",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation error, SSRF policy rejection, or missing persistent secret key for encrypted credentials",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/snowy/api/v1/webhooks/{name}": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "Webhook target slug (1-63 lowercase letters, digits, or hyphens)",
+          "schema": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" }
+        }
+      ],
+      "get": {
+        "tags": ["Webhooks"],
+        "operationId": "getWebhook",
+        "summary": "Get a webhook target by name (admins see URL and credential presence flags; non-admins receive a safe catalog view)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Webhook target details",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookTarget" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Webhook target not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": ["Webhooks"],
+        "operationId": "updateWebhook",
+        "summary": "Update a webhook target's URL, enabled state, signing secret, or bearer auth token (admin only)",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateWebhookRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated webhook target",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookTarget" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (admin role required)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Webhook target not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation error, SSRF policy rejection, or missing persistent secret key for encrypted credentials",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": ["Webhooks"],
+        "operationId": "deleteWebhook",
+        "summary": "Delete an admin-managed webhook target (admin only)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "204": {
+            "description": "Webhook target deleted"
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (admin role required)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Webhook target not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/snowy/api/v1/webhooks/{name}/test": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "Webhook target slug",
+          "schema": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" }
+        }
+      ],
+      "post": {
+        "tags": ["Webhooks"],
+        "operationId": "testWebhook",
+        "summary": "Send a synchronous signed s3:TestEvent ping with CloudEvents v1.0 headers to a webhook target (admin only)",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Test delivery outcome (delivered status, HTTP status code, latency, and sanitized error)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookTestResult" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (admin role required)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "Webhook target not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "Stored webhook credentials could not be decrypted with the configured secret key",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/snowy/api/v1/encryption/rotate": {
       "post": {
         "tags": ["Encryption"],
         "operationId": "rotateEncryptionKeys",
-        "summary": "Re-wrap previous-key SSE-S3 DEKs and encrypted S3 credentials onto the current master secret key (admin only)",
+        "summary": "Re-wrap previous-key SSE-S3 DEKs, encrypted S3 credentials, and encrypted webhook secrets onto the current master secret key (admin only)",
         "security": [{ "bearerAuth": [] }],
         "responses": {
           "200": {
@@ -2794,15 +3072,63 @@
           "created_at": { "type": "string", "format": "date-time" }
         }
       },
+      "WebhookTarget": {
+        "type": "object",
+        "required": ["name", "arn", "enabled", "created_at", "updated_at"],
+        "properties": {
+          "name": { "type": "string", "description": "Unique webhook target slug" },
+          "arn": { "type": "string", "description": "Deterministic webhook ARN (arn:snowy:webhook::<name>)" },
+          "url": { "type": "string", "format": "uri", "description": "Destination HTTP(S) URL (admin callers only; omitted for non-admins)" },
+          "enabled": { "type": "boolean" },
+          "has_secret": { "type": "boolean", "description": "Whether a Standard Webhooks signing secret is stored (admin callers only; omitted for non-admins)" },
+          "has_auth_token": { "type": "boolean", "description": "Whether a Bearer authorization token is stored (admin callers only; omitted for non-admins)" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "CreateWebhookRequest": {
+        "type": "object",
+        "required": ["name", "url"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" },
+          "url": { "type": "string", "format": "uri" },
+          "secret": { "type": "string", "description": "Optional Standard Webhooks signing secret (raw or whsec_<base64>); encrypted at rest" },
+          "auth_token": { "type": "string", "description": "Optional Bearer token sent in Authorization header; encrypted at rest" },
+          "enabled": { "type": "boolean", "default": true }
+        }
+      },
+      "UpdateWebhookRequest": {
+        "type": "object",
+        "properties": {
+          "url": { "type": "string", "format": "uri" },
+          "enabled": { "type": "boolean" },
+          "secret": { "type": "string", "description": "Replacement Standard Webhooks signing secret (mutually exclusive with clear_secret)" },
+          "clear_secret": { "type": "boolean", "description": "Remove any stored signing secret" },
+          "auth_token": { "type": "string", "description": "Replacement Bearer authorization token (mutually exclusive with clear_auth_token)" },
+          "clear_auth_token": { "type": "boolean", "description": "Remove any stored Bearer authorization token" }
+        }
+      },
+      "WebhookTestResult": {
+        "type": "object",
+        "required": ["delivered", "status_code", "latency_ms", "error"],
+        "properties": {
+          "delivered": { "type": "boolean" },
+          "status_code": { "type": "integer", "description": "Remote HTTP status code, or 0 on transport/SSRF failure" },
+          "latency_ms": { "type": "integer", "format": "int64", "minimum": 0 },
+          "error": { "type": "string", "description": "Sanitized failure reason, or empty string on success" }
+        }
+      },
       "EncryptionRotateResult": {
         "type": "object",
-        "required": ["rewrapped_blobs", "rewrapped_credentials", "skipped_current"],
+        "required": ["rewrapped_blobs", "rewrapped_credentials", "rewrapped_webhooks", "skipped_current"],
         "properties": {
           "rewrapped_blobs": { "type": "integer", "format": "int64", "minimum": 0 },
           "rewrapped_credentials": { "type": "integer", "format": "int64", "minimum": 0 },
+          "rewrapped_webhooks": { "type": "integer", "format": "int64", "minimum": 0 },
           "skipped_current": { "type": "integer", "format": "int64", "minimum": 0 },
           "failed_blobs": { "type": "integer", "format": "int64", "minimum": 0 },
           "failed_credentials": { "type": "integer", "format": "int64", "minimum": 0 },
+          "failed_webhooks": { "type": "integer", "format": "int64", "minimum": 0 },
           "failed_blob_ids": {
             "type": "array",
             "maxItems": 100,
@@ -2814,6 +3140,12 @@
             "maxItems": 100,
             "description": "Up to 100 failed credential IDs; failed_credentials always reports the exact total.",
             "items": { "type": "integer", "format": "int64" }
+          },
+          "failed_webhook_names": {
+            "type": "array",
+            "maxItems": 100,
+            "description": "Up to 100 failed webhook target names; failed_webhooks always reports the exact total.",
+            "items": { "type": "string" }
           }
         }
       },
@@ -2824,9 +3156,11 @@
           "message": { "type": "string" },
           "rewrapped_blobs": { "type": "integer", "format": "int64", "minimum": 0 },
           "rewrapped_credentials": { "type": "integer", "format": "int64", "minimum": 0 },
+          "rewrapped_webhooks": { "type": "integer", "format": "int64", "minimum": 0 },
           "skipped_current": { "type": "integer", "format": "int64", "minimum": 0 },
           "failed_blobs": { "type": "integer", "format": "int64", "minimum": 0 },
           "failed_credentials": { "type": "integer", "format": "int64", "minimum": 0 },
+          "failed_webhooks": { "type": "integer", "format": "int64", "minimum": 0 },
           "failed_blob_ids": {
             "type": "array",
             "maxItems": 100,
@@ -2838,6 +3172,12 @@
             "maxItems": 100,
             "description": "Up to 100 failed credential IDs; failed_credentials always reports the exact total.",
             "items": { "type": "integer", "format": "int64" }
+          },
+          "failed_webhook_names": {
+            "type": "array",
+            "maxItems": 100,
+            "description": "Up to 100 failed webhook target names; failed_webhooks always reports the exact total.",
+            "items": { "type": "string" }
           }
         }
       },

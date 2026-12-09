@@ -10,6 +10,7 @@ import (
 
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/sse"
+	"github.com/bgalush/snowys3/internal/webhook"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 )
@@ -43,8 +44,8 @@ func RotateEncryptionKeys(ctx context.Context) (sse.RotateResult, error) {
 	}
 
 	svc := services.From(ctx)
-	if svc == nil || svc.SSEKeyRing == nil || svc.S3SecretCodec == nil ||
-		!svc.SSEKeyRing.HasPersistentKey() || !svc.S3SecretCodec.HasPersistentKey() {
+	if svc == nil || svc.SSEKeyRing == nil || svc.S3SecretCodec == nil || svc.WebhookSecretCodec == nil ||
+		!svc.SSEKeyRing.HasPersistentKey() || !svc.S3SecretCodec.HasPersistentKey() || !svc.WebhookSecretCodec.HasPersistentKey() {
 		return sse.RotateResult{}, web.Errorf(http.StatusUnprocessableEntity, "Encryption key rotation requires a persistent --secret-key.")
 	}
 
@@ -53,17 +54,24 @@ func RotateEncryptionKeys(ctx context.Context) (sse.RotateResult, error) {
 		defer svc.RotateMu.Unlock()
 	}
 
-	res, err := sse.RotateDatabaseKeys(ctx, svc.WriterGate, svc.SSEKeyRing, svc.S3SecretCodec, sse.DefaultRotateBatchSize)
+	res, err := sse.RotateDatabaseKeysWithOptions(ctx, svc.WriterGate, svc.SSEKeyRing, svc.S3SecretCodec, sse.RotateOptions{
+		BatchSize:    sse.DefaultRotateBatchSize,
+		WebhookCodec: svc.WebhookSecretCodec,
+	})
 	if err != nil {
 		switch {
-		case errors.Is(err, sse.ErrRotationRequiresPersistentKey), errors.Is(err, sse.ErrMissingSecretKey):
+		case errors.Is(err, sse.ErrRotationRequiresPersistentKey),
+			errors.Is(err, sse.ErrMissingSecretKey),
+			errors.Is(err, webhook.ErrMissingSecretKey):
 			return res, web.Errorf(http.StatusUnprocessableEntity, "Encryption key rotation requires a persistent --secret-key.")
 		case errors.Is(err, sse.ErrPartialRotation),
 			errors.Is(err, sse.ErrDEKDecryptFailed),
 			errors.Is(err, sse.ErrInvalidWrappedDEK),
 			errors.Is(err, sse.ErrInvalidNoncePrefix),
 			errors.Is(err, s3auth.ErrSecretDecrypt),
-			errors.Is(err, s3auth.ErrInvalidSecretFormat):
+			errors.Is(err, s3auth.ErrInvalidSecretFormat),
+			errors.Is(err, webhook.ErrSecretDecrypt),
+			errors.Is(err, webhook.ErrInvalidSecretFormat):
 			msg := "Unable to decrypt one or more stored keys with the configured current and previous secret keys."
 			if res.HasProgressOrFailures() {
 				return res, &EncryptionRotatePartialError{
