@@ -1,0 +1,14 @@
+.git
+.github
+target
+dist
+data
+completions
+site/public
+site/resources
+site/.hugo_build.lock
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.test
+*.out

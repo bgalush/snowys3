@@ -107,6 +107,8 @@ func newEncryptedTestEnv(t *testing.T, quotaCfg *quota.Config) *testEnv {
 }
 
 func TestCASEncryptedDiskQuotaAccountsCiphertextOverhead(t *testing.T) {
+	t.Parallel()
+
 	// DiskMaxBytes = 110: 100B plaintext encrypts to 116B (> 110B), 94B plaintext encrypts to 110B (== 110B).
 	env := newEncryptedTestEnv(t, &quota.Config{DiskMaxBytes: 110})
 	mustCreateBucket(t, env, "enc-q", 100, 0)
@@ -167,6 +169,8 @@ func TestCASEncryptedDiskQuotaAccountsCiphertextOverhead(t *testing.T) {
 }
 
 func TestCASScrubberRejectsMissingOrConflictingEncryptedBlobMetadata(t *testing.T) {
+	t.Parallel()
+
 	env := newEncryptedTestEnv(t, nil)
 	mustCreateBucket(t, env, "scrub-xor", 0, 0)
 
@@ -210,6 +214,8 @@ func TestCASScrubberRejectsMissingOrConflictingEncryptedBlobMetadata(t *testing.
 }
 
 func TestCASScrubberWrongKeyIsUnverifiableNotCorruptedAndDetectsRealBitRot(t *testing.T) {
+	t.Parallel()
+
 	key1 := "base64:" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x11}, 32))
 	keyWrong := "base64:" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x99}, 32))
 
@@ -318,6 +324,8 @@ func TestCASScrubberWrongKeyIsUnverifiableNotCorruptedAndDetectsRealBitRot(t *te
 }
 
 func TestCASOpenRangeRejectsConflictingSSEMetadataAndAllowsZeroByteWithoutKeyRing(t *testing.T) {
+	t.Parallel()
+
 	env := newEncryptedTestEnv(t, nil)
 	mustCreateBucket(t, env, "edge-sse", 0, 0)
 
@@ -410,6 +418,8 @@ func TestCASOpenRangeRejectsConflictingSSEMetadataAndAllowsZeroByteWithoutKeyRin
 }
 
 func TestCASRotationDoesNotInvalidateInFlightScrubVerification(t *testing.T) {
+	t.Parallel()
+
 	key1 := "base64:" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x21}, 32))
 	key2 := "base64:" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x22}, 32))
 

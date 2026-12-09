@@ -13,6 +13,8 @@ import (
 )
 
 func TestBucketPublicAccessBlockControlPlaneCRUDRBACAndEnforcement(t *testing.T) {
+	t.Parallel()
+
 	client := newBucketsTestClient(t)
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "pab-admin" })
@@ -120,6 +122,8 @@ func TestBucketPublicAccessBlockControlPlaneCRUDRBACAndEnforcement(t *testing.T)
 }
 
 func TestControlPlaneDefaultBlockPublicAccess(t *testing.T) {
+	t.Parallel()
+
 	client := newBucketsTestClient(t)
 	services.From(client.Context()).DefaultBlockPublicAccess = true
 
@@ -175,6 +179,8 @@ func (s *failingAuditSink) Close() error { return nil }
 func (s *failingAuditSink) Reopen() error { return nil }
 
 func TestBucketPublicAccessBlockControlPlaneStrictAudit(t *testing.T) {
+	t.Parallel()
+
 	sink := &failingAuditSink{}
 	disp, err := audit.NewDispatcher(audit.Config{
 		Level: audit.LevelControl,

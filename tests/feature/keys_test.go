@@ -19,6 +19,8 @@ import (
 )
 
 func TestKeysRBACCRUDAndPatchNullableFields(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	client.FreezeSecond()
 
@@ -184,6 +186,8 @@ func TestKeysRBACCRUDAndPatchNullableFields(t *testing.T) {
 }
 
 func TestKeysGrantsAndFieldValidation(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	alice := client.Create(factories.User, func(u *models.User) {
 		u.Username = "alice"
@@ -224,6 +228,8 @@ func TestKeysGrantsAndFieldValidation(t *testing.T) {
 }
 
 func TestKeysPlainVsEncv1SecretEncryptionAndFailClosed(t *testing.T) {
+	t.Parallel()
+
 	// 1. When HasPersistentSecretKey == false (default test harness), secrets are stored as plain:.
 	plainClient := tests.New(t)
 	alice := plainClient.Create(factories.User, func(u *models.User) {

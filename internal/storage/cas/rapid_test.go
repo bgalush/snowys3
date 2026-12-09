@@ -74,7 +74,56 @@ type casMachine struct {
 	largePool [][]byte // >= 5 MiB payloads for multi-part completion tests
 }
 
-func newCasMachine(t *rapid.T) *casMachine {
+func createMigratedTemplateDB(t *testing.T) []byte {
+	t.Helper()
+
+	dataDir := t.TempDir()
+	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("layout.Resolve(template): %v", err)
+	}
+	if err := dirs.Ensure(); err != nil {
+		t.Fatalf("dirs.Ensure(template): %v", err)
+	}
+
+	lcfg := config.Default()
+	lcfg.App.Env = config.Local
+	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
+	lcfg.App.BasePath = dirs.DataDir
+	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
+	lcfg.Cache.Store = "memory"
+
+	app, err := laravel.New(laravel.Options{
+		Env:        config.NewEnv(nil),
+		Config:     lcfg,
+		Drivers:    []db.Driver{sqlite.Driver},
+		Migrations: migrations.All,
+	})
+	if err != nil {
+		t.Fatalf("laravel.New(template): %v", err)
+	}
+
+	ctx := app.Context(context.Background())
+	if err := app.Call(ctx, console.New(nil, io.Discard, io.Discard), "migrate", "--force"); err != nil {
+		_ = app.Close()
+		t.Fatalf("migrate(template): %v", err)
+	}
+	if _, err := db.Exec(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		_ = app.Close()
+		t.Fatalf("wal_checkpoint(template): %v", err)
+	}
+	if err := app.Close(); err != nil {
+		t.Fatalf("app.Close(template): %v", err)
+	}
+
+	raw, err := os.ReadFile(dirs.DBPath())
+	if err != nil {
+		t.Fatalf("ReadFile(template db): %v", err)
+	}
+	return raw
+}
+
+func newCasMachine(t *rapid.T, templateDB []byte, largePool [][]byte) *casMachine {
 	dataDir, err := os.MkdirTemp("", "snowy-cas-rapid-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -88,6 +137,10 @@ func newCasMachine(t *rapid.T) *casMachine {
 	if err := dirs.Ensure(); err != nil {
 		_ = os.RemoveAll(dataDir)
 		t.Fatalf("dirs.Ensure: %v", err)
+	}
+	if err := os.WriteFile(dirs.DBPath(), templateDB, 0o600); err != nil {
+		_ = os.RemoveAll(dataDir)
+		t.Fatalf("WriteFile(template db): %v", err)
 	}
 
 	lcfg := config.Default()
@@ -109,11 +162,6 @@ func newCasMachine(t *rapid.T) *casMachine {
 	}
 
 	ctx := app.Context(context.Background())
-	if err := app.Call(ctx, console.New(nil, io.Discard, io.Discard), "migrate", "--force"); err != nil {
-		_ = app.Close()
-		_ = os.RemoveAll(dataDir)
-		t.Fatalf("migrate: %v", err)
-	}
 
 	gate := sqlitex.NewWriterGate()
 	qm := quota.NewManager(quota.Config{
@@ -147,9 +195,6 @@ func newCasMachine(t *rapid.T) *casMachine {
 		objects[b] = make(map[string]modelObject)
 	}
 
-	largeA := bytes.Repeat([]byte("L"), storage.MinMultipartPartSize)
-	largeB := bytes.Repeat([]byte("M"), storage.MinMultipartPartSize+17)
-
 	m := &casMachine{
 		ctx:     ctx,
 		dirs:    dirs,
@@ -167,7 +212,7 @@ func newCasMachine(t *rapid.T) *casMachine {
 			[]byte("shared-small"),
 			bytes.Repeat([]byte("xet-xorb-"), 32),
 		},
-		largePool: [][]byte{largeA, largeB},
+		largePool: largePool,
 	}
 	t.Cleanup(m.cleanup)
 	return m
@@ -841,8 +886,13 @@ func modelPtr(obj modelObject, ok bool) *storage.Object {
 
 func TestCasBackendStateMachine(t *testing.T) {
 	t.Parallel()
+	templateDB := createMigratedTemplateDB(t)
+	largePool := [][]byte{
+		bytes.Repeat([]byte("L"), storage.MinMultipartPartSize),
+		bytes.Repeat([]byte("M"), storage.MinMultipartPartSize+17),
+	}
 	rapid.Check(t, func(t *rapid.T) {
-		m := newCasMachine(t)
+		m := newCasMachine(t, templateDB, largePool)
 		t.Repeat(rapid.StateMachineActions(m))
 	})
 }

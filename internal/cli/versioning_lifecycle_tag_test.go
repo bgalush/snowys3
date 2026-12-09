@@ -37,6 +37,8 @@ func (e *s3TestEnv) createBucketWithType(name, storageType string) {
 }
 
 func TestResolveProfileForS3AccessAndSecretKeyFlags(t *testing.T) {
+	t.Parallel()
+
 	home := t.TempDir()
 	xdg := filepath.Join(home, ".config")
 	lookup := func(k string) (string, bool) {
@@ -92,6 +94,8 @@ func TestResolveProfileForS3AccessAndSecretKeyFlags(t *testing.T) {
 }
 
 func TestParseTagPairsValidation(t *testing.T) {
+	t.Parallel()
+
 	tags, err := parseTagPairs([]string{"z=last", "a=first", "eq=x=y"})
 	if err != nil {
 		t.Fatalf("parseTagPairs valid: %v", err)
@@ -643,6 +647,8 @@ func TestS3VersioningTaggingAndMvFallback(t *testing.T) {
 }
 
 func TestRunS3RmAllVersionsRelistsFromStartAcrossPages(t *testing.T) {
+	t.Parallel()
+
 	type verEntry struct {
 		Key       string
 		VersionID string

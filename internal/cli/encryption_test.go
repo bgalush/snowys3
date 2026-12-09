@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"go.laravel.com/hash"
 	"gopkg.in/yaml.v3"
 
 	"github.com/bgalush/snowys3/internal/server"
@@ -74,6 +75,7 @@ func startManagedServer(t *testing.T, dataDir string, dev bool, secretKey string
 		Dev:                dev,
 		BootstrapStderr:    &bootBuf,
 		WorkerConcurrency:  2,
+		HashingRounds:      hash.MinRounds,
 		DefaultBucketType:  storage.StorageCAS,
 		ShutdownTimeout:    5 * time.Second,
 		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -107,7 +109,7 @@ func startManagedServer(t *testing.T, dataDir string, dev bool, secretKey string
 		ms.stop()
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		resp, err := ms.httpCli.Get(ms.baseURL + "/snowy/readyz")
 		if err == nil {

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"go.laravel.com/crypt"
+	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/bootstrap"
 	"github.com/bgalush/snowys3/services"
@@ -227,6 +228,67 @@ func TestAllowedHostsAndPublicURLS3DomainOverlap(t *testing.T) {
 		}
 		if info.Mode().Perm() != 0o600 {
 			t.Fatalf("snowy.sqlite perm = %o, want 0600", info.Mode().Perm())
+		}
+	}
+}
+
+func TestDefaultHashingRoundsPreservesProductionCost(t *testing.T) {
+	t.Parallel()
+
+	prodApp, err := bootstrap.New(bootstrap.Config{
+		DataDir: t.TempDir(),
+		Dev:     false,
+	})
+	if err != nil {
+		t.Fatalf("bootstrap.New(default rounds): %v", err)
+	}
+	t.Cleanup(func() { _ = prodApp.Close() })
+
+	if got := prodApp.Config().Hashing.Rounds; got != 12 {
+		t.Fatalf("default Hashing.Rounds = %d, want 12", got)
+	}
+	hashed, err := hash.Make(prodApp.Context(context.Background()), "production-secret-pass")
+	if err != nil {
+		t.Fatalf("hash.Make(default rounds): %v", err)
+	}
+	if !strings.HasPrefix(hashed, "$2y$12$") {
+		t.Fatalf("default hash prefix = %q, want $2y$12$...", hashed)
+	}
+	if !hash.Check("production-secret-pass", hashed) {
+		t.Fatal("hash.Check failed for default-cost hash")
+	}
+
+	fastApp, err := bootstrap.New(bootstrap.Config{
+		DataDir:       t.TempDir(),
+		Dev:           false,
+		HashingRounds: hash.MinRounds,
+	})
+	if err != nil {
+		t.Fatalf("bootstrap.New(MinRounds): %v", err)
+	}
+	t.Cleanup(func() { _ = fastApp.Close() })
+
+	if got := fastApp.Config().Hashing.Rounds; got != hash.MinRounds {
+		t.Fatalf("override Hashing.Rounds = %d, want %d", got, hash.MinRounds)
+	}
+	fastHashed, err := hash.Make(fastApp.Context(context.Background()), "test-secret-pass")
+	if err != nil {
+		t.Fatalf("hash.Make(MinRounds): %v", err)
+	}
+	if !strings.HasPrefix(fastHashed, "$2y$04$") {
+		t.Fatalf("MinRounds hash prefix = %q, want $2y$04$...", fastHashed)
+	}
+	if !hash.Check("test-secret-pass", fastHashed) {
+		t.Fatal("hash.Check failed for MinRounds hash")
+	}
+
+	for _, badRounds := range []int{-1, hash.MinRounds - 1, hash.MaxRounds + 1} {
+		if _, err := bootstrap.New(bootstrap.Config{
+			DataDir:       t.TempDir(),
+			Dev:           false,
+			HashingRounds: badRounds,
+		}); err == nil {
+			t.Fatalf("bootstrap.New(HashingRounds=%d) succeeded, want error", badRounds)
 		}
 	}
 }

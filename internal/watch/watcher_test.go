@@ -447,7 +447,7 @@ func TestWatcherInitialCatchUpAndCRUD(t *testing.T) {
 	if err := os.WriteFile(rootFile, []byte("v1"), 0o600); err != nil {
 		t.Fatalf("WriteFile root: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "photos", "vacation.jpg") >= 1
 	}, "sync of vacation.jpg")
 
@@ -456,7 +456,7 @@ func TestWatcherInitialCatchUpAndCRUD(t *testing.T) {
 	if err := os.WriteFile(rootFile, []byte("v2-modified"), 0o600); err != nil {
 		t.Fatalf("WriteFile modify: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "photos", "vacation.jpg") > beforeMod
 	}, "resync of modified vacation.jpg")
 
@@ -465,7 +465,7 @@ func TestWatcherInitialCatchUpAndCRUD(t *testing.T) {
 	if err := os.Rename(rootFile, renamedFile); err != nil {
 		t.Fatalf("Rename: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("prune", "photos", "vacation.jpg") >= 1 &&
 			rec.count("sync", "photos", "trip.jpg") >= 1
 	}, "rename prune+sync")
@@ -474,7 +474,7 @@ func TestWatcherInitialCatchUpAndCRUD(t *testing.T) {
 	if err := os.Remove(renamedFile); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("prune", "photos", "trip.jpg") >= 1
 	}, "prune of deleted trip.jpg")
 
@@ -483,14 +483,14 @@ func TestWatcherInitialCatchUpAndCRUD(t *testing.T) {
 	if err := os.WriteFile(nestedFile, []byte("png-data"), 0o600); err != nil {
 		t.Fatalf("WriteFile nested: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "photos", "albums/2026/beach.png") >= 1
 	}, "sync of nested albums/2026/beach.png")
 
 	if err := os.Remove(nestedFile); err != nil {
 		t.Fatalf("Remove nested: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("prune", "photos", "albums/2026/beach.png") >= 1
 	}, "prune of nested albums/2026/beach.png")
 
@@ -542,7 +542,7 @@ func TestWatcherBurstWritesCoalesce(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "photos", "burst.bin") >= 1
 	}, "coalesced sync of burst.bin")
 
@@ -584,7 +584,7 @@ func TestWatcherNewlyCreatedNestedSubdirRaceFree(t *testing.T) {
 		t.Fatalf("WriteFile a/b/file.txt: %v", err)
 	}
 
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "photos", "a/b/file.txt") >= 1
 	}, "sync of a/b/file.txt")
 
@@ -592,7 +592,7 @@ func TestWatcherNewlyCreatedNestedSubdirRaceFree(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(deepDir, "later.txt"), []byte("later"), 0o600); err != nil {
 		t.Fatalf("WriteFile a/b/later.txt: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "photos", "a/b/later.txt") >= 1
 	}, "sync of a/b/later.txt")
 
@@ -607,7 +607,7 @@ func TestWatcherNewlyCreatedNestedSubdirRaceFree(t *testing.T) {
 	if err := os.Rename(srcTree, filepath.Join(env.bucketDir("photos"), "imported")); err != nil {
 		t.Fatalf("Rename dir into bucket: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "photos", "imported/sub/moved.txt") >= 1
 	}, "sync of imported/sub/moved.txt")
 }
@@ -680,7 +680,7 @@ func TestWatcherIgnoresStagingAndSymlinks(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(env.bucketDir("photos"), "sentinel.txt"), []byte("ok"), 0o600); err != nil {
 		t.Fatalf("WriteFile sentinel: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "photos", "sentinel.txt") >= 1
 	}, "sync of sentinel.txt")
 
@@ -747,7 +747,7 @@ func TestWatcherPrunesIndexedPathsReplacedBySymlinks(t *testing.T) {
 	if err := os.Rename(tmpLink, indexedFile); err != nil {
 		t.Fatalf("Rename tmpLink -> pic.txt: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("prune", "photos", "pic.txt") >= 1
 	}, "prune of pic.txt replaced by symlink")
 	if got := rec.count("sync", "photos", "pic.txt"); got != 0 {
@@ -761,7 +761,7 @@ func TestWatcherPrunesIndexedPathsReplacedBySymlinks(t *testing.T) {
 	if err := os.Symlink(outsideDir, subDir); err != nil {
 		t.Fatalf("Symlink album: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("prune", "photos", "album") >= 1
 	}, "prune of album replaced by symlink")
 
@@ -811,7 +811,7 @@ func TestWatcherRecoversBucketRootRemovalAndRecreation(t *testing.T) {
 	if err := os.RemoveAll(bucketRoot); err != nil {
 		t.Fatalf("RemoveAll bucketRoot: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("overflow", "photos", "") >= 1
 	}, "bucket recovery after bucket root removal")
 
@@ -820,7 +820,7 @@ func TestWatcherRecoversBucketRootRemovalAndRecreation(t *testing.T) {
 	if err := os.MkdirAll(bucketRoot, 0o700); err != nil {
 		t.Fatalf("MkdirAll recreated bucketRoot: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("overflow", "photos", "") > beforeRecreate
 	}, "bucket recovery after bucket root recreation")
 
@@ -828,7 +828,7 @@ func TestWatcherRecoversBucketRootRemovalAndRecreation(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bucketRoot, "reborn.txt"), []byte("live-again"), 0o600); err != nil {
 		t.Fatalf("WriteFile reborn.txt: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "photos", "reborn.txt") >= 1
 	}, "live sync of reborn.txt inside recreated bucket root")
 
@@ -888,7 +888,7 @@ func TestWatcherDynamicBucketLifecycle(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(env.bucketDir("dynamic"), "hello.txt"), []byte("hi"), 0o600); err != nil {
 		t.Fatalf("WriteFile dynamic/hello.txt: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "dynamic", "hello.txt") >= 1
 	}, "sync of dynamic/hello.txt")
 
@@ -971,7 +971,7 @@ func TestWatcherOverflowRecovery(t *testing.T) {
 	// Inject fsnotify.ErrEventOverflow into the live watcher error channel.
 	w.fsw.Errors <- fsnotify.ErrEventOverflow
 
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("overflow", "photos", "") >= 1 &&
 			rec.count("overflow", "media", "") >= 1
 	}, "overflow recovery for photos and media")
@@ -980,7 +980,7 @@ func TestWatcherOverflowRecovery(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(env.bucketDir("photos"), "post-overflow.txt"), []byte("ok"), 0o600); err != nil {
 		t.Fatalf("WriteFile post-overflow: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "photos", "post-overflow.txt") >= 1
 	}, "sync after overflow recovery")
 
@@ -992,7 +992,7 @@ func TestWatcherOverflowRecovery(t *testing.T) {
 		t.Fatalf("MkdirAll replaced-sub: %v", err)
 	}
 	// Wait until watcher has registered subDir in watchedDirs.
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for !w.isDirWatched("photos", subDir) && time.Now().Before(deadline) {
 		time.Sleep(15 * time.Millisecond)
 	}
@@ -1018,14 +1018,14 @@ func TestWatcherOverflowRecovery(t *testing.T) {
 
 	beforeOverflow := rec.count("overflow", "photos", "")
 	w.fsw.Errors <- fsnotify.ErrEventOverflow
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("overflow", "photos", "") > beforeOverflow
 	}, "second overflow recovery rebuilding replaced-sub watch")
 
 	if err := os.WriteFile(filepath.Join(subDir, "fresh.txt"), []byte("fresh"), 0o600); err != nil {
 		t.Fatalf("WriteFile replaced-sub/fresh.txt: %v", err)
 	}
-	rec.waitFor(t, 3*time.Second, func(_ []recordedEvent) bool {
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "photos", "replaced-sub/fresh.txt") >= 1
 	}, "sync of replaced-sub/fresh.txt after overflow watch rebuild")
 }

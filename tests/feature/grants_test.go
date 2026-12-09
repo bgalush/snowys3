@@ -19,6 +19,8 @@ import (
 )
 
 func TestBucketGrantsCRUDAndDelegationBoundary(t *testing.T) {
+	t.Parallel()
+
 	client := newBucketsTestClient(t)
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "ops-admin" })
@@ -156,6 +158,8 @@ func TestBucketGrantsCRUDAndDelegationBoundary(t *testing.T) {
 }
 
 func TestBucketGrantsValidationNotFoundAndMemoryBuckets(t *testing.T) {
+	t.Parallel()
+
 	client := newBucketsTestClient(t)
 
 	alice := client.Create(factories.User, func(u *models.User) { u.Username = "alice" })
@@ -200,6 +204,8 @@ func TestBucketGrantsValidationNotFoundAndMemoryBuckets(t *testing.T) {
 }
 
 func TestBucketGrantsConcurrentUpsertRace(t *testing.T) {
+	t.Parallel()
+
 	app, err := bootstrap.New(bootstrap.Config{
 		DataDir:                 t.TempDir(),
 		Dev:                     true,

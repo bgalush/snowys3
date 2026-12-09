@@ -82,6 +82,8 @@ func newBackupsTestClient(t testing.TB, customizeCfg func(*backups.Config)) (*la
 }
 
 func TestBackupsAPIAdminOnlyRBACAndCRUDLifecycle(t *testing.T) {
+	t.Parallel()
+
 	client, _, _ := newBackupsTestClient(t, nil)
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "backup-admin" })
@@ -194,6 +196,8 @@ func TestBackupsAPIAdminOnlyRBACAndCRUDLifecycle(t *testing.T) {
 }
 
 func TestBackupsAPIInsufficientStorageReturns507(t *testing.T) {
+	t.Parallel()
+
 	client, _, _ := newBackupsTestClient(t, func(cfg *backups.Config) {
 		cfg.DiskMinFreeBytes = 1 << 30 // 1 GiB
 		cfg.FreeSpaceFunc = func(string) (int64, error) {
@@ -210,6 +214,8 @@ func TestBackupsAPIInsufficientStorageReturns507(t *testing.T) {
 }
 
 func TestCreateSQLiteBackupJobAndRetentionWithTravel(t *testing.T) {
+	t.Parallel()
+
 	client, mgr, _ := newBackupsTestClient(t, func(cfg *backups.Config) {
 		cfg.Retention = 2
 	})

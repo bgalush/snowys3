@@ -19,6 +19,8 @@ import (
 )
 
 func TestS3ObjectVersioningCASAndMemory(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
@@ -465,6 +467,8 @@ func TestS3ObjectVersioningCASAndMemory(t *testing.T) {
 }
 
 func TestS3VersioningFiletreeRejectedAndPostAndRBAC(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withAllowMemberBucketCreate(true))
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
@@ -752,6 +756,8 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestS3BucketVersioningMfaDeleteHandling(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)

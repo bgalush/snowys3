@@ -89,6 +89,8 @@ func writeScanDiskFile(t testing.TB, dirs layout.Dirs, bucket, relKey string, da
 }
 
 func TestBucketScanDryRunRealScanPruneAndSafety(t *testing.T) {
+	t.Parallel()
+
 	client, dirs := newScanFeatureClient(t, "memory", "sync")
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "scan-admin" })
@@ -259,6 +261,8 @@ func TestBucketScanDryRunRealScanPruneAndSafety(t *testing.T) {
 }
 
 func TestBucketScanConcurrent409AndDatabaseWorkflowStoreDurability(t *testing.T) {
+	t.Parallel()
+
 	t.Run("memory store with queued advance returns 409 carrying active run_id", func(t *testing.T) {
 		client, dirs := newScanFeatureClient(t, "memory", "sync")
 		queuetest.New(client) // Hold advanceJob in fake queue so scan run remains active (pending).
@@ -360,6 +364,8 @@ func TestBucketScanConcurrent409AndDatabaseWorkflowStoreDurability(t *testing.T)
 }
 
 func TestBucketScanChunkedBatchesAndFailureVisibility(t *testing.T) {
+	t.Parallel()
+
 	client, dirs := newScanFeatureClient(t, "memory", "sync")
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "chunk-admin" })
@@ -422,6 +428,8 @@ func TestBucketScanChunkedBatchesAndFailureVisibility(t *testing.T) {
 }
 
 func TestBucketScanRunIsolatedAcrossBucketDeleteAndRecreate(t *testing.T) {
+	t.Parallel()
+
 	client, dirs := newScanFeatureClient(t, "memory", "sync")
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "recreate-admin" })
@@ -463,6 +471,8 @@ func TestBucketScanRunIsolatedAcrossBucketDeleteAndRecreate(t *testing.T) {
 }
 
 func TestBucketScanStartOnceNotBlockedAfterDeleteAndRecreateWhilePending(t *testing.T) {
+	t.Parallel()
+
 	client, _ := newScanFeatureClient(t, "memory", "sync")
 	queuetest.New(client) // Keep scan workflow runs pending.
 
@@ -499,6 +509,8 @@ func TestBucketScanStartOnceNotBlockedAfterDeleteAndRecreateWhilePending(t *test
 }
 
 func TestBucketScanOverQuotaOutOfBandIndexedReadableAndDeletable(t *testing.T) {
+	t.Parallel()
+
 	client, dirs := newScanFeatureClient(t, "memory", "sync")
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "quota-admin" })
@@ -569,6 +581,8 @@ func TestBucketScanOverQuotaOutOfBandIndexedReadableAndDeletable(t *testing.T) {
 }
 
 func TestBucketScanRBACStorageTypesAndCrossBucketRunIsolation(t *testing.T) {
+	t.Parallel()
+
 	client, _ := newScanFeatureClient(t, "memory", "sync")
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "rbac-admin" })

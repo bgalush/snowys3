@@ -14,6 +14,8 @@ import (
 )
 
 func TestResolveServeConfigWebsiteFlags(t *testing.T) {
+	t.Parallel()
+
 	t.Run("defaults empty", func(t *testing.T) {
 		fs := pflag.NewFlagSet("serve", pflag.ContinueOnError)
 		var f serveFlagValues

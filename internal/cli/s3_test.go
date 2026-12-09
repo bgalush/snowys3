@@ -24,6 +24,7 @@ import (
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/spf13/cobra"
+	"go.laravel.com/hash"
 	"gopkg.in/yaml.v3"
 
 	"github.com/bgalush/snowys3/internal/server"
@@ -56,6 +57,7 @@ func startS3TestServer(t *testing.T) *s3TestEnv {
 		ListenAddr:        addr,
 		BootstrapStderr:   &bootBuf,
 		WorkerConcurrency: 2,
+		HashingRounds:     hash.MinRounds,
 		DefaultBucketType: storage.StorageCAS,
 		ShutdownTimeout:   5 * time.Second,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -116,7 +118,7 @@ func startS3TestServer(t *testing.T) *s3TestEnv {
 
 func (e *s3TestEnv) waitReady() {
 	e.t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, e.baseURL+"/snowy/readyz", nil)
 		resp, err := e.httpCli.Do(req)
@@ -222,6 +224,8 @@ func execS3Cmd(in io.Reader, args ...string) (stdout, stderr string, err error) 
 }
 
 func TestParseS3URI(t *testing.T) {
+	t.Parallel()
+
 	validCases := []struct {
 		raw        string
 		wantBucket string
@@ -269,6 +273,8 @@ func TestParseS3URI(t *testing.T) {
 }
 
 func TestFormatS3ErrorSingleSentence(t *testing.T) {
+	t.Parallel()
+
 	cases := []struct {
 		name string
 		err  error
@@ -798,6 +804,8 @@ func TestS3CLIDynamicCompletionAndTimeout(t *testing.T) {
 }
 
 func TestS3FlagsNotOnServeOrRestore(t *testing.T) {
+	t.Parallel()
+
 	root := NewRootCmd(strings.NewReader(""), io.Discard, io.Discard)
 
 	for _, hostCmdName := range []string{"serve", "restore"} {

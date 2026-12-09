@@ -110,6 +110,8 @@ func (rt *headerInjectRoundTripper) RoundTrip(req *http.Request) (*http.Response
 }
 
 func TestS3AuditLevelsAndFieldsAndZeroSecretLeakage(t *testing.T) {
+	t.Parallel()
+
 	t.Run("off emits zero events", func(t *testing.T) {
 		var buf integrationSyncBuf
 		env := startTestServer(t, withAuditLevel("off"), withAuditStdoutWriter(&buf))
@@ -388,6 +390,8 @@ func TestS3AuditLevelsAndFieldsAndZeroSecretLeakage(t *testing.T) {
 }
 
 func TestS3StrictModePreMutation503AndMultiSinkQuorum(t *testing.T) {
+	t.Parallel()
+
 	sinkA := &integrationToggleSink{name: "file"}
 	sinkB := &integrationToggleSink{name: "stdout"}
 
@@ -464,6 +468,8 @@ func TestS3StrictModePreMutation503AndMultiSinkQuorum(t *testing.T) {
 }
 
 func TestS3AuditPIIRedactionHMACAndOmit(t *testing.T) {
+	t.Parallel()
+
 	rawMaster := make([]byte, 32)
 	if _, err := rand.Read(rawMaster); err != nil {
 		t.Fatalf("rand.Read: %v", err)

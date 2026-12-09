@@ -18,6 +18,8 @@ import (
 )
 
 func TestStatusEndpoint(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 
 	client.GetJSON("/snowy/api/v1/status").
@@ -30,6 +32,8 @@ func TestStatusEndpoint(t *testing.T) {
 }
 
 func TestLandingPage(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 
 	client.Get("/snowy").
@@ -38,6 +42,8 @@ func TestLandingPage(t *testing.T) {
 }
 
 func TestStatusHealthSummaryAndDegradedIntegrity(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	ctx := client.Context()
 	svc := services.From(ctx)

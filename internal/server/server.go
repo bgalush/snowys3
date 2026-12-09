@@ -40,28 +40,30 @@ const (
 )
 
 type Config struct {
-	DataDir                   string
-	DBDir                     string
-	CASDir                    string
-	BucketsDir                string
-	BackupDir                 string
-	ListenAddr                string
-	PublicURL                 string
-	S3Domain                  string
-	WebsiteDomain             string
-	WebsiteCustomDomains      []string
-	SecretKey                 string
-	PreviousSecretKeys        []string
-	BootstrapAdminUsername    string
-	BootstrapAdminPassword    string
-	BootstrapStderr           io.Writer
-	AllowedHosts              []string
-	TrustedProxies            []string
-	TLSCert                   string
-	TLSKey                    string
-	MetricsPublic             bool
-	Dev                       bool
-	WorkerConcurrency         int
+	DataDir                string
+	DBDir                  string
+	CASDir                 string
+	BucketsDir             string
+	BackupDir              string
+	ListenAddr             string
+	PublicURL              string
+	S3Domain               string
+	WebsiteDomain          string
+	WebsiteCustomDomains   []string
+	SecretKey              string
+	PreviousSecretKeys     []string
+	BootstrapAdminUsername string
+	BootstrapAdminPassword string
+	BootstrapStderr        io.Writer
+	AllowedHosts           []string
+	TrustedProxies         []string
+	TLSCert                string
+	TLSKey                 string
+	MetricsPublic          bool
+	Dev                    bool
+	WorkerConcurrency      int
+	// HashingRounds overrides the bcrypt cost factor when > 0 (test-only; never expose via CLI flags or env vars).
+	HashingRounds             int
 	DisableBackgroundWorkers  bool
 	DefaultBucketType         storage.StorageType
 	AllowMemberBucketCreate   bool
@@ -208,6 +210,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		TrustedProxies:            trustedProxies,
 		Dev:                       cfg.Dev,
 		WorkerConcurrency:         cfg.WorkerConcurrency,
+		HashingRounds:             cfg.HashingRounds,
 		DefaultBucketType:         cfg.DefaultBucketType,
 		AllowMemberBucketCreate:   cfg.AllowMemberBucketCreate,
 		DefaultBlockPublicAccess:  cfg.DefaultBlockPublicAccess,

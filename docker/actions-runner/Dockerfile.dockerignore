@@ -1,0 +1,5 @@
+*
+!mise.toml
+!site
+site/*
+!site/mise.toml

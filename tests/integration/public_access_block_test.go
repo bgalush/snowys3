@@ -59,6 +59,8 @@ func buildDownloadOnlyPolicyJSON(bucket string) string {
 }
 
 func TestS3PublicAccessBlockPolicyStatusAndEnforcementAcrossBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withDevMode(), withAllowMemberBucketCreate(true))
 	ctx := context.Background()
 
@@ -339,6 +341,8 @@ func TestS3PublicAccessBlockPolicyStatusAndEnforcementAcrossBackends(t *testing.
 }
 
 func TestDefaultBlockPublicAccessServerFlagIntegration(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withDevMode(), withDefaultBlockPublicAccess(true))
 	ctx := context.Background()
 	adminS3 := env.s3Client(env.adminKey)
@@ -426,6 +430,8 @@ func (s *pabRecordingAuditSink) hasAction(action string, category audit.Category
 }
 
 func TestS3PublicAccessBlockStrictAuditClassification(t *testing.T) {
+	t.Parallel()
+
 	sink := &pabRecordingAuditSink{}
 	env := startTestServer(t,
 		withDevMode(),

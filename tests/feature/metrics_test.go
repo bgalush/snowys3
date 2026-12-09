@@ -23,6 +23,8 @@ import (
 )
 
 func TestMetricsEndpointRBACAndMetricsPublic(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	client.FreezeSecond()
 
@@ -171,6 +173,8 @@ func TestMetricsEndpointRBACAndMetricsPublic(t *testing.T) {
 }
 
 func TestMetricsBucketGaugesDeletedPruningAndIntegrity(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	ctx := client.Context()
 	svc := services.From(ctx)

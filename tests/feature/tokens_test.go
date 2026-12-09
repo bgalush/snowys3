@@ -15,6 +15,8 @@ import (
 )
 
 func TestBearerTokenAuthExpiryAndDisabledUser(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	client.FreezeSecond()
 
@@ -64,6 +66,8 @@ func TestBearerTokenAuthExpiryAndDisabledUser(t *testing.T) {
 }
 
 func TestBearerTokenDebouncedLastUsedAt(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	client.FreezeSecond()
 
@@ -119,6 +123,8 @@ func TestBearerTokenDebouncedLastUsedAt(t *testing.T) {
 }
 
 func TestTokensCRUDSelfAdminAndMemberRBAC(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	client.FreezeSecond()
 
@@ -245,6 +251,8 @@ func TestTokensCRUDSelfAdminAndMemberRBAC(t *testing.T) {
 }
 
 func TestAuditorTokensReadOnlyAndLogout(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	client.FreezeSecond()
 

@@ -33,6 +33,8 @@ func isolateCLIHome(t *testing.T) {
 }
 
 func TestServeLoggingAndAuditConfigDefaultsAndPrecedence(t *testing.T) {
+	t.Parallel()
+
 	const testKey = "hex:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
 	keyFile := filepath.Join(t.TempDir(), "master.key")
 	if err := os.WriteFile(keyFile, []byte(testKey+"\n"), 0o600); err != nil {
@@ -502,6 +504,8 @@ func createMinimalRestoreSnapshot(t *testing.T, path string) {
 }
 
 func TestServeWebhookAndAuditWebhookConfigParsingAndValidation(t *testing.T) {
+	t.Parallel()
+
 	tmp := t.TempDir()
 	secretVal := "whsec_" + base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
 	tokenVal := "cli-bearer-token-123"

@@ -33,6 +33,8 @@ func isolatedEnv(t *testing.T) (string, envLookup) {
 }
 
 func TestProfilesPathSaveLoadAndPermissions(t *testing.T) {
+	t.Parallel()
+
 	xdg, lookup := isolatedEnv(t)
 
 	path, err := ProfilesPath(lookup)
@@ -122,6 +124,8 @@ func TestProfilesPathSaveLoadAndPermissions(t *testing.T) {
 }
 
 func TestClientConfigAndS3ProfilePrecedence(t *testing.T) {
+	t.Parallel()
+
 	xdg := filepath.Join(t.TempDir(), "xdg")
 	baseEnv := map[string]string{"XDG_CONFIG_HOME": xdg}
 	lookupBase := func(k string) (string, bool) { v, ok := baseEnv[k]; return v, ok }
@@ -224,6 +228,8 @@ func TestClientConfigAndS3ProfilePrecedence(t *testing.T) {
 }
 
 func TestOutputFormattersEmptyListAndConfirmGuard(t *testing.T) {
+	t.Parallel()
+
 	// IEC bytes.
 	for _, tc := range []struct {
 		in   int64

@@ -11,6 +11,8 @@ import (
 )
 
 func TestResolveServeConfigDefaultBlockPublicAccess(t *testing.T) {
+	t.Parallel()
+
 	t.Run("default false", func(t *testing.T) {
 		fs := pflag.NewFlagSet("serve", pflag.ContinueOnError)
 		var f serveFlagValues

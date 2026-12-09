@@ -17,6 +17,8 @@ import (
 )
 
 func TestS3ObjectHTTPHeadersPersistenceAllBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
@@ -275,6 +277,8 @@ func TestS3ObjectHTTPHeadersPersistenceAllBackends(t *testing.T) {
 }
 
 func TestS3ObjectAndBucketTaggingAllBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)
@@ -578,6 +582,8 @@ func TestS3ObjectAndBucketTaggingAllBackends(t *testing.T) {
 }
 
 func TestS3TaggingRBAC(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withAllowMemberBucketCreate(true))
 	ctx := context.Background()
 
@@ -784,6 +790,8 @@ func assertTagSetEqual(t *testing.T, got []types.Tag, want map[string]string) {
 }
 
 func TestS3NonStreamingAWSChunkedAndBareTagKeysAllBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 

@@ -29,6 +29,8 @@ import (
 )
 
 func TestScrubberJobCASBitRotDegradesStatusMetricsLandingAndS3Get(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	client.FreezeSecond()
 	ctx := client.Context()
@@ -189,6 +191,8 @@ func TestScrubberJobCASBitRotDegradesStatusMetricsLandingAndS3Get(t *testing.T) 
 }
 
 func TestScrubberJobFiletreeBitRotAndOutOfBandEditSkip(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	client.FreezeSecond()
 	ctx := client.Context()
@@ -308,6 +312,8 @@ func TestScrubberJobFiletreeBitRotAndOutOfBandEditSkip(t *testing.T) {
 }
 
 func TestSweepStorageOrphansJobEndToEnd(t *testing.T) {
+	t.Parallel()
+
 	client := tests.New(t)
 	ctx := client.Context()
 	svc := services.From(ctx)

@@ -307,6 +307,8 @@ func verifyMultipartPartReads(t *testing.T, ctx context.Context, client *s3.Clie
 }
 
 func TestS3CompletedObjectPartNumberAllBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 	client := env.s3Client(env.adminKey, func(o *s3.Options) {
@@ -469,6 +471,8 @@ func TestS3CompletedObjectPartNumberAllBackends(t *testing.T) {
 }
 
 func TestS3GetObjectAttributesAllBackends(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 	client := env.s3Client(env.adminKey, func(o *s3.Options) {
@@ -678,6 +682,8 @@ func TestS3GetObjectAttributesAllBackends(t *testing.T) {
 }
 
 func TestS3ListBucketsPaginationAndPrefix(t *testing.T) {
+	t.Parallel()
+
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
 	ctx := context.Background()
 	adminClient := env.s3Client(env.adminKey)

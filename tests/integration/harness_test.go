@@ -44,6 +44,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 	"go.laravel.com/db"
+	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/server"
@@ -353,6 +354,7 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 		TLSKey:                    keyPath,
 		Dev:                       cfgOpts.devMode,
 		WorkerConcurrency:         2,
+		HashingRounds:             hash.MinRounds,
 		DisableBackgroundWorkers:  cfgOpts.disableBackgroundWorkers,
 		DefaultBucketType:         cfgOpts.defaultBucketType,
 		AllowMemberBucketCreate:   cfgOpts.allowMemberBucketCreate,
@@ -466,7 +468,7 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 func (e *testEnv) waitReady() {
 	e.t.Helper()
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, e.baseURL+"/snowy/readyz", nil)
 		if err != nil {

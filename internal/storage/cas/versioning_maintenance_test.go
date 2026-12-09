@@ -16,6 +16,8 @@ import (
 )
 
 func TestCASVersioningSweeperAndScrubberWithNoncurrentAndDeleteMarkers(t *testing.T) {
+	t.Parallel()
+
 	env := newTestEnv(t, true, nil)
 
 	if _, err := env.backend.CreateBucket(env.ctx, storage.CreateBucketInput{

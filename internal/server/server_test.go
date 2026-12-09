@@ -51,6 +51,7 @@ func TestServerSinglePortRoutingAndEnvIsolation(t *testing.T) {
 	defer cancel()
 
 	srv, err := server.New(ctx, server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		WorkerConcurrency: 2,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -106,7 +107,10 @@ func TestServerSinglePortRoutingAndEnvIsolation(t *testing.T) {
 }
 
 func TestReadyzFailsWhenDatabaseClosed(t *testing.T) {
+	t.Parallel()
+
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		WorkerConcurrency: 1,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -130,6 +134,8 @@ func TestReadyzFailsWhenDatabaseClosed(t *testing.T) {
 }
 
 func TestRawPathPreservationNoServeMuxRedirects(t *testing.T) {
+	t.Parallel()
+
 	var seenPaths []string
 	captureS3 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenPaths = append(seenPaths, r.URL.Path)
@@ -137,6 +143,7 @@ func TestRawPathPreservationNoServeMuxRedirects(t *testing.T) {
 	})
 
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		WorkerConcurrency: 1,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -176,7 +183,10 @@ func TestRawPathPreservationNoServeMuxRedirects(t *testing.T) {
 }
 
 func TestReservedSnowyS3ErrorsAndControlPlanePassThrough(t *testing.T) {
+	t.Parallel()
+
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		WorkerConcurrency: 1,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -234,7 +244,10 @@ func TestReservedSnowyS3ErrorsAndControlPlanePassThrough(t *testing.T) {
 }
 
 func TestRootRedirectOnlyForHTMLBrowsers(t *testing.T) {
+	t.Parallel()
+
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		WorkerConcurrency: 1,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -292,8 +305,11 @@ func TestRootRedirectOnlyForHTMLBrowsers(t *testing.T) {
 }
 
 func TestVirtualHostedRoutingBypassesControlPlane(t *testing.T) {
+	t.Parallel()
+
 	var seen []string
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		S3Domain:          "s3.example.test",
 		WorkerConcurrency: 1,
@@ -339,6 +355,8 @@ func TestVirtualHostedRoutingBypassesControlPlane(t *testing.T) {
 }
 
 func TestProxyResolverPrecedenceAndSpoofingProtection(t *testing.T) {
+	t.Parallel()
+
 	r, err := server.NewProxyResolver([]string{"127.0.0.1/8", "::1/128"}, "")
 	if err != nil {
 		t.Fatalf("NewProxyResolver: %v", err)
@@ -389,7 +407,10 @@ func TestProxyResolverPrecedenceAndSpoofingProtection(t *testing.T) {
 }
 
 func TestAmbiguousForwardedHostSanitizedForControlPlane(t *testing.T) {
+	t.Parallel()
+
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		PublicURL:         "https://storage.example.test",
 		WorkerConcurrency: 1,
@@ -414,16 +435,21 @@ func TestAmbiguousForwardedHostSanitizedForControlPlane(t *testing.T) {
 }
 
 func TestRejectsOverlappingPublicURLSubdomainOfS3Domain(t *testing.T) {
+	t.Parallel()
+
 	if _, err := server.New(context.Background(), server.Config{
-		DataDir:   t.TempDir(),
-		PublicURL: "https://console.s3.example.test",
-		S3Domain:  "s3.example.test",
+		HashingRounds: hash.MinRounds,
+		DataDir:       t.TempDir(),
+		PublicURL:     "https://console.s3.example.test",
+		S3Domain:      "s3.example.test",
 	}); err == nil {
 		t.Fatal("expected error when PublicURL is a subdomain of S3Domain")
 	}
 }
 
 func TestShutdownTimeoutJoinsActiveRequestsBeforeReleasingLock(t *testing.T) {
+	t.Parallel()
+
 	started := make(chan struct{})
 	var lockStillHeldOnExit atomic.Bool
 	var handlerFinished atomic.Bool
@@ -447,6 +473,7 @@ func TestShutdownTimeoutJoinsActiveRequestsBeforeReleasingLock(t *testing.T) {
 	defer cancel()
 
 	srv, err := server.New(ctx, server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           dataDir,
 		WorkerConcurrency: 1,
 		ShutdownTimeout:   40 * time.Millisecond,
@@ -502,7 +529,10 @@ func TestShutdownTimeoutJoinsActiveRequestsBeforeReleasingLock(t *testing.T) {
 }
 
 func TestProductionHostRejectionAndProbeBypass(t *testing.T) {
+	t.Parallel()
+
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		PublicURL:         "https://storage.example.test",
 		WorkerConcurrency: 1,
@@ -533,9 +563,12 @@ func TestProductionHostRejectionAndProbeBypass(t *testing.T) {
 }
 
 func TestAdvisoryLockBlocksConcurrentServerOnSameDBDir(t *testing.T) {
+	t.Parallel()
+
 	dataDir := t.TempDir()
 
 	srv1, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           dataDir,
 		WorkerConcurrency: 1,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -545,6 +578,7 @@ func TestAdvisoryLockBlocksConcurrentServerOnSameDBDir(t *testing.T) {
 	}
 
 	if _, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           dataDir,
 		WorkerConcurrency: 1,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -558,6 +592,7 @@ func TestAdvisoryLockBlocksConcurrentServerOnSameDBDir(t *testing.T) {
 	}
 
 	srv2, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           dataDir,
 		WorkerConcurrency: 1,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -569,16 +604,20 @@ func TestAdvisoryLockBlocksConcurrentServerOnSameDBDir(t *testing.T) {
 }
 
 func TestTLSValidationAndHTTPSServing(t *testing.T) {
+	t.Parallel()
+
 	// Mismatched flags fail startup before binding.
 	if _, err := server.New(context.Background(), server.Config{
-		DataDir: t.TempDir(),
-		TLSCert: "/nonexistent/cert.pem",
+		HashingRounds: hash.MinRounds,
+		DataDir:       t.TempDir(),
+		TLSCert:       "/nonexistent/cert.pem",
 	}); err == nil {
 		t.Fatal("expected error when --tls-cert is set without --tls-key")
 	}
 	if _, err := server.New(context.Background(), server.Config{
-		DataDir: t.TempDir(),
-		TLSKey:  "/nonexistent/key.pem",
+		HashingRounds: hash.MinRounds,
+		DataDir:       t.TempDir(),
+		TLSKey:        "/nonexistent/key.pem",
 	}); err == nil {
 		t.Fatal("expected error when --tls-key is set without --tls-cert")
 	}
@@ -589,6 +628,7 @@ func TestTLSValidationAndHTTPSServing(t *testing.T) {
 	defer cancel()
 
 	srv, err := server.New(ctx, server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		TLSCert:           certPath,
 		TLSKey:            keyPath,
@@ -690,8 +730,11 @@ func generateSelfSignedCert(t *testing.T) (string, string, *x509.CertPool) {
 }
 
 func TestServerS3HandlerReceivesAppContextAndServices(t *testing.T) {
+	t.Parallel()
+
 	var seen []string
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		S3Domain:          "s3.example.test",
 		WorkerConcurrency: 1,
@@ -738,7 +781,10 @@ func TestServerS3HandlerReceivesAppContextAndServices(t *testing.T) {
 }
 
 func TestServerForwardsStorageAndQuotaConfig(t *testing.T) {
+	t.Parallel()
+
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:           hash.MinRounds,
 		DataDir:                 t.TempDir(),
 		WorkerConcurrency:       1,
 		DefaultBucketType:       storage.StorageFiletree,
@@ -788,7 +834,10 @@ func TestServerForwardsStorageAndQuotaConfig(t *testing.T) {
 }
 
 func TestServerS3ErrorXMLAndExpandedSubresources(t *testing.T) {
+	t.Parallel()
+
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		WorkerConcurrency: 1,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -833,10 +882,13 @@ func TestServerS3ErrorXMLAndExpandedSubresources(t *testing.T) {
 }
 
 func TestServerStartupBootstrapDevEphemeralAdmin(t *testing.T) {
+	t.Parallel()
+
 	dataDir := t.TempDir()
 	var stderr bytes.Buffer
 
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           dataDir,
 		Dev:               true,
 		WorkerConcurrency: 1,
@@ -893,6 +945,7 @@ func TestServerStartupBootstrapDevEphemeralAdmin(t *testing.T) {
 	// Restarting against the same DataDir must be a clean no-op without printing or rotating credentials.
 	var stderr2 bytes.Buffer
 	srv2, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           dataDir,
 		Dev:               true,
 		WorkerConcurrency: 1,
@@ -917,10 +970,13 @@ func TestServerStartupBootstrapDevEphemeralAdmin(t *testing.T) {
 }
 
 func TestServerStartupBootstrapDeclarativeAdminAndIdempotentRestart(t *testing.T) {
+	t.Parallel()
+
 	dataDir := t.TempDir()
 	var stderr bytes.Buffer
 
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:          hash.MinRounds,
 		DataDir:                dataDir,
 		SecretKey:              "hex:" + strings.Repeat("ab", 32),
 		BootstrapAdminUsername: "ops-admin",
@@ -965,6 +1021,7 @@ func TestServerStartupBootstrapDeclarativeAdminAndIdempotentRestart(t *testing.T
 
 	// Restarting with different declarative bootstrap credentials must NOT overwrite or add users.
 	srv2, err := server.New(context.Background(), server.Config{
+		HashingRounds:          hash.MinRounds,
 		DataDir:                dataDir,
 		SecretKey:              "hex:" + strings.Repeat("ab", 32),
 		BootstrapAdminUsername: "other-admin",
@@ -996,10 +1053,13 @@ func TestServerStartupBootstrapDeclarativeAdminAndIdempotentRestart(t *testing.T
 }
 
 func TestServerStartupBootstrapProductionSetupToken(t *testing.T) {
+	t.Parallel()
+
 	dataDir := t.TempDir()
 	var stderr bytes.Buffer
 
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           dataDir,
 		Dev:               false,
 		WorkerConcurrency: 1,
@@ -1044,6 +1104,7 @@ func TestServerStartupBootstrapProductionSetupToken(t *testing.T) {
 
 	// Partial declarative config fails startup and releases snowy.lock cleanly.
 	if _, err := server.New(context.Background(), server.Config{
+		HashingRounds:          hash.MinRounds,
 		DataDir:                dataDir,
 		BootstrapAdminUsername: "ops-admin",
 		WorkerConcurrency:      1,
@@ -1060,7 +1121,10 @@ func TestServerStartupBootstrapProductionSetupToken(t *testing.T) {
 }
 
 func TestServerMetricsEndpointRBACTrustHostsBypassAndBucketPruning(t *testing.T) {
+	t.Parallel()
+
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:          hash.MinRounds,
 		DataDir:                t.TempDir(),
 		PublicURL:              "https://storage.example.test",
 		Dev:                    false,
@@ -1151,6 +1215,7 @@ func TestServerMetricsEndpointRBACTrustHostsBypassAndBucketPruning(t *testing.T)
 
 	// Verify MetricsPublic: true serves unauthenticated pod-IP scrapes with 200 OK.
 	pubSrv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		PublicURL:         "https://storage.example.test",
 		Dev:               false,
@@ -1170,7 +1235,10 @@ func TestServerMetricsEndpointRBACTrustHostsBypassAndBucketPruning(t *testing.T)
 }
 
 func TestServerForwardsMaintenanceAndBackupConfig(t *testing.T) {
+	t.Parallel()
+
 	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:             hash.MinRounds,
 		DataDir:                   t.TempDir(),
 		WorkerConcurrency:         1,
 		ScrubberInterval:          12 * time.Hour,
@@ -1199,10 +1267,13 @@ func TestServerForwardsMaintenanceAndBackupConfig(t *testing.T) {
 }
 
 func TestServerStartupSweepsPreBootOrphans(t *testing.T) {
+	t.Parallel()
+
 	dataDir := t.TempDir()
 
 	// Seed an initial server with a persisted filetree bucket, then close it to simulate a prior run.
 	srv1, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           dataDir,
 		WorkerConcurrency: 1,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -1253,6 +1324,7 @@ func TestServerStartupSweepsPreBootOrphans(t *testing.T) {
 	}
 
 	srv2, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           dataDir,
 		WorkerConcurrency: 1,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -1270,12 +1342,15 @@ func TestServerStartupSweepsPreBootOrphans(t *testing.T) {
 }
 
 func TestServerGracefulShutdownBackupProductionVsDev(t *testing.T) {
+	t.Parallel()
+
 	t.Run("production shutdown creates verified sqlite snapshot", func(t *testing.T) {
 		dataDir := t.TempDir()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		srv, err := server.New(ctx, server.Config{
+			HashingRounds:         hash.MinRounds,
 			DataDir:               dataDir,
 			Dev:                   false,
 			WorkerConcurrency:     1,
@@ -1359,6 +1434,7 @@ func TestServerGracefulShutdownBackupProductionVsDev(t *testing.T) {
 		defer cancel()
 
 		srv, err := server.New(ctx, server.Config{
+			HashingRounds:     hash.MinRounds,
 			DataDir:           dataDir,
 			Dev:               true,
 			WorkerConcurrency: 1,
@@ -1408,10 +1484,13 @@ func TestServerGracefulShutdownBackupProductionVsDev(t *testing.T) {
 }
 
 func TestServerWatchFailFastValidation(t *testing.T) {
+	t.Parallel()
+
 	dataDir := t.TempDir()
 
 	// Seed a CAS bucket so we can verify explicit --watch rejects non-filetree buckets.
 	seedSrv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           dataDir,
 		WorkerConcurrency: 1,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -1444,6 +1523,7 @@ func TestServerWatchFailFastValidation(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, err := server.New(context.Background(), server.Config{
+				HashingRounds:     hash.MinRounds,
 				DataDir:           dataDir,
 				Watch:             tc.watchSpec,
 				WorkerConcurrency: 1,
@@ -1469,10 +1549,13 @@ func TestServerWatchFailFastValidation(t *testing.T) {
 }
 
 func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
+	t.Parallel()
+
 	dataDir := t.TempDir()
 
 	// Seed an initial server with a persisted filetree bucket and drop an out-of-band file while stopped.
 	seedSrv, err := server.New(context.Background(), server.Config{
+		HashingRounds:          hash.MinRounds,
 		DataDir:                dataDir,
 		Dev:                    true,
 		BootstrapAdminUsername: "watchadmin",
@@ -1504,6 +1587,7 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 	defer cancel()
 
 	srv, err := server.New(ctx, server.Config{
+		HashingRounds:     hash.MinRounds,
 		DataDir:           dataDir,
 		Dev:               true,
 		Watch:             "*",
@@ -1529,7 +1613,7 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 	appCtx := srv.App.Context(ctx)
 	svc := services.From(appCtx)
 
-	waitForCondition(t, 5*time.Second, "initial catch-up scan indexes preboot.txt", func() bool {
+	waitForCondition(t, 10*time.Second, "initial catch-up scan indexes preboot.txt", func() bool {
 		obj, headErr := svc.Store.HeadObject(appCtx, storage.HeadObjectInput{Bucket: "photos", Key: "preboot.txt"})
 		return headErr == nil && obj.Size == int64(len("preboot-payload"))
 	})
@@ -1545,7 +1629,7 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 		t.Fatalf("WriteFile trip.jpg: %v", err)
 	}
 
-	waitForCondition(t, 5*time.Second, "live watch indexes nested 2026/trip.jpg", func() bool {
+	waitForCondition(t, 10*time.Second, "live watch indexes nested 2026/trip.jpg", func() bool {
 		obj, headErr := svc.Store.HeadObject(appCtx, storage.HeadObjectInput{Bucket: "photos", Key: "2026/trip.jpg"})
 		return headErr == nil && obj.Size == int64(len(tripBytes)) && strings.HasPrefix(obj.ContentType, "image/jpeg")
 	})
@@ -1554,7 +1638,7 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 	if err := os.Remove(tripPath); err != nil {
 		t.Fatalf("Remove trip.jpg: %v", err)
 	}
-	waitForCondition(t, 5*time.Second, "live watch prunes deleted 2026/trip.jpg", func() bool {
+	waitForCondition(t, 10*time.Second, "live watch prunes deleted 2026/trip.jpg", func() bool {
 		_, headErr := svc.Store.HeadObject(appCtx, storage.HeadObjectInput{Bucket: "photos", Key: "2026/trip.jpg"})
 		return errors.Is(headErr, storage.ErrNoSuchKey)
 	})
@@ -1573,7 +1657,7 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 	if err := os.WriteFile(clipPath, []byte("dynamic-bucket-clip"), layout.FileMode); err != nil {
 		t.Fatalf("WriteFile clip.txt: %v", err)
 	}
-	waitForCondition(t, 5*time.Second, "dynamic watch attaches and indexes media/clip.txt", func() bool {
+	waitForCondition(t, 10*time.Second, "dynamic watch attaches and indexes media/clip.txt", func() bool {
 		obj, headErr := svc.Store.HeadObject(appCtx, storage.HeadObjectInput{Bucket: "media", Key: "clip.txt"})
 		return headErr == nil && obj.Size == int64(len("dynamic-bucket-clip"))
 	})
@@ -1594,10 +1678,13 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 }
 
 func TestServerServeListenerClosesListenerWhenWatcherStartFailsOrCanceled(t *testing.T) {
+	t.Parallel()
+
 	t.Run("watcher start error closes listener and releases lock", func(t *testing.T) {
 		dataDir := t.TempDir()
 
 		seedSrv, err := server.New(context.Background(), server.Config{
+			HashingRounds:     hash.MinRounds,
 			DataDir:           dataDir,
 			Dev:               true,
 			WorkerConcurrency: 1,
@@ -1628,6 +1715,7 @@ func TestServerServeListenerClosesListenerWhenWatcherStartFailsOrCanceled(t *tes
 		}
 
 		srv, err := server.New(context.Background(), server.Config{
+			HashingRounds:     hash.MinRounds,
 			DataDir:           dataDir,
 			Dev:               true,
 			Watch:             "broken-ft",
@@ -1662,6 +1750,7 @@ func TestServerServeListenerClosesListenerWhenWatcherStartFailsOrCanceled(t *tes
 	t.Run("canceled context aborts watcher start cleanly and closes listener", func(t *testing.T) {
 		dataDir := t.TempDir()
 		srv, err := server.New(context.Background(), server.Config{
+			HashingRounds:     hash.MinRounds,
 			DataDir:           dataDir,
 			Dev:               true,
 			Watch:             "*",
