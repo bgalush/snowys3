@@ -175,7 +175,7 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** the command fails validation in pre-flight without modifying SQLite, whereas with valid distinct persistent keys and an unlocked database it supports `--dry-run` (executing SQLite in `query_only` mode with no row updates or file-mode changes), re-wraps decryptable envelopes onto `--secret-key`, warns rather than failing on post-commit permission/close errors after a committed rotation, and prints a deterministic rotation summary (including partial progress, exact failure totals, and up to 100 failed row IDs per category on stderr if any row cannot be decrypted)
 
 ### Requirement: Server Diagnostic Logging and Audit Configuration Knobs
-`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--log-level` (`info`), `--log-format` (`json`, `text` in `--dev`), `--audit-level` (`mutations`, `off` in `--dev`), `--audit-mode` (`best-effort`), `--audit-log-path`, `--audit-stdout` (`false`), `--audit-log-max-size` (`100MiB`, `0` disables), `--audit-log-max-backups` (`10`), `--audit-log-max-age` (`30d`), `--audit-log-compress` (`true`), and `--audit-redact-pii` (`none`), plus `SIGHUP` reopen.
+`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--log-level`, `--log-format`, `--audit-level`, `--audit-mode`, `--audit-log-path`, `--audit-stdout`, `--audit-log-max-{size,backups,age}`, `--audit-log-compress`, `--audit-redact-pii`, `--audit-webhook-{url,secret,secret-file,token,token-file,batch-size,flush-interval}` (`*_FILE`), and `--webhook-{allowed-cidrs,allow-http,timeout}` (`SIGHUP` reopen; `--dev` auto-allows HTTP and loopback).
 
 #### Scenario: Logging and audit environment variables map 1:1 with CLI flag precedence
 - **WHEN** `SNOWY_SERVER_LOG_LEVEL=debug`, `SNOWY_SERVER_AUDIT_LEVEL=all`, `SNOWY_SERVER_AUDIT_MODE=strict`, and `SNOWY_SERVER_AUDIT_LOG_PATH=/var/log/snowy/audit.jsonl` are set and `--audit-stdout=true` is passed as a CLI flag
@@ -188,6 +188,10 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 #### Scenario: Invalid logging/audit options or unkeyed hmac mode fail startup
 - **WHEN** `snowy serve` receives an invalid enum/size/duration value or `--audit-redact-pii=hmac` without a persistent `--secret-key`
 - **THEN** startup fails fast with a non-zero exit code before binding the listener
+
+#### Scenario: Audit webhook and outbound webhook policy flags resolve secrets from files and fail fast on unsafe URLs
+- **WHEN** `snowy serve` runs with `--audit-webhook-url` plus `--audit-webhook-secret-file` / `--audit-webhook-token-file` (or `SNOWY_SERVER_AUDIT_WEBHOOK_*_FILE`), versus an `http://` URL in production without `--webhook-allow-http`, invalid `--webhook-allowed-cidrs`, or a missing secret/token file
+- **THEN** valid configurations trim and load mounted secrets cleanly (and `--dev` auto-allows `http://` and loopback `127.0.0.0/8,::1/128`), while invalid CIDRs, unsafe URLs, or unreadable secret files fail startup before binding the listener
 
 ### Requirement: Offline Audit PII Hash Helper Command
 `snowy audit hash [value]` SHALL compute deterministic `hmac-sha256:<hex>` digests matching `--audit-redact-pii=hmac` (`HKDF-SHA256`, `info="snowys3-audit-pii-hmac-v1"`), accepting positional input or `--stdin` and resolving keys via `--secret-key`, `--secret-key-file`, `SNOWY_SERVER_SECRET_KEY`, or `SNOWY_SERVER_SECRET_KEY_FILE`. It MUST fail non-zero without printing key material when unkeyed.

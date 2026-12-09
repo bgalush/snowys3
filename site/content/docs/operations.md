@@ -12,8 +12,9 @@ SnowyS3 separates operational diagnostics from the security and data-plane audit
 | Stream | Destination | Format | Purpose |
 | :--- | :--- | :--- | :--- |
 | **Diagnostics (`slog`)** | `stderr` (always) | `json` in prod, `text` in `--dev` (`--log-format`) | Boot/shutdown summaries, 5xx/CAS/SSE/SQLite errors, background worker cycles (`sweeper`, `scrubber`, `lifecycle`, `backups`, `watch`, `restore`), and rate-limited audit sink errors. |
-| **Audit (`stdout`)** | `stdout` (default when `--audit-log-path` is unset, or paired with `--audit-stdout=true`) | Append-only JSONL (`"schema_version": 1`, `"stream": "audit"`) | 12-factor container/journald ingestion of security and data-plane audit events without touching SQLite. |
+| **Audit (`stdout`)** | `stdout` (default when neither `--audit-log-path` nor `--audit-webhook-url` is set, or paired with `--audit-stdout=true`) | Append-only JSONL (`"schema_version": 1`, `"stream": "audit"`) | 12-factor container/journald ingestion of security and data-plane audit events without touching SQLite. |
 | **Audit (`file`)** | `--audit-log-path` (`0750` parent dir, `0600` files) | Append-only JSONL (`"schema_version": 1`, `"stream": "audit"`) | Dedicated local audit log with zero-dependency pure-Go size/backup/age/gzip rotation, per-write `fsync` under `strict`, and `SIGHUP` reopen for external `logrotate`. |
+| **Audit (`webhook`)** | `--audit-webhook-url` (SSRF-hardened outbound POST) | NDJSON (`application/x-ndjson`, `"schema_version": 1`, `"stream": "audit"`) | Live SIEM/collector shipping with async in-memory batching (`best-effort`), synchronous 1-event quorum POST (`strict`), Standard Webhooks HMAC-SHA256 signing, and optional Bearer auth. |
 
 - **Strictly Off-SQLite:** `internal/audit/` never writes to SQLite, preserving lock-free zero-SQLite-write S3 `GET`/`Range` reads and ensuring the audit trail survives SQLite corruption or `--db-dir` exhaustion.
 - **Unified Correlation:** One configured `*slog.Logger` is shared across `laravel.App`, `internal/server/`, `internal/s3/`, Control-Plane `handlers/`, and background workers via `slog.*Context(ctx, ...)`, propagating `request_id` (matching `x-amz-request-id` / `X-Request-Id`), `run_id` (background workers and `snowy restore`), `job_id`, `workflow_run`, and optional W3C `traceparent` / OpenTelemetry `trace_id` and `span_id`.
@@ -59,6 +60,28 @@ printf "hr/alice-passport.pdf\n203.0.113.42\n" | \
 
 # Search rotated audit logs for the resulting token
 zgrep "hmac-sha256:<digest>" /var/log/snowy/audit.jsonl*
+```
+
+### Audit HTTP Webhook Sink & SSRF Hardening
+
+Configure `--audit-webhook-url` (`SNOWY_SERVER_AUDIT_WEBHOOK_URL`) to ship canonical `schema_version: 1` NDJSON audit events (`Content-Type: application/x-ndjson`) directly to a SIEM, log collector, or custom HTTP receiver:
+
+- **Routing & Multi-Sink Quorum:** Setting `--audit-webhook-url` switches off default `stdout` unless `--audit-stdout=true` is also set, and combines cleanly with `--audit-log-path` and/or `--audit-stdout=true` (for example, `file` + `webhook` quorum so local disk survives a collector outage under `--audit-mode=strict`).
+- **Delivery Semantics:**
+  - Under `--audit-mode=best-effort` *(default)*, events enqueue non-blockingly into a bounded in-memory buffer (`4096` events) flushed on `--audit-webhook-batch-size` (default `100`), `--audit-webhook-flush-interval` (default `2s`), or graceful shutdown drain. Overflow or remote HTTP failures increment `snowy_audit_sink_errors_total{sink="webhook"}` and (when all sinks fail) `snowy_audit_dropped_total`, mark `audit.healthy: false`, and log rate-limited `slog.Error` without blocking S3.
+  - Under `--audit-mode=strict`, each audited event executes a synchronous immediate 1-event NDJSON POST and participates directly in multi-sink quorum (`>= 1` sink succeeds; all failing returns `503` pre-mutation).
+- **Signing & Authentication:**
+  - `--audit-webhook-secret` / `--audit-webhook-secret-file` (`SNOWY_SERVER_AUDIT_WEBHOOK_SECRET*`) adds Standard Webhooks HMAC-SHA256 headers: `webhook-id`, `webhook-timestamp` (Unix seconds), and `webhook-signature: v1,<base64(HMAC-SHA256(key, "<id>.<timestamp>.<body>"))>` (accepting both `whsec_<base64>` and raw byte secrets).
+  - `--audit-webhook-token` / `--audit-webhook-token-file` (`SNOWY_SERVER_AUDIT_WEBHOOK_TOKEN*`) sends `Authorization: Bearer <token>`.
+- **Fail-Closed SSRF Protection:** Outbound webhook requests require `https://` in production (unless `--webhook-allow-http` is set), disable HTTP redirects (`3xx` treated as delivery failure), bound response drains to `64 KiB` and per-delivery duration to `--webhook-timeout` (default `10s`), and resolve DNS immediately before dialing to reject loopback, private RFC1918/ULA, link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), CGNAT, multicast, unspecified, broadcast, IPv4-mapped IPv6, and reserved ranges. Use `--webhook-allowed-cidrs` for LAN/Docker-Compose receivers (`--dev` automatically allows `http://` and `127.0.0.0/8,::1/128`).
+- **Zero Secret/URL Leakage:** `GET /snowy/api/v1/status` exposes only the safe sink name `"webhook"`, and `/snowy/metrics` records bounded `sink="webhook"` labels—never the raw webhook URL, query parameters, signing secret, or Bearer token.
+
+```sh
+# Stream NDJSON audit batches to a SIEM with Standard Webhooks HMAC + local file redundancy
+SNOWY_SERVER_AUDIT_WEBHOOK_URL=https://siem.example.com/snowy/audit \
+SNOWY_SERVER_AUDIT_WEBHOOK_SECRET_FILE=/etc/snowy/audit-webhook.secret \
+SNOWY_SERVER_AUDIT_LOG_PATH=/var/log/snowy/audit.jsonl \
+snowy serve --data-dir /var/lib/snowy --audit-level mutations
 ```
 
 ### Built-In Audit Rotation & `SIGHUP` External `logrotate`
@@ -301,7 +324,7 @@ All labels use strictly bounded enums or bucket names—never S3 object keys, en
 | `snowy_lifecycle_aborted_multiparts_total` | Counter | `bucket` | Total incomplete multipart uploads aborted by lifecycle rules per bucket. |
 | `snowy_audit_events_total` | Counter | `category`, `outcome` | Total audit events recorded (`category` ∈ `control\|data_mutation\|data_read\|system_mutation`, `outcome` ∈ `success\|denied\|error`). |
 | `snowy_audit_dropped_total` | Counter | — | Total audit events dropped because all configured audit sinks failed. |
-| `snowy_audit_sink_errors_total` | Counter | `sink` | Total audit sink write or reopen errors by bounded sink name (`stdout` or `file`). |
+| `snowy_audit_sink_errors_total` | Counter | `sink` | Total audit sink write or reopen errors by bounded sink name (`stdout`, `file`, or `webhook`). |
 
 Standard Go runtime metrics (`go_info`, `go_goroutines`, `go_threads`, `go_memstats_*`, `go_gc_duration_seconds`) are also exported.
 
