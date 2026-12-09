@@ -204,6 +204,36 @@ func TestCheckIPBlockedRangesAndAllowlist(t *testing.T) {
 	if err := webhook.CheckIP(netip.MustParseAddr("169.254.169.254"), allowed); !errors.Is(err, webhook.ErrBlockedIP) {
 		t.Fatalf("expected 169.254.169.254 to remain blocked, got %v", err)
 	}
+
+	// Regression: IPv4-mapped IPv6 prefixes with mask < /96 must NOT clamp to 0.0.0.0/0.
+	t.Run("ipv4-mapped prefixes shorter than /96 do not widen to 0.0.0.0/0", func(t *testing.T) {
+		shortMapped, err := webhook.ParseAllowedCIDRsCSV("::ffff:10.0.0.0/8, ::ffff:10.0.0.1/64")
+		if err != nil {
+			t.Fatalf("ParseAllowedCIDRsCSV: %v", err)
+		}
+		for _, ip := range []string{"127.0.0.1", "169.254.169.254", "10.0.0.1", "::ffff:127.0.0.1", "::ffff:169.254.169.254"} {
+			if err := webhook.CheckIP(netip.MustParseAddr(ip), shortMapped); !errors.Is(err, webhook.ErrBlockedIP) {
+				t.Fatalf("CheckIP(%s) with %v = %v, want ErrBlockedIP", ip, shortMapped, err)
+			}
+		}
+
+		// Valid /104 IPv4-mapped prefix unmaps cleanly to 10.0.0.0/8 without allowing metadata/loopback.
+		mapped104, err := webhook.ParseAllowedCIDRsCSV("::ffff:10.0.0.0/104")
+		if err != nil {
+			t.Fatalf("ParseAllowedCIDRsCSV(/104): %v", err)
+		}
+		if err := webhook.CheckIP(netip.MustParseAddr("10.1.2.3"), mapped104); err != nil {
+			t.Fatalf("CheckIP(10.1.2.3) with ::ffff:10.0.0.0/104 unexpected error: %v", err)
+		}
+		if err := webhook.CheckIP(netip.MustParseAddr("::ffff:10.1.2.3"), mapped104); err != nil {
+			t.Fatalf("CheckIP(::ffff:10.1.2.3) with ::ffff:10.0.0.0/104 unexpected error: %v", err)
+		}
+		for _, ip := range []string{"127.0.0.1", "169.254.169.254"} {
+			if err := webhook.CheckIP(netip.MustParseAddr(ip), mapped104); !errors.Is(err, webhook.ErrBlockedIP) {
+				t.Fatalf("CheckIP(%s) with ::ffff:10.0.0.0/104 = %v, want ErrBlockedIP", ip, err)
+			}
+		}
+	})
 }
 
 func TestDialTimeSSRFBlockedCIDRsAndDNSRebinding(t *testing.T) {

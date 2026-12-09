@@ -111,15 +111,11 @@ func parseSingleCIDR(raw string) (netip.Prefix, error) {
 }
 
 func normalizePrefix(p netip.Prefix) netip.Prefix {
-	addr := p.Addr()
-	if addr.Is4In6() {
-		bits := p.Bits() - 96
-		if bits < 0 {
-			bits = 0
-		}
-		return netip.PrefixFrom(addr.Unmap(), bits).Masked()
+	p = p.Masked()
+	if p.Addr().Is4In6() && p.Bits() >= 96 {
+		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked()
 	}
-	return p.Masked()
+	return p
 }
 
 // MergeAllowedCIDRs combines multiple prefix slices into a deduplicated slice.
