@@ -4,6 +4,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/storage"
 )
@@ -167,6 +170,14 @@ func TestBucketNotificationPersistenceAllBackends(t *testing.T) {
 	ctx := h.ctx
 	store := h.store
 
+	now := time.Now().UTC()
+	if _, err := db.Exec(ctx, `
+		INSERT INTO webhooks (name, url, encrypted_secret, encrypted_auth_token, enabled, created_at, updated_at)
+		VALUES (?, ?, '', '', 1, ?, ?), (?, ?, '', '', 0, ?, ?)
+	`, "ops-alerts", "https://example.com/ops-alerts", now, now, "disabled-hook", "https://example.com/disabled", now, now); err != nil {
+		t.Fatalf("seed webhooks: %v", err)
+	}
+
 	for _, st := range []storage.StorageType{storage.StorageCAS, storage.StorageFiletree, storage.StorageMemory} {
 		t.Run(string(st), func(t *testing.T) {
 			bucketName := "notif-bkt-" + string(st)
@@ -192,6 +203,22 @@ func TestBucketNotificationPersistenceAllBackends(t *testing.T) {
 			}
 			if bkt.NotificationConfig != "" {
 				t.Fatalf("initial bucket.NotificationConfig = %q, want ''", bkt.NotificationConfig)
+			}
+
+			// Missing or disabled webhook targets are rejected inside the write transaction.
+			for _, badTarget := range []string{"does-not-exist", "disabled-hook"} {
+				badCfg := storage.NotificationConfig{
+					Rules: []storage.NotificationRule{
+						{
+							ID:         "bad-rule",
+							TargetName: badTarget,
+							Events:     []string{storage.EventObjectCreatedAll},
+						},
+					},
+				}
+				if err := store.PutBucketNotification(ctx, bucketName, badCfg); !errors.Is(err, storage.ErrInvalidArgument) {
+					t.Fatalf("PutBucketNotification(target=%q) err = %v, want storage.ErrInvalidArgument", badTarget, err)
+				}
 			}
 
 			want := storage.NotificationConfig{

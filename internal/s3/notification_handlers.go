@@ -2,12 +2,8 @@ package s3
 
 import (
 	"bytes"
-	"context"
-	"fmt"
 	"net/http"
 	"strconv"
-
-	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/s3auth"
@@ -59,43 +55,10 @@ func (rc *requestContext) handlePutBucketNotification() error {
 	if err != nil {
 		return err
 	}
-	if err := validateWebhookTargetsEnabled(rc.ctx(), cfg); err != nil {
-		return err
-	}
 	if err := rc.svc.Store.PutBucketNotification(rc.ctx(), bkt.Name, cfg); err != nil {
 		return err
 	}
 	rc.w.WriteHeader(http.StatusOK)
-	return nil
-}
-
-// validateWebhookTargetsEnabled verifies every distinct webhook target referenced
-// by cfg exists in the webhooks table and is currently enabled.
-func validateWebhookTargetsEnabled(ctx context.Context, cfg storage.NotificationConfig) error {
-	if len(cfg.Rules) == 0 {
-		return nil
-	}
-	type webhookEnabledRow struct {
-		Name    string `db:"name"`
-		Enabled bool   `db:"enabled"`
-	}
-	checked := make(map[string]struct{}, len(cfg.Rules))
-	for _, rule := range cfg.Rules {
-		if _, ok := checked[rule.TargetName]; ok {
-			continue
-		}
-		checked[rule.TargetName] = struct{}{}
-		row, err := db.SelectOne[webhookEnabledRow](ctx, `SELECT name, enabled FROM webhooks WHERE name = ?`, rule.TargetName)
-		if err != nil {
-			if db.IsNotFound(err) {
-				return invalidArgError(fmt.Sprintf("Webhook target %q does not exist.", rule.TargetName))
-			}
-			return err
-		}
-		if !row.Enabled {
-			return invalidArgError(fmt.Sprintf("Webhook target %q is disabled.", rule.TargetName))
-		}
-	}
 	return nil
 }
 

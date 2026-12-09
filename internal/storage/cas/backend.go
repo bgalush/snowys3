@@ -4074,13 +4074,20 @@ func (b *Backend) GetBucketNotification(ctx context.Context, bucket string) (sto
 
 // PutBucketNotification validates and persists the bucket's event notification configuration.
 func (b *Backend) PutBucketNotification(ctx context.Context, bucket string, cfg storage.NotificationConfig) error {
-	encoded, err := storage.EncodeNotificationConfigJSON(cfg)
+	norm, err := storage.NormalizeAndValidateNotificationConfig(cfg)
+	if err != nil {
+		return err
+	}
+	encoded, err := storage.EncodeNotificationConfigJSON(norm)
 	if err != nil {
 		return err
 	}
 	return b.gate.Write(ctx, func(txCtx context.Context) error {
 		bkt, err := selectCASBucketByName(txCtx, bucket)
 		if err != nil {
+			return err
+		}
+		if err := storage.ValidateEnabledWebhookTargets(txCtx, norm); err != nil {
 			return err
 		}
 		_, err = db.Exec(txCtx, "UPDATE buckets SET notification_config = ?, updated_at = ? WHERE id = ?", encoded, date.Now(txCtx).UTC(), bkt.ID)

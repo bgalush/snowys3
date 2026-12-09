@@ -236,7 +236,10 @@ func (d *Dispatcher) QueueDepth() int64 {
 	if d == nil {
 		return 0
 	}
-	return d.queueDepth.Load()
+	if depth := d.queueDepth.Load(); depth > 0 {
+		return depth
+	}
+	return 0
 }
 
 // Close stops accepting new events, drains queued deliveries up to ctx's deadline,
@@ -317,12 +320,36 @@ func (d *Dispatcher) worker() {
 }
 
 func (d *Dispatcher) processJob(job deliveryJob) {
+	rec := DeliveryRecord{
+		DeliveryID:  job.deliveryID,
+		WebhookName: job.targetName,
+		Bucket:      job.event.Bucket,
+		EventName:   job.event.EventName,
+		ObjectKey:   job.event.ObjectKey,
+		CreatedAt:   job.createdAt,
+	}
+
 	if d.client == nil || d.resolver == nil {
+		rec.Status = StatusFailed
+		rec.LastError = "dispatcher misconfigured: missing webhook client or target resolver"
+		rec.LastAttemptAt = d.nowFn().UTC()
+		d.history.upsert(rec)
+		d.metrics.RecordWebhookDelivery(metrics.WebhookDeliveryFailed)
+		d.logger.Error("bucket event notification delivery failed: missing webhook client or target resolver",
+			"delivery_id", job.deliveryID,
+			"webhook", job.targetName,
+			"bucket", job.event.Bucket,
+		)
 		return
 	}
 
 	body, err := EncodePayload(job.event, job.configurationID, job.sequencer)
 	if err != nil {
+		rec.Status = StatusFailed
+		rec.LastError = fmt.Sprintf("marshal payload: %v", err)
+		rec.LastAttemptAt = d.nowFn().UTC()
+		d.history.upsert(rec)
+		d.metrics.RecordWebhookDelivery(metrics.WebhookDeliveryFailed)
 		d.logger.Error("failed to marshal S3 event notification payload",
 			"delivery_id", job.deliveryID,
 			"webhook", job.targetName,
@@ -333,14 +360,6 @@ func (d *Dispatcher) processJob(job deliveryJob) {
 	}
 
 	maxAttempts := len(d.backoffs)
-	rec := DeliveryRecord{
-		DeliveryID:  job.deliveryID,
-		WebhookName: job.targetName,
-		Bucket:      job.event.Bucket,
-		EventName:   job.event.EventName,
-		ObjectKey:   job.event.ObjectKey,
-		CreatedAt:   job.createdAt,
-	}
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if d.workCtx.Err() != nil {

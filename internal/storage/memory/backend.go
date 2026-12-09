@@ -3803,7 +3803,11 @@ func (b *Backend) PutBucketNotification(ctx context.Context, bucket string, cfg 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	encoded, err := storage.EncodeNotificationConfigJSON(cfg)
+	norm, err := storage.NormalizeAndValidateNotificationConfig(cfg)
+	if err != nil {
+		return err
+	}
+	encoded, err := storage.EncodeNotificationConfigJSON(norm)
 	if err != nil {
 		return err
 	}
@@ -3814,19 +3818,29 @@ func (b *Backend) PutBucketNotification(ctx context.Context, bucket string, cfg 
 	now := nowUTC(ctx)
 	if b.gate != nil {
 		if err := b.gate.Write(ctx, func(txCtx context.Context) error {
-			res, err := db.Exec(txCtx, `
-				UPDATE buckets
-				SET notification_config = ?, updated_at = ?
+			type bucketIDRow struct {
+				ID int64 `db:"id"`
+			}
+			row, err := db.SelectOne[bucketIDRow](txCtx, `
+				SELECT id
+				FROM buckets
 				WHERE name = ? AND storage_type = ?
-			`, encoded, now, bucket, string(storage.StorageMemory))
+			`, bucket, string(storage.StorageMemory))
 			if err != nil {
+				if db.IsNotFound(err) {
+					return storage.ErrNoSuchBucket
+				}
 				return err
 			}
-			affected, _ := res.RowsAffected()
-			if affected == 0 {
-				return storage.ErrNoSuchBucket
+			if err := storage.ValidateEnabledWebhookTargets(txCtx, norm); err != nil {
+				return err
 			}
-			return nil
+			_, err = db.Exec(txCtx, `
+				UPDATE buckets
+				SET notification_config = ?, updated_at = ?
+				WHERE id = ?
+			`, encoded, now, row.ID)
+			return err
 		}); err != nil {
 			return err
 		}

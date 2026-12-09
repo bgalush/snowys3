@@ -1,11 +1,14 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/webhook"
 )
@@ -295,4 +298,35 @@ func ReferencesWebhookTarget(rawNotificationConfig, targetName string) bool {
 		}
 	}
 	return false
+}
+
+// ValidateEnabledWebhookTargets verifies inside the caller's database context
+// (typically a WriterGate write transaction) that every distinct webhook target
+// referenced by cfg exists in the webhooks table and is currently enabled.
+func ValidateEnabledWebhookTargets(ctx context.Context, cfg NotificationConfig) error {
+	if len(cfg.Rules) == 0 {
+		return nil
+	}
+	type webhookStatus struct {
+		Name    string `db:"name"`
+		Enabled bool   `db:"enabled"`
+	}
+	checked := make(map[string]struct{}, len(cfg.Rules))
+	for _, rule := range cfg.Rules {
+		if _, ok := checked[rule.TargetName]; ok {
+			continue
+		}
+		checked[rule.TargetName] = struct{}{}
+		row, err := db.SelectOne[webhookStatus](ctx, `SELECT name, enabled FROM webhooks WHERE name = ?`, rule.TargetName)
+		if err != nil {
+			if db.IsNotFound(err) {
+				return NewS3Error(ErrInvalidArgument, fmt.Sprintf("Webhook target %q does not exist.", rule.TargetName))
+			}
+			return fmt.Errorf("validate webhook target %q: %w", rule.TargetName, err)
+		}
+		if !row.Enabled {
+			return NewS3Error(ErrInvalidArgument, fmt.Sprintf("Webhook target %q is disabled.", rule.TargetName))
+		}
+	}
+	return nil
 }

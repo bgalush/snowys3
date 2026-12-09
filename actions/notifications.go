@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"go.laravel.com/auth"
-	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/models"
@@ -70,13 +69,15 @@ func PutBucketNotifications(ctx context.Context, bucketName string, cfg storage.
 	if err != nil {
 		return BucketNotifications{}, invalidField("rules", err.Error())
 	}
-	if err := validateEnabledWebhookTargets(ctx, norm); err != nil {
-		return BucketNotifications{}, err
-	}
 
 	if err := svc.Store.PutBucketNotification(ctx, bkt.Name, norm); err != nil {
 		if errors.Is(err, storage.ErrInvalidArgument) {
-			return BucketNotifications{}, invalidField("rules", err.Error())
+			msg := err.Error()
+			var s3Err *storage.S3Error
+			if errors.As(err, &s3Err) && s3Err.Message != "" {
+				msg = s3Err.Message
+			}
+			return BucketNotifications{}, invalidField("rules", msg)
 		}
 		return BucketNotifications{}, fmt.Errorf("put notification config for %q: %w", bkt.Name, mapBucketStorageError(err))
 	}
@@ -104,34 +105,6 @@ func DeleteBucketNotifications(ctx context.Context, bucketName string) error {
 
 	if err := svc.Store.DeleteBucketNotification(ctx, bkt.Name); err != nil {
 		return mapBucketStorageError(err)
-	}
-	return nil
-}
-
-func validateEnabledWebhookTargets(ctx context.Context, cfg storage.NotificationConfig) error {
-	if len(cfg.Rules) == 0 {
-		return nil
-	}
-	type webhookStatus struct {
-		Name    string `db:"name"`
-		Enabled bool   `db:"enabled"`
-	}
-	seen := make(map[string]struct{}, len(cfg.Rules))
-	for _, r := range cfg.Rules {
-		if _, ok := seen[r.TargetName]; ok {
-			continue
-		}
-		seen[r.TargetName] = struct{}{}
-		row, err := db.SelectOne[webhookStatus](ctx, `SELECT name, enabled FROM webhooks WHERE name = ?`, r.TargetName)
-		if err != nil {
-			if db.IsNotFound(err) {
-				return invalidField("rules", fmt.Sprintf("Webhook target %q does not exist.", r.TargetName))
-			}
-			return fmt.Errorf("validate webhook target %q: %w", r.TargetName, err)
-		}
-		if !row.Enabled {
-			return invalidField("rules", fmt.Sprintf("Webhook target %q is disabled.", r.TargetName))
-		}
 	}
 	return nil
 }

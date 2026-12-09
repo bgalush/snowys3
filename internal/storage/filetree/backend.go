@@ -3516,7 +3516,11 @@ func (fb *FiletreeBackend) GetBucketNotification(ctx context.Context, bucket str
 }
 
 func (fb *FiletreeBackend) PutBucketNotification(ctx context.Context, bucket string, cfg storage.NotificationConfig) error {
-	encoded, err := storage.EncodeNotificationConfigJSON(cfg)
+	norm, err := storage.NormalizeAndValidateNotificationConfig(cfg)
+	if err != nil {
+		return err
+	}
+	encoded, err := storage.EncodeNotificationConfigJSON(norm)
 	if err != nil {
 		return err
 	}
@@ -3527,6 +3531,9 @@ func (fb *FiletreeBackend) PutBucketNotification(ctx context.Context, bucket str
 		}
 		if cur.StorageType != storage.StorageFiletree {
 			return fmt.Errorf("%w: bucket %q is %q, not filetree", storage.ErrConflict, bucket, cur.StorageType)
+		}
+		if err := storage.ValidateEnabledWebhookTargets(txCtx, norm); err != nil {
+			return err
 		}
 		_, err = db.Exec(txCtx, "UPDATE buckets SET notification_config = ?, updated_at = ? WHERE id = ?", encoded, nowUTC(txCtx), cur.ID)
 		return err

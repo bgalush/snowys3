@@ -720,4 +720,37 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 		defer cancel()
 		_ = disp.Close(ctx)
 	})
+
+	t.Run("misconfigured dispatcher records failed delivery and metric", func(t *testing.T) {
+		reg := metrics.NewRegistry()
+		disp := notifications.NewDispatcher(notifications.Config{
+			Client:  nil,
+			Metrics: reg,
+		})
+
+		bkt := storage.Bucket{
+			Name:               "misconfig-bkt",
+			NotificationConfig: encodeBucketNotif(t, storage.NotificationRule{TargetName: "misconfig-t", Events: []string{storage.EventObjectCreatedPut}}),
+		}
+		disp.Emit(bkt, notifications.Event{EventName: storage.EmittedObjectCreatedPut, ObjectKey: "k1"})
+		if depth := disp.QueueDepth(); depth < 0 {
+			t.Fatalf("QueueDepth() = %d, want >= 0", depth)
+		}
+
+		drainCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := disp.Close(drainCtx); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		recs := disp.RecentDeliveries("misconfig-t")
+		if len(recs) != 1 || recs[0].Status != notifications.StatusFailed || recs[0].LastError == "" {
+			t.Fatalf("expected failed delivery record for misconfigured dispatcher, got %+v", recs)
+		}
+		var prom bytes.Buffer
+		_ = reg.WritePrometheus(&prom)
+		if !strings.Contains(prom.String(), `snowy_webhook_deliveries_total{status="failed"} 1`) {
+			t.Fatalf("expected failed delivery metric, got:\n%s", prom.String())
+		}
+	})
 }
