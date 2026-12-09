@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.8.0](https://github.com/bgalush/snowys3/compare/v0.7.0...v0.8.0) (2026-12-09)
+
+
+### Features
+
+* **notifications:** add S3 bucket event notifications and pure in-memory dispatcher ([#51](https://github.com/bgalush/snowys3/issues/51)) ([b2921e2](https://github.com/bgalush/snowys3/commit/b2921e275a2f306c39415536bc6d1c3c9b3f0cf19470fd8ed1c5b657cd817b0b))
+* **webhook:** add admin-managed webhook targets, encrypted secrets, and test ping ([#50](https://github.com/bgalush/snowys3/issues/50)) ([b413373](https://github.com/bgalush/snowys3/commit/b41337322f95bf69642351095a145dcdc33539ac7df6dc54778ec2152a44fb04))
+* **webhook:** add SSRF-hardened webhook engine and audit HTTP webhook sink ([#48](https://github.com/bgalush/snowys3/issues/48)) ([2d15c0a](https://github.com/bgalush/snowys3/commit/2d15c0ab3f69c0046459928f405d1ece92d338cffe3a0aa0bde89589e83087b4))
+
+
+### Bug Fixes
+
+* **webhook:** redact transport error URLs, close idle conns, validate tokens, and fix ARC mise trust ([#53](https://github.com/bgalush/snowys3/issues/53)) ([08950eb](https://github.com/bgalush/snowys3/commit/08950eb98a9e6fe1026d5a40039ba8f8362df53dea1f1d95d15b4f74d8a83acc))
+
 ## [0.7.0](https://github.com/bgalush/snowys3/compare/v0.6.1...v0.7.0) (2026-12-08)
 
 
