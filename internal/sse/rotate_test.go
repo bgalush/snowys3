@@ -68,6 +68,7 @@ func ensureBlobEncryptionColumns(t *testing.T, ctx context.Context) {
 }
 
 func TestRotateDatabaseKeysGuards(t *testing.T) {
+	t.Parallel()
 	client := tests.New(t)
 	ctx := client.Context()
 	gate := sqlitex.NewWriterGate()
@@ -124,6 +125,7 @@ func TestRotateDatabaseKeysGuards(t *testing.T) {
 }
 
 func TestRotateDatabaseKeysMultiBatchAndIdempotent(t *testing.T) {
+	t.Parallel()
 	client := tests.New(t)
 	ctx := client.Context()
 	ensureBlobEncryptionColumns(t, ctx)
@@ -286,6 +288,7 @@ func TestRotateDatabaseKeysMultiBatchAndIdempotent(t *testing.T) {
 }
 
 func TestRotateDatabaseKeysContinuesPastUndecryptableRowsAndPreservesBlobUpdatedAt(t *testing.T) {
+	t.Parallel()
 	client := tests.New(t)
 	ctx := client.Context()
 	ensureBlobEncryptionColumns(t, ctx)
@@ -428,6 +431,7 @@ func TestRotateDatabaseKeysContinuesPastUndecryptableRowsAndPreservesBlobUpdated
 }
 
 func TestRotateDatabaseKeysWorksOnPre0007SchemaWithoutWrappedDEK(t *testing.T) {
+	t.Parallel()
 	dataDir := t.TempDir()
 	dbPath := filepath.Join(dataDir, "v040.sqlite")
 	database, err := db.Open(db.Config{URL: "sqlite://" + filepath.ToSlash(dbPath), MaxConnections: 2}, sqlite.Driver)
@@ -480,6 +484,7 @@ func TestRotateDatabaseKeysWorksOnPre0007SchemaWithoutWrappedDEK(t *testing.T) {
 }
 
 func TestRotateDatabaseKeysWebhooksDryRunIdempotentAndPartial(t *testing.T) {
+	t.Parallel()
 	client := tests.New(t)
 	ctx := client.Context()
 	gate := sqlitex.NewWriterGate()

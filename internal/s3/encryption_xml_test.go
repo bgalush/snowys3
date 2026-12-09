@@ -49,6 +49,7 @@ func testCustomerKeyMaterial(t *testing.T) (raw []byte, keyB64, md5B64 string) {
 }
 
 func TestParseBucketEncryptionXMLHappy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		raw  string
@@ -89,6 +90,7 @@ func TestParseBucketEncryptionXMLHappy(t *testing.T) {
 }
 
 func TestParseBucketEncryptionXMLErrors(t *testing.T) {
+	t.Parallel()
 	oversized := `<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule><!--` +
 		strings.Repeat("x", int(s3.MaxConfigXMLBytes)+32) +
 		`--></ServerSideEncryptionConfiguration>`
@@ -153,6 +155,7 @@ func TestParseBucketEncryptionXMLErrors(t *testing.T) {
 }
 
 func TestMarshalBucketEncryptionXMLAndNotFoundError(t *testing.T) {
+	t.Parallel()
 	raw, err := s3.MarshalBucketEncryptionXML(s3.SSEAlgorithmAES256)
 	if err != nil {
 		t.Fatalf("MarshalBucketEncryptionXML: %v", err)
@@ -180,6 +183,7 @@ func TestMarshalBucketEncryptionXMLAndNotFoundError(t *testing.T) {
 }
 
 func TestParseSSERequestHeaders(t *testing.T) {
+	t.Parallel()
 	rawKey, keyB64, md5B64 := testCustomerKeyMaterial(t)
 	defer clear(rawKey)
 
@@ -427,6 +431,7 @@ func TestParseSSERequestHeaders(t *testing.T) {
 }
 
 func TestParseCopySourceSSECHeaders(t *testing.T) {
+	t.Parallel()
 	rawKey, keyB64, md5B64 := testCustomerKeyMaterial(t)
 	defer clear(rawKey)
 
@@ -470,6 +475,7 @@ func TestParseCopySourceSSECHeaders(t *testing.T) {
 // TestEncryptionAWSSDKv2WireInterop verifies wire compatibility between our
 // encryption XML/header codecs and aws-sdk-go-v2's S3 REST-XML serializer/deserializer.
 func TestEncryptionAWSSDKv2WireInterop(t *testing.T) {
+	t.Parallel()
 	var (
 		storedAlg       string
 		lastPutSSES3    string

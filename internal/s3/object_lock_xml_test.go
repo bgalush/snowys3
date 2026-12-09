@@ -54,6 +54,7 @@ func assertObjectLockFuzzError(t *testing.T, err error, allowInvalidArg bool) {
 }
 
 func TestParseObjectLockConfigurationXMLHappy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		raw      string
@@ -128,6 +129,7 @@ func TestParseObjectLockConfigurationXMLHappy(t *testing.T) {
 }
 
 func TestParseObjectLockConfigurationXMLErrors(t *testing.T) {
+	t.Parallel()
 	oversized := `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><!--` +
 		strings.Repeat("x", int(s3.MaxConfigXMLBytes)+32) +
 		`--></ObjectLockConfiguration>`
@@ -190,6 +192,7 @@ func TestParseObjectLockConfigurationXMLErrors(t *testing.T) {
 }
 
 func TestMarshalObjectLockConfigurationXML(t *testing.T) {
+	t.Parallel()
 	t.Run("enabled without rule", func(t *testing.T) {
 		raw, err := s3.MarshalObjectLockConfigurationXML(true, "", 0, 0)
 		if err != nil {
@@ -259,6 +262,7 @@ func TestMarshalObjectLockConfigurationXML(t *testing.T) {
 }
 
 func TestParseObjectRetentionXMLHappy(t *testing.T) {
+	t.Parallel()
 	wantUTC := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
 	wantNano := time.Date(2026, 12, 7, 15, 4, 5, 123456789, time.UTC)
 
@@ -322,6 +326,7 @@ func TestParseObjectRetentionXMLHappy(t *testing.T) {
 }
 
 func TestParseObjectRetentionXMLErrors(t *testing.T) {
+	t.Parallel()
 	oversized := `<Retention><!--` + strings.Repeat("a", int(s3.MaxConfigXMLBytes)+16) + `--></Retention>`
 	deep := strings.Repeat("<a>", s3.MaxXMLDepth+3) + strings.Repeat("</a>", s3.MaxXMLDepth+3)
 
@@ -370,6 +375,7 @@ func TestParseObjectRetentionXMLErrors(t *testing.T) {
 }
 
 func TestMarshalObjectRetentionXML(t *testing.T) {
+	t.Parallel()
 	loc := time.FixedZone("UTC+2", 2*3600)
 	ts := time.Date(2026, 12, 7, 2, 0, 0, 0, loc)
 
@@ -405,6 +411,7 @@ func TestMarshalObjectRetentionXML(t *testing.T) {
 }
 
 func TestParseAndMarshalObjectLegalHoldXML(t *testing.T) {
+	t.Parallel()
 	for _, status := range []string{s3.ObjectLockLegalHoldOn, s3.ObjectLockLegalHoldOff} {
 		t.Run("roundtrip "+status, func(t *testing.T) {
 			raw, err := s3.MarshalObjectLegalHoldXML(status)
@@ -473,6 +480,7 @@ func TestParseAndMarshalObjectLegalHoldXML(t *testing.T) {
 }
 
 func TestParseBucketObjectLockAndBypassGovernanceHeaders(t *testing.T) {
+	t.Parallel()
 	happy := []struct {
 		raw  string
 		want bool
@@ -514,6 +522,7 @@ func TestParseBucketObjectLockAndBypassGovernanceHeaders(t *testing.T) {
 }
 
 func TestParseObjectLockWriteHeaders(t *testing.T) {
+	t.Parallel()
 	wantUTC := time.Date(2027, 1, 15, 12, 30, 0, 0, time.UTC)
 	wantNano := time.Date(2027, 1, 15, 12, 30, 0, 500000000, time.UTC)
 
@@ -640,6 +649,7 @@ func TestParseObjectLockWriteHeaders(t *testing.T) {
 // the Object Lock XML/header codecs and the real aws-sdk-go-v2 S3 client serializer
 // and REST-XML deserializer across all Object Lock operations.
 func TestObjectLockAWSSDKv2WireInterop(t *testing.T) {
+	t.Parallel()
 	var (
 		storedConfig     s3.ObjectLockConfigXML
 		storedRetMode    string

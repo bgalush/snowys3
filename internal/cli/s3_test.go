@@ -29,6 +29,7 @@ import (
 
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
 
 type s3TestEnv struct {
@@ -53,14 +54,18 @@ func startS3TestServer(t *testing.T) *s3TestEnv {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	srv, err := server.New(ctx, server.Config{
-		DataDir:           filepath.Join(t.TempDir(), "data"),
-		ListenAddr:        addr,
-		BootstrapStderr:   &bootBuf,
-		WorkerConcurrency: 2,
-		HashingRounds:     hash.MinRounds,
-		DefaultBucketType: storage.StorageCAS,
-		ShutdownTimeout:   5 * time.Second,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DataDir:                  filepath.Join(t.TempDir(), "data"),
+		ListenAddr:               addr,
+		BootstrapStderr:          &bootBuf,
+		WorkerConcurrency:        2,
+		HashingRounds:            hash.MinRounds,
+		DisableBackgroundWorkers: true,
+		DisableShutdownBackup:    true,
+		SQLiteSyncOff:            true,
+		TemplateDB:               testutil.MustTemplateDBBytes(t),
+		DefaultBucketType:        storage.StorageCAS,
+		ShutdownTimeout:          5 * time.Second,
+		Logger:                   slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		cancel()
@@ -129,7 +134,7 @@ func (e *s3TestEnv) waitReady() {
 				return
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 	e.t.Fatalf("server %s not ready in time", e.baseURL)
 }

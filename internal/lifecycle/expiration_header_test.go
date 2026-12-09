@@ -24,6 +24,7 @@ func mustEncodeConfig(t *testing.T, cfg Configuration) string {
 }
 
 func TestExpectedExpirationTime(t *testing.T) {
+	t.Parallel()
 	est := time.FixedZone("EST", -5*3600)
 
 	cases := []struct {
@@ -87,6 +88,7 @@ func TestExpectedExpirationTime(t *testing.T) {
 }
 
 func TestFormatExpirationHeaderEscapesRuleID(t *testing.T) {
+	t.Parallel()
 	exp := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 
 	cases := []struct {
@@ -127,6 +129,7 @@ func TestFormatExpirationHeaderEscapesRuleID(t *testing.T) {
 }
 
 func TestEvaluateExpirationHeaderEmptyConfigFastPath(t *testing.T) {
+	t.Parallel()
 	called := 0
 	getTags := func() (map[string]string, error) {
 		called++
@@ -148,6 +151,7 @@ func TestEvaluateExpirationHeaderEmptyConfigFastPath(t *testing.T) {
 }
 
 func TestEvaluateExpirationHeaderRulesAndFilters(t *testing.T) {
+	t.Parallel()
 	lastMod := time.Date(2026, 12, 8, 14, 30, 0, 0, time.UTC)
 
 	t.Run("ignores disabled, noncurrent, delete-marker, and abort-multipart rules", func(t *testing.T) {

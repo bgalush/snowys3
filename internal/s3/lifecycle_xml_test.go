@@ -17,6 +17,7 @@ import (
 )
 
 func TestParseLifecycleConfigurationXMLHappyPaths(t *testing.T) {
+	t.Parallel()
 	raw := `<?xml version="1.0" encoding="UTF-8"?>
 <LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <Rule>
@@ -156,6 +157,7 @@ func TestParseLifecycleConfigurationXMLHappyPaths(t *testing.T) {
 }
 
 func TestParseLifecycleConfigurationXMLTransitionsReturn501(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		raw  string
@@ -231,6 +233,7 @@ func TestParseLifecycleConfigurationXMLTransitionsReturn501(t *testing.T) {
 }
 
 func TestParseLifecycleConfigurationXMLErrors(t *testing.T) {
+	t.Parallel()
 	oversized := `<LifecycleConfiguration><Rule><ID>` + strings.Repeat("a", int(s3.MaxLifecycleXMLBytes)+16) + `</ID><Filter/><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>`
 	deep := strings.Repeat("<a>", s3.MaxXMLDepth+3) + strings.Repeat("</a>", s3.MaxXMLDepth+3)
 
@@ -471,6 +474,7 @@ func TestParseLifecycleConfigurationXMLErrors(t *testing.T) {
 }
 
 func TestNoSuchLifecycleConfigurationError(t *testing.T) {
+	t.Parallel()
 	err := s3.NoSuchLifecycleConfigurationError()
 	if !errors.Is(err, s3.ErrNoSuchLifecycleConfiguration) {
 		t.Fatalf("errors.Is(%v, ErrNoSuchLifecycleConfiguration) = false", err)
@@ -482,6 +486,7 @@ func TestNoSuchLifecycleConfigurationError(t *testing.T) {
 }
 
 func TestMarshalLifecycleConfigurationXMLCanonicalShape(t *testing.T) {
+	t.Parallel()
 	days := 7
 	cfg := lifecycle.Configuration{
 		Rules: []lifecycle.Rule{

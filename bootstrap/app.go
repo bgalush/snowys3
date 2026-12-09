@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -74,7 +75,11 @@ type Config struct {
 	Dev                bool
 	WorkerConcurrency  int
 	// HashingRounds overrides the bcrypt cost factor when > 0 (test-only; never expose via CLI flags or env vars).
-	HashingRounds             int
+	HashingRounds int
+	// SQLiteSyncOff disables SQLite fsync via _pragma=synchronous(0) (test-only; never expose via CLI flags or env vars).
+	SQLiteSyncOff bool
+	// TemplateDB seeds an empty/missing DB file before opening SQLite (test-only; never expose via CLI flags or env vars).
+	TemplateDB                []byte
 	DefaultBucketType         storage.StorageType
 	AllowMemberBucketCreate   bool
 	DefaultBlockPublicAccess  bool
@@ -197,6 +202,13 @@ func New(cfg Config) (*laravel.App, error) {
 	if err := dirs.Ensure(); err != nil {
 		return nil, err
 	}
+	if len(cfg.TemplateDB) > 0 {
+		if info, statErr := os.Stat(dirs.DBPath()); os.IsNotExist(statErr) || (statErr == nil && info.Size() == 0) {
+			if err := os.WriteFile(dirs.DBPath(), cfg.TemplateDB, 0o600); err != nil {
+				return nil, fmt.Errorf("seed template sqlite db: %w", err)
+			}
+		}
+	}
 	if err := preparePrivateSQLiteFiles(dirs.DBPath()); err != nil {
 		return nil, err
 	}
@@ -248,7 +260,11 @@ func New(cfg Config) (*laravel.App, error) {
 	lcfg.App.Key = secretKey
 	lcfg.App.URL = appURL
 	lcfg.App.BasePath = dirs.DataDir
-	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
+	dbURL := "sqlite://" + filepath.ToSlash(dirs.DBPath())
+	if cfg.SQLiteSyncOff {
+		dbURL += "?_pragma=synchronous(0)"
+	}
+	lcfg.Database.URL = dbURL
 	lcfg.Database.MaxConnections = max(16, cfg.WorkerConcurrency+12)
 	lcfg.Queue.Default = "database"
 	lcfg.Workflow.Store = "database"

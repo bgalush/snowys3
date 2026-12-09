@@ -26,7 +26,7 @@ func TestProductionBootstrapTokenRedemptionAndRejection(t *testing.T) {
 	t.Parallel()
 
 	var stderr bytes.Buffer
-	srv, err := server.New(context.Background(), server.Config{
+	srv, err := tests.NewServer(t, context.Background(), server.Config{
 		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		WorkerConcurrency: 1,
@@ -134,7 +134,7 @@ func TestConcurrentBootstrapRace(t *testing.T) {
 	t.Parallel()
 
 	var stderr bytes.Buffer
-	srv, err := server.New(context.Background(), server.Config{
+	srv, err := tests.NewServer(t, context.Background(), server.Config{
 		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		WorkerConcurrency: 1,
@@ -207,7 +207,7 @@ func TestDeclarativeBootstrapAdminIdempotentOnRestart(t *testing.T) {
 	dataDir := t.TempDir()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	srv1, err := server.New(context.Background(), server.Config{
+	srv1, err := tests.NewServer(t, context.Background(), server.Config{
 		HashingRounds:          hash.MinRounds,
 		DataDir:                dataDir,
 		WorkerConcurrency:      1,
@@ -233,7 +233,7 @@ func TestDeclarativeBootstrapAdminIdempotentOnRestart(t *testing.T) {
 	}
 
 	// Restart on the same DataDir with a different bootstrap password: must be a no-op.
-	srv2, err := server.New(context.Background(), server.Config{
+	srv2, err := tests.NewServer(t, context.Background(), server.Config{
 		HashingRounds:          hash.MinRounds,
 		DataDir:                dataDir,
 		WorkerConcurrency:      1,
@@ -273,7 +273,7 @@ func TestDevBootstrapAdminStderrSeeding(t *testing.T) {
 	t.Parallel()
 
 	var stderr bytes.Buffer
-	srv, err := server.New(context.Background(), server.Config{
+	srv, err := tests.NewServer(t, context.Background(), server.Config{
 		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		WorkerConcurrency: 1,

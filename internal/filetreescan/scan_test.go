@@ -15,19 +15,14 @@ import (
 	"testing"
 	"time"
 
-	laravel "go.laravel.com"
-	"go.laravel.com/config"
-	"go.laravel.com/console"
-	"go.laravel.com/crypt"
 	"go.laravel.com/db"
-	"go.laravel.com/db/sqlite"
 
-	"github.com/bgalush/snowys3/database/migrations"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/filetree"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/storage/quota"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
 
 type scanHarness struct {
@@ -48,28 +43,7 @@ func newScanHarness(t *testing.T) *scanHarness {
 		t.Fatalf("dirs.Ensure: %v", err)
 	}
 
-	lcfg := config.Default()
-	lcfg.App.Env = config.Local
-	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
-	lcfg.App.BasePath = dirs.DataDir
-	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
-	lcfg.Cache.Store = "memory"
-
-	app, err := laravel.New(laravel.Options{
-		Env:        config.NewEnv(nil),
-		Config:     lcfg,
-		Drivers:    []db.Driver{sqlite.Driver},
-		Migrations: migrations.All,
-	})
-	if err != nil {
-		t.Fatalf("laravel.New: %v", err)
-	}
-	t.Cleanup(func() { _ = app.Close() })
-
-	ctx := app.Context(context.Background())
-	if err := app.Call(ctx, console.New(nil, io.Discard, io.Discard), "migrate", "--force"); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
+	_, ctx := testutil.OpenMigratedApp(t, dirs.DataDir, dirs.DBPath())
 
 	gate := sqlitex.NewWriterGate()
 	qm := quota.NewManager(quota.Config{
@@ -108,6 +82,7 @@ func writeDiskFile(t *testing.T, dirs layout.Dirs, bucket, relKey string, data [
 }
 
 func TestDryRunStatOnlyDiffAndSafety(t *testing.T) {
+	t.Parallel()
 	h := newScanHarness(t)
 
 	bkt, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{
@@ -225,6 +200,7 @@ func TestDryRunStatOnlyDiffAndSafety(t *testing.T) {
 }
 
 func TestListProcessPruneAndReconcileLifecycle(t *testing.T) {
+	t.Parallel()
 	h := newScanHarness(t)
 
 	// Configure a strict bucket quota so we can verify over-quota out-of-band indexing.
@@ -426,6 +402,7 @@ func TestListProcessPruneAndReconcileLifecycle(t *testing.T) {
 }
 
 func TestSingleFileHelpersAndScanBucket(t *testing.T) {
+	t.Parallel()
 	h := newScanHarness(t)
 
 	bkt, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{
@@ -536,6 +513,7 @@ func TestSingleFileHelpersAndScanBucket(t *testing.T) {
 }
 
 func TestEdgeCasesMissingBucketDirSymlinkRootEmptyFileAndDedup(t *testing.T) {
+	t.Parallel()
 	h := newScanHarness(t)
 
 	bkt, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{
@@ -594,6 +572,7 @@ func TestEdgeCasesMissingBucketDirSymlinkRootEmptyFileAndDedup(t *testing.T) {
 }
 
 func TestCommitHashedCandidatesOptimisticGuardPreventsClobberAndResurrection(t *testing.T) {
+	t.Parallel()
 	h := newScanHarness(t)
 
 	bkt, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{
@@ -726,6 +705,7 @@ func sha256Hex(b []byte) string {
 }
 
 func TestHashCandidateOnceRetriesAtomicRenameWithIdenticalSizeAndMtime(t *testing.T) {
+	t.Parallel()
 	h := newScanHarness(t)
 
 	bkt, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{
@@ -784,6 +764,7 @@ func TestHashCandidateOnceRetriesAtomicRenameWithIdenticalSizeAndMtime(t *testin
 }
 
 func TestIntermediateSymlinkPrunedAndSkipped(t *testing.T) {
+	t.Parallel()
 	h := newScanHarness(t)
 
 	bkt, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{
@@ -840,6 +821,7 @@ func TestIntermediateSymlinkPrunedAndSkipped(t *testing.T) {
 }
 
 func TestListCandidateKeysPageExactASCIIOrderAndBoundaries(t *testing.T) {
+	t.Parallel()
 	h := newScanHarness(t)
 
 	bkt, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{
@@ -916,6 +898,7 @@ func TestListCandidateKeysPageExactASCIIOrderAndBoundaries(t *testing.T) {
 }
 
 func TestOutOfBandModificationClearsStaleChecksumsAndObjectParts(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"scan", "watch-single"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newScanHarness(t)

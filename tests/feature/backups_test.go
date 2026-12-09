@@ -21,6 +21,7 @@ import (
 	"github.com/bgalush/snowys3/database/factories"
 	"github.com/bgalush/snowys3/internal/backups"
 	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/jobs"
 	"github.com/bgalush/snowys3/models"
 )
@@ -61,23 +62,22 @@ func newBackupsTestClient(t testing.TB, customizeCfg func(*backups.Config)) (*la
 		}))
 	}
 
-	// Use an isolated file-backed SQLite database without RefreshDatabase's enclosing
-	// transaction so SQLite VACUUM INTO executes cleanly against real committed tables.
-	dbPath := filepath.ToSlash(dirs.DBPath())
+	// Use an isolated file-backed SQLite database seeded from the pre-migrated template
+	// so SQLite VACUUM INTO executes cleanly against real committed tables.
+	testutil.SeedSQLiteDB(t, dirs.DBPath())
 	client := laraveltest.New(t, opts, laraveltest.Env(map[string]string{
 		"APP_ENV":           "testing",
 		"APP_DEBUG":         "true",
 		"APP_KEY":           crypt.GenerateKey(crypt.AES256CBC),
 		"BCRYPT_ROUNDS":     "4",
 		"CACHE_STORE":       "memory",
-		"DATABASE_URL":      "sqlite://" + dbPath,
+		"DATABASE_URL":      testutil.SQLiteURL(dirs.DBPath()),
 		"MAIL_MAILER":       "log",
 		"OTEL_SDK_DISABLED": "true",
 		"QUEUE_CONNECTION":  "sync",
 		"SESSION_DRIVER":    "memory",
 		"WORKFLOW_STORE":    "memory",
 	}))
-	client.Command("migrate --force").AssertSuccessful()
 	return client, mgr, dirs
 }
 

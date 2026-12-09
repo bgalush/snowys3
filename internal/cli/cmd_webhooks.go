@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 
@@ -100,7 +99,7 @@ func newWebhookListCmd() *cobra.Command {
 				}
 				return WriteTable(
 					cmd.OutOrStdout(),
-					os.LookupEnv,
+					lookupEnv(cmd),
 					[]string{"NAME", "ARN", "URL", "ENABLED", "SECRET", "AUTH_TOKEN", "CREATED"},
 					rows,
 				)
@@ -115,7 +114,7 @@ func newWebhookListCmd() *cobra.Command {
 					FormatTimestamp(w.CreatedAt),
 				}
 			}
-			return WriteTable(cmd.OutOrStdout(), os.LookupEnv, []string{"NAME", "ARN", "ENABLED", "CREATED"}, rows)
+			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "ARN", "ENABLED", "CREATED"}, rows)
 		},
 	}
 
@@ -358,7 +357,7 @@ func newWebhookTestCmd() *cobra.Command {
 				if res.Error != "" {
 					rows = append(rows, [2]string{"ERROR", res.Error})
 				}
-				renderErr = WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, rows)
+				renderErr = WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), rows)
 			}
 			if renderErr != nil {
 				return renderErr
@@ -425,7 +424,7 @@ func newWebhookDeliveriesCmd() *cobra.Command {
 			}
 			return WriteTable(
 				cmd.OutOrStdout(),
-				os.LookupEnv,
+				lookupEnv(cmd),
 				[]string{"DELIVERY_ID", "BUCKET", "EVENT", "KEY", "STATUS", "ATTEMPTS", "HTTP_STATUS", "LAST_ATTEMPT", "ERROR"},
 				rows,
 			)
@@ -477,7 +476,7 @@ func renderWebhookDetail(cmd *cobra.Command, format OutputFormat, w apiWebhook) 
 		[2]string{"CREATED", FormatTimestamp(w.CreatedAt)},
 		[2]string{"UPDATED", FormatTimestamp(w.UpdatedAt)},
 	)
-	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, rows)
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), rows)
 }
 
 func derefString(s *string) string {

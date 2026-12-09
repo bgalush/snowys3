@@ -3,7 +3,6 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -45,7 +44,7 @@ func newS3LockGetCmd(rt *s3Runtime) *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, os.LookupEnv)
+			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
@@ -126,7 +125,7 @@ func newS3LockSetRetentionCmd(rt *s3Runtime) *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, os.LookupEnv)
+			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
@@ -195,7 +194,7 @@ func newS3LockSetRetentionCmd(rt *s3Runtime) *cobra.Command {
 				[2]string{"RETENTION_MODE", sanitizeDisplayText(res.Mode)},
 				[2]string{"RETAIN_UNTIL", sanitizeDisplayText(res.RetainUntilDate)},
 			)
-			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, pairs)
+			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), pairs)
 		},
 	}
 
@@ -220,7 +219,7 @@ func newS3LockSetLegalHoldCmd(rt *s3Runtime) *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, os.LookupEnv)
+			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
@@ -271,7 +270,7 @@ func newS3LockSetLegalHoldCmd(rt *s3Runtime) *cobra.Command {
 				pairs = append(pairs, [2]string{"VERSION_ID", sanitizeDisplayText(res.VersionID)})
 			}
 			pairs = append(pairs, [2]string{"LEGAL_HOLD", sanitizeDisplayText(res.LegalHoldStatus)})
-			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, pairs)
+			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), pairs)
 		},
 	}
 
@@ -360,7 +359,7 @@ func writeS3ObjectLockTable(cmd *cobra.Command, res s3ObjectLockResult) error {
 		[2]string{"RETAIN_UNTIL", sanitizeDisplayText(retainUntil)},
 		[2]string{"LEGAL_HOLD", sanitizeDisplayText(legalHold)},
 	)
-	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, pairs)
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), pairs)
 }
 
 func isS3ErrorCode(err error, code string) bool {

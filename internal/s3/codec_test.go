@@ -21,6 +21,7 @@ import (
 )
 
 func TestMapErrorMappings(t *testing.T) {
+	t.Parallel()
 	if got := s3.MapError(nil); got != nil {
 		t.Fatalf("MapError(nil) = %+v, want nil", got)
 	}
@@ -108,6 +109,7 @@ func TestMapErrorMappings(t *testing.T) {
 }
 
 func TestWriteErrorEscapingHeadAndNotModified(t *testing.T) {
+	t.Parallel()
 	// XML special chars in Message & Resource must be marshaled safely (no XML injection).
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "http://s3.test/bucket/a<b&c>d", nil)
@@ -162,6 +164,7 @@ func TestWriteErrorEscapingHeadAndNotModified(t *testing.T) {
 }
 
 func TestDecodeXMLSecurityBounds(t *testing.T) {
+	t.Parallel()
 	type doc struct {
 		XMLName xml.Name `xml:"Root"`
 		Value   string   `xml:"Value"`
@@ -227,6 +230,7 @@ func TestDecodeXMLSecurityBounds(t *testing.T) {
 }
 
 func TestDecodeCompleteMultipartUpload(t *testing.T) {
+	t.Parallel()
 	validXML := `<?xml version="1.0" encoding="UTF-8"?>
 <CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <Part><PartNumber>2</PartNumber><ETag>"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"</ETag><ChecksumCRC32C>AAAAAA==</ChecksumCRC32C></Part>
@@ -273,6 +277,7 @@ func TestDecodeCompleteMultipartUpload(t *testing.T) {
 }
 
 func TestDecodeDeleteObjects(t *testing.T) {
+	t.Parallel()
 	validXML := `<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <Quiet>true</Quiet>
   <Object><Key> a &amp; b.txt </Key></Object>
@@ -316,6 +321,7 @@ func TestDecodeDeleteObjects(t *testing.T) {
 }
 
 func TestDecodeAndRoundTripCORSConfiguration(t *testing.T) {
+	t.Parallel()
 	xmlDoc := `<?xml version="1.0" encoding="UTF-8"?>
 <CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <CORSRule>
@@ -386,6 +392,7 @@ func TestDecodeAndRoundTripCORSConfiguration(t *testing.T) {
 }
 
 func TestXMLEncodersAndURLEncoding(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 6, 10, 20, 30, 0, time.UTC)
 	owner := s3.Owner{ID: "1", DisplayName: "alice"}
 
@@ -607,6 +614,7 @@ func TestXMLEncodersAndURLEncoding(t *testing.T) {
 }
 
 func TestCopyAndRenameSourceParsers(t *testing.T) {
+	t.Parallel()
 	// Valid x-amz-copy-source cases
 	for _, tc := range []struct {
 		raw        string
@@ -699,6 +707,7 @@ func TestCopyAndRenameSourceParsers(t *testing.T) {
 }
 
 func TestRangePreconditionsMetadataAndChecksums(t *testing.T) {
+	t.Parallel()
 	// Ranges
 	rr, err := s3.ResolveHTTPRange("bytes=0-9", 100)
 	if err != nil || rr.Start != 0 || rr.End != 9 || rr.Length != 10 {
@@ -838,6 +847,7 @@ func TestRangePreconditionsMetadataAndChecksums(t *testing.T) {
 }
 
 func TestBucketPolicyAdapter(t *testing.T) {
+	t.Parallel()
 	validCases := []struct {
 		name   string
 		policy string
@@ -976,6 +986,7 @@ func TestBucketPolicyAdapter(t *testing.T) {
 }
 
 func TestCORSPreflightAndResponseHeaders(t *testing.T) {
+	t.Parallel()
 	maxAge := 1800
 	rules := []s3.CORSRule{
 		{

@@ -162,7 +162,7 @@ func newRotateKeyCmd() *cobra.Command {
 		Short: "Re-wrap stored SSE-S3 DEKs, S3 credentials, and webhook secrets offline onto a new master secret key",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := ResolveRotateKeyConfig(cmd.Flags(), &flags, os.LookupEnv)
+			cfg, err := ResolveRotateKeyConfig(cmd.Flags(), &flags, lookupEnv(cmd))
 			if err != nil {
 				return err
 			}

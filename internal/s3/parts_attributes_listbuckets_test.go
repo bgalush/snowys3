@@ -71,6 +71,7 @@ func createTestMultipartObject(t *testing.T, env *testEnv, cred testCred, bucket
 }
 
 func TestSubresourceRoutingForAttributesAndPartNumber(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{})
 	admin := env.createUser("route-admin", models.RoleAdmin)
 	cred := env.createCred(admin, "admin-key", "AKIA5CROUTE00000001", "secret-route-5c-0001", models.CredentialGrants{Inherit: true})
@@ -121,6 +122,7 @@ func TestSubresourceRoutingForAttributesAndPartNumber(t *testing.T) {
 }
 
 func TestCompletedObjectPartNumberUnitEdgeCases(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{})
 	admin := env.createUser("part-admin", models.RoleAdmin)
 	cred := env.createCred(admin, "admin-key", "AKIA5CPART000000001", "secret-part-5c-0001", models.CredentialGrants{Inherit: true})
@@ -292,6 +294,7 @@ func TestCompletedObjectPartNumberUnitEdgeCases(t *testing.T) {
 }
 
 func TestGetObjectAttributesRBACDeleteMarkerAndMetrics(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{})
 	admin := env.createUser("attr-admin", models.RoleAdmin)
 	adminCred := env.createCred(admin, "admin-key", "AKIA5CATTR000000001", "secret-attr-5c-0001", models.CredentialGrants{Inherit: true})
@@ -393,6 +396,7 @@ func TestGetObjectAttributesRBACDeleteMarkerAndMetrics(t *testing.T) {
 }
 
 func TestListBucketsPaginationPrefixAndErrorsUnit(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{})
 	admin := env.createUser("lb-admin", models.RoleAdmin)
 	cred := env.createCred(admin, "admin-key", "AKIA5CLB00000000001", "secret-lb-5c-0001", models.CredentialGrants{Inherit: true})

@@ -31,6 +31,7 @@ func assertObjectHTTPHeaders(t *testing.T, obj storage.Object, wantCC, wantCD, w
 }
 
 func TestStoreHTTPHeadersAndTaggingAcrossAllBackends(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	kinds := []storage.StorageType{storage.StorageCAS, storage.StorageFiletree, storage.StorageMemory}
@@ -395,6 +396,7 @@ func TestStoreHTTPHeadersAndTaggingAcrossAllBackends(t *testing.T) {
 }
 
 func TestStoreCrossBackendCopyHeadersAndTags(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	for _, pair := range []struct {
@@ -480,6 +482,7 @@ func TestStoreCrossBackendCopyHeadersAndTags(t *testing.T) {
 }
 
 func TestStoreObjectTaggingRejectsDeleteMarker(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageFiletree} {
@@ -510,6 +513,7 @@ func TestStoreObjectTaggingRejectsDeleteMarker(t *testing.T) {
 }
 
 func TestMemoryStandaloneAndHydratedBucketMetadata(t *testing.T) {
+	t.Parallel()
 	// 1. Standalone pure-RAM memory backend (gate == nil).
 	memOnly := memory.New(nil, nil)
 	ctx := t.Context()

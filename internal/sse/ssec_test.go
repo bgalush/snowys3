@@ -12,6 +12,7 @@ import (
 )
 
 func TestParseCustomerKeyAndVerifyMD5(t *testing.T) {
+	t.Parallel()
 	rawKey := randomBytes(t, sse.KeySize)
 	defer clear(rawKey)
 

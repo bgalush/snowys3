@@ -26,6 +26,7 @@ import (
 	"github.com/bgalush/snowys3/internal/filetreescan"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 	"github.com/bgalush/snowys3/workflows"
@@ -48,14 +49,14 @@ func newScanFeatureClient(t testing.TB, workflowStore, queueConn string) (*larav
 	}
 
 	opts := buildScanTestOptions(dataDir)
-	dbPath := filepath.ToSlash(dirs.DBPath())
+	testutil.SeedSQLiteDB(t, dirs.DBPath())
 	env := map[string]string{
 		"APP_ENV":           "testing",
 		"APP_DEBUG":         "true",
 		"APP_KEY":           crypt.GenerateKey(crypt.AES256CBC),
 		"BCRYPT_ROUNDS":     "4",
 		"CACHE_STORE":       "memory",
-		"DATABASE_URL":      "sqlite://" + dbPath,
+		"DATABASE_URL":      testutil.SQLiteURL(dirs.DBPath()),
 		"MAIL_MAILER":       "log",
 		"OTEL_SDK_DISABLED": "true",
 		"QUEUE_CONNECTION":  queueConn,
@@ -63,16 +64,7 @@ func newScanFeatureClient(t testing.TB, workflowStore, queueConn string) (*larav
 		"WORKFLOW_STORE":    workflowStore,
 	}
 
-	var testOpts []laraveltest.Option
-	testOpts = append(testOpts, laraveltest.Env(env))
-	if workflowStore == "memory" && queueConn == "sync" {
-		testOpts = append(testOpts, laraveltest.RefreshDatabase)
-	}
-
-	client := laraveltest.New(t, opts, testOpts...)
-	if workflowStore != "memory" || queueConn != "sync" {
-		client.Command("migrate --force").AssertSuccessful()
-	}
+	client := laraveltest.New(t, opts, laraveltest.Env(env))
 	return client, dirs
 }
 

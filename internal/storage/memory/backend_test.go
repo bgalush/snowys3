@@ -101,6 +101,7 @@ func mustCountDirFiles(t *testing.T, root string) int {
 }
 
 func TestHardMemoryMaxBytesWithoutEviction(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	qm := quota.NewManager(quota.Config{MemoryMaxBytes: 100})
 	b := New(nil, qm)
@@ -170,6 +171,7 @@ func TestHardMemoryMaxBytesWithoutEviction(t *testing.T) {
 }
 
 func TestZeroDiskAndZeroSQLiteObjectWritesAndRestartHydration(t *testing.T) {
+	t.Parallel()
 	b, ctx, gate, dirs := setupSQLiteMemoryBackend(t, quota.Config{})
 
 	bkt, err := b.CreateBucket(ctx, storage.CreateBucketInput{
@@ -312,6 +314,7 @@ func TestZeroDiskAndZeroSQLiteObjectWritesAndRestartHydration(t *testing.T) {
 }
 
 func TestZeroByteObjectAndRange416(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	b := New(nil, nil)
 
@@ -360,6 +363,7 @@ func TestZeroByteObjectAndRange416(t *testing.T) {
 }
 
 func TestZeroCopyCopyObjectAndUploadPartCopy(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	b := New(nil, nil)
 
@@ -515,6 +519,7 @@ func TestZeroCopyCopyObjectAndUploadPartCopy(t *testing.T) {
 }
 
 func TestMultipartBoundsUnusedCleanupAndDiscontinuousRangeReads(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	b := New(nil, nil)
 
@@ -734,6 +739,7 @@ func TestMultipartBoundsUnusedCleanupAndDiscontinuousRangeReads(t *testing.T) {
 }
 
 func TestRenameObjectAndListingPagination(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	b := New(nil, nil)
 
@@ -906,6 +912,7 @@ func TestRenameObjectAndListingPagination(t *testing.T) {
 }
 
 func TestConcurrentIfNoneMatchAndRaceSafety(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	b := New(nil, nil)
 
@@ -973,6 +980,7 @@ func TestConcurrentIfNoneMatchAndRaceSafety(t *testing.T) {
 }
 
 func TestNilBodyPositiveLengthAndUploadPartCopyRangeValidation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	b := New(nil, nil)
 
@@ -1037,6 +1045,7 @@ func TestNilBodyPositiveLengthAndUploadPartCopyRangeValidation(t *testing.T) {
 }
 
 func TestConcurrentCreateDeleteBucketSQLiteRace(t *testing.T) {
+	t.Parallel()
 	b, ctx, _, _ := setupSQLiteMemoryBackend(t, quota.Config{})
 
 	const workers = 6
@@ -1105,6 +1114,7 @@ func TestConcurrentCreateDeleteBucketSQLiteRace(t *testing.T) {
 }
 
 func TestMemoryContentLengthMismatchAndUploadPartCopyETagAndOverwriteAtCeiling(t *testing.T) {
+	t.Parallel()
 	b, ctx, _, _ := setupSQLiteMemoryBackend(t, quota.Config{MemoryMaxBytes: 1 << 20})
 
 	if _, err := b.CreateBucket(ctx, storage.CreateBucketInput{Name: "mem-edge", MaxBytes: 100}); err != nil {
@@ -1232,6 +1242,7 @@ func TestMemoryContentLengthMismatchAndUploadPartCopyETagAndOverwriteAtCeiling(t
 }
 
 func TestMemoryEncryptedGlobalMemQuotaAndRelease(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	kr, err := sse.NewEphemeralKeyRing()
 	if err != nil {
@@ -1323,6 +1334,7 @@ func TestMemoryEncryptedGlobalMemQuotaAndRelease(t *testing.T) {
 }
 
 func TestMemoryEncryptedRoundTripNoDedupSSECAndZeroByteWithoutKeyRing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	kr, err := sse.NewEphemeralKeyRing()
 	if err != nil {
@@ -1520,6 +1532,7 @@ func TestMemoryEncryptedRoundTripNoDedupSSECAndZeroByteWithoutKeyRing(t *testing
 }
 
 func TestMemoryZeroCopyErrorPreservesRefCountsAndGlobalMemUsed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	kr, err := sse.NewEphemeralKeyRing()
 	if err != nil {

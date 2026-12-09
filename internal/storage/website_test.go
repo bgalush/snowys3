@@ -12,6 +12,7 @@ import (
 func strPtr(s string) *string { return &s }
 
 func TestValidateWebsiteConfigAndRedirectLocation(t *testing.T) {
+	t.Parallel()
 	validConfigs := []struct {
 		name string
 		cfg  storage.WebsiteConfig
@@ -134,6 +135,7 @@ func TestValidateWebsiteConfigAndRedirectLocation(t *testing.T) {
 }
 
 func TestWebsitePersistenceAcrossAllBackends(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 	ctx := h.ctx
 	store := h.store

@@ -261,7 +261,7 @@ func TestWebhookTargetsCRUDRBACAndValidation(t *testing.T) {
 func TestWebhookProductionUnkeyedRejectsSecretsAndHTTP(t *testing.T) {
 	t.Parallel()
 
-	srv, err := server.New(t.Context(), server.Config{
+	srv, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:          hash.MinRounds,
 		DataDir:                t.TempDir(),
 		Dev:                    false,
@@ -318,7 +318,7 @@ func TestWebhookControlAuditAndStrictFailClosed(t *testing.T) {
 	t.Parallel()
 
 	sink := &memoryAuditSink{}
-	srv, err := server.New(t.Context(), server.Config{
+	srv, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:          hash.MinRounds,
 		DataDir:                t.TempDir(),
 		Dev:                    true,
@@ -431,7 +431,7 @@ func TestWebhookDeliveriesAndFailureLogsNeverDiscloseTargetURL(t *testing.T) {
 	var logBuf syncLogBuffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 
-	srv, err := server.New(t.Context(), server.Config{
+	srv, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:          hash.MinRounds,
 		DataDir:                t.TempDir(),
 		Dev:                    true,

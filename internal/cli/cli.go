@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -21,6 +22,49 @@ import (
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 )
+
+type envLookupCtxKey struct{}
+
+// WithEnvLookup binds a custom environment lookup function to ctx for
+// parallel in-process CLI tests without mutating process globals.
+func WithEnvLookup(ctx context.Context, lookup func(string) (string, bool)) context.Context {
+	if lookup == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, envLookupCtxKey{}, envLookup(lookup))
+}
+
+func lookupEnv(cmd *cobra.Command) envLookup {
+	if cmd != nil && cmd.Context() != nil {
+		if fn, ok := cmd.Context().Value(envLookupCtxKey{}).(envLookup); ok && fn != nil {
+			return fn
+		}
+	}
+	return os.LookupEnv
+}
+
+var (
+	testServerDefaultsMu sync.RWMutex
+	testServerDefaultsFn func(*server.Config)
+)
+
+// SetTestServerDefaults registers a test-only mutator applied to server.Config
+// constructed by `snowy serve`. It must only be called from test binaries (e.g.
+// TestMain) and is never wired to CLI flags or production environment variables.
+func SetTestServerDefaults(fn func(*server.Config)) {
+	testServerDefaultsMu.Lock()
+	testServerDefaultsFn = fn
+	testServerDefaultsMu.Unlock()
+}
+
+func applyTestServerDefaults(cfg *server.Config) {
+	testServerDefaultsMu.RLock()
+	fn := testServerDefaultsFn
+	testServerDefaultsMu.RUnlock()
+	if fn != nil {
+		fn(cfg)
+	}
+}
 
 // Execute runs the SnowyS3 CLI with explicit args and stdio streams and returns the process exit code.
 func Execute(args []string, in io.Reader, out, errOut io.Writer) int {
@@ -89,7 +133,7 @@ func newServeCmd() *cobra.Command {
 		Short: "Start the SnowyS3 server",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := ResolveServeConfig(cmd.Flags(), &flags, os.LookupEnv)
+			cfg, err := ResolveServeConfig(cmd.Flags(), &flags, lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
@@ -110,7 +154,7 @@ func newServeCmd() *cobra.Command {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
-			srv, err := server.New(ctx, server.Config{
+			srvCfg := server.Config{
 				DataDir:                   dataDir,
 				DBDir:                     cfg.DBDir,
 				CASDir:                    cfg.CASDir,
@@ -171,7 +215,9 @@ func newServeCmd() *cobra.Command {
 				AuditWebhookToken:         cfg.AuditWebhookToken,
 				AuditWebhookBatchSize:     cfg.AuditWebhookBatchSize,
 				AuditWebhookFlushInterval: cfg.AuditWebhookFlushInterval,
-			})
+			}
+			applyTestServerDefaults(&srvCfg)
+			srv, err := server.New(ctx, srvCfg)
 			if err != nil {
 				return err
 			}
@@ -206,7 +252,7 @@ func newRestoreCmd() *cobra.Command {
 		Short: "Restore SQLite metadata from an offline snapshot and reconcile storage",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := ResolveRestoreConfig(cmd.Flags(), &flags, args[0], os.LookupEnv)
+			cfg, err := ResolveRestoreConfig(cmd.Flags(), &flags, args[0], lookupEnv(cmd))
 			if err != nil {
 				return err
 			}

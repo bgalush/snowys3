@@ -22,6 +22,7 @@ var (
 )
 
 func TestCombineCRCKnownVectorsAndEdgeCases(t *testing.T) {
+	t.Parallel()
 	// Split "123456789" at every possible boundary and verify all 3 CRC combine functions.
 	full := []byte("123456789")
 	wantCRC32 := crc32.ChecksumIEEE(full)
@@ -70,6 +71,7 @@ func TestCombineCRCKnownVectorsAndEdgeCases(t *testing.T) {
 }
 
 func TestCombineCRCPropertyRapid(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		numParts := rapid.IntRange(1, 8).Draw(t, "numParts")
 		parts := make([][]byte, numParts)
@@ -159,6 +161,7 @@ func TestCombineCRCPropertyRapid(t *testing.T) {
 }
 
 func TestCombineCompositeChecksumAndValidationMatrix(t *testing.T) {
+	t.Parallel()
 	p1 := []byte("hello ")
 	p2 := []byte("world!")
 

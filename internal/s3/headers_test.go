@@ -10,6 +10,7 @@ import (
 )
 
 func TestExtractObjectHTTPHeaders(t *testing.T) {
+	t.Parallel()
 	t.Run("extracts all five headers verbatim when non-streaming", func(t *testing.T) {
 		h := http.Header{
 			"Cache-Control":       {"max-age=3600, public"},
@@ -69,6 +70,7 @@ func TestExtractObjectHTTPHeaders(t *testing.T) {
 }
 
 func TestParseObjectTaggingHeader(t *testing.T) {
+	t.Parallel()
 	t.Run("absent returns nil map", func(t *testing.T) {
 		tags, err := s3.ParseObjectTaggingHeader(http.Header{})
 		if err != nil || tags != nil {
@@ -105,6 +107,7 @@ func TestParseObjectTaggingHeader(t *testing.T) {
 }
 
 func TestParseChecksumModeAndMultipartHeaders(t *testing.T) {
+	t.Parallel()
 	t.Run("ParseChecksumModeHeader", func(t *testing.T) {
 		if ok, err := s3.ParseChecksumModeHeader(http.Header{}); err != nil || ok {
 			t.Fatalf("empty = (%v, %v), want (false, nil)", ok, err)

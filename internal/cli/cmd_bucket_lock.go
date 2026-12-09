@@ -3,7 +3,6 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -218,7 +217,7 @@ func renderBucketLockConfig(cmd *cobra.Command, format OutputFormat, res bucketL
 	} else {
 		pairs = append(pairs, [2]string{"DEFAULT_RETENTION", "none"})
 	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, pairs)
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), pairs)
 }
 
 func parseObjectLockRetentionMode(flagName, raw string) (types.ObjectLockRetentionMode, error) {

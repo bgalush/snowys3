@@ -38,6 +38,7 @@ func allBackendBuckets(t *testing.T, h *testHarness, prefix string) []struct {
 }
 
 func TestPutObjectAndCopyObjectChecksumPersistenceAcrossBackends(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 	bkts := allBackendBuckets(t, h, "cs-put")
 	payload := []byte("123456789")
@@ -208,6 +209,7 @@ func TestPutObjectAndCopyObjectChecksumPersistenceAcrossBackends(t *testing.T) {
 }
 
 func TestMultipartChecksumsCompositeFullObjectAndPartsAcrossBackends(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 	bkts := allBackendBuckets(t, h, "cs-mp")
 
@@ -698,6 +700,7 @@ func TestMultipartChecksumsCompositeFullObjectAndPartsAcrossBackends(t *testing.
 }
 
 func TestListObjectPartsAndCopyPartsVersioningDeleteMarkersAndMultiSegment(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {

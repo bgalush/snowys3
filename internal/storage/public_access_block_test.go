@@ -8,6 +8,7 @@ import (
 )
 
 func TestPublicAccessBlockJSONAndHelpers(t *testing.T) {
+	t.Parallel()
 	var nilPAB *storage.PublicAccessBlock
 	if nilPAB.Clone() != nil {
 		t.Fatal("nil Clone() must return nil")
@@ -54,6 +55,7 @@ func TestPublicAccessBlockJSONAndHelpers(t *testing.T) {
 }
 
 func TestStorePublicAccessBlockAcrossBackends(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageFiletree, storage.StorageMemory} {

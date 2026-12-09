@@ -18,6 +18,8 @@ TIGRIS_SUITE_REPO="${TIGRIS_SUITE_REPO:-https://github.com/tigrisdata-community/
 # Pinned 40-char commit SHA of upstream Tigris S3 API compatibility suite.
 TIGRIS_SUITE_REF="${TIGRIS_SUITE_REF:-1f5a825b1c0d91c74cdb7bd31d50b38f47deabd3}"
 TIGRIS_SUITE_DIR="${TIGRIS_SUITE_DIR:-}"
+TIGRIS_BIN="${TIGRIS_BIN:-}"
+TIGRIS_BIN_REF_FILE="${TIGRIS_BIN_REF_FILE:-}"
 SNOWY_LISTEN_ADDR="${SNOWY_LISTEN_ADDR:-127.0.0.1:19000}"
 RESULTS_OUT="${RESULTS_OUT:-}"
 
@@ -117,7 +119,20 @@ if [[ "${1:-}" == "--check-only" ]]; then
 	exit 0
 fi
 
-for cmd in curl jq python3 git go; do
+USE_PREBAKED_TIGRIS=0
+if [[ -n "$TIGRIS_BIN" && -x "$TIGRIS_BIN" ]]; then
+	if [[ -z "$TIGRIS_BIN_REF_FILE" ]]; then
+		USE_PREBAKED_TIGRIS=1
+	elif [[ -f "$TIGRIS_BIN_REF_FILE" ]] && [[ "$(tr -d '[:space:]' <"$TIGRIS_BIN_REF_FILE")" == "$TIGRIS_SUITE_REF" ]]; then
+		USE_PREBAKED_TIGRIS=1
+	fi
+fi
+
+req_cmds=(curl jq python3)
+if [[ "$USE_PREBAKED_TIGRIS" -ne 1 ]]; then
+	req_cmds+=(git go)
+fi
+for cmd in "${req_cmds[@]}"; do
 	if ! command -v "$cmd" >/dev/null 2>&1; then
 		echo "ERROR: required command not found in PATH: $cmd" >&2
 		exit 1
@@ -171,7 +186,7 @@ SNOWY_PID=$!
 
 BASE_URL="http://${SNOWY_LISTEN_ADDR}"
 ready=0
-for _ in $(seq 1 120); do
+for _ in $(seq 1 400); do
 	if ! kill -0 "$SNOWY_PID" 2>/dev/null; then
 		echo "ERROR: snowy serve exited prematurely before becoming ready" >&2
 		exit 1
@@ -180,7 +195,7 @@ for _ in $(seq 1 120); do
 		ready=1
 		break
 	fi
-	sleep 0.25
+	sleep 0.05
 done
 if [[ "$ready" -ne 1 ]]; then
 	echo "ERROR: snowy serve did not become ready at ${BASE_URL}/snowy/readyz" >&2
@@ -214,21 +229,9 @@ KEY_RESP="$(curl -fsS -X POST "${BASE_URL}/snowy/api/v1/keys" \
 ACCESS_KEY_ID="$(printf '%s' "$KEY_RESP" | jq -er '.credential.access_key_id')"
 SECRET_ACCESS_KEY="$(printf '%s' "$KEY_RESP" | jq -er '.secret_access_key')"
 
-SUITE_DIR="$TIGRIS_SUITE_DIR"
-if [[ -z "$SUITE_DIR" ]]; then
-	SUITE_DIR="${WORK_DIR}/s3-api-compat-tests"
-	echo "Fetching Tigris S3 compatibility suite (${TIGRIS_SUITE_REPO} @ ${TIGRIS_SUITE_REF})..."
-	git init -q "$SUITE_DIR"
-	git -C "$SUITE_DIR" remote add origin "$TIGRIS_SUITE_REPO"
-	git -C "$SUITE_DIR" fetch --depth 1 origin "$TIGRIS_SUITE_REF"
-	git -C "$SUITE_DIR" checkout -q FETCH_HEAD
-	echo "Checked out Tigris suite commit: $(git -C "$SUITE_DIR" rev-parse HEAD)"
-fi
-
-echo "Running Tigris S3 API compatibility suite against ${BASE_URL}..."
 suite_rc=0
-(
-	cd "$SUITE_DIR"
+if [[ "$USE_PREBAKED_TIGRIS" -eq 1 ]]; then
+	echo "Running pre-baked Tigris S3 API compatibility suite (${TIGRIS_BIN} @ ${TIGRIS_SUITE_REF}) against ${BASE_URL}..."
 	env \
 		-u AWS_ACCESS_KEY_ID \
 		-u AWS_SECRET_ACCESS_KEY \
@@ -250,8 +253,46 @@ suite_rc=0
 		NEON_STORAGE_REGION="us-east-1" \
 		NEON_STORAGE_ACCESS_KEY_ID="$ACCESS_KEY_ID" \
 		NEON_STORAGE_SECRET_ACCESS_KEY="$SECRET_ACCESS_KEY" \
-		go run . --output="$RESULTS_FILE"
-) || suite_rc=$?
+		"$TIGRIS_BIN" --output="$RESULTS_FILE" || suite_rc=$?
+else
+	SUITE_DIR="$TIGRIS_SUITE_DIR"
+	if [[ -z "$SUITE_DIR" ]]; then
+		SUITE_DIR="${WORK_DIR}/s3-api-compat-tests"
+		echo "Fetching Tigris S3 compatibility suite (${TIGRIS_SUITE_REPO} @ ${TIGRIS_SUITE_REF})..."
+		git init -q "$SUITE_DIR"
+		git -C "$SUITE_DIR" remote add origin "$TIGRIS_SUITE_REPO"
+		git -C "$SUITE_DIR" fetch --depth 1 origin "$TIGRIS_SUITE_REF"
+		git -C "$SUITE_DIR" checkout -q FETCH_HEAD
+		echo "Checked out Tigris suite commit: $(git -C "$SUITE_DIR" rev-parse HEAD)"
+	fi
+
+	echo "Running Tigris S3 API compatibility suite against ${BASE_URL}..."
+	(
+		cd "$SUITE_DIR"
+		env \
+			-u AWS_ACCESS_KEY_ID \
+			-u AWS_SECRET_ACCESS_KEY \
+			-u AWS_SESSION_TOKEN \
+			-u AWS_ENDPOINT_URL \
+			-u AWS_ENDPOINT_URL_S3 \
+			-u TIGRIS_ACCESS_KEY_ID \
+			-u TIGRIS_SECRET_ACCESS_KEY \
+			-u TIGRIS_STS_ENDPOINT \
+			-u R2_ACCESS_KEY_ID \
+			-u R2_SECRET_ACCESS_KEY \
+			-u R2_ENDPOINT \
+			-u GCS_ACCESS_KEY_ID \
+			-u GCS_SECRET_ACCESS_KEY \
+			-u AWS_S3_ACCESS_KEY_ID \
+			-u AWS_S3_SECRET_ACCESS_KEY \
+			-u AWS_S3_REGION \
+			NEON_STORAGE_ENDPOINT="$BASE_URL" \
+			NEON_STORAGE_REGION="us-east-1" \
+			NEON_STORAGE_ACCESS_KEY_ID="$ACCESS_KEY_ID" \
+			NEON_STORAGE_SECRET_ACCESS_KEY="$SECRET_ACCESS_KEY" \
+			go run . --output="$RESULTS_FILE"
+	) || suite_rc=$?
+fi
 
 if [[ "$suite_rc" -ne 0 ]]; then
 	echo "ERROR: Tigris suite exited with non-zero code ${suite_rc}" >&2

@@ -33,6 +33,7 @@ func runChecksumValidator(t *testing.T, spec storage.ChecksumSpec, payload []byt
 }
 
 func TestChecksumValidatorKnownVectors(t *testing.T) {
+	t.Parallel()
 	payload := []byte("123456789")
 	md5B64 := "JfnnlDI7RTiF9RgfG2JNCw=="
 
@@ -90,6 +91,7 @@ func TestChecksumValidatorKnownVectors(t *testing.T) {
 }
 
 func TestChecksumValidatorContentMD5Errors(t *testing.T) {
+	t.Parallel()
 	payload := []byte("hello world")
 
 	if _, err := storage.NewChecksumValidator(storage.ChecksumSpec{
@@ -113,6 +115,7 @@ func TestChecksumValidatorContentMD5Errors(t *testing.T) {
 }
 
 func TestChecksumValidatorValidationErrors(t *testing.T) {
+	t.Parallel()
 	if _, err := storage.NewChecksumValidator(storage.ChecksumSpec{
 		Algorithm: "MD5",
 	}); !errors.Is(err, storage.ErrInvalidArgument) {
@@ -134,6 +137,7 @@ func TestChecksumValidatorValidationErrors(t *testing.T) {
 }
 
 func TestChecksumValidatorDeferredTrailer(t *testing.T) {
+	t.Parallel()
 	payload := []byte("123456789")
 
 	// Matching trailer with lowercase algorithm normalization.
@@ -204,6 +208,7 @@ func TestChecksumValidatorDeferredTrailer(t *testing.T) {
 }
 
 func TestChecksumValidatorCRC64NVMEEmptyAndIncremental(t *testing.T) {
+	t.Parallel()
 	// Empty payload: CRC-64/NVME of 0 bytes is 0x0000000000000000 -> "AAAAAAAAAAA=".
 	gotEmpty, err := runChecksumValidator(t, storage.ChecksumSpec{
 		Algorithm: storage.ChecksumCRC64NVME,

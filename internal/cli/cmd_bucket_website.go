@@ -255,5 +255,5 @@ func renderBucketWebsiteResult(cmd *cobra.Command, format OutputFormat, res apiB
 	if len(res.RoutingRules) > 0 {
 		pairs = append(pairs, [2]string{"ROUTING_RULES", strconv.Itoa(len(res.RoutingRules))})
 	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, pairs)
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), pairs)
 }

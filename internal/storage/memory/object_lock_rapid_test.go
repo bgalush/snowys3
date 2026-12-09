@@ -21,6 +21,7 @@ import (
 	"github.com/bgalush/snowys3/database/migrations"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/memory"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
 
 type memModelLockEntry struct {
@@ -393,12 +394,15 @@ func (m *memObjectLockMachine) Check(t *rapid.T) {
 }
 
 func TestMemoryObjectLockRapidProperties(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
+	dbPath := filepath.Join(base, "mem.sqlite")
+	testutil.SeedSQLiteDB(t, dbPath)
 	lcfg := config.Default()
 	lcfg.App.Env = config.Local
 	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
 	lcfg.App.BasePath = base
-	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(filepath.Join(base, "mem.sqlite"))
+	lcfg.Database.URL = testutil.SQLiteURL(dbPath)
 	lcfg.Cache.Store = "memory"
 
 	client := laraveltest.New(t, laravel.Options{
@@ -406,7 +410,7 @@ func TestMemoryObjectLockRapidProperties(t *testing.T) {
 		Config:     lcfg,
 		Drivers:    []db.Driver{sqlite.Driver},
 		Migrations: migrations.All,
-	}, laraveltest.RefreshDatabase)
+	})
 
 	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	runSeq := 0

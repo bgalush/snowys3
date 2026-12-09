@@ -48,19 +48,22 @@ type Config struct {
 	KeyRing      *sse.KeyRing
 	DevMode      bool
 	MultipartTTL time.Duration
+	// MinMultipartPartSize overrides storage.MinMultipartPartSize when > 0 (test-only; never expose via CLI flags or env vars).
+	MinMultipartPartSize int64
 }
 
 // Backend implements storage.Backend and storage.BlobStore for content-addressable `cas` buckets.
 type Backend struct {
-	dirs         layout.Dirs
-	gate         *sqlitex.WriterGate
-	quota        *quota.Manager
-	keyRing      *sse.KeyRing
-	devMode      bool
-	multipartTTL time.Duration
-	digestLock   digestLocker
-	staging      *StagingRegistry
-	pins         *blobPinRegistry
+	dirs                 layout.Dirs
+	gate                 *sqlitex.WriterGate
+	quota                *quota.Manager
+	keyRing              *sse.KeyRing
+	devMode              bool
+	multipartTTL         time.Duration
+	minMultipartPartSize int64
+	digestLock           digestLocker
+	staging              *StagingRegistry
+	pins                 *blobPinRegistry
 }
 
 // CasBackend aliases Backend for callers referencing the component name directly.
@@ -92,6 +95,10 @@ func New(cfg Config) (*Backend, error) {
 	if ttl <= 0 {
 		ttl = defaultMultipartTTL
 	}
+	minPartSize := cfg.MinMultipartPartSize
+	if minPartSize <= 0 {
+		minPartSize = storage.MinMultipartPartSize
+	}
 
 	for _, dir := range []string{cfg.Dirs.CASDir, cfg.Dirs.CASBlobsDir(), cfg.Dirs.CASStagingDir()} {
 		if err := os.MkdirAll(dir, layout.DirMode); err != nil {
@@ -113,14 +120,15 @@ func New(cfg Config) (*Backend, error) {
 	}
 
 	return &Backend{
-		dirs:         cfg.Dirs,
-		gate:         gate,
-		quota:        qm,
-		keyRing:      keyRing,
-		devMode:      cfg.DevMode,
-		multipartTTL: ttl,
-		staging:      NewStagingRegistry(time.Now().UTC()),
-		pins:         newBlobPinRegistry(),
+		dirs:                 cfg.Dirs,
+		gate:                 gate,
+		quota:                qm,
+		keyRing:              keyRing,
+		devMode:              cfg.DevMode,
+		multipartTTL:         ttl,
+		minMultipartPartSize: minPartSize,
+		staging:              NewStagingRegistry(time.Now().UTC()),
+		pins:                 newBlobPinRegistry(),
 	}, nil
 }
 
@@ -2896,7 +2904,7 @@ func (b *Backend) CompleteMultipartUpload(ctx context.Context, in storage.Comple
 	var res completeMultipartResult
 	err = b.quota.WriteGateCommitWithInFlight(ctx, b.gate, nil, bucketInit.ID, func(txCtx context.Context, otherInFlightBucketBytes int64) error {
 		var txErr error
-		res, txErr = completeMultipartTx(txCtx, in, otherInFlightBucketBytes)
+		res, txErr = completeMultipartTx(txCtx, in, otherInFlightBucketBytes, b.minMultipartPartSize)
 		return txErr
 	})
 	if err != nil {
@@ -2911,7 +2919,7 @@ func (b *Backend) CompleteMultipartUpload(ctx context.Context, in storage.Comple
 	return res.obj, nil
 }
 
-func validateCompleteMultipartParts(reqParts []storage.CompletePart, uploadedParts []storage.MultipartPart) (validatedCompleteParts, error) {
+func validateCompleteMultipartParts(reqParts []storage.CompletePart, uploadedParts []storage.MultipartPart, minPartSize int64) (validatedCompleteParts, error) {
 	if len(reqParts) == 0 {
 		return validatedCompleteParts{}, fmt.Errorf("%w: at least one part is required", storage.ErrInvalidPart)
 	}
@@ -2944,8 +2952,8 @@ func validateCompleteMultipartParts(reqParts []storage.CompletePart, uploadedPar
 		if storage.NormalizeETag(reqPart.ETag) != storage.NormalizeETag(up.ETag) {
 			return validatedCompleteParts{}, fmt.Errorf("%w: part %d ETag mismatch", storage.ErrInvalidPart, reqPart.PartNumber)
 		}
-		if i < len(reqParts)-1 && up.Size < storage.MinMultipartPartSize {
-			return validatedCompleteParts{}, fmt.Errorf("%w: part %d size %d is below minimum %d", storage.ErrEntityTooSmall, reqPart.PartNumber, up.Size, storage.MinMultipartPartSize)
+		if i < len(reqParts)-1 && up.Size < minPartSize {
+			return validatedCompleteParts{}, fmt.Errorf("%w: part %d size %d is below minimum %d", storage.ErrEntityTooSmall, reqPart.PartNumber, up.Size, minPartSize)
 		}
 		requestedPartIDs[up.ID] = struct{}{}
 		partETags = append(partETags, up.ETag)
@@ -3014,6 +3022,7 @@ func completeMultipartTx(
 	txCtx context.Context,
 	in storage.CompleteMultipartUploadInput,
 	otherInFlightBucketBytes int64,
+	minMultipartPartSize int64,
 ) (completeMultipartResult, error) {
 	bucket, err := selectCASBucketByName(txCtx, in.Bucket)
 	if err != nil {
@@ -3035,7 +3044,7 @@ func completeMultipartTx(
 	if err != nil {
 		return completeMultipartResult{}, err
 	}
-	validated, err := validateCompleteMultipartParts(in.Parts, uploadedParts)
+	validated, err := validateCompleteMultipartParts(in.Parts, uploadedParts, minMultipartPartSize)
 	if err != nil {
 		return completeMultipartResult{}, err
 	}

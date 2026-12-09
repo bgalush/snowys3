@@ -1,69 +1,69 @@
 # Verify Phase 8B CLI logging/audit flags, snowy audit hash, and snowy restore audit/logging.
 
 # 1. Invalid serve logging/audit options and unkeyed hmac fail fast before binding.
-! exec snowy serve --log-level=bogus
+! snowy serve --log-level=bogus
 stderr 'invalid log level'
 
-! exec snowy serve --log-format=yaml
+! snowy serve --log-format=yaml
 stderr 'invalid log format'
 
-! exec snowy serve --audit-level=everything
+! snowy serve --audit-level=everything
 stderr 'invalid audit level'
 
-! exec snowy serve --audit-mode=blocking
+! snowy serve --audit-mode=blocking
 stderr 'invalid audit mode'
 
-! exec snowy serve --audit-redact-pii=md5
+! snowy serve --audit-redact-pii=md5
 stderr 'invalid PII redaction mode'
 
-! exec snowy serve --audit-redact-pii=hmac
+! snowy serve --audit-redact-pii=hmac
 stderr 'persistent --secret-key'
 
-! exec snowy serve --dev --audit-redact-pii=hmac
+! snowy serve --dev --audit-redact-pii=hmac
 stderr 'persistent --secret-key'
 
-! exec snowy serve --webhook-allowed-cidrs=not-a-cidr
+! snowy serve --webhook-allowed-cidrs=not-a-cidr
 stderr 'invalid webhook-allowed-cidrs'
 
-! exec snowy serve --audit-webhook-url=http://hooks.example.com/audit
+! snowy serve --audit-webhook-url=http://hooks.example.com/audit
 stderr 'webhook-allow-http'
 
-! exec snowy serve --audit-webhook-secret-file=$WORK/does-not-exist.secret
+! snowy serve --audit-webhook-secret-file=$WORK/does-not-exist.secret
 stderr 'does-not-exist.secret'
 
-! exec snowy serve --audit-webhook-token-file=$WORK/does-not-exist.token
+! snowy serve --audit-webhook-token-file=$WORK/does-not-exist.token
 stderr 'does-not-exist.token'
 
 # 2. snowy audit hash requires a secret key and fails non-zero when unkeyed.
-! exec snowy audit hash hr/alice-passport.pdf
+! snowy audit hash hr/alice-passport.pdf
 stderr 'SNOWY_SERVER_SECRET_KEY'
 
 # 3. snowy audit hash computes deterministic hmac-sha256:<hex> via --secret-key-file,
 #    SNOWY_SERVER_SECRET_KEY, --stdin, and --json without leaking the secret key.
-exec snowy audit hash hr/alice-passport.pdf --secret-key-file=master.key
+snowy audit hash hr/alice-passport.pdf --secret-key-file=master.key
 stdout '^hmac-sha256:[0-9a-f]{64}$'
 ! stdout '0102030405060708'
 cp stdout $WORK/hash_file.txt
 
 env SNOWY_SERVER_SECRET_KEY=hex:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
-exec snowy audit hash hr/alice-passport.pdf
+snowy audit hash hr/alice-passport.pdf
 cmp stdout $WORK/hash_file.txt
 
 stdin values.txt
-exec snowy audit hash --stdin
+exec snowy-bin audit hash --stdin
 stdout '^hmac-sha256:[0-9a-f]{64}\nhmac-sha256:[0-9a-f]{64}$'
 
-exec snowy audit hash hr/alice-passport.pdf --json
+snowy audit hash hr/alice-passport.pdf --json
 stdout '"value": "hr/alice-passport.pdf"'
 stdout '"hash": "hmac-sha256:[0-9a-f]{64}"'
 env SNOWY_SERVER_SECRET_KEY=
 
 # 4. snowy restore emits structured JSON diagnostics on stderr and system_mutation audit JSONL.
-! exec snowy serve --data-dir=$WORK/seed --listen=127.0.0.1:999999 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass
+! exec snowy-bin serve --data-dir=$WORK/seed --listen=127.0.0.1:999999 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass
 exists $WORK/seed/db/snowy.sqlite
 cp $WORK/seed/db/snowy.sqlite $WORK/snap.sqlite
 
-exec snowy restore $WORK/snap.sqlite --data-dir=$WORK/restored --log-format=json --audit-log-path=$WORK/restore-audit.jsonl -y
+snowy restore $WORK/snap.sqlite --data-dir=$WORK/restored --log-format=json --audit-log-path=$WORK/restore-audit.jsonl -y
 stdout 'Restore completed successfully\.'
 stderr '"msg":"offline restore completed"'
 stderr '"run_id":"restore-'

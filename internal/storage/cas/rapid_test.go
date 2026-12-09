@@ -14,21 +14,18 @@ import (
 	"strings"
 	"testing"
 
-	laravel "go.laravel.com"
-	"go.laravel.com/config"
-	"go.laravel.com/console"
-	"go.laravel.com/crypt"
 	"go.laravel.com/db"
-	"go.laravel.com/db/sqlite"
 	"pgregory.net/rapid"
 
-	"github.com/bgalush/snowys3/database/migrations"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/cas"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/storage/quota"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
+
+const rapidMinMultipartPartSize = 64 << 10 // 64 KiB for fast rapid multipart coverage under -race
 
 type modelObject struct {
 	data        []byte
@@ -64,7 +61,6 @@ type casMachine struct {
 	dirs    layout.Dirs
 	quota   *quota.Manager
 	backend *cas.Backend
-	cleanup func()
 
 	buckets []string
 	objects map[string]map[string]modelObject // bucket -> key -> modelObject
@@ -74,94 +70,24 @@ type casMachine struct {
 	largePool [][]byte // >= 5 MiB payloads for multi-part completion tests
 }
 
-func createMigratedTemplateDB(t *testing.T) []byte {
-	t.Helper()
-
-	dataDir := t.TempDir()
-	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
-	if err != nil {
-		t.Fatalf("layout.Resolve(template): %v", err)
-	}
-	if err := dirs.Ensure(); err != nil {
-		t.Fatalf("dirs.Ensure(template): %v", err)
-	}
-
-	lcfg := config.Default()
-	lcfg.App.Env = config.Local
-	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
-	lcfg.App.BasePath = dirs.DataDir
-	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
-	lcfg.Cache.Store = "memory"
-
-	app, err := laravel.New(laravel.Options{
-		Env:        config.NewEnv(nil),
-		Config:     lcfg,
-		Drivers:    []db.Driver{sqlite.Driver},
-		Migrations: migrations.All,
-	})
-	if err != nil {
-		t.Fatalf("laravel.New(template): %v", err)
-	}
-
-	ctx := app.Context(context.Background())
-	if err := app.Call(ctx, console.New(nil, io.Discard, io.Discard), "migrate", "--force"); err != nil {
-		_ = app.Close()
-		t.Fatalf("migrate(template): %v", err)
-	}
-	if _, err := db.Exec(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
-		_ = app.Close()
-		t.Fatalf("wal_checkpoint(template): %v", err)
-	}
-	if err := app.Close(); err != nil {
-		t.Fatalf("app.Close(template): %v", err)
-	}
-
-	raw, err := os.ReadFile(dirs.DBPath())
-	if err != nil {
-		t.Fatalf("ReadFile(template db): %v", err)
-	}
-	return raw
+type casRapidEnv struct {
+	ctx     context.Context
+	dirs    layout.Dirs
+	quota   *quota.Manager
+	backend *cas.Backend
 }
 
-func newCasMachine(t *rapid.T, templateDB []byte, largePool [][]byte) *casMachine {
-	dataDir, err := os.MkdirTemp("", "snowy-cas-rapid-*")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
+func newCasRapidEnv(t *testing.T, minPartSize int64) *casRapidEnv {
+	t.Helper()
 
-	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
+	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
 	if err != nil {
-		_ = os.RemoveAll(dataDir)
 		t.Fatalf("layout.Resolve: %v", err)
 	}
 	if err := dirs.Ensure(); err != nil {
-		_ = os.RemoveAll(dataDir)
 		t.Fatalf("dirs.Ensure: %v", err)
 	}
-	if err := os.WriteFile(dirs.DBPath(), templateDB, 0o600); err != nil {
-		_ = os.RemoveAll(dataDir)
-		t.Fatalf("WriteFile(template db): %v", err)
-	}
-
-	lcfg := config.Default()
-	lcfg.App.Env = config.Local
-	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
-	lcfg.App.BasePath = dirs.DataDir
-	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
-	lcfg.Cache.Store = "memory"
-
-	app, err := laravel.New(laravel.Options{
-		Env:        config.NewEnv(nil),
-		Config:     lcfg,
-		Drivers:    []db.Driver{sqlite.Driver},
-		Migrations: migrations.All,
-	})
-	if err != nil {
-		_ = os.RemoveAll(dataDir)
-		t.Fatalf("laravel.New: %v", err)
-	}
-
-	ctx := app.Context(context.Background())
+	_, ctx := testutil.OpenMigratedApp(t, dirs.DataDir, dirs.DBPath())
 
 	gate := sqlitex.NewWriterGate()
 	qm := quota.NewManager(quota.Config{
@@ -170,40 +96,69 @@ func newCasMachine(t *rapid.T, templateDB []byte, largePool [][]byte) *casMachin
 		BucketsDir: dirs.BucketsDir,
 	})
 	be, err := cas.New(cas.Config{
-		Dirs:    dirs,
-		Gate:    gate,
-		Quota:   qm,
-		DevMode: true,
+		Dirs:                 dirs,
+		Gate:                 gate,
+		Quota:                qm,
+		DevMode:              true,
+		MinMultipartPartSize: minPartSize,
 	})
 	if err != nil {
-		_ = app.Close()
-		_ = os.RemoveAll(dataDir)
 		t.Fatalf("cas.New: %v", err)
 	}
+	return &casRapidEnv{
+		ctx:     ctx,
+		dirs:    dirs,
+		quota:   qm,
+		backend: be,
+	}
+}
+
+func resetCasRapidEnv(t *rapid.T, env *casRapidEnv) {
+	t.Helper()
+	for _, stmt := range []string{
+		"DELETE FROM object_segments",
+		"DELETE FROM object_parts",
+		"DELETE FROM multipart_part_segments",
+		"DELETE FROM multipart_parts",
+		"DELETE FROM multipart_uploads",
+		"DELETE FROM objects",
+		"DELETE FROM blobs",
+		"DELETE FROM buckets",
+	} {
+		if _, err := db.Exec(env.ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	for _, dir := range []string{env.dirs.CASBlobsDir(), env.dirs.CASStagingDir()} {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatalf("RemoveAll(%s): %v", dir, err)
+		}
+		if err := os.MkdirAll(dir, layout.DirMode); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", dir, err)
+		}
+	}
+}
+
+func newCasMachine(t *rapid.T, env *casRapidEnv, largePool [][]byte) *casMachine {
+	resetCasRapidEnv(t, env)
 
 	buckets := []string{"alpha", "beta"}
 	objects := make(map[string]map[string]modelObject, len(buckets))
 	for _, b := range buckets {
-		if _, err := be.CreateBucket(ctx, storage.CreateBucketInput{
+		if _, err := env.backend.CreateBucket(env.ctx, storage.CreateBucketInput{
 			Name:        b,
 			StorageType: storage.StorageCAS,
 		}); err != nil {
-			_ = app.Close()
-			_ = os.RemoveAll(dataDir)
 			t.Fatalf("CreateBucket(%q): %v", b, err)
 		}
 		objects[b] = make(map[string]modelObject)
 	}
 
-	m := &casMachine{
-		ctx:     ctx,
-		dirs:    dirs,
-		quota:   qm,
-		backend: be,
-		cleanup: func() {
-			_ = app.Close()
-			_ = os.RemoveAll(dataDir)
-		},
+	return &casMachine{
+		ctx:     env.ctx,
+		dirs:    env.dirs,
+		quota:   env.quota,
+		backend: env.backend,
 		buckets: buckets,
 		objects: objects,
 		uploads: make(map[string]*modelUpload),
@@ -214,8 +169,6 @@ func newCasMachine(t *rapid.T, templateDB []byte, largePool [][]byte) *casMachin
 		},
 		largePool: largePool,
 	}
-	t.Cleanup(m.cleanup)
-	return m
 }
 
 func genBucket(m *casMachine) *rapid.Generator[string] {
@@ -607,7 +560,7 @@ func (m *casMachine) CompleteMultipartUpload(t *rapid.T) {
 		reqParts = append(reqParts, storage.CompletePart{PartNumber: pn, ETag: p.etag})
 		partETags = append(partETags, p.etag)
 		expectedSize += len(p.data)
-		if i < len(partNums)-1 && len(p.data) < storage.MinMultipartPartSize {
+		if i < len(partNums)-1 && len(p.data) < rapidMinMultipartPartSize {
 			tooSmall = true
 		}
 	}
@@ -763,6 +716,10 @@ func (m *casMachine) Check(t *rapid.T) {
 			t.Fatalf("bucket %s counters = (%d, %d), want (%d, %d)", bName, bRow.LogicalBytes, bRow.ObjectCount, wantBytes, wantCount)
 		}
 	}
+}
+
+func (m *casMachine) checkFull(t *rapid.T) {
+	m.Check(t)
 
 	// 4. Zero leaked blobs: disk files == SQLite blobs rows == refcounted live blobs.
 	diskBlobs := make(map[string]struct{})
@@ -886,13 +843,14 @@ func modelPtr(obj modelObject, ok bool) *storage.Object {
 
 func TestCasBackendStateMachine(t *testing.T) {
 	t.Parallel()
-	templateDB := createMigratedTemplateDB(t)
+	env := newCasRapidEnv(t, rapidMinMultipartPartSize)
 	largePool := [][]byte{
-		bytes.Repeat([]byte("L"), storage.MinMultipartPartSize),
-		bytes.Repeat([]byte("M"), storage.MinMultipartPartSize+17),
+		bytes.Repeat([]byte("L"), rapidMinMultipartPartSize),
+		bytes.Repeat([]byte("M"), rapidMinMultipartPartSize+17),
 	}
 	rapid.Check(t, func(t *rapid.T) {
-		m := newCasMachine(t, templateDB, largePool)
+		m := newCasMachine(t, env, largePool)
 		t.Repeat(rapid.StateMachineActions(m))
+		m.checkFull(t)
 	})
 }

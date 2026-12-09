@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 
@@ -99,7 +98,7 @@ func newInitCmd() *cobra.Command {
 		Short: "Bootstrap a fresh SnowyS3 server with the initial admin account",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, os.LookupEnv, true)
+			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, lookupEnv(cmd), true)
 			if err != nil {
 				return err
 			}
@@ -147,7 +146,7 @@ func newInitCmd() *cobra.Command {
 
 			savedProfile := ""
 			if !noSave {
-				if err := saveSessionProfile(os.LookupEnv, profileName, cfg, resp.Token); err != nil {
+				if err := saveSessionProfile(lookupEnv(cmd), profileName, cfg, resp.Token); err != nil {
 					return err
 				}
 				savedProfile = profileName
@@ -175,7 +174,7 @@ func newLoginCmd() *cobra.Command {
 		Short: "Authenticate with SnowyS3 and store a Control-Plane Bearer token",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, os.LookupEnv, true)
+			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, lookupEnv(cmd), true)
 			if err != nil {
 				return err
 			}
@@ -228,7 +227,7 @@ func newLoginCmd() *cobra.Command {
 
 			savedProfile := ""
 			if !noSave {
-				if err := saveSessionProfile(os.LookupEnv, profileName, cfg, resp.Token); err != nil {
+				if err := saveSessionProfile(lookupEnv(cmd), profileName, cfg, resp.Token); err != nil {
 					return err
 				}
 				savedProfile = profileName
@@ -255,7 +254,7 @@ func newLogoutCmd() *cobra.Command {
 		Short: "Revoke the active Control-Plane Bearer token and clear it from profiles.yaml",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, os.LookupEnv, false)
+			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, lookupEnv(cmd), false)
 			if err != nil {
 				return err
 			}
@@ -271,7 +270,7 @@ func newLogoutCmd() *cobra.Command {
 			}
 
 			if cfg.ProfileName != "" {
-				if err := clearMatchingProfileToken(os.LookupEnv, cfg.ProfileName, cfg.Token); err != nil {
+				if err := clearMatchingProfileToken(lookupEnv(cmd), cfg.ProfileName, cfg.Token); err != nil {
 					return err
 				}
 			}
@@ -296,7 +295,7 @@ func newWhoamiCmd() *cobra.Command {
 		Short: "Show the currently authenticated SnowyS3 principal",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, os.LookupEnv, false)
+			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, lookupEnv(cmd), false)
 			if err != nil {
 				return err
 			}
@@ -327,7 +326,7 @@ func newStatusCmd() *cobra.Command {
 		Short: "Show SnowyS3 server status, version, and storage integrity summary",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, os.LookupEnv, false)
+			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, lookupEnv(cmd), false)
 			if err != nil {
 				return err
 			}
@@ -380,7 +379,7 @@ func newStatusCmd() *cobra.Command {
 				[2]string{"AUDIT_DROPPED", strconv.FormatUint(status.Audit.DroppedTotal, 10)},
 				[2]string{"AUDIT_SINK_ERRORS", strconv.FormatUint(status.Audit.SinkErrorsTotal, 10)},
 			)
-			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, rows)
+			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), rows)
 		},
 	}
 
@@ -425,7 +424,7 @@ func renderAuthSession(cmd *cobra.Command, format OutputFormat, resp authSession
 	if savedProfile != "" {
 		profileDisplay = savedProfile
 	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"USER", resp.User.Username},
 		{"ROLE", resp.User.Role},
 		{"TOKEN_ID", resp.TokenInfo.TokenID},

@@ -47,16 +47,19 @@ type Config struct {
 	Quota        *quota.Manager
 	DevMode      bool
 	MultipartTTL time.Duration
+	// MinMultipartPartSize overrides storage.MinMultipartPartSize when > 0 (test-only; never expose via CLI flags or env vars).
+	MinMultipartPartSize int64
 }
 
 // FiletreeBackend stores objects as plain POSIX files inside buckets/{bucket}/
 // contained by Go os.Root handles, with per-bucket .snowy-staging/ staging.
 type FiletreeBackend struct {
-	dirs         layout.Dirs
-	gate         *sqlitex.WriterGate
-	quota        *quota.Manager
-	devMode      bool
-	multipartTTL time.Duration
+	dirs                 layout.Dirs
+	gate                 *sqlitex.WriterGate
+	quota                *quota.Manager
+	devMode              bool
+	multipartTTL         time.Duration
+	minMultipartPartSize int64
 
 	keyLock    keyedLocker[keyLockID]
 	uploadLock keyedLocker[string]
@@ -145,12 +148,17 @@ func New(cfg Config) (*FiletreeBackend, error) {
 	if ttl <= 0 {
 		ttl = defaultMultipartTTL
 	}
+	minPartSize := cfg.MinMultipartPartSize
+	if minPartSize <= 0 {
+		minPartSize = storage.MinMultipartPartSize
+	}
 	return &FiletreeBackend{
-		dirs:         cfg.Dirs,
-		gate:         gate,
-		quota:        qm,
-		devMode:      cfg.DevMode,
-		multipartTTL: ttl,
+		dirs:                 cfg.Dirs,
+		gate:                 gate,
+		quota:                qm,
+		devMode:              cfg.DevMode,
+		multipartTTL:         ttl,
+		minMultipartPartSize: minPartSize,
 	}, nil
 }
 
@@ -2468,7 +2476,7 @@ func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in stora
 	if err != nil {
 		return storage.Object{}, err
 	}
-	partNums, orderedParts, totalSize, finalETag, err := validateFiletreeCompleteParts(in.Parts, storedParts)
+	partNums, orderedParts, totalSize, finalETag, err := validateFiletreeCompleteParts(in.Parts, storedParts, fb.minMultipartPartSize)
 	if err != nil {
 		return storage.Object{}, err
 	}
@@ -2611,7 +2619,7 @@ func (fb *FiletreeBackend) CompleteMultipartUpload(ctx context.Context, in stora
 	return committed, nil
 }
 
-func validateFiletreeCompleteParts(reqParts []storage.CompletePart, storedParts []storage.MultipartPart) ([]int, []storage.MultipartPart, int64, string, error) {
+func validateFiletreeCompleteParts(reqParts []storage.CompletePart, storedParts []storage.MultipartPart, minPartSize int64) ([]int, []storage.MultipartPart, int64, string, error) {
 	partByNum := make(map[int]storage.MultipartPart, len(storedParts))
 	for _, sp := range storedParts {
 		partByNum[sp.PartNumber] = sp
@@ -2647,7 +2655,7 @@ func validateFiletreeCompleteParts(reqParts []storage.CompletePart, storedParts 
 		totalSize += sp.Size
 	}
 	for i := range len(reqParts) - 1 {
-		if partSizes[i] < storage.MinMultipartPartSize {
+		if partSizes[i] < minPartSize {
 			return nil, nil, 0, "", storage.ErrEntityTooSmall
 		}
 	}

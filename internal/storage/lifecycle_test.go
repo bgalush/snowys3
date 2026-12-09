@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -27,9 +26,11 @@ import (
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/storage/memory"
 	"github.com/bgalush/snowys3/internal/storage/quota"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
 
 func TestStoreBucketLifecycleCRUDAllBackends(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	// Non-existent bucket returns ErrNoSuchBucket across all lifecycle storage methods.
@@ -196,6 +197,7 @@ func TestStoreBucketLifecycleCRUDAllBackends(t *testing.T) {
 }
 
 func TestStoreListLifecycleObjectPageBoundedPagination(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageFiletree, storage.StorageMemory} {
@@ -364,11 +366,13 @@ func newLifecycleTimeStore(t *testing.T, t0 time.Time) (*laraveltest.Client, *st
 		t.Fatalf("dirs.Ensure: %v", err)
 	}
 
+	testutil.SeedSQLiteDB(t, dirs.DBPath())
+
 	lcfg := config.Default()
 	lcfg.App.Env = config.Local
 	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
 	lcfg.App.BasePath = dirs.DataDir
-	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
+	lcfg.Database.URL = testutil.SQLiteURL(dirs.DBPath())
 	lcfg.Cache.Store = "memory"
 
 	client := laraveltest.New(t, laravel.Options{
@@ -376,7 +380,7 @@ func newLifecycleTimeStore(t *testing.T, t0 time.Time) (*laraveltest.Client, *st
 		Config:     lcfg,
 		Drivers:    []db.Driver{sqlite.Driver},
 		Migrations: migrations.All,
-	}, laraveltest.RefreshDatabase)
+	})
 
 	gate := sqlitex.NewWriterGate()
 	qm := quota.NewManager(quota.Config{DBDir: dirs.DBDir, CASDir: dirs.CASDir, BucketsDir: dirs.BucketsDir})
@@ -395,6 +399,7 @@ func newLifecycleTimeStore(t *testing.T, t0 time.Time) (*laraveltest.Client, *st
 }
 
 func TestStoreListMultipartUploadsIncludeExpired(t *testing.T) {
+	t.Parallel()
 	client, store := newLifecycleTimeStore(t, time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageFiletree, storage.StorageMemory} {
@@ -447,6 +452,7 @@ func TestStoreListMultipartUploadsIncludeExpired(t *testing.T) {
 }
 
 func TestDeleteObjectIfCurrentMatchAllBackends(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 
 	// Unversioned buckets across cas, filetree, and memory: verify ETag and UpdatedAt mismatch guard.

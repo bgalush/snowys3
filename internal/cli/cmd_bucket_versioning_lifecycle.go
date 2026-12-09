@@ -176,7 +176,7 @@ func renderBucketVersioning(cmd *cobra.Command, format OutputFormat, res bucketV
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, res)
 	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"BUCKET", sanitizeDisplayText(res.Bucket)},
 		{"STATUS", res.Status},
 	})
@@ -257,7 +257,7 @@ func newBucketLifecycleGetCmd() *cobra.Command {
 					sanitizeDisplayText(formatLifecycleActionsSummary(r)),
 				}
 			}
-			return WriteTable(cmd.OutOrStdout(), os.LookupEnv, []string{"ID", "STATUS", "FILTER", "ACTIONS"}, rows)
+			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"ID", "STATUS", "FILTER", "ACTIONS"}, rows)
 		},
 	}
 
@@ -384,7 +384,7 @@ func newBucketLifecycleRunCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, res)
 			}
-			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 				{"BUCKET", sanitizeDisplayText(res.Bucket)},
 				{"DRY_RUN", strconv.FormatBool(res.DryRun)},
 				{"RULES_EVALUATED", strconv.Itoa(res.RulesEvaluated)},
@@ -404,7 +404,7 @@ func newBucketLifecycleRunCmd() *cobra.Command {
 }
 
 func resolveBucketS3OutputFormat(cmd *cobra.Command, flags *s3FlagValues) (OutputFormat, error) {
-	raw, err := resolveS3OutputFormat(cmd.Flags(), flags, os.LookupEnv)
+	raw, err := resolveS3OutputFormat(cmd.Flags(), flags, lookupEnv(cmd))
 	if err != nil {
 		return "", err
 	}
@@ -413,7 +413,7 @@ func resolveBucketS3OutputFormat(cmd *cobra.Command, flags *s3FlagValues) (Outpu
 
 func resolveLifecycleGetOutputFormat(cmd *cobra.Command, flags *s3FlagValues) (string, error) {
 	raw := "table"
-	if v, ok := os.LookupEnv("SNOWY_OUTPUT"); ok && strings.TrimSpace(v) != "" {
+	if v, ok := lookupEnv(cmd)("SNOWY_OUTPUT"); ok && strings.TrimSpace(v) != "" {
 		raw = strings.TrimSpace(v)
 	}
 	if cmd.Flags().Changed("output") && flags != nil {
@@ -429,7 +429,7 @@ func resolveLifecycleGetOutputFormat(cmd *cobra.Command, flags *s3FlagValues) (s
 }
 
 func connectBucketS3(cmd *cobra.Command, flags *s3FlagValues) (S3ClientConfig, *s3.Client, func(), error) {
-	cfg, err := ResolveS3ClientConfig(cmd.Flags(), flags, os.LookupEnv)
+	cfg, err := ResolveS3ClientConfig(cmd.Flags(), flags, lookupEnv(cmd))
 	if err != nil {
 		return S3ClientConfig{}, nil, nil, err
 	}
@@ -441,7 +441,7 @@ func connectBucketS3(cmd *cobra.Command, flags *s3FlagValues) (S3ClientConfig, *
 }
 
 func connectBucketS3WithHTTP(cmd *cobra.Command, flags *s3FlagValues) (S3ClientConfig, *s3.Client, *httpClientCloser, error) {
-	cfg, err := ResolveS3ClientConfig(cmd.Flags(), flags, os.LookupEnv)
+	cfg, err := ResolveS3ClientConfig(cmd.Flags(), flags, lookupEnv(cmd))
 	if err != nil {
 		return S3ClientConfig{}, nil, nil, err
 	}

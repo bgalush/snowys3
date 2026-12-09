@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"net/url"
-	"os"
 	"sort"
 	"strings"
 
@@ -40,7 +39,7 @@ func newS3TagGetCmd(rt *s3Runtime) *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, os.LookupEnv)
+			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
@@ -105,7 +104,7 @@ func newS3TagSetCmd(rt *s3Runtime) *cobra.Command {
 		Args:              cobra.MinimumNArgs(2),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, os.LookupEnv)
+			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
@@ -170,7 +169,7 @@ func newS3TagRmCmd(rt *s3Runtime) *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, os.LookupEnv)
+			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
 			if err != nil {
 				return err
 			}

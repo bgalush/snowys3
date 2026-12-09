@@ -13,8 +13,11 @@ on:
     paths:
       - "docker/actions-runner/**"
       - ".github/workflows/runner-image.yml"
+      - "go.mod"
+      - "go.sum"
       - "mise.toml"
       - "site/mise.toml"
+      - "tests/conformance/run_tigris.sh"
   schedule:
     - cron: "0 3 * * 0"
 

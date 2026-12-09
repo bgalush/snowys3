@@ -15,14 +15,8 @@ import (
 	"strings"
 	"testing"
 
-	laravel "go.laravel.com"
-	"go.laravel.com/config"
-	"go.laravel.com/console"
-	"go.laravel.com/crypt"
 	"go.laravel.com/db"
-	"go.laravel.com/db/sqlite"
 
-	"github.com/bgalush/snowys3/database/migrations"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/cas"
@@ -30,6 +24,7 @@ import (
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/storage/memory"
 	"github.com/bgalush/snowys3/internal/storage/quota"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
 
 type testHarness struct {
@@ -50,28 +45,7 @@ func newRouterHarness(t *testing.T) *testHarness {
 		t.Fatalf("dirs.Ensure: %v", err)
 	}
 
-	lcfg := config.Default()
-	lcfg.App.Env = config.Local
-	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
-	lcfg.App.BasePath = dirs.DataDir
-	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
-	lcfg.Cache.Store = "memory"
-
-	app, err := laravel.New(laravel.Options{
-		Env:        config.NewEnv(nil),
-		Config:     lcfg,
-		Drivers:    []db.Driver{sqlite.Driver},
-		Migrations: migrations.All,
-	})
-	if err != nil {
-		t.Fatalf("laravel.New: %v", err)
-	}
-	t.Cleanup(func() { _ = app.Close() })
-
-	ctx := app.Context(context.Background())
-	if err := app.Call(ctx, console.New(nil, io.Discard, io.Discard), "migrate", "--force"); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
+	_, ctx := testutil.OpenMigratedApp(t, dirs.DataDir, dirs.DBPath())
 
 	gate := sqlitex.NewWriterGate()
 	qm := quota.NewManager(quota.Config{
@@ -125,6 +99,7 @@ func readAllAndClose(t *testing.T, rc io.ReadCloser) []byte {
 }
 
 func TestStoreBucketLifecycleAndValidation(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	if h.store.Kind() != "" {
@@ -222,6 +197,7 @@ func TestStoreBucketLifecycleAndValidation(t *testing.T) {
 }
 
 func TestStoreCrossKindCopyObject(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	kindBuckets := map[storage.StorageType]string{
@@ -381,6 +357,7 @@ func TestStoreCrossKindCopyObject(t *testing.T) {
 }
 
 func TestStoreCrossKindUploadPartCopyAndCompleteMultipart(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	for _, bk := range []struct {
@@ -614,6 +591,7 @@ func TestStoreCrossKindUploadPartCopyAndCompleteMultipart(t *testing.T) {
 }
 
 func TestStoreIntraKindCopies(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	for _, bk := range []struct {
@@ -740,6 +718,7 @@ func TestStoreIntraKindCopies(t *testing.T) {
 }
 
 func TestStoreRenameAndOpenRange(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	for _, bk := range []struct {
@@ -859,6 +838,7 @@ func TestStoreRenameAndOpenRange(t *testing.T) {
 }
 
 func TestStoreFiletreeSelfCopyNearQuotaWithReplaceMetadata(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	if _, err := h.store.CreateBucket(h.ctx, storage.CreateBucketInput{
@@ -918,6 +898,7 @@ func TestStoreFiletreeSelfCopyNearQuotaWithReplaceMetadata(t *testing.T) {
 }
 
 func TestStoreChecksumsAcrossAllBackends(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	payload := []byte("123456789")
@@ -1119,6 +1100,7 @@ func TestStoreChecksumsAcrossAllBackends(t *testing.T) {
 }
 
 func TestStoreListBucketsAndUpdateBucket(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	// Create buckets out of lexical order across all 3 kinds.
