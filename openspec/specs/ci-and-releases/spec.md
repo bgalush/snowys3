@@ -7,7 +7,7 @@ Defines SnowyS3's public GitHub pull request workflow, Conventional Commit and `
 ## Requirements
 
 ### Requirement: Squash-Merged Conventional PRs and Synced Specs
-`main` SHALL require pull requests with Conventional Commit titles (`feat:`, `fix:`, `perf:`, `docs:`, `chore:`, `test:`, `ci:`), linear squash-merge history, synced `openspec/specs/` updates in the same PR, and green CI gates (`go vet`, pinned `golangci-lint` matching root `mise.toml`, pinned `govulncheck`, `go test -race ./...`, `openspec validate --all --strict`, `CGO_ENABLED=0` build, and the `cas`-backed Tigris compatibility ratchet).
+`main` SHALL require pull requests with Conventional Commit titles (`feat:`, `fix:`, `perf:`, `docs:`, `chore:`, `test:`, `ci:`), linear squash-merge history, synced `openspec/specs/` updates, and green parallel CI gates (`lint-and-spec`, dynamic `test-unit`, `test-cas`, `test-integration-feature`, `test-cli`, and `s3-conformance` with static `CGO_ENABLED=0` build and Tigris ratchet).
 
 #### Scenario: Non-conventional PR title or unsynced spec fails PR validation
 - **WHEN** a pull request has an unstructured title or introduces a malformed OpenSpec file
@@ -15,7 +15,33 @@ Defines SnowyS3's public GitHub pull request workflow, Conventional Commit and `
 
 #### Scenario: CI executes pinned linter and vulnerability scanner versions
 - **WHEN** pull request CI runs `.github/workflows/ci.yml`
-- **THEN** `golangci-lint` and `govulncheck` run at explicitly pinned versions rather than floating `latest` tags
+- **THEN** `golangci-lint` (matching root `mise.toml`) and `govulncheck` run at explicitly pinned versions, using pre-baked runner binaries when present and falling back cleanly when absent
+
+#### Scenario: Parallel CI test jobs cover every Go package without blind spots
+- **WHEN** a pull request adds a new Go package and triggers `.github/workflows/ci.yml`
+- **THEN** `test-unit` dynamically includes the new package via `go list ./...` exclusion filtering alongside the dedicated `test-cas`, `test-integration-feature`, and `test-cli` race-test jobs
+
+### Requirement: Dual-Model OpenCode PR Review and Pre-Release Audits
+Pull request review automation (`.github/workflows/opencode-review.yml`) SHALL enforce headless `external_directory: deny` permissions and route reviews by PR type, label, and maintainer comment triggers using `opencode-go/muse-ember-1.1-free` for standard feature PRs and `opencode-go/glm-5.3` for `deep-review`-labeled PRs, `/oc-deep` comments, and `release-please--branches--main` pre-release audits.
+
+#### Scenario: Feature PR auto-reviews with fast model unless escalated
+- **WHEN** a contributor opens or marks ready a non-draft feature PR without the `deep-review` label
+- **THEN** OpenCode reviews it once with `opencode-go/muse-ember-1.1-free`, does not re-run automatically on subsequent `synchronize` pushes, and switches to `opencode-go/glm-5.3` if labeled `deep-review` or invoked via `/oc-deep`
+
+#### Scenario: Release Please PR triggers holistic pre-release audit on updates
+- **WHEN** `github-actions[bot]` opens or updates `release-please--branches--main`
+- **THEN** OpenCode checks out full git history and tags (`fetch-depth: 0`) and audits the cumulative commit and diff delta since the previous `v*` tag using `opencode-go/glm-5.3`
+
+#### Scenario: Maintainer comment triggers select the matching review model
+- **WHEN** an `OWNER`, `MEMBER`, or `COLLABORATOR` comments `/oc`, `/opencode`, or `/oc-deep` on a pull request
+- **THEN** `/oc-deep` (and `/oc` or `/opencode` on release or `deep-review`-labeled PRs) runs `opencode-go/glm-5.3`, while `/oc` or `/opencode` on standard PRs runs `opencode-go/muse-ember-1.1-free`
+
+### Requirement: Mise-Managed Custom ARC Runner Image
+The custom ARC runner image (`docker/actions-runner/Dockerfile`, built by `.github/workflows/runner-image.yml` on `main` pushes touching runner files, `mise.toml`, or `site/mise.toml`) SHALL install `mise` and pre-bake the exact repo-pinned tool versions from `mise.toml` and `site/mise.toml` alongside CI-only tools (`govulncheck`, `node`, `@fission-ai/openspec`, and `python`) exposed on `PATH` via `mise` shims while keeping root `mise.toml` Go-only.
+
+#### Scenario: Runner image stays synchronized with repository mise manifests
+- **WHEN** `mise.toml` or `site/mise.toml` is updated on `main`
+- **THEN** `.github/workflows/runner-image.yml` rebuilds and pushes `ghcr.io/bgalush/snowys3-runner` with the updated repo-pinned tool versions verified via `mise` shims
 
 ### Requirement: Automated Release PRs and Changelogs via Release Please
 Merges to `main` SHALL run Google `release-please` on `GITHUB_TOKEN` to maintain an automated Release PR computing the next SemVer version and updating `CHANGELOG.md`; merging that Release PR SHALL tag `vX.Y.Z` and trigger the downstream GoReleaser job within the same GitHub Actions workflow (`if: needs.release-please.outputs.release_created == 'true'`).

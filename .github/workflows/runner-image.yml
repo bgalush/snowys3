@@ -13,6 +13,8 @@ on:
     paths:
       - "docker/actions-runner/**"
       - ".github/workflows/runner-image.yml"
+      - "mise.toml"
+      - "site/mise.toml"
   schedule:
     - cron: "0 3 * * 0"
 
@@ -60,7 +62,7 @@ jobs:
         id: push
         uses: docker/build-push-action@v6
         with:
-          context: docker/actions-runner
+          context: .
           file: docker/actions-runner/Dockerfile
           platforms: linux/amd64
           push: true
