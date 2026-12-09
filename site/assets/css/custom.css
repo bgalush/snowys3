@@ -164,6 +164,7 @@ html.dark .hextra-nav-container-blur {
 
 /* Footer */
 .hextra-footer {
+  display: none !important;
   background-color: var(--hl-surface-low) !important;
   border-top: 1px solid var(--hl-outline-variant);
   color: var(--hl-on-surface-variant);
@@ -569,6 +570,12 @@ body:has(.hl-landing) .hextra-nav-container {
   color-scheme: only dark;
 }
 
+@media (max-width: 767px) {
+  .hl-hero-img {
+    object-position: 92% 45%;
+  }
+}
+
 .hl-hero-scrim {
   position: absolute;
   inset: 0;
@@ -630,7 +637,7 @@ body:has(.hl-landing) .hextra-nav-container {
 .hl-hero-title {
   margin: 0;
   font-family: var(--hl-font-display);
-  font-size: clamp(2rem, 5vw, 3.6rem);
+  font-size: clamp(2.4rem, 8vw, 3.6rem);
   line-height: 1.08;
   letter-spacing: -0.02em;
   font-weight: 400;
@@ -642,6 +649,7 @@ body:has(.hl-landing) .hextra-nav-container {
 .hl-hero-title em {
   font-style: italic;
   font-weight: 400;
+  white-space: nowrap;
 }
 
 .hl-hero-btn {
@@ -705,9 +713,13 @@ html.dark .hl-card {
 /* Quickstart split grid */
 .hl-split {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2rem;
   align-items: start;
+}
+
+.hl-split > * {
+  min-width: 0;
 }
 
 @media (min-width: 1024px) {
@@ -804,6 +816,7 @@ html.dark .hl-card {
 
 .hl-mark {
   display: inline;
+  white-space: nowrap;
   color: var(--hl-on-surface);
   font-weight: 500;
   padding: 0.04em 0.24em;
@@ -813,8 +826,8 @@ html.dark .hl-card {
   background: linear-gradient(
     104deg,
     transparent 0.8%,
-    rgba(209, 73, 91, 0.24) 2.5%,
-    rgba(168, 42, 54, 0.16) 96.5%,
+    rgba(209, 73, 91, 0.2) 2.5%,
+    rgba(209, 73, 91, 0.2) 96.5%,
     transparent 99%
   );
 }
@@ -823,8 +836,8 @@ html.dark .hl-mark {
   background: linear-gradient(
     104deg,
     transparent 0.8%,
-    rgba(212, 136, 132, 0.24) 2.5%,
-    rgba(140, 54, 57, 0.24) 96.5%,
+    rgba(212, 136, 132, 0.22) 2.5%,
+    rgba(212, 136, 132, 0.22) 96.5%,
     transparent 99%
   );
 }
@@ -1061,7 +1074,7 @@ html.dark .hl-code-copy:hover {
   padding-top: 1.75rem;
   border-top: 1px solid var(--hl-outline-variant);
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .hl-bucket-item {
@@ -1124,7 +1137,7 @@ html.dark .hl-code-copy:hover {
 /* S3 Compatibility Ledger */
 .hl-ledger-grid {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2rem;
   align-items: start;
 }
