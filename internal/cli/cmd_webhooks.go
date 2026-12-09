@@ -331,18 +331,30 @@ func newWebhookTestCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, path, nil, &res); err != nil {
 				return err
 			}
+			var renderErr error
 			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, res)
+				renderErr = WriteStructured(cmd.OutOrStdout(), cfg.Output, res)
+			} else {
+				rows := [][2]string{
+					{"DELIVERED", strconv.FormatBool(res.Delivered)},
+					{"STATUS_CODE", strconv.Itoa(res.StatusCode)},
+					{"LATENCY_MS", strconv.FormatInt(res.LatencyMS, 10)},
+				}
+				if res.Error != "" {
+					rows = append(rows, [2]string{"ERROR", res.Error})
+				}
+				renderErr = WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, rows)
 			}
-			rows := [][2]string{
-				{"DELIVERED", strconv.FormatBool(res.Delivered)},
-				{"STATUS_CODE", strconv.Itoa(res.StatusCode)},
-				{"LATENCY_MS", strconv.FormatInt(res.LatencyMS, 10)},
+			if renderErr != nil {
+				return renderErr
 			}
-			if res.Error != "" {
-				rows = append(rows, [2]string{"ERROR", res.Error})
+			if !res.Delivered {
+				if res.Error != "" {
+					return fmt.Errorf("webhook test delivery failed: %s", res.Error)
+				}
+				return fmt.Errorf("webhook test delivery failed (HTTP %d)", res.StatusCode)
 			}
-			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, rows)
+			return nil
 		},
 	}
 

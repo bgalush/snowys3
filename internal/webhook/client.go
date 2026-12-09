@@ -62,7 +62,7 @@ type Request struct {
 	Body        []byte
 	Headers     http.Header
 	Secret      []byte
-	AuthToken   string
+	AuthToken   []byte
 	DeliveryID  string
 	Timestamp   time.Time
 	CloudEvents *CloudEventsMeta
@@ -252,8 +252,9 @@ func (c *Client) Post(ctx context.Context, req Request) (Response, error) {
 			return Response{}, err
 		}
 	}
-	if req.AuthToken != "" {
-		SetBearerAuth(httpReq.Header, req.AuthToken)
+	if len(req.AuthToken) > 0 {
+		SetBearerAuthBytes(httpReq.Header, req.AuthToken)
+		defer httpReq.Header.Del("Authorization")
 	}
 	if req.CloudEvents != nil {
 		ce := *req.CloudEvents

@@ -176,6 +176,24 @@ func SetBearerAuth(headers http.Header, token string) {
 	headers.Set("Authorization", "Bearer "+trimmed)
 }
 
+// SetBearerAuthBytes sets the Authorization: Bearer <token> header from a byte slice
+// so callers can keep decrypted tokens in clearable []byte buffers up to the Go
+// net/http http.Header (map[string][]string) boundary.
+func SetBearerAuthBytes(headers http.Header, token []byte) {
+	if headers == nil {
+		return
+	}
+	trimmed := bytes.TrimSpace(token)
+	if len(trimmed) == 0 {
+		return
+	}
+	buf := make([]byte, len("Bearer ")+len(trimmed))
+	copy(buf, "Bearer ")
+	copy(buf[len("Bearer "):], trimmed)
+	headers.Set("Authorization", string(buf))
+	clear(buf)
+}
+
 func computeHMAC(key []byte, deliveryID, unixSec string, body []byte) []byte {
 	mac := hmac.New(sha256.New, key)
 	_, _ = mac.Write([]byte(deliveryID))

@@ -114,6 +114,7 @@ func TestWebhookCLILiveCRUDTestAndRoleCatalog(t *testing.T) {
 
 	var (
 		mu       sync.Mutex
+		failNext bool
 		gotHdrs  http.Header
 		gotBody  []byte
 		hitCount int
@@ -124,7 +125,12 @@ func TestWebhookCLILiveCRUDTestAndRoleCatalog(t *testing.T) {
 		hitCount++
 		gotHdrs = r.Header.Clone()
 		gotBody = body
+		shouldFail := failNext
 		mu.Unlock()
+		if shouldFail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer receiver.Close()
@@ -262,6 +268,28 @@ func TestWebhookCLILiveCRUDTestAndRoleCatalog(t *testing.T) {
 	if hdrs.Get("Authorization") != "Bearer "+authToken {
 		t.Fatalf("CLI test event Authorization = %q", hdrs.Get("Authorization"))
 	}
+
+	// Failed delivery (`delivered: false`) MUST exit non-zero while still rendering structured output on stdout.
+	mu.Lock()
+	failNext = true
+	mu.Unlock()
+	code, stdout, stderr = runCLICommand(t, "webhook", "test", "ops-hook", "-o", "json")
+	if code == 0 {
+		t.Fatalf("expected non-zero exit on failed webhook test delivery, got stdout=%s stderr=%s", stdout, stderr)
+	}
+	var failRes apiWebhookTestResult
+	if err := json.Unmarshal([]byte(stdout), &failRes); err != nil {
+		t.Fatalf("unmarshal failed webhook test output: %v (%s)", err, stdout)
+	}
+	if failRes.Delivered || failRes.StatusCode != http.StatusInternalServerError || failRes.Error == "" {
+		t.Fatalf("unexpected failed webhook test result: %+v", failRes)
+	}
+	if !strings.Contains(stderr, "webhook test delivery failed") {
+		t.Fatalf("expected failure error on stderr, got %q", stderr)
+	}
+	mu.Lock()
+	failNext = false
+	mu.Unlock()
 
 	// Create member user, login in separate profile, verify redacted catalog view!
 	if code, _, stderr := runCLICommand(t, "user", "create", "alice", "--kind=human", "--role=member", "--password=alice-password-123"); code != 0 {

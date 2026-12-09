@@ -339,7 +339,10 @@ func initWebhookSecretCodec(opts Options) *webhook.SecretCodec {
 	if opts.WebhookSecretCodec != nil {
 		return opts.WebhookSecretCodec
 	}
-	if opts.HasPersistentSecretKey && opts.SecretKey != "" {
+	if opts.HasPersistentSecretKey {
+		if opts.SecretKey == "" {
+			return nil
+		}
 		codec, err := webhook.NewSecretCodec(true, opts.SecretKey, opts.PreviousSecretKeys...)
 		if err != nil {
 			panic(fmt.Errorf("services: initialize webhook secret codec: %w", err))

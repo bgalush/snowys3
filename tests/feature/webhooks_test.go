@@ -261,6 +261,16 @@ func TestWebhookProductionUnkeyedRejectsSecretsAndHTTP(t *testing.T) {
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("PATCH adding secret without --secret-key = %d %s, want 422", rec.Code, rec.Body.String())
 	}
+
+	// Testing a webhook that has a pre-existing encrypted secret while no key is configured
+	// returns a clear 422 distinguishing "no secret key is configured" from a wrong key.
+	if _, err := db.Exec(srv.App.Context(t.Context()), `UPDATE webhooks SET encrypted_secret = 'encv1:AAAA' WHERE name = 'open-hook'`); err != nil {
+		t.Fatalf("seed encrypted_secret: %v", err)
+	}
+	rec = doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/webhooks/open-hook/test", token, ``)
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "no secret key is configured") {
+		t.Fatalf("POST /test unkeyed encrypted webhook = %d %s, want 422 mentioning no secret key is configured", rec.Code, rec.Body.String())
+	}
 }
 
 func TestWebhookControlAuditAndStrictFailClosed(t *testing.T) {

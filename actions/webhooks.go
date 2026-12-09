@@ -329,29 +329,17 @@ func TestWebhook(ctx context.Context, name, requestID string) (WebhookTestResult
 		return WebhookTestResult{}, errors.New("webhook client is not initialized")
 	}
 
-	var secretBytes []byte
-	if target.EncryptedSecret != "" {
-		if svc.WebhookSecretCodec == nil {
-			return WebhookTestResult{}, web.Errorf(http.StatusUnprocessableEntity, "Unable to decrypt webhook signing secret without a configured secret key.")
-		}
-		secretBytes, err = svc.WebhookSecretCodec.DecodeSecret(target.Name, webhook.SecretFieldSigning, target.EncryptedSecret)
-		if err != nil {
-			return WebhookTestResult{}, web.Errorf(http.StatusUnprocessableEntity, "Unable to decrypt webhook signing secret with the configured secret key.")
-		}
-		defer clear(secretBytes)
+	secretBytes, err := decryptWebhookField(svc, target.Name, webhook.SecretFieldSigning, "signing secret", target.EncryptedSecret)
+	if err != nil {
+		return WebhookTestResult{}, err
 	}
+	defer clear(secretBytes)
 
-	var tokenBytes []byte
-	if target.EncryptedAuthToken != "" {
-		if svc.WebhookSecretCodec == nil {
-			return WebhookTestResult{}, web.Errorf(http.StatusUnprocessableEntity, "Unable to decrypt webhook auth token without a configured secret key.")
-		}
-		tokenBytes, err = svc.WebhookSecretCodec.DecodeSecret(target.Name, webhook.SecretFieldAuthToken, target.EncryptedAuthToken)
-		if err != nil {
-			return WebhookTestResult{}, web.Errorf(http.StatusUnprocessableEntity, "Unable to decrypt webhook auth token with the configured secret key.")
-		}
-		defer clear(tokenBytes)
+	tokenBytes, err := decryptWebhookField(svc, target.Name, webhook.SecretFieldAuthToken, "auth token", target.EncryptedAuthToken)
+	if err != nil {
+		return WebhookTestResult{}, err
 	}
+	defer clear(tokenBytes)
 
 	now := date.Now(ctx).UTC()
 	deliveryID := webhook.GenerateDeliveryID()
@@ -377,7 +365,7 @@ func TestWebhook(ctx context.Context, name, requestID string) (WebhookTestResult
 		ContentType: "application/json",
 		Body:        body,
 		Secret:      secretBytes,
-		AuthToken:   string(tokenBytes),
+		AuthToken:   tokenBytes,
 		DeliveryID:  deliveryID,
 		Timestamp:   now,
 		CloudEvents: &webhook.CloudEventsMeta{
@@ -460,4 +448,21 @@ func encryptWebhookField(svc *services.Services, name, field, plaintext string) 
 		return "", fmt.Errorf("encrypt webhook %s: %w", field, err)
 	}
 	return encoded, nil
+}
+
+func decryptWebhookField(svc *services.Services, name, field, label, stored string) ([]byte, error) {
+	if stored == "" {
+		return nil, nil
+	}
+	if svc == nil || svc.WebhookSecretCodec == nil || !svc.WebhookSecretCodec.Enabled() {
+		return nil, web.Errorf(http.StatusUnprocessableEntity, "Unable to decrypt webhook %s: no secret key is configured.", label)
+	}
+	plain, err := svc.WebhookSecretCodec.DecodeSecret(name, field, stored)
+	if err != nil {
+		if errors.Is(err, webhook.ErrMissingSecretKey) {
+			return nil, web.Errorf(http.StatusUnprocessableEntity, "Unable to decrypt webhook %s: no secret key is configured.", label)
+		}
+		return nil, web.Errorf(http.StatusUnprocessableEntity, "Unable to decrypt webhook %s with the configured current or previous secret keys.", label)
+	}
+	return plain, nil
 }

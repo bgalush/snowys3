@@ -11,6 +11,7 @@ import (
 	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/sqlitex"
+	"github.com/bgalush/snowys3/internal/webhook"
 )
 
 // DefaultRotateBatchSize is the default number of rows processed per bounded
@@ -533,7 +534,7 @@ func prepareWebhookUpdates(codec WebhookRewrapper, rows []webhookRotateRow) (upd
 	updates = make([]webhookRotateUpdate, 0, len(rows))
 
 	for _, row := range rows {
-		newSecret, secretRotated, err := codec.ReencodeSecret(row.Name, "secret", row.EncryptedSecret)
+		newSecret, secretRotated, err := codec.ReencodeSecret(row.Name, webhook.SecretFieldSigning, row.EncryptedSecret)
 		if err != nil {
 			failedNames = append(failedNames, row.Name)
 			if firstErr == nil {
@@ -541,7 +542,7 @@ func prepareWebhookUpdates(codec WebhookRewrapper, rows []webhookRotateRow) (upd
 			}
 			continue
 		}
-		newToken, tokenRotated, err := codec.ReencodeSecret(row.Name, "auth_token", row.EncryptedAuthToken)
+		newToken, tokenRotated, err := codec.ReencodeSecret(row.Name, webhook.SecretFieldAuthToken, row.EncryptedAuthToken)
 		if err != nil {
 			failedNames = append(failedNames, row.Name)
 			if firstErr == nil {
