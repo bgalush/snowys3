@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   pr-title:
     name: Conventional PR Title
@@ -21,18 +25,69 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  verify:
-    name: Lint, Validate Specs, Test & Build
+  lint-and-spec:
+    name: Lint, Vet, Vulncheck & OpenSpec
     runs-on: alvo-gvisor
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v7
+      - name: Detect pre-baked tools
+        id: tools
+        run: |
+          want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
+          want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
+          prebaked_go="false"
+          if command -v go >/dev/null 2>&1; then
+            have_go=$(go env GOVERSION | sed 's/^go//')
+            have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
+            if [ "$have_mm" = "$want_mm" ]; then
+              if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
+                prebaked_go="true"
+                echo "goversion=${have_go}" >> "$GITHUB_OUTPUT"
+                echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+                echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+                echo "Using pre-baked Go ${have_go}"
+              fi
+            fi
+          fi
+          echo "prebaked_go=${prebaked_go}" >> "$GITHUB_OUTPUT"
+
+          prebaked_lint="false"
+          if command -v golangci-lint >/dev/null 2>&1 && golangci-lint version 2>/dev/null | grep -q '2\.15\.0'; then
+            prebaked_lint="true"
+            echo "Using pre-baked golangci-lint 2.15.0"
+          fi
+          echo "prebaked_lint=${prebaked_lint}" >> "$GITHUB_OUTPUT"
+
+          prebaked_openspec="false"
+          if command -v openspec >/dev/null 2>&1; then
+            prebaked_openspec="true"
+            echo "Using pre-baked openspec"
+          fi
+          echo "prebaked_openspec=${prebaked_openspec}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go (fallback)
+        if: steps.tools.outputs.prebaked_go != 'true'
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
 
-      - uses: actions/setup-node@v7
+      - name: Restore Go caches (pre-baked Go)
+        if: steps.tools.outputs.prebaked_go == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.tools.outputs.gomodcache }}
+            ${{ steps.tools.outputs.gocache }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.goversion }}-
+
+      - name: Setup Node (fallback for OpenSpec)
+        if: steps.tools.outputs.prebaked_openspec != 'true'
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
 
@@ -48,32 +103,244 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-      - name: Run golangci-lint
+      - name: Run golangci-lint (pre-baked)
+        if: steps.tools.outputs.prebaked_lint == 'true'
+        run: golangci-lint run
+
+      - name: Run golangci-lint (fallback)
+        if: steps.tools.outputs.prebaked_lint != 'true'
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15.0
 
-      - name: Report high cognitive complexity (>35)
+      - name: Report high cognitive complexity (>35) (pre-baked)
+        if: steps.tools.outputs.prebaked_lint == 'true'
+        run: golangci-lint run --config .golangci-complexity.yml --issues-exit-code 0
+
+      - name: Report high cognitive complexity (>35) (fallback)
+        if: steps.tools.outputs.prebaked_lint != 'true'
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15.0
           args: --config .golangci-complexity.yml --issues-exit-code 0
 
       - name: Run govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+        run: |
+          if command -v govulncheck >/dev/null 2>&1; then
+            govulncheck ./...
+          else
+            go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+          fi
 
       - name: Validate OpenSpec specifications
-        run: npx --yes @fission-ai/openspec validate --all --strict
-
-      - name: Run Go test suite with race detector
-        run: go test -race -timeout 20m ./...
-
-      - name: Build static binary
-        env:
-          CGO_ENABLED: "0"
         run: |
-          go build -ldflags="-s -w" -o target/snowy ./cmd/snowy
-          ./target/snowy version
+          if command -v openspec >/dev/null 2>&1; then
+            openspec validate --all --strict
+          else
+            npx --yes @fission-ai/openspec validate --all --strict
+          fi
+
+  test-unit:
+    name: Test (Unit)
+    runs-on: alvo-gvisor
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Detect pre-baked Go toolchain
+        id: go-env
+        run: |
+          want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
+          want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
+          prebaked_go="false"
+          if command -v go >/dev/null 2>&1; then
+            have_go=$(go env GOVERSION | sed 's/^go//')
+            have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
+            if [ "$have_mm" = "$want_mm" ]; then
+              if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
+                prebaked_go="true"
+                echo "goversion=${have_go}" >> "$GITHUB_OUTPUT"
+                echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+                echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+                echo "Using pre-baked Go ${have_go}"
+              fi
+            fi
+          fi
+          echo "prebaked_go=${prebaked_go}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go (fallback)
+        if: steps.go-env.outputs.prebaked_go != 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Restore Go caches (pre-baked Go)
+        if: steps.go-env.outputs.prebaked_go == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.go-env.outputs.gomodcache }}
+            ${{ steps.go-env.outputs.gocache }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-
+
+      - name: Run unit tests with race detector
+        run: |
+          mapfile -t pkgs < <(go list ./... | grep -vE '^github\.com/bgalush/snowys3/(internal/storage/cas|internal/cli|tests/feature|tests/integration|tests/cli)(/|$)')
+          if [ "${#pkgs[@]}" -eq 0 ]; then
+            echo "No unit test packages matched" >&2
+            exit 1
+          fi
+          go test -race -timeout 15m "${pkgs[@]}"
+
+  test-cas:
+    name: Test (CAS & Property)
+    runs-on: alvo-gvisor
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Detect pre-baked Go toolchain
+        id: go-env
+        run: |
+          want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
+          want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
+          prebaked_go="false"
+          if command -v go >/dev/null 2>&1; then
+            have_go=$(go env GOVERSION | sed 's/^go//')
+            have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
+            if [ "$have_mm" = "$want_mm" ]; then
+              if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
+                prebaked_go="true"
+                echo "goversion=${have_go}" >> "$GITHUB_OUTPUT"
+                echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+                echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+                echo "Using pre-baked Go ${have_go}"
+              fi
+            fi
+          fi
+          echo "prebaked_go=${prebaked_go}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go (fallback)
+        if: steps.go-env.outputs.prebaked_go != 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Restore Go caches (pre-baked Go)
+        if: steps.go-env.outputs.prebaked_go == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.go-env.outputs.gomodcache }}
+            ${{ steps.go-env.outputs.gocache }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-
+
+      - name: Run CAS & property tests with race detector
+        run: go test -race -timeout 15m ./internal/storage/cas/...
+
+  test-integration-feature:
+    name: Test (Feature & Integration)
+    runs-on: alvo-gvisor
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Detect pre-baked Go toolchain
+        id: go-env
+        run: |
+          want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
+          want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
+          prebaked_go="false"
+          if command -v go >/dev/null 2>&1; then
+            have_go=$(go env GOVERSION | sed 's/^go//')
+            have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
+            if [ "$have_mm" = "$want_mm" ]; then
+              if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
+                prebaked_go="true"
+                echo "goversion=${have_go}" >> "$GITHUB_OUTPUT"
+                echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+                echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+                echo "Using pre-baked Go ${have_go}"
+              fi
+            fi
+          fi
+          echo "prebaked_go=${prebaked_go}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go (fallback)
+        if: steps.go-env.outputs.prebaked_go != 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Restore Go caches (pre-baked Go)
+        if: steps.go-env.outputs.prebaked_go == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.go-env.outputs.gomodcache }}
+            ${{ steps.go-env.outputs.gocache }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-
+
+      - name: Run feature and integration tests with race detector
+        run: go test -race -timeout 15m ./tests/feature/... ./tests/integration/...
+
+  test-cli:
+    name: Test (CLI)
+    runs-on: alvo-gvisor
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Detect pre-baked Go toolchain
+        id: go-env
+        run: |
+          want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
+          want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
+          prebaked_go="false"
+          if command -v go >/dev/null 2>&1; then
+            have_go=$(go env GOVERSION | sed 's/^go//')
+            have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
+            if [ "$have_mm" = "$want_mm" ]; then
+              if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
+                prebaked_go="true"
+                echo "goversion=${have_go}" >> "$GITHUB_OUTPUT"
+                echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+                echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+                echo "Using pre-baked Go ${have_go}"
+              fi
+            fi
+          fi
+          echo "prebaked_go=${prebaked_go}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go (fallback)
+        if: steps.go-env.outputs.prebaked_go != 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Restore Go caches (pre-baked Go)
+        if: steps.go-env.outputs.prebaked_go == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.go-env.outputs.gomodcache }}
+            ${{ steps.go-env.outputs.gocache }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-
+
+      - name: Run CLI tests with race detector
+        run: go test -race -timeout 15m ./internal/cli/... ./tests/cli/...
 
   s3-conformance:
     name: S3 Compatibility Ratchet (Tigris)
@@ -82,19 +349,64 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v7
+      - name: Detect pre-baked Go and Python toolchains
+        id: tools
+        run: |
+          want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
+          want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
+          prebaked_go="false"
+          if command -v go >/dev/null 2>&1; then
+            have_go=$(go env GOVERSION | sed 's/^go//')
+            have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
+            if [ "$have_mm" = "$want_mm" ]; then
+              if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
+                prebaked_go="true"
+                echo "goversion=${have_go}" >> "$GITHUB_OUTPUT"
+                echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+                echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+                echo "Using pre-baked Go ${have_go}"
+              fi
+            fi
+          fi
+          echo "prebaked_go=${prebaked_go}" >> "$GITHUB_OUTPUT"
+
+          prebaked_python="false"
+          if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)'; then
+            prebaked_python="true"
+            echo "Using pre-baked $(python3 --version)"
+          fi
+          echo "prebaked_python=${prebaked_python}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go (fallback)
+        if: steps.tools.outputs.prebaked_go != 'true'
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
 
-      - uses: actions/setup-python@v5
+      - name: Restore Go caches (pre-baked Go)
+        if: steps.tools.outputs.prebaked_go == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.tools.outputs.gomodcache }}
+            ${{ steps.tools.outputs.gocache }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.goversion }}-
+
+      - name: Setup Python (fallback)
+        if: steps.tools.outputs.prebaked_python != 'true'
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Build static binary
         env:
           CGO_ENABLED: "0"
-        run: go build -ldflags="-s -w" -o target/snowy ./cmd/snowy
+        run: |
+          go build -ldflags="-s -w" -o target/snowy ./cmd/snowy
+          ./target/snowy version
 
       - name: Run Tigris S3 compatibility suite and enforce pass-list ratchet
         env:
