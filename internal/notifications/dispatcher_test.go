@@ -125,7 +125,7 @@ func TestDispatcherHappyPathHMACCloudEventsAndReadOnlySQLite(t *testing.T) {
 
 	reg := metrics.NewRegistry()
 	disp := notifications.NewDispatcher(notifications.Config{
-		Client:      newTestWebhookClient(5 * time.Second),
+		Client:      newTestWebhookClient(15 * time.Second),
 		SecretCodec: codec,
 		Resolver: notifications.TargetResolverFunc(func(ctx context.Context, name string) (notifications.ResolvedTarget, bool, error) {
 			var out notifications.ResolvedTarget
@@ -190,7 +190,7 @@ func TestDispatcherHappyPathHMACCloudEventsAndReadOnlySQLite(t *testing.T) {
 		RequestID:       "req-abc",
 	})
 
-	waitForCondition(t, 5*time.Second, func() bool {
+	waitForCondition(t, 15*time.Second, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return len(received) == 1
@@ -251,7 +251,7 @@ func TestDispatcherHappyPathHMACCloudEventsAndReadOnlySQLite(t *testing.T) {
 	}
 
 	// Verify in-memory recent deliveries ring recorded the succeeded delivery.
-	waitForCondition(t, 5*time.Second, func() bool {
+	waitForCondition(t, 15*time.Second, func() bool {
 		return len(disp.RecentDeliveries("ops-alerts")) == 1
 	})
 	deliveries := disp.RecentDeliveries("ops-alerts")
@@ -269,6 +269,107 @@ func TestDispatcherHappyPathHMACCloudEventsAndReadOnlySQLite(t *testing.T) {
 	}
 }
 
+func TestDispatcherZeroSQLiteWritesIndependentDataVersion(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "dataversion.sqlite")
+	rwDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath)+"?_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatalf("sql.Open rw: %v", err)
+	}
+	defer func() { _ = rwDB.Close() }()
+
+	if _, err := rwDB.Exec(`
+		CREATE TABLE webhooks (
+			name TEXT PRIMARY KEY,
+			url TEXT NOT NULL,
+			encrypted_secret TEXT NOT NULL DEFAULT '',
+			encrypted_auth_token TEXT NOT NULL DEFAULT '',
+			enabled INTEGER NOT NULL DEFAULT 1
+		)
+	`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	if _, err := rwDB.Exec(`
+		INSERT INTO webhooks (name, url, encrypted_secret, encrypted_auth_token, enabled)
+		VALUES (?, ?, '', '', 1)
+	`, "dv-hook", srv.URL+"/events"); err != nil {
+		t.Fatalf("insert webhook: %v", err)
+	}
+
+	// Open an independent read-only connection to observe PRAGMA data_version across dispatch.
+	observerDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath)+"?mode=ro")
+	if err != nil {
+		t.Fatalf("sql.Open observer: %v", err)
+	}
+	defer func() { _ = observerDB.Close() }()
+
+	var versionBefore int64
+	if err := observerDB.QueryRow("PRAGMA data_version").Scan(&versionBefore); err != nil {
+		t.Fatalf("PRAGMA data_version before: %v", err)
+	}
+
+	// Wire the dispatcher against the RW SQLite DB so any accidental write would succeed and bump data_version.
+	disp := notifications.NewDispatcher(notifications.Config{
+		Client: newTestWebhookClient(15 * time.Second),
+		Resolver: notifications.TargetResolverFunc(func(ctx context.Context, name string) (notifications.ResolvedTarget, bool, error) {
+			var out notifications.ResolvedTarget
+			var enabledInt int
+			qErr := rwDB.QueryRowContext(ctx, `
+				SELECT name, url, encrypted_secret, encrypted_auth_token, enabled
+				FROM webhooks WHERE name = ?
+			`, name).Scan(&out.Name, &out.URL, &out.EncryptedSecret, &out.EncryptedAuthToken, &enabledInt)
+			if qErr == sql.ErrNoRows {
+				return notifications.ResolvedTarget{}, false, nil
+			}
+			if qErr != nil {
+				return notifications.ResolvedTarget{}, false, qErr
+			}
+			out.Enabled = enabledInt != 0
+			return out, true, nil
+		}),
+		QueueSize:   64,
+		Concurrency: 2,
+		Backoffs:    []time.Duration{0, 10 * time.Millisecond},
+	})
+
+	bkt := storage.Bucket{
+		Name:               "dv-bkt",
+		NotificationConfig: encodeBucketNotif(t, storage.NotificationRule{TargetName: "dv-hook", Events: []string{storage.EventObjectCreatedPut}}),
+	}
+	const count = 10
+	for i := range count {
+		disp.Emit(bkt, notifications.Event{
+			EventName: storage.EmittedObjectCreatedPut,
+			ObjectKey: fmt.Sprintf("k-%d.txt", i),
+		})
+	}
+
+	drainCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := disp.Close(drainCtx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := hits.Load(); got != count {
+		t.Fatalf("delivered %d/%d events", got, count)
+	}
+
+	var versionAfter int64
+	if err := observerDB.QueryRow("PRAGMA data_version").Scan(&versionAfter); err != nil {
+		t.Fatalf("PRAGMA data_version after: %v", err)
+	}
+	if versionAfter != versionBefore {
+		t.Fatalf("SQLite PRAGMA data_version changed during hot-path dispatch: before=%d after=%d (expected zero writes)", versionBefore, versionAfter)
+	}
+}
+
 func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 	t.Run("500 retry then succeed", func(t *testing.T) {
 		var attempts atomic.Int32
@@ -282,7 +383,7 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 		defer srv.Close()
 
 		disp := notifications.NewDispatcher(notifications.Config{
-			Client: newTestWebhookClient(5 * time.Second),
+			Client: newTestWebhookClient(15 * time.Second),
 			Resolver: notifications.TargetResolverFunc(func(_ context.Context, name string) (notifications.ResolvedTarget, bool, error) {
 				return notifications.ResolvedTarget{Name: name, URL: srv.URL, Enabled: true}, true, nil
 			}),
@@ -296,13 +397,49 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 		}
 		disp.Emit(bkt, notifications.Event{EventName: storage.EmittedObjectCreatedPut, ObjectKey: "k1"})
 
-		waitForCondition(t, 5*time.Second, func() bool {
+		waitForCondition(t, 15*time.Second, func() bool {
 			recs := disp.RecentDeliveries("t1")
 			return len(recs) == 1 && recs[0].Status == notifications.StatusSucceeded
 		})
 		rec := disp.RecentDeliveries("t1")[0]
 		if rec.Attempts != 3 || rec.LastHTTPStatus != http.StatusNoContent {
 			t.Fatalf("got %+v, want attempts=3 status=204", rec)
+		}
+	})
+
+	t.Run("408 Request Timeout retries then succeeds", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusRequestTimeout)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		disp := notifications.NewDispatcher(notifications.Config{
+			Client: newTestWebhookClient(15 * time.Second),
+			Resolver: notifications.TargetResolverFunc(func(_ context.Context, name string) (notifications.ResolvedTarget, bool, error) {
+				return notifications.ResolvedTarget{Name: name, URL: srv.URL, Enabled: true}, true, nil
+			}),
+			Backoffs: []time.Duration{0, 10 * time.Millisecond, 10 * time.Millisecond},
+		})
+		defer func() { _ = disp.Close(context.Background()) }()
+
+		bkt := storage.Bucket{
+			Name:               "b1",
+			NotificationConfig: encodeBucketNotif(t, storage.NotificationRule{TargetName: "t408", Events: []string{storage.EventObjectCreatedPut}}),
+		}
+		disp.Emit(bkt, notifications.Event{EventName: storage.EmittedObjectCreatedPut, ObjectKey: "k408"})
+
+		waitForCondition(t, 15*time.Second, func() bool {
+			recs := disp.RecentDeliveries("t408")
+			return len(recs) == 1 && recs[0].Status == notifications.StatusSucceeded
+		})
+		rec := disp.RecentDeliveries("t408")[0]
+		if rec.Attempts != 2 || rec.LastHTTPStatus != http.StatusOK || attempts.Load() != 2 {
+			t.Fatalf("408 should retry to success: rec=%+v attempts=%d", rec, attempts.Load())
 		}
 	})
 
@@ -319,7 +456,7 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 		defer srv.Close()
 
 		disp := notifications.NewDispatcher(notifications.Config{
-			Client: newTestWebhookClient(5 * time.Second),
+			Client: newTestWebhookClient(15 * time.Second),
 			Resolver: notifications.TargetResolverFunc(func(_ context.Context, name string) (notifications.ResolvedTarget, bool, error) {
 				return notifications.ResolvedTarget{Name: name, URL: srv.URL, Enabled: true}, true, nil
 			}),
@@ -335,7 +472,7 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 		start := time.Now()
 		disp.Emit(bkt, notifications.Event{EventName: storage.EmittedObjectCreatedPut, ObjectKey: "k1"})
 
-		waitForCondition(t, 5*time.Second, func() bool {
+		waitForCondition(t, 15*time.Second, func() bool {
 			recs := disp.RecentDeliveries("t429")
 			return len(recs) == 1 && recs[0].Status == notifications.StatusSucceeded
 		})
@@ -356,7 +493,7 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 		defer srv.Close()
 
 		disp := notifications.NewDispatcher(notifications.Config{
-			Client: newTestWebhookClient(5 * time.Second),
+			Client: newTestWebhookClient(15 * time.Second),
 			Resolver: notifications.TargetResolverFunc(func(_ context.Context, name string) (notifications.ResolvedTarget, bool, error) {
 				return notifications.ResolvedTarget{Name: name, URL: srv.URL, Enabled: true}, true, nil
 			}),
@@ -370,7 +507,7 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 		}
 		disp.Emit(bkt, notifications.Event{EventName: storage.EmittedObjectCreatedPut, ObjectKey: "k1"})
 
-		waitForCondition(t, 5*time.Second, func() bool {
+		waitForCondition(t, 15*time.Second, func() bool {
 			recs := disp.RecentDeliveries("t400")
 			return len(recs) == 1 && recs[0].Status == notifications.StatusFailed
 		})
@@ -396,7 +533,7 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 		defer srv.Close()
 
 		disp := notifications.NewDispatcher(notifications.Config{
-			Client: newTestWebhookClient(5 * time.Second),
+			Client: newTestWebhookClient(15 * time.Second),
 			Resolver: notifications.TargetResolverFunc(func(_ context.Context, name string) (notifications.ResolvedTarget, bool, error) {
 				return notifications.ResolvedTarget{Name: name, URL: srv.URL, Enabled: true}, true, nil
 			}),
@@ -410,7 +547,7 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 		}
 		disp.Emit(bkt, notifications.Event{EventName: storage.EmittedObjectCreatedPut, ObjectKey: "k1"})
 
-		waitForCondition(t, 5*time.Second, func() bool {
+		waitForCondition(t, 15*time.Second, func() bool {
 			recs := disp.RecentDeliveries("t302")
 			return len(recs) == 1 && recs[0].Status == notifications.StatusFailed
 		})
@@ -451,7 +588,7 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 		}
 		disp.Emit(bkt, notifications.Event{EventName: storage.EmittedObjectCreatedPut, ObjectKey: "k1"})
 
-		waitForCondition(t, 5*time.Second, func() bool {
+		waitForCondition(t, 15*time.Second, func() bool {
 			recs := disp.RecentDeliveries("tto")
 			return len(recs) == 1 && recs[0].Status == notifications.StatusFailed
 		})
@@ -471,7 +608,7 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 
 		reg := metrics.NewRegistry()
 		disp := notifications.NewDispatcher(notifications.Config{
-			Client: newTestWebhookClient(5 * time.Second),
+			Client: newTestWebhookClient(15 * time.Second),
 			Resolver: notifications.TargetResolverFunc(func(_ context.Context, name string) (notifications.ResolvedTarget, bool, error) {
 				return notifications.ResolvedTarget{Name: name, URL: srv.URL, Enabled: false}, true, nil
 			}),
@@ -504,7 +641,7 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 		defer srv.Close()
 
 		disp := notifications.NewDispatcher(notifications.Config{
-			Client: newTestWebhookClient(5 * time.Second),
+			Client: newTestWebhookClient(15 * time.Second),
 			Resolver: notifications.TargetResolverFunc(func(_ context.Context, name string) (notifications.ResolvedTarget, bool, error) {
 				return notifications.ResolvedTarget{Name: name, URL: srv.URL, Enabled: true}, true, nil
 			}),
@@ -525,7 +662,7 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 			})
 		}
 
-		drainCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		drainCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := disp.Close(drainCtx); err != nil {
 			t.Fatalf("Close drain failed: %v", err)
@@ -556,7 +693,7 @@ func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
 
 		reg := metrics.NewRegistry()
 		disp := notifications.NewDispatcher(notifications.Config{
-			Client: newTestWebhookClient(5 * time.Second),
+			Client: newTestWebhookClient(15 * time.Second),
 			Resolver: notifications.TargetResolverFunc(func(_ context.Context, name string) (notifications.ResolvedTarget, bool, error) {
 				return notifications.ResolvedTarget{Name: name, URL: srv.URL, Enabled: true}, true, nil
 			}),

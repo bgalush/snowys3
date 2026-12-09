@@ -176,7 +176,7 @@ func (rc *requestContext) emitObjectTaggingNotification(bkt storage.Bucket, even
 }
 
 func (rc *requestContext) emitObjectRenameNotification(bkt storage.Bucket, srcKey string, destObj storage.Object) {
-	if bkt.NotificationConfig == "" || rc.svc == nil || rc.svc.Notifications == nil {
+	if bkt.NotificationConfig == "" || rc.svc == nil || rc.svc.Notifications == nil || srcKey == destObj.Key {
 		return
 	}
 	rc.emitObjectCreatedNotification(bkt, storage.EmittedObjectCreatedPut, destObj)

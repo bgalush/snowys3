@@ -406,6 +406,34 @@ func TestS3BucketNotificationsAllBackendsAndEvents(t *testing.T) {
 					e.payload.Records[0].S3.Object.Key == "in/posted.txt"
 			})
 
+			// 11b. No-op self-rename MUST NOT emit spurious ObjectCreated/ObjectRemoved events.
+			beforeSelfRename := len(collector.snapshot())
+			if _, err := adminS3.RenameObject(ctx, &s3.RenameObjectInput{
+				Bucket:       aws.String(bucket),
+				Key:          aws.String("in/renamed.txt"),
+				RenameSource: aws.String("in/renamed.txt"),
+			}); err != nil {
+				t.Fatalf("self RenameObject: %v", err)
+			}
+			// Put a sentinel object to ensure any queued events before it would have drained too.
+			if _, err := adminS3.PutObject(ctx, &s3.PutObjectInput{
+				Bucket: aws.String(bucket),
+				Key:    aws.String("in/sentinel.txt"),
+				Body:   strings.NewReader("ok"),
+			}); err != nil {
+				t.Fatalf("PutObject(sentinel): %v", err)
+			}
+			waitForEvent(t, collector, 15*time.Second, func(e capturedEvent) bool {
+				return len(e.payload.Records) == 1 &&
+					e.payload.Records[0].EventName == "ObjectCreated:Put" &&
+					e.payload.Records[0].S3.Object.Key == "in/sentinel.txt"
+			})
+			for _, ev := range collector.snapshot()[beforeSelfRename:] {
+				if len(ev.payload.Records) > 0 && ev.payload.Records[0].S3.Object.Key == "in/renamed.txt" {
+					t.Fatalf("self-rename emitted unexpected event: %+v", ev.payload)
+				}
+			}
+
 			// 12. DeleteObject & DeleteObjects -> ObjectRemoved:Delete
 			if _, err := adminS3.DeleteObject(ctx, &s3.DeleteObjectInput{
 				Bucket: aws.String(bucket),
