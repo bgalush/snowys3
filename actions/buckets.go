@@ -129,7 +129,7 @@ func ListBuckets(ctx context.Context) ([]Bucket, error) {
 				ownerName = new(name)
 			}
 		}
-		out = append(out, bucketToView(b, ownerName))
+		out = append(out, bucketToView(ctx, b, ownerName))
 	}
 	return out, nil
 }
@@ -191,7 +191,7 @@ func ListBucketsPage(ctx context.Context, q PageQuery) (Page[Bucket], error) {
 				ownerName = new(name)
 			}
 		}
-		out = append(out, bucketToView(b, ownerName))
+		out = append(out, bucketToView(ctx, b, ownerName))
 	}
 	return NewPage(out, rawPage.NextCursor), nil
 }
@@ -214,7 +214,7 @@ func GetBucket(ctx context.Context, name string) (Bucket, error) {
 	if err != nil {
 		return Bucket{}, err
 	}
-	return bucketToView(bkt, ownerName), nil
+	return bucketToView(ctx, bkt, ownerName), nil
 }
 
 // CreateBucket creates a new bucket honoring AllowMemberBucketCreate, server
@@ -253,7 +253,7 @@ func CreateBucket(ctx context.Context, in CreateBucketInput) (Bucket, error) {
 		}
 		logger.WarnContext(ctx, "attach live watcher to created bucket failed", "bucket", created.Name, "error", wErr)
 	}
-	return bucketToView(created, new(ownerUser.Username)), nil
+	return bucketToView(ctx, created, new(ownerUser.Username)), nil
 }
 
 // UpdateBucket applies mutable metadata and quota updates to a bucket,
@@ -293,7 +293,7 @@ func UpdateBucket(ctx context.Context, name string, in UpdateBucketInput) (Bucke
 		if oErr != nil {
 			return Bucket{}, oErr
 		}
-		return bucketToView(current, ownerName), nil
+		return bucketToView(ctx, current, ownerName), nil
 	}
 
 	updated, err := svc.Store.UpdateBucket(ctx, updateIn)
@@ -305,7 +305,7 @@ func UpdateBucket(ctx context.Context, name string, in UpdateBucketInput) (Bucke
 	if err != nil {
 		return Bucket{}, err
 	}
-	return bucketToView(updated, ownerName), nil
+	return bucketToView(ctx, updated, ownerName), nil
 }
 
 // DeleteBucketOptions configures optional destructive behavior for DeleteBucketWithOptions.
@@ -739,9 +739,16 @@ func resolveOwnerUsername(ctx context.Context, ownerID *int64) (*string, error) 
 	return nil, nil
 }
 
-func bucketToView(b storage.Bucket, ownerName *string) Bucket {
+func bucketToView(ctx context.Context, b storage.Bucket, ownerName *string) Bucket {
 	corsRules, err := storage.DecodeCORSRulesJSON(b.CORSRules)
-	if err != nil || corsRules == nil {
+	if err != nil {
+		logger := slog.Default()
+		if svc := services.From(ctx); svc != nil && svc.Logger != nil {
+			logger = svc.Logger
+		}
+		logger.WarnContext(ctx, "corrupt stored bucket cors_rules JSON; returning empty rules", "bucket", b.Name, "error", err)
+		corsRules = []storage.CORSRule{}
+	} else if corsRules == nil {
 		corsRules = []storage.CORSRule{}
 	}
 	versioningStatus := b.VersioningStatus

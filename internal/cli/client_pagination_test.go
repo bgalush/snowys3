@@ -21,6 +21,9 @@ func TestListAllPagesTraversesMultiplePagesAndDetectsLoops(t *testing.T) {
 		if r.URL.Query().Get("user") != "alice" {
 			t.Errorf("expected preserved query param user=alice, got %q", r.URL.RawQuery)
 		}
+		if r.URL.Query().Get("limit") != "1000" {
+			t.Errorf("expected listAllPages default limit=1000, got %q", r.URL.RawQuery)
+		}
 		switch r.URL.Query().Get("cursor") {
 		case "":
 			_ = json.NewEncoder(w).Encode(map[string]any{

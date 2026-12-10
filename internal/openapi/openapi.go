@@ -1,9 +1,12 @@
 package openapi
 
 import (
+	"bytes"
 	_ "embed"
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/bgalush/snowys3/internal/build"
 )
@@ -14,8 +17,21 @@ import (
 //go:embed openapi.json
 var Spec []byte
 
+var renderedCache sync.Map // map[string][]byte
+
+func init() {
+	var doc map[string]any
+	if err := json.Unmarshal(Spec, &doc); err != nil {
+		panic(fmt.Sprintf("openapi: embedded openapi.json is invalid JSON: %v", err))
+	}
+	if _, ok := doc["info"].(map[string]any); !ok {
+		panic("openapi: embedded openapi.json is missing top-level info object")
+	}
+}
+
 // Render returns the OpenAPI 3.1.0 JSON document with info.version dynamically set to
-// version (falling back to build.Version when version is empty).
+// version (falling back to build.Version when version is empty). Rendered documents are
+// cached per version string to avoid re-parsing the embedded spec on every request.
 func Render(version string) []byte {
 	v := strings.TrimSpace(version)
 	if v == "" {
@@ -25,16 +41,24 @@ func Render(version string) []byte {
 		v = "dev"
 	}
 
+	if cached, ok := renderedCache.Load(v); ok {
+		return bytes.Clone(cached.([]byte))
+	}
+
 	var doc map[string]any
 	if err := json.Unmarshal(Spec, &doc); err != nil {
-		return Spec
+		panic(fmt.Sprintf("openapi: failed to unmarshal embedded spec: %v", err))
 	}
-	if info, ok := doc["info"].(map[string]any); ok {
-		info["version"] = v
+	info, ok := doc["info"].(map[string]any)
+	if !ok {
+		panic("openapi: embedded spec missing info object")
 	}
+	info["version"] = v
+
 	out, err := json.Marshal(doc)
 	if err != nil {
-		return Spec
+		panic(fmt.Sprintf("openapi: failed to marshal rendered spec: %v", err))
 	}
-	return out
+	renderedCache.Store(v, out)
+	return bytes.Clone(out)
 }

@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 
 	"go.laravel.com/auth"
-	"go.laravel.com/web"
 
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/models"
@@ -85,7 +83,7 @@ func PutBucketEncryption(ctx context.Context, bucketName string, alg storage.SSE
 	}
 	if err := svc.Store.PutBucketEncryption(ctx, bkt.Name, alg); err != nil {
 		if errors.Is(err, storage.ErrSSENotConfigured) {
-			return BucketEncryption{}, web.Errorf(http.StatusUnprocessableEntity, "Server-side encryption requires a configured --secret-key in production.")
+			return BucketEncryption{}, invalidField("sse_algorithm", "Server-side encryption requires a configured --secret-key in production.")
 		}
 		return BucketEncryption{}, fmt.Errorf("put bucket encryption for %q: %w", bkt.Name, mapBucketStorageError(err))
 	}

@@ -533,12 +533,12 @@ func ListWebhookDeliveriesPage(ctx context.Context, name string, q PageQuery) (P
 		return Page[notifications.DeliveryRecord]{}, err
 	}
 
-	page, err := parsePageQuery(q, "webhook_deliveries")
+	page, err := parseScopedPageQuery(q, "webhook_deliveries", name)
 	if err != nil {
 		return Page[notifications.DeliveryRecord]{}, err
 	}
 	if page.HasCursor {
-		if err := validateTimeKeyCursor(page.Cursor); err != nil {
+		if err := validateDeliveryCursor(page.Cursor); err != nil {
 			return Page[notifications.DeliveryRecord]{}, err
 		}
 	}
@@ -549,14 +549,18 @@ func ListWebhookDeliveriesPage(ctx context.Context, name string, q PageQuery) (P
 		page.HasCursor,
 		func(d notifications.DeliveryRecord) bool { return d.DeliveryID == page.Cursor.K },
 		func(d notifications.DeliveryRecord) bool {
-			ts := d.CreatedAt.UTC().UnixNano()
-			if ts != page.Cursor.T {
-				return ts < page.Cursor.T
-			}
-			return d.DeliveryID < page.Cursor.K
+			// RecentDeliveries is ordered newest-first by monotonic ring insertion Seq DESC;
+			// if the cursor entry was evicted from the bounded ring, resume strictly at older entries.
+			return d.Seq < page.Cursor.I
 		},
 		func(d notifications.DeliveryRecord) pageCursor {
-			return pageCursor{R: "webhook_deliveries", K: d.DeliveryID, T: d.CreatedAt.UTC().UnixNano()}
+			return pageCursor{
+				R: "webhook_deliveries",
+				S: name,
+				K: d.DeliveryID,
+				I: d.Seq,
+				T: d.CreatedAt.UTC().UnixNano(),
+			}
 		},
 	), nil
 }

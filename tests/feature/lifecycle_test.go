@@ -260,7 +260,7 @@ func TestControlPlaneLifecycleRunRecordsPartialMetricsOnError(t *testing.T) {
 
 	client.Travel(2 * 24 * time.Hour)
 
-	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-partial/lifecycle/run?dry_run=false", nil).
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-partial/lifecycle/run", map[string]any{"dry_run": false}).
 		AssertStatus(http.StatusInternalServerError)
 
 	rec := doMetricsRequest(client, metricshandler.Handler(true, svc.Metrics), http.MethodGet, "127.0.0.1:9000", "")
@@ -364,7 +364,7 @@ func TestControlPlaneLifecycleRunSkipsLockedVersionsWithTimeTravel(t *testing.T)
 		AssertJSONPath("expired_noncurrent_versions", 1).
 		AssertJSONPath("skipped_locked_versions", 3)
 
-	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-worm/lifecycle/run", nil).
+	client.ActingAs(&admin).Post("/snowy/api/v1/buckets/lc-worm/lifecycle/run", nil).
 		AssertOK().
 		AssertJSONPath("dry_run", false).
 		AssertJSONPath("expired_noncurrent_versions", 1).
@@ -383,7 +383,7 @@ func TestControlPlaneLifecycleRunSkipsLockedVersionsWithTimeTravel(t *testing.T)
 	// Travel +20 days (total +25d): v2 (10d) and v3 (15d) retention expired; v4 LegalHold ON STILL skipped!
 	client.Travel(20 * 24 * time.Hour)
 
-	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-worm/lifecycle/run", nil).
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-worm/lifecycle/run", map[string]any{}).
 		AssertOK().
 		AssertJSONPath("expired_noncurrent_versions", 2).
 		AssertJSONPath("skipped_locked_versions", 1)

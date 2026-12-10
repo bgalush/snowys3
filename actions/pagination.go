@@ -62,6 +62,7 @@ func ExtractPageQuery(values url.Values) PageQuery {
 type pageCursor struct {
 	V int    `json:"v"`
 	R string `json:"r"`
+	S string `json:"s,omitempty"`
 	K string `json:"k,omitempty"`
 	I int64  `json:"i,omitempty"`
 	T int64  `json:"t,omitempty"`
@@ -74,12 +75,20 @@ type parsedPage struct {
 }
 
 func parsePageQuery(q PageQuery, resource string) (parsedPage, error) {
+	return parseScopedPageQuery(q, resource, "")
+}
+
+func parseScopedPageQuery(q PageQuery, resource, scope string) (parsedPage, error) {
 	limit := DefaultPageLimit
 	if len(q.LimitVals) > 1 {
 		return parsedPage{}, invalidField("limit", "The limit query parameter must not be repeated.")
 	}
-	if len(q.LimitVals) == 1 && strings.TrimSpace(q.LimitVals[0]) != "" {
-		n, err := strconv.Atoi(strings.TrimSpace(q.LimitVals[0]))
+	if len(q.LimitVals) == 1 {
+		rawLimit := strings.TrimSpace(q.LimitVals[0])
+		if rawLimit == "" {
+			return parsedPage{}, invalidField("limit", fmt.Sprintf("The limit query parameter must be an integer between 1 and %d.", MaxPageLimit))
+		}
+		n, err := strconv.Atoi(rawLimit)
 		if err != nil || n <= 0 || n > MaxPageLimit {
 			return parsedPage{}, invalidField("limit", fmt.Sprintf("The limit query parameter must be an integer between 1 and %d.", MaxPageLimit))
 		}
@@ -89,11 +98,15 @@ func parsePageQuery(q PageQuery, resource string) (parsedPage, error) {
 	if len(q.CursorVals) > 1 {
 		return parsedPage{}, invalidField("cursor", "The cursor query parameter must not be repeated.")
 	}
-	if len(q.CursorVals) == 0 || strings.TrimSpace(q.CursorVals[0]) == "" {
+	if len(q.CursorVals) == 0 {
 		return parsedPage{Limit: limit}, nil
 	}
+	rawCursor := strings.TrimSpace(q.CursorVals[0])
+	if rawCursor == "" {
+		return parsedPage{}, invalidField("cursor", "The cursor query parameter is invalid.")
+	}
 
-	cur, err := decodeCursor(strings.TrimSpace(q.CursorVals[0]), resource)
+	cur, err := decodeCursor(rawCursor, resource, scope)
 	if err != nil {
 		return parsedPage{}, invalidField("cursor", "The cursor query parameter is invalid.")
 	}
@@ -113,7 +126,7 @@ func encodeCursor(c pageCursor) string {
 	return base64.RawURLEncoding.EncodeToString(data)
 }
 
-func decodeCursor(raw, expectedResource string) (pageCursor, error) {
+func decodeCursor(raw, expectedResource, expectedScope string) (pageCursor, error) {
 	if raw == "" || len(raw) > maxCursorBytes {
 		return pageCursor{}, errors.New("invalid cursor length")
 	}
@@ -130,8 +143,8 @@ func decodeCursor(raw, expectedResource string) (pageCursor, error) {
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return pageCursor{}, errors.New("trailing cursor data")
 	}
-	if c.V != cursorVersion || c.R != expectedResource {
-		return pageCursor{}, errors.New("mismatched cursor resource or version")
+	if c.V != cursorVersion || c.R != expectedResource || c.S != expectedScope {
+		return pageCursor{}, errors.New("mismatched cursor resource, scope, or version")
 	}
 	return c, nil
 }
@@ -157,8 +170,15 @@ func validateCompositeStringIDCursor(c pageCursor) error {
 	return nil
 }
 
-func validateTimeKeyCursor(c pageCursor) error {
-	if c.K == "" || c.I != 0 {
+func validateBackupCursor(c pageCursor) error {
+	if c.K == "" || c.I < 0 {
+		return invalidField("cursor", "The cursor query parameter is invalid.")
+	}
+	return nil
+}
+
+func validateDeliveryCursor(c pageCursor) error {
+	if c.K == "" || c.I <= 0 {
 		return invalidField("cursor", "The cursor query parameter is invalid.")
 	}
 	return nil

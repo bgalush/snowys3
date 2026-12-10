@@ -42,6 +42,9 @@ func DecodeStrictJSON[T any](r *web.Request, maxBytes int64, allowEmpty bool) (T
 		}
 		return zero, web.Errorf(http.StatusBadRequest, "Request body must be a valid JSON object.")
 	}
+	if trimmed[0] != '{' {
+		return zero, web.Errorf(http.StatusBadRequest, "Request body must be a valid JSON object.")
+	}
 
 	var out T
 	dec := json.NewDecoder(bytes.NewReader(trimmed))

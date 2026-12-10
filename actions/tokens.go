@@ -63,7 +63,8 @@ func ListTokensPage(ctx context.Context, targetUsername string, q PageQuery) (Pa
 		return Page[models.APIToken]{}, err
 	}
 
-	page, err := parsePageQuery(q, "tokens")
+	cursorScope := fmt.Sprintf("u:%d", targetUser.ID)
+	page, err := parseScopedPageQuery(q, "tokens", cursorScope)
 	if err != nil {
 		return Page[models.APIToken]{}, err
 	}
@@ -85,7 +86,7 @@ func ListTokensPage(ctx context.Context, targetUsername string, q PageQuery) (Pa
 	var nextCursor string
 	if len(rows) > page.Limit {
 		rows = rows[:page.Limit]
-		nextCursor = encodeCursor(pageCursor{R: "tokens", I: rows[len(rows)-1].ID})
+		nextCursor = encodeCursor(pageCursor{R: "tokens", S: cursorScope, I: rows[len(rows)-1].ID})
 	}
 	return NewPage(rows, nextCursor), nil
 }

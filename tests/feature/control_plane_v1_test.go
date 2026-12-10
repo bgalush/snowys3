@@ -290,8 +290,8 @@ func TestBucketVersioningLifecycleLockAndEncryptionEndpoints(t *testing.T) {
 		"sse_algorithm": "AES256",
 	})
 	unkeyedPut.assertStatus(t, http.StatusUnprocessableEntity)
-	if !unkeyedPut.contains("secret-key") {
-		t.Fatalf("expected secret-key precondition message on unkeyed PUT /encryption, got: %s", unkeyedPut.body)
+	if !unkeyedPut.contains(`"sse_algorithm"`) || !unkeyedPut.contains("secret-key") {
+		t.Fatalf("expected uniform errors.sse_algorithm with secret-key message on unkeyed PUT /encryption, got: %s", unkeyedPut.body)
 	}
 }
 
@@ -568,27 +568,35 @@ func TestControlPlaneCollectionPaginationAcrossAllEndpoints(t *testing.T) {
 	if len(webhooksIDs) != 5 {
 		t.Fatalf("webhooks paginated = %v", webhooksIDs)
 	}
-	grantsIDs, _ := collectAll("/snowy/api/v1/buckets/pg-bkt-1/grants", "username", 2)
-	if len(grantsIDs) != 4 {
+	grantsIDs, grantsCursor := collectAll("/snowy/api/v1/buckets/pg-bkt-1/grants", "username", 2)
+	if len(grantsIDs) != 4 || grantsCursor == "" {
 		t.Fatalf("grants paginated = %v", grantsIDs)
 	}
-	deliveriesIDs, _ := collectAll("/snowy/api/v1/webhooks/pg-hook-1/deliveries", "delivery_id", 2)
-	if len(deliveriesIDs) != 5 {
+	deliveriesIDs, deliveriesCursor := collectAll("/snowy/api/v1/webhooks/pg-hook-1/deliveries", "delivery_id", 2)
+	if len(deliveriesIDs) != 5 || deliveriesCursor == "" {
 		t.Fatalf("deliveries paginated = %v", deliveriesIDs)
 	}
 
 	// Verify BackupInfo type is imported cleanly (sanity check).
 	_ = backups.BackupInfo{}
 
-	// Validation errors: invalid limit -> 422 (errors.limit); malformed & cross-resource cursor -> 422 (errors.cursor).
-	for _, badLimit := range []string{"0", "-1", "1001", "abc", "1&limit=2"} {
+	// Validation errors: invalid & present-but-empty limit -> 422 (errors.limit);
+	// malformed, present-but-empty, cross-resource, & cross-parent cursor -> 422 (errors.cursor).
+	for _, badLimit := range []string{"", "0", "-1", "1001", "abc", "1&limit=2"} {
 		client.ActingAs(&admin).GetJSON("/snowy/api/v1/users?limit=" + badLimit).
 			AssertUnprocessable().AssertInvalid("limit")
 	}
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/users?cursor=").
+		AssertUnprocessable().AssertInvalid("cursor")
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/users?cursor=not-valid-cursor!!!").
 		AssertUnprocessable().AssertInvalid("cursor")
 	// Cross-resource cursor (users cursor supplied to /buckets) MUST return 422 on cursor.
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets?cursor=" + url.QueryEscape(usersCursor)).
+		AssertUnprocessable().AssertInvalid("cursor")
+	// Cross-parent-scope cursors (bucket-1 grants cursor on bucket-2; hook-1 deliveries cursor on hook-2) -> 422.
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/pg-bkt-2/grants?cursor=" + url.QueryEscape(grantsCursor)).
+		AssertUnprocessable().AssertInvalid("cursor")
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/webhooks/pg-hook-2/deliveries?cursor=" + url.QueryEscape(deliveriesCursor)).
 		AssertUnprocessable().AssertInvalid("cursor")
 
 	// Authorization MUST precede pagination validation: member calling GET /users?limit=0 gets 403, not 422.
@@ -619,10 +627,15 @@ func TestBucketConfigStrictJSONBodiesAndStructuredCORSInterop(t *testing.T) {
 	} {
 		client.ActingAs(&owner).PutBody(endpoint, "application/json", []byte(oversized)).
 			AssertStatus(http.StatusRequestEntityTooLarge)
-		// Trailing JSON token returns 400 Bad Request.
+		// Trailing JSON token and top-level null return 400 Bad Request.
 		client.ActingAs(&owner).PutBody(endpoint, "application/json", []byte(`{}{}`)).
 			AssertStatus(http.StatusBadRequest)
+		client.ActingAs(&owner).PutBody(endpoint, "application/json", []byte(`null`)).
+			AssertStatus(http.StatusBadRequest)
 	}
+	// POST /lifecycle/run also rejects top-level JSON null with 400 (never silently running dry_run=false).
+	client.ActingAs(&owner).PostBody("/snowy/api/v1/buckets/strict-bkt/lifecycle/run", "application/json", []byte(`null`)).
+		AssertStatus(http.StatusBadRequest)
 
 	// Structured Bucket.cors_rules interoperates with storage PutBucketCors / GetBucketCors!
 	maxAge := 3600

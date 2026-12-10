@@ -132,7 +132,11 @@ func ListKeysPage(ctx context.Context, targetUsername string, q PageQuery) (Page
 		filterUserID = new(targetUser.ID)
 	}
 
-	page, err := parsePageQuery(q, "keys")
+	cursorScope := "*"
+	if filterUserID != nil {
+		cursorScope = fmt.Sprintf("u:%d", *filterUserID)
+	}
+	page, err := parseScopedPageQuery(q, "keys", cursorScope)
 	if err != nil {
 		return Page[models.S3Credential]{}, err
 	}
@@ -157,7 +161,7 @@ func ListKeysPage(ctx context.Context, targetUsername string, q PageQuery) (Page
 	var nextCursor string
 	if len(rows) > page.Limit {
 		rows = rows[:page.Limit]
-		nextCursor = encodeCursor(pageCursor{R: "keys", I: rows[len(rows)-1].ID})
+		nextCursor = encodeCursor(pageCursor{R: "keys", S: cursorScope, I: rows[len(rows)-1].ID})
 	}
 	return NewPage(rows, nextCursor), nil
 }

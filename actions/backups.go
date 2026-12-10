@@ -57,7 +57,7 @@ func ListBackupsPage(ctx context.Context, q PageQuery) (Page[backups.BackupInfo]
 		return Page[backups.BackupInfo]{}, err
 	}
 	if page.HasCursor {
-		if err := validateTimeKeyCursor(page.Cursor); err != nil {
+		if err := validateBackupCursor(page.Cursor); err != nil {
 			return Page[backups.BackupInfo]{}, err
 		}
 	}
@@ -72,10 +72,19 @@ func ListBackupsPage(ctx context.Context, q PageQuery) (Page[backups.BackupInfo]
 			if ts != page.Cursor.T {
 				return ts < page.Cursor.T
 			}
+			seq := int64(backups.ParseSnapshotSeq(b.Name))
+			if seq != page.Cursor.I {
+				return seq < page.Cursor.I
+			}
 			return b.Name < page.Cursor.K
 		},
 		func(b backups.BackupInfo) pageCursor {
-			return pageCursor{R: "backups", K: b.Name, T: b.CreatedAt.UTC().UnixNano()}
+			return pageCursor{
+				R: "backups",
+				K: b.Name,
+				I: int64(backups.ParseSnapshotSeq(b.Name)),
+				T: b.CreatedAt.UTC().UnixNano(),
+			}
 		},
 	), nil
 }

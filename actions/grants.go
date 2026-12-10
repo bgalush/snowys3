@@ -93,7 +93,7 @@ func ListBucketGrantsPage(ctx context.Context, bucketName string, q PageQuery) (
 		return Page[BucketGrant]{}, err
 	}
 
-	page, err := parsePageQuery(q, "bucket_grants")
+	page, err := parseScopedPageQuery(q, "bucket_grants", bucketName)
 	if err != nil {
 		return Page[BucketGrant]{}, err
 	}
@@ -114,7 +114,7 @@ func ListBucketGrantsPage(ctx context.Context, bucketName string, q PageQuery) (
 			return g.UserID > page.Cursor.I
 		},
 		func(g BucketGrant) pageCursor {
-			return pageCursor{R: "bucket_grants", K: g.Username, I: g.UserID}
+			return pageCursor{R: "bucket_grants", S: bucketName, K: g.Username, I: g.UserID}
 		},
 	), nil
 }

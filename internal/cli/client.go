@@ -178,9 +178,12 @@ func listAllPages[T any](ctx context.Context, client *ControlPlaneClient, rawPat
 	cursor := ""
 
 	for {
-		q := make(url.Values, len(baseQuery)+1)
+		q := make(url.Values, len(baseQuery)+2)
 		for k, v := range baseQuery {
 			q[k] = append([]string(nil), v...)
+		}
+		if q.Get("limit") == "" {
+			q.Set("limit", "1000")
 		}
 		if cursor != "" {
 			q.Set("cursor", cursor)

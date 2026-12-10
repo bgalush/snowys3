@@ -31,12 +31,16 @@ type DeliveryRecord struct {
 	LastError      string         `json:"last_error" yaml:"last_error"`
 	CreatedAt      time.Time      `json:"created_at" yaml:"created_at"`
 	LastAttemptAt  time.Time      `json:"last_attempt_at" yaml:"last_attempt_at"`
+	// Seq is an internal monotonically increasing insertion sequence assigned by deliveryHistory
+	// so pagination cursors preserve exact newest-first ring order on eviction fallback.
+	Seq int64 `json:"-" yaml:"-"`
 }
 
 // deliveryHistory maintains a bounded in-memory ring of recent deliveries per target.
 type deliveryHistory struct {
 	mu      sync.RWMutex
 	maxSize int
+	nextSeq int64
 	byName  map[string][]DeliveryRecord
 }
 
@@ -62,12 +66,15 @@ func (h *deliveryHistory) upsert(rec DeliveryRecord) {
 	entries := h.byName[rec.WebhookName]
 	for i := len(entries) - 1; i >= 0; i-- {
 		if entries[i].DeliveryID == rec.DeliveryID {
+			rec.Seq = entries[i].Seq
 			entries[i] = rec
 			h.byName[rec.WebhookName] = entries
 			return
 		}
 	}
 
+	h.nextSeq++
+	rec.Seq = h.nextSeq
 	if len(entries) >= h.maxSize {
 		copy(entries, entries[1:])
 		entries[len(entries)-1] = rec

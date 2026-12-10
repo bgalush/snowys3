@@ -69,6 +69,14 @@ func TestDecodeStrictJSONRejectsMalformedUnknownTrailingEmptyAndOversized(t *tes
 	_, err = DecodeStrictJSON[samplePayload](makeRequest(`{"enabled":true,"extra":1}`), 1024, false)
 	assertWebStatus(t, err, http.StatusBadRequest)
 
+	// Non-object top-level JSON literals (including null) -> 400 (even when allowEmpty=true).
+	for _, literal := range []string{"null", "  null  ", "[]", `"hello"`, "123", "true", "false"} {
+		_, err = DecodeStrictJSON[samplePayload](makeRequest(literal), 1024, false)
+		assertWebStatus(t, err, http.StatusBadRequest)
+		_, err = DecodeStrictJSON[samplePayload](makeRequest(literal), 1024, true)
+		assertWebStatus(t, err, http.StatusBadRequest)
+	}
+
 	// Trailing JSON token -> 400.
 	_, err = DecodeStrictJSON[samplePayload](makeRequest(`{"enabled":true}{"enabled":false}`), 1024, false)
 	assertWebStatus(t, err, http.StatusBadRequest)
