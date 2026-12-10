@@ -185,7 +185,7 @@ func AttemptLogin(ctx context.Context, clientIP string, in LoginInput) (LoginRes
 			return LoginResult{}, fmt.Errorf("login: check token name: %w", err)
 		}
 		if exists {
-			return LoginResult{}, invalidField("token_name", "The token name has already been taken.")
+			return LoginResult{}, conflictErr("The token name has already been taken.")
 		}
 	}
 
@@ -309,7 +309,7 @@ func persistLoginToken(ctx context.Context, user *models.User, tokenName string,
 			ExpiresAt: expiresAt,
 		}
 		if err := model.Create(txCtx, &row); err != nil {
-			return models.APIToken{}, mapUniqueViolation(err, "token_name", "The token name has already been taken.")
+			return models.APIToken{}, mapUniqueConflict(err, "The token name has already been taken.")
 		}
 		return row, nil
 	})
@@ -444,9 +444,9 @@ func notFoundErr(message string) error {
 	return web.Errorf(http.StatusNotFound, "%s", message)
 }
 
-func mapUniqueViolation(err error, field, message string) error {
+func mapUniqueConflict(err error, message string) error {
 	if db.FailureOf(err) == db.UniqueViolation {
-		return invalidField(field, message)
+		return conflictErr(message)
 	}
 	return err
 }

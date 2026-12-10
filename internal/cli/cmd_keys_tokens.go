@@ -71,8 +71,8 @@ func newKeyListCmd() *cobra.Command {
 			if strings.TrimSpace(user) != "" {
 				path += "?" + url.Values{"user": {strings.TrimSpace(user)}}.Encode()
 			}
-			var keys []apiS3Credential
-			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &keys); err != nil {
+			keys, err := listAllPages[apiS3Credential](cmd.Context(), client, path)
+			if err != nil {
 				return err
 			}
 			if len(keys) == 0 {
@@ -328,8 +328,8 @@ func newTokenListCmd() *cobra.Command {
 			if strings.TrimSpace(user) != "" {
 				path += "?" + url.Values{"user": {strings.TrimSpace(user)}}.Encode()
 			}
-			var tokens []apiToken
-			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &tokens); err != nil {
+			tokens, err := listAllPages[apiToken](cmd.Context(), client, path)
+			if err != nil {
 				return err
 			}
 			if len(tokens) == 0 {

@@ -115,10 +115,10 @@ func TestBackupsAPIAdminOnlyRBACAndCRUDLifecycle(t *testing.T) {
 	client.WithToken(memberTok.Token).GetJSON("/snowy/api/v1/backups").AssertForbidden()
 	client.WithToken(memberTok.Token).PostJSON("/snowy/api/v1/backups", nil).AssertForbidden()
 
-	// Empty list returns 200 [].
+	// Empty list returns 200 {"items":[]}.
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/backups").
 		AssertOK().
-		AssertJSONCount("", 0)
+		AssertJSONCount("items", 0)
 
 	// Admin Bearer token creates first backup snapshot.
 	adminTok := client.ActingAs(&admin).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
@@ -141,10 +141,11 @@ func TestBackupsAPIAdminOnlyRBACAndCRUDLifecycle(t *testing.T) {
 		t.Fatalf("expected second backup (%v) after first (%v)", second.CreatedAt, first.CreatedAt)
 	}
 
-	listed := client.WithToken(adminTok.Token).GetJSON("/snowy/api/v1/backups").
+	listedPage := client.WithToken(adminTok.Token).GetJSON("/snowy/api/v1/backups").
 		AssertOK().
-		AssertJSONCount("", 2).
-		JSON[[]backups.BackupInfo]()
+		AssertJSONCount("items", 2).
+		JSON[actions.Page[backups.BackupInfo]]()
+	listed := listedPage.Items
 	if listed[0].Name != second.Name || listed[1].Name != first.Name {
 		t.Fatalf("unexpected backup sort order: got [%s, %s], want [%s, %s]", listed[0].Name, listed[1].Name, second.Name, first.Name)
 	}
@@ -191,8 +192,8 @@ func TestBackupsAPIAdminOnlyRBACAndCRUDLifecycle(t *testing.T) {
 	client.WithToken(adminTok.Token).Get("/snowy/api/v1/backups/" + first.Name).AssertNotFound()
 	client.WithToken(adminTok.Token).GetJSON("/snowy/api/v1/backups").
 		AssertOK().
-		AssertJSONCount("", 1).
-		AssertJSONPath("0.name", second.Name)
+		AssertJSONCount("items", 1).
+		AssertJSONPath("items.0.name", second.Name)
 }
 
 func TestBackupsAPIInsufficientStorageReturns507(t *testing.T) {
@@ -210,7 +211,7 @@ func TestBackupsAPIInsufficientStorageReturns507(t *testing.T) {
 		AssertStatus(http.StatusInsufficientStorage)
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/backups").
 		AssertOK().
-		AssertJSONCount("", 0)
+		AssertJSONCount("items", 0)
 }
 
 func TestCreateSQLiteBackupJobAndRetentionWithTravel(t *testing.T) {

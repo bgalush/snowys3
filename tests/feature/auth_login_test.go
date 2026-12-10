@@ -62,12 +62,12 @@ func TestLoginSuccessUniformRejectionsAndTokenNameValidation(t *testing.T) {
 		"token_hash": hex.EncodeToString(sum[:]),
 	})
 
-	// Duplicate token_name for same user returns 422 on token_name.
+	// Duplicate token_name for same user returns 409 Conflict.
 	client.PostJSON("/snowy/api/v1/login", map[string]any{
 		"username":   alice.Username,
 		"password":   "password",
 		"token_name": "laptop-cli",
-	}).AssertUnprocessable().AssertInvalid("token_name")
+	}).AssertStatus(409)
 
 	// Past expires_at returns 422 on expires_at.
 	client.PostJSON("/snowy/api/v1/login", map[string]any{

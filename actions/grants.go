@@ -85,6 +85,40 @@ func ListBucketGrants(ctx context.Context, bucketName string) ([]BucketGrant, er
 	return out, nil
 }
 
+// ListBucketGrantsPage returns a cursor-paginated page of grants on bucketName
+// ordered by (username ASC, user_id ASC).
+func ListBucketGrantsPage(ctx context.Context, bucketName string, q PageQuery) (Page[BucketGrant], error) {
+	all, err := ListBucketGrants(ctx, bucketName)
+	if err != nil {
+		return Page[BucketGrant]{}, err
+	}
+
+	page, err := parsePageQuery(q, "bucket_grants")
+	if err != nil {
+		return Page[BucketGrant]{}, err
+	}
+	if page.HasCursor {
+		if err := validateCompositeStringIDCursor(page.Cursor); err != nil {
+			return Page[BucketGrant]{}, err
+		}
+	}
+
+	return paginateOrderedSlice(
+		all,
+		page.Limit,
+		page.HasCursor,
+		func(g BucketGrant) bool {
+			if g.Username != page.Cursor.K {
+				return g.Username > page.Cursor.K
+			}
+			return g.UserID > page.Cursor.I
+		},
+		func(g BucketGrant) pageCursor {
+			return pageCursor{R: "bucket_grants", K: g.Username, I: g.UserID}
+		},
+	), nil
+}
+
 // UpsertBucketGrant creates or replaces targetUsername's grant permissions on
 // bucketName under sqlitex.WriterGate. Only admins and the bucket owner may
 // invoke it; collaborators holding manage grants receive 403 Forbidden.

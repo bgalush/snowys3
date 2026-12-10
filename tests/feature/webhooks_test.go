@@ -83,8 +83,8 @@ func TestWebhookTargetsCRUDRBACAndValidation(t *testing.T) {
 	client.DeleteJSON("/snowy/api/v1/webhooks/ops").AssertStatus(http.StatusUnauthorized)
 	client.PostJSON("/snowy/api/v1/webhooks/ops/test", nil).AssertStatus(http.StatusUnauthorized)
 
-	// Empty list -> []
-	client.ActingAs(&admin).GetJSON("/snowy/api/v1/webhooks").AssertOK().AssertExactJSON([]any{})
+	// Empty list -> {"items":[]}
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/webhooks").AssertOK().AssertExactJSON(map[string]any{"items": []any{}})
 
 	rawSecret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("feature-test-signing-secret-32b!"))
 	rawToken := "bearer-token-do-not-leak"
@@ -179,10 +179,13 @@ func TestWebhookTargetsCRUDRBACAndValidation(t *testing.T) {
 		{"auditor", &auditor},
 	} {
 		listBody := client.ActingAs(actor.user).GetJSON("/snowy/api/v1/webhooks").AssertOK().Body
-		var list []map[string]any
-		if err := json.Unmarshal([]byte(listBody), &list); err != nil || len(list) != 1 {
+		var listPage struct {
+			Items []map[string]any `json:"items"`
+		}
+		if err := json.Unmarshal([]byte(listBody), &listPage); err != nil || len(listPage.Items) != 1 {
 			t.Fatalf("%s GET /webhooks unexpected body: %s (err=%v)", actor.label, listBody, err)
 		}
+		list := listPage.Items
 		for _, forbidden := range []string{"url", "has_secret", "has_auth_token", "secret", "auth_token"} {
 			if _, exists := list[0][forbidden]; exists {
 				t.Fatalf("%s GET /webhooks leaked field %q: %v", actor.label, forbidden, list[0])
@@ -483,9 +486,15 @@ func TestWebhookDeliveriesAndFailureLogsNeverDiscloseTargetURL(t *testing.T) {
 			t.Fatalf("auditor GET /deliveries = %d %s", rec.Code, rec.Body.String())
 		}
 		rawBody = rec.Body.String()
+		var delivPage struct {
+			Items []notifications.DeliveryRecord `json:"items"`
+		}
 		deliveries = nil
-		if err := json.Unmarshal(rec.Body.Bytes(), &deliveries); err == nil && len(deliveries) == 1 && deliveries[0].Status == notifications.StatusFailed {
-			break
+		if err := json.Unmarshal(rec.Body.Bytes(), &delivPage); err == nil {
+			deliveries = delivPage.Items
+			if len(deliveries) == 1 && deliveries[0].Status == notifications.StatusFailed {
+				break
+			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

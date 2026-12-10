@@ -86,11 +86,11 @@ func TestKeysRBACCRUDAndPatchNullableFields(t *testing.T) {
 		AssertJSONPath("credential.grants.1.key_prefix", "locks/").
 		JSON[actions.CreateKeyResult]()
 
-	// Duplicate key name for same user returns 422.
+	// Duplicate key name for same user returns 409 Conflict.
 	client.ActingAs(&alice).PostJSON("/snowy/api/v1/keys", map[string]any{
 		"name":   "alice-primary",
 		"grants": "inherit",
-	}).AssertUnprocessable().AssertInvalid("name")
+	}).AssertStatus(409)
 
 	// Member cannot create a key for another user.
 	client.ActingAs(&alice).PostJSON("/snowy/api/v1/keys", map[string]any{
@@ -109,25 +109,25 @@ func TestKeysRBACCRUDAndPatchNullableFields(t *testing.T) {
 	// GET /keys: member sees own keys only; ?user=<other> -> 403.
 	client.ActingAs(&alice).GetJSON("/snowy/api/v1/keys").
 		AssertOK().
-		AssertJSONCount("", 2).
-		AssertJSONPath("0.access_key_id", aliceKey1Res.Credential.AccessKeyID).
-		AssertJSONPath("1.access_key_id", aliceKey2Res.Credential.AccessKeyID).
-		AssertJSONMissingPath("0.secret_access_key").
-		AssertJSONMissingPath("0.session_token")
+		AssertJSONCount("items", 2).
+		AssertJSONPath("items.0.access_key_id", aliceKey1Res.Credential.AccessKeyID).
+		AssertJSONPath("items.1.access_key_id", aliceKey2Res.Credential.AccessKeyID).
+		AssertJSONMissingPath("items.0.secret_access_key").
+		AssertJSONMissingPath("items.0.session_token")
 
 	client.ActingAs(&alice).GetJSON("/snowy/api/v1/keys?user=" + bob.Username).AssertForbidden()
 
 	// GET /keys: admin and auditor see all keys and can filter by ?user=.
 	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/keys").
 		AssertOK().
-		AssertJSONCount("", 3).
-		AssertJSONMissingPath("0.secret_access_key").
-		AssertJSONMissingPath("0.session_token")
+		AssertJSONCount("items", 3).
+		AssertJSONMissingPath("items.0.secret_access_key").
+		AssertJSONMissingPath("items.0.session_token")
 
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/keys?user="+bob.Username).
 		AssertOK().
-		AssertJSONCount("", 1).
-		AssertJSONPath("0.access_key_id", bobKeyRes.Credential.AccessKeyID)
+		AssertJSONCount("items", 1).
+		AssertJSONPath("items.0.access_key_id", bobKeyRes.Credential.AccessKeyID)
 
 	// GET /keys/{key}: admin, auditor, and owning member succeed (no secret); non-owning member -> 403.
 	client.ActingAs(&alice).GetJSON("/snowy/api/v1/keys/" + aliceKey1Res.Credential.AccessKeyID).
@@ -149,14 +149,14 @@ func TestKeysRBACCRUDAndPatchNullableFields(t *testing.T) {
 		"name": "bob-cant-edit",
 	}).AssertForbidden()
 
-	// Idempotent same-name PATCH succeeds (200); duplicate sibling name -> 422.
+	// Idempotent same-name PATCH succeeds (200); duplicate sibling name -> 409.
 	client.ActingAs(&alice).PatchJSON("/snowy/api/v1/keys/"+aliceKey1Res.Credential.AccessKeyID, map[string]any{
 		"name": "alice-primary",
 	}).AssertOK().AssertJSONPath("name", "alice-primary")
 
 	client.ActingAs(&alice).PatchJSON("/snowy/api/v1/keys/"+aliceKey1Res.Credential.AccessKeyID, map[string]any{
 		"name": "alice-restic",
-	}).AssertUnprocessable().AssertInvalid("name")
+	}).AssertStatus(409)
 
 	// Clearing default_bucket_type and expires_at to null persists NULL.
 	client.ActingAs(&alice).PatchJSON("/snowy/api/v1/keys/"+aliceKey1Res.Credential.AccessKeyID, map[string]any{

@@ -162,6 +162,47 @@ func (c *ControlPlaneClient) DoJSON(ctx context.Context, method, path string, re
 	return resp.StatusCode, nil
 }
 
+type apiPage[T any] struct {
+	Items      []T    `json:"items"`
+	NextCursor string `json:"next_cursor,omitempty"`
+}
+
+func listAllPages[T any](ctx context.Context, client *ControlPlaneClient, rawPath string) ([]T, error) {
+	u, err := url.Parse(rawPath)
+	if err != nil {
+		return nil, fmt.Errorf("parse list path %q: %w", rawPath, err)
+	}
+	baseQuery := u.Query()
+	var all []T
+	seenCursors := make(map[string]struct{})
+	cursor := ""
+
+	for {
+		q := make(url.Values, len(baseQuery)+1)
+		for k, v := range baseQuery {
+			q[k] = append([]string(nil), v...)
+		}
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		u.RawQuery = q.Encode()
+
+		var page apiPage[T]
+		if _, err := client.DoJSON(ctx, http.MethodGet, u.RequestURI(), nil, &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page.Items...)
+		if page.NextCursor == "" {
+			return all, nil
+		}
+		if _, dup := seenCursors[page.NextCursor]; dup {
+			return nil, errors.New("server returned duplicate pagination cursor")
+		}
+		seenCursors[page.NextCursor] = struct{}{}
+		cursor = page.NextCursor
+	}
+}
+
 // DownloadToFile streams a GET response directly to destPath atomically via a temporary file.
 func (c *ControlPlaneClient) DownloadToFile(ctx context.Context, path, destPath string) (int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)

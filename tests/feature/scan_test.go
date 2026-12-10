@@ -664,9 +664,9 @@ func TestBucketScanRBACStorageTypesAndCrossBucketRunIsolation(t *testing.T) {
 	client.ActingAs(&owner).GetJSON("/snowy/api/v1/buckets/other-ft/scan/" + ownerRun.RunID).AssertNotFound()
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/owner-ft/scan/does-not-exist").AssertNotFound()
 
-	// Empty body (no JSON payload) defaults dry_run=false, prune=false; invalid types fail with 422.
+	// Empty body (no JSON payload) defaults dry_run=false, prune=false; invalid JSON types fail with 400.
 	client.ActingAs(&owner).Post("/snowy/api/v1/buckets/owner-ft/scan", nil).AssertStatus(http.StatusAccepted)
 	client.ActingAs(&owner).PostJSON("/snowy/api/v1/buckets/owner-ft/scan", map[string]any{
 		"dry_run": "not-a-bool",
-	}).AssertUnprocessable()
+	}).AssertStatus(http.StatusBadRequest)
 }

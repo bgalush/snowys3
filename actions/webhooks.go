@@ -121,6 +121,57 @@ func ListWebhooks(ctx context.Context) ([]WebhookView, error) {
 	return views, nil
 }
 
+// ListWebhooksPage returns a cursor-paginated page of webhook targets ordered by name ASC.
+func ListWebhooksPage(ctx context.Context, q PageQuery) (Page[WebhookView], error) {
+	if err := auth.Authorize(ctx, models.ViewAnyWebhook()); err != nil {
+		return Page[WebhookView]{}, err
+	}
+
+	page, err := parsePageQuery(q, "webhooks")
+	if err != nil {
+		return Page[WebhookView]{}, err
+	}
+	if page.HasCursor {
+		if err := validateStringKeyCursor(page.Cursor); err != nil {
+			return Page[WebhookView]{}, err
+		}
+	}
+
+	var rows []models.Webhook
+	if page.HasCursor {
+		rows, err = db.Select[models.Webhook](ctx, `
+			SELECT name, url, encrypted_secret, encrypted_auth_token, enabled, created_at, updated_at
+			FROM webhooks
+			WHERE name > ?
+			ORDER BY name ASC
+			LIMIT ?
+		`, page.Cursor.K, page.Limit+1)
+	} else {
+		rows, err = db.Select[models.Webhook](ctx, `
+			SELECT name, url, encrypted_secret, encrypted_auth_token, enabled, created_at, updated_at
+			FROM webhooks
+			ORDER BY name ASC
+			LIMIT ?
+		`, page.Limit+1)
+	}
+	if err != nil {
+		return Page[WebhookView]{}, fmt.Errorf("list webhooks: %w", err)
+	}
+
+	var nextCursor string
+	if len(rows) > page.Limit {
+		rows = rows[:page.Limit]
+		nextCursor = encodeCursor(pageCursor{R: "webhooks", K: rows[len(rows)-1].Name})
+	}
+
+	user := models.CurrentUser(ctx)
+	views := make([]WebhookView, 0, len(rows))
+	for _, row := range rows {
+		views = append(views, webhookViewForUser(row, user))
+	}
+	return NewPage(views, nextCursor), nil
+}
+
 // GetWebhook retrieves a single webhook target by name.
 // Admins receive URL and credential presence flags; members and auditors receive a safe catalog view.
 func GetWebhook(ctx context.Context, name string) (WebhookView, error) {
@@ -217,51 +268,15 @@ func UpdateWebhook(ctx context.Context, name string, in UpdateWebhookInput) (Web
 	if err := auth.Authorize(ctx, models.ManageWebhooks()); err != nil {
 		return WebhookView{}, err
 	}
-	if in.SetSecret && in.ClearSecret {
-		return WebhookView{}, invalidField("secret", "Cannot specify both secret and clear_secret.")
-	}
-	if in.SetSecret && in.Secret == "" {
-		return WebhookView{}, invalidField("secret", "The secret field must not be empty; use clear_secret to remove it.")
-	}
-	if in.SetAuthToken && in.ClearAuthToken {
-		return WebhookView{}, invalidField("auth_token", "Cannot specify both auth_token and clear_auth_token.")
-	}
-	if in.SetAuthToken && in.AuthToken == "" {
-		return WebhookView{}, invalidField("auth_token", "The auth_token field must not be empty; use clear_auth_token to remove it.")
-	}
 
 	svc := services.From(ctx)
-	if in.SetURL {
-		if err := validateWebhookURL(svc, in.URL); err != nil {
-			return WebhookView{}, err
-		}
-	}
-	if in.SetSecret {
-		if err := validateWebhookSigningSecret(in.Secret); err != nil {
-			return WebhookView{}, err
-		}
-	}
-	if in.SetAuthToken {
-		if err := validateWebhookAuthToken(in.AuthToken); err != nil {
-			return WebhookView{}, err
-		}
+	if err := validateUpdateWebhookInput(svc, in); err != nil {
+		return WebhookView{}, err
 	}
 
-	var encSecret string
-	if in.SetSecret {
-		var err error
-		encSecret, err = encryptWebhookField(svc, name, webhook.SecretFieldSigning, in.Secret)
-		if err != nil {
-			return WebhookView{}, err
-		}
-	}
-	var encToken string
-	if in.SetAuthToken {
-		var err error
-		encToken, err = encryptWebhookField(svc, name, webhook.SecretFieldAuthToken, in.AuthToken)
-		if err != nil {
-			return WebhookView{}, err
-		}
+	encSecret, encToken, err := encryptUpdateWebhookSecrets(svc, name, in)
+	if err != nil {
+		return WebhookView{}, err
 	}
 
 	row, err := sqlitex.WriteValue(ctx, writerGate(ctx), func(txCtx context.Context) (models.Webhook, error) {
@@ -270,27 +285,7 @@ func UpdateWebhook(ctx context.Context, name string, in UpdateWebhookInput) (Web
 			return models.Webhook{}, err
 		}
 
-		values := db.Values{}
-		if in.SetURL {
-			values["url"] = in.URL
-		}
-		if in.SetEnabled {
-			if in.Enabled {
-				values["enabled"] = 1
-			} else {
-				values["enabled"] = 0
-			}
-		}
-		if in.SetSecret {
-			values["encrypted_secret"] = encSecret
-		} else if in.ClearSecret {
-			values["encrypted_secret"] = ""
-		}
-		if in.SetAuthToken {
-			values["encrypted_auth_token"] = encToken
-		} else if in.ClearAuthToken {
-			values["encrypted_auth_token"] = ""
-		}
+		values := buildUpdateWebhookValues(in, encSecret, encToken)
 		if len(values) == 0 {
 			return current, nil
 		}
@@ -305,6 +300,80 @@ func UpdateWebhook(ctx context.Context, name string, in UpdateWebhookInput) (Web
 		return WebhookView{}, err
 	}
 	return webhookViewForUser(row, models.CurrentUser(ctx)), nil
+}
+
+func validateUpdateWebhookInput(svc *services.Services, in UpdateWebhookInput) error {
+	if in.SetSecret && in.ClearSecret {
+		return invalidField("secret", "Cannot specify both secret and clear_secret.")
+	}
+	if in.SetSecret && in.Secret == "" {
+		return invalidField("secret", "The secret field must not be empty; use clear_secret to remove it.")
+	}
+	if in.SetAuthToken && in.ClearAuthToken {
+		return invalidField("auth_token", "Cannot specify both auth_token and clear_auth_token.")
+	}
+	if in.SetAuthToken && in.AuthToken == "" {
+		return invalidField("auth_token", "The auth_token field must not be empty; use clear_auth_token to remove it.")
+	}
+	if in.SetURL {
+		if err := validateWebhookURL(svc, in.URL); err != nil {
+			return err
+		}
+	}
+	if in.SetSecret {
+		if err := validateWebhookSigningSecret(in.Secret); err != nil {
+			return err
+		}
+	}
+	if in.SetAuthToken {
+		if err := validateWebhookAuthToken(in.AuthToken); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func encryptUpdateWebhookSecrets(svc *services.Services, name string, in UpdateWebhookInput) (string, string, error) {
+	var encSecret, encToken string
+	var err error
+	if in.SetSecret {
+		encSecret, err = encryptWebhookField(svc, name, webhook.SecretFieldSigning, in.Secret)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	if in.SetAuthToken {
+		encToken, err = encryptWebhookField(svc, name, webhook.SecretFieldAuthToken, in.AuthToken)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	return encSecret, encToken, nil
+}
+
+func buildUpdateWebhookValues(in UpdateWebhookInput, encSecret, encToken string) db.Values {
+	values := db.Values{}
+	if in.SetURL {
+		values["url"] = in.URL
+	}
+	if in.SetEnabled {
+		if in.Enabled {
+			values["enabled"] = 1
+		} else {
+			values["enabled"] = 0
+		}
+	}
+	if in.SetSecret {
+		values["encrypted_secret"] = encSecret
+	} else if in.ClearSecret {
+		values["encrypted_secret"] = ""
+	}
+	if in.SetAuthToken {
+		values["encrypted_auth_token"] = encToken
+	} else if in.ClearAuthToken {
+		values["encrypted_auth_token"] = ""
+	}
+	return values
 }
 
 // DeleteWebhook deletes an admin-managed webhook target, returning 409 Conflict
@@ -454,6 +523,42 @@ func ListWebhookDeliveries(ctx context.Context, name string) ([]notifications.De
 		return []notifications.DeliveryRecord{}, nil
 	}
 	return svc.Notifications.RecentDeliveries(name), nil
+}
+
+// ListWebhookDeliveriesPage returns a cursor-paginated page of recent deliveries
+// for webhook target name ordered newest-first (admin or auditor only; zero SQLite writes).
+func ListWebhookDeliveriesPage(ctx context.Context, name string, q PageQuery) (Page[notifications.DeliveryRecord], error) {
+	all, err := ListWebhookDeliveries(ctx, name)
+	if err != nil {
+		return Page[notifications.DeliveryRecord]{}, err
+	}
+
+	page, err := parsePageQuery(q, "webhook_deliveries")
+	if err != nil {
+		return Page[notifications.DeliveryRecord]{}, err
+	}
+	if page.HasCursor {
+		if err := validateTimeKeyCursor(page.Cursor); err != nil {
+			return Page[notifications.DeliveryRecord]{}, err
+		}
+	}
+
+	return paginateByKeyOrFallback(
+		all,
+		page.Limit,
+		page.HasCursor,
+		func(d notifications.DeliveryRecord) bool { return d.DeliveryID == page.Cursor.K },
+		func(d notifications.DeliveryRecord) bool {
+			ts := d.CreatedAt.UTC().UnixNano()
+			if ts != page.Cursor.T {
+				return ts < page.Cursor.T
+			}
+			return d.DeliveryID < page.Cursor.K
+		},
+		func(d notifications.DeliveryRecord) pageCursor {
+			return pageCursor{R: "webhook_deliveries", K: d.DeliveryID, T: d.CreatedAt.UTC().UnixNano()}
+		},
+	), nil
 }
 
 func findWebhookByName(ctx context.Context, name string) (models.Webhook, error) {

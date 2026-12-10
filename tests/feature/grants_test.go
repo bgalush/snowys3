@@ -44,10 +44,10 @@ func TestBucketGrantsCRUDAndDelegationBoundary(t *testing.T) {
 	}).AssertUnauthorized()
 	client.DeleteJSON("/snowy/api/v1/buckets/alice-bucket/grants/" + bob.Username).AssertUnauthorized()
 
-	// Empty grant list returns [] for owner, admin, and auditor.
-	client.ActingAs(&alice).GetJSON("/snowy/api/v1/buckets/alice-bucket/grants").AssertOK().AssertJSONCount("", 0)
-	client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/alice-bucket/grants").AssertOK().AssertJSONCount("", 0)
-	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/buckets/alice-bucket/grants").AssertOK().AssertJSONCount("", 0)
+	// Empty grant list returns {"items":[]} for owner, admin, and auditor.
+	client.ActingAs(&alice).GetJSON("/snowy/api/v1/buckets/alice-bucket/grants").AssertOK().AssertJSONCount("items", 0)
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/alice-bucket/grants").AssertOK().AssertJSONCount("items", 0)
+	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/buckets/alice-bucket/grants").AssertOK().AssertJSONCount("items", 0)
 
 	// Owner Alice grants service principal ci-runner read,write,list.
 	client.ActingAs(&alice).PutJSON("/snowy/api/v1/buckets/alice-bucket/grants/"+ciRunner.Username, map[string]any{
@@ -119,15 +119,15 @@ func TestBucketGrantsCRUDAndDelegationBoundary(t *testing.T) {
 	client.ActingAs(&bob).GetJSON("/snowy/api/v1/buckets/alice-bucket").AssertOK()
 	client.ActingAs(&bob).GetJSON("/snowy/api/v1/buckets").
 		AssertOK().
-		AssertJSONCount("", 1).
-		AssertJSONPath("0.name", "alice-bucket")
+		AssertJSONCount("items", 1).
+		AssertJSONPath("items.0.name", "alice-bucket")
 
 	// Auditor can list grants (ordered by username ASC, zero secrets) but cannot PUT or DELETE grants.
 	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/buckets/alice-bucket/grants").
 		AssertOK().
-		AssertJSONCount("", 2).
-		AssertJSONPath("0.username", bob.Username).
-		AssertJSONPath("1.username", ciRunner.Username)
+		AssertJSONCount("items", 2).
+		AssertJSONPath("items.0.username", bob.Username).
+		AssertJSONPath("items.1.username", ciRunner.Username)
 
 	client.ActingAs(&auditor).PutJSON("/snowy/api/v1/buckets/alice-bucket/grants/"+carol.Username, map[string]any{
 		"permissions": []string{"read"},
@@ -151,7 +151,7 @@ func TestBucketGrantsCRUDAndDelegationBoundary(t *testing.T) {
 
 	// Revoking Bob's grant removes Bob's access to GET /buckets and GET /buckets/{bucket}.
 	client.ActingAs(&alice).DeleteJSON("/snowy/api/v1/buckets/alice-bucket/grants/" + bob.Username).AssertNoContent()
-	client.ActingAs(&bob).GetJSON("/snowy/api/v1/buckets").AssertOK().AssertJSONCount("", 0)
+	client.ActingAs(&bob).GetJSON("/snowy/api/v1/buckets").AssertOK().AssertJSONCount("items", 0)
 	client.ActingAs(&bob).GetJSON("/snowy/api/v1/buckets/alice-bucket").AssertForbidden()
 
 	// Admin revokes auditor's grant; deleting a missing grant returns 404.

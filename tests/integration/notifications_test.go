@@ -487,8 +487,11 @@ func TestS3BucketNotificationsAllBackendsAndEvents(t *testing.T) {
 	}
 
 	// Verify in-memory recent deliveries ring via Control Plane GET /webhooks/events-hook/deliveries.
-	var deliveries []notifications.DeliveryRecord
-	env.doControlJSON(http.MethodGet, "/snowy/api/v1/webhooks/events-hook/deliveries", env.adminToken, nil, http.StatusOK, &deliveries)
+	var deliveriesPage struct {
+		Items []notifications.DeliveryRecord `json:"items"`
+	}
+	env.doControlJSON(http.MethodGet, "/snowy/api/v1/webhooks/events-hook/deliveries", env.adminToken, nil, http.StatusOK, &deliveriesPage)
+	deliveries := deliveriesPage.Items
 	if len(deliveries) == 0 {
 		t.Fatal("expected non-empty recent deliveries ring")
 	}
@@ -762,8 +765,11 @@ func TestS3NotificationsFaultInjectionAndGracefulDrain(t *testing.T) {
 	waitDeliveries := func(target string, wantStatus notifications.DeliveryStatus) notifications.DeliveryRecord {
 		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
-			var recs []notifications.DeliveryRecord
-			env.doControlJSON(http.MethodGet, "/snowy/api/v1/webhooks/"+target+"/deliveries", env.adminToken, nil, http.StatusOK, &recs)
+			var page struct {
+				Items []notifications.DeliveryRecord `json:"items"`
+			}
+			env.doControlJSON(http.MethodGet, "/snowy/api/v1/webhooks/"+target+"/deliveries", env.adminToken, nil, http.StatusOK, &page)
+			recs := page.Items
 			if len(recs) > 0 && recs[0].Status == wantStatus {
 				return recs[0]
 			}

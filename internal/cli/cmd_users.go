@@ -38,8 +38,8 @@ func newUserListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var users []apiUser
-			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, "/snowy/api/v1/users", nil, &users); err != nil {
+			users, err := listAllPages[apiUser](cmd.Context(), client, "/snowy/api/v1/users")
+			if err != nil {
 				return err
 			}
 			if len(users) == 0 {
