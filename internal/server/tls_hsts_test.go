@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -306,4 +307,83 @@ func TestWaitGroupWithTimeoutBoundsHangingWorkers(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("waitGroupWithTimeout took %v, want ~40ms", elapsed)
 	}
+}
+
+func TestServeListenerShutdownBoundsHangingHTTPHandler(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+
+	srv, err := New(context.Background(), Config{
+		Dev: true,
+		Storage: snowycfg.StorageConfig{
+			DataDir:       t.TempDir(),
+			SQLiteSyncOff: true,
+		},
+		HTTP: snowycfg.HTTPConfig{
+			ListenAddr:      "127.0.0.1:0",
+			ShutdownTimeout: 100 * time.Millisecond,
+		},
+		Security: snowycfg.SecurityConfig{
+			HashingRounds: 4,
+		},
+		Maintenance: snowycfg.MaintenanceConfig{
+			DisableBackgroundWorkers: true,
+			DisableShutdownBackup:    true,
+		},
+		S3Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(started)
+			<-release
+			w.WriteHeader(http.StatusOK)
+		}),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = srv.Close()
+		t.Fatalf("net.Listen: %v", err)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.ServeListener(runCtx, ln)
+	}()
+
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		resp, reqErr := http.Get("http://" + ln.Addr().String() + "/hanging-bucket/obj")
+		if reqErr == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for hanging HTTP handler to start")
+	}
+
+	shutdownStart := time.Now()
+	cancel()
+
+	select {
+	case serveErr := <-serveDone:
+		if !errors.Is(serveErr, context.DeadlineExceeded) {
+			t.Fatalf("ServeListener err = %v, want context.DeadlineExceeded", serveErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ServeListener hung waiting on uncooperative HTTP handler instead of honoring bounded shutdown")
+	}
+	if elapsed := time.Since(shutdownStart); elapsed > 2*time.Second {
+		t.Fatalf("bounded shutdown took %v, expected well under 2s", elapsed)
+	}
+	<-reqDone
 }

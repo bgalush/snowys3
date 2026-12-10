@@ -307,7 +307,7 @@ Expensive Control-Plane mutations (`POST /snowy/api/v1/encryption/rotate`, `POST
 - **THEN** the unauthorized caller receives `403 Forbidden` without consuming rate-limit quota, while the bursting authorized caller receives `429 Too Many Requests` with a positive `Retry-After` header and recovers cleanly once the window elapses
 
 ### Requirement: Bounded Graceful Shutdown Drain
-`snowy serve` graceful shutdown SHALL bound HTTP draining, in-process background worker draining (`queue:work` and `schedule:work`), WAL checkpointing, and notification draining under `--shutdown-timeout` (default `10s`, logging a warning rather than hanging indefinitely if background workers exceed budget) and bound the shutdown SQLite snapshot under `--shutdown-backup-timeout` (default `10s`).
+`snowy serve` graceful shutdown SHALL share one `--shutdown-timeout` deadline (default `10s`) across HTTP draining, bounded active HTTP handler teardown, background worker draining (`queue:work` and `schedule:work`), and notification draining (logging warnings instead of hanging indefinitely on stuck handlers or workers), while bounding the shutdown SQLite snapshot under `--shutdown-backup-timeout` (default `10s`) and WAL checkpointing (`<= 5s`).
 
 #### Scenario: Background worker exceeding shutdown budget logs a warning instead of hanging forever
 - **WHEN** a server receives a shutdown signal while a background worker goroutine does not exit within `--shutdown-timeout`

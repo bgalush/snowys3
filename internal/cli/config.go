@@ -554,6 +554,10 @@ func (r *serveFlagResolver) resolveCoreFlags(flags *serveFlagValues) {
 	}
 
 	var err error
+	if err = rejectLegacyMasterKeyEnvVars(r.lookup, true); err != nil {
+		r.err = err
+		return
+	}
 	cfg.Security.SecretKey, err = resolveOptionalSecretFlag(
 		r.fs, r.lookup,
 		"master-key", "master-key-file",
@@ -994,6 +998,29 @@ func resolveOptionalSecretFlag(
 		return readSecretKeyFile(fileEnv, path)
 	}
 	return "", nil
+}
+
+var legacyMasterKeyEnvRenames = [][2]string{
+	{"SNOWY_SERVER_SECRET_KEY", "SNOWY_SERVER_MASTER_KEY"},
+	{"SNOWY_SERVER_SECRET_KEY_FILE", "SNOWY_SERVER_MASTER_KEY_FILE"},
+	{"SNOWY_SERVER_PREVIOUS_SECRET_KEYS", "SNOWY_SERVER_PREVIOUS_MASTER_KEYS"},
+	{"SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE", "SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE"},
+}
+
+func rejectLegacyMasterKeyEnvVars(lookup envLookup, includePrevious bool) error {
+	if lookup == nil {
+		return nil
+	}
+	limit := 2
+	if includePrevious {
+		limit = len(legacyMasterKeyEnvRenames)
+	}
+	for _, pair := range legacyMasterKeyEnvRenames[:limit] {
+		if v, ok := lookup(pair[0]); ok && strings.TrimSpace(v) != "" {
+			return fmt.Errorf("%s was renamed to %s; update your environment configuration", pair[0], pair[1])
+		}
+	}
+	return nil
 }
 
 // RestoreConfig holds resolved split-volume directory and logging/audit inputs for `snowy restore`.

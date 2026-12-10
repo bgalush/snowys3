@@ -297,6 +297,16 @@ func TestEncryptionFlagValidationAndRedaction(t *testing.T) {
 		t.Fatalf("unexpected RotateKeyConfig from file flags: %+v", rkCfg2)
 	}
 
+	// Legacy SNOWY_SERVER_SECRET_KEY_FILE env var fails fast with rename error.
+	if _, err := ResolveRotateKeyConfigFromFlags(rkCmd2.Flags(), func(k string) (string, bool) {
+		if k == "SNOWY_SERVER_SECRET_KEY_FILE" {
+			return keyFile, true
+		}
+		return "", false
+	}); err == nil || !strings.Contains(err.Error(), "SNOWY_SERVER_MASTER_KEY_FILE") {
+		t.Fatalf("expected legacy env rename error on rotate-key, got: %v", err)
+	}
+
 	// 2. SSE-C key file parser (raw 32 bytes & base64 + newline) and Clear().
 	rawKey, b64Key, wantMD5 := testCustomerKeyMaterial(0x41)
 	rawFile := filepath.Join(secretDir, "ssec-raw.bin")

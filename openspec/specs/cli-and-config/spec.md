@@ -131,7 +131,11 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** `snowy serve` starts in dev mode while placing SQLite inside `/nvme/db`
 
 ### Requirement: Auth Bootstrap and Secret Configuration Flags
-`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--master-key` (`--master-key-file` / `*_FILE`), `--previous-master-keys` (`--previous-master-keys-file` / `*_FILE`, comma-separated old keys, redacted), `--bootstrap-admin-username` (unset), `--bootstrap-admin-password` (`--bootstrap-admin-password-file` / `*_FILE`, unset), `--allow-member-bucket-create` (`true`), and `--default-block-public-access` (`true`).
+`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` vars for `--master-key`/`-file` (`*_FILE`), `--previous-master-keys`/`-file` (`*_FILE`, redacted), `--bootstrap-admin-username`, `--bootstrap-admin-password`/`-file` (`*_FILE`), `--allow-member-bucket-create` (`true`), and `--default-block-public-access` (`true`), failing fast if legacy `SNOWY_SERVER_SECRET_KEY*` or `SNOWY_SERVER_PREVIOUS_SECRET_KEYS*` env vars are set.
+
+#### Scenario: Legacy secret-key environment variables fail fast with rename guidance
+- **WHEN** `snowy serve`, `snowy rotate-key`, or `snowy audit hash` runs with non-empty legacy `SNOWY_SERVER_SECRET_KEY`, `SNOWY_SERVER_SECRET_KEY_FILE`, `SNOWY_SERVER_PREVIOUS_SECRET_KEYS`, or `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE`
+- **THEN** the command fails fast before opening SQLite or binding listeners with an error directing the operator to the renamed `SNOWY_SERVER_MASTER_KEY*` / `SNOWY_SERVER_PREVIOUS_MASTER_KEYS*` variable without echoing secret values
 
 #### Scenario: Bootstrap admin password loaded via mounted secret file
 - **WHEN** `SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME=admin` and `--bootstrap-admin-password-file` or `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE` point to a secret file

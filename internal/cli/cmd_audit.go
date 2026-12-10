@@ -149,6 +149,9 @@ func resolveAuditHashSecretKey(fs *pflag.FlagSet, flags *auditHashFlagValues, lo
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
+	if err := rejectLegacyMasterKeyEnvVars(lookup, false); err != nil {
+		return "", err
+	}
 	keyChanged := fs.Changed("master-key")
 	fileChanged := fs.Changed("master-key-file")
 	if keyChanged && fileChanged {

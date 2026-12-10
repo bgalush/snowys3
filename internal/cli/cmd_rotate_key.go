@@ -139,6 +139,10 @@ func ResolveRotateKeyConfig(fs *pflag.FlagSet, flags *rotateKeyFlagValues, looku
 		return RotateKeyConfig{}, err
 	}
 
+	if err := rejectLegacyMasterKeyEnvVars(lookup, true); err != nil {
+		return RotateKeyConfig{}, err
+	}
+
 	secretKey, err := resolveOptionalSecretFlag(
 		fs, lookup,
 		"master-key", "master-key-file",

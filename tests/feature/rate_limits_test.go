@@ -39,12 +39,16 @@ func TestBootstrapRateLimitByClientIP(t *testing.T) {
 		_ = i
 	}
 
-	// 11th attempt from ipA is rate-limited with 429 + Retry-After.
+	// 11th attempt from ipA is rate-limited with 429 + Retry-After + X-RateLimit-*.
 	client.WithIP(ipA).PostJSON("/snowy/api/v1/bootstrap", map[string]any{
 		"setup_token": "snowy_setup_wrongtoken1234567890",
 		"username":    "admin",
 		"password":    "valid-password-123",
-	}).AssertTooManyRequests().AssertHeaderPresent("Retry-After")
+	}).AssertTooManyRequests().
+		AssertHeaderPresent("Retry-After").
+		AssertHeader("X-RateLimit-Limit", "10").
+		AssertHeader("X-RateLimit-Remaining", "0").
+		AssertHeaderPresent("X-RateLimit-Reset")
 
 	// A different IP is unaffected by ipA's bucket.
 	client.WithIP(ipB).PostJSON("/snowy/api/v1/bootstrap", map[string]any{
@@ -86,7 +90,10 @@ func TestExpensiveAdminEndpointsRateLimits(t *testing.T) {
 		}
 		client.ActingAs(&admin).PostJSON("/snowy/api/v1/encryption/rotate", nil).
 			AssertTooManyRequests().
-			AssertHeaderPresent("Retry-After")
+			AssertHeaderPresent("Retry-After").
+			AssertHeader("X-RateLimit-Limit", "10").
+			AssertHeader("X-RateLimit-Remaining", "0").
+			AssertHeaderPresent("X-RateLimit-Reset")
 
 		client.Travel(2 * time.Minute)
 		res := client.ActingAs(&admin).PostJSON("/snowy/api/v1/encryption/rotate", nil)
@@ -114,7 +121,10 @@ func TestExpensiveAdminEndpointsRateLimits(t *testing.T) {
 		}
 		client.ActingAs(&admin).PostJSON("/snowy/api/v1/backups", nil).
 			AssertTooManyRequests().
-			AssertHeaderPresent("Retry-After")
+			AssertHeaderPresent("Retry-After").
+			AssertHeader("X-RateLimit-Limit", "10").
+			AssertHeader("X-RateLimit-Remaining", "0").
+			AssertHeaderPresent("X-RateLimit-Reset")
 
 		client.Travel(2 * time.Minute)
 		res := client.ActingAs(&admin).PostJSON("/snowy/api/v1/backups", nil)
@@ -149,7 +159,10 @@ func TestExpensiveAdminEndpointsRateLimits(t *testing.T) {
 		}
 		client.ActingAs(&admin).PostJSON("/snowy/api/v1/webhooks/rl-hook/test", nil).
 			AssertTooManyRequests().
-			AssertHeaderPresent("Retry-After")
+			AssertHeaderPresent("Retry-After").
+			AssertHeader("X-RateLimit-Limit", "20").
+			AssertHeader("X-RateLimit-Remaining", "0").
+			AssertHeaderPresent("X-RateLimit-Reset")
 
 		client.Travel(2 * time.Minute)
 		client.ActingAs(&admin).PostJSON("/snowy/api/v1/webhooks/rl-hook/test", nil).AssertOK()
@@ -180,7 +193,11 @@ func TestExpensiveAdminEndpointsRateLimits(t *testing.T) {
 		}
 		res := client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/rl-scan-ft/scan", map[string]any{
 			"dry_run": true,
-		}).AssertTooManyRequests().AssertHeaderPresent("Retry-After")
+		}).AssertTooManyRequests().
+			AssertHeaderPresent("Retry-After").
+			AssertHeader("X-RateLimit-Limit", "15").
+			AssertHeader("X-RateLimit-Remaining", "0").
+			AssertHeaderPresent("X-RateLimit-Reset")
 		if !strings.Contains(res.Body, "Too Many Attempts") {
 			t.Fatalf("unexpected 429 body: %s", res.Body)
 		}

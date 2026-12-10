@@ -257,6 +257,20 @@ func TestAuditHashCommand(t *testing.T) {
 	if !strings.Contains(errOut.String(), "SNOWY_SERVER_MASTER_KEY") {
 		t.Fatalf("expected helpful error, got: %s", errOut.String())
 	}
+
+	// 5. Legacy SNOWY_SERVER_SECRET_KEY* env vars fail fast with rename guidance without leaking value.
+	const legacyVal = "super-secret-legacy-env-val"
+	t.Setenv("SNOWY_SERVER_SECRET_KEY", legacyVal)
+	out.Reset()
+	errOut.Reset()
+	code = cli.Execute([]string{"audit", "hash", "hr/alice-passport.pdf"}, strings.NewReader(""), &out, &errOut)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for legacy SNOWY_SERVER_SECRET_KEY")
+	}
+	if !strings.Contains(errOut.String(), "SNOWY_SERVER_MASTER_KEY") || strings.Contains(errOut.String(), legacyVal) {
+		t.Fatalf("unexpected legacy env error: %s", errOut.String())
+	}
+	t.Setenv("SNOWY_SERVER_SECRET_KEY", "")
 }
 
 func TestStatusAuditRendering(t *testing.T) {
