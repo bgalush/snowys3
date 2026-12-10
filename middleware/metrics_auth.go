@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"go.laravel.com/log"
 
@@ -90,6 +91,10 @@ func MetricsAuth(
 	clientIP func(*http.Request) string,
 	next http.Handler,
 ) http.Handler {
+	var (
+		fallbackOnce sync.Once
+		fallbackReg  *imetrics.Registry
+	)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqID := ResolveHTTPRequestID(r)
 		w.Header().Set("X-Request-Id", reqID)
@@ -101,20 +106,42 @@ func MetricsAuth(
 			return
 		}
 
+		activeReg := ResolveMetricsRegistry(r.Context(), reg)
+		if activeReg == nil {
+			fallbackOnce.Do(func() {
+				fallbackReg = imetrics.NewRegistry()
+			})
+			activeReg = fallbackReg
+		}
 		if !metricsPublic {
-			activeReg := resolveMetricsRegistry(r.Context(), reg)
 			if !authorizeMetricsRequest(w, r, activeReg, reqID, clientIP) {
 				return
 			}
 		}
 
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(withMetricsRegistry(r.Context(), activeReg)))
 	})
 }
 
-func resolveMetricsRegistry(ctx context.Context, reg *imetrics.Registry) *imetrics.Registry {
+type metricsRegistryKey struct{}
+
+func withMetricsRegistry(ctx context.Context, reg *imetrics.Registry) context.Context {
+	if reg == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, metricsRegistryKey{}, reg)
+}
+
+// ResolveMetricsRegistry returns the active metrics Registry from an explicit pointer,
+// request context, or services provider, falling back to nil when none is wired.
+func ResolveMetricsRegistry(ctx context.Context, reg *imetrics.Registry) *imetrics.Registry {
 	if reg != nil {
 		return reg
+	}
+	if ctx != nil {
+		if existing, ok := ctx.Value(metricsRegistryKey{}).(*imetrics.Registry); ok && existing != nil {
+			return existing
+		}
 	}
 	if svc := services.From(ctx); svc != nil {
 		if provider, ok := any(svc).(imetrics.Provider); ok {

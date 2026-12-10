@@ -141,13 +141,18 @@ func TestServeSuppressesBannerInJSONModeAndEmitsPureJSONStderr(t *testing.T) {
 		done <- cmd.ExecuteContext(ctx)
 	}()
 
-	// Wait briefly until server has written its startup log to stderr, then cancel cleanly.
+	// Wait until server startup (including startup orphan sweep and listener bind) has completed before cancelling.
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(stderr.String(), `"password"`) || strings.Contains(stderr.String(), `"SnowyS3 server started"`) {
+		if strings.Contains(stderr.String(), `"snowys3 server started"`) {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(stderr.String(), `"snowys3 server started"`) {
+		cancel()
+		err := <-done
+		t.Fatalf("timed out waiting for snowys3 server started log on stderr (err=%v):\n%s", err, stderr.String())
 	}
 	cancel()
 	if err := <-done; err != nil {

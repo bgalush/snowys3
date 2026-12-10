@@ -164,15 +164,15 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** explicit CLI flags override env vars, and domain collisions fail fast at startup before binding the listener
 
 ### Requirement: Offline Restore Flag Surface and Client Output Schemas
-`snowy restore <snapshot-file>` and `snowy rotate-key` MUST accept `--data-dir`, split-dir `--*-dir`, `--log-*`, and `--audit-*` flags (`-y` on `restore`; `--secret-key`/`--previous-secret-keys` + `*_FILE` on `rotate-key`). When audit JSONL targets `stdout`, `snowy restore` MUST write its summary to `stderr`. `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`0700`/`0600`) MUST store profiles, and `-o json|yaml` MUST emit deterministic `snake_case`.
+`snowy restore <snapshot-file>` and `snowy rotate-key` MUST accept `--data-dir`, split-dir `--*-dir`, `--log-*`, and `--audit-*` flags (`-y` on `restore`; `--secret-key`/`--previous-secret-keys` + `*_FILE` on `rotate-key`). When audit JSONL targets `stdout`, summaries MUST NOT mix into `stdout` (written to `stderr` in `text` mode; JSON `slog` only in `json` mode). `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`0700`/`0600`) MUST store profiles, and `-o json|yaml` MUST emit `snake_case`.
 
 #### Scenario: Profile creation writes restricted permissions and snake_case JSON
 - **WHEN** `snowy login` stores a profile and `snowy bucket list -o json` runs against an empty server
 - **THEN** `profiles.yaml` is created with `0600` permissions inside a `0700` directory and `snowy bucket list -o json` prints `[]` to stdout
 
 #### Scenario: snowy restore keeps stdout pure JSONL when audit targets stdout
-- **WHEN** an operator runs `snowy restore <snapshot> -y --audit-level=mutations` without `--audit-log-path` (audit JSONL targeting `stdout`) versus with `--audit-log-path <file>`
-- **THEN** when audit JSONL targets `stdout`, `stdout` contains only valid audit JSONL records and the human-readable restore summary is written to `stderr`; when audit writes exclusively to a file (or is `off`), the human summary is written to `stdout`
+- **WHEN** an operator runs `snowy restore <snapshot> -y --audit-level=mutations` without `--audit-log-path` (audit JSONL targeting `stdout`, in `text` vs `json` log format) versus with `--audit-log-path <file>`
+- **THEN** when audit JSONL targets `stdout`, `stdout` contains only valid audit JSONL records, while `stderr` receives the human-readable summary in `--log-format=text` mode and structured JSON `slog` records only in `--log-format=json` mode (keeping `stderr` pure JSON); when audit writes exclusively to a file (or is `off`), the human summary is written to `stdout`
 
 #### Scenario: Offline snowy rotate-key requires persistent keys, pre-flight checks, and exclusive DB lock
 - **WHEN** an operator invokes `snowy rotate-key` without `--secret-key`, without `--previous-secret-keys`, with `--secret-key` matching a previous key, or against a symlink SQLite file/sidecar, versus with valid distinct keys and optional `--log-*`/`--audit-*` flags

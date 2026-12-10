@@ -12,6 +12,7 @@ import (
 
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/internal/audit"
+	"github.com/bgalush/snowys3/internal/backups"
 	"github.com/bgalush/snowys3/services"
 )
 
@@ -111,6 +112,7 @@ func (Audit) Handle(r *web.Request, next web.Next) *web.Response {
 	}
 
 	start := time.Now()
+	action := classifyControlPlaneAction(r.Method, r.URL.Path)
 	resType, resID := inferControlPlaneResource(r)
 	st := &controlPlaneAuditState{
 		actor:            initialControlActor(r, svc.Audit.IsStrict()),
@@ -120,9 +122,14 @@ func (Audit) Handle(r *web.Request, next web.Next) *web.Response {
 		forceDelete:      r.URL.Query().Get("force") == "true",
 		bypassGovernance: r.URL.Query().Get("bypass_governance") == "true",
 	}
-	reqWithState := r.WithContext(context.WithValue(r, auditStateKey{}, st))
+	reqCtx := context.WithValue(r, auditStateKey{}, st)
+	if action == "ControlPlane.CreateBackup" {
+		runID := backups.NewRunID()
+		st.runID = runID
+		reqCtx = backups.WithRunID(reqCtx, runID)
+	}
+	reqWithState := r.WithContext(reqCtx)
 
-	action := classifyControlPlaneAction(r.Method, r.URL.Path)
 	traceID, spanID := audit.ExtractTraceContext(r, r.Header.Get("traceparent"))
 	reqID := r.ID()
 	sourceIP := r.IP()

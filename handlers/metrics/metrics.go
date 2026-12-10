@@ -28,7 +28,7 @@ func Handler(metricsPublic bool, reg *imetrics.Registry) http.Handler {
 func HandlerWithClientIP(metricsPublic bool, reg *imetrics.Registry, clientIP func(*http.Request) string) http.Handler {
 	scrape := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
-		activeReg := resolveRegistry(ctx, reg)
+		activeReg := middleware.ResolveMetricsRegistry(ctx, reg)
 
 		if svc := services.From(ctx); svc != nil && svc.Store != nil {
 			if err := activeReg.RefreshBucketsCached(ctx, svc.Store); err != nil {
@@ -59,20 +59,6 @@ func HandlerWithClientIP(metricsPublic bool, reg *imetrics.Registry, clientIP fu
 	})
 
 	return middleware.MetricsAuth(metricsPublic, reg, clientIP, scrape)
-}
-
-func resolveRegistry(ctx context.Context, reg *imetrics.Registry) *imetrics.Registry {
-	if reg != nil {
-		return reg
-	}
-	if svc := services.From(ctx); svc != nil {
-		if provider, ok := any(svc).(imetrics.Provider); ok {
-			if provided := provider.MetricsRegistry(); provided != nil {
-				return provided
-			}
-		}
-	}
-	return imetrics.NewRegistry()
 }
 
 func logMetricsError(ctx context.Context, msg string, err error) {

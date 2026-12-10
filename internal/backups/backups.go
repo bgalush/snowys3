@@ -76,6 +76,30 @@ type Manager struct {
 }
 
 type managerContextKey struct{}
+type runIDContextKey struct{}
+
+// WithRunID attaches a pre-generated backup run correlation ID to ctx so
+// ControlPlane.CreateBackup and Backup.Create share one run_id across both intent and outcome.
+func WithRunID(ctx context.Context, runID string) context.Context {
+	if ctx == nil || strings.TrimSpace(runID) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, runIDContextKey{}, strings.TrimSpace(runID))
+}
+
+// RunIDFromContext extracts a pre-generated backup run ID attached via WithRunID, if present.
+func RunIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(runIDContextKey{}).(string)
+	return v
+}
+
+// NewRunID generates a unique backup operation correlation ID.
+func NewRunID() string {
+	return newBackupRunID()
+}
 
 // WithManager attaches mgr to ctx for tests or custom wiring.
 func WithManager(ctx context.Context, mgr *Manager) context.Context {
@@ -167,7 +191,10 @@ func (m *Manager) Create(ctx context.Context) (BackupInfo, error) {
 	}
 
 	start := time.Now()
-	runID := newBackupRunID()
+	runID := RunIDFromContext(ctx)
+	if runID == "" {
+		runID = newBackupRunID()
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -92,6 +92,16 @@ func ensureDeclarativeAdmin(ctx context.Context, username, password string, logg
 		return fmt.Errorf("startup bootstrap: bootstrap-admin-password exceeds %d bytes", hash.MaxBytes)
 	}
 
+	// Check emptiness before hashing or emitting strict audit intent so restarts never
+	// emit dangling intents or fail boot when users already exist.
+	count, err := db.Table("users").Count(ctx)
+	if err != nil {
+		return fmt.Errorf("startup bootstrap: count users: %w", err)
+	}
+	if count > 0 {
+		return nil
+	}
+
 	hashed, err := hash.Make(ctx, password)
 	if err != nil {
 		return fmt.Errorf("startup bootstrap: hash password: %w", err)
@@ -118,18 +128,21 @@ func ensureDeclarativeAdmin(ctx context.Context, username, password string, logg
 	err = writerGate(ctx).Write(ctx, func(txCtx context.Context) error {
 		return insertInitialAdminIfEmpty(txCtx, username, hashed)
 	})
-	if errors.Is(err, errBootstrapAlreadyInitialized) {
-		return nil
-	}
+	alreadyInitialized := errors.Is(err, errBootstrapAlreadyInitialized)
 
 	auditEv.DurationMS = time.Since(start).Milliseconds()
-	if err != nil {
+	if alreadyInitialized {
+		auditEv.ErrorCode = "AlreadyInitialized"
+	} else if err != nil {
 		auditEv.ErrorCode = "BootstrapFailed"
 	}
 	if aud != nil && aud.ShouldAudit(audit.CategorySystemMutation) {
 		if outErr := aud.EmitOutcome(ctx, auditEv); outErr != nil {
 			bootstrapLogger(ctx, logger).WarnContext(ctx, "declarative bootstrap audit outcome failed", "error", outErr)
 		}
+	}
+	if alreadyInitialized {
+		return nil
 	}
 	if err != nil {
 		return err

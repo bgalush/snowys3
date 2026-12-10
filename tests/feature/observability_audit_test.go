@@ -50,7 +50,7 @@ func TestControlPlaneAuditResourceIdentityAndBackupCrossLink(t *testing.T) {
 	srv, err := tests.NewServer(t, t.Context(), server.Config{
 		Storage:  snowycfg.StorageConfig{DataDir: t.TempDir()},
 		Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: secretKey},
-		Audit:    snowycfg.AuditConfig{Level: "mutations", Mode: "best-effort", Sinks: []audit.Sink{sink}},
+		Audit:    snowycfg.AuditConfig{Level: "mutations", Mode: "strict", Sinks: []audit.Sink{sink}},
 		Telemetry: snowycfg.TelemetryConfig{
 			WebhookAllowedCIDRs: []string{"127.0.0.0/8", "::1/128"},
 			WebhookAllowHTTP:    &allowHTTP,
@@ -143,7 +143,7 @@ func TestControlPlaneAuditResourceIdentityAndBackupCrossLink(t *testing.T) {
 	events := sink.Events(t)
 	var (
 		sawUserCreate, sawBucketCreate, sawKeyCreate, sawKeyDelete, sawTokenCreate, sawWebhookCreate bool
-		cpBackupEv, sysBackupEv                                                                      audit.Event
+		cpBackupIntent, cpBackupEv, sysBackupIntent, sysBackupEv                                     audit.Event
 	)
 	for _, ev := range events {
 		switch ev.Action {
@@ -172,10 +172,16 @@ func TestControlPlaneAuditResourceIdentityAndBackupCrossLink(t *testing.T) {
 				sawWebhookCreate = true
 			}
 		case "ControlPlane.CreateBackup":
+			if ev.Stage == audit.StageIntent {
+				cpBackupIntent = ev
+			}
 			if ev.Stage == audit.StageOutcome {
 				cpBackupEv = ev
 			}
 		case "Backup.Create":
+			if ev.Stage == audit.StageIntent {
+				sysBackupIntent = ev
+			}
 			if ev.Stage == audit.StageOutcome {
 				sysBackupEv = ev
 			}
@@ -186,14 +192,18 @@ func TestControlPlaneAuditResourceIdentityAndBackupCrossLink(t *testing.T) {
 		t.Fatalf("missing resource_type/resource_id on control plane events: user=%v bucket=%v keyCreate=%v keyDel=%v token=%v webhook=%v",
 			sawUserCreate, sawBucketCreate, sawKeyCreate, sawKeyDelete, sawTokenCreate, sawWebhookCreate)
 	}
-	if cpBackupEv.Action == "" || sysBackupEv.Action == "" {
-		t.Fatalf("missing backup events: cp=%+v sys=%+v", cpBackupEv, sysBackupEv)
+	if cpBackupIntent.Action == "" || cpBackupEv.Action == "" || sysBackupIntent.Action == "" || sysBackupEv.Action == "" {
+		t.Fatalf("missing backup intent/outcome events: cpIntent=%+v cp=%+v sysIntent=%+v sys=%+v", cpBackupIntent, cpBackupEv, sysBackupIntent, sysBackupEv)
 	}
-	if cpBackupEv.RequestID != "backup-xlink-req-99" || sysBackupEv.RequestID != "backup-xlink-req-99" {
-		t.Fatalf("backup request_id mismatch: cp=%q sys=%q", cpBackupEv.RequestID, sysBackupEv.RequestID)
+	if cpBackupIntent.RequestID != "backup-xlink-req-99" || cpBackupEv.RequestID != "backup-xlink-req-99" ||
+		sysBackupIntent.RequestID != "backup-xlink-req-99" || sysBackupEv.RequestID != "backup-xlink-req-99" {
+		t.Fatalf("backup request_id mismatch: cpIntent=%q cp=%q sysIntent=%q sys=%q",
+			cpBackupIntent.RequestID, cpBackupEv.RequestID, sysBackupIntent.RequestID, sysBackupEv.RequestID)
 	}
-	if cpBackupEv.RunID == "" || cpBackupEv.RunID != sysBackupEv.RunID {
-		t.Fatalf("backup run_id cross-link mismatch: cp=%q sys=%q", cpBackupEv.RunID, sysBackupEv.RunID)
+	if cpBackupIntent.RunID == "" || cpBackupIntent.RunID != cpBackupEv.RunID ||
+		cpBackupIntent.RunID != sysBackupIntent.RunID || cpBackupIntent.RunID != sysBackupEv.RunID {
+		t.Fatalf("backup run_id cross-link mismatch: cpIntent=%q cp=%q sysIntent=%q sys=%q",
+			cpBackupIntent.RunID, cpBackupEv.RunID, sysBackupIntent.RunID, sysBackupEv.RunID)
 	}
 	if cpBackupEv.ResourceType != "backup" || cpBackupEv.ResourceID != backupResp.Name ||
 		sysBackupEv.ResourceType != "backup" || sysBackupEv.ResourceID != backupResp.Name {
@@ -233,9 +243,6 @@ func TestDeclarativeBootstrapBackgroundMutatorsAndStrictIntents(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = srv.Close() })
 
-	appCtx := srv.App.Context(context.Background())
-	svc := services.From(appCtx)
-
 	// 1) Declarative bootstrap emitted Bootstrap.DeclarativeAdmin system_mutation audit.
 	var sawDeclarativeAudit bool
 	for _, ev := range sink.Events(t) {
@@ -248,7 +255,46 @@ func TestDeclarativeBootstrapBackgroundMutatorsAndStrictIntents(t *testing.T) {
 		t.Fatalf("expected Bootstrap.DeclarativeAdmin audit event, got %+v", sink.Events(t))
 	}
 
-	// 2) Run ReapExpiredMultipartUploads, ReapExpiredS3Credentials, and ScanBucketWorkflow.
+	// 1b) Restarting with declarative bootstrap on an already-initialized DB MUST NOT
+	//     emit a dangling strict intent or fail boot even while strict audit sinks are down.
+	if err := srv.Close(); err != nil {
+		t.Fatalf("close initial declarative server: %v", err)
+	}
+	restartSink := &toggleSink{name: "memory"}
+	restartSink.fail.Store(true)
+	restartedSrv, err := tests.NewServer(t, t.Context(), server.Config{
+		Storage: snowycfg.StorageConfig{DataDir: dataDir},
+		Security: snowycfg.SecurityConfig{
+			HashingRounds:          hash.MinRounds,
+			BootstrapAdminUsername: "decl-admin",
+			BootstrapAdminPassword: "DeclPassword123!",
+		},
+		Audit: snowycfg.AuditConfig{
+			Level: "mutations",
+			Mode:  "strict",
+			Sinks: []audit.Sink{restartSink},
+		},
+		Telemetry: snowycfg.TelemetryConfig{
+			LogLevel:  "info",
+			LogFormat: "json",
+			LogWriter: &logBuf,
+		},
+		BootstrapStderr: io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("restarted server.New with declarative bootstrap under failing strict sink: %v", err)
+	}
+	if got := len(restartSink.Events(t)); got != 0 {
+		_ = restartedSrv.Close()
+		t.Fatalf("expected 0 audit events on already-initialized restart, got %d", got)
+	}
+	// Re-open healthy sink on restartedSrv for the remaining checks in this test.
+	srv = restartedSrv
+	t.Cleanup(func() { _ = srv.Close() })
+	sink = restartSink
+	sink.fail.Store(false)
+	appCtx := srv.App.Context(context.Background())
+	svc := services.From(appCtx)
 	if err := (jobs.ReapExpiredMultipartUploads{}).Handle(appCtx); err != nil {
 		t.Fatalf("ReapExpiredMultipartUploads.Handle: %v", err)
 	}
