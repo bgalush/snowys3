@@ -15,13 +15,8 @@ func (rc *requestContext) enforceSSECTransport() error {
 	if rc.h.cfg.DevMode || (rc.svc != nil && rc.svc.Dev) {
 		return nil
 	}
-	if rc.r.TLS != nil {
+	if rc.requestScheme() == "https" {
 		return nil
-	}
-	if rc.h.cfg.BaseURL != nil {
-		if base := strings.ToLower(strings.TrimSpace(rc.h.cfg.BaseURL(rc.r))); strings.HasPrefix(base, "https://") {
-			return nil
-		}
 	}
 	return WrapError(http.StatusBadRequest, "InvalidRequest", errMsgSSECRequiresHTTPS, ErrInvalidRequest)
 }

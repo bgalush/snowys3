@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	laravel "go.laravel.com"
@@ -67,6 +68,7 @@ type Options struct {
 	Scrubber                  *maintenance.Scrubber
 	Backups                   *backups.Manager
 	WatchSpec                 watch.Spec
+	WatchDebounce             time.Duration
 	Watcher                   *watch.Watcher
 	MetricsPublic             bool
 	Metrics                   *metrics.Registry
@@ -112,6 +114,7 @@ type Services struct {
 	Scrubber                  *maintenance.Scrubber
 	Backups                   *backups.Manager
 	WatchSpec                 watch.Spec
+	WatchDebounce             time.Duration
 	Watcher                   *watch.Watcher
 	MetricsPublic             bool
 	Metrics                   *metrics.Registry
@@ -121,120 +124,177 @@ type Services struct {
 	Logger                    *slog.Logger
 	WebhookClient             *webhook.Client
 	Notifications             *notifications.Dispatcher
+
+	app *atomic.Pointer[laravel.App]
 }
 
-func New(env *config.Env, app *laravel.App) Services {
+// AttachApp binds the constructed *laravel.App so lazy background resolvers
+// (such as bucket event webhook target lookup) can derive application contexts.
+func (s *Services) AttachApp(app *laravel.App) {
+	if s == nil || s.app == nil || app == nil {
+		return
+	}
+	s.app.Store(app)
+}
+
+func New(env *config.Env, app *laravel.App) (Services, error) {
 	return NewWithOptions(Options{})(env, app)
 }
 
-func NewWithOptions(opts Options) func(*config.Env, *laravel.App) Services {
-	return func(_ *config.Env, app *laravel.App) Services {
-		dirs := resolveDirs(opts.Dirs, app.Config().App.BasePath)
-		gate := opts.WriterGate
-		if gate == nil {
-			gate = sqlitex.NewWriterGate()
-		}
-
-		ttl := opts.MultipartTTL
-		if ttl <= 0 {
-			ttl = defaultMultipartTTL
-		}
-
-		qm := initQuotaManager(opts, dirs)
-		keyRing := initSSEKeyRing(opts)
-		casB, ftB, memB, store := initStorage(opts, dirs, gate, qm, keyRing, ttl)
-		codec := initSecretCodec(opts)
-		webhookCodec := initWebhookSecretCodec(opts)
-		reg := opts.Metrics
-		if reg == nil {
-			reg = metrics.NewRegistry()
-		}
-		logger := opts.Logger
-		if logger == nil {
-			logger = slog.Default()
-		}
-		auditDisp := opts.Audit
-		if auditDisp == nil {
-			auditDisp = audit.NewNoopDispatcher()
-		}
-		sweeper := initSweeper(opts, casB, ftB)
-		scrubber := initScrubber(opts, casB, ftB, reg)
-		backupMgr := initBackups(opts, dirs, qm)
-		watcher := initWatcher(opts, dirs, gate, store)
-
-		rotateMu := opts.RotateMu
-		if rotateMu == nil {
-			rotateMu = &sync.Mutex{}
-		}
-		webhookClient := opts.WebhookClient
-		if webhookClient == nil {
-			var allowed []netip.Prefix
-			if opts.Dev {
-				allowed = webhook.DevLoopbackCIDRs()
+func NewWithOptions(opts Options) func(*config.Env, *laravel.App) (Services, error) {
+	return func(_ *config.Env, app *laravel.App) (Services, error) {
+		buildOpts := opts
+		if buildOpts.Dirs.DataDir == "" && app != nil && app.Config() != nil {
+			dirs, err := resolveDirs(buildOpts.Dirs, app.Config().App.BasePath)
+			if err != nil {
+				return Services{}, err
 			}
-			webhookClient = webhook.NewClient(webhook.ClientConfig{
-				AllowHTTP:    opts.Dev,
-				AllowedCIDRs: allowed,
-			})
+			buildOpts.Dirs = dirs
 		}
-		notifDisp := opts.Notifications
-		if notifDisp == nil {
-			notifDisp = initNotificationsDispatcher(opts, app, webhookClient, webhookCodec, reg, logger)
+		svc, err := Build(buildOpts)
+		if err != nil {
+			return Services{}, err
 		}
-
-		return Services{
-			DataDir:                   dirs.DataDir,
-			Dirs:                      dirs,
-			Version:                   build.Version,
-			HasPersistentSecretKey:    opts.HasPersistentSecretKey,
-			S3SecretCodec:             codec,
-			WebhookSecretCodec:        webhookCodec,
-			SSEKeyRing:                keyRing,
-			RotateMu:                  rotateMu,
-			Dev:                       opts.Dev,
-			WriterGate:                gate,
-			Quota:                     qm,
-			CAS:                       casB,
-			Filetree:                  ftB,
-			Memory:                    memB,
-			Store:                     store,
-			DefaultBucketType:         resolveDefaultBucketType(opts),
-			AllowMemberBucketCreate:   opts.AllowMemberBucketCreate,
-			DefaultBlockPublicAccess:  opts.DefaultBlockPublicAccess,
-			DefaultBucketMaxBytes:     opts.DefaultBucketMaxBytes,
-			DefaultBucketMaxObjects:   opts.DefaultBucketMaxObjects,
-			MultipartTTL:              ttl,
-			ScrubberInterval:          opts.ScrubberInterval,
-			ScrubberBudgetBytesPerSec: opts.ScrubberBudgetBytesPerSec,
-			BackupInterval:            opts.BackupInterval,
-			BackupRetention:           opts.BackupRetention,
-			LifecycleInterval:         opts.LifecycleInterval,
-			Sweeper:                   sweeper,
-			Scrubber:                  scrubber,
-			Backups:                   backupMgr,
-			WatchSpec:                 opts.WatchSpec,
-			Watcher:                   watcher,
-			MetricsPublic:             opts.MetricsPublic,
-			Metrics:                   reg,
-			Audit:                     auditDisp,
-			LogLevel:                  opts.LogLevel,
-			LogFormat:                 opts.LogFormat,
-			Logger:                    logger,
-			WebhookClient:             webhookClient,
-			Notifications:             notifDisp,
-		}
+		svc.AttachApp(app)
+		return svc, nil
 	}
 }
 
-func resolveDirs(dirs layout.Dirs, basePath string) layout.Dirs {
+// Build eagerly constructs all configured SnowyS3 services and returns an error
+// immediately if any configured component constructor fails.
+func Build(opts Options) (Services, error) {
+	dirs, err := resolveDirs(opts.Dirs, "")
+	if err != nil {
+		return Services{}, err
+	}
+	gate := opts.WriterGate
+	if gate == nil {
+		gate = sqlitex.NewWriterGate()
+	}
+
+	ttl := opts.MultipartTTL
+	if ttl <= 0 {
+		ttl = defaultMultipartTTL
+	}
+
+	qm := initQuotaManager(opts, dirs)
+	keyRing, err := initSSEKeyRing(opts)
+	if err != nil {
+		return Services{}, err
+	}
+	casB, ftB, memB, store, err := initStorage(opts, dirs, gate, qm, keyRing, ttl)
+	if err != nil {
+		return Services{}, err
+	}
+	codec, err := initSecretCodec(opts)
+	if err != nil {
+		return Services{}, err
+	}
+	webhookCodec, err := initWebhookSecretCodec(opts)
+	if err != nil {
+		return Services{}, err
+	}
+	reg := opts.Metrics
+	if reg == nil {
+		reg = metrics.NewRegistry()
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	auditDisp := opts.Audit
+	if auditDisp == nil {
+		auditDisp = audit.NewNoopDispatcher()
+	}
+	sweeper := initSweeper(opts, casB, ftB)
+	scrubber := initScrubber(opts, casB, ftB, reg)
+	backupMgr, err := initBackups(opts, dirs, qm)
+	if err != nil {
+		return Services{}, err
+	}
+	watcher, err := initWatcher(opts, dirs, gate, store)
+	if err != nil {
+		return Services{}, err
+	}
+
+	rotateMu := opts.RotateMu
+	if rotateMu == nil {
+		rotateMu = &sync.Mutex{}
+	}
+	appPtr := new(atomic.Pointer[laravel.App])
+	webhookClient := initWebhookClient(opts)
+	notifDisp := opts.Notifications
+	if notifDisp == nil {
+		notifDisp = initNotificationsDispatcher(opts, appPtr, webhookClient, webhookCodec, reg, logger)
+	}
+
+	return Services{
+		DataDir:                   dirs.DataDir,
+		Dirs:                      dirs,
+		Version:                   build.Version,
+		HasPersistentSecretKey:    opts.HasPersistentSecretKey,
+		S3SecretCodec:             codec,
+		WebhookSecretCodec:        webhookCodec,
+		SSEKeyRing:                keyRing,
+		RotateMu:                  rotateMu,
+		Dev:                       opts.Dev,
+		WriterGate:                gate,
+		Quota:                     qm,
+		CAS:                       casB,
+		Filetree:                  ftB,
+		Memory:                    memB,
+		Store:                     store,
+		DefaultBucketType:         resolveDefaultBucketType(opts),
+		AllowMemberBucketCreate:   opts.AllowMemberBucketCreate,
+		DefaultBlockPublicAccess:  opts.DefaultBlockPublicAccess,
+		DefaultBucketMaxBytes:     opts.DefaultBucketMaxBytes,
+		DefaultBucketMaxObjects:   opts.DefaultBucketMaxObjects,
+		MultipartTTL:              ttl,
+		ScrubberInterval:          opts.ScrubberInterval,
+		ScrubberBudgetBytesPerSec: opts.ScrubberBudgetBytesPerSec,
+		BackupInterval:            opts.BackupInterval,
+		BackupRetention:           opts.BackupRetention,
+		LifecycleInterval:         opts.LifecycleInterval,
+		Sweeper:                   sweeper,
+		Scrubber:                  scrubber,
+		Backups:                   backupMgr,
+		WatchSpec:                 opts.WatchSpec,
+		Watcher:                   watcher,
+		MetricsPublic:             opts.MetricsPublic,
+		Metrics:                   reg,
+		Audit:                     auditDisp,
+		LogLevel:                  opts.LogLevel,
+		LogFormat:                 opts.LogFormat,
+		Logger:                    logger,
+		WebhookClient:             webhookClient,
+		Notifications:             notifDisp,
+		app:                       appPtr,
+	}, nil
+}
+
+func initWebhookClient(opts Options) *webhook.Client {
+	if opts.WebhookClient != nil {
+		return opts.WebhookClient
+	}
+	var allowed []netip.Prefix
+	if opts.Dev {
+		allowed = webhook.DevLoopbackCIDRs()
+	}
+	return webhook.NewClient(webhook.ClientConfig{
+		AllowHTTP:    opts.Dev,
+		AllowedCIDRs: allowed,
+	})
+}
+
+func resolveDirs(dirs layout.Dirs, basePath string) (layout.Dirs, error) {
 	if dirs.DataDir != "" {
-		return dirs
+		return dirs, nil
 	}
-	if resolved, err := layout.Resolve(layout.Options{DataDir: basePath}); err == nil {
-		return resolved
+	resolved, err := layout.Resolve(layout.Options{DataDir: basePath})
+	if err != nil {
+		return layout.Dirs{}, fmt.Errorf("services: resolve layout dirs: %w", err)
 	}
-	dirs.DataDir = basePath
-	return dirs
+	return resolved, nil
 }
 
 func resolveDefaultBucketType(opts Options) storage.StorageType {
@@ -268,32 +328,36 @@ func initStorage(
 	qm *quota.Manager,
 	keyRing *sse.KeyRing,
 	ttl time.Duration,
-) (*cas.Backend, *filetree.FiletreeBackend, *memory.Backend, *storage.Store) {
+) (*cas.Backend, *filetree.FiletreeBackend, *memory.Backend, *storage.Store, error) {
 	casB := opts.CAS
 	if casB == nil && dirs.CASDir != "" {
-		if b, err := cas.New(cas.Config{
+		b, err := cas.New(cas.Config{
 			Dirs:         dirs,
 			Gate:         gate,
 			Quota:        qm,
 			KeyRing:      keyRing,
 			DevMode:      opts.Dev,
 			MultipartTTL: ttl,
-		}); err == nil {
-			casB = b
+		})
+		if err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("services: init cas backend: %w", err)
 		}
+		casB = b
 	}
 
 	ftB := opts.Filetree
 	if ftB == nil && dirs.BucketsDir != "" {
-		if b, err := filetree.New(filetree.Config{
+		b, err := filetree.New(filetree.Config{
 			Dirs:         dirs,
 			Gate:         gate,
 			Quota:        qm,
 			DevMode:      opts.Dev,
 			MultipartTTL: ttl,
-		}); err == nil {
-			ftB = b
+		})
+		if err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("services: init filetree backend: %w", err)
 		}
+		ftB = b
 	}
 
 	memB := opts.Memory
@@ -305,74 +369,74 @@ func initStorage(
 	if store == nil {
 		store = storage.NewStore(casB, ftB, memB)
 	}
-	return casB, ftB, memB, store
+	return casB, ftB, memB, store, nil
 }
 
-func initSSEKeyRing(opts Options) *sse.KeyRing {
+func initSSEKeyRing(opts Options) (*sse.KeyRing, error) {
 	if opts.SSEKeyRing != nil {
-		return opts.SSEKeyRing
+		return opts.SSEKeyRing, nil
 	}
 	if opts.HasPersistentSecretKey && opts.SecretKey != "" {
 		kr, err := sse.NewKeyRing(true, opts.SecretKey, opts.PreviousSecretKeys...)
 		if err != nil {
-			panic(fmt.Errorf("services: initialize SSE key ring: %w", err))
+			return nil, fmt.Errorf("services: initialize SSE key ring: %w", err)
 		}
-		return kr
+		return kr, nil
 	}
 	if opts.Dev {
 		kr, err := sse.NewEphemeralKeyRing()
 		if err != nil {
-			panic(fmt.Errorf("services: initialize ephemeral SSE key ring: %w", err))
+			return nil, fmt.Errorf("services: initialize ephemeral SSE key ring: %w", err)
 		}
-		return kr
+		return kr, nil
 	}
 	kr, err := sse.NewKeyRing(false, "")
 	if err != nil {
-		panic(fmt.Errorf("services: initialize disabled SSE key ring: %w", err))
+		return nil, fmt.Errorf("services: initialize disabled SSE key ring: %w", err)
 	}
-	return kr
+	return kr, nil
 }
 
-func initSecretCodec(opts Options) *s3auth.SecretCodec {
+func initSecretCodec(opts Options) (*s3auth.SecretCodec, error) {
 	if opts.S3SecretCodec != nil {
-		return opts.S3SecretCodec
+		return opts.S3SecretCodec, nil
 	}
 	if opts.HasPersistentSecretKey && opts.SecretKey == "" {
-		return nil
+		return nil, nil
 	}
 	codec, err := s3auth.NewSecretCodec(opts.HasPersistentSecretKey, opts.SecretKey, opts.PreviousSecretKeys...)
 	if err != nil {
-		panic(fmt.Errorf("services: initialize S3 secret codec: %w", err))
+		return nil, fmt.Errorf("services: initialize S3 secret codec: %w", err)
 	}
-	return codec
+	return codec, nil
 }
 
-func initWebhookSecretCodec(opts Options) *webhook.SecretCodec {
+func initWebhookSecretCodec(opts Options) (*webhook.SecretCodec, error) {
 	if opts.WebhookSecretCodec != nil {
-		return opts.WebhookSecretCodec
+		return opts.WebhookSecretCodec, nil
 	}
 	if opts.HasPersistentSecretKey {
 		if opts.SecretKey == "" {
-			return nil
+			return nil, nil
 		}
 		codec, err := webhook.NewSecretCodec(true, opts.SecretKey, opts.PreviousSecretKeys...)
 		if err != nil {
-			panic(fmt.Errorf("services: initialize webhook secret codec: %w", err))
+			return nil, fmt.Errorf("services: initialize webhook secret codec: %w", err)
 		}
-		return codec
+		return codec, nil
 	}
 	if opts.Dev {
 		codec, err := webhook.NewEphemeralSecretCodec()
 		if err != nil {
-			panic(fmt.Errorf("services: initialize ephemeral webhook secret codec: %w", err))
+			return nil, fmt.Errorf("services: initialize ephemeral webhook secret codec: %w", err)
 		}
-		return codec
+		return codec, nil
 	}
 	codec, err := webhook.NewSecretCodec(false, "")
 	if err != nil {
-		panic(fmt.Errorf("services: initialize disabled webhook secret codec: %w", err))
+		return nil, fmt.Errorf("services: initialize disabled webhook secret codec: %w", err)
 	}
-	return codec
+	return codec, nil
 }
 
 func initSweeper(opts Options, casB *cas.Backend, ftB *filetree.FiletreeBackend) *maintenance.Sweeper {
@@ -407,12 +471,12 @@ func initScrubber(opts Options, casB *cas.Backend, ftB *filetree.FiletreeBackend
 	})
 }
 
-func initBackups(opts Options, dirs layout.Dirs, qm *quota.Manager) *backups.Manager {
+func initBackups(opts Options, dirs layout.Dirs, qm *quota.Manager) (*backups.Manager, error) {
 	if opts.Backups != nil {
-		return opts.Backups
+		return opts.Backups, nil
 	}
 	if dirs.BackupDir == "" {
-		return nil
+		return nil, nil
 	}
 	mgr, err := backups.New(backups.Config{
 		Dirs:             dirs,
@@ -424,30 +488,31 @@ func initBackups(opts Options, dirs layout.Dirs, qm *quota.Manager) *backups.Man
 		Logger:           opts.Logger,
 	})
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("services: init backups manager: %w", err)
 	}
-	return mgr
+	return mgr, nil
 }
 
-func initWatcher(opts Options, dirs layout.Dirs, gate *sqlitex.WriterGate, store *storage.Store) *watch.Watcher {
+func initWatcher(opts Options, dirs layout.Dirs, gate *sqlitex.WriterGate, store *storage.Store) (*watch.Watcher, error) {
 	if opts.Watcher != nil {
-		return opts.Watcher
+		return opts.Watcher, nil
 	}
 	if !opts.WatchSpec.Enabled {
-		return nil
+		return nil, nil
 	}
 	w, err := watch.New(watch.Config{
 		Spec:       opts.WatchSpec,
 		Dirs:       dirs,
 		Store:      store,
 		Reconciler: watch.NewFiletreeReconciler(dirs, gate),
+		Debounce:   opts.WatchDebounce,
 		Audit:      opts.Audit,
 		Logger:     opts.Logger,
 	})
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("services: init filetree watcher: %w", err)
 	}
-	return w
+	return w, nil
 }
 
 // NotifyBucketCreated notifies the live filetree watcher (if enabled) when a bucket is created.
@@ -529,13 +594,17 @@ type webhookTargetRow struct {
 
 func initNotificationsDispatcher(
 	opts Options,
-	app *laravel.App,
+	appPtr *atomic.Pointer[laravel.App],
 	client *webhook.Client,
 	codec *webhook.SecretCodec,
 	reg *metrics.Registry,
 	logger *slog.Logger,
 ) *notifications.Dispatcher {
 	resolver := notifications.TargetResolverFunc(func(ctx context.Context, name string) (notifications.ResolvedTarget, bool, error) {
+		var app *laravel.App
+		if appPtr != nil {
+			app = appPtr.Load()
+		}
 		if app == nil {
 			return notifications.ResolvedTarget{}, false, nil
 		}

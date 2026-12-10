@@ -735,8 +735,8 @@ func (m *casMachine) checkFull(t *rapid.T) {
 			if infoErr != nil {
 				return infoErr
 			}
-			if info.Mode().Perm() != 0o444 {
-				return fmt.Errorf("blob %s mode = %o, want 0444", path, info.Mode().Perm())
+			if info.Mode().Perm() != 0o400 {
+				return fmt.Errorf("blob %s mode = %o, want 0400", path, info.Mode().Perm())
 			}
 		}
 		rel, err := filepath.Rel(m.dirs.CASBlobsDir(), path)

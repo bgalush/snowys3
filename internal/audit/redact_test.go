@@ -173,6 +173,27 @@ func TestSecretHelpers(t *testing.T) {
 	if strings.Contains(detailAttr.Value.String(), "AWS4-HMAC-SHA256-SECRET") {
 		t.Fatalf("SanitizeLogAttr(detail) leaked Authorization value: %q", detailAttr.Value.String())
 	}
+
+	if !IsSecretField("setup_token") {
+		t.Errorf("IsSecretField(setup_token) = false, want true")
+	}
+
+	// Bare snowy_tok_ and snowy_setup_ tokens MUST be scrubbed even without a "Bearer " prefix.
+	rawBare := "auth failed for snowy_tok_abc123_supersecretXYZ and setup snowy_setup_oneTimeSecret999 and SNOWY_TOK_upper_secret"
+	scrubbedBare := RedactSecretString(rawBare)
+	for _, secret := range []string{"abc123_supersecretXYZ", "oneTimeSecret999", "upper_secret"} {
+		if strings.Contains(scrubbedBare, secret) {
+			t.Fatalf("RedactSecretString leaked bare token secret %q in %q", secret, scrubbedBare)
+		}
+	}
+	if !strings.Contains(scrubbedBare, "snowy_tok_"+RedactedValue) || !strings.Contains(scrubbedBare, "snowy_setup_"+RedactedValue) {
+		t.Fatalf("RedactSecretString did not redact bare Snowy token prefixes cleanly: %q", scrubbedBare)
+	}
+
+	tokErrAttr := SanitizeLogAttr(nil, slog.Any("error", errors.New("rejected snowy_tok_id42_sec99 and snowy_setup_boot88")))
+	if strings.Contains(tokErrAttr.Value.String(), "id42_sec99") || strings.Contains(tokErrAttr.Value.String(), "boot88") {
+		t.Fatalf("SanitizeLogAttr(error) leaked bare Snowy tokens: %q", tokErrAttr.Value.String())
+	}
 }
 
 func TestExtractTraceContext(t *testing.T) {

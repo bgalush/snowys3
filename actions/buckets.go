@@ -191,7 +191,11 @@ func CreateBucket(ctx context.Context, in CreateBucketInput) (Bucket, error) {
 		return Bucket{}, mapBucketStorageError(err)
 	}
 	if wErr := svc.NotifyBucketCreated(ctx, created); wErr != nil {
-		slog.WarnContext(ctx, "attach live watcher to created bucket failed", "bucket", created.Name, "error", wErr)
+		logger := svc.Logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.WarnContext(ctx, "attach live watcher to created bucket failed", "bucket", created.Name, "error", wErr)
 	}
 	return bucketToView(created, new(ownerUser.Username)), nil
 }

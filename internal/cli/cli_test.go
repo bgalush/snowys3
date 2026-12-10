@@ -206,7 +206,9 @@ func TestServeConfigValidationFailures(t *testing.T) {
 		{"invalid multipart ttl", []string{"--multipart-ttl=0"}, nil},
 		{"mismatched tls cert only", []string{"--tls-cert=/tmp/a.pem"}, nil},
 		{"mismatched bootstrap username only", []string{"--bootstrap-admin-username=admin"}, nil},
-		{"invalid bootstrap username slug", []string{"--bootstrap-admin-username=Admin_Bad", "--bootstrap-admin-password=secret"}, nil},
+		{"invalid bootstrap username slug", []string{"--bootstrap-admin-username=Admin_Bad", "--bootstrap-admin-password=secret-pass"}, nil},
+		{"short bootstrap password", []string{"--bootstrap-admin-username=admin", "--bootstrap-admin-password=short77"}, nil},
+		{"short multibyte bootstrap password (4 runes / 8 bytes)", []string{"--bootstrap-admin-username=admin", "--bootstrap-admin-password=éééé"}, nil},
 		{"invalid trusted proxy", []string{"--trusted-proxies=not-a-cidr"}, nil},
 		{"invalid public url", []string{"--public-url=ftp://example.com"}, nil},
 		{"overlapping public url subdomain of s3 domain", []string{"--public-url=https://console.s3.example.test", "--s3-domain=s3.example.test"}, nil},
@@ -348,7 +350,7 @@ func TestServeAllFlagsActivated(t *testing.T) {
 		"--backup-retention=3",
 		"--lifecycle-interval=30m",
 		"--bootstrap-admin-username=admin",
-		"--bootstrap-admin-password=secret",
+		"--bootstrap-admin-password=secret-pass",
 		"--allow-member-bucket-create=false",
 		"--metrics-public=true",
 	}, map[string]string{})
@@ -373,7 +375,7 @@ func TestServeAllFlagsActivated(t *testing.T) {
 		cfg.BackupRetention != 3 ||
 		cfg.LifecycleInterval != 30*time.Minute ||
 		cfg.BootstrapAdminUsername != "admin" ||
-		cfg.BootstrapAdminPassword != "secret" ||
+		cfg.BootstrapAdminPassword != "secret-pass" ||
 		cfg.AllowMemberBucketCreate ||
 		!cfg.MetricsPublic {
 		t.Fatalf("unexpected parsed storage/auth/metrics/maintenance/watch config: %+v", cfg)

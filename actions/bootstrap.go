@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"unicode/utf8"
 
 	"go.laravel.com/date"
 	"go.laravel.com/db"
@@ -16,12 +17,14 @@ import (
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/models"
+	"github.com/bgalush/snowys3/services"
 )
 
 const (
 	setupTokenPrefix    = "snowy_setup_"
 	setupTokenSecretLen = 48
 	devPasswordLen      = 24
+	minPasswordLen      = 8
 )
 
 var errBootstrapAlreadyInitialized = errors.New("server already initialized")
@@ -32,6 +35,7 @@ type StartupBootstrapConfig struct {
 	BootstrapAdminUsername string
 	BootstrapAdminPassword string
 	Stderr                 io.Writer
+	Logger                 *slog.Logger
 }
 
 // BootstrapRedeemInput carries the one-time setup token and initial admin credentials.
@@ -70,12 +74,15 @@ func EnsureStartupBootstrap(ctx context.Context, cfg StartupBootstrapConfig) err
 	if cfg.Dev {
 		return ensureDevAdmin(ctx, cfg.Stderr)
 	}
-	return ensureSetupToken(ctx, cfg.Stderr)
+	return ensureSetupToken(ctx, cfg.Stderr, cfg.Logger)
 }
 
 func ensureDeclarativeAdmin(ctx context.Context, username, password string) error {
 	if !naming.ValidResourceSlug(username) {
 		return fmt.Errorf("startup bootstrap: invalid bootstrap-admin-username %q", username)
+	}
+	if utf8.RuneCountInString(password) < minPasswordLen {
+		return fmt.Errorf("startup bootstrap: bootstrap-admin-password must be at least %d characters", minPasswordLen)
 	}
 	if len(password) > hash.MaxBytes {
 		return fmt.Errorf("startup bootstrap: bootstrap-admin-password exceeds %d bytes", hash.MaxBytes)
@@ -122,7 +129,7 @@ func ensureDevAdmin(ctx context.Context, stderr io.Writer) error {
 	return nil
 }
 
-func ensureSetupToken(ctx context.Context, stderr io.Writer) error {
+func ensureSetupToken(ctx context.Context, stderr io.Writer, logger *slog.Logger) error {
 	secret, err := randomAlphabetString(setupTokenSecretLen, base62Alphabet)
 	if err != nil {
 		return fmt.Errorf("startup bootstrap: generate setup token: %w", err)
@@ -154,8 +161,18 @@ func ensureSetupToken(ctx context.Context, stderr io.Writer) error {
 	if stderr != nil {
 		_, _ = fmt.Fprintf(stderr, "First-boot setup token (single-use): %s\n", rawToken)
 	}
-	slog.InfoContext(ctx, "server awaiting initial bootstrap via POST /snowy/api/v1/bootstrap")
+	bootstrapLogger(ctx, logger).InfoContext(ctx, "server awaiting initial bootstrap via POST /snowy/api/v1/bootstrap")
 	return nil
+}
+
+func bootstrapLogger(ctx context.Context, explicit *slog.Logger) *slog.Logger {
+	if explicit != nil {
+		return explicit
+	}
+	if svc := services.From(ctx); svc != nil && svc.Logger != nil {
+		return svc.Logger
+	}
+	return slog.Default()
 }
 
 func insertInitialAdminIfEmpty(txCtx context.Context, username, hashed string) error {
@@ -198,10 +215,15 @@ func RedeemBootstrapToken(ctx context.Context, in BootstrapRedeemInput) (Bootstr
 		return BootstrapRedeemResult{}, conflictErr("Server is already initialized.")
 	}
 
+	setupHash := sha256Hex(in.SetupToken)
+	if _, err := verifyActiveBootstrapToken(ctx, setupHash); err != nil {
+		return BootstrapRedeemResult{}, err
+	}
+
 	if !naming.ValidResourceSlug(in.Username) {
 		return BootstrapRedeemResult{}, invalidField("username", "The username format is invalid.")
 	}
-	if len(in.Password) < 8 {
+	if utf8.RuneCountInString(in.Password) < minPasswordLen {
 		return BootstrapRedeemResult{}, invalidField("password", "The password field must be at least 8 characters.")
 	}
 
@@ -214,11 +236,28 @@ func RedeemBootstrapToken(ctx context.Context, in BootstrapRedeemInput) (Bootstr
 	if err != nil {
 		return BootstrapRedeemResult{}, fmt.Errorf("bootstrap: generate token: %w", err)
 	}
-	setupHash := sha256Hex(in.SetupToken)
 
 	return sqlitex.WriteValue(ctx, writerGate(ctx), func(txCtx context.Context) (BootstrapRedeemResult, error) {
 		return redeemBootstrapTx(txCtx, setupHash, in.Username, hashed, tokenID, rawToken, tokenHash)
 	})
+}
+
+func verifyActiveBootstrapToken(ctx context.Context, setupHash string) (models.ServerBootstrap, error) {
+	boot, err := model.Query[models.ServerBootstrap]().
+		WhereNull("consumed_at").
+		OrderByDesc("id").
+		First(ctx)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return models.ServerBootstrap{}, unauthorizedErr("Invalid setup token.")
+		}
+		return models.ServerBootstrap{}, err
+	}
+
+	if subtle.ConstantTimeCompare([]byte(setupHash), []byte(boot.SetupTokenHash)) != 1 {
+		return models.ServerBootstrap{}, unauthorizedErr("Invalid setup token.")
+	}
+	return boot, nil
 }
 
 func redeemBootstrapTx(
@@ -233,19 +272,9 @@ func redeemBootstrapTx(
 		return BootstrapRedeemResult{}, conflictErr("Server is already initialized.")
 	}
 
-	boot, err := model.Query[models.ServerBootstrap]().
-		WhereNull("consumed_at").
-		OrderByDesc("id").
-		First(txCtx)
+	boot, err := verifyActiveBootstrapToken(txCtx, setupHash)
 	if err != nil {
-		if db.IsNotFound(err) {
-			return BootstrapRedeemResult{}, unauthorizedErr("Invalid setup token.")
-		}
 		return BootstrapRedeemResult{}, err
-	}
-
-	if subtle.ConstantTimeCompare([]byte(setupHash), []byte(boot.SetupTokenHash)) != 1 {
-		return BootstrapRedeemResult{}, unauthorizedErr("Invalid setup token.")
 	}
 
 	now := date.Now(txCtx)

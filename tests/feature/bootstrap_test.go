@@ -329,6 +329,73 @@ func TestDevBootstrapAdminStderrSeeding(t *testing.T) {
 	}
 }
 
+func TestBootstrapValidatesSetupTokenBeforeBcryptAndEnforcesDeclarativePasswordLength(t *testing.T) {
+	t.Parallel()
+
+	// 1. Declarative bootstrap MUST reject passwords shorter than 8 characters (including 4 multibyte runes = 8 bytes).
+	for _, shortPass := range []string{"short77", "éééé"} {
+		_, err := server.New(context.Background(), server.Config{
+			HashingRounds:          hash.MinRounds,
+			DataDir:                t.TempDir(),
+			WorkerConcurrency:      1,
+			Dev:                    false,
+			BootstrapAdminUsername: "ops-admin",
+			BootstrapAdminPassword: shortPass,
+			Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err == nil || !strings.Contains(err.Error(), "at least 8 characters") {
+			t.Fatalf("server.New with declarative password %q err = %v, want min-length error", shortPass, err)
+		}
+	}
+	// An 8-rune multibyte password succeeds.
+	unicodeSrv, err := server.New(context.Background(), server.Config{
+		HashingRounds:          hash.MinRounds,
+		DataDir:                t.TempDir(),
+		WorkerConcurrency:      1,
+		Dev:                    false,
+		BootstrapAdminUsername: "ops-admin",
+		BootstrapAdminPassword: "éééééééé",
+		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("server.New with 8-rune multibyte declarative password: %v", err)
+	}
+	_ = unicodeSrv.Close()
+
+	// 2. Startup setup-token log MUST use the configured scoped logger (respecting format/level),
+	// and RedeemBootstrapToken MUST validate setup_token before password validation / bcrypt.
+	var logBuf bytes.Buffer
+	var stderr bytes.Buffer
+	srv, err := server.New(context.Background(), server.Config{
+		HashingRounds:     hash.MinRounds,
+		DataDir:           t.TempDir(),
+		WorkerConcurrency: 1,
+		Dev:               false,
+		BootstrapStderr:   &stderr,
+		Logger:            slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})),
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	if !strings.Contains(logBuf.String(), `"msg":"server awaiting initial bootstrap via POST /snowy/api/v1/bootstrap"`) {
+		t.Fatalf("expected bootstrap awaiting log in configured JSON logger, got: %s", logBuf.String())
+	}
+
+	// Calling RedeemBootstrapToken directly with an invalid setup token and a password > hash.MaxBytes
+	// MUST return 401 Unauthorized (never reaching password validation or bcrypt hashing).
+	appCtx := srv.App.Context(context.Background())
+	_, redeemErr := actions.RedeemBootstrapToken(appCtx, actions.BootstrapRedeemInput{
+		SetupToken: "snowy_setup_invalid_token",
+		Username:   "root-admin",
+		Password:   strings.Repeat("a", hash.MaxBytes+10),
+	})
+	if redeemErr == nil || !strings.Contains(redeemErr.Error(), "Invalid setup token") {
+		t.Fatalf("RedeemBootstrapToken(invalid token, >72B password) err = %v, want Invalid setup token", redeemErr)
+	}
+}
+
 func extractPrefixedLineValue(t *testing.T, output, prefix string) string {
 	t.Helper()
 	for line := range strings.SplitSeq(output, "\n") {

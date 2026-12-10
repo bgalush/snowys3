@@ -296,3 +296,56 @@ func TestAuditorTokensReadOnlyAndLogout(t *testing.T) {
 	client.WithToken(audTok.Token).PostJSON("/snowy/api/v1/logout", nil).AssertNoContent()
 	client.WithToken(audTok.Token).GetJSON("/snowy/api/v1/whoami").AssertUnauthorized()
 }
+
+func TestTokensAuthPrecedesValidation(t *testing.T) {
+	t.Parallel()
+
+	client := tests.New(t)
+	client.FreezeSecond()
+
+	alice := client.Create(factories.User, func(u *models.User) {
+		u.Username = "alice"
+	})
+	bob := client.Create(factories.User, func(u *models.User) {
+		u.Username = "bob"
+	})
+	auditor := client.Create(factories.Auditor, func(u *models.User) {
+		u.Username = "sec-auditor"
+	})
+
+	aliceTok := client.ActingAs(&alice).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
+		"name": "alice-tok",
+	}).AssertCreated().JSON[actions.CreateTokenResult]()
+
+	// Auditor receives 403 (never 422) even when sending invalid payloads to POST or PATCH /auth/tokens.
+	client.ActingAs(&auditor).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
+		"name": "Bad_Slug",
+	}).AssertForbidden()
+	client.ActingAs(&auditor).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{}).AssertForbidden()
+	client.ActingAs(&auditor).PatchJSON("/snowy/api/v1/auth/tokens/"+aliceTok.TokenInfo.TokenID, map[string]any{
+		"name": "Bad_Slug",
+	}).AssertForbidden()
+	client.ActingAs(&auditor).PatchJSON("/snowy/api/v1/auth/tokens/nonexistent", map[string]any{
+		"name": "Bad_Slug",
+	}).AssertForbidden()
+
+	// Member targeting another user receives 403 (never 422) on invalid payloads to POST or PATCH /auth/tokens.
+	client.ActingAs(&bob).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
+		"name": "Bad_Slug",
+		"user": alice.Username,
+	}).AssertForbidden()
+	client.ActingAs(&bob).PatchJSON("/snowy/api/v1/auth/tokens/"+aliceTok.TokenInfo.TokenID, map[string]any{
+		"name": "Bad_Slug",
+	}).AssertForbidden()
+	client.ActingAs(&bob).PatchJSON("/snowy/api/v1/auth/tokens/alice-tok?user="+alice.Username, map[string]any{
+		"name": "Bad_Slug",
+	}).AssertForbidden()
+	// Without ?user=, name-addressed lookup resolves against Bob's own namespace -> 404 (not 422, and no leak of Alice's token).
+	client.ActingAs(&bob).PatchJSON("/snowy/api/v1/auth/tokens/alice-tok", map[string]any{
+		"name": "Bad_Slug",
+	}).AssertNotFound()
+	// Owner PATCHing own token by name with invalid payload still receives 422 validation error.
+	client.ActingAs(&alice).PatchJSON("/snowy/api/v1/auth/tokens/alice-tok", map[string]any{
+		"name": "Bad_Slug",
+	}).AssertUnprocessable().AssertInvalid("name")
+}

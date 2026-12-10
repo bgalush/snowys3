@@ -35,10 +35,17 @@ func TestLandingPage(t *testing.T) {
 	t.Parallel()
 
 	client := tests.New(t)
+	services.From(client.Context()).Version = "9.9.9-test-version"
 
 	client.Get("/snowy").
 		AssertOK().
-		AssertSee("SnowyS3")
+		AssertSee("SnowyS3").
+		AssertSee("/snowy/api/v1/openapi.json").
+		AssertDontSee("Version:").
+		AssertDontSee("9.9.9-test-version").
+		AssertDontSee("Status:").
+		AssertDontSee("Degraded").
+		AssertDontSee("corrupted")
 }
 
 func TestStatusHealthSummaryAndDegradedIntegrity(t *testing.T) {

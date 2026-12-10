@@ -35,7 +35,7 @@ import (
 
 const (
 	defaultMultipartTTL = 7 * 24 * time.Hour
-	blobFileMode        = os.FileMode(0o444)
+	blobFileMode        = os.FileMode(0o400)
 	maxListLimit        = 1000
 	segmentInsertBatch  = 1000
 )

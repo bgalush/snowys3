@@ -115,6 +115,9 @@ func (rc *requestContext) handleCreateBucket() error {
 	}
 	if wErr := rc.svc.NotifyBucketCreated(rc.ctx(), created); wErr != nil {
 		logger := rc.h.cfg.Logger
+		if logger == nil && rc.svc != nil {
+			logger = rc.svc.Logger
+		}
 		if logger == nil {
 			logger = slog.Default()
 		}

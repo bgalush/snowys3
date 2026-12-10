@@ -144,6 +144,7 @@ func IsSecretField(name string) bool {
 		"private_key",
 		"api_key",
 		"auth_token",
+		"setup_token",
 		"webhook_secret",
 		"webhook_token",
 		"audit_webhook_secret",
@@ -188,16 +189,18 @@ func SanitizeQueryString(rawQuery string) string {
 	return strings.Join(parts, "&")
 }
 
-// RedactSecretString defensively scrubs credential patterns (Bearer tokens, SigV4
-// Signature=, X-Amz-Signature=, X-Amz-Security-Token=, SSE-C customer keys, and
-// Authorization headers) if they appear inside an arbitrary string field such as a
-// user agent, log message, or error detail.
+// RedactSecretString defensively scrubs credential patterns (Bearer tokens, bare Snowy
+// API/setup tokens, webhook signing secrets, SigV4 Signature=, X-Amz-Signature=,
+// X-Amz-Security-Token=, SSE-C customer keys, and Authorization headers) if they appear
+// inside an arbitrary string field such as a user agent, log message, or error detail.
 func RedactSecretString(s string) string {
 	if s == "" {
 		return ""
 	}
 	out := redactPrefixToken(s, "bearer ")
 	out = redactPrefixToken(out, "whsec_")
+	out = redactPrefixToken(out, "snowy_tok_")
+	out = redactPrefixToken(out, "snowy_setup_")
 	out = redactHeaderToken(out, "authorization:")
 	out = redactHeaderToken(out, "x-amz-security-token:")
 	out = redactHeaderToken(out, "x-amz-server-side-encryption-customer-key:")

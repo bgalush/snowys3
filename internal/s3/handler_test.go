@@ -1996,3 +1996,93 @@ func TestS3ProtocolConformanceRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestVirtualHostedLocationHonorsRequestScheme(t *testing.T) {
+	t.Parallel()
+
+	scheme := "https"
+	env := newTestEnv(t, s3.Config{
+		S3Domain: "s3.example.test",
+		BaseURL: func(*http.Request) string {
+			return "http://ignored-for-virtual-hosted.example"
+		},
+		RequestScheme: func(*http.Request) string {
+			return scheme
+		},
+	})
+
+	admin := env.createUser("vh-admin", models.RoleAdmin)
+	cred := env.createCred(admin, "vh-key", "SNOWYVHADMIN00000001", "vh-secret-key-000001", models.CredentialGrants{Inherit: true})
+	if _, err := env.svc.Store.CreateBucket(env.ctx(), storage.CreateBucketInput{
+		Name:            "photos",
+		StorageType:     storage.StorageCAS,
+		OwnerID:         &admin.ID,
+		AnonymousAccess: storage.AccessPrivate,
+	}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	// 1. Virtual-hosted CompleteMultipartUpload behind TLS-terminating proxy emits https:// Location.
+	initReq := env.newSignedReq(http.MethodPost, "/album/pic.jpg?uploads", "photos.s3.example.test", nil, cred, "", nil)
+	initRec := env.do(initReq)
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("CreateMultipartUpload = %d %s", initRec.Code, initRec.Body.String())
+	}
+	var initRes s3.InitiateMultipartUploadResult
+	if err := xml.Unmarshal(initRec.Body.Bytes(), &initRes); err != nil {
+		t.Fatalf("unmarshal init: %v", err)
+	}
+
+	payload := []byte("virtual-hosted-tls-proxy-payload")
+	upReq := env.newSignedReq(http.MethodPut, "/album/pic.jpg?partNumber=1&uploadId="+url.QueryEscape(initRes.UploadID), "photos.s3.example.test", payload, cred, "", nil)
+	upRec := env.do(upReq)
+	if upRec.Code != http.StatusOK {
+		t.Fatalf("UploadPart = %d %s", upRec.Code, upRec.Body.String())
+	}
+
+	compXML := fmt.Sprintf(`<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>%s</ETag></Part></CompleteMultipartUpload>`, upRec.Header().Get("ETag"))
+	compReq := env.newSignedReq(http.MethodPost, "/album/pic.jpg?uploadId="+url.QueryEscape(initRes.UploadID), "photos.s3.example.test", []byte(compXML), cred, "", nil)
+	compRec := env.do(compReq)
+	if compRec.Code != http.StatusOK {
+		t.Fatalf("CompleteMultipartUpload = %d %s", compRec.Code, compRec.Body.String())
+	}
+	var compRes s3.CompleteMultipartUploadResult
+	if err := xml.Unmarshal(compRec.Body.Bytes(), &compRes); err != nil {
+		t.Fatalf("unmarshal complete: %v", err)
+	}
+	wantHTTPS := "https://photos.s3.example.test/album/pic.jpg"
+	if compRes.Location != wantHTTPS {
+		t.Fatalf("virtual-hosted CompleteMultipartUpload Location = %q, want %q", compRes.Location, wantHTTPS)
+	}
+
+	// 2. When RequestScheme reports "http" (e.g. direct HTTP or untrusted peer), Location stays http://.
+	scheme = "http"
+	initReq2 := env.newSignedReq(http.MethodPost, "/album/plain.jpg?uploads", "photos.s3.example.test", nil, cred, "", nil)
+	initRec2 := env.do(initReq2)
+	if initRec2.Code != http.StatusOK {
+		t.Fatalf("CreateMultipartUpload(http) = %d %s", initRec2.Code, initRec2.Body.String())
+	}
+	var initRes2 s3.InitiateMultipartUploadResult
+	if err := xml.Unmarshal(initRec2.Body.Bytes(), &initRes2); err != nil {
+		t.Fatalf("unmarshal init2: %v", err)
+	}
+	upReq2 := env.newSignedReq(http.MethodPut, "/album/plain.jpg?partNumber=1&uploadId="+url.QueryEscape(initRes2.UploadID), "photos.s3.example.test", payload, cred, "", nil)
+	upRec2 := env.do(upReq2)
+	if upRec2.Code != http.StatusOK {
+		t.Fatalf("UploadPart(http) = %d %s", upRec2.Code, upRec2.Body.String())
+	}
+	compXML2 := fmt.Sprintf(`<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>%s</ETag></Part></CompleteMultipartUpload>`, upRec2.Header().Get("ETag"))
+	compReq2 := env.newSignedReq(http.MethodPost, "/album/plain.jpg?uploadId="+url.QueryEscape(initRes2.UploadID), "photos.s3.example.test", []byte(compXML2), cred, "", nil)
+	compRec2 := env.do(compReq2)
+	if compRec2.Code != http.StatusOK {
+		t.Fatalf("CompleteMultipartUpload(http) = %d %s", compRec2.Code, compRec2.Body.String())
+	}
+	var compRes2 s3.CompleteMultipartUploadResult
+	if err := xml.Unmarshal(compRec2.Body.Bytes(), &compRes2); err != nil {
+		t.Fatalf("unmarshal complete2: %v", err)
+	}
+	wantHTTP := "http://photos.s3.example.test/album/plain.jpg"
+	if compRes2.Location != wantHTTP {
+		t.Fatalf("virtual-hosted CompleteMultipartUpload Location (http) = %q, want %q", compRes2.Location, wantHTTP)
+	}
+}
