@@ -49,7 +49,7 @@ All remote commands resolve settings in strict order:
 
 - `-o table` *(default)*: Human-readable deterministic aligned table with `UPPER_SNAKE_CASE` keys.
 - `-o json` / `-o yaml`: Structured `snake_case` output for scripts and automation (supported uniformly across all output-producing commands, including `version`, `restore`, `healthcheck`, `audit hash`, and `s3 cp|mv|rm|presign`).
-- `-q` / `--quiet`: Suppress non-essential human output (table lists emit bare identifiers one per line; mutations stay silent on stdout).
+- `-q` / `--quiet`: In `table` mode, emit bare identifiers one per line on `list`, bare values on scalar/secret commands (`login`/`init`/`token create` print `<token>`; `key create` prints `<access_key_id>\t<secret_access_key>`; `whoami`/`status`/`version`/`s3 presign`/`audit hash` print the bare value), and suppress detail tables, empty notices, and mutation chatter on stdout while preserving exit codes (e.g., `snowy s3 stat -q` or `snowy bucket get -q` as existence probes).
 - **Structured Exit Codes & JSON Errors:**
   - `0` — Success
   - `1` — General runtime, I/O, or server (`5xx`) error
@@ -57,7 +57,7 @@ All remote commands resolve settings in strict order:
   - `3` — Authentication or permission (`401` / `403`) error
   - `4` — Resource not found (`404`)
   - `5` — Conflict or precondition failure (`409` / `412`, including lock contention)
-  - When `-o json` (or `SNOWY_OUTPUT=json`) is active, errors are emitted to `stderr` as a structured JSON envelope `{"error": {"code": "...", "status": ..., "message": "...", "errors": {...}}}`.
+  - When `-o json` (including shorthand clusters like `-qo json` / `-qojson`) or `SNOWY_OUTPUT=json` is active, errors are emitted to `stderr` as a single structured JSON envelope `{"error": {"code": "...", "status": ..., "message": "...", "errors": {...}, "details": {...}}}` (partial `encryption rotate` failures populate `error.details`).
 - Destructive commands (`delete` / `rm`, `bucket encryption disable`, `bucket scan --prune`, `s3 rm --recursive`, `s3 rm --all-versions`, `restore`) prompt for confirmation interactively unless `-y` / `--yes` is passed (non-TTY runs without `-y` fail immediately with exit code `2`). All `delete` subcommands accept `rm` as an alias, and `s3 rm` / `s3 tag rm` accept `delete`.
 - `--force` and `--bypass-governance` enable explicit destructive overrides: `snowy bucket delete <bucket> --force` authorizes deleting a non-empty bucket (`DELETE /snowy/api/v1/buckets/{bucket}?force=true`), adding `--bypass-governance` (`?force=true&bypass_governance=true`, `admin`/owner only) additionally bypasses active `GOVERNANCE` locks (while still strictly refusing active `COMPLIANCE` or `LegalHold: ON`), and `--bypass-governance` on `snowy s3 rm` or `snowy s3 lock set-retention` sends `x-amz-bypass-governance-retention: true`. Combine with `-y` for non-interactive runs.
 

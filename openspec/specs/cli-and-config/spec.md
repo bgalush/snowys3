@@ -110,7 +110,7 @@ The `snowy` CLI SHALL group S3 commands under `snowy s3`—strictly scoped to `l
 - **THEN** `cp` validates that `--sse` requires an `s3://` destination, `--sse` and `--sse-c-key*` are mutually exclusive, and `--sse-c-copy-source-key*` requires S3→S3 URIs, sends the corresponding `SSE-S3` or `SSE-C` headers (computing base64 key and MD5 automatically without logging raw key material), downloads decrypt cleanly when matching `--sse-c-key*` is supplied, and `stat` prints `UPPER_SNAKE_CASE` SSE labels (`SSE_ALGORITHM`, `SSE_CUSTOMER_ALGORITHM`, `SSE_CUSTOMER_KEY_MD5`) in `table` and `snake_case` SSE fields in `json`/`yaml`
 
 ### Requirement: Deterministic Table Columns and Explicit Structured Output
-Output format SHALL default to `table` (`text/tabwriter`, no borders; ANSI stripped when `!isatty` or `NO_COLOR`), switching to `json` or `yaml` via `-o/--output` or `SNOWY_OUTPUT` uniformly across all output commands. `-q/--quiet` SHALL suppress human chatter, empty notices, and table headers (printing bare primary identifiers on `list`). `list` tables MUST order identifier, state/kind, IEC bytes, and UTC `RFC3339` `CREATED`.
+Output format SHALL default to `table` (`text/tabwriter`, no borders; ANSI stripped when `!isatty` or `NO_COLOR`), switching to `json` or `yaml` via `-o/--output` or `SNOWY_OUTPUT`. `-q/--quiet` SHALL suppress empty notices, headers, and detail/mutation tables (emitting bare IDs on `list`, bare values on scalar/secret outputs, and `<access_key_id>\t<secret_access_key>` on `key create`). `list` tables MUST order identifier, state/kind, IEC bytes, and UTC `RFC3339` `CREATED`.
 
 #### Scenario: Piped list stays grep-friendly while empty list keeps stdout clean
 - **WHEN** `snowy bucket list | grep backups` runs on a populated server and `snowy bucket list` or `snowy bucket notification get empty-bucket` runs on an empty resource
@@ -246,7 +246,7 @@ The CLI MUST provide `snowy webhook list|get|create|update|delete|test` with `--
 - **THEN** valid flags probe `/snowy/healthz` with the configured CA and timeout returning exit `0` on HTTP `200`, while invalid flags fail fast with exit code `2`
 
 ### Requirement: Structured Exit Codes and JSON Error Envelope
-`snowy` SHALL return deterministic exit codes: `0` (ok), `1` (runtime/server 5xx), `2` (usage/validation/400/422), `3` (auth/forbidden/401/403), `4` (not-found/404), and `5` (conflict/precondition/409/412). When `-o json` or `SNOWY_OUTPUT=json` is active, errors MUST be emitted to stderr as `{"error": {"code", "status", "message", "errors"}}` rather than plain text.
+`snowy` SHALL return deterministic exit codes: `0` (ok), `1` (runtime/server 5xx), `2` (usage/validation/400/422), `3` (auth/forbidden/401/403), `4` (not-found/404), and `5` (conflict/precondition/409/412). When `-o json` (including combined shorthands like `-qo json` / `-qojson`) or `SNOWY_OUTPUT=json` is active, errors MUST emit a single JSON document `{"error": {"code", "status", "message", "errors", "details"}}` to stderr.
 
 #### Scenario: CLI returns distinct structured exit codes and JSON error envelopes
 - **WHEN** a user invokes commands that trigger validation errors (missing required flag or `422`), auth failures (`401`/`403`), missing resources (`404`), conflicts (`409` or duplicate `profile create`), and server errors (`500`) with and without `-o json`

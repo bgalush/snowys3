@@ -221,6 +221,7 @@ func newBucketLifecycleGetCmd() *cobra.Command {
 		},
 	}
 
+	cmd.Flags().StringP("output", "o", "", "Output format: table, json, yaml, or xml (overrides SNOWY_OUTPUT)")
 	_ = cmd.RegisterFlagCompletionFunc("output", completeLifecycleOutputFormats)
 	return cmd
 }

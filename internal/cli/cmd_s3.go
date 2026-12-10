@@ -570,6 +570,9 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 			if format != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), format, res)
 			}
+			if isQuiet(cmd) {
+				return nil
+			}
 			return writeS3StatTable(cmd, res)
 		},
 	}

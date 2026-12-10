@@ -748,6 +748,9 @@ func renderBucketDetail(cmd *cobra.Command, format OutputFormat, b apiBucket) er
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, b)
 	}
+	if isQuiet(cmd) {
+		return nil
+	}
 	maxBytesStr := "unlimited"
 	if b.MaxBytes > 0 {
 		maxBytesStr = FormatIECBytes(b.MaxBytes)
@@ -781,6 +784,9 @@ func renderDryRunScan(cmd *cobra.Command, format OutputFormat, dry apiScanDryRun
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, dry)
 	}
+	if isQuiet(cmd) {
+		return nil
+	}
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"BUCKET", dry.Bucket},
 		{"STATUS", dry.Status},
@@ -796,6 +802,9 @@ func renderDryRunScan(cmd *cobra.Command, format OutputFormat, dry apiScanDryRun
 func renderScanRun(cmd *cobra.Command, format OutputFormat, run apiScanRunResponse) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, run)
+	}
+	if isQuiet(cmd) {
+		return nil
 	}
 	pairs := [][2]string{
 		{"RUN_ID", run.RunID},

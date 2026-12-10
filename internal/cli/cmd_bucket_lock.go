@@ -175,6 +175,9 @@ func renderBucketLockConfig(cmd *cobra.Command, format OutputFormat, res apiBuck
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, res)
 	}
+	if isQuiet(cmd) {
+		return nil
+	}
 	enabledLabel := "disabled"
 	if res.Enabled {
 		enabledLabel = "enabled"

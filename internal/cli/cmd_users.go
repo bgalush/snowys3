@@ -267,6 +267,9 @@ func renderUserDetail(cmd *cobra.Command, format OutputFormat, u apiUser) error 
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, u)
 	}
+	if isQuiet(cmd) {
+		return nil
+	}
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"NAME", u.Username},
 		{"ID", strconv.FormatInt(u.ID, 10)},

@@ -596,6 +596,7 @@ func TestShellCompletionsEnumAndDynamicResources(t *testing.T) {
 		{"dynamic user arg", []string{"__complete", "user", "get", "car"}, "carol"},
 		{"dynamic token arg", []string{"__complete", "token", "get", "dep"}, "deploy-tok"},
 		{"dynamic grant user arg", []string{"__complete", "bucket", "grant", "set", "comp-bkt", "car"}, "carol"},
+		{"lifecycle get xml output enum", []string{"__complete", "bucket", "lifecycle", "get", "comp-bkt", "--output", ""}, "xml"},
 	}
 
 	for _, tc := range cases {
@@ -609,5 +610,102 @@ func TestShellCompletionsEnumAndDynamicResources(t *testing.T) {
 				t.Fatalf("__complete %v = %q, want substring %q", tc.args, outBuf.String(), tc.want)
 			}
 		})
+	}
+}
+
+func TestOpenCodeReviewRegressions(t *testing.T) {
+	env := startS3TestServer(t)
+	env.setS3Env(t)
+	t.Setenv("SNOWY_TOKEN", env.adminTok)
+	env.createBucket("q-bkt")
+
+	// 1. `key create -q` preserves both access_key_id and one-time secret_access_key as TSV.
+	out, errOut, code := execRootCmd(nil, "key", "create", "quiet-key", "-q")
+	if code != 0 {
+		t.Fatalf("key create -q exited %d: %s", code, errOut)
+	}
+	parts := strings.Split(strings.TrimSpace(out), "\t")
+	if len(parts) != 2 || !strings.HasPrefix(parts[0], "SNOWY") || len(parts[1]) < 16 {
+		t.Fatalf("key create -q = %q, want '<access_key_id>\\t<secret_access_key>'", out)
+	}
+
+	// 2. Partial online `encryption rotate -o json` failure emits ONE single valid JSON doc on stderr with error.details.
+	partialSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/snowy/api/v1/encryption/rotate" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"message":"1 blob could not be decrypted","rewrapped_blobs":2,"rewrapped_credentials":1,"rewrapped_webhooks":0,"skipped_current":3,"failed_blobs":1,"failed_blob_ids":[42]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer partialSrv.Close()
+
+	stdout, stderr, code := execRootCmd(nil, "encryption", "rotate", "--addr", partialSrv.URL, "--token", "tok", "-o", "json")
+	if code != ExitUsage {
+		t.Fatalf("partial encryption rotate -o json exit = %d, want %d (stderr=%q)", code, ExitUsage, stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("expected empty stdout on partial rotate error, got %q", stdout)
+	}
+	var rotErr struct {
+		Error struct {
+			Code    string                 `json:"code"`
+			Status  int                    `json:"status"`
+			Message string                 `json:"message"`
+			Details encryptionRotateResult `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(stderr), &rotErr); err != nil {
+		t.Fatalf("partial encryption rotate -o json stderr is not a single valid JSON doc: %v\nstderr:\n%s", err, stderr)
+	}
+	if rotErr.Error.Status != http.StatusUnprocessableEntity || rotErr.Error.Details.RewrappedBlobs != 2 || rotErr.Error.Details.FailedBlobs != 1 {
+		t.Fatalf("unexpected partial rotation error envelope: %+v", rotErr)
+	}
+
+	// 3. `scanOutputFlagArg` handles shorthand clusters (-qo json, -qojson, -qo=json) and end-to-end `-qo json` errors.
+	for _, tc := range []struct {
+		args   []string
+		want   string
+		wantOK bool
+	}{
+		{[]string{"bucket", "get", "x", "-o", "json"}, "json", true},
+		{[]string{"bucket", "get", "x", "-o=json"}, "json", true},
+		{[]string{"bucket", "get", "x", "-ojson"}, "json", true},
+		{[]string{"bucket", "get", "x", "-qo", "json"}, "json", true},
+		{[]string{"bucket", "get", "x", "-qo=json"}, "json", true},
+		{[]string{"bucket", "get", "x", "-qojson"}, "json", true},
+		{[]string{"bucket", "lifecycle", "set", "x", "-f", "foo.json"}, "", false},
+		{[]string{"bucket", "get", "x", "--", "-o", "json"}, "", false},
+	} {
+		got, ok := scanOutputFlagArg(tc.args)
+		if got != tc.want || ok != tc.wantOK {
+			t.Errorf("scanOutputFlagArg(%v) = (%q, %v), want (%q, %v)", tc.args, got, ok, tc.want, tc.wantOK)
+		}
+	}
+	_, stderr, code = execRootCmd(nil, "bucket", "get", "missing-bkt", "-qo", "json")
+	if code != ExitNotFound {
+		t.Fatalf("bucket get missing -qo json exit = %d, want %d", code, ExitNotFound)
+	}
+	var qErr map[string]any
+	if err := json.Unmarshal([]byte(stderr), &qErr); err != nil {
+		t.Fatalf("-qo json error stderr not valid JSON: %v\n%s", err, stderr)
+	}
+
+	// 4. `-q` suppresses detail tables on `bucket get` and `s3 stat` while preserving exit codes.
+	if _, stderr, code := execRootCmd(strings.NewReader("probe"), "s3", "cp", "-", "s3://q-bkt/item.txt"); code != 0 {
+		t.Fatalf("seed s3 object: %d %s", code, stderr)
+	}
+	out, errOut, code = execRootCmd(nil, "bucket", "get", "q-bkt", "-q")
+	if code != 0 || out != "" || errOut != "" {
+		t.Fatalf("bucket get -q = (%d, out=%q, err=%q), want silent exit 0", code, out, errOut)
+	}
+	out, errOut, code = execRootCmd(nil, "s3", "stat", "s3://q-bkt/item.txt", "-q")
+	if code != 0 || out != "" || errOut != "" {
+		t.Fatalf("s3 stat -q = (%d, out=%q, err=%q), want silent exit 0", code, out, errOut)
+	}
+	_, _, code = execRootCmd(nil, "s3", "stat", "s3://q-bkt/nope.txt", "-q")
+	if code != ExitNotFound {
+		t.Fatalf("s3 stat -q missing = %d, want %d", code, ExitNotFound)
 	}
 }

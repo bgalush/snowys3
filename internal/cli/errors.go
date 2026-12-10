@@ -32,6 +32,7 @@ type CLIError struct {
 	Status   int
 	Message  string
 	Errors   map[string][]string
+	Details  any
 	Err      error
 }
 
@@ -64,6 +65,17 @@ type jsonErrorDetail struct {
 	Status  int                 `json:"status,omitempty"`
 	Message string              `json:"message"`
 	Errors  map[string][]string `json:"errors,omitempty"`
+	Details any                 `json:"details,omitempty"`
+}
+
+func withErrorDetails(err error, details any) error {
+	if err == nil || details == nil {
+		return err
+	}
+	ce := classifyError(err)
+	ce.Details = details
+	ce.Err = err
+	return &ce
 }
 
 func usageError(msg string) error {
@@ -288,6 +300,7 @@ func writeErrorOutput(errOut io.Writer, jsonMode bool, err error) int {
 				Status:  ce.Status,
 				Message: ce.Message,
 				Errors:  ce.Errors,
+				Details: ce.Details,
 			},
 		}
 		enc := json.NewEncoder(errOut)
@@ -328,19 +341,57 @@ func scanOutputFlagArg(args []string) (string, bool) {
 		if arg == "--" {
 			break
 		}
-		switch {
-		case arg == "-o" || arg == "--output":
+		if arg == "--output" {
 			if i+1 < len(args) {
 				i++
 				found, ok = args[i], true
 			}
-		case strings.HasPrefix(arg, "--output="):
-			found, ok = strings.TrimPrefix(arg, "--output="), true
-		case strings.HasPrefix(arg, "-o="):
-			found, ok = strings.TrimPrefix(arg, "-o="), true
-		case strings.HasPrefix(arg, "-o") && len(arg) > 2:
-			found, ok = arg[2:], true
+			continue
+		}
+		if v, has := strings.CutPrefix(arg, "--output="); has {
+			found, ok = v, true
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) <= 1 {
+			continue
+		}
+		if val, consumedNext, matched := scanShortOutputCluster(arg[1:], args, i); matched {
+			found, ok = val, true
+			if consumedNext {
+				i++
+			}
+		} else if consumedNext {
+			i++
 		}
 	}
 	return found, ok
+}
+
+// scanShortOutputCluster inspects a single-dash shorthand flag token (without leading '-')
+// such as "o", "o=json", "ojson", "qo", "qo=json", or "qojson".
+func scanShortOutputCluster(cluster string, args []string, idx int) (val string, consumedNext, matched bool) {
+	for j := 0; j < len(cluster); j++ {
+		ch := cluster[j]
+		if ch == 'o' {
+			tail := cluster[j+1:]
+			if tail == "" {
+				if idx+1 < len(args) {
+					return args[idx+1], true, true
+				}
+				return "", false, false
+			}
+			if eqVal, hasEq := strings.CutPrefix(tail, "="); hasEq {
+				return eqVal, false, true
+			}
+			return tail, false, true
+		}
+		// -f is the only other value-taking shorthand flag; its remainder (or next arg) is a filename.
+		if ch == 'f' {
+			if j+1 == len(cluster) && idx+1 < len(args) {
+				return "", true, false
+			}
+			return "", false, false
+		}
+	}
+	return "", false, false
 }

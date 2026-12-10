@@ -481,6 +481,9 @@ func renderWebhookDetail(cmd *cobra.Command, format OutputFormat, w apiWebhook) 
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, w)
 	}
+	if isQuiet(cmd) {
+		return nil
+	}
 	rows := [][2]string{
 		{"NAME", w.Name},
 		{"ARN", w.ARN},

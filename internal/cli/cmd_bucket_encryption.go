@@ -136,6 +136,9 @@ func renderBucketEncryptionResult(cmd *cobra.Command, format OutputFormat, res a
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, res)
 	}
+	if isQuiet(cmd) {
+		return nil
+	}
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"BUCKET", sanitizeDisplayText(res.Bucket)},
 		{"SSE_ALGORITHM", sanitizeDisplayText(string(res.SSEAlgorithm))},

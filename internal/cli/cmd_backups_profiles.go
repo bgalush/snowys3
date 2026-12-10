@@ -656,6 +656,9 @@ func renderProfileDetail(cmd *cobra.Command, format OutputFormat, r profileListR
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, r)
 	}
+	if isQuiet(cmd) {
+		return nil
+	}
 	masked := func(set bool) string {
 		if set {
 			return "***"

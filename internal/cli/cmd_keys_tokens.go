@@ -198,7 +198,7 @@ func newKeyCreateCmd() *cobra.Command {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, resp)
 			}
 			if cfg.Quiet {
-				_, err = fmt.Fprintln(cmd.OutOrStdout(), resp.Credential.AccessKeyID)
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\n", resp.Credential.AccessKeyID, resp.SecretAccessKey)
 				return err
 			}
 			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
@@ -592,6 +592,9 @@ func renderTokenDetail(cmd *cobra.Command, format OutputFormat, tok apiToken) er
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, tok)
 	}
+	if isQuiet(cmd) {
+		return nil
+	}
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"TOKEN_ID", tok.TokenID},
 		{"NAME", tok.Name},
@@ -700,6 +703,9 @@ func saveKeyToActiveProfile(lookup envLookup, cfg ClientConfig, accessKeyID, sec
 func renderKeyDetail(cmd *cobra.Command, format OutputFormat, cred apiS3Credential) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, cred)
+	}
+	if isQuiet(cmd) {
+		return nil
 	}
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"ACCESS_KEY", cred.AccessKeyID},

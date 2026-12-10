@@ -253,6 +253,9 @@ func renderBucketWebsiteResult(cmd *cobra.Command, format OutputFormat, res apiB
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, res)
 	}
+	if isQuiet(cmd) {
+		return nil
+	}
 	pairs := [][2]string{
 		{"BUCKET", sanitizeDisplayText(res.Bucket)},
 	}

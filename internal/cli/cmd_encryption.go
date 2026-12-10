@@ -140,6 +140,9 @@ func runEncryptionRotateOnline(cmd *cobra.Command) error {
 		if errors.As(err, &apiErr) && len(apiErr.RawBody) > 0 {
 			var partial encryptionRotateResult
 			if json.Unmarshal(apiErr.RawBody, &partial) == nil && partial.hasProgressOrFailures() {
+				if cfg.Output == OutputJSON {
+					return withErrorDetails(err, partial)
+				}
 				_ = renderEncryptionRotateResultTo(cmd.ErrOrStderr(), lookupEnv(cmd), cfg.Output, partial)
 			}
 		}
@@ -163,6 +166,9 @@ func runEncryptionRotateOffline(cmd *cobra.Command, flags *rotateKeyFlagValues) 
 	res, err := runOfflineRotateKey(cmd, cfg)
 	if err != nil {
 		if res.hasProgressOrFailures() {
+			if cfg.Output == OutputJSON {
+				return withErrorDetails(err, res)
+			}
 			_ = renderEncryptionRotateResultTo(cmd.ErrOrStderr(), lookupEnv(cmd), cfg.Output, res)
 		}
 		return err
