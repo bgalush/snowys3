@@ -6,27 +6,53 @@ import (
 	"time"
 )
 
+// LockMode represents an S3 Object Lock WORM retention mode.
+type LockMode string
+
+// LegalHoldStatus represents an S3 Object Lock legal hold status.
+type LegalHoldStatus string
+
 const (
 	// RetentionModeGovernance allows retention shortening/clearing or version deletion
 	// only when BypassGovernanceRetention is set by an authorized caller.
-	RetentionModeGovernance = "GOVERNANCE"
+	RetentionModeGovernance LockMode = "GOVERNANCE"
 
 	// RetentionModeCompliance strictly prevents shortening, downgrading, clearing,
 	// or permanently deleting an object version before RetainUntilDate elapses.
-	RetentionModeCompliance = "COMPLIANCE"
+	RetentionModeCompliance LockMode = "COMPLIANCE"
 
 	// LegalHoldOn prevents permanent deletion of an object version regardless of
 	// retention mode, RetainUntilDate, or BypassGovernanceRetention.
-	LegalHoldOn = "ON"
+	LegalHoldOn LegalHoldStatus = "ON"
 
 	// LegalHoldOff marks legal hold as explicitly disabled on an object version.
-	LegalHoldOff = "OFF"
+	LegalHoldOff LegalHoldStatus = "OFF"
 )
+
+// Valid reports whether m is a recognized Object Lock retention mode.
+func (m LockMode) Valid() bool {
+	return m == RetentionModeGovernance || m == RetentionModeCompliance
+}
+
+// String returns the canonical wire/SQL string representation of m.
+func (m LockMode) String() string {
+	return string(m)
+}
+
+// Valid reports whether s is a recognized Object Lock legal hold status.
+func (s LegalHoldStatus) Valid() bool {
+	return s == LegalHoldOn || s == LegalHoldOff
+}
+
+// String returns the canonical wire/SQL string representation of s.
+func (s LegalHoldStatus) String() string {
+	return string(s)
+}
 
 // ObjectLockDefaultRetention configures automatic bucket-level default retention
 // stamped onto newly written object versions when explicit retention headers are omitted.
 type ObjectLockDefaultRetention struct {
-	Mode  string
+	Mode  LockMode
 	Days  int
 	Years int
 }
@@ -39,13 +65,13 @@ type ObjectLockConfig struct {
 
 // ObjectRetention represents an object version's WORM retention mode and UTC expiration instant.
 type ObjectRetention struct {
-	Mode            string
+	Mode            LockMode
 	RetainUntilDate time.Time
 }
 
 // ObjectLegalHold represents an object version's legal hold status ("ON" or "OFF").
 type ObjectLegalHold struct {
-	Status string
+	Status LegalHoldStatus
 }
 
 // GetObjectRetentionInput identifies an object version for GetObjectRetention.
@@ -77,7 +103,7 @@ type PutObjectLegalHoldInput struct {
 	Bucket    string
 	Key       string
 	VersionID string
-	Status    string
+	Status    LegalHoldStatus
 }
 
 // CloneObjectLockDefault returns a deep copy of d, or nil when d is nil.
@@ -102,23 +128,19 @@ func CloneObjectRetention(r *ObjectRetention) *ObjectRetention {
 }
 
 // ValidateRetentionMode checks that mode is GOVERNANCE or COMPLIANCE.
-func ValidateRetentionMode(mode string) error {
-	switch mode {
-	case RetentionModeGovernance, RetentionModeCompliance:
+func ValidateRetentionMode(mode LockMode) error {
+	if mode.Valid() {
 		return nil
-	default:
-		return fmt.Errorf("%w: invalid object lock retention mode %q", ErrInvalidArgument, mode)
 	}
+	return fmt.Errorf("%w: invalid object lock retention mode %q", ErrInvalidArgument, mode)
 }
 
 // ValidateLegalHoldStatus checks that status is ON or OFF.
-func ValidateLegalHoldStatus(status string) error {
-	switch status {
-	case LegalHoldOn, LegalHoldOff:
+func ValidateLegalHoldStatus(status LegalHoldStatus) error {
+	if status.Valid() {
 		return nil
-	default:
-		return fmt.Errorf("%w: invalid object lock legal hold status %q", ErrInvalidArgument, status)
 	}
+	return fmt.Errorf("%w: invalid object lock legal hold status %q", ErrInvalidArgument, status)
 }
 
 // ValidateObjectLockConfig validates a bucket ObjectLockConfig for PutObjectLockConfiguration.
@@ -158,7 +180,7 @@ func ValidateObjectLockConfig(cfg ObjectLockConfig) error {
 
 // ValidateWriteObjectLockSyntax validates explicit write-time retention and legal hold
 // field values without inspecting bucket state or clock time.
-func ValidateWriteObjectLockSyntax(retention *ObjectRetention, legalHold string) error {
+func ValidateWriteObjectLockSyntax(retention *ObjectRetention, legalHold LegalHoldStatus) error {
 	if retention != nil {
 		if err := ValidateRetentionMode(retention.Mode); err != nil {
 			return err
@@ -177,7 +199,7 @@ func ValidateWriteObjectLockSyntax(retention *ObjectRetention, legalHold string)
 
 // ValidateWriteObjectLock validates explicit write-time retention and legal hold headers
 // against the target bucket's Object Lock state and current UTC time.
-func ValidateWriteObjectLock(bucketObjectLockEnabled bool, retention *ObjectRetention, legalHold string, now time.Time) error {
+func ValidateWriteObjectLock(bucketObjectLockEnabled bool, retention *ObjectRetention, legalHold LegalHoldStatus, now time.Time) error {
 	if err := ValidateWriteObjectLockSyntax(retention, legalHold); err != nil {
 		return err
 	}
@@ -296,7 +318,7 @@ func CheckObjectDeletable(obj Object, bypassGovernance bool, now time.Time) erro
 
 // IsObjectLockedAt reports whether an object version is protected from non-bypassed
 // permanent deletion (such as Lifecycle NoncurrentVersionExpiration) at instant now.
-func IsObjectLockedAt(isDeleteMarker bool, retainUntil *time.Time, legalHold string, now time.Time) bool {
+func IsObjectLockedAt(isDeleteMarker bool, retainUntil *time.Time, legalHold LegalHoldStatus, now time.Time) bool {
 	if isDeleteMarker {
 		return false
 	}
@@ -311,7 +333,7 @@ func ObjectLockDefaultFromColumns(mode *string, days *int, years *int) *ObjectLo
 	if mode == nil || *mode == "" {
 		return nil
 	}
-	def := &ObjectLockDefaultRetention{Mode: *mode}
+	def := &ObjectLockDefaultRetention{Mode: LockMode(*mode)}
 	if days != nil {
 		def.Days = *days
 	}
@@ -326,7 +348,7 @@ func DefaultRetentionColumns(def *ObjectLockDefaultRetention) (mode *string, day
 	if def == nil {
 		return nil, nil, nil
 	}
-	m := def.Mode
+	m := string(def.Mode)
 	mode = &m
 	if def.Days > 0 {
 		d := def.Days
@@ -345,7 +367,7 @@ func ObjectRetentionFromColumns(mode *string, retainUntil *time.Time) *ObjectRet
 		return nil
 	}
 	return &ObjectRetention{
-		Mode:            *mode,
+		Mode:            LockMode(*mode),
 		RetainUntilDate: retainUntil.UTC(),
 	}
 }
@@ -355,7 +377,7 @@ func RetentionColumns(r *ObjectRetention) (mode *string, retainUntil *time.Time)
 	if r == nil {
 		return nil, nil
 	}
-	m := r.Mode
+	m := string(r.Mode)
 	t := r.RetainUntilDate.UTC()
 	return &m, &t
 }

@@ -21,6 +21,7 @@ import (
 	"go.laravel.com/hash"
 	"gopkg.in/yaml.v3"
 
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/testutil"
@@ -69,25 +70,12 @@ func startManagedServer(t *testing.T, dataDir string, dev bool, secretKey string
 	ctx, cancel := context.WithCancel(context.Background())
 
 	cfg := server.Config{
-		DataDir:                  dataDir,
-		ListenAddr:               addr,
-		SecretKey:                secretKey,
-		PreviousSecretKeys:       prevKeys,
-		Dev:                      dev,
-		BootstrapStderr:          &bootBuf,
-		WorkerConcurrency:        2,
-		HashingRounds:            hash.MinRounds,
-		DisableBackgroundWorkers: true,
-		DisableShutdownBackup:    true,
-		SQLiteSyncOff:            true,
-		TemplateDB:               testutil.MustTemplateDBBytes(t),
-		DefaultBucketType:        storage.StorageCAS,
-		ShutdownTimeout:          5 * time.Second,
-		Logger:                   slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+		Dev: dev, Storage: snowycfg.StorageConfig{DataDir: dataDir, SQLiteSyncOff: true, TemplateDB: testutil.MustTemplateDBBytes(t), DefaultBucketType: storage.StorageCAS}, HTTP: snowycfg.HTTPConfig{ListenAddr: addr, ShutdownTimeout: 5 * time.Second}, Security: snowycfg.SecurityConfig{SecretKey: secretKey, PreviousSecretKeys: prevKeys, HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 2, DisableBackgroundWorkers: true, DisableShutdownBackup: true}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: &bootBuf,
 	}
 	if bootstrapAdmin {
-		cfg.BootstrapAdminUsername = "admin"
-		cfg.BootstrapAdminPassword = "admin-pass-12345"
+		cfg.Security.BootstrapAdminUsername = "admin"
+		cfg.Security.BootstrapAdminPassword = "admin-pass-12345"
 	}
 
 	srv, err := server.New(ctx, cfg)
@@ -205,36 +193,51 @@ func TestEncryptionFlagValidationAndRedaction(t *testing.T) {
 		mustNotBe string
 	}{
 		{
-			name: "missing secret-key",
-			args: []string{"rotate-key", "--data-dir", missingDataDir, "--previous-secret-keys", key1},
-			want: "--secret-key",
+			name: "missing master-key",
+			args: []string{"encryption", "rotate", "--offline", "--data-dir", missingDataDir, "--previous-master-keys", key1},
+			want: "--master-key",
 		},
 		{
-			name: "missing previous-secret-keys",
-			args: []string{"rotate-key", "--data-dir", missingDataDir, "--secret-key", key2},
-			want: "--previous-secret-keys",
+			name: "missing previous-master-keys",
+			args: []string{"encryption", "rotate", "--offline", "--data-dir", missingDataDir, "--master-key", key2},
+			want: "--previous-master-keys",
 		},
 		{
-			name:      "invalid secret-key redacts value",
-			args:      []string{"rotate-key", "--data-dir", missingDataDir, "--secret-key", secretLeak, "--previous-secret-keys", key1},
-			want:      "invalid --secret-key",
+			name:      "invalid master-key redacts value",
+			args:      []string{"encryption", "rotate", "--offline", "--data-dir", missingDataDir, "--master-key", secretLeak, "--previous-master-keys", key1},
+			want:      "invalid --master-key",
 			mustNotBe: secretLeak,
 		},
 		{
-			name:      "invalid previous-secret-keys redacts value",
-			args:      []string{"rotate-key", "--data-dir", missingDataDir, "--secret-key", key2, "--previous-secret-keys", prevLeak},
-			want:      "invalid --previous-secret-keys",
+			name:      "invalid previous-master-keys redacts value",
+			args:      []string{"encryption", "rotate", "--offline", "--data-dir", missingDataDir, "--master-key", key2, "--previous-master-keys", prevLeak},
+			want:      "invalid --previous-master-keys",
 			mustNotBe: prevLeak,
 		},
 		{
+			name: "mutually exclusive master-key and master-key-file",
+			args: []string{"encryption", "rotate", "--offline", "--data-dir", missingDataDir, "--master-key", key2, "--master-key-file", "/tmp/k", "--previous-master-keys", key1},
+			want: "cannot be set together",
+		},
+		{
 			name: "invalid output format",
-			args: []string{"rotate-key", "--data-dir", missingDataDir, "--secret-key", key2, "--previous-secret-keys", key1, "-o", "xml"},
+			args: []string{"encryption", "rotate", "--offline", "--data-dir", missingDataDir, "--master-key", key2, "--previous-master-keys", key1, "-o", "xml"},
 			want: "invalid output format",
 		},
 		{
 			name: "missing database fails closed",
-			args: []string{"rotate-key", "--data-dir", missingDataDir, "--secret-key", key2, "--previous-secret-keys", key1},
+			args: []string{"encryption", "rotate", "--offline", "--data-dir", missingDataDir, "--master-key", key2, "--previous-master-keys", key1},
 			want: "SQLite database not found",
+		},
+		{
+			name: "mixing offline and addr fails",
+			args: []string{"encryption", "rotate", "--offline", "--addr", "http://127.0.0.1:9000", "--data-dir", missingDataDir},
+			want: "cannot be used with --offline",
+		},
+		{
+			name: "offline flag without --offline fails",
+			args: []string{"encryption", "rotate", "--data-dir", missingDataDir},
+			want: "requires --offline",
 		},
 	} {
 		t.Run("rotate-key/"+tc.name, func(t *testing.T) {
@@ -262,17 +265,17 @@ func TestEncryptionFlagValidationAndRedaction(t *testing.T) {
 		t.Fatalf("write prevFile: %v", err)
 	}
 	root := NewRootCmd(strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
-	rkCmd, _, err := root.Find([]string{"rotate-key"})
+	rkCmd, _, err := root.Find([]string{"encryption", "rotate"})
 	if err != nil {
-		t.Fatalf("Find(rotate-key): %v", err)
+		t.Fatalf("Find(encryption rotate): %v", err)
 	}
-	if err := rkCmd.Flags().Parse([]string{"--output", "json"}); err != nil {
-		t.Fatalf("Parse rotate-key flags: %v", err)
+	if err := rkCmd.Flags().Parse([]string{"--offline", "--output", "json"}); err != nil {
+		t.Fatalf("Parse encryption rotate flags: %v", err)
 	}
 	envMap := map[string]string{
 		"SNOWY_SERVER_DB_DIR":                    filepath.Join(secretDir, "custom-db"),
-		"SNOWY_SERVER_SECRET_KEY_FILE":           keyFile,
-		"SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE": prevFile,
+		"SNOWY_SERVER_MASTER_KEY_FILE":           keyFile,
+		"SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE": prevFile,
 		"SNOWY_OUTPUT":                           "yaml",
 	}
 	rkCfg, err := ResolveRotateKeyConfigFromFlags(rkCmd.Flags(), func(k string) (string, bool) {
@@ -285,6 +288,33 @@ func TestEncryptionFlagValidationAndRedaction(t *testing.T) {
 	if rkCfg.SecretKey != key2 || len(rkCfg.PreviousSecretKeys) != 1 || rkCfg.PreviousSecretKeys[0] != key1 ||
 		rkCfg.Output != OutputJSON || rkCfg.Dirs.DBDir != filepath.Join(secretDir, "custom-db") {
 		t.Fatalf("unexpected RotateKeyConfig: %+v", rkCfg)
+	}
+
+	// Symmetric --master-key-file and --previous-master-keys-file CLI flags.
+	root2 := NewRootCmd(strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+	rkCmd2, _, err := root2.Find([]string{"encryption", "rotate"})
+	if err != nil {
+		t.Fatalf("Find(encryption rotate): %v", err)
+	}
+	if err := rkCmd2.Flags().Parse([]string{"--offline", "--master-key-file", keyFile, "--previous-master-keys-file", prevFile}); err != nil {
+		t.Fatalf("Parse encryption rotate file flags: %v", err)
+	}
+	rkCfg2, err := ResolveRotateKeyConfigFromFlags(rkCmd2.Flags(), func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("ResolveRotateKeyConfigFromFlags(file flags): %v", err)
+	}
+	if rkCfg2.SecretKey != key2 || len(rkCfg2.PreviousSecretKeys) != 1 || rkCfg2.PreviousSecretKeys[0] != key1 {
+		t.Fatalf("unexpected RotateKeyConfig from file flags: %+v", rkCfg2)
+	}
+
+	// Legacy SNOWY_SERVER_SECRET_KEY_FILE env var fails fast with rename error.
+	if _, err := ResolveRotateKeyConfigFromFlags(rkCmd2.Flags(), func(k string) (string, bool) {
+		if k == "SNOWY_SERVER_SECRET_KEY_FILE" {
+			return keyFile, true
+		}
+		return "", false
+	}); err == nil || !strings.Contains(err.Error(), "SNOWY_SERVER_MASTER_KEY_FILE") {
+		t.Fatalf("expected legacy env rename error on rotate-key, got: %v", err)
 	}
 
 	// 2. SSE-C key file parser (raw 32 bytes & base64 + newline) and Clear().
@@ -426,7 +456,9 @@ func TestEncryptionFlagValidationAndRedaction(t *testing.T) {
 
 	// 5. Verify writeS3StatTable escapes control characters and omits empty SSE fields.
 	var tbl bytes.Buffer
-	if err := writeS3StatTable(&tbl, s3StatResult{
+	tblCmd := &cobra.Command{}
+	tblCmd.SetOut(&tbl)
+	if err := writeS3StatTable(tblCmd, s3StatResult{
 		Bucket:       "bkt",
 		Key:          "plain.txt",
 		Size:         12,
@@ -441,7 +473,7 @@ func TestEncryptionFlagValidationAndRedaction(t *testing.T) {
 	}
 
 	tbl.Reset()
-	if err := writeS3StatTable(&tbl, s3StatResult{
+	if err := writeS3StatTable(tblCmd, s3StatResult{
 		Bucket:               "bkt",
 		Key:                  "ssec.txt",
 		Size:                 12,
@@ -484,45 +516,45 @@ func TestOfflineRotateKeyEndToEnd(t *testing.T) {
 		t.Fatalf("s3 cp --sse AES256 exited %d: %s", code, errOut)
 	}
 
-	// 2. While server is running, offline `snowy rotate-key` MUST fail fast on snowy.lock!
-	_, errOut, code := execRootCmd(nil, "rotate-key", "--data-dir", dataDir, "--secret-key", key2, "--previous-secret-keys", key1)
-	if code == 0 || !strings.Contains(strings.ToLower(errOut), "locked") {
-		t.Fatalf("rotate-key while server running = (%d, %q), want lock error", code, errOut)
+	// 2. While server is running, offline `snowy encryption rotate --offline` MUST fail fast on snowy.lock!
+	_, errOut, code := execRootCmd(nil, "encryption", "rotate", "--offline", "--data-dir", dataDir, "--master-key", key2, "--previous-master-keys", key1)
+	if code != ExitConflict || !strings.Contains(strings.ToLower(errOut), "locked") {
+		t.Fatalf("encryption rotate --offline while server running = (%d, %q), want lock error (exit 5)", code, errOut)
 	}
 
 	// 3. Stop server cleanly.
 	srv1.stop()
 
 	// 4. Wrong previous key fails cleanly without leaking keys.
-	_, errOut, code = execRootCmd(nil, "rotate-key", "--data-dir", dataDir, "--secret-key", key2, "--previous-secret-keys", wrongKey)
+	_, errOut, code = execRootCmd(nil, "encryption", "rotate", "--offline", "--data-dir", dataDir, "--master-key", key2, "--previous-master-keys", wrongKey)
 	if code == 0 || !strings.Contains(errOut, "unable to decrypt") {
-		t.Fatalf("rotate-key with wrong previous key = (%d, %q), want decrypt error", code, errOut)
+		t.Fatalf("encryption rotate --offline with wrong previous key = (%d, %q), want decrypt error", code, errOut)
 	}
 	if strings.Contains(errOut, key2) || strings.Contains(errOut, wrongKey) {
-		t.Fatalf("rotate-key error leaked key material: %q", errOut)
+		t.Fatalf("encryption rotate --offline error leaked key material: %q", errOut)
 	}
 
 	// 5. Offline rotate key1 -> key2 (-o json).
-	out, errOut, code := execRootCmd(nil, "rotate-key", "--data-dir", dataDir, "--secret-key", key2, "--previous-secret-keys", key1, "-o", "json")
+	out, errOut, code := execRootCmd(nil, "encryption", "rotate", "--offline", "--data-dir", dataDir, "--master-key", key2, "--previous-master-keys", key1, "-o", "json")
 	if code != 0 {
-		t.Fatalf("offline rotate-key exited %d: %s", code, errOut)
+		t.Fatalf("offline encryption rotate exited %d: %s", code, errOut)
 	}
 	var rotRes encryptionRotateResult
 	if err := json.Unmarshal([]byte(out), &rotRes); err != nil {
-		t.Fatalf("unmarshal rotate-key json: %v\n%s", err, out)
+		t.Fatalf("unmarshal encryption rotate json: %v\n%s", err, out)
 	}
 	if rotRes.RewrappedBlobs < 1 || rotRes.RewrappedCredentials < 1 || rotRes.SkippedCurrent != 0 {
 		t.Fatalf("unexpected first offline rotate result: %+v", rotRes)
 	}
 
 	// 6. Second run is idempotent (-o yaml and table).
-	out, errOut, code = execRootCmd(nil, "rotate-key", "--data-dir", dataDir, "--secret-key", key2, "--previous-secret-keys", key1, "-o", "yaml")
+	out, errOut, code = execRootCmd(nil, "encryption", "rotate", "--offline", "--data-dir", dataDir, "--master-key", key2, "--previous-master-keys", key1, "-o", "yaml")
 	if code != 0 {
-		t.Fatalf("second rotate-key yaml exited %d: %s", code, errOut)
+		t.Fatalf("second encryption rotate yaml exited %d: %s", code, errOut)
 	}
 	var yamlRes encryptionRotateResult
 	if err := yaml.Unmarshal([]byte(out), &yamlRes); err != nil {
-		t.Fatalf("unmarshal rotate-key yaml: %v\n%s", err, out)
+		t.Fatalf("unmarshal encryption rotate yaml: %v\n%s", err, out)
 	}
 	if yamlRes.RewrappedBlobs != 0 || yamlRes.RewrappedCredentials != 0 || yamlRes.SkippedCurrent < 2 {
 		t.Fatalf("unexpected second offline rotate yaml result: %+v", yamlRes)
@@ -531,9 +563,9 @@ func TestOfflineRotateKeyEndToEnd(t *testing.T) {
 		t.Fatalf("expected snake_case YAML keys, got:\n%s", out)
 	}
 
-	out, errOut, code = execRootCmd(nil, "rotate-key", "--data-dir", dataDir, "--secret-key", key2, "--previous-secret-keys", key1)
+	out, errOut, code = execRootCmd(nil, "encryption", "rotate", "--offline", "--data-dir", dataDir, "--master-key", key2, "--previous-master-keys", key1)
 	if code != 0 {
-		t.Fatalf("third rotate-key table exited %d: %s", code, errOut)
+		t.Fatalf("third encryption rotate table exited %d: %s", code, errOut)
 	}
 	if !strings.Contains(out, "REWRAPPED_BLOBS") || !strings.Contains(out, "REWRAPPED_CREDENTIALS") || !strings.Contains(out, "SKIPPED_CURRENT") {
 		t.Fatalf("unexpected table output:\n%s", out)
@@ -587,16 +619,16 @@ func TestOnlineEncryptionRotateAndBucketEncryptionEndToEnd(t *testing.T) {
 		t.Fatalf("bucket create ft-bkt exited %d: %s", code, errOut)
 	}
 
-	// 1. bucket encryption get on unconfigured bucket -> 404 ServerSideEncryptionConfigurationNotFoundError.
+	// 1. bucket encryption get on unconfigured bucket -> 404 Not Found (exit 4).
 	_, errOut, code := execRootCmd(nil, "bucket", "encryption", "get", "vault")
-	if code == 0 || !strings.Contains(errOut, "ServerSideEncryptionConfigurationNotFoundError") {
-		t.Fatalf("bucket encryption get unset = (%d, %q), want ServerSideEncryptionConfigurationNotFoundError", code, errOut)
+	if code != ExitNotFound || !strings.Contains(strings.ToLower(errOut), "not found") {
+		t.Fatalf("bucket encryption get unset = (%d, %q), want exit 4 not found", code, errOut)
 	}
 
-	// 2. bucket encryption enable on filetree -> single-sentence InvalidBucketState.
+	// 2. bucket encryption enable on filetree -> 409 Conflict (exit 5).
 	_, errOut, code = execRootCmd(nil, "bucket", "encryption", "enable", "ft-bkt")
-	if code == 0 || !strings.Contains(errOut, "InvalidBucketState") {
-		t.Fatalf("bucket encryption enable filetree = (%d, %q), want InvalidBucketState", code, errOut)
+	if code != ExitConflict {
+		t.Fatalf("bucket encryption enable filetree = (%d, %q), want exit 5", code, errOut)
 	}
 	if strings.Count(strings.TrimSpace(errOut), "\n") != 0 {
 		t.Fatalf("expected single-line error for filetree bucket encryption, got %q", errOut)
@@ -615,7 +647,7 @@ func TestOnlineEncryptionRotateAndBucketEncryptionEndToEnd(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("bucket encryption get json exited %d: %s", code, errOut)
 	}
-	var bktEnc bucketEncryptionResult
+	var bktEnc apiBucketEncryption
 	if err := json.Unmarshal([]byte(out), &bktEnc); err != nil {
 		t.Fatalf("unmarshal bucket encryption json: %v", err)
 	}
@@ -648,17 +680,17 @@ func TestOnlineEncryptionRotateAndBucketEncryptionEndToEnd(t *testing.T) {
 		t.Fatalf("expected bucket default SSEAlgorithm=AES256, got %+v", autoStat)
 	}
 
-	// Delete bucket encryption configuration.
-	out, errOut, code = execRootCmd(nil, "bucket", "encryption", "delete", "vault", "-y", "-o", "json")
+	// Disable bucket encryption configuration (also aliased as delete/rm).
+	out, errOut, code = execRootCmd(nil, "bucket", "encryption", "disable", "vault", "-y", "-o", "json")
 	if code != 0 {
-		t.Fatalf("bucket encryption delete -y exited %d: %s", code, errOut)
+		t.Fatalf("bucket encryption disable -y exited %d: %s", code, errOut)
 	}
-	if !strings.Contains(out, `"bucket": "vault"`) || !strings.Contains(out, `"deleted": true`) {
-		t.Fatalf("unexpected bucket encryption delete json:\n%s", out)
+	if !strings.Contains(out, `"bucket": "vault"`) || !strings.Contains(out, `"disabled": true`) {
+		t.Fatalf("unexpected bucket encryption disable json:\n%s", out)
 	}
 	_, errOut, code = execRootCmd(nil, "bucket", "encryption", "get", "vault")
-	if code == 0 || !strings.Contains(errOut, "ServerSideEncryptionConfigurationNotFoundError") {
-		t.Fatalf("expected 404 after delete, got (%d, %q)", code, errOut)
+	if code != ExitNotFound || !strings.Contains(strings.ToLower(errOut), "not found") {
+		t.Fatalf("expected 404 after disable, got (%d, %q)", code, errOut)
 	}
 
 	// 4. Restart server with key2 + previous key1 and run online `snowy encryption rotate`.
@@ -756,7 +788,7 @@ func TestS3CpAndStatSSEEndToEnd(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("s3 stat sses3 table exited %d: %s", code, errOut)
 	}
-	if !strings.Contains(out, "SSEAlgorithm:") || !strings.Contains(out, "AES256") || strings.Contains(out, "SSECustomer") {
+	if !strings.Contains(out, "SSE_ALGORITHM") || !strings.Contains(out, "AES256") || strings.Contains(out, "SSE_CUSTOMER") {
 		t.Fatalf("unexpected sses3 stat table:\n%s", out)
 	}
 	out, errOut, code = execRootCmd(nil, "s3", "stat", "s3://enc/sses3.bin", "-o", "json")
@@ -798,7 +830,7 @@ func TestS3CpAndStatSSEEndToEnd(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("s3 stat --sse-c-key table exited %d: %s", code, errOut)
 	}
-	if !strings.Contains(out, "SSECustomerAlgorithm:") || !strings.Contains(out, "SSECustomerKeyMD5:") || !strings.Contains(out, md5Key1) {
+	if !strings.Contains(out, "SSE_CUSTOMER_ALGORITHM") || !strings.Contains(out, "SSE_CUSTOMER_KEY_MD5") || !strings.Contains(out, md5Key1) {
 		t.Fatalf("unexpected ssec stat table:\n%s", out)
 	}
 
@@ -948,32 +980,32 @@ func TestOfflineRotateKeyPropagatesTightenPermissionsError(t *testing.T) {
 	}
 
 	_, errOut, code := execRootCmd(nil,
-		"rotate-key",
+		"encryption", "rotate", "--offline",
 		"--data-dir", symlinkDataDir,
-		"--secret-key", key2,
-		"--previous-secret-keys", key1,
+		"--master-key", key2,
+		"--previous-master-keys", key1,
 	)
 	if code == 0 || !strings.Contains(errOut, "refusing to modify symlink") {
-		t.Fatalf("rotate-key on symlink DB = (%d, %q), want non-zero with symlink refusal", code, errOut)
+		t.Fatalf("encryption rotate --offline on symlink DB = (%d, %q), want non-zero with symlink refusal", code, errOut)
 	}
 
 	afterBytes, err := os.ReadFile(srcDBPath)
 	if err != nil {
-		t.Fatalf("read src DB after symlink rotate-key: %v", err)
+		t.Fatalf("read src DB after symlink encryption rotate: %v", err)
 	}
 	if !bytes.Equal(beforeBytes, afterBytes) {
 		t.Fatalf("symlink pre-flight failure modified target SQLite database bytes!")
 	}
 
-	// 3. Copy-paste guard: --secret-key matching --previous-secret-keys must fail validation.
+	// 3. Copy-paste guard: --master-key matching --previous-master-keys must fail validation.
 	_, errOut, code = execRootCmd(nil,
-		"rotate-key",
+		"encryption", "rotate", "--offline",
 		"--data-dir", srcDataDir,
-		"--secret-key", key1,
-		"--previous-secret-keys", key1,
+		"--master-key", key1,
+		"--previous-master-keys", key1,
 	)
 	if code == 0 || !strings.Contains(errOut, "must differ") {
-		t.Fatalf("rotate-key duplicate key = (%d, %q), want non-zero error", code, errOut)
+		t.Fatalf("encryption rotate --offline duplicate key = (%d, %q), want non-zero error", code, errOut)
 	}
 
 	// 4. --dry-run counts rotatable credentials without mutating SQLite bytes OR file permissions.
@@ -981,10 +1013,10 @@ func TestOfflineRotateKeyPropagatesTightenPermissionsError(t *testing.T) {
 		t.Fatalf("chmod srcDBPath 0644: %v", err)
 	}
 	dryOut, errOut, code := execRootCmd(nil,
-		"rotate-key",
+		"encryption", "rotate", "--offline",
 		"--data-dir", srcDataDir,
-		"--secret-key", key2,
-		"--previous-secret-keys", key1,
+		"--master-key", key2,
+		"--previous-master-keys", key1,
 		"--dry-run",
 		"-o", "json",
 	)

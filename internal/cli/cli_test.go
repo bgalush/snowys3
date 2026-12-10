@@ -92,25 +92,29 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("defaults ResolveServeConfig: %v", err)
 	}
-	if cfg.ListenAddr != "127.0.0.1:9000" ||
+	if cfg.HTTP.ListenAddr != "127.0.0.1:9000" ||
 		cfg.Dev ||
-		cfg.DataDir != "./data" ||
-		cfg.DefaultBucketType != "cas" ||
-		cfg.WorkerConcurrency != 4 ||
-		!cfg.AllowMemberBucketCreate ||
-		cfg.MemoryMaxBytes != 512<<20 ||
-		cfg.DiskMaxBytes != 0 ||
-		cfg.DiskMinFreeBytes != 1<<30 ||
-		cfg.DefaultBucketMaxBytes != 0 ||
-		cfg.DefaultBucketMaxObjects != 0 ||
-		cfg.MultipartTTL != 168*time.Hour ||
-		cfg.ScrubberInterval != 24*time.Hour ||
+		cfg.Storage.DataDir != "./data" ||
+		cfg.Storage.DefaultBucketType != "cas" ||
+		cfg.Maintenance.WorkerConcurrency != 4 ||
+		!cfg.Security.AllowMemberBucketCreate ||
+		!cfg.Security.DefaultBlockPublicAccess ||
+		cfg.HTTP.HSTSMaxAge == nil || *cfg.HTTP.HSTSMaxAge != cli.DefaultHSTSMaxAge ||
+		cfg.HTTP.ShutdownTimeout != 10*time.Second ||
+		cfg.HTTP.ShutdownBackupTimeout != 10*time.Second ||
+		cfg.Storage.MemoryMaxBytes != 512<<20 ||
+		cfg.Storage.DiskMaxBytes != 0 ||
+		cfg.Storage.DiskMinFreeBytes != 1<<30 ||
+		cfg.Storage.DefaultBucketMaxBytes != 0 ||
+		cfg.Storage.DefaultBucketMaxObjects != 0 ||
+		cfg.Storage.MultipartTTL != 168*time.Hour ||
+		cfg.Maintenance.ScrubberInterval != 24*time.Hour ||
 		cfg.ScrubberBudget.Bytes != 100<<20 ||
 		cfg.ScrubberBudget.Per != time.Minute ||
-		cfg.BackupInterval != 24*time.Hour ||
-		cfg.BackupRetention != 7 ||
-		cfg.MetricsPublic ||
-		!slices.Equal(cfg.TrustedProxies, []string{"127.0.0.1/8", "::1/128"}) {
+		cfg.Maintenance.BackupInterval != 24*time.Hour ||
+		cfg.Maintenance.BackupRetention != 7 ||
+		cfg.Telemetry.MetricsPublic ||
+		!slices.Equal(cfg.HTTP.TrustedProxies, []string{"127.0.0.1/8", "::1/128"}) {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 
@@ -118,7 +122,7 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 	cfg, err = parseServeFlags(t, nil, map[string]string{
 		"SNOWY_SERVER_DEV":                           "true",
 		"SNOWY_SERVER_DB_DIR":                        "/nvme/db",
-		"SNOWY_SERVER_SECRET_KEY_FILE":               secretFile,
+		"SNOWY_SERVER_MASTER_KEY_FILE":               secretFile,
 		"SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME":      "admin",
 		"SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE": passFile,
 		"SNOWY_SERVER_MULTIPART_TTL":                 "7d",
@@ -127,16 +131,16 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("env ResolveServeConfig: %v", err)
 	}
-	if !cfg.Dev || cfg.DefaultBucketType != "memory" || cfg.DBDir != "/nvme/db" {
+	if !cfg.Dev || cfg.Storage.DefaultBucketType != "memory" || cfg.Storage.DBDir != "/nvme/db" {
 		t.Fatalf("unexpected dev/split env config: %+v", cfg)
 	}
-	if cfg.SecretKey != "super-secret-value-at-least-32-chars!!" {
-		t.Fatalf("SecretKey from _FILE = %q", cfg.SecretKey)
+	if cfg.Security.SecretKey != "super-secret-value-at-least-32-chars!!" {
+		t.Fatalf("SecretKey from _FILE = %q", cfg.Security.SecretKey)
 	}
-	if cfg.BootstrapAdminPassword != "hunter2-secret" {
-		t.Fatalf("BootstrapAdminPassword from _FILE = %q", cfg.BootstrapAdminPassword)
+	if cfg.Security.BootstrapAdminPassword != "hunter2-secret" {
+		t.Fatalf("BootstrapAdminPassword from _FILE = %q", cfg.Security.BootstrapAdminPassword)
 	}
-	if cfg.MultipartTTL != 7*24*time.Hour || !cfg.MetricsPublic {
+	if cfg.Storage.MultipartTTL != 7*24*time.Hour || !cfg.Telemetry.MetricsPublic {
 		t.Fatalf("unexpected ttl/metrics: %+v", cfg)
 	}
 
@@ -145,7 +149,7 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 	cfg, err = parseServeFlags(t, []string{
 		"--listen=:8080",
 		"--allow-member-bucket-create=false",
-		"--secret-key=flag-secret",
+		"--master-key=flag-secret",
 		"--watch", "photos",
 		"--allowed-hosts=nas.local,192.168.1.50",
 	}, map[string]string{
@@ -153,24 +157,21 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 		"SNOWY_SERVER_DEV":                        "true",
 		"SNOWY_SERVER_DEFAULT_BUCKET_TYPE":        "cas",
 		"SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE": "true",
-		"SNOWY_SERVER_SECRET_KEY":                 "env-secret",
-		"SNOWY_SERVER_SECRET_KEY_FILE":            "/nonexistent/ignored-because-flag-wins",
+		"SNOWY_SERVER_MASTER_KEY":                 "env-secret",
+		"SNOWY_SERVER_MASTER_KEY_FILE":            "/nonexistent/ignored-because-flag-wins",
 		"SNOWY_SERVER_TRUSTED_PROXIES":            "",
 	})
 	if err != nil {
 		t.Fatalf("precedence ResolveServeConfig: %v", err)
 	}
-	if cfg.ListenAddr != ":8080" ||
-		cfg.AllowMemberBucketCreate ||
-		cfg.SecretKey != "flag-secret" ||
-		cfg.DefaultBucketType != "cas" ||
-		cfg.Watch != "photos" ||
-		!slices.Equal(cfg.AllowedHosts, []string{"nas.local", "192.168.1.50"}) ||
-		cfg.TrustedProxies == nil || len(cfg.TrustedProxies) != 0 {
+	if cfg.HTTP.ListenAddr != ":8080" ||
+		cfg.Security.AllowMemberBucketCreate ||
+		cfg.Security.SecretKey != "flag-secret" ||
+		cfg.Storage.DefaultBucketType != "cas" ||
+		cfg.Maintenance.Watch != "photos" ||
+		!slices.Equal(cfg.HTTP.AllowedHosts, []string{"nas.local", "192.168.1.50"}) ||
+		cfg.HTTP.TrustedProxies == nil || len(cfg.HTTP.TrustedProxies) != 0 {
 		t.Fatalf("precedence failed: %+v", cfg)
-	}
-	if len(cfg.UnimplementedOverrides) != 0 {
-		t.Fatalf("expected all server flags to be implemented, got UnimplementedOverrides=%v", cfg.UnimplementedOverrides)
 	}
 
 	// Verify --watch * and CSV --watch photos,media work and empty --trusted-proxies="" yields empty slice.
@@ -178,7 +179,7 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("watch all ResolveServeConfig: %v", err)
 	}
-	if cfgWatchAll.Watch != "*" || len(cfgWatchAll.TrustedProxies) != 0 || len(cfgWatchAll.UnimplementedOverrides) != 0 {
+	if cfgWatchAll.Maintenance.Watch != "*" || len(cfgWatchAll.HTTP.TrustedProxies) != 0 {
 		t.Fatalf("unexpected watch-all / empty trusted-proxies config: %+v", cfgWatchAll)
 	}
 
@@ -186,7 +187,7 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("watch CSV ResolveServeConfig: %v", err)
 	}
-	if cfgWatchCSV.Watch != "photos,media" || len(cfgWatchCSV.UnimplementedOverrides) != 0 {
+	if cfgWatchCSV.Maintenance.Watch != "photos,media" {
 		t.Fatalf("unexpected watch CSV config: %+v", cfgWatchCSV)
 	}
 }
@@ -201,12 +202,23 @@ func TestServeConfigValidationFailures(t *testing.T) {
 	}{
 		{"invalid bucket type", []string{"--default-bucket-type=bogus"}, nil},
 		{"zero worker concurrency", []string{"--worker-concurrency=0"}, nil},
-		{"missing secret file", nil, map[string]string{"SNOWY_SERVER_SECRET_KEY_FILE": "/nonexistent/secret"}},
+		{"missing master key file", nil, map[string]string{"SNOWY_SERVER_MASTER_KEY_FILE": "/nonexistent/secret"}},
+		{"mutually exclusive master key flags", []string{"--master-key=abc", "--master-key-file=/tmp/k"}, nil},
+		{"mutually exclusive bootstrap password flags", []string{"--bootstrap-admin-username=admin", "--bootstrap-admin-password=supersecret", "--bootstrap-admin-password-file=/tmp/p"}, nil},
+		{"negative hsts max age", []string{"--hsts-max-age=-1"}, nil},
+		{"zero shutdown timeout", []string{"--shutdown-timeout=0"}, nil},
+		{"zero shutdown backup timeout", []string{"--shutdown-backup-timeout=0"}, nil},
+		{"legacy SNOWY_SERVER_SECRET_KEY rejected", nil, map[string]string{"SNOWY_SERVER_SECRET_KEY": "old-secret-do-not-leak"}},
+		{"legacy SNOWY_SERVER_SECRET_KEY_FILE rejected", nil, map[string]string{"SNOWY_SERVER_SECRET_KEY_FILE": "/etc/snowy/key"}},
+		{"legacy SNOWY_SERVER_PREVIOUS_SECRET_KEYS rejected", nil, map[string]string{"SNOWY_SERVER_PREVIOUS_SECRET_KEYS": "old-prev"}},
+		{"legacy SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE rejected", nil, map[string]string{"SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE": "/etc/snowy/prev"}},
 		{"invalid memory size", []string{"--memory-max-bytes=0"}, nil},
 		{"invalid multipart ttl", []string{"--multipart-ttl=0"}, nil},
 		{"mismatched tls cert only", []string{"--tls-cert=/tmp/a.pem"}, nil},
 		{"mismatched bootstrap username only", []string{"--bootstrap-admin-username=admin"}, nil},
-		{"invalid bootstrap username slug", []string{"--bootstrap-admin-username=Admin_Bad", "--bootstrap-admin-password=secret"}, nil},
+		{"invalid bootstrap username slug", []string{"--bootstrap-admin-username=Admin_Bad", "--bootstrap-admin-password=secret-pass"}, nil},
+		{"short bootstrap password", []string{"--bootstrap-admin-username=admin", "--bootstrap-admin-password=short77"}, nil},
+		{"short multibyte bootstrap password (4 runes / 8 bytes)", []string{"--bootstrap-admin-username=admin", "--bootstrap-admin-password=éééé"}, nil},
 		{"invalid trusted proxy", []string{"--trusted-proxies=not-a-cidr"}, nil},
 		{"invalid public url", []string{"--public-url=ftp://example.com"}, nil},
 		{"overlapping public url subdomain of s3 domain", []string{"--public-url=https://console.s3.example.test", "--s3-domain=s3.example.test"}, nil},
@@ -237,10 +249,10 @@ func TestHostCommandsDoNotAdvertiseClientFlags(t *testing.T) {
 		}
 	}
 
-	for _, cmdName := range []string{"serve", "restore", "rotate-key"} {
+	for _, cmdName := range []string{"serve", "restore"} {
 		cmd := findSubcommand(t, root, cmdName)
 		for _, flagName := range forbidden {
-			if cmdName == "rotate-key" && flagName == "output" {
+			if cmdName == "restore" && flagName == "output" {
 				if f := cmd.InheritedFlags().Lookup(flagName); f != nil {
 					t.Errorf("host command %q must not inherit client flag --%s", cmdName, flagName)
 				}
@@ -258,13 +270,23 @@ func TestHostCommandsDoNotAdvertiseClientFlags(t *testing.T) {
 		}
 	}
 
-	// Verify full Control-Plane and S3 command tree is wired onto root.
+	// Verify top-level rotate-key was folded into `encryption rotate --offline`.
+	for _, sub := range root.Commands() {
+		if sub.Name() == "rotate-key" {
+			t.Fatal("legacy top-level rotate-key command must be removed")
+		}
+	}
+
+	// Verify full Control-Plane and S3 command tree is wired onto root in groups.
 	for _, expected := range []string{
-		"version", "serve", "restore", "rotate-key", "completion",
+		"version", "serve", "restore", "healthcheck", "audit", "completion",
 		"init", "login", "logout", "whoami", "status", "encryption",
-		"user", "bucket", "key", "token", "backup", "profile", "s3",
+		"user", "bucket", "key", "token", "backup", "webhook", "profile", "s3",
 	} {
-		_ = findSubcommand(t, root, expected)
+		c := findSubcommand(t, root, expected)
+		if c.GroupID == "" {
+			t.Errorf("top-level command %q missing Cobra GroupID", expected)
+		}
 	}
 }
 
@@ -348,34 +370,31 @@ func TestServeAllFlagsActivated(t *testing.T) {
 		"--backup-retention=3",
 		"--lifecycle-interval=30m",
 		"--bootstrap-admin-username=admin",
-		"--bootstrap-admin-password=secret",
+		"--bootstrap-admin-password=secret-pass",
 		"--allow-member-bucket-create=false",
 		"--metrics-public=true",
 	}, map[string]string{})
 	if err != nil {
 		t.Fatalf("ResolveServeConfigFromFlags: %v", err)
 	}
-	if len(cfg.UnimplementedOverrides) != 0 {
-		t.Fatalf("activated server flags unexpectedly flagged unimplemented: %v", cfg.UnimplementedOverrides)
-	}
-	if cfg.DefaultBucketType != "filetree" ||
-		cfg.Watch != "photos,media" ||
-		cfg.MemoryMaxBytes != 256<<20 ||
-		cfg.DiskMaxBytes != 2<<30 ||
-		cfg.DiskMinFreeBytes != 512<<20 ||
-		cfg.DefaultBucketMaxBytes != 100<<20 ||
-		cfg.DefaultBucketMaxObjects != 500 ||
-		cfg.MultipartTTL != 48*time.Hour ||
-		cfg.ScrubberInterval != 12*time.Hour ||
+	if cfg.Storage.DefaultBucketType != "filetree" ||
+		cfg.Maintenance.Watch != "photos,media" ||
+		cfg.Storage.MemoryMaxBytes != 256<<20 ||
+		cfg.Storage.DiskMaxBytes != 2<<30 ||
+		cfg.Storage.DiskMinFreeBytes != 512<<20 ||
+		cfg.Storage.DefaultBucketMaxBytes != 100<<20 ||
+		cfg.Storage.DefaultBucketMaxObjects != 500 ||
+		cfg.Storage.MultipartTTL != 48*time.Hour ||
+		cfg.Maintenance.ScrubberInterval != 12*time.Hour ||
 		cfg.ScrubberBudget.Bytes != 50<<20 ||
 		cfg.ScrubberBudget.Per != time.Minute ||
-		cfg.BackupInterval != 6*time.Hour ||
-		cfg.BackupRetention != 3 ||
-		cfg.LifecycleInterval != 30*time.Minute ||
-		cfg.BootstrapAdminUsername != "admin" ||
-		cfg.BootstrapAdminPassword != "secret" ||
-		cfg.AllowMemberBucketCreate ||
-		!cfg.MetricsPublic {
+		cfg.Maintenance.BackupInterval != 6*time.Hour ||
+		cfg.Maintenance.BackupRetention != 3 ||
+		cfg.Maintenance.LifecycleInterval != 30*time.Minute ||
+		cfg.Security.BootstrapAdminUsername != "admin" ||
+		cfg.Security.BootstrapAdminPassword != "secret-pass" ||
+		cfg.Security.AllowMemberBucketCreate ||
+		!cfg.Telemetry.MetricsPublic {
 		t.Fatalf("unexpected parsed storage/auth/metrics/maintenance/watch config: %+v", cfg)
 	}
 
@@ -390,10 +409,7 @@ func TestServeAllFlagsActivated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveServeConfigFromFlags(zero maintenance): %v", err)
 	}
-	if len(cfgZero.UnimplementedOverrides) != 0 {
-		t.Fatalf("zero maintenance flags unexpectedly flagged unimplemented: %v", cfgZero.UnimplementedOverrides)
-	}
-	if cfgZero.ScrubberInterval != 0 || cfgZero.ScrubberBudget.Bytes != 0 || cfgZero.BackupInterval != 0 || cfgZero.BackupRetention != 0 || cfgZero.LifecycleInterval != 0 {
+	if cfgZero.Maintenance.ScrubberInterval != 0 || cfgZero.ScrubberBudget.Bytes != 0 || cfgZero.Maintenance.BackupInterval != 0 || cfgZero.Maintenance.BackupRetention != 0 || cfgZero.Maintenance.LifecycleInterval != 0 {
 		t.Fatalf("unexpected zero maintenance config: %+v", cfgZero)
 	}
 }
@@ -411,24 +427,53 @@ func TestServeConfigPreviousSecretKeysPrecedenceAndRedaction(t *testing.T) {
 	if err := os.WriteFile(prevFile, []byte("  "+kPrev1+" , "+kPrev2+"\n"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	cfg, err := parseServeFlags(t, []string{"--secret-key=" + kCur}, map[string]string{
-		"SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE": prevFile,
+	cfg, err := parseServeFlags(t, []string{"--master-key=" + kCur}, map[string]string{
+		"SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE": prevFile,
 	})
 	if err != nil {
 		t.Fatalf("ResolveServeConfigFromFlags(file): %v", err)
 	}
-	if len(cfg.PreviousSecretKeys) != 2 || cfg.PreviousSecretKeys[0] != kPrev1 || cfg.PreviousSecretKeys[1] != kPrev2 {
-		t.Fatalf("PreviousSecretKeys = %v, want [kPrev1 kPrev2]", cfg.PreviousSecretKeys)
+	if len(cfg.Security.PreviousSecretKeys) != 2 || cfg.Security.PreviousSecretKeys[0] != kPrev1 || cfg.Security.PreviousSecretKeys[1] != kPrev2 {
+		t.Fatalf("PreviousSecretKeys = %v, want [kPrev1 kPrev2]", cfg.Security.PreviousSecretKeys)
 	}
 
-	// 2. Requires --secret-key to be set.
-	if _, err := parseServeFlags(t, []string{"--previous-secret-keys=" + kPrev1}, map[string]string{}); err == nil {
-		t.Fatal("expected error when --previous-secret-keys set without --secret-key")
+	// 1b. Symmetric --master-key-file, --previous-master-keys-file, and --bootstrap-admin-password-file flags.
+	curFile := filepath.Join(secretDir, "cur-key.txt")
+	if err := os.WriteFile(curFile, []byte(" "+kCur+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile cur: %v", err)
+	}
+	passFile := filepath.Join(secretDir, "boot-pass.txt")
+	if err := os.WriteFile(passFile, []byte("super-secret-pass\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile pass: %v", err)
+	}
+	cfgFiles, err := parseServeFlags(t, []string{
+		"--master-key-file=" + curFile,
+		"--previous-master-keys-file=" + prevFile,
+		"--bootstrap-admin-username=admin",
+		"--bootstrap-admin-password-file=" + passFile,
+		"--hsts-max-age=0",
+		"--shutdown-timeout=15s",
+		"--shutdown-backup-timeout=20s",
+	}, map[string]string{})
+	if err != nil {
+		t.Fatalf("ResolveServeConfigFromFlags(symmetric file flags): %v", err)
+	}
+	if cfgFiles.Security.SecretKey != kCur || len(cfgFiles.Security.PreviousSecretKeys) != 2 ||
+		cfgFiles.Security.BootstrapAdminPassword != "super-secret-pass" ||
+		cfgFiles.HTTP.HSTSMaxAge == nil || *cfgFiles.HTTP.HSTSMaxAge != 0 ||
+		cfgFiles.HTTP.ShutdownTimeout != 15*time.Second ||
+		cfgFiles.HTTP.ShutdownBackupTimeout != 20*time.Second {
+		t.Fatalf("unexpected symmetric file / shutdown / HSTS config: %+v", cfgFiles)
+	}
+
+	// 2. Requires --master-key to be set.
+	if _, err := parseServeFlags(t, []string{"--previous-master-keys=" + kPrev1}, map[string]string{}); err == nil {
+		t.Fatal("expected error when --previous-master-keys set without --master-key")
 	}
 
 	// 3. Invalid previous key fails validation WITHOUT echoing raw secret material.
 	badSecret := "super-secret-invalid-key-material-do-not-leak"
-	_, err = parseServeFlags(t, []string{"--secret-key=" + kCur, "--previous-secret-keys=" + badSecret}, map[string]string{})
+	_, err = parseServeFlags(t, []string{"--master-key=" + kCur, "--previous-master-keys=" + badSecret}, map[string]string{})
 	if err == nil {
 		t.Fatal("expected error for invalid previous secret key")
 	}

@@ -51,7 +51,9 @@ func (rc *requestContext) handlePostObject() error {
 	)
 	if err != nil {
 		recordAuthOutcome(rc.svc, metrics.AuthMechanismSigV4Post, authOutcomeForError(err))
-		return err
+		rc.writeError(err)
+		rc.emitAuthFailureAudit(sigv4.AuthHeader, err)
+		return nil
 	}
 	defer func() { _ = upload.File.Close() }()
 	rc.audit.actor = actorFromCredential(upload.Credential, audit.AuthTypeSigV4)
@@ -86,9 +88,18 @@ func (rc *requestContext) handlePostObject() error {
 		return err
 	}
 	defer sseReq.Clear()
+	if sseReq.Customer != nil {
+		rc.audit.sseMode = "SSE-C"
+	} else if sseReq.Algorithm != "" {
+		rc.audit.sseMode = "SSE-S3"
+	}
 	websiteRedirect, err := extractPostWebsiteRedirectLocation(upload)
 	if err != nil {
 		return err
+	}
+
+	if err := rc.emitAuditIntent(); err != nil {
+		return NewError(http.StatusServiceUnavailable, "ServiceUnavailable", "Audit logging is temporarily unavailable.")
 	}
 
 	custAlg, custKey, custMD5 := sseCustomerParams(sseReq.Customer)
@@ -107,7 +118,7 @@ func (rc *requestContext) handlePostObject() error {
 		Tags:                    tags,
 		Retention:               retention,
 		LegalHold:               legalHold,
-		SSEAlgorithm:            sseReq.Algorithm,
+		SSEAlgorithm:            storage.SSEAlgorithm(sseReq.Algorithm),
 		SSECustomerAlgorithm:    custAlg,
 		SSECustomerKey:          custKey,
 		SSECustomerKeyMD5:       custMD5,
@@ -175,7 +186,7 @@ func extractPostObjectTags(upload *sigv4.PostUpload) (map[string]string, error) 
 	return tags, nil
 }
 
-func extractPostObjectLock(upload *sigv4.PostUpload) (*storage.ObjectRetention, string, error) {
+func extractPostObjectLock(upload *sigv4.PostUpload) (*storage.ObjectRetention, storage.LegalHoldStatus, error) {
 	if upload == nil || len(upload.Fields) == 0 {
 		return nil, "", nil
 	}

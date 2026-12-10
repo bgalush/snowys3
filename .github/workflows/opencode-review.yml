@@ -6,10 +6,6 @@ on:
   issue_comment:
     types: [created]
 
-concurrency:
-  group: opencode-review-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
   pull-requests: write
@@ -36,6 +32,9 @@ jobs:
         (contains(github.event.comment.body, '/oc-deep') ||
           contains(github.event.comment.body, '/oc') ||
           contains(github.event.comment.body, '/opencode')))
+    concurrency:
+      group: opencode-review-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
     runs-on: alvo-gvisor
     timeout-minutes: 20
     steps:
@@ -109,6 +108,11 @@ jobs:
           fetch-depth: ${{ steps.route.outputs.fetch_depth }}
           persist-credentials: false
 
+      - name: Configure read-only review git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
       - name: Configure headless OpenCode permissions
         run: |
           mkdir -p ~/.config/opencode
@@ -116,7 +120,8 @@ jobs:
           {
             "$schema": "https://opencode.ai/config.json",
             "permission": {
-              "external_directory": "deny"
+              "external_directory": "deny",
+              "edit": "deny"
             }
           }
           EOF

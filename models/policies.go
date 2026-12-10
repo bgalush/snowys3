@@ -84,6 +84,20 @@ func ViewTokensForUser(targetUserID int64) auth.Ability[User] {
 	}
 }
 
+// ViewToken allows admins or the owning principal to inspect a single API token.
+func ViewToken(tok *APIToken) auth.Ability[User] {
+	return func(_ context.Context, user *User) error {
+		switch user.Role {
+		case RoleAdmin:
+			return nil
+		case RoleMember, RoleAuditor:
+			return auth.Allow(tok != nil && user.ID == tok.UserID)
+		default:
+			return auth.Allow(false)
+		}
+	}
+}
+
 // CreateTokenForUser allows admins for any user, or members for themselves; denies auditors.
 func CreateTokenForUser(targetUserID int64) auth.Ability[User] {
 	return func(_ context.Context, user *User) error {

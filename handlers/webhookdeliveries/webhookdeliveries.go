@@ -6,11 +6,11 @@ import (
 	"github.com/bgalush/snowys3/actions"
 )
 
-// Index handles GET /snowy/api/v1/webhooks/{name}/deliveries.
+// Index handles GET /snowy/api/v1/webhooks/{webhook}/deliveries.
 func Index(r *web.Request) *web.Response {
-	items, err := actions.ListWebhookDeliveries(r, r.PathValue("name"))
+	page, err := actions.ListWebhookDeliveriesPage(r, r.PathValue("webhook"), actions.ExtractPageQuery(r.URL.Query()))
 	if err != nil {
 		return web.Fail(err)
 	}
-	return web.JSON(items)
+	return web.JSON(page)
 }

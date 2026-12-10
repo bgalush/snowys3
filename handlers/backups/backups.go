@@ -9,18 +9,19 @@ import (
 	"go.laravel.com/web"
 
 	"github.com/bgalush/snowys3/actions"
+	"github.com/bgalush/snowys3/middleware"
 )
 
 const sqliteMediaType = "application/vnd.sqlite3"
 
 // Index handles GET /snowy/api/v1/backups.
 func Index(r *web.Request) *web.Response {
-	list, err := actions.ListBackups(r)
+	page, err := actions.ListBackupsPage(r, actions.ExtractPageQuery(r.URL.Query()))
 	if err != nil {
 		return web.Fail(err)
 	}
 
-	return web.JSON(list)
+	return web.JSON(page)
 }
 
 // Store handles POST /snowy/api/v1/backups.
@@ -29,6 +30,8 @@ func Store(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
+	middleware.SetAuditResource(r, "backup", info.Name)
+	middleware.SetAuditRunID(r, info.RunID)
 
 	return web.Created(info)
 }

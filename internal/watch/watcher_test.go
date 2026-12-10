@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -468,10 +469,20 @@ func TestWatcherInitialCatchUpAndCRUD(t *testing.T) {
 	}, "prune of nested albums/2026/beach.png")
 
 	// 7. Writes in unwatched filetree bucket 'other' are completely ignored.
+	if w.isDirWatched("other", env.bucketDir("other")) {
+		t.Fatal("unwatched bucket 'other' should not have an active dir watch")
+	}
 	if err := os.WriteFile(filepath.Join(env.bucketDir("other"), "ignored.txt"), []byte("x"), 0o600); err != nil {
 		t.Fatalf("WriteFile other: %v", err)
 	}
-	time.Sleep(150 * time.Millisecond)
+	// Write a sentinel file in the watched bucket and wait for it to sync through the
+	// full fsnotify -> debounce -> worker pipeline as a deterministic barrier.
+	if err := os.WriteFile(filepath.Join(env.bucketDir("photos"), "barrier.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatalf("WriteFile barrier: %v", err)
+	}
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "photos", "barrier.txt") >= 1
+	}, "sync of photos/barrier.txt after unwatched write")
 	if got := rec.count("sync", "other", "ignored.txt"); got != 0 {
 		t.Fatalf("unwatched bucket 'other' triggered %d syncs, want 0", got)
 	}
@@ -509,7 +520,6 @@ func TestWatcherBurstWritesCoalesce(t *testing.T) {
 			_ = f.Close()
 			t.Fatalf("Write: %v", err)
 		}
-		time.Sleep(2 * time.Millisecond)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -519,8 +529,14 @@ func TestWatcherBurstWritesCoalesce(t *testing.T) {
 		return rec.count("sync", "photos", "burst.bin") >= 1
 	}, "coalesced sync of burst.bin")
 
-	// Wait past another debounce window to ensure no duplicate trailing syncs fire.
-	time.Sleep(250 * time.Millisecond)
+	// Write a sentinel file and wait for it to sync through a full subsequent debounce
+	// cycle to ensure no duplicate trailing syncs fire for burst.bin.
+	if err := os.WriteFile(filepath.Join(env.bucketDir("photos"), "after-burst.txt"), []byte("done"), 0o600); err != nil {
+		t.Fatalf("WriteFile after-burst: %v", err)
+	}
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "photos", "after-burst.txt") >= 1
+	}, "sync of after-burst.txt sentinel")
 	if got := rec.count("sync", "photos", "burst.bin"); got != 1 {
 		t.Fatalf("burst writes triggered %d SyncFile calls, want 1", got)
 	}
@@ -649,7 +665,8 @@ func TestWatcherIgnoresStagingAndSymlinks(t *testing.T) {
 		t.Fatalf("WriteFile outside after: %v", err)
 	}
 
-	// 3. Write a legitimate sentinel file and wait for it to settle.
+	// 3. Write two sequential sentinel files and wait for both to settle so every
+	// earlier fsnotify event and debounce window has fully drained.
 	if err := os.WriteFile(filepath.Join(env.bucketDir("photos"), "sentinel.txt"), []byte("ok"), 0o600); err != nil {
 		t.Fatalf("WriteFile sentinel: %v", err)
 	}
@@ -657,13 +674,18 @@ func TestWatcherIgnoresStagingAndSymlinks(t *testing.T) {
 		return rec.count("sync", "photos", "sentinel.txt") >= 1
 	}, "sync of sentinel.txt")
 
-	time.Sleep(150 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(env.bucketDir("photos"), "sentinel2.txt"), []byte("ok2"), 0o600); err != nil {
+		t.Fatalf("WriteFile sentinel2: %v", err)
+	}
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "photos", "sentinel2.txt") >= 1
+	}, "sync of sentinel2.txt")
 
 	for _, ev := range rec.snapshot() {
 		if ev.op == "catchup" {
 			continue
 		}
-		if ev.key == "sentinel.txt" {
+		if ev.key == "sentinel.txt" || ev.key == "sentinel2.txt" {
 			continue
 		}
 		// Symlink creations may trigger a safe no-follow PrunePath (so replacing an indexed path with
@@ -739,10 +761,18 @@ func TestWatcherPrunesIndexedPathsReplacedBySymlinks(t *testing.T) {
 	}, "prune of album replaced by symlink")
 
 	// Writing inside outsideDir after replacement must NOT trigger any sync events.
+	if w.isDirWatched("photos", subDir) {
+		t.Fatal("symlinked album directory must not remain watched")
+	}
 	if err := os.WriteFile(filepath.Join(outsideDir, "escaped.txt"), []byte("nope"), 0o600); err != nil {
 		t.Fatalf("WriteFile outside escaped: %v", err)
 	}
-	time.Sleep(150 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(env.bucketDir("photos"), "post-symlink-sentinel.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatalf("WriteFile post-symlink-sentinel: %v", err)
+	}
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "photos", "post-symlink-sentinel.txt") >= 1
+	}, "sync of post-symlink-sentinel.txt")
 	if got := rec.count("sync", "photos", "album/escaped.txt"); got != 0 {
 		t.Fatalf("symlinked dir leaked sync for album/escaped.txt (%d)", got)
 	}
@@ -857,30 +887,72 @@ func TestWatcherDynamicBucketLifecycle(t *testing.T) {
 		t.Fatalf("catchup count for dynamic = %d, want 1", got)
 	}
 
-	// New file in dynamic bucket is synced.
+	// New file in dynamic bucket is synced without spurious bucket-root recovery.
 	if err := os.WriteFile(filepath.Join(env.bucketDir("dynamic"), "hello.txt"), []byte("hi"), 0o600); err != nil {
 		t.Fatalf("WriteFile dynamic/hello.txt: %v", err)
 	}
 	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "dynamic", "hello.txt") >= 1
 	}, "sync of dynamic/hello.txt")
+	if got := rec.count("overflow", "dynamic", ""); got != 0 {
+		t.Fatalf("unexpected overflow recovery count for dynamic = %d, want 0", got)
+	}
 
-	// Write a pending file then immediately delete bucket before debounce expires.
+	// Attach a second control bucket so we can deterministically flush the watcher
+	// event/debounce pipeline after deleting "dynamic" without hardcoded sleeps.
+	controlBkt := env.createBucket(t, "control", storage.StorageFiletree)
+	if err := w.OnBucketCreated(env.ctx, controlBkt); err != nil {
+		t.Fatalf("OnBucketCreated(control): %v", err)
+	}
+
+	// Write a pending file, wait deterministically for its debounce timer to be
+	// scheduled, then immediately delete the bucket before the timer expires.
+	scheduledCh := make(chan debounceKey, 16)
+	w.mu.Lock()
+	w.onTimerScheduled = func(dk debounceKey) {
+		select {
+		case scheduledCh <- dk:
+		default:
+		}
+	}
+	w.mu.Unlock()
+
 	if err := os.WriteFile(filepath.Join(env.bucketDir("dynamic"), "canceled.txt"), []byte("bye"), 0o600); err != nil {
 		t.Fatalf("WriteFile dynamic/canceled.txt: %v", err)
 	}
+	schedDeadline := time.NewTimer(10 * time.Second)
+	for {
+		select {
+		case dk := <-scheduledCh:
+			if dk.bucket == "dynamic" && dk.key == "canceled.txt" {
+				schedDeadline.Stop()
+				goto canceledScheduled
+			}
+		case <-schedDeadline.C:
+			t.Fatal("timed out waiting for dynamic/canceled.txt debounce timer to schedule")
+		}
+	}
+canceledScheduled:
 	w.OnBucketDeleted("dynamic")
 
-	if got := w.WatchedBuckets(); len(got) != 0 {
-		t.Fatalf("WatchedBuckets after delete = %v, want empty", got)
+	if got := w.WatchedBuckets(); !slices.Equal(got, []string{"control"}) {
+		t.Fatalf("WatchedBuckets after delete = %v, want [control]", got)
+	}
+	if got := w.pendingTimerCount(); got != 0 {
+		t.Fatalf("pending timers after OnBucketDeleted = %d, want 0", got)
 	}
 
-	// Wait past debounce window: pending timer must have been canceled, and further writes ignored.
-	time.Sleep(200 * time.Millisecond)
+	// Further writes in the deleted bucket are ignored while a sentinel in the
+	// sibling watched bucket completes a full debounce + worker cycle.
 	if err := os.WriteFile(filepath.Join(env.bucketDir("dynamic"), "after-delete.txt"), []byte("nope"), 0o600); err != nil {
 		t.Fatalf("WriteFile after-delete.txt: %v", err)
 	}
-	time.Sleep(150 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(env.bucketDir("control"), "barrier.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatalf("WriteFile control/barrier.txt: %v", err)
+	}
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "control", "barrier.txt") >= 1
+	}, "sync of control/barrier.txt after OnBucketDeleted")
 
 	if got := rec.count("sync", "dynamic", "canceled.txt"); got != 0 {
 		t.Fatalf("canceled.txt synced %d times after OnBucketDeleted, want 0", got)
@@ -942,7 +1014,7 @@ func TestWatcherOverflowRecovery(t *testing.T) {
 	t.Cleanup(func() { _ = w.Close() })
 
 	// Inject fsnotify.ErrEventOverflow into the live watcher error channel.
-	w.fsw.Errors <- fsnotify.ErrEventOverflow
+	w.state.fsw.Errors <- fsnotify.ErrEventOverflow
 
 	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("overflow", "photos", "") >= 1 &&
@@ -960,18 +1032,32 @@ func TestWatcherOverflowRecovery(t *testing.T) {
 	// Regression check: if a watched subdirectory inode is replaced while its cached watchedDirs entry
 	// remains stale (as happens when overflow drops Remove/Rename), overflow recovery clears stale
 	// watches before rebuilding so events in the new directory inode are observed.
+	// Wait deterministically via onDirWatched until watcher registers subDir.
+	dirWatchedCh := make(chan string, 16)
+	w.mu.Lock()
+	w.onDirWatched = func(bucket, absDir string) {
+		if bucket == "photos" {
+			select {
+			case dirWatchedCh <- absDir:
+			default:
+			}
+		}
+	}
+	w.mu.Unlock()
+
 	subDir := filepath.Join(env.bucketDir("photos"), "replaced-sub")
 	if err := os.MkdirAll(subDir, 0o700); err != nil {
 		t.Fatalf("MkdirAll replaced-sub: %v", err)
 	}
-	// Wait until watcher has registered subDir in watchedDirs.
-	deadline := time.Now().Add(10 * time.Second)
-	for !w.isDirWatched("photos", subDir) && time.Now().Before(deadline) {
-		time.Sleep(15 * time.Millisecond)
+	dirDeadline := time.NewTimer(10 * time.Second)
+	for !w.isDirWatched("photos", subDir) {
+		select {
+		case <-dirWatchedCh:
+		case <-dirDeadline.C:
+			t.Fatalf("expected %s to be watched", subDir)
+		}
 	}
-	if !w.isDirWatched("photos", subDir) {
-		t.Fatalf("expected %s to be watched", subDir)
-	}
+	dirDeadline.Stop()
 	// Replace subDir inode and simulate missed Remove by re-seeding the stale watchedDirs entry
 	// right before overflow recovery runs.
 	movedOut := filepath.Join(t.TempDir(), "old-sub")
@@ -983,14 +1069,14 @@ func TestWatcherOverflowRecovery(t *testing.T) {
 	}
 	// Force stale watchedDirs entry without live watch on new inode, then trigger overflow recovery.
 	w.mu.Lock()
-	if bs, ok := w.buckets["photos"]; ok {
-		_ = w.fsw.Remove(subDir)
+	if bs, ok := w.state.buckets["photos"]; ok {
+		_ = w.state.fsw.Remove(subDir)
 		bs.watchedDirs[subDir] = struct{}{}
 	}
 	w.mu.Unlock()
 
 	beforeOverflow := rec.count("overflow", "photos", "")
-	w.fsw.Errors <- fsnotify.ErrEventOverflow
+	w.state.fsw.Errors <- fsnotify.ErrEventOverflow
 	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("overflow", "photos", "") > beforeOverflow
 	}, "second overflow recovery rebuilding replaced-sub watch")
@@ -1007,10 +1093,8 @@ func TestWatcherCleanShutdownNoGoroutineLeaks(t *testing.T) {
 	env := newWatchTestEnv(t)
 	env.createBucket(t, "photos", storage.StorageFiletree)
 
-	// Allow any runtime/SQLite setup goroutines to stabilize before measuring baseline.
-	runtime.GC()
-	time.Sleep(50 * time.Millisecond)
-	baseline := runtime.NumGoroutine()
+	// Poll briefly until any runtime/SQLite setup goroutines stabilize before measuring baseline.
+	baseline := stabilizedGoroutineBaseline()
 
 	spec, _ := ParseSpec("photos")
 
@@ -1027,6 +1111,13 @@ func TestWatcherCleanShutdownNoGoroutineLeaks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("watch.New: %v", err)
 		}
+		scheduledCh := make(chan debounceKey, 32)
+		w.onTimerScheduled = func(dk debounceKey) {
+			select {
+			case scheduledCh <- dk:
+			default:
+			}
+		}
 		if err := w.Start(env.ctx); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
@@ -1041,10 +1132,21 @@ func TestWatcherCleanShutdownNoGoroutineLeaks(t *testing.T) {
 				t.Fatalf("WriteFile: %v", err)
 			}
 		}
-		time.Sleep(40 * time.Millisecond)
+		schedDeadline := time.NewTimer(10 * time.Second)
+		for w.pendingTimerCount() < 5 {
+			select {
+			case <-scheduledCh:
+			case <-schedDeadline.C:
+				t.Fatalf("timed out waiting for 5 pending timers (got %d)", w.pendingTimerCount())
+			}
+		}
+		schedDeadline.Stop()
 
 		if err := w.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
+		}
+		if got := w.pendingTimerCount(); got != 0 {
+			t.Fatalf("pending timers after Close = %d, want 0", got)
 		}
 		// Close must be idempotent.
 		if err := w.Close(); err != nil {
@@ -1098,15 +1200,21 @@ func TestWatcherCleanShutdownNoGoroutineLeaks(t *testing.T) {
 		}
 	})
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
 		runtime.GC()
 		if runtime.NumGoroutine() <= baseline {
 			return
 		}
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatalf("goroutine leak detected: baseline=%d, current=%d", baseline, runtime.NumGoroutine())
+		}
 	}
-	t.Fatalf("goroutine leak detected: baseline=%d, current=%d", baseline, runtime.NumGoroutine())
 }
 
 func TestWatcherDisabledNoOp(t *testing.T) {
@@ -1128,4 +1236,289 @@ func TestWatcherDisabledNoOp(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatalf("Close disabled: %v", err)
 	}
+}
+
+func TestWatcherDynamicBucketIgnoresStaleCreateEvent(t *testing.T) {
+	env := newWatchTestEnv(t)
+
+	spec, _ := ParseSpec("*")
+	rec := newRecordingReconciler()
+	w, err := New(Config{
+		Spec:       spec,
+		Dirs:       env.dirs,
+		Store:      env.store,
+		Reconciler: rec,
+		Debounce:   50 * time.Millisecond,
+		Logger:     quietLogger(),
+	})
+	if err != nil {
+		t.Fatalf("watch.New: %v", err)
+	}
+	if err := w.Start(env.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	dynBkt := env.createBucket(t, "dynamic", storage.StorageFiletree)
+	if err := w.OnBucketCreated(env.ctx, dynBkt); err != nil {
+		t.Fatalf("OnBucketCreated(dynamic): %v", err)
+	}
+
+	// Simulate a delayed CREATE event on buckets/dynamic arriving after
+	// OnBucketCreated already attached the bucket root watch.
+	w.handleEvent(fsnotify.Event{
+		Name: env.bucketDir("dynamic"),
+		Op:   fsnotify.Create,
+	})
+
+	// Immediate write must still be observed live without any spurious recovery teardown.
+	if err := os.WriteFile(filepath.Join(env.bucketDir("dynamic"), "immediate.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatalf("WriteFile immediate.txt: %v", err)
+	}
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "dynamic", "immediate.txt") >= 1
+	}, "sync of dynamic/immediate.txt after stale CREATE")
+
+	if got := rec.count("overflow", "dynamic", ""); got != 0 {
+		t.Fatalf("stale CREATE triggered %d overflow recoveries, want 0", got)
+	}
+}
+
+func TestWatcherBucketRootInodeReplacementTriggersRecovery(t *testing.T) {
+	env := newWatchTestEnv(t)
+	env.createBucket(t, "photos", storage.StorageFiletree)
+
+	spec, _ := ParseSpec("photos")
+	rec := newRecordingReconciler()
+	w, err := New(Config{
+		Spec:       spec,
+		Dirs:       env.dirs,
+		Store:      env.store,
+		Reconciler: rec,
+		Debounce:   50 * time.Millisecond,
+		Logger:     quietLogger(),
+	})
+	if err != nil {
+		t.Fatalf("watch.New: %v", err)
+	}
+	if err := w.Start(env.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	// Detach the underlying fsnotify watches for bucketsDir and bucketRoot
+	// (without clearing bs.watchedDirs / bs.rootInfo) so renaming bucketRoot does
+	// not queue a kernel IN_MOVE_SELF / RENAME event into fsw.Events that would
+	// race with the synthetic CREATE event below. This guarantees bs.rootInfo
+	// still holds the old inode and forces isBucketRootWatchCurrent to detect the
+	// os.SameFile mismatch on CREATE alone.
+	bucketRoot := env.bucketDir("photos")
+	w.mu.Lock()
+	_ = w.state.fsw.Remove(w.bucketsDir)
+	w.state.bucketsDirWatched = false
+	_ = w.state.fsw.Remove(bucketRoot)
+	w.mu.Unlock()
+
+	oldRoot := filepath.Join(t.TempDir(), "old-photos")
+	if err := os.Rename(bucketRoot, oldRoot); err != nil {
+		t.Fatalf("Rename old bucketRoot: %v", err)
+	}
+	if err := os.MkdirAll(bucketRoot, 0o700); err != nil {
+		t.Fatalf("MkdirAll replacement bucketRoot: %v", err)
+	}
+
+	if w.isBucketRootWatchCurrent("photos") {
+		t.Fatal("isBucketRootWatchCurrent = true after inode replacement, want false")
+	}
+
+	// Directly invoke handleBucketRootEvent with CREATE only (no REMOVE/RENAME);
+	// isBucketRootWatchCurrent must detect the os.SameFile inode mismatch and
+	// schedule bucket recovery + reattach the watch to the new inode.
+	before := rec.count("overflow", "photos", "")
+	w.handleBucketRootEvent("photos", fsnotify.Create)
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("overflow", "photos", "") > before
+	}, "bucket recovery after inode replacement CREATE")
+
+	if !w.isBucketRootWatchCurrent("photos") {
+		t.Fatal("isBucketRootWatchCurrent = false after recovery reattach, want true")
+	}
+
+	if err := os.WriteFile(filepath.Join(bucketRoot, "after-replace.txt"), []byte("synced"), 0o600); err != nil {
+		t.Fatalf("WriteFile after-replace.txt: %v", err)
+	}
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "photos", "after-replace.txt") >= 1
+	}, "live sync of after-replace.txt on replacement inode")
+	if got := rec.count("overflow", "photos", ""); got != before+1 {
+		t.Fatalf("overflow recovery count = %d, want %d", got, before+1)
+	}
+}
+
+func stabilizedGoroutineBaseline() int {
+	runtime.GC()
+	prev := runtime.NumGoroutine()
+	stable := 0
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		runtime.GC()
+		cur := runtime.NumGoroutine()
+		if cur == prev {
+			stable++
+			if stable >= 3 {
+				return cur
+			}
+		} else {
+			prev = cur
+			stable = 0
+		}
+	}
+	return runtime.NumGoroutine()
+}
+
+func TestWatcherRootReplacedMidAttachTriggersRecovery(t *testing.T) {
+	t.Parallel()
+	env := newWatchTestEnv(t)
+	env.createBucket(t, "photos", storage.StorageFiletree)
+
+	spec, _ := ParseSpec("photos")
+	rec := newRecordingReconciler()
+	w, err := New(Config{
+		Spec:       spec,
+		Dirs:       env.dirs,
+		Store:      env.store,
+		Reconciler: rec,
+		Debounce:   50 * time.Millisecond,
+		Logger:     quietLogger(),
+	})
+	if err != nil {
+		t.Fatalf("watch.New: %v", err)
+	}
+
+	var swapped atomic.Bool
+	w.onAfterAddRootWatch = func(bucket, absDir string) {
+		if bucket == "photos" && swapped.CompareAndSwap(false, true) {
+			// Detach bucketsDir and bucketRoot watches from fsnotify so no kernel
+			// IN_MOVE_SELF/RENAME event masks the mid-attach Lstat/SameFile detection.
+			_ = w.state.fsw.Remove(w.bucketsDir)
+			w.state.bucketsDirWatched = false
+			_ = w.state.fsw.Remove(absDir)
+
+			movedOut := filepath.Join(t.TempDir(), "old-mid-attach")
+			if err := os.Rename(absDir, movedOut); err != nil {
+				t.Errorf("Rename mid-attach: %v", err)
+				return
+			}
+			if err := os.MkdirAll(absDir, 0o700); err != nil {
+				t.Errorf("MkdirAll mid-attach: %v", err)
+			}
+		}
+	}
+
+	if err := w.Start(env.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	if !swapped.Load() {
+		t.Fatal("expected mid-attach root swap hook to fire")
+	}
+
+	// Mid-attach mismatch must automatically schedule bucket recovery and attach the replacement root.
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("overflow", "photos", "") >= 1
+	}, "bucket recovery after mid-attach root replacement")
+
+	if !w.isBucketRootWatchCurrent("photos") {
+		t.Fatal("isBucketRootWatchCurrent = false after mid-attach recovery")
+	}
+
+	if err := os.WriteFile(filepath.Join(env.bucketDir("photos"), "post-mid-attach.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatalf("WriteFile post-mid-attach.txt: %v", err)
+	}
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "photos", "post-mid-attach.txt") >= 1
+	}, "sync of post-mid-attach.txt on replacement root")
+}
+
+func TestWatcherRootReplacedDuringDynamicAttachTriggersRecovery(t *testing.T) {
+	t.Parallel()
+	env := newWatchTestEnv(t)
+
+	spec, _ := ParseSpec("*")
+	rec := newRecordingReconciler()
+	w, err := New(Config{
+		Spec:       spec,
+		Dirs:       env.dirs,
+		Store:      env.store,
+		Reconciler: rec,
+		Debounce:   50 * time.Millisecond,
+		Logger:     quietLogger(),
+	})
+	if err != nil {
+		t.Fatalf("watch.New: %v", err)
+	}
+	if err := w.Start(env.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	bkt := env.createBucket(t, "dyn-replace", storage.StorageFiletree)
+	bucketRoot := env.bucketDir("dyn-replace")
+
+	// Replace the bucket root while bs.attaching == true (inside onDirWatched during attachBucketTree).
+	// Detach bucketsDir watch first so kernel RENAME/CREATE events do not mask the attaching==true
+	// suppression path or race with the single recovery triggered by finishDynamicAttach.
+	w.mu.Lock()
+	_ = w.state.fsw.Remove(w.bucketsDir)
+	w.state.bucketsDirWatched = false
+	w.mu.Unlock()
+
+	var replaced atomic.Bool
+	w.onDirWatched = func(bucket, absDir string) {
+		if bucket == "dyn-replace" && absDir == bucketRoot && replaced.CompareAndSwap(false, true) {
+			// Detach the underlying fsnotify watch on bucketRoot (without clearing
+			// bs.watchedDirs/bs.rootInfo) so renaming bucketRoot does not emit a
+			// kernel IN_MOVE_SELF event that would mask finishDynamicAttach detection.
+			w.mu.Lock()
+			_ = w.state.fsw.Remove(bucketRoot)
+			w.mu.Unlock()
+
+			movedOut := filepath.Join(t.TempDir(), "old-dyn-root")
+			if err := os.Rename(bucketRoot, movedOut); err != nil {
+				t.Errorf("Rename dyn-replace during attach: %v", err)
+				return
+			}
+			if err := os.MkdirAll(bucketRoot, 0o700); err != nil {
+				t.Errorf("MkdirAll replacement dyn-replace: %v", err)
+				return
+			}
+			// Simulate CREATE arriving while bs.attaching == true (ignored by isBucketRootWatchCurrent).
+			w.handleBucketRootEvent("dyn-replace", fsnotify.Create)
+		}
+	}
+
+	if err := w.OnBucketCreated(env.ctx, bkt); err != nil {
+		t.Fatalf("OnBucketCreated: %v", err)
+	}
+	if !replaced.Load() {
+		t.Fatal("expected root replacement during dynamic attach")
+	}
+
+	// finishDynamicAttach must detect the inode change that occurred while attaching==true and trigger recovery.
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("overflow", "dyn-replace", "") >= 1
+	}, "bucket recovery after root replacement while attaching")
+
+	if !w.isBucketRootWatchCurrent("dyn-replace") {
+		t.Fatal("isBucketRootWatchCurrent = false after dynamic-attach recovery")
+	}
+
+	if err := os.WriteFile(filepath.Join(bucketRoot, "after-dyn-replace.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatalf("WriteFile after-dyn-replace.txt: %v", err)
+	}
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "dyn-replace", "after-dyn-replace.txt") >= 1
+	}, "sync of after-dyn-replace.txt on replacement dynamic bucket root")
 }

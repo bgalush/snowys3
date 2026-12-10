@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"gopkg.in/yaml.v3"
 )
@@ -36,7 +37,7 @@ func (e *s3TestEnv) createBucketWithType(name, storageType string) {
 	}, http.StatusCreated, nil)
 }
 
-func TestResolveProfileForS3AccessAndSecretKeyFlags(t *testing.T) {
+func TestResolveS3ClientConfigAccessAndSecretKeyFlags(t *testing.T) {
 	t.Parallel()
 
 	home := t.TempDir()
@@ -72,24 +73,16 @@ func TestResolveProfileForS3AccessAndSecretKeyFlags(t *testing.T) {
 	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
 	var flags s3FlagValues
 	flags.bind(fs)
-	if err := fs.Parse([]string{"--access-key=FLAG_KEY", "--secret-key=FLAG_SECRET"}); err != nil {
+	if err := fs.Parse([]string{"--access-key=FLAG_KEY", "--secret-key=FLAG_SECRET", "--session-token=FLAG_SESSION"}); err != nil {
 		t.Fatalf("fs.Parse: %v", err)
-	}
-
-	addr, ak, sk, _, _, _, err := ResolveProfileForS3(fs, lookup)
-	if err != nil {
-		t.Fatalf("ResolveProfileForS3: %v", err)
-	}
-	if addr != "http://127.0.0.1:9000" || ak != "FLAG_KEY" || sk != "FLAG_SECRET" {
-		t.Fatalf("ResolveProfileForS3 = (%q, %q, %q), want (http://127.0.0.1:9000, FLAG_KEY, FLAG_SECRET)", addr, ak, sk)
 	}
 
 	cfg, err := ResolveS3ClientConfig(fs, &flags, lookup)
 	if err != nil {
 		t.Fatalf("ResolveS3ClientConfig: %v", err)
 	}
-	if cfg.AccessKeyID != "FLAG_KEY" || cfg.SecretAccessKey != "FLAG_SECRET" {
-		t.Fatalf("ResolveS3ClientConfig creds = (%q, %q), want (FLAG_KEY, FLAG_SECRET)", cfg.AccessKeyID, cfg.SecretAccessKey)
+	if cfg.Addr != "http://127.0.0.1:9000" || cfg.AccessKeyID != "FLAG_KEY" || cfg.SecretAccessKey != "FLAG_SECRET" || cfg.SessionToken != "FLAG_SESSION" {
+		t.Fatalf("ResolveS3ClientConfig creds = %+v", cfg)
 	}
 }
 
@@ -121,53 +114,51 @@ func TestParseTagPairsValidation(t *testing.T) {
 func TestBucketVersioningCommands(t *testing.T) {
 	env := startS3TestServer(t)
 	env.setS3Env(t)
+	t.Setenv("SNOWY_TOKEN", env.adminTok)
 	env.createBucketWithType("ver-cas", "cas")
 	env.createBucketWithType("ver-ft", "filetree")
 
-	// 1. Unversioned CAS bucket (table, json, yaml) + explicit --access-key/--secret-key flags.
+	// 1. Unversioned CAS bucket (table, json, yaml) using Control-Plane Bearer auth.
 	out, errOut, code := execRootCmd(nil, "bucket", "versioning", "get", "ver-cas")
 	if code != 0 {
 		t.Fatalf("versioning get exited %d: %s", code, errOut)
 	}
-	if !strings.Contains(out, "BUCKET") || !strings.Contains(out, "ver-cas") || !strings.Contains(out, "Unversioned") {
+	if !strings.Contains(out, "BUCKET") || !strings.Contains(out, "ver-cas") || !strings.Contains(out, "unversioned") {
 		t.Fatalf("unexpected versioning get table output:\n%s", out)
 	}
 
-	// 2. Enable versioning with explicit --access-key / --secret-key flags (overrides blank env).
-	t.Setenv("SNOWY_ACCESS_KEY_ID", "")
-	t.Setenv("SNOWY_SECRET_ACCESS_KEY", "")
+	// 2. Enable versioning with explicit --token flag (overrides blank env).
+	t.Setenv("SNOWY_TOKEN", "")
 	out, errOut, code = execRootCmd(nil, "bucket", "versioning", "enable", "ver-cas",
 		"--addr", env.baseURL,
-		"--access-key", env.accessKey,
-		"--secret-key", env.secretKey,
+		"--token", env.adminTok,
 		"-o", "json",
 	)
 	if code != 0 {
 		t.Fatalf("versioning enable exited %d: %s", code, errOut)
 	}
-	var res bucketVersioningResult
+	var res apiBucketVersioning
 	if err := json.Unmarshal([]byte(out), &res); err != nil {
 		t.Fatalf("unmarshal json: %v (out=%q)", err, out)
 	}
-	if res.Bucket != "ver-cas" || res.Status != "Enabled" {
+	if res.Bucket != "ver-cas" || res.Status != "enabled" {
 		t.Fatalf("unexpected enable json: %+v", res)
 	}
 
-	// Restore env credentials for subsequent calls.
-	t.Setenv("SNOWY_ACCESS_KEY_ID", env.accessKey)
-	t.Setenv("SNOWY_SECRET_ACCESS_KEY", env.secretKey)
+	// Restore env token for subsequent calls.
+	t.Setenv("SNOWY_TOKEN", env.adminTok)
 
 	// 3. Get in YAML after enabling.
 	out, errOut, code = execRootCmd(nil, "bucket", "versioning", "get", "ver-cas", "-o", "yaml")
 	if code != 0 {
 		t.Fatalf("versioning get yaml exited %d: %s", code, errOut)
 	}
-	var yamlRes bucketVersioningResult
+	var yamlRes apiBucketVersioning
 	if err := yaml.Unmarshal([]byte(out), &yamlRes); err != nil {
 		t.Fatalf("unmarshal yaml: %v (out=%q)", err, out)
 	}
-	if yamlRes.Status != "Enabled" {
-		t.Fatalf("yaml status = %q, want Enabled", yamlRes.Status)
+	if yamlRes.Status != "enabled" {
+		t.Fatalf("yaml status = %q, want enabled", yamlRes.Status)
 	}
 
 	// 4. Suspend versioning.
@@ -175,17 +166,17 @@ func TestBucketVersioningCommands(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("versioning suspend exited %d: %s", code, errOut)
 	}
-	if !strings.Contains(out, "Suspended") {
-		t.Fatalf("expected Suspended in output:\n%s", out)
+	if !strings.Contains(out, "suspended") {
+		t.Fatalf("expected suspended in output:\n%s", out)
 	}
 
-	// 5. Filetree bucket returns clear single-sentence 400 InvalidBucketState error.
+	// 5. Filetree bucket returns clear single-line 409/400 error.
 	_, errOut, code = execRootCmd(nil, "bucket", "versioning", "enable", "ver-ft")
 	if code == 0 {
 		t.Fatal("expected filetree versioning enable to fail")
 	}
-	if !strings.Contains(errOut, "InvalidBucketState") {
-		t.Fatalf("expected InvalidBucketState in stderr, got: %q", errOut)
+	if !strings.Contains(strings.ToLower(errOut), "filetree") && !strings.Contains(strings.ToLower(errOut), "versioning") {
+		t.Fatalf("expected filetree versioning error in stderr, got: %q", errOut)
 	}
 	if strings.Count(strings.TrimSpace(errOut), "\n") != 0 {
 		t.Fatalf("expected single-line error for filetree versioning, got: %q", errOut)
@@ -198,14 +189,14 @@ func TestBucketLifecycleCommands(t *testing.T) {
 	t.Setenv("SNOWY_TOKEN", env.adminTok)
 	env.createBucketWithType("lc-bkt", "cas")
 
-	// 1. Get before setting returns clear 404 NoSuchLifecycleConfiguration message (table & xml).
+	// 1. Get before setting returns 404 (ExitNotFound) on unconfigured bucket.
 	for _, fmtArg := range []string{"table", "xml"} {
 		_, errOut, code := execRootCmd(nil, "bucket", "lifecycle", "get", "lc-bkt", "-o", fmtArg)
-		if code == 0 {
-			t.Fatalf("lifecycle get (%s) unexpectedly succeeded on unconfigured bucket", fmtArg)
+		if code != ExitNotFound {
+			t.Fatalf("lifecycle get (%s) code = %d, want %d (stderr=%q)", fmtArg, code, ExitNotFound, errOut)
 		}
-		if !strings.Contains(errOut, "NoSuchLifecycleConfiguration") {
-			t.Fatalf("lifecycle get (%s) stderr = %q, want NoSuchLifecycleConfiguration", fmtArg, errOut)
+		if !strings.Contains(strings.ToLower(errOut), "lifecycle") {
+			t.Fatalf("lifecycle get (%s) stderr = %q, want lifecycle not found message", fmtArg, errOut)
 		}
 	}
 
@@ -275,7 +266,7 @@ func TestBucketLifecycleCommands(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("lifecycle get json exited %d: %s", code, errOut)
 	}
-	var lcCfg cliLifecycleConfig
+	var lcCfg apiBucketLifecycle
 	if err := json.Unmarshal([]byte(out), &lcCfg); err != nil {
 		t.Fatalf("unmarshal lifecycle json: %v\n%s", err, out)
 	}
@@ -287,7 +278,7 @@ func TestBucketLifecycleCommands(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("lifecycle get yaml exited %d: %s", code, errOut)
 	}
-	var lcYAML cliLifecycleConfig
+	var lcYAML apiBucketLifecycle
 	if err := yaml.Unmarshal([]byte(out), &lcYAML); err != nil {
 		t.Fatalf("unmarshal lifecycle yaml: %v\n%s", err, out)
 	}
@@ -305,11 +296,11 @@ func TestBucketLifecycleCommands(t *testing.T) {
 
 	// 5. Set from stdin `-` in JSON mode.
 	simpleXML := `<LifecycleConfiguration><Rule><ID>stdin-rule</ID><Filter><Prefix>tmp/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>`
-	out, errOut, code = execRootCmd(strings.NewReader(simpleXML), "bucket", "lifecycle", "set", "lc-bkt", "--file", "-", "-o", "json")
+	out, errOut, code = execRootCmd(strings.NewReader(simpleXML), "bucket", "lifecycle", "set", "lc-bkt", "-f", "-", "-o", "json")
 	if code != 0 {
 		t.Fatalf("lifecycle set stdin exited %d: %s", code, errOut)
 	}
-	if !strings.Contains(out, `"configured": true`) {
+	if !strings.Contains(out, `"stdin-rule"`) {
 		t.Fatalf("unexpected lifecycle set json: %s", out)
 	}
 
@@ -363,14 +354,15 @@ func TestBucketLifecycleCommands(t *testing.T) {
 	}
 
 	_, errOut, code = execRootCmd(nil, "bucket", "lifecycle", "get", "lc-bkt")
-	if code == 0 || !strings.Contains(errOut, "NoSuchLifecycleConfiguration") {
-		t.Fatalf("expected NoSuchLifecycleConfiguration after delete, code=%d stderr=%q", code, errOut)
+	if code != ExitNotFound || !strings.Contains(strings.ToLower(errOut), "lifecycle") {
+		t.Fatalf("expected 404 lifecycle not found after delete, code=%d stderr=%q", code, errOut)
 	}
 }
 
 func TestS3VersioningTaggingAndMvFallback(t *testing.T) {
 	env := startS3TestServer(t)
 	env.setS3Env(t)
+	t.Setenv("SNOWY_TOKEN", env.adminTok)
 	env.createBucketWithType("ver-s3", "cas")
 	env.createBucketWithType("dest-s3", "cas")
 
@@ -406,8 +398,8 @@ func TestS3VersioningTaggingAndMvFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat v1 table: %v", err)
 	}
-	if !strings.Contains(statTable, "VersionId:") || !strings.Contains(statTable, statV1.VersionID) || !strings.Contains(statTable, "TagCount:") || !strings.Contains(statTable, "3") {
-		t.Fatalf("stat table missing VersionId/TagCount:\n%s", statTable)
+	if !strings.Contains(statTable, "VERSION_ID") || !strings.Contains(statTable, statV1.VersionID) || !strings.Contains(statTable, "TAG_COUNT") || !strings.Contains(statTable, "3") {
+		t.Fatalf("stat table missing VERSION_ID/TAG_COUNT:\n%s", statTable)
 	}
 
 	// 2. Upload v2 from stdin (single PutObject) with tags, and v3 via multipart stdin with tags.
@@ -757,7 +749,10 @@ func TestRunS3RmAllVersionsRelistsFromStartAcrossPages(t *testing.T) {
 	defer hc.CloseIdleConnections()
 
 	var out bytes.Buffer
-	if err := runS3RmAllVersions(context.Background(), client, S3URI{Bucket: "bkt", Key: "big.txt"}, false, false, &out); err != nil {
+	rmCmd := &cobra.Command{}
+	rmCmd.SetContext(context.Background())
+	rmCmd.SetOut(&out)
+	if err := runS3RmAllVersions(rmCmd, client, S3URI{Bucket: "bkt", Key: "big.txt"}, false, false, OutputTable, false); err != nil {
 		t.Fatalf("runS3RmAllVersions: %v", err)
 	}
 
@@ -789,7 +784,7 @@ func TestRunS3RmAllVersionsRelistsFromStartAcrossPages(t *testing.T) {
 	mu.Lock()
 	stalledDelete = true
 	mu.Unlock()
-	if err := runS3RmAllVersions(context.Background(), client, S3URI{Bucket: "bkt", Key: "big.txt.keep"}, false, false, &out); err == nil || !strings.Contains(err.Error(), "progress") {
+	if err := runS3RmAllVersions(rmCmd, client, S3URI{Bucket: "bkt", Key: "big.txt.keep"}, false, false, OutputTable, false); err == nil || !strings.Contains(err.Error(), "progress") {
 		t.Fatalf("stalled delete err = %v, want progress-guard error", err)
 	}
 }
@@ -797,6 +792,7 @@ func TestRunS3RmAllVersionsRelistsFromStartAcrossPages(t *testing.T) {
 func TestS3StatDisplaysLifecycleExpirationHeader(t *testing.T) {
 	env := startS3TestServer(t)
 	env.setS3Env(t)
+	t.Setenv("SNOWY_TOKEN", env.adminTok)
 	env.createBucketWithType("lc-stat-bkt", "cas")
 
 	tmp := t.TempDir()
@@ -832,8 +828,8 @@ func TestS3StatDisplaysLifecycleExpirationHeader(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("s3 stat table failed (%d): %s", code, stderr)
 	}
-	if !strings.Contains(out, "Expiration:") || !strings.Contains(out, wantExpiration) {
-		t.Fatalf("s3 stat table missing Expiration=%q:\n%s", wantExpiration, out)
+	if !strings.Contains(out, "EXPIRATION") || !strings.Contains(out, wantExpiration) {
+		t.Fatalf("s3 stat table missing EXPIRATION=%q:\n%s", wantExpiration, out)
 	}
 
 	// JSON output includes expiration field.
@@ -867,8 +863,8 @@ func TestS3StatDisplaysLifecycleExpirationHeader(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("s3 stat unmatched table failed (%d): %s", code, stderr)
 	}
-	if strings.Contains(out, "Expiration:") {
-		t.Fatalf("unmatched s3 stat table unexpectedly included Expiration:\n%s", out)
+	if strings.Contains(out, "EXPIRATION") {
+		t.Fatalf("unmatched s3 stat table unexpectedly included EXPIRATION:\n%s", out)
 	}
 	out, stderr, code = execRootCmd(nil, "s3", "stat", "s3://lc-stat-bkt/keep/file.txt", "-o", "json")
 	if code != 0 {

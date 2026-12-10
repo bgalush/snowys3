@@ -23,7 +23,7 @@ type StoreBucket struct {
 	Name              string                      `json:"name"`
 	StorageType       *storage.StorageType        `json:"storage_type"`
 	AnonymousAccess   *storage.AnonymousAccess    `json:"anonymous_access"`
-	CORSRules         *string                     `json:"cors_rules"`
+	CORSRules         []storage.CORSRule          `json:"cors_rules"`
 	ObjectLockEnabled bool                        `json:"object_lock_enabled"`
 	MaxBytes          validation.Sometimes[int64] `json:"max_bytes"`
 	MaxObjects        validation.Sometimes[int64] `json:"max_objects"`
@@ -35,7 +35,7 @@ func (StoreBucket) Authorize(r *web.Request) error {
 		return err
 	}
 	svc := services.From(r)
-	allowMember := svc != nil && svc.AllowMemberBucketCreate
+	allowMember := svc != nil && svc.Security.AllowMemberBucketCreate
 	return auth.Authorize(r, models.CreateBucket(allowMember))
 }
 
@@ -48,7 +48,7 @@ func (f *StoreBucket) Rules(r *web.Request) (validation.Rules, error) {
 		rule.Field(&f.Name, rule.Required, validBucketName()),
 		rule.Field(&f.StorageType, rule.In(storage.StorageCAS, storage.StorageFiletree, storage.StorageMemory)),
 		rule.Field(&f.AnonymousAccess, rule.In(storage.AccessPrivate, storage.AccessDownload, storage.AccessPublic)),
-		rule.Field(&f.CORSRules, validCORSRules()),
+		rule.Field(&f.CORSRules, validCORSRules(f.CORSRules)),
 		rule.Field(&f.MaxBytes, rule.Required, rule.Min(0)),
 		rule.Field(&f.MaxObjects, rule.Required, rule.Min(0)),
 		rule.Field(&f.Owner, rule.Max(63)),
@@ -59,7 +59,7 @@ func (f *StoreBucket) Rules(r *web.Request) (validation.Rules, error) {
 type UpdateBucket struct {
 	StorageType     validation.Sometimes[any]                     `json:"storage_type"`
 	AnonymousAccess validation.Sometimes[storage.AnonymousAccess] `json:"anonymous_access"`
-	CORSRules       validation.Sometimes[*string]                 `json:"cors_rules"`
+	CORSRules       validation.Sometimes[[]storage.CORSRule]      `json:"cors_rules"`
 	MaxBytes        validation.Sometimes[int64]                   `json:"max_bytes"`
 	MaxObjects      validation.Sometimes[int64]                   `json:"max_objects"`
 	Owner           validation.Sometimes[*string]                 `json:"owner"`
@@ -94,7 +94,7 @@ func (f *UpdateBucket) Rules(r *web.Request) (validation.Rules, error) {
 	return validation.For(f,
 		rule.Field(&f.StorageType, rule.Missing.Message("The storage_type field cannot be changed after creation.")),
 		rule.Field(&f.AnonymousAccess, rule.Required, rule.In(storage.AccessPrivate, storage.AccessDownload, storage.AccessPublic)),
-		rule.Field(&f.CORSRules, validCORSRules()),
+		rule.Field(&f.CORSRules, validCORSRules(f.CORSRules.Value)),
 		rule.Field(&f.MaxBytes, rule.Required, rule.Min(0)),
 		rule.Field(&f.MaxObjects, rule.Required, rule.Min(0)),
 		rule.Field(&f.Owner, rule.Max(63)),
@@ -110,12 +110,12 @@ func validBucketName() validation.Rule {
 	})
 }
 
-func validCORSRules() validation.Rule {
+func validCORSRules(rules []storage.CORSRule) validation.Rule {
 	return rule.Func(func(_ context.Context, field validation.Field) error {
-		if field.Empty() {
+		if len(rules) == 0 {
 			return nil
 		}
-		if err := actions.ValidateCORSRulesJSON(field.String()); err != nil {
+		if err := actions.ValidateCORSRules(rules); err != nil {
 			return field.Fail(err.Error())
 		}
 		return nil
@@ -124,12 +124,12 @@ func validCORSRules() validation.Rule {
 
 // Index handles GET /snowy/api/v1/buckets.
 func Index(r *web.Request) *web.Response {
-	list, err := actions.ListBuckets(r)
+	page, err := actions.ListBucketsPage(r, actions.ExtractPageQuery(r.URL.Query()))
 	if err != nil {
 		return web.Fail(err)
 	}
 
-	return web.JSON(list)
+	return web.JSON(page)
 }
 
 // Store handles POST /snowy/api/v1/buckets.

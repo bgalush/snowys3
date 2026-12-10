@@ -46,11 +46,15 @@ S3 MUST allowlist implemented subresources (`list-type`, `uploads`, `location`, 
 - **THEN** `GET` and `PUT` route to `GetBucketNotificationConfiguration` and `PutBucketNotificationConfiguration`, while `DELETE` returns `405 MethodNotAllowed` without modifying the bucket
 
 ### Requirement: Path-Style and Virtual-Hosted-Style Addressing
-The S3 router SHALL always accept path-style requests (`/{bucket}/{key}`) and, when `SNOWY_SERVER_S3_DOMAIN` (`--s3-domain`) is configured, SHALL strip optional `:port` from `Host`, extract `<bucket>` by matching the `.<s3-domain>` suffix (supporting dotted bucket names), route virtual-hosted `GET /` to `ListObjects` on `<bucket>`, and verify SigV4 `host` against the raw `Host` header.
+The S3 router SHALL accept path-style requests (`/{bucket}/{key}`) and, with `--s3-domain`, strip `:port` from `Host`, extract `<bucket>` via `.<s3-domain>` suffix (including dotted names), route virtual-hosted `GET /` to `ListObjects`, resolve virtual-hosted `Location` schemes via `RequestScheme(r)`, and verify SigV4 `host` against raw `Host`.
 
 #### Scenario: Virtual-hosted S3 request resolves bucket from Host header
 - **WHEN** `--s3-domain s3.example.test` is configured and a client sends a SigV4-signed `GET /models/weights.bin` with `Host: xet-cache.s3.example.test`
 - **THEN** SigV4 verifies against `Host: xet-cache.s3.example.test` and the router serves key `models/weights.bin` from bucket `xet-cache`
+
+#### Scenario: Virtual-hosted Location scheme honors trusted X-Forwarded-Proto
+- **WHEN** `--s3-domain s3.example.test` is configured and a virtual-hosted `CompleteMultipartUpload` or browser `POST` upload arrives over HTTP with `X-Forwarded-Proto: https` from a peer in `--trusted-proxies` versus an untrusted peer
+- **THEN** the trusted-proxy response emits an `https://<bucket>.s3.example.test/...` `Location`, whereas the untrusted peer's `X-Forwarded-Proto` is ignored and yields `http://<bucket>.s3.example.test/...`
 
 ### Requirement: Atomic RenameObject Operation
 The S3 data plane SHALL implement `PUT /{bucket}/{dstKey}?renameObject` with URL-decoded `x-amz-rename-source` (same bucket, rejecting cross-bucket or `?versionId=` sources, self-rename as a precondition-checked no-op) and `If-Match`/`If-None-Match` preconditions atomically without copying bytes across unversioned `cas`, `filetree`, and `memory` buckets, and MUST reject `RenameObject` on `Enabled` or `Suspended` buckets with `400 InvalidBucketState`.
@@ -64,11 +68,15 @@ The S3 data plane SHALL implement `PUT /{bucket}/{dstKey}?renameObject` with URL
 - **THEN** the server rejects the request with `400 InvalidBucketState` and leaves both keys unchanged
 
 ### Requirement: SigV4 Browser POST Object Uploads
-The S3 data plane SHALL support `POST /{bucket}` multipart/form-data uploads authenticated with SigV4 POST policies (`X-Amz-Algorithm=AWS4-HMAC-SHA256`, `policy`, `X-Amz-Signature`), enforcing policy expiration, content-length-range, and field conditions.
+The S3 data plane SHALL support `POST /{bucket}` multipart/form-data uploads authenticated with SigV4 POST policies (`X-Amz-Algorithm=AWS4-HMAC-SHA256`, `policy`, `X-Amz-Signature`), enforcing policy expiration, content-length-range, and field conditions. In `--audit-mode=strict`, `POST /{bucket}` MUST authenticate and parse the target key before emitting `StageIntent` and MUST emit an `S3Authenticate` (`control`) failure audit event if POST policy authentication fails.
 
 #### Scenario: Presigned POST form upload succeeds within policy bounds
 - **WHEN** an HTTP client submits a `multipart/form-data` `POST /{bucket}` matching a valid, non-expired SigV4 POST policy and `content-length-range`
 - **THEN** the server streams and commits the uploaded object and returns the configured success status (`204`, `201`, or redirect)
+
+#### Scenario: Browser POST upload audits auth failure and emits strict-mode intent with resolved actor and key
+- **WHEN** a client submits a `POST /{bucket}` upload with an invalid signature versus a valid signed policy under `--audit-mode=strict`
+- **THEN** the invalid upload emits an `S3Authenticate` (`control`) failure audit record, while the valid upload emits pre-commit `stage="intent"` carrying the authenticated actor and parsed object `key` before committing the object (failing closed with `503 ServiceUnavailable` if all strict audit sinks fail)
 
 ### Requirement: Dual S3 Conformance Verification Gates
 Protocol compatibility SHALL be verified continuously against the pure-Go Tigris S3 API compatibility suite on pull requests and against the Ceph `s3-tests` suite (`boto3`/`pytest`, covering versioning, Object Lock, and `SSE-S3`/`SSE-C` encryption on `cas`, plus tagging, lifecycle, HTTP headers, flexible checksums, `?partNumber`, `GetObjectAttributes`, and `ListBuckets` pagination alongside documented exclusions) as the deep conformance suite.
@@ -408,10 +416,10 @@ On `cas` and `memory` buckets, object, multipart, copy, browser `POST`, `GetObje
 - **THEN** conflicting or malformed headers fail with `400 InvalidArgument` and `aws:kms` fails with `501 NotImplemented`
 
 ### Requirement: Fail-Closed Production SSE Transport and KEK Guards
-In production (non-`--dev`), `SSE-C` requests MUST arrive over HTTPS (`r.TLS != nil`, trusted `X-Forwarded-Proto: https` from `--trusted-proxies`, or `https://` `--public-url`), rejecting plaintext HTTP with `400 InvalidRequest`, and `SSE-S3` MUST require a persistent `--secret-key` (failing closed when unset). In `--dev` mode, plaintext HTTP `SSE-C` SHALL be allowed and an ephemeral random 32-byte KEK SHALL be generated at boot.
+In production (non-`--dev`), `SSE-C` requests MUST arrive over HTTPS (`RequestScheme(r) == "https"`, i.e. `r.TLS != nil` or trusted `X-Forwarded-Proto: https`; `--public-url=https://...` MUST NOT bypass this check), rejecting plaintext HTTP with `400 InvalidRequest`, and `SSE-S3` MUST require a persistent `--master-key`. In `--dev`, HTTP `SSE-C` is allowed with an ephemeral KEK.
 
 #### Scenario: Plaintext HTTP SSE-C rejected in production and permitted in dev mode
-- **WHEN** a client sends an `SSE-C` request over plaintext HTTP without a trusted HTTPS proxy or `https://` `--public-url` to a production server versus a `--dev` server
+- **WHEN** a client sends an `SSE-C` request over plaintext HTTP without TLS or a trusted `X-Forwarded-Proto: https` header to a production server (including when `--public-url=https://...` is configured) versus a `--dev` server
 - **THEN** the production server rejects the request with `400 InvalidRequest` (`"Requests specifying Server Side Encryption with Customer provided keys must be made over a secure connection."`), while `--dev` processes the request normally
 
 #### Scenario: Trusted proxy X-Forwarded-Proto https satisfies production SSE-C guard
@@ -419,7 +427,7 @@ In production (non-`--dev`), `SSE-C` requests MUST arrive over HTTPS (`r.TLS != 
 - **THEN** the request from `--trusted-proxies` passes the transport guard, whereas the untrusted peer's `X-Forwarded-Proto` header is ignored and rejected with `400 InvalidRequest`
 
 #### Scenario: Production SSE-S3 fails closed without persistent secret key while dev uses ephemeral KEK
-- **WHEN** a client calls `PutBucketEncryption` or uploads an `SSE-S3` object against a production server started without `--secret-key` versus a `--dev` server
+- **WHEN** a client calls `PutBucketEncryption` or uploads an `SSE-S3` object against a production server started without `--master-key` versus a `--dev` server
 - **THEN** the production server fails closed (`400 InvalidRequest` or `500 InternalError`) without writing unencrypted data, whereas `--dev` encrypts and decrypts cleanly using its boot-time ephemeral KEK
 
 ### Requirement: Bucket Public Access Block and Policy Status Protocol Semantics
@@ -469,3 +477,14 @@ Across `cas`, `filetree`, and `memory`, S3 SHALL implement `GET`/`PUT /{bucket}?
 #### Scenario: S3 ?notification XML CRUD validates targets and emits matching events across backends
 - **WHEN** an owner or `admin` configures `<TopicConfiguration>` rules via `PutBucketNotificationConfiguration` across `cas`, `filetree`, and `memory` and performs `PutObject`, `POST`, `CopyObject`, `CompleteMultipartUpload`, `DeleteObject`, `DeleteObjects`, `Put/DeleteObjectTagging`, `RenameObject`, and Lifecycle expirations (plus non-matching keys and unsupported `<QueueConfiguration>` or disabled targets)
 - **THEN** unsupported configs and disabled/missing targets fail with `400 InvalidArgument`, matching mutations deliver AWS S3 Event Notification JSON with CloudEvents v1.0 Binary headers and Standard Webhooks HMAC signatures, non-matching keys emit nothing, and empty `<NotificationConfiguration/>` clears rules
+
+### Requirement: S3 Boundary Tracing, Request ID Correlation, and Full-Scope Audit
+The S3 and Static Website HTTP boundary SHALL propagate `x-amz-request-id` into `r.Context()` for structured `slog` correlation, emit OpenTelemetry spans carrying operation, bucket, HTTP status, and `request_id` when tracing is enabled, and audit `OPTIONS` preflight requests as well as malformed/unrouted S3 requests when `--audit-level=all`.
+
+#### Scenario: S3 OPTIONS preflight and malformed requests audited at --audit-level=all
+- **WHEN** `--audit-level=all` is enabled and clients send an S3 CORS `OPTIONS` preflight or a malformed/unrouted S3 request (e.g., unsupported method or invalid subresource)
+- **THEN** the server emits a `data_read` audit record carrying the matching `request_id`, status code, and error code (when applicable), while omitting those records at `--audit-level=mutations`
+
+#### Scenario: S3 boundary propagates request_id and OTel trace context into logs and notifications
+- **WHEN** an S3 request executes with tracing enabled or triggers an internal error or outbound bucket notification
+- **THEN** diagnostic `slog` records carry the request's `x-amz-request-id` as `request_id` (plus `trace_id`/`span_id` when a span is active), and enqueued bucket notification deliveries propagate the originating `request_id`

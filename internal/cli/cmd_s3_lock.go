@@ -26,6 +26,10 @@ func newS3LockCmd(rt *s3Runtime) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "lock",
 		Short: "Inspect or update S3 Object Lock retention and legal hold on an object",
+		Long:  "Read or modify per-object Object Lock retention and legal hold status via S3 SigV4.",
+		Example: "  snowy s3 lock get s3://backups/snap.tar\n" +
+			"  snowy s3 lock set-retention s3://backups/snap.tar --mode GOVERNANCE --retain-until 2027-01-01T00:00:00Z\n" +
+			"  snowy s3 lock set-legal-hold s3://backups/snap.tar --status ON",
 	}
 	cmd.AddCommand(
 		newS3LockGetCmd(rt),
@@ -39,8 +43,11 @@ func newS3LockGetCmd(rt *s3Runtime) *cobra.Command {
 	var versionID string
 
 	cmd := &cobra.Command{
-		Use:               "get s3://<bucket>/<key>",
-		Short:             "Show Object Lock retention and legal hold status for an S3 object",
+		Use:   "get s3://<bucket>/<key>",
+		Short: "Show Object Lock retention and legal hold status for an S3 object",
+		Long:  "Display the Object Lock retention mode, retain-until timestamp, and legal hold status for an object.",
+		Example: "  snowy s3 lock get s3://backups/snap.tar\n" +
+			"  snowy s3 lock get s3://backups/snap.tar --version-id <id> -o json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -99,8 +106,8 @@ func newS3LockGetCmd(rt *s3Runtime) *cobra.Command {
 				res.LegalHoldStatus = string(lhResp.LegalHold.Status)
 			}
 
-			if format != "table" {
-				return writeS3Structured(cmd.OutOrStdout(), format, res)
+			if format != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), format, res)
 			}
 			return writeS3ObjectLockTable(cmd, res)
 		},
@@ -120,8 +127,12 @@ func newS3LockSetRetentionCmd(rt *s3Runtime) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:               "set-retention s3://<bucket>/<key>",
-		Short:             "Set or clear Object Lock retention on an S3 object",
+		Use:   "set-retention s3://<bucket>/<key>",
+		Short: "Set or clear Object Lock retention on an S3 object",
+		Long: "Set GOVERNANCE or COMPLIANCE retention on an S3 object (or clear GOVERNANCE\n" +
+			"retention with --clear --bypass-governance).",
+		Example: "  snowy s3 lock set-retention s3://backups/snap.tar --mode GOVERNANCE --retain-until 2027-01-01T00:00:00Z\n" +
+			"  snowy s3 lock set-retention s3://backups/snap.tar --clear --bypass-governance",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -180,8 +191,11 @@ func newS3LockSetRetentionCmd(rt *s3Runtime) *cobra.Command {
 				Mode:            string(retention.Mode),
 				RetainUntilDate: retention.RetainUntilDate.UTC().Format(time.RFC3339),
 			}
-			if format != "table" {
-				return writeS3Structured(cmd.OutOrStdout(), format, res)
+			if format != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), format, res)
+			}
+			if isQuiet(cmd) {
+				return nil
 			}
 			pairs := [][2]string{
 				{"BUCKET", sanitizeDisplayText(res.Bucket)},
@@ -214,8 +228,11 @@ func newS3LockSetLegalHoldCmd(rt *s3Runtime) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:               "set-legal-hold s3://<bucket>/<key> --status ON|OFF",
-		Short:             "Set Object Lock legal hold status (ON or OFF) on an S3 object",
+		Use:   "set-legal-hold s3://<bucket>/<key>",
+		Short: "Set Object Lock legal hold status (ON or OFF) on an S3 object",
+		Long:  "Enable (ON) or disable (OFF) an Object Lock legal hold on an S3 object or version.",
+		Example: "  snowy s3 lock set-legal-hold s3://backups/snap.tar --status ON\n" +
+			"  snowy s3 lock set-legal-hold s3://backups/snap.tar --status OFF --version-id <id>",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -259,8 +276,11 @@ func newS3LockSetLegalHoldCmd(rt *s3Runtime) *cobra.Command {
 				VersionID:       vid,
 				LegalHoldStatus: string(status),
 			}
-			if format != "table" {
-				return writeS3Structured(cmd.OutOrStdout(), format, res)
+			if format != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), format, res)
+			}
+			if isQuiet(cmd) {
+				return nil
 			}
 			pairs := [][2]string{
 				{"BUCKET", sanitizeDisplayText(res.Bucket)},
@@ -287,18 +307,18 @@ func buildPutObjectRetention(
 ) (*types.ObjectLockRetention, error) {
 	if clearRetention {
 		if hasMode || hasRetainUntil {
-			return nil, errors.New("--clear cannot be combined with --mode or --retain-until")
+			return nil, usageError("--clear cannot be combined with --mode or --retain-until")
 		}
 		if !bypassGovernance {
-			return nil, errors.New("--clear requires --bypass-governance")
+			return nil, usageError("--clear requires --bypass-governance")
 		}
 		return &types.ObjectLockRetention{}, nil
 	}
 	if !hasMode && !hasRetainUntil {
-		return nil, errors.New("specify --mode and --retain-until, or pass --clear --bypass-governance")
+		return nil, usageError("specify --mode and --retain-until, or pass --clear --bypass-governance")
 	}
 	if hasMode != hasRetainUntil {
-		return nil, errors.New("--mode and --retain-until must be specified together")
+		return nil, usageError("--mode and --retain-until must be specified together")
 	}
 	mode, err := parseObjectLockRetentionMode("--mode", modeRaw)
 	if err != nil {
@@ -314,8 +334,8 @@ func buildPutObjectRetention(
 	}, nil
 }
 
-func renderClearedRetention(cmd *cobra.Command, format string, uri S3URI, vid string) error {
-	if format != "table" {
+func renderClearedRetention(cmd *cobra.Command, format OutputFormat, uri S3URI, vid string) error {
+	if format != OutputTable {
 		payload := map[string]any{
 			"bucket":  uri.Bucket,
 			"key":     uri.Key,
@@ -324,7 +344,10 @@ func renderClearedRetention(cmd *cobra.Command, format string, uri S3URI, vid st
 		if vid != "" {
 			payload["version_id"] = vid
 		}
-		return writeS3Structured(cmd.OutOrStdout(), format, payload)
+		return WriteStructured(cmd.OutOrStdout(), format, payload)
+	}
+	if isQuiet(cmd) {
+		return nil
 	}
 	if vid != "" {
 		_, err := fmt.Fprintf(cmd.OutOrStdout(), "cleared retention on %s (version %s)\n", sanitizeDisplayText(uri.String()), sanitizeDisplayText(vid))

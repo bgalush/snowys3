@@ -41,11 +41,13 @@ func NewWebsiteHandler(cfg Config) *WebsiteHandler {
 func (wh *WebsiteHandler) ServeBucket(w http.ResponseWriter, r *http.Request, bucketName string, preloadedBucket *storage.Bucket) {
 	reqID := NewRequestID()
 	w.Header().Set("x-amz-request-id", reqID)
+	r, span := startS3Span(r, reqID)
 
 	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 	svc := services.From(r.Context())
 	if svc == nil || svc.Store == nil {
 		writeWebsiteErrorHTML(sw, r, http.StatusInternalServerError, "InternalError", "Storage services are not initialized.", reqID)
+		finishS3Span(span, metrics.S3OpWebsiteServe, bucketName, sw.status)
 		return
 	}
 
@@ -65,7 +67,10 @@ func (wh *WebsiteHandler) ServeBucket(w http.ResponseWriter, r *http.Request, bu
 			bucket:   bucketName,
 		},
 	}
-	defer rc.recordOperationMetric()
+	defer func() {
+		rc.recordOperationMetric()
+		finishS3Span(span, metrics.S3OpWebsiteServe, bucketName, sw.status)
+	}()
 
 	if err := rc.emitAuditIntent(); err != nil {
 		rc.audit.errorCode = "ServiceUnavailable"
@@ -92,6 +97,10 @@ func (wh *WebsiteHandler) ServeBucket(w http.ResponseWriter, r *http.Request, bu
 				writeWebsiteErrorHTML(sw, r, http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist.", reqID)
 				return
 			}
+			rc.logger().ErrorContext(rc.ctx(), "website bucket lookup failed",
+				"bucket", bucketName,
+				"error", err,
+			)
 			rc.audit.errorCode = "InternalError"
 			writeWebsiteErrorHTML(sw, r, http.StatusInternalServerError, "InternalError", "We encountered an internal error. Please try again.", reqID)
 			return
@@ -256,6 +265,11 @@ func (wh *WebsiteHandler) serveGetObject(
 
 	firstChunk, bodyEOF, err := primeObjectBody(out.Body)
 	if err != nil {
+		rc.logger().ErrorContext(rc.ctx(), "website object body read failed",
+			"bucket", bkt.Name,
+			"key", targetKey,
+			"error", err,
+		)
 		rc.audit.errorCode = "InternalError"
 		writeWebsiteErrorHTML(rc.w, rc.r, http.StatusInternalServerError, "InternalError", "We encountered an internal error. Please try again.", rc.reqID)
 		return
@@ -346,6 +360,11 @@ func (wh *WebsiteHandler) handleLookupError(
 		return
 	}
 
+	rc.logger().ErrorContext(rc.ctx(), "website object lookup failed",
+		"bucket", bkt.Name,
+		"key", reqKey,
+		"error", err,
+	)
 	wh.handleWebsiteError(rc, bkt, cfg, reqKey, rawQuery, http.StatusInternalServerError, "InternalError", "We encountered an internal error. Please try again.")
 }
 

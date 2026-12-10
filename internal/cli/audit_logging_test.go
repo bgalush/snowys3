@@ -3,7 +3,6 @@ package cli_test
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -17,11 +16,10 @@ import (
 	"testing"
 	"time"
 
-	_ "modernc.org/sqlite"
-
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/cli"
 	"github.com/bgalush/snowys3/internal/sse"
+	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/internal/webhook"
 )
 
@@ -46,17 +44,17 @@ func TestServeLoggingAndAuditConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prod defaults: %v", err)
 	}
-	if cfg.LogLevel != "info" ||
-		cfg.LogFormat != "json" ||
-		cfg.AuditLevel != "mutations" ||
-		cfg.AuditMode != "best-effort" ||
-		cfg.AuditLogPath != "" ||
-		cfg.AuditStdout ||
-		cfg.AuditLogMaxSize != 100<<20 ||
-		cfg.AuditLogMaxBackups != 10 ||
-		cfg.AuditLogMaxAge != 30*24*time.Hour ||
-		!cfg.AuditLogCompress ||
-		cfg.AuditRedactPII != "none" {
+	if cfg.Telemetry.LogLevel != "info" ||
+		cfg.Telemetry.LogFormat != "json" ||
+		cfg.Audit.Level != "mutations" ||
+		cfg.Audit.Mode != "best-effort" ||
+		cfg.Audit.LogPath != "" ||
+		cfg.Audit.Stdout ||
+		cfg.Audit.LogMaxSize == nil || *cfg.Audit.LogMaxSize != 100<<20 ||
+		cfg.Audit.LogMaxBackups == nil || *cfg.Audit.LogMaxBackups != 10 ||
+		cfg.Audit.LogMaxAge == nil || *cfg.Audit.LogMaxAge != 30*24*time.Hour ||
+		cfg.Audit.LogCompress == nil || !*cfg.Audit.LogCompress ||
+		cfg.Audit.RedactPII != "none" {
 		t.Fatalf("unexpected prod logging/audit defaults: %+v", cfg)
 	}
 
@@ -65,8 +63,8 @@ func TestServeLoggingAndAuditConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dev defaults: %v", err)
 	}
-	if cfg.LogFormat != "text" || cfg.AuditLevel != "off" {
-		t.Fatalf("unexpected dev defaults: log_format=%q audit_level=%q", cfg.LogFormat, cfg.AuditLevel)
+	if cfg.Telemetry.LogFormat != "text" || cfg.Audit.Level != "off" {
+		t.Fatalf("unexpected dev defaults: log_format=%q audit_level=%q", cfg.Telemetry.LogFormat, cfg.Audit.Level)
 	}
 
 	// 3. SNOWY_SERVER_* env vars override defaults.
@@ -82,22 +80,22 @@ func TestServeLoggingAndAuditConfigDefaultsAndPrecedence(t *testing.T) {
 		"SNOWY_SERVER_AUDIT_LOG_MAX_AGE":     "90d",
 		"SNOWY_SERVER_AUDIT_LOG_COMPRESS":    "false",
 		"SNOWY_SERVER_AUDIT_REDACT_PII":      "hmac",
-		"SNOWY_SERVER_SECRET_KEY_FILE":       keyFile,
+		"SNOWY_SERVER_MASTER_KEY_FILE":       keyFile,
 	})
 	if err != nil {
 		t.Fatalf("env overrides: %v", err)
 	}
-	if cfg.LogLevel != "debug" ||
-		cfg.LogFormat != "text" ||
-		cfg.AuditLevel != "all" ||
-		cfg.AuditMode != "strict" ||
-		cfg.AuditLogPath != "/var/log/snowy/audit.jsonl" ||
-		!cfg.AuditStdout ||
-		cfg.AuditLogMaxSize != 256<<20 ||
-		cfg.AuditLogMaxBackups != 25 ||
-		cfg.AuditLogMaxAge != 90*24*time.Hour ||
-		cfg.AuditLogCompress ||
-		cfg.AuditRedactPII != "hmac" {
+	if cfg.Telemetry.LogLevel != "debug" ||
+		cfg.Telemetry.LogFormat != "text" ||
+		cfg.Audit.Level != "all" ||
+		cfg.Audit.Mode != "strict" ||
+		cfg.Audit.LogPath != "/var/log/snowy/audit.jsonl" ||
+		!cfg.Audit.Stdout ||
+		cfg.Audit.LogMaxSize == nil || *cfg.Audit.LogMaxSize != 256<<20 ||
+		cfg.Audit.LogMaxBackups == nil || *cfg.Audit.LogMaxBackups != 25 ||
+		cfg.Audit.LogMaxAge == nil || *cfg.Audit.LogMaxAge != 90*24*time.Hour ||
+		cfg.Audit.LogCompress == nil || *cfg.Audit.LogCompress ||
+		cfg.Audit.RedactPII != "hmac" {
 		t.Fatalf("unexpected env overrides: %+v", cfg)
 	}
 
@@ -128,16 +126,16 @@ func TestServeLoggingAndAuditConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("flag overrides: %v", err)
 	}
-	if cfg.LogLevel != "warn" ||
-		cfg.LogFormat != "json" ||
-		cfg.AuditLevel != "control" ||
-		cfg.AuditMode != "best-effort" ||
-		cfg.AuditStdout ||
-		cfg.AuditLogMaxSize != 0 ||
-		cfg.AuditLogMaxBackups != 0 ||
-		cfg.AuditLogMaxAge != 0 ||
-		!cfg.AuditLogCompress ||
-		cfg.AuditRedactPII != "omit" {
+	if cfg.Telemetry.LogLevel != "warn" ||
+		cfg.Telemetry.LogFormat != "json" ||
+		cfg.Audit.Level != "control" ||
+		cfg.Audit.Mode != "best-effort" ||
+		cfg.Audit.Stdout ||
+		cfg.Audit.LogMaxSize == nil || *cfg.Audit.LogMaxSize != 0 ||
+		cfg.Audit.LogMaxBackups == nil || *cfg.Audit.LogMaxBackups != 0 ||
+		cfg.Audit.LogMaxAge == nil || *cfg.Audit.LogMaxAge != 0 ||
+		cfg.Audit.LogCompress == nil || !*cfg.Audit.LogCompress ||
+		cfg.Audit.RedactPII != "omit" {
 		t.Fatalf("unexpected flag overrides: %+v", cfg)
 	}
 
@@ -157,7 +155,7 @@ func TestServeLoggingAndAuditConfigDefaultsAndPrecedence(t *testing.T) {
 		{"invalid audit-log-max-age", []string{"--audit-log-max-age=-1d"}, nil},
 		{"hmac without secret key in prod", []string{"--audit-redact-pii=hmac"}, nil},
 		{"hmac without secret key in dev", []string{"--dev", "--audit-redact-pii=hmac"}, nil},
-		{"hmac with invalid secret key", []string{"--audit-redact-pii=hmac", "--secret-key=short"}, nil},
+		{"hmac with invalid master key", []string{"--audit-redact-pii=hmac", "--master-key=short"}, nil},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -198,25 +196,25 @@ func TestAuditHashCommand(t *testing.T) {
 		}
 	}
 
-	// 1. Positional argument + --secret-key-file.
+	// 1. Positional argument + --master-key-file.
 	keyFile := filepath.Join(t.TempDir(), "master.key")
 	if err := os.WriteFile(keyFile, []byte("  "+rawSecret+" \n"), 0o600); err != nil {
 		t.Fatalf("write key file: %v", err)
 	}
 	var out, errOut bytes.Buffer
-	code := cli.Execute([]string{"audit", "hash", "hr/alice-passport.pdf", "--secret-key-file", keyFile}, strings.NewReader(""), &out, &errOut)
+	code := cli.Execute([]string{"audit", "hash", "hr/alice-passport.pdf", "--master-key-file", keyFile}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
-		t.Fatalf("audit hash --secret-key-file failed (%d): %s", code, errOut.String())
+		t.Fatalf("audit hash --master-key-file failed (%d): %s", code, errOut.String())
 	}
 	if got := strings.TrimSpace(out.String()); got != wantKeyHash {
 		t.Fatalf("digest mismatch: got %q, want %q", got, wantKeyHash)
 	}
 	if strings.Contains(out.String()+errOut.String(), rawSecret) {
-		t.Fatalf("secret key leaked into output")
+		t.Fatalf("master key leaked into output")
 	}
 
-	// 2. --stdin + SNOWY_SERVER_SECRET_KEY + blank/CRLF lines.
-	t.Setenv("SNOWY_SERVER_SECRET_KEY", rawSecret)
+	// 2. --stdin + SNOWY_SERVER_MASTER_KEY + blank/CRLF lines.
+	t.Setenv("SNOWY_SERVER_MASTER_KEY", rawSecret)
 	out.Reset()
 	errOut.Reset()
 	stdin := strings.NewReader("hr/alice-passport.pdf\r\n\n198.51.100.42\n")
@@ -229,12 +227,12 @@ func TestAuditHashCommand(t *testing.T) {
 		t.Fatalf("unexpected stdin hashes: %v (want [%s, %s])", lines, wantKeyHash, wantIPHash)
 	}
 
-	// 3. --json output for positional arg.
+	// 3. -o json output for positional arg.
 	out.Reset()
 	errOut.Reset()
-	code = cli.Execute([]string{"audit", "hash", "hr/alice-passport.pdf", "--json"}, strings.NewReader(""), &out, &errOut)
+	code = cli.Execute([]string{"audit", "hash", "hr/alice-passport.pdf", "-o", "json"}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
-		t.Fatalf("audit hash --json failed (%d): %s", code, errOut.String())
+		t.Fatalf("audit hash -o json failed (%d): %s", code, errOut.String())
 	}
 	var jsonResp struct {
 		Value string `json:"value"`
@@ -248,16 +246,45 @@ func TestAuditHashCommand(t *testing.T) {
 	}
 
 	// 4. Missing key fails non-zero without leaking secrets.
-	t.Setenv("SNOWY_SERVER_SECRET_KEY", "")
-	t.Setenv("SNOWY_SERVER_SECRET_KEY_FILE", "")
+	t.Setenv("SNOWY_SERVER_MASTER_KEY", "")
+	t.Setenv("SNOWY_SERVER_MASTER_KEY_FILE", "")
 	out.Reset()
 	errOut.Reset()
 	code = cli.Execute([]string{"audit", "hash", "hr/alice-passport.pdf"}, strings.NewReader(""), &out, &errOut)
 	if code == 0 {
 		t.Fatalf("expected non-zero exit when key is missing")
 	}
-	if !strings.Contains(errOut.String(), "SNOWY_SERVER_SECRET_KEY") {
+	if !strings.Contains(errOut.String(), "SNOWY_SERVER_MASTER_KEY") {
 		t.Fatalf("expected helpful error, got: %s", errOut.String())
+	}
+
+	// 5. All 4 legacy SNOWY_SERVER_*SECRET_KEY* env vars fail fast with rename guidance without leaking value.
+	const legacyVal = "super-secret-legacy-env-val"
+	legacyCases := []struct {
+		legacyEnv string
+		wantNew   string
+	}{
+		{"SNOWY_SERVER_SECRET_KEY", "SNOWY_SERVER_MASTER_KEY"},
+		{"SNOWY_SERVER_SECRET_KEY_FILE", "SNOWY_SERVER_MASTER_KEY_FILE"},
+		{"SNOWY_SERVER_PREVIOUS_SECRET_KEYS", "SNOWY_SERVER_PREVIOUS_MASTER_KEYS"},
+		{"SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE", "SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE"},
+	}
+	for _, tc := range legacyCases {
+		out.Reset()
+		errOut.Reset()
+		legacyCtx := cli.WithEnvLookup(context.Background(), func(k string) (string, bool) {
+			if k == tc.legacyEnv {
+				return legacyVal, true
+			}
+			return "", false
+		})
+		code = cli.ExecuteContext(legacyCtx, []string{"audit", "hash", "hr/alice-passport.pdf"}, strings.NewReader(""), &out, &errOut)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit for legacy %s", tc.legacyEnv)
+		}
+		if !strings.Contains(errOut.String(), tc.wantNew) || strings.Contains(errOut.String(), legacyVal) {
+			t.Fatalf("unexpected legacy env error for %s: %s", tc.legacyEnv, errOut.String())
+		}
 	}
 }
 
@@ -344,7 +371,7 @@ func TestRestoreStructuredLoggingAndAudit(t *testing.T) {
 	auditPath := filepath.Join(tmp, "audit", "restore.jsonl")
 
 	var out, errOut bytes.Buffer
-	code := cli.Execute([]string{
+	code := cli.ExecuteContext(isolatedEmptyEnvCtx(), []string{
 		"restore", snapPath,
 		"--data-dir", dataDir,
 		"--log-level", "info",
@@ -408,7 +435,7 @@ func TestRestoreDefaultAuditStdout(t *testing.T) {
 
 	dataDir := filepath.Join(tmp, "data")
 	var out, errOut bytes.Buffer
-	code := cli.Execute([]string{
+	code := cli.ExecuteContext(isolatedEmptyEnvCtx(), []string{
 		"restore", snapPath,
 		"--data-dir", dataDir,
 		"-y",
@@ -453,54 +480,7 @@ func TestRestoreDefaultAuditStdout(t *testing.T) {
 
 func createMinimalRestoreSnapshot(t *testing.T, path string) {
 	t.Helper()
-	conn, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	defer func() { _ = conn.Close() }()
-
-	ddl := `
-		CREATE TABLE users (id INTEGER PRIMARY KEY);
-		CREATE TABLE buckets (
-			id INTEGER PRIMARY KEY,
-			name TEXT NOT NULL,
-			storage_type TEXT NOT NULL,
-			size_bytes INTEGER NOT NULL DEFAULT 0,
-			object_count INTEGER NOT NULL DEFAULT 0,
-			version_count INTEGER NOT NULL DEFAULT 0
-		);
-		CREATE TABLE blobs (
-			id INTEGER PRIMARY KEY,
-			storage_key TEXT NOT NULL,
-			ref_count INTEGER NOT NULL DEFAULT 0
-		);
-		CREATE TABLE objects (
-			id INTEGER PRIMARY KEY,
-			bucket_id INTEGER NOT NULL,
-			key TEXT NOT NULL,
-			size INTEGER NOT NULL DEFAULT 0,
-			blob_id INTEGER,
-			is_latest INTEGER NOT NULL DEFAULT 1,
-			is_delete_marker INTEGER NOT NULL DEFAULT 0,
-			file_mtime_ns INTEGER
-		);
-		CREATE TABLE multipart_uploads (
-			id INTEGER PRIMARY KEY,
-			bucket_id INTEGER NOT NULL,
-			upload_id TEXT NOT NULL,
-			staged_bytes INTEGER NOT NULL DEFAULT 0
-		);
-		CREATE TABLE multipart_parts (
-			id INTEGER PRIMARY KEY,
-			multipart_upload_id INTEGER NOT NULL,
-			part_number INTEGER NOT NULL,
-			size INTEGER NOT NULL DEFAULT 0,
-			blob_id INTEGER
-		);
-	`
-	if _, err := conn.Exec(ddl); err != nil {
-		t.Fatalf("create minimal snapshot schema: %v", err)
-	}
+	testutil.SeedSQLiteDB(t, path)
 }
 
 func TestServeWebhookAndAuditWebhookConfigParsingAndValidation(t *testing.T) {
@@ -527,14 +507,14 @@ func TestServeWebhookAndAuditWebhookConfigParsingAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prod defaults: %v", err)
 	}
-	if cfg.WebhookAllowHTTP ||
-		len(cfg.WebhookAllowedCIDRs) != 0 ||
-		cfg.WebhookTimeout != 10*time.Second ||
-		cfg.AuditWebhookURL != "" ||
-		cfg.AuditWebhookSecret != "" ||
-		cfg.AuditWebhookToken != "" ||
-		cfg.AuditWebhookBatchSize != 100 ||
-		cfg.AuditWebhookFlushInterval != 2*time.Second {
+	if cfg.Telemetry.WebhookAllowHTTP == nil || *cfg.Telemetry.WebhookAllowHTTP ||
+		len(cfg.Telemetry.WebhookAllowedCIDRs) != 0 ||
+		cfg.Telemetry.WebhookTimeout != 10*time.Second ||
+		cfg.Audit.WebhookURL != "" ||
+		cfg.Audit.WebhookSecret != "" ||
+		cfg.Audit.WebhookToken != "" ||
+		cfg.Audit.WebhookBatchSize != 100 ||
+		cfg.Audit.WebhookFlushInterval != 2*time.Second {
 		t.Fatalf("unexpected prod webhook defaults: %+v", cfg)
 	}
 
@@ -543,7 +523,7 @@ func TestServeWebhookAndAuditWebhookConfigParsingAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dev http loopback webhook should succeed: %v", err)
 	}
-	if !cfg.WebhookAllowHTTP || cfg.AuditWebhookURL != "http://127.0.0.1:8080/ingest" {
+	if cfg.Telemetry.WebhookAllowHTTP == nil || !*cfg.Telemetry.WebhookAllowHTTP || cfg.Audit.WebhookURL != "http://127.0.0.1:8080/ingest" {
 		t.Fatalf("unexpected dev webhook config: %+v", cfg)
 	}
 
@@ -561,14 +541,14 @@ func TestServeWebhookAndAuditWebhookConfigParsingAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("env overrides: %v", err)
 	}
-	if !cfg.WebhookAllowHTTP ||
-		!slices.Equal(cfg.WebhookAllowedCIDRs, []string{"10.0.0.0/8", "127.0.0.0/8"}) ||
-		cfg.WebhookTimeout != 15*time.Second ||
-		cfg.AuditWebhookURL != "http://10.1.2.3:8080/audit" ||
-		cfg.AuditWebhookSecret != secretVal ||
-		cfg.AuditWebhookToken != tokenVal ||
-		cfg.AuditWebhookBatchSize != 50 ||
-		cfg.AuditWebhookFlushInterval != 5*time.Second {
+	if cfg.Telemetry.WebhookAllowHTTP == nil || !*cfg.Telemetry.WebhookAllowHTTP ||
+		!slices.Equal(cfg.Telemetry.WebhookAllowedCIDRs, []string{"10.0.0.0/8", "127.0.0.0/8"}) ||
+		cfg.Telemetry.WebhookTimeout != 15*time.Second ||
+		cfg.Audit.WebhookURL != "http://10.1.2.3:8080/audit" ||
+		cfg.Audit.WebhookSecret != secretVal ||
+		cfg.Audit.WebhookToken != tokenVal ||
+		cfg.Audit.WebhookBatchSize != 50 ||
+		cfg.Audit.WebhookFlushInterval != 5*time.Second {
 		t.Fatalf("unexpected env webhook overrides: %+v", cfg)
 	}
 
@@ -593,14 +573,14 @@ func TestServeWebhookAndAuditWebhookConfigParsingAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("flag overrides: %v", err)
 	}
-	if cfg.WebhookAllowHTTP ||
-		!slices.Equal(cfg.WebhookAllowedCIDRs, []string{"192.168.0.0/16"}) ||
-		cfg.WebhookTimeout != 4*time.Second ||
-		cfg.AuditWebhookURL != "https://192.168.1.10/audit" ||
-		cfg.AuditWebhookSecret != secretVal ||
-		cfg.AuditWebhookToken != tokenVal ||
-		cfg.AuditWebhookBatchSize != 25 ||
-		cfg.AuditWebhookFlushInterval != 500*time.Millisecond {
+	if cfg.Telemetry.WebhookAllowHTTP == nil || *cfg.Telemetry.WebhookAllowHTTP ||
+		!slices.Equal(cfg.Telemetry.WebhookAllowedCIDRs, []string{"192.168.0.0/16"}) ||
+		cfg.Telemetry.WebhookTimeout != 4*time.Second ||
+		cfg.Audit.WebhookURL != "https://192.168.1.10/audit" ||
+		cfg.Audit.WebhookSecret != secretVal ||
+		cfg.Audit.WebhookToken != tokenVal ||
+		cfg.Audit.WebhookBatchSize != 25 ||
+		cfg.Audit.WebhookFlushInterval != 500*time.Millisecond {
 		t.Fatalf("unexpected flag webhook overrides: %+v", cfg)
 	}
 
@@ -668,7 +648,7 @@ func TestServeAuditWebhookLiveDeliveryAndGracefulFlush(t *testing.T) {
 	listenAddr := probeLn.Addr().String()
 	_ = probeLn.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(isolatedEmptyEnvCtx())
 	defer cancel()
 
 	var stdoutBuf, stderrBuf bytes.Buffer

@@ -20,13 +20,14 @@ func TestCASVersioningSweeperAndScrubberWithNoncurrentAndDeleteMarkers(t *testin
 
 	env := newTestEnv(t, true, nil)
 
+	store := storage.NewStore(env.backend, nil, nil)
 	if _, err := env.backend.CreateBucket(env.ctx, storage.CreateBucketInput{
 		Name:        "ver-maint",
 		StorageType: storage.StorageCAS,
 	}); err != nil {
 		t.Fatalf("CreateBucket: %v", err)
 	}
-	if err := env.backend.SetBucketVersioning(env.ctx, "ver-maint", storage.VersioningEnabled); err != nil {
+	if err := store.SetBucketVersioning(env.ctx, "ver-maint", storage.VersioningEnabled); err != nil {
 		t.Fatalf("SetBucketVersioning: %v", err)
 	}
 
@@ -171,7 +172,7 @@ func TestCASVersioningSweeperAndScrubberWithNoncurrentAndDeleteMarkers(t *testin
 	}
 
 	// 5. Suspended null replacement eagerly unlinks old null blob while preserving v2's blob.
-	if err := env.backend.SetBucketVersioning(env.ctx, "ver-maint", storage.VersioningSuspended); err != nil {
+	if err := store.SetBucketVersioning(env.ctx, "ver-maint", storage.VersioningSuspended); err != nil {
 		t.Fatalf("SetBucketVersioning(suspended): %v", err)
 	}
 	pNull1 := []byte("suspended-null-one")

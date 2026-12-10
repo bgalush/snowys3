@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -68,37 +67,26 @@ type apiStatusResponse struct {
 	Audit            apiAuditSummary    `json:"audit" yaml:"audit"`
 }
 
-// newClientCommands returns the full Control-Plane and profile management command tree
-// for registration on the root Cobra command.
-func newClientCommands() []*cobra.Command {
-	return []*cobra.Command{
-		newInitCmd(),
-		newLoginCmd(),
-		newLogoutCmd(),
-		newWhoamiCmd(),
-		newStatusCmd(),
-		newEncryptionCmd(),
-		newUserCmd(),
-		newBucketCmd(),
-		newKeyCmd(),
-		newTokenCmd(),
-		newBackupCmd(),
-		newWebhookCmd(),
-		newProfileCmd(),
-	}
-}
-
 func newInitCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var setupToken, username, password string
-	var noSave bool
+	var noSave, saveTLS bool
 
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Bootstrap a fresh SnowyS3 server with the initial admin account",
-		Args:  cobra.NoArgs,
+		Long: "Redeem a server's single-use setup token to create the initial human admin\n" +
+			"account and mint a Control-Plane Bearer token.\n\n" +
+			"Unless --no-save is passed, the address and minted token are saved into\n" +
+			"profiles.yaml. One-off --ca-cert and --insecure flags are not persisted\n" +
+			"unless --save-tls is also passed.",
+		Example: "  # Bootstrap a freshly started server interactively\n" +
+			"  snowy init --addr http://127.0.0.1:9000\n\n" +
+			"  # Non-interactive bootstrap storing into a named profile\n" +
+			"  snowy init --addr https://s3.internal:9000 --profile prod --save-tls \\\n" +
+			"    --ca-cert ./ca.pem --setup-token snowy_setup_... --username admin --password secretpass",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, lookupEnv(cmd), true)
+			cfg, err := resolveClientConfigFromCmd(cmd, true)
 			if err != nil {
 				return err
 			}
@@ -107,25 +95,25 @@ func newInitCmd() *cobra.Command {
 				profileName = "default"
 			}
 			if !naming.ValidResourceSlug(profileName) {
-				return fmt.Errorf("invalid profile name %q", profileName)
+				return usageErrorf("invalid profile name %q", profileName)
 			}
 
 			if strings.TrimSpace(setupToken) == "" {
 				setupToken, err = promptSecret(cmd, "Setup token")
 				if err != nil {
-					return errors.New("--setup-token is required in non-interactive mode")
+					return usageError("--setup-token is required in non-interactive mode")
 				}
 			}
 			if strings.TrimSpace(username) == "" {
 				username, err = promptLine(cmd, "Admin username")
 				if err != nil {
-					return errors.New("--username is required in non-interactive mode")
+					return usageError("--username is required in non-interactive mode")
 				}
 			}
 			if password == "" {
 				password, err = promptSecret(cmd, "Admin password")
 				if err != nil {
-					return errors.New("--password is required in non-interactive mode")
+					return usageError("--password is required in non-interactive mode")
 				}
 			}
 
@@ -146,35 +134,45 @@ func newInitCmd() *cobra.Command {
 
 			savedProfile := ""
 			if !noSave {
-				if err := saveSessionProfile(lookupEnv(cmd), profileName, cfg, resp.Token); err != nil {
+				if err := saveSessionProfile(lookupEnv(cmd), profileName, cfg, resp.Token, saveTLS); err != nil {
 					return err
 				}
 				savedProfile = profileName
 			}
 
-			return renderAuthSession(cmd, cfg.Output, resp, cfg.Addr, savedProfile)
+			return renderAuthSession(cmd, cfg.Output, cfg.Quiet, resp, cfg.Addr, savedProfile)
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
+	bindClientFlags(cmd, false)
 	cmd.Flags().StringVar(&setupToken, "setup-token", "", "One-time server bootstrap setup token")
 	cmd.Flags().StringVar(&username, "username", "", "Initial admin username")
 	cmd.Flags().StringVar(&password, "password", "", "Initial admin password")
 	cmd.Flags().BoolVar(&noSave, "no-save", false, "Do not save session token to profiles.yaml")
+	cmd.Flags().BoolVar(&saveTLS, "save-tls", false, "Persist --ca-cert and --insecure settings into profiles.yaml")
 	return cmd
 }
 
 func newLoginCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var username, password, tokenName, expires string
-	var noSave bool
+	var noSave, saveTLS bool
 
 	cmd := &cobra.Command{
 		Use:   "login",
 		Short: "Authenticate with SnowyS3 and store a Control-Plane Bearer token",
-		Args:  cobra.NoArgs,
+		Long: "Authenticate a human principal with username and password to mint a\n" +
+			"Control-Plane Bearer token.\n\n" +
+			"Unless --no-save is passed, the server address and token are written to the\n" +
+			"selected (or default) profile in profiles.yaml. One-off --ca-cert and --insecure\n" +
+			"flags are not persisted unless --save-tls is passed.",
+		Example: "  # Interactive login against a local server\n" +
+			"  snowy login --addr http://127.0.0.1:9000 --username admin\n\n" +
+			"  # Mint a 24h CI token without modifying profiles.yaml\n" +
+			"  snowy login --addr https://s3.example --username ci --password \"$PASS\" \\\n" +
+			"    --token-name ci-run --expires 24h --no-save -q",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, lookupEnv(cmd), true)
+			cfg, err := resolveClientConfigFromCmd(cmd, true)
 			if err != nil {
 				return err
 			}
@@ -183,25 +181,25 @@ func newLoginCmd() *cobra.Command {
 				profileName = "default"
 			}
 			if !naming.ValidResourceSlug(profileName) {
-				return fmt.Errorf("invalid profile name %q", profileName)
+				return usageErrorf("invalid profile name %q", profileName)
 			}
 
 			if strings.TrimSpace(username) == "" {
 				username, err = promptLine(cmd, "Username")
 				if err != nil {
-					return errors.New("--username is required in non-interactive mode")
+					return usageError("--username is required in non-interactive mode")
 				}
 			}
 			if password == "" {
 				password, err = promptSecret(cmd, "Password")
 				if err != nil {
-					return errors.New("--password is required in non-interactive mode")
+					return usageError("--password is required in non-interactive mode")
 				}
 			}
 
 			expAt, err := parseExpiresFlag(expires)
 			if err != nil {
-				return err
+				return usageError(err.Error())
 			}
 
 			client, err := NewControlPlaneClient(cfg)
@@ -227,41 +225,37 @@ func newLoginCmd() *cobra.Command {
 
 			savedProfile := ""
 			if !noSave {
-				if err := saveSessionProfile(lookupEnv(cmd), profileName, cfg, resp.Token); err != nil {
+				if err := saveSessionProfile(lookupEnv(cmd), profileName, cfg, resp.Token, saveTLS); err != nil {
 					return err
 				}
 				savedProfile = profileName
 			}
 
-			return renderAuthSession(cmd, cfg.Output, resp, cfg.Addr, savedProfile)
+			return renderAuthSession(cmd, cfg.Output, cfg.Quiet, resp, cfg.Addr, savedProfile)
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
+	bindClientFlags(cmd, false)
 	cmd.Flags().StringVar(&username, "username", "", "Account username")
 	cmd.Flags().StringVar(&password, "password", "", "Account password")
 	cmd.Flags().StringVar(&tokenName, "token-name", "", "Optional label for the minted API token")
 	cmd.Flags().StringVar(&expires, "expires", "", "Optional token expiration (RFC3339 or duration like 24h, 7d)")
 	cmd.Flags().BoolVar(&noSave, "no-save", false, "Do not save session token to profiles.yaml")
+	cmd.Flags().BoolVar(&saveTLS, "save-tls", false, "Persist --ca-cert and --insecure settings into profiles.yaml")
 	return cmd
 }
 
 func newLogoutCmd() *cobra.Command {
-	var cFlags clientFlagValues
-
 	cmd := &cobra.Command{
 		Use:   "logout",
 		Short: "Revoke the active Control-Plane Bearer token and clear it from profiles.yaml",
-		Args:  cobra.NoArgs,
+		Long: "Revoke the current Control-Plane Bearer token on the server and clear it from\n" +
+			"the matching profile in profiles.yaml.",
+		Example: "  snowy logout\n" +
+			"  snowy logout --profile staging -o json",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, lookupEnv(cmd), false)
-			if err != nil {
-				return err
-			}
-			if err := requireAuthToken(cfg); err != nil {
-				return err
-			}
-			client, err := NewControlPlaneClient(cfg)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -278,31 +272,28 @@ func newLogoutCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"status": "logged_out"})
 			}
+			if cfg.Quiet {
+				return nil
+			}
 			_, err = fmt.Fprintln(cmd.OutOrStdout(), "Logged out.")
 			return err
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
+	bindClientFlags(cmd, false)
 	return cmd
 }
 
 func newWhoamiCmd() *cobra.Command {
-	var cFlags clientFlagValues
-
 	cmd := &cobra.Command{
 		Use:   "whoami",
 		Short: "Show the currently authenticated SnowyS3 principal",
-		Args:  cobra.NoArgs,
+		Long:  "Fetch and display the principal record associated with the active Control-Plane Bearer token.",
+		Example: "  snowy whoami\n" +
+			"  snowy whoami -o json",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, lookupEnv(cmd), false)
-			if err != nil {
-				return err
-			}
-			if err := requireAuthToken(cfg); err != nil {
-				return err
-			}
-			client, err := NewControlPlaneClient(cfg)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -310,23 +301,29 @@ func newWhoamiCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, "/snowy/api/v1/whoami", nil, &user); err != nil {
 				return err
 			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), user.Username)
+				return err
+			}
 			return renderUserDetail(cmd, cfg.Output, user)
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
+	bindClientFlags(cmd, false)
 	return cmd
 }
 
 func newStatusCmd() *cobra.Command {
-	var cFlags clientFlagValues
-
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show SnowyS3 server status, version, and storage integrity summary",
-		Args:  cobra.NoArgs,
+		Long: "Query GET /snowy/api/v1/status to inspect server health, version, bucket count,\n" +
+			"corruption totals, background scrubber status, and audit sink health.",
+		Example: "  snowy status\n" +
+			"  snowy status --addr http://127.0.0.1:9000 -o json",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := ResolveClientConfig(cmd.Flags(), &cFlags, lookupEnv(cmd), false)
+			cfg, err := resolveClientConfigFromCmd(cmd, false)
 			if err != nil {
 				return err
 			}
@@ -340,6 +337,10 @@ func newStatusCmd() *cobra.Command {
 			}
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, status)
+			}
+			if cfg.Quiet {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), status.Status)
+				return err
 			}
 			auditLevel := status.Audit.Level
 			if auditLevel == "" {
@@ -383,11 +384,11 @@ func newStatusCmd() *cobra.Command {
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
+	bindClientFlags(cmd, false)
 	return cmd
 }
 
-func saveSessionProfile(lookup envLookup, profileName string, cfg ClientConfig, token string) error {
+func saveSessionProfile(lookup envLookup, profileName string, cfg ClientConfig, token string, saveTLS bool) error {
 	pf, err := LoadProfiles(lookup)
 	if err != nil {
 		return err
@@ -395,8 +396,10 @@ func saveSessionProfile(lookup envLookup, profileName string, cfg ClientConfig, 
 	prof := pf.Profiles[profileName]
 	prof.Addr = cfg.Addr
 	prof.Token = token
-	prof.CACert = cfg.CACert
-	prof.Insecure = cfg.Insecure
+	if saveTLS {
+		prof.CACert = cfg.CACert
+		prof.Insecure = cfg.Insecure
+	}
 	pf.Profiles[profileName] = prof
 	pf.ActiveProfile = profileName
 	return SaveProfiles(lookup, pf)
@@ -416,9 +419,13 @@ func clearMatchingProfileToken(lookup envLookup, profileName, token string) erro
 	return SaveProfiles(lookup, pf)
 }
 
-func renderAuthSession(cmd *cobra.Command, format OutputFormat, resp authSessionResponse, addr, savedProfile string) error {
+func renderAuthSession(cmd *cobra.Command, format OutputFormat, quiet bool, resp authSessionResponse, addr, savedProfile string) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, resp)
+	}
+	if quiet {
+		_, err := fmt.Fprintln(cmd.OutOrStdout(), resp.Token)
+		return err
 	}
 	profileDisplay := "(not saved)"
 	if savedProfile != "" {

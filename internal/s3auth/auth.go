@@ -52,8 +52,9 @@ func (c *Credential) DecodeSecret() ([]byte, error) {
 	return c.codec.DecodeSecret(c.Model.AccessKeyID, c.Model.UserID, c.Model.SecretAccessKey)
 }
 
-// VerifySessionToken checks X-Amz-Security-Token against the credential's
-// session_token in constant time, rejecting session tokens on long-term keys.
+// VerifySessionToken decodes the credential's stored session_token (decrypting
+// encv1: when keyed) and checks X-Amz-Security-Token against it in constant time,
+// zeroing transient plaintext bytes and rejecting session tokens on long-term keys.
 func (c *Credential) VerifySessionToken(presented string) error {
 	if c == nil {
 		return ErrAccessDenied
@@ -64,7 +65,12 @@ func (c *Credential) VerifySessionToken(presented string) error {
 		}
 		return nil
 	}
-	if presented == "" || subtle.ConstantTimeCompare([]byte(presented), []byte(*c.Model.SessionToken)) != 1 {
+	expected, err := c.codec.DecodeSessionToken(c.Model.AccessKeyID, c.Model.UserID, *c.Model.SessionToken)
+	if err != nil {
+		return err
+	}
+	defer clear(expected)
+	if presented == "" || subtle.ConstantTimeCompare([]byte(presented), expected) != 1 {
 		return ErrInvalidToken
 	}
 	return nil

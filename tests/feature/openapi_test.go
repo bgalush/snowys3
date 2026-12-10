@@ -7,28 +7,65 @@ import (
 	"testing"
 
 	"github.com/bgalush/snowys3/bootstrap"
+	"github.com/bgalush/snowys3/database/factories"
+	"github.com/bgalush/snowys3/internal/build"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/openapi"
+	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/tests"
 )
 
-func TestOpenAPISpecEndpointAndRouteCoverage(t *testing.T) {
+func TestOpenAPISpecEndpointDynamicVersionAndRouteCoverage(t *testing.T) {
 	t.Parallel()
 
 	client := tests.New(t)
 
-	client.GetJSON("/snowy/api/v1/openapi.json").
+	res := client.GetJSON("/snowy/api/v1/openapi.json").
 		AssertOK().
 		AssertJSONPath("openapi", "3.1.0")
 
-	var doc struct {
-		OpenAPI string                    `json:"openapi"`
-		Paths   map[string]map[string]any `json:"paths"`
+	var liveDoc struct {
+		OpenAPI string `json:"openapi"`
+		Info    struct {
+			Version string `json:"version"`
+		} `json:"info"`
+		Servers []struct {
+			URL string `json:"url"`
+		} `json:"servers"`
+		Paths map[string]map[string]any `json:"paths"`
 	}
-	if err := json.Unmarshal(openapi.Spec, &doc); err != nil {
-		t.Fatalf("unmarshal openapi.Spec: %v", err)
+	if err := json.Unmarshal([]byte(res.Body), &liveDoc); err != nil {
+		t.Fatalf("unmarshal live openapi.json: %v", err)
+	}
+	wantVersion := build.Version
+	if wantVersion == "" {
+		wantVersion = "dev"
+	}
+	if liveDoc.Info.Version != wantVersion {
+		t.Fatalf("live info.version = %q, want %q", liveDoc.Info.Version, wantVersion)
+	}
+	if liveDoc.Info.Version == "0.1.0" {
+		t.Fatalf("live info.version must be dynamically injected, not hardcoded 0.1.0")
+	}
+	if len(liveDoc.Servers) == 0 || liveDoc.Servers[0].URL == "" {
+		t.Fatalf("openapi.json missing top-level servers entry")
 	}
 
-	app, err := bootstrap.New(bootstrap.Config{DataDir: t.TempDir(), Dev: true})
+	// Verify openapi.Render injects arbitrary build versions cleanly.
+	rendered := openapi.Render("1.0.0-rc1")
+	var customDoc struct {
+		Info struct {
+			Version string `json:"version"`
+		} `json:"info"`
+	}
+	if err := json.Unmarshal(rendered, &customDoc); err != nil {
+		t.Fatalf("unmarshal rendered openapi: %v", err)
+	}
+	if customDoc.Info.Version != "1.0.0-rc1" {
+		t.Fatalf("openapi.Render version = %q, want 1.0.0-rc1", customDoc.Info.Version)
+	}
+
+	app, err := bootstrap.New(bootstrap.Config{Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}})
 	if err != nil {
 		t.Fatalf("bootstrap.New: %v", err)
 	}
@@ -39,7 +76,7 @@ func TestOpenAPISpecEndpointAndRouteCoverage(t *testing.T) {
 		if !strings.HasPrefix(rt.URI, "/snowy/api/v1/") || strings.HasSuffix(rt.URI, "/{fallback...}") {
 			continue
 		}
-		methods, ok := doc.Paths[rt.URI]
+		methods, ok := liveDoc.Paths[rt.URI]
 		if !ok {
 			t.Errorf("registered route %s missing from openapi.json paths", rt.URI)
 			continue
@@ -60,7 +97,7 @@ func TestOpenAPISpecEndpointAndRouteCoverage(t *testing.T) {
 	}
 
 	// Reverse parity: every /snowy/api/v1/* path and HTTP method in openapi.json must be registered.
-	for path, pathItem := range doc.Paths {
+	for path, pathItem := range liveDoc.Paths {
 		if !strings.HasPrefix(path, "/snowy/api/v1/") {
 			continue
 		}
@@ -84,8 +121,8 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 	t.Parallel()
 
 	var rawDoc map[string]any
-	if err := json.Unmarshal(openapi.Spec, &rawDoc); err != nil {
-		t.Fatalf("unmarshal openapi.Spec: %v", err)
+	if err := json.Unmarshal(openapi.Render("1.0.0"), &rawDoc); err != nil {
+		t.Fatalf("unmarshal openapi.Render: %v", err)
 	}
 
 	paths, ok := rawDoc["paths"].(map[string]any)
@@ -93,11 +130,10 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 		t.Fatalf("openapi.json missing top-level paths object")
 	}
 
-	// Verify all expected 2A-2 and 2A-3 endpoints exist in openapi.json.
 	expectedOps := map[string][]string{
-		"/snowy/healthz":                                     {"get"},
-		"/snowy/readyz":                                      {"get"},
-		"/snowy/metrics":                                     {"get"},
+		"/snowy/healthz":                                     {"get", "head"},
+		"/snowy/readyz":                                      {"get", "head"},
+		"/snowy/metrics":                                     {"get", "head"},
 		"/snowy/api/v1/openapi.json":                         {"get"},
 		"/snowy/api/v1/status":                               {"get"},
 		"/snowy/api/v1/bootstrap":                            {"post"},
@@ -105,7 +141,7 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 		"/snowy/api/v1/logout":                               {"post"},
 		"/snowy/api/v1/whoami":                               {"get"},
 		"/snowy/api/v1/auth/tokens":                          {"get", "post"},
-		"/snowy/api/v1/auth/tokens/{token}":                  {"patch", "delete"},
+		"/snowy/api/v1/auth/tokens/{token}":                  {"get", "patch", "delete"},
 		"/snowy/api/v1/users":                                {"get", "post"},
 		"/snowy/api/v1/users/{user}":                         {"get", "patch", "delete"},
 		"/snowy/api/v1/keys":                                 {"get", "post"},
@@ -114,6 +150,11 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 		"/snowy/api/v1/buckets/{bucket}":                     {"get", "patch", "delete"},
 		"/snowy/api/v1/buckets/{bucket}/grants":              {"get"},
 		"/snowy/api/v1/buckets/{bucket}/grants/{user}":       {"put", "delete"},
+		"/snowy/api/v1/buckets/{bucket}/versioning":          {"get", "put"},
+		"/snowy/api/v1/buckets/{bucket}/lifecycle":           {"get", "put", "delete"},
+		"/snowy/api/v1/buckets/{bucket}/lifecycle/run":       {"post"},
+		"/snowy/api/v1/buckets/{bucket}/lock":                {"get", "put"},
+		"/snowy/api/v1/buckets/{bucket}/encryption":          {"get", "put", "delete"},
 		"/snowy/api/v1/buckets/{bucket}/public-access-block": {"get", "put", "delete"},
 		"/snowy/api/v1/buckets/{bucket}/website":             {"get", "put", "delete"},
 		"/snowy/api/v1/buckets/{bucket}/notifications":       {"get", "put", "delete"},
@@ -122,9 +163,9 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 		"/snowy/api/v1/backups":                              {"get", "post"},
 		"/snowy/api/v1/backups/{backup}":                     {"get", "delete"},
 		"/snowy/api/v1/webhooks":                             {"get", "post"},
-		"/snowy/api/v1/webhooks/{name}":                      {"get", "patch", "delete"},
-		"/snowy/api/v1/webhooks/{name}/test":                 {"post"},
-		"/snowy/api/v1/webhooks/{name}/deliveries":           {"get"},
+		"/snowy/api/v1/webhooks/{webhook}":                   {"get", "patch", "delete"},
+		"/snowy/api/v1/webhooks/{webhook}/test":              {"post"},
+		"/snowy/api/v1/webhooks/{webhook}/deliveries":        {"get"},
 		"/snowy/api/v1/encryption/rotate":                    {"post"},
 	}
 	for path, wantMethods := range expectedOps {
@@ -140,14 +181,36 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 		}
 	}
 
-	// Collect defined security scheme names if present.
 	definedSchemes := map[string]bool{}
-	if comps, ok := rawDoc["components"].(map[string]any); ok {
-		if schemes, ok := comps["securitySchemes"].(map[string]any); ok {
-			for name := range schemes {
-				definedSchemes[name] = true
-			}
+	comps, _ := rawDoc["components"].(map[string]any)
+	schemas, _ := comps["schemas"].(map[string]any)
+	if schemes, ok := comps["securitySchemes"].(map[string]any); ok {
+		for name := range schemes {
+			definedSchemes[name] = true
 		}
+	}
+
+	// Verify NotificationRule and LifecycleRule input vs response ID required split.
+	assertSchemaFieldRequired(t, schemas, "NotificationRuleInput", "id", false)
+	assertSchemaFieldRequired(t, schemas, "NotificationRule", "id", true)
+	assertSchemaFieldRequired(t, schemas, "LifecycleRuleInput", "id", false)
+	assertSchemaFieldRequired(t, schemas, "LifecycleRule", "id", true)
+
+	// Verify all 8 collection endpoints expose limit/cursor params and {items, next_cursor} envelope.
+	collectionPaths := []string{
+		"/snowy/api/v1/users",
+		"/snowy/api/v1/buckets",
+		"/snowy/api/v1/keys",
+		"/snowy/api/v1/auth/tokens",
+		"/snowy/api/v1/backups",
+		"/snowy/api/v1/webhooks",
+		"/snowy/api/v1/buckets/{bucket}/grants",
+		"/snowy/api/v1/webhooks/{webhook}/deliveries",
+	}
+	for _, colPath := range collectionPaths {
+		item, _ := paths[colPath].(map[string]any)
+		op, _ := item["get"].(map[string]any)
+		validatePaginatedCollectionOperation(t, rawDoc, colPath, op)
 	}
 
 	seenOpIDs := map[string]string{}
@@ -160,6 +223,15 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 
 		pathParams := collectPathParamNames(t, path, item["parameters"])
 		expectedPathParams := extractTemplateParams(path)
+		expectedParamSet := map[string]bool{}
+		for _, p := range expectedPathParams {
+			expectedParamSet[p] = true
+		}
+		for declared := range pathParams {
+			if !expectedParamSet[declared] {
+				t.Errorf("path %s declares extraneous path parameter {%s}", path, declared)
+			}
+		}
 
 		for key, rawOp := range item {
 			if !isHTTPMethodKey(key) {
@@ -188,27 +260,124 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 			if !ok || len(responses) == 0 {
 				t.Errorf("operation %s %s missing responses", strings.ToUpper(key), path)
 			} else {
-				validateOperationResponses(t, path, strings.ToUpper(key)+" "+path, responses)
+				validateOperationResponses(t, path, key, strings.ToUpper(key)+" "+path, responses)
 			}
 
 			validateOperationRequestBody(t, path, key, op)
 
-			// Verify path parameters in URI template are declared on path or operation.
 			opParams := collectPathParamNames(t, strings.ToUpper(key)+" "+path, op["parameters"])
 			for _, paramName := range expectedPathParams {
 				if !pathParams[paramName] && !opParams[paramName] {
 					t.Errorf("operation %s %s missing path parameter declaration for {%s}", strings.ToUpper(key), path, paramName)
 				}
 			}
+			for declared := range opParams {
+				if !expectedParamSet[declared] {
+					t.Errorf("operation %s %s declares extraneous path parameter {%s}", strings.ToUpper(key), path, declared)
+				}
+			}
 
-			// Verify security scheme references exist in components.securitySchemes
-			// and do not include empty anonymous-fallback alternatives.
-			validateOperationSecurity(t, strings.ToUpper(key)+" "+path, op["security"], definedSchemes)
+			validateOperationSecurity(t, path, strings.ToUpper(key)+" "+path, op["security"], definedSchemes)
 		}
 	}
 
 	// Verify every $ref in openapi.json resolves inside the document.
 	validateJSONRefs(t, rawDoc, rawDoc, "")
+}
+
+func TestOpenAPILiveResponsesMatchDocumentedSchemas(t *testing.T) {
+	t.Parallel()
+
+	client := tests.New(t)
+	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "oapi-admin" })
+
+	var spec map[string]any
+	if err := json.Unmarshal(openapi.Render("1.0.0"), &spec); err != nil {
+		t.Fatalf("unmarshal openapi: %v", err)
+	}
+
+	assertMatches := func(name, path, method, status, body string) {
+		t.Helper()
+		var parsed any
+		if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+			t.Fatalf("%s: decode response JSON: %v (body=%s)", name, err, body)
+		}
+		schema := lookupResponseSchema(t, spec, path, method, status)
+		validateValueAgainstSchema(t, spec, schema, parsed, name)
+	}
+
+	// Collection list responses.
+	assertMatches("GET /users", "/snowy/api/v1/users", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/users").AssertOK().Body)
+	assertMatches("GET /buckets", "/snowy/api/v1/buckets", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets").AssertOK().Body)
+	assertMatches("GET /keys", "/snowy/api/v1/keys", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/keys").AssertOK().Body)
+	assertMatches("GET /auth/tokens", "/snowy/api/v1/auth/tokens", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/auth/tokens").AssertOK().Body)
+	assertMatches("GET /webhooks", "/snowy/api/v1/webhooks", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/webhooks").AssertOK().Body)
+
+	// Create token and inspect single token.
+	tokBody := client.ActingAs(&admin).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
+		"name": "oapi-tok",
+	}).AssertCreated().Body
+	assertMatches("POST /auth/tokens", "/snowy/api/v1/auth/tokens", "post", "201", tokBody)
+	assertMatches("GET /auth/tokens/{token}", "/snowy/api/v1/auth/tokens/{token}", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/auth/tokens/oapi-tok").AssertOK().Body)
+	assertMatches("POST /auth/tokens 409", "/snowy/api/v1/auth/tokens", "post", "409",
+		client.ActingAs(&admin).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
+			"name": "oapi-tok",
+		}).AssertStatus(http.StatusConflict).Body)
+
+	// Create bucket with structured CORS rules and inspect new bucket subresources.
+	bktBody := client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{
+		"name": "oapi-bucket",
+		"cors_rules": []map[string]any{{
+			"AllowedOrigins": []string{"https://example.com"},
+			"AllowedMethods": []string{"GET"},
+		}},
+	}).AssertCreated().Body
+	assertMatches("POST /buckets", "/snowy/api/v1/buckets", "post", "201", bktBody)
+
+	assertMatches("GET /buckets/{bucket}/versioning", "/snowy/api/v1/buckets/{bucket}/versioning", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/oapi-bucket/versioning").AssertOK().Body)
+	assertMatches("PUT /buckets/{bucket}/versioning", "/snowy/api/v1/buckets/{bucket}/versioning", "put", "200",
+		client.ActingAs(&admin).PutJSON("/snowy/api/v1/buckets/oapi-bucket/versioning", map[string]any{
+			"status": "enabled",
+		}).AssertOK().Body)
+	assertMatches("GET /buckets/{bucket}/lock", "/snowy/api/v1/buckets/{bucket}/lock", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/oapi-bucket/lock").AssertOK().Body)
+	assertMatches("PUT /buckets/{bucket}/lock", "/snowy/api/v1/buckets/{bucket}/lock", "put", "200",
+		client.ActingAs(&admin).PutJSON("/snowy/api/v1/buckets/oapi-bucket/lock", map[string]any{
+			"enabled": true,
+			"default_retention": map[string]any{
+				"mode": "GOVERNANCE",
+				"days": 7,
+			},
+		}).AssertOK().Body)
+	assertMatches("GET /buckets/{bucket}/lifecycle 404", "/snowy/api/v1/buckets/{bucket}/lifecycle", "get", "404",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/oapi-bucket/lifecycle").AssertNotFound().Body)
+	assertMatches("PUT /buckets/{bucket}/lifecycle", "/snowy/api/v1/buckets/{bucket}/lifecycle", "put", "200",
+		client.ActingAs(&admin).PutJSON("/snowy/api/v1/buckets/oapi-bucket/lifecycle", map[string]any{
+			"rules": []map[string]any{{
+				"status":     "Enabled",
+				"filter":     map[string]any{"prefix": "tmp/"},
+				"expiration": map[string]any{"days": 3},
+			}},
+		}).AssertOK().Body)
+	assertMatches("GET /buckets/{bucket}/encryption 404", "/snowy/api/v1/buckets/{bucket}/encryption", "get", "404",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/oapi-bucket/encryption").AssertNotFound().Body)
+	assertMatches("PUT /buckets/{bucket}/encryption", "/snowy/api/v1/buckets/{bucket}/encryption", "put", "200",
+		client.ActingAs(&admin).PutJSON("/snowy/api/v1/buckets/oapi-bucket/encryption", map[string]any{
+			"sse_algorithm": "AES256",
+		}).AssertOK().Body)
+	assertMatches("PUT /buckets/{bucket}/versioning 400", "/snowy/api/v1/buckets/{bucket}/versioning", "put", "400",
+		client.ActingAs(&admin).PutJSON("/snowy/api/v1/buckets/oapi-bucket/versioning", map[string]any{
+			"unknown": true,
+		}).AssertStatus(http.StatusBadRequest).Body)
+	assertMatches("GET /users 422", "/snowy/api/v1/users", "get", "422",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/users?limit=0").AssertUnprocessable().Body)
 }
 
 func TestOpenAPILinkedFromLandingPage(t *testing.T) {
@@ -219,6 +388,227 @@ func TestOpenAPILinkedFromLandingPage(t *testing.T) {
 	client.Get("/snowy").
 		AssertOK().
 		AssertSee("/snowy/api/v1/openapi.json")
+}
+
+func assertSchemaFieldRequired(t *testing.T, schemas map[string]any, schemaName, field string, wantRequired bool) {
+	t.Helper()
+	s, ok := schemas[schemaName].(map[string]any)
+	if !ok {
+		t.Errorf("schema %q missing from components.schemas", schemaName)
+		return
+	}
+	found := false
+	if reqList, ok := s["required"].([]any); ok {
+		for _, item := range reqList {
+			if str, _ := item.(string); str == field {
+				found = true
+				break
+			}
+		}
+	}
+	if found != wantRequired {
+		t.Errorf("schema %s required contains %q = %v, want %v", schemaName, field, found, wantRequired)
+	}
+}
+
+func validatePaginatedCollectionOperation(t *testing.T, root map[string]any, path string, op map[string]any) {
+	t.Helper()
+	if op == nil {
+		t.Errorf("collection path %s missing GET operation", path)
+		return
+	}
+	hasLimit, hasCursor := false, false
+	if params, ok := op["parameters"].([]any); ok {
+		for _, raw := range params {
+			p, _ := raw.(map[string]any)
+			if p["in"] == "query" {
+				switch p["name"] {
+				case "limit":
+					hasLimit = true
+				case "cursor":
+					hasCursor = true
+				}
+			}
+		}
+	}
+	if !hasLimit || !hasCursor {
+		t.Errorf("GET %s must document both limit and cursor query parameters (hasLimit=%v, hasCursor=%v)", path, hasLimit, hasCursor)
+	}
+
+	resps, _ := op["responses"].(map[string]any)
+	if _, ok := resps["422"]; !ok {
+		t.Errorf("GET %s must document 422 response for invalid pagination query params", path)
+	}
+	schema := lookupResponseSchema(t, root, path, "get", "200")
+	resolved := resolveSchemaNode(t, root, schema)
+	props, _ := resolved["properties"].(map[string]any)
+	if _, ok := props["items"]; !ok {
+		t.Errorf("GET %s 200 schema missing items property", path)
+	}
+	if _, ok := props["next_cursor"]; !ok {
+		t.Errorf("GET %s 200 schema missing next_cursor property", path)
+	}
+}
+
+func lookupResponseSchema(t *testing.T, root map[string]any, path, method, status string) map[string]any {
+	t.Helper()
+	paths, _ := root["paths"].(map[string]any)
+	item, _ := paths[path].(map[string]any)
+	op, _ := item[method].(map[string]any)
+	resps, _ := op["responses"].(map[string]any)
+	resp, ok := resps[status].(map[string]any)
+	if !ok {
+		t.Fatalf("%s %s missing documented response %s", strings.ToUpper(method), path, status)
+	}
+	content, _ := resp["content"].(map[string]any)
+	media, _ := content["application/json"].(map[string]any)
+	schema, ok := media["schema"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s %s response %s missing application/json schema", strings.ToUpper(method), path, status)
+	}
+	return schema
+}
+
+func resolveSchemaNode(t *testing.T, root map[string]any, node map[string]any) map[string]any {
+	t.Helper()
+	if ref, ok := node["$ref"].(string); ok {
+		target, ok := resolveLocalJSONPointerNode(root, ref)
+		if !ok {
+			t.Fatalf("unresolved $ref %q", ref)
+		}
+		resolved, ok := target.(map[string]any)
+		if !ok {
+			t.Fatalf("$ref %q did not resolve to object", ref)
+		}
+		return resolved
+	}
+	return node
+}
+
+func validateValueAgainstSchema(t *testing.T, root map[string]any, schema map[string]any, val any, path string) {
+	t.Helper()
+	s := resolveSchemaNode(t, root, schema)
+
+	if oneOf, ok := s["oneOf"].([]any); ok {
+		for _, cand := range oneOf {
+			cm, _ := cand.(map[string]any)
+			if valueMatchesSchemaType(root, cm, val) {
+				return
+			}
+		}
+		t.Errorf("%s: value %#v matched none of oneOf schemas", path, val)
+		return
+	}
+
+	if val == nil {
+		if !schemaAllowsNull(s) {
+			t.Errorf("%s: unexpected null value", path)
+		}
+		return
+	}
+
+	if enumList, ok := s["enum"].([]any); ok {
+		matched := false
+		for _, e := range enumList {
+			if e == val {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Errorf("%s: value %#v not in enum %v", path, val, enumList)
+		}
+	}
+
+	if schemaHasType(s, "object") {
+		obj, ok := val.(map[string]any)
+		if !ok {
+			t.Errorf("%s: expected object, got %T", path, val)
+			return
+		}
+		if reqList, ok := s["required"].([]any); ok {
+			for _, r := range reqList {
+				key, _ := r.(string)
+				if _, exists := obj[key]; !exists {
+					t.Errorf("%s: missing required property %q", path, key)
+				}
+			}
+		}
+		if props, ok := s["properties"].(map[string]any); ok {
+			for k, propRaw := range props {
+				if propVal, exists := obj[k]; exists {
+					propSchema, _ := propRaw.(map[string]any)
+					validateValueAgainstSchema(t, root, propSchema, propVal, path+"."+k)
+				}
+			}
+		}
+		return
+	}
+
+	if schemaHasType(s, "array") {
+		arr, ok := val.([]any)
+		if !ok {
+			t.Errorf("%s: expected array, got %T", path, val)
+			return
+		}
+		if itemSchema, ok := s["items"].(map[string]any); ok {
+			for i, elem := range arr {
+				validateValueAgainstSchema(t, root, itemSchema, elem, path+"["+string(rune('0'+i%10))+"]")
+			}
+		}
+		return
+	}
+
+	if !valueMatchesSchemaType(root, s, val) {
+		t.Errorf("%s: value %#v (%T) does not match schema type %v", path, val, val, s["type"])
+	}
+}
+
+func schemaAllowsNull(s map[string]any) bool {
+	return schemaHasType(s, "null")
+}
+
+func schemaHasType(s map[string]any, want string) bool {
+	switch tv := s["type"].(type) {
+	case string:
+		return tv == want
+	case []any:
+		for _, item := range tv {
+			if str, _ := item.(string); str == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func valueMatchesSchemaType(root map[string]any, schema map[string]any, val any) bool {
+	if ref, ok := schema["$ref"].(string); ok {
+		target, ok := resolveLocalJSONPointerNode(root, ref)
+		if !ok {
+			return false
+		}
+		if resolved, ok := target.(map[string]any); ok {
+			schema = resolved
+		}
+	}
+	if val == nil {
+		return schemaAllowsNull(schema)
+	}
+	switch val.(type) {
+	case string:
+		return schemaHasType(schema, "string")
+	case bool:
+		return schemaHasType(schema, "boolean")
+	case float64:
+		return schemaHasType(schema, "integer") || schemaHasType(schema, "number")
+	case map[string]any:
+		return schemaHasType(schema, "object")
+	case []any:
+		return schemaHasType(schema, "array")
+	default:
+		return false
+	}
 }
 
 func isHTTPMethodKey(key string) bool {
@@ -287,9 +677,8 @@ func validateOperationRequestBody(t *testing.T, path, method string, op map[stri
 		(method == "post" || method == "put" || method == "patch") &&
 		path != "/snowy/api/v1/logout" &&
 		path != "/snowy/api/v1/backups" &&
-		path != "/snowy/api/v1/buckets/{bucket}/lifecycle/run" &&
 		path != "/snowy/api/v1/encryption/rotate" &&
-		path != "/snowy/api/v1/webhooks/{name}/test"
+		path != "/snowy/api/v1/webhooks/{webhook}/test"
 	if needsBody && !hasReqBody {
 		t.Errorf("%s missing required requestBody schema", opLabel)
 		return
@@ -305,7 +694,7 @@ func validateOperationRequestBody(t *testing.T, path, method string, op map[stri
 	validateMediaSchemas(t, opLabel+" requestBody", reqBody["content"], true)
 }
 
-func validateOperationResponses(t *testing.T, path, opLabel string, responses map[string]any) {
+func validateOperationResponses(t *testing.T, path, method, opLabel string, responses map[string]any) {
 	t.Helper()
 	isAPI := strings.HasPrefix(path, "/snowy/api/v1/")
 	has2xx := false
@@ -337,6 +726,14 @@ func validateOperationResponses(t *testing.T, path, opLabel string, responses ma
 	}
 	if !has2xx {
 		t.Errorf("%s missing 2xx response definition", opLabel)
+	}
+
+	// All audited /snowy/api/v1/* endpoints (everything except GET /status and GET /openapi.json)
+	// MUST document 503 Service Unavailable for strict-mode audit failures (and backup routes).
+	if isAPI && (method != "get" || (path != "/snowy/api/v1/status" && path != "/snowy/api/v1/openapi.json")) {
+		if _, has503 := responses["503"]; !has503 {
+			t.Errorf("%s missing 503 response documentation", opLabel)
+		}
 	}
 }
 
@@ -377,16 +774,25 @@ func hasSchemaDefinition(schema map[string]any) bool {
 	return false
 }
 
-func validateOperationSecurity(t *testing.T, opLabel string, rawSecurity any, definedSchemes map[string]bool) {
+func validateOperationSecurity(t *testing.T, path, opLabel string, rawSecurity any, definedSchemes map[string]bool) {
 	t.Helper()
 	secList, ok := rawSecurity.([]any)
 	if !ok {
 		return
 	}
+	allowEmptyAnon := path == "/snowy/metrics"
+	hasEmptyAnon := false
 	for _, entry := range secList {
 		secObj, ok := entry.(map[string]any)
-		if !ok || len(secObj) == 0 {
-			t.Errorf("operation %s security entry must reference a defined securityScheme", opLabel)
+		if !ok {
+			t.Errorf("operation %s security entry must be an object", opLabel)
+			continue
+		}
+		if len(secObj) == 0 {
+			if !allowEmptyAnon {
+				t.Errorf("operation %s security entry must reference a defined securityScheme", opLabel)
+			}
+			hasEmptyAnon = true
 			continue
 		}
 		for schemeName := range secObj {
@@ -395,6 +801,9 @@ func validateOperationSecurity(t *testing.T, opLabel string, rawSecurity any, de
 			}
 		}
 	}
+	if allowEmptyAnon && !hasEmptyAnon {
+		t.Errorf("operation %s must document optional anonymous security ({}) alongside bearerAuth", opLabel)
+	}
 }
 
 func validateJSONRefs(t *testing.T, root, node any, jsonPath string) {
@@ -402,7 +811,7 @@ func validateJSONRefs(t *testing.T, root, node any, jsonPath string) {
 	switch v := node.(type) {
 	case map[string]any:
 		if ref, ok := v["$ref"].(string); ok {
-			if !resolveLocalJSONPointer(root, ref) {
+			if _, ok := resolveLocalJSONPointerNode(root, ref); !ok {
 				t.Errorf("unresolved $ref %q at %s", ref, jsonPath)
 			}
 		}
@@ -416,22 +825,22 @@ func validateJSONRefs(t *testing.T, root, node any, jsonPath string) {
 	}
 }
 
-func resolveLocalJSONPointer(root any, ref string) bool {
+func resolveLocalJSONPointerNode(root any, ref string) (any, bool) {
 	if !strings.HasPrefix(ref, "#/") {
-		return false
+		return nil, false
 	}
 	cur := root
 	for part := range strings.SplitSeq(strings.TrimPrefix(ref, "#/"), "/") {
 		part = strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
 		obj, ok := cur.(map[string]any)
 		if !ok {
-			return false
+			return nil, false
 		}
 		next, exists := obj[part]
 		if !exists {
-			return false
+			return nil, false
 		}
 		cur = next
 	}
-	return true
+	return cur, true
 }

@@ -7,25 +7,29 @@ Defines the `/snowy/*` single-port namespace (landing page, health probes, OpenA
 ## Requirements
 
 ### Requirement: Unified /snowy Landing Page, Probes, and REST Namespace
-All non-S3 endpoints MUST live under `/snowy` on non-virtual-hosted requests so `snowy` remains the sole reserved top-level path: `GET /snowy` serves the static HTML status page, `GET /` redirects to `/snowy` ONLY when unauthenticated (`Authorization == ""`, `RawQuery == ""`) and `Accept` prefers `text/html` (else S3 `ListBuckets`), `/snowy/healthz` and `/snowy/readyz` serve probes, and `/snowy/api/v1/*` serves the Bearer JSON API.
+All non-S3 endpoints MUST live under `/snowy` on non-virtual-hosted requests: `GET /snowy` serves a minimal HTML landing page linking to `/snowy/api/v1/openapi.json` (no version or corruption counts), `GET /` redirects to `/snowy` ONLY when unauthenticated and `Accept` prefers `text/html`, `/snowy/healthz` returns `200 OK` liveness, `/snowy/readyz` returns `503` if SQLite fails, draining, or strict audit quorum is lost, and `/snowy/api/v1/*` serves REST.
 
 #### Scenario: Kubernetes readiness probe under /snowy
-- **WHEN** an unauthenticated probe client requests `GET /snowy/healthz` and `GET /snowy/readyz`
-- **THEN** `/snowy/healthz` returns `200 OK` immediately and `/snowy/readyz` verifies database responsiveness before returning `200 OK`
+- **WHEN** an unauthenticated probe client requests `GET /snowy/healthz` and `GET /snowy/readyz` during normal operation, during graceful shutdown drain, or while audit is in `strict` mode with all sinks failing versus multi-sink quorum intact
+- **THEN** `/snowy/healthz` returns `200 OK` immediately in all states, while `/snowy/readyz` returns `200 OK` when SQLite is responsive, the server is not draining, and strict-mode audit quorum is satisfied—returning `503 Service Unavailable` otherwise
+
+#### Scenario: Unauthenticated GET /snowy serves minimal landing page without version or corruption disclosure
+- **WHEN** an unauthenticated client requests `GET /snowy` (including while SQLite integrity records corrupted objects or blobs)
+- **THEN** the server responds with `200 OK` HTML containing the SnowyS3 title and a link to `/snowy/api/v1/openapi.json` without disclosing the server version or SQLite integrity/corruption counts
 
 #### Scenario: Unsigned non-browser GET / receives 403 AccessDenied instead of redirect
 - **WHEN** an S3 client without `Accept: text/html` sends an unsigned `GET /` without query parameters
 - **THEN** the server returns `403 AccessDenied` XML rather than `302 Found` to `/snowy`
 
 ### Requirement: Self-Documenting OpenAPI 3.1 Specification
-`GET /snowy/api/v1/openapi.json` SHALL serve an unauthenticated OpenAPI 3.1 specification (linked from `/snowy`) that automated feature tests validate against all registered `/snowy/api/v1/*` routes.
+`GET /snowy/api/v1/openapi.json` SHALL serve an unauthenticated OpenAPI 3.1 specification (linked from `/snowy`) with `info.version` dynamically injected from the server build version, documenting `HEAD` on probes/metrics, optional anonymous `/snowy/metrics` security, `503` on audited/backup routes, distinct input vs. response rule schemas, and bidirectional parity validated by automated feature tests.
 
 #### Scenario: OpenAPI document discovery
 - **WHEN** an HTTP client or coding agent requests `GET /snowy/api/v1/openapi.json`
-- **THEN** the server responds with `200 OK` and a valid OpenAPI 3.1 JSON document covering the Control-Plane API
+- **THEN** the server responds with `200 OK` and a valid OpenAPI 3.1 JSON document whose `info.version` matches the running server build version (never hardcoded `"0.1.0"`) and covers the Control-Plane API, probes, and metrics
 
 ### Requirement: Protected Prometheus Metrics at /snowy/metrics
-`GET /snowy/metrics` SHALL export `snowy_*` HTTP, S3 (`S3Op*` including Object Lock, encryption, Public Access Block, PolicyStatus, and Website), bucket, auth, scrubber, lifecycle, and audit metrics with bounded labels (NEVER keys, key MD5s, user IDs, IPs, or paths), pruning deleted buckets. Unless `--metrics-public`, it MUST return `401` unauth, `403` for `member`, and `200` for `auditor`/`admin`.
+`GET`/`HEAD /snowy/metrics` SHALL export `snowy_*` HTTP, S3, bucket, auth, scrubber, lifecycle, audit, webhook, and Go runtime metrics via OpenTelemetry Metrics SDK (`otel/sdk/metric` + `otel/exporters/prometheus` with bounded labels and deleted-bucket pruning), refreshing SQLite bucket/integrity metrics via a TTL-cached collector. Unless `--metrics-public`, it MUST share Control-Plane Bearer auth/audit helpers returning `401` unauth, `403` for `member`, and `200` for `auditor`/`admin`.
 
 #### Scenario: Unauthenticated metrics scrape rejected by default
 - **WHEN** `--metrics-public` is false and an unauthenticated caller requests `GET /snowy/metrics`
@@ -34,6 +38,10 @@ All non-S3 endpoints MUST live under `/snowy` on non-virtual-hosted requests so 
 #### Scenario: Member metrics scrape returns 403 Forbidden
 - **WHEN** `--metrics-public` is false and a `member` Bearer token requests `GET /snowy/metrics`
 - **THEN** the server responds with `403 Forbidden`
+
+#### Scenario: Repeated metrics scrapes reuse TTL-cached SQLite bucket and integrity snapshots
+- **WHEN** multiple `/snowy/metrics` scrapes occur within the integrity/bucket cache TTL window
+- **THEN** the registry serves the cached bucket and integrity counts without re-executing SQLite `ListBuckets` or `QueryIntegritySummary` on every scrape, and refreshes immediately after TTL expiry or explicit invalidation
 
 #### Scenario: Lifecycle execution increments bounded metrics and prunes on bucket delete
 - **WHEN** a lifecycle run expires objects, noncurrent versions, and incomplete multipart uploads on a bucket, and the bucket is later deleted
@@ -60,7 +68,7 @@ All non-S3 endpoints MUST live under `/snowy` on non-virtual-hosted requests so 
 - **THEN** `/snowy/metrics` increments `snowy_audit_events_total{category,outcome}`, `snowy_audit_sink_errors_total{sink}`, and (when all sinks fail) `snowy_audit_dropped_total` using only bounded enum labels without emitting object keys, user IDs, client IPs, webhook URLs, or filesystem paths
 
 ### Requirement: Trusted Reverse Proxy URL Resolution and Optional Static TLS
-Effective external base URL and client IP resolution MUST follow across `/snowy*` and `/` S3 handlers: (1) `--public-url`, (2) unambiguous `X-Forwarded-*` ONLY from `--trusted-proxies` (default `127.0.0.1/8,::1/128`), (3) `Host` (enforcing explicit `TrustHosts` from `--public-url`/`--allowed-hosts`, never `*` in production). `--tls-cert` and `--tls-key` MUST be paired or startup MUST fail, serving HTTPS with TLS 1.2+.
+Base URL and client IP resolution MUST follow: (1) `--public-url`, (2) `X-Forwarded-*` ONLY from `--trusted-proxies`, (3) `Host` (explicit `TrustHosts`, never `*` in prod). `--tls-cert` and `--tls-key` MUST be paired, serving TLS 1.2+ with atomic `SIGHUP` reload (`GetCertificate`, retaining prior cert on error) and `Strict-Transport-Security: max-age=<--hsts-max-age>` ONLY over native TLS (`r.TLS != nil`, `0` disables).
 
 #### Scenario: Untrusted remote peer cannot spoof X-Forwarded-Host
 - **WHEN** `--public-url` is unset and a non-loopback client outside `--trusted-proxies` sends `X-Forwarded-Host: evil.example`
@@ -70,12 +78,20 @@ Effective external base URL and client IP resolution MUST follow across `/snowy*
 - **WHEN** `snowy serve` is started with `--tls-cert` without `--tls-key`
 - **THEN** the server exits non-zero before binding the listener
 
+#### Scenario: TLS certificate hot-reloads atomically on SIGHUP and retains last valid cert on error
+- **WHEN** `--tls-cert` and `--tls-key` are replaced on disk with a corrupt PEM followed by a valid rotated certificate and `ReloadTLS` (`SIGHUP`) is triggered after each replacement
+- **THEN** the corrupt reload logs an error and continues serving the original certificate without dropping TLS, and the valid reload atomically switches subsequent TLS handshakes to the rotated certificate
+
+#### Scenario: HSTS header is emitted only over native TLS unless disabled
+- **WHEN** a server serves requests over native TLS with default `--hsts-max-age` (`31536000`), over native TLS with `--hsts-max-age=0`, and over plain HTTP (even with `X-Forwarded-Proto: https`)
+- **THEN** native TLS emits `Strict-Transport-Security: max-age=31536000` by default, omits the header when `--hsts-max-age=0`, and plain HTTP never emits `Strict-Transport-Security`
+
 ### Requirement: Control-Plane REST Resource Endpoints and Error Envelope
-`/snowy/api/v1/*` SHALL expose OpenAPI 3.1 endpoints for `bootstrap`, `login`, `logout`, `whoami`, `status` (with `audit` config/health), `auth/tokens`, `users`, `keys`, `buckets` (`object_lock_enabled`, `versioning_status`, `scan`, `grants`, `public-access-block`, `website`, `POST /buckets/{bucket}/lifecycle/run`, `DELETE ?force=true` with `bypass_governance`), `backups`, and `admin`-only `POST /encryption/rotate`, with uniform JSON errors and bidirectional OpenAPI parity.
+`/snowy/api/v1/*` SHALL expose OpenAPI 3.1 endpoints for `bootstrap`, `login`, `logout`, `whoami`, `status`, `auth/tokens`, `users`, `keys`, `buckets` (structured `cors_rules`, `versioning`, `lifecycle`, `lock`, `encryption`, `scan`, `grants`, `public-access-block`, `website`, `notifications`, `POST /lifecycle/run` with JSON `dry_run`, `DELETE ?force=true`), `backups`, `webhooks/{webhook}`, and `POST /encryption/rotate`.
 
 #### Scenario: Bidirectional OpenAPI coverage matches all registered Control-Plane routes
-- **WHEN** automated feature tests compare registered `/snowy/api/v1/*` routes against `/snowy/api/v1/openapi.json`
-- **THEN** every registered route and HTTP method has a matching OpenAPI operation and schema with zero phantom paths
+- **WHEN** automated feature tests compare registered `/snowy/api/v1/*` routes and `/snowy/{healthz,readyz,metrics}` endpoints against `/snowy/api/v1/openapi.json`
+- **THEN** every registered route, HTTP method (including `HEAD` on probes and metrics), path parameter, status code, and response/error schema matches OpenAPI 3.1 with zero phantom paths
 
 #### Scenario: Status endpoint reports audit configuration and sink health without leaking paths or secrets
 - **WHEN** a client requests `GET /snowy/api/v1/status`
@@ -83,7 +99,7 @@ Effective external base URL and client IP resolution MUST follow across `/snowy*
 
 #### Scenario: Control-Plane bucket creation with object_lock_enabled auto-enables versioning and rejects filetree
 - **WHEN** an authenticated caller sends `POST /snowy/api/v1/buckets` with `"object_lock_enabled": true` for a `cas` or `memory` bucket versus a `filetree` bucket
-- **THEN** the `cas`/`memory` request succeeds with `"object_lock_enabled": true` and `"versioning_status": "enabled"` (reflected on `GET /snowy/api/v1/buckets*`), while the `filetree` request fails with `422 Unprocessable Entity`
+- **THEN** the `cas`/`memory` request succeeds with `"object_lock_enabled": true`, `"versioning_status": "enabled"`, and `"cors_rules": []` (reflected on `GET /snowy/api/v1/buckets*`), while the `filetree` request fails with `422 Unprocessable Entity`
 
 #### Scenario: Force-deleting a non-empty bucket via Control Plane
 - **WHEN** an `admin` or bucket owner sends `DELETE /snowy/api/v1/buckets/{bucket}?force=true` on a bucket containing unlocked object versions, delete markers, tags, and active multipart uploads
@@ -94,42 +110,79 @@ Effective external base URL and client IP resolution MUST follow across `/snowy*
 - **THEN** plain `?force=true` returns `409 Conflict` on active `GOVERNANCE`, `?force=true&bypass_governance=true` deletes active `GOVERNANCE` versions (without `LegalHold: ON`) while still strictly returning `409 Conflict` if any version has active `COMPLIANCE` or `LegalHold: ON`, and invalid `bypass_governance` query usage returns `422 Unprocessable Entity`
 
 #### Scenario: On-demand lifecycle run honors dry_run, owner/admin RBAC, and reports skipped_locked_versions
-- **WHEN** a bucket owner or `admin` calls `POST /snowy/api/v1/buckets/{bucket}/lifecycle/run?dry_run=true` (or live) on an Object Lock-enabled bucket with locked noncurrent versions versus a non-owner `member`
-- **THEN** the owner/`admin` receives `200 OK` with a JSON breakdown including `"skipped_locked_versions"` (mutating no data under `dry_run=true`), while the non-owner `member` receives `403 Forbidden`
+- **WHEN** a bucket owner or `admin` calls `POST /snowy/api/v1/buckets/{bucket}/lifecycle/run` with JSON body `{"dry_run": true}` (or `{}`/empty body for live) on an Object Lock-enabled bucket with locked noncurrent versions versus a non-owner `member` or malformed JSON body
+- **THEN** the owner/`admin` receives `200 OK` with a JSON breakdown including `"skipped_locked_versions"` (mutating no data under `"dry_run": true`), malformed or unknown-field JSON fails with `400 Bad Request`, and the non-owner `member` receives `403 Forbidden`
 
 #### Scenario: Admin online encryption key rotation re-wraps envelopes and restricts non-admin callers
-- **WHEN** an `admin` sends `POST /snowy/api/v1/encryption/rotate` on a server running with a persistent `--secret-key` and `--previous-secret-keys` versus a `member`/`auditor` caller, a server without a persistent `--secret-key`, or a database containing an undecryptable row alongside valid previous-key rows
+- **WHEN** an `admin` sends `POST /snowy/api/v1/encryption/rotate` on a server running with a persistent `--master-key` and `--previous-master-keys` versus a `member`/`auditor` caller, a server without a persistent `--master-key`, or a database containing an undecryptable row alongside valid previous-key rows
 - **THEN** the `admin` receives `200 OK` with `{rewrapped_blobs, rewrapped_credentials, skipped_current}` when all rows succeed, receives `422 Unprocessable Entity` containing both `message` and committed progress plus `failed_blobs`/`failed_credentials` and up to 100 sample IDs per category in `failed_blob_ids`/`failed_credential_ids` when valid rows rotated and one or more rows could not be decrypted, non-`admin` callers receive `403 Forbidden`, and unkeyed/ephemeral servers reject rotation without mutating envelopes
 
 #### Scenario: Control-Plane public-access-block CRUD enforces RBAC, BlockPublicPolicy, and strict audit
 - **WHEN** an `admin`, bucket owner, `auditor`, or non-owner collaborator calls `GET`, `PUT`, and `DELETE /snowy/api/v1/buckets/{bucket}/public-access-block`, or attempts `POST`/`PATCH /snowy/api/v1/buckets` setting `anonymous_access` to `download`/`public` while `BlockPublicPolicy=true` or `--default-block-public-access=true`
-- **THEN** `admin` and owner can read/write/delete (`404` when unset on `GET`, `204` on idempotent `DELETE`), `auditor` holds read-only `GET` (`403` on `PUT`/`DELETE`), non-owner collaborators receive `403`, public `anonymous_access` mutations fail with `403 Forbidden`, and all calls emit `control` audit events (failing closed with `503` in `strict` mode)
+- **THEN** `admin` and owner can read/write/delete (`404` when unset on `GET`, `400` on unknown/malformed JSON, `413` on >64 KiB body, `204` on idempotent `DELETE`), `auditor` holds read-only `GET` (`403` on `PUT`/`DELETE`), non-owner collaborators receive `403`, public `anonymous_access` mutations fail with `403 Forbidden`, and all calls emit `control` audit events (failing closed with `503` in `strict` mode)
 
 #### Scenario: Control-Plane bucket website CRUD enforces RBAC, validation, OpenAPI parity, and strict audit
 - **WHEN** an `admin`, bucket owner, `auditor`, or non-owner collaborator calls `GET`, `PUT`, and `DELETE /snowy/api/v1/buckets/{bucket}/website`
-- **THEN** `admin` and owner can read/write/delete (`404` when unset on `GET`, `422` on invalid config, `204` on idempotent `DELETE`), `auditor` holds read-only `GET` (`403` on `PUT`/`DELETE`), non-owner collaborators receive `403`, OpenAPI 3.1 documents all methods and schemas, and all calls emit `control` audit events (failing closed with `503` in `strict` mode) while live `WebsiteServe` emits `data_read` (`anonymous`) with zero SQLite writes
+- **THEN** `admin` and owner can read/write/delete (`404` when unset on `GET`, `400` on unknown/malformed JSON, `413` on >64 KiB body, `422` with `errors` map on invalid config, `204` on idempotent `DELETE`), `auditor` holds read-only `GET` (`403` on `PUT`/`DELETE`), non-owner collaborators receive `403`, OpenAPI 3.1 documents all methods and schemas, and all calls emit `control` audit events (failing closed with `503` in `strict` mode) while live `WebsiteServe` emits `data_read` (`anonymous`) with zero SQLite writes
+
+### Requirement: Paginated Control-Plane Collection Envelopes and Strict JSON Decoding
+All Control-Plane collection `GET` endpoints SHALL return `{"items": [...], "next_cursor": "..."}` (`items` always `[]`; `next_cursor` omitted on final page) with `?limit=` (`1..1000`, default `100`) and opaque `?cursor=` (`422` on invalid values). Config/run JSON endpoints MUST enforce strict decoding (`DisallowUnknownFields`, trailing-token check, `64 KiB` or `512 KiB` lifecycle cap) returning `400`, `413`, or `422` with `errors`.
+
+#### Scenario: Paginated collection envelopes enforce deterministic cursor traversal and bounds
+- **WHEN** an authorized caller queries any collection endpoint (`/users`, `/buckets`, `/keys`, `/auth/tokens`, `/backups`, `/webhooks`, `/buckets/{bucket}/grants`, `/webhooks/{webhook}/deliveries`) with `?limit=2`, follows `next_cursor` until omitted, or supplies invalid `?limit=0`, `?limit=1001`, or malformed/cross-resource `?cursor=`
+- **THEN** each page returns `{"items": [...]}` (with `"items": []` when empty and `next_cursor` only when more items remain), iterating without duplicates or gaps, and invalid `limit` or `cursor` values fail with `422 Unprocessable Entity` carrying field-level `errors`
+
+#### Scenario: Duplicate resource creation returns 409 Conflict uniformly
+- **WHEN** a caller attempts to create a duplicate user (`POST /users`), S3 key name (`POST /keys`), API token name (`POST /auth/tokens`), login session token name (`POST /login`), bucket (`POST /buckets`), or webhook (`POST /webhooks`)
+- **THEN** every endpoint rejects the collision with `409 Conflict`
+
+### Requirement: Control-Plane Bucket Versioning, Lifecycle, Object Lock, and Encryption Endpoints
+`/snowy/api/v1/buckets/{bucket}` SHALL expose `GET|PUT /versioning`, `GET|PUT|DELETE /lifecycle`, `GET|PUT /lock`, and `GET|PUT|DELETE /encryption` with `admin`/owner write RBAC, `auditor` read-only `GET`, and `control` audit. Optional discrete configs supporting `DELETE` (`public-access-block`, `website`, `lifecycle`, `encryption`) MUST return `404` on `GET` when unset, while always-present state/rule resources (`versioning`, `lock`, `notifications`) MUST always return `200 OK`.
+
+#### Scenario: Control-Plane bucket versioning, lifecycle, lock, and encryption CRUD enforces invariants and audit
+- **WHEN** an `admin`, bucket owner, `auditor`, or non-owner collaborator calls `GET|PUT /buckets/{bucket}/versioning`, `GET|PUT|DELETE /buckets/{bucket}/lifecycle`, `GET|PUT /buckets/{bucket}/lock`, and `GET|PUT|DELETE /buckets/{bucket}/encryption`
+- **THEN** `admin` and owner can read and mutate (`404` when unset on `GET /lifecycle` and `GET /encryption`; `200` default state on `GET /versioning` and `GET /lock`; `409 Conflict` on `filetree` unsupported or versioning/Object Lock state conflicts; `422` when enabling SSE-S3 without a master key or on invalid fields with `{"message", "errors"}`; `400` on malformed/unknown JSON; `413` on oversized bodies), `auditor` holds read-only `GET` (`403` on mutations), non-owner collaborators receive `403`, and every call emits structured `control` audit events (failing closed with `503` in `strict` mode)
 
 ### Requirement: Zero-Downtime Previous Secret Keys Configuration
-`snowy serve` SHALL accept `--previous-secret-keys` (`SNOWY_SERVER_PREVIOUS_SECRET_KEYS` / `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE`, comma-separated old master keys, redacted from logs and error responses) to decrypt existing `s3_credentials.secret_access_key` (`internal/s3auth.SecretCodec`) and `blobs.wrapped_dek` (`internal/sse.KeyRing`) rows during master key rotation while encrypting all newly created credentials and DEKs under the current `--secret-key`.
+`snowy serve` SHALL accept `--previous-master-keys` (`--previous-master-keys-file`, `SNOWY_SERVER_PREVIOUS_MASTER_KEYS` / `SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE`, comma-separated old master keys, redacted from logs and error responses) to decrypt existing `s3_credentials.secret_access_key` (`internal/s3auth.SecretCodec`) and `blobs.wrapped_dek` (`internal/sse.KeyRing`) rows during master key rotation while encrypting all newly created credentials and DEKs under the current `--master-key`.
 
 #### Scenario: Server transparently decrypts previous-key credentials and SSE-S3 blobs while writing with current key
-- **WHEN** a server starts with a new `--secret-key` and `--previous-secret-keys` containing the previous master key
-- **THEN** existing SigV4 credentials and `SSE-S3` objects encrypted under the previous key remain readable without downtime, and newly created credentials and `SSE-S3` blobs are encrypted exclusively under the current `--secret-key`
+- **WHEN** a server starts with a new `--master-key` and `--previous-master-keys` containing the previous master key
+- **THEN** existing SigV4 credentials and `SSE-S3` objects encrypted under the previous key remain readable without downtime, and newly created credentials and `SSE-S3` blobs are encrypted exclusively under the current `--master-key`
 
 #### Scenario: Previous secret keys are redacted from startup errors and logs
-- **WHEN** `--previous-secret-keys` contains an invalid key or startup logs server configuration
-- **THEN** no raw key material from `--secret-key` or `--previous-secret-keys` ever appears in logs or error messages
+- **WHEN** `--previous-master-keys` contains an invalid key or startup logs server configuration
+- **THEN** no raw key material from `--master-key` or `--previous-master-keys` ever appears in logs or error messages
 
 ### Requirement: Twelve-Factor Structured Diagnostic Logging
-SnowyS3 SHALL emit all diagnostic `slog` records strictly to `stderr`, configurable via `--log-level` (`debug|info|warn|error`, default `info`) and `--log-format` (`text|json`, default `json` in prod, `text` in `--dev`). One unified logger MUST be wired into `laravel.App`, `internal/server/`, `internal/s3/`, `handlers/`, and background workers via `slog.*Context(ctx, ...)` to correlate `request_id`/`run_id`/`job_id`/`workflow_run` and optional `trace_id`/`span_id` while redacting secrets.
+SnowyS3 SHALL emit all diagnostic `slog` records strictly to `stderr` via the scoped logger (suppressing unstructured banners/notices in `json` mode), configurable via `--log-level`, `--log-format`, and opt-in `--access-log`. One unified logger MUST correlate `request_id` end-to-end across Control Plane, S3, Website, metrics, and notifications, redact secrets, and log targeted failure diagnostics across auth, SSE, storage/SQLite, website 5xx, background jobs/workflows, and shutdown.
 
 #### Scenario: Production defaults to JSON info logs on stderr and --dev defaults to text
-- **WHEN** `snowy serve` starts without `--log-format` in production versus under `--dev`
-- **THEN** production emits structured JSON `slog` records at `info` level to `stderr` (never `stdout`) with all secrets redacted, while `--dev` emits `text` `slog` records to `stderr`
+- **WHEN** `snowy serve` starts without `--log-format` in production (`json`) versus under `--dev` (`text`)
+- **THEN** production emits strictly valid structured JSON `slog` records at `info` level to `stderr` (never `stdout`, suppressing unstructured banners and formatting bootstrap notices as valid JSON) with all secrets redacted, while `--dev` emits `text` `slog` records to `stderr`
 
 #### Scenario: S3 and Control-Plane internal errors log structured diagnostics correlated by request_id
-- **WHEN** an S3 or Control-Plane request triggers a 5xx, CAS, SSE, or SQLite error
-- **THEN** the server logs a structured `slog` error record to `stderr` carrying the matching `request_id` (and `trace_id`/`span_id` when present) without exposing raw credentials or customer keys
+- **WHEN** an S3, Website, or Control-Plane request triggers a 5xx, auth lockout, CAS/SQLite/quota, SSE decrypt, metrics, or outbound notification delivery error
+- **THEN** the server logs a structured `slog` record to `stderr` carrying the matching `request_id` (and `trace_id`/`span_id` when tracing is active) without exposing raw credentials, master keys, or customer keys
+
+#### Scenario: Opt-in HTTP access logging emits structured request records when enabled
+- **WHEN** `snowy serve` runs with `--access-log=true` (`SNOWY_SERVER_ACCESS_LOG=true`) versus default `--access-log=false`
+- **THEN** `--access-log=true` emits one structured `slog` access record per completed HTTP request to `stderr` (`plane`, `method`, `path`, `status`, `bytes`, `duration_ms`, `request_id`, `remote_ip`), while `--access-log=false` omits routine access lines
+
+#### Scenario: Unexpected background worker or scheduler exit logs structured error
+- **WHEN** the in-process queue worker or scheduler exits with a non-context-canceled error while the server is running
+- **THEN** the server logs a structured `slog` error record to the configured logger rather than silently discarding the error
+
+### Requirement: Opt-In OpenTelemetry Tracing Across Control Plane and S3
+SnowyS3 SHALL support opt-in OpenTelemetry OTLP trace export configured explicitly via `--otel-endpoint`, `--otel-service-name`, `--otel-sample-ratio`, and `--otel-headers` (`SNOWY_SERVER_OTEL_*`), sharing one tracer provider across Control-Plane routes/DB/jobs/workflows and S3/Website HTTP boundary spans with zero overhead and zero environment leakage when unset.
+
+#### Scenario: OTel tracing remains inactive with zero overhead when unconfigured
+- **WHEN** `snowy serve` runs without `--otel-endpoint` or `SNOWY_SERVER_OTEL_ENDPOINT` (even if unrelated process `OTEL_*` variables exist)
+- **THEN** no OTLP exporter is initialized, no spans are exported, and HTTP/S3 requests execute with no-op tracing
+
+#### Scenario: Opt-in OTel tracing correlates Control-Plane, S3, and Website spans with JSON logs
+- **WHEN** tracing is enabled via `--otel-endpoint` (or an injected `TracerProvider`) and clients issue Control-Plane, S3, and Static Website requests
+- **THEN** both Control-Plane and S3/Website handlers emit spans on the shared tracer provider carrying operation, bucket, HTTP status, and `request_id` attributes, and structured `slog` records emitted during those requests automatically include matching `trace_id` and `span_id` fields
 
 ### Requirement: Dedicated Off-SQLite Append-Only Audit Subsystem
 SnowyS3 SHALL implement a dedicated append-only JSONL audit subsystem (`internal/audit/`, `schema_version: 1`, `"stream": "audit"`) that MUST NEVER write audit rows to SQLite, preserving lock-free zero-SQLite-write `GET`/`Range` reads and surviving SQLite corruption or `--db-dir` exhaustion. Audit scope SHALL be selectable via `--audit-level` (`off|control|mutations|all`, defaulting to `mutations` in prod and `off` in `--dev`, always overridable).
@@ -143,11 +196,15 @@ SnowyS3 SHALL implement a dedicated append-only JSONL audit subsystem (`internal
 - **THEN** each read emits a `data_read` JSONL audit record with accurate `actor.auth_type` (`sigv4`, `anonymous`, or `presigned`), `bytes_out`, and `request_id`, while performing zero SQLite writes during `GET`/`Range` serving
 
 ### Requirement: Canonical Audit JSONL Schema and Trace Correlation
-Every audit JSONL record SHALL emit `schema_version: 1`, `"stream": "audit"`, UTC `RFC3339Nano` `timestamp`, `stage` (`intent|outcome`), `request_id`/`run_id`, `category`, `action`, `actor` (`user_id`, `access_key_id`, `auth_type`), `source_ip`, bounded `user_agent`, target/byte/status/error/duration telemetry, security flags (`bypass_governance`, `sse_mode`, `force_delete`), and optional `trace_id`/`span_id` from active OTel or W3C `traceparent` context.
+Every audit JSONL record SHALL emit `schema_version: 1`, `"stream": "audit"`, UTC `RFC3339Nano` `timestamp`, `stage`, `request_id`/`run_id`, `category`, `action`, `actor`, `source_ip`, bounded `user_agent`, Control-Plane target identity (`resource_type`, `resource_id`), S3 target/byte/status/error/duration fields, security flags (`bypass_governance`, `sse_mode`, `force_delete`), and optional `trace_id`/`span_id`.
 
 #### Scenario: Canonical JSONL record captures resource, byte, status, and security context fields
-- **WHEN** an audited S3 or Control-Plane mutation completes with SSE encryption, governance bypass, or force bucket deletion
-- **THEN** the JSONL record carries `category` (`control|data_mutation|data_read|system_mutation`), `bucket`, `key`, `version_id`, `blob_hash`, `bytes_in`, `bytes_out`, `status_code`, `error_code`, `duration_ms`, and applicable `bypass_governance`, `sse_mode`, and `force_delete` fields
+- **WHEN** an audited S3 or Control-Plane mutation completes with SSE encryption, governance bypass, force bucket deletion, or a target Control-Plane resource (user, bucket, key, token, grant, backup, webhook)
+- **THEN** the JSONL record carries `category` (`control|data_mutation|data_read|system_mutation`), `resource_type` and `resource_id` for Control-Plane resources, `bucket`, `key`, `version_id`, `blob_hash`, `bytes_in`, `bytes_out`, `status_code`, `error_code`, `duration_ms`, and applicable `bypass_governance`, `sse_mode`, and `force_delete` fields
+
+#### Scenario: Control-Plane backup creation cross-links with Backup.Create audit events
+- **WHEN** an `admin` invokes `POST /snowy/api/v1/backups`
+- **THEN** both the `ControlPlane.CreateBackup` (`control`) and `Backup.Create` (`system_mutation`) audit records carry the shared `request_id` and `run_id` / backup `resource_id`
 
 #### Scenario: Incoming W3C traceparent correlates audit records via trace_id and span_id
 - **WHEN** an audited HTTP request includes a valid W3C `traceparent` header (or an active OpenTelemetry span context)
@@ -176,64 +233,82 @@ Outbound webhooks SHALL use `internal/webhook.Client` enforcing HTTPS-by-default
 - **THEN** every blocked IP, rebinding lookup, and `3xx` redirect fails closed without contacting forbidden targets, while endpoints inside `--webhook-allowed-cidrs` succeed with TLS SNI preserved and response reads capped at `64 KiB`
 
 ### Requirement: Audit Delivery Modes, Multi-Sink Quorum, and Strict Fail-Closed Guards
-`--audit-mode` SHALL support `best-effort` (default, 1-stage `outcome`, fail-open with drop/error counters, rate-limited `slog.Error`, and `audit.healthy: false`) and `strict` (2-stage `intent` with file `fsync` before execution plus `outcome` after). Multi-sink quorum succeeds if at least one sink succeeds; if all sinks fail on `intent` under `strict`, HTTP requests MUST fail pre-mutation with `503 Service Unavailable` (S3 XML or JSON) while `/snowy/healthz` and `/snowy/readyz` remain exempt.
+`--audit-mode` SHALL support `best-effort` (default, 1-stage `outcome`, fail-open) and `strict` (2-stage `intent` with file `fsync` before execution plus `outcome` after). Multi-sink quorum succeeds if at least one sink succeeds; if all fail on `intent` under `strict`, HTTP requests MUST return `503`, background/offline mutators MUST abort pre-mutation, `/snowy/readyz` MUST return `503` while quorum is lost, and `/snowy/healthz` MUST stay `200`.
 
 #### Scenario: Best-effort sink failure preserves request availability and surfaces degraded status
 - **WHEN** `--audit-mode=best-effort` is active and all configured audit sinks fail during `PutObject`
-- **THEN** `PutObject` still succeeds, `snowy_audit_sink_errors_total` and `snowy_audit_dropped_total` increment, a rate-limited `slog.Error` is emitted to `stderr`, and `GET /snowy/api/v1/status` reports `audit.healthy: false`
+- **THEN** `PutObject` still succeeds, `snowy_audit_sink_errors_total` and `snowy_audit_dropped_total` increment, a rate-limited `slog.Error` is emitted to `stderr`, `GET /snowy/api/v1/status` reports `audit.healthy: false`, and `/snowy/readyz` remains `200 OK`
 
 #### Scenario: Strict mode aborts audited mutations pre-execution with 503 while keeping probes reachable
-- **WHEN** `--audit-mode=strict` is active and all configured audit sinks fail before an S3 `PutObject` or Control-Plane `POST /snowy/api/v1/buckets`
-- **THEN** the server rejects `PutObject` with `503 ServiceUnavailable` S3 XML and `POST /snowy/api/v1/buckets` with JSON `503 Service Unavailable` without creating the object or bucket, while `GET /snowy/healthz` and `GET /snowy/readyz` still return `200 OK`
+- **WHEN** `--audit-mode=strict` is active and all configured audit sinks fail before an S3 `PutObject`, Control-Plane `POST /snowy/api/v1/buckets`, or background mutator run
+- **THEN** the server rejects `PutObject` with `503 ServiceUnavailable` S3 XML and `POST /snowy/api/v1/buckets` with JSON `503 Service Unavailable` without creating the object or bucket, aborts strict-audited background mutations pre-execution, returns `503 Service Unavailable` from `GET /snowy/readyz` while strict quorum is lost, and keeps `GET /snowy/healthz` reachable at `200 OK`
 
 #### Scenario: Strict mode multi-sink quorum survives single-sink outage
 - **WHEN** `--audit-mode=strict` is configured with both `file` and `stdout` sinks and the `file` sink fails while `stdout` succeeds
-- **THEN** audited operations continue succeeding with both `"intent"` and `"outcome"` records written to `stdout` while `snowy_audit_sink_errors_total{sink="file"}` increments
+- **THEN** audited operations continue succeeding with both `"intent"` and `"outcome"` records written to `stdout`, `/snowy/readyz` stays `200 OK`, and `snowy_audit_sink_errors_total{sink="file"}` increments
+
+#### Scenario: Background reapers, scan workflow, declarative bootstrap, and offline rotate-key emit system_mutation audits
+- **WHEN** `ReapExpiredMultipartUploads`, `ReapExpiredS3Credentials`, `ScanBucketWorkflow`, startup declarative bootstrap, or offline `snowy encryption rotate --offline` execute with auditing enabled
+- **THEN** each emits structured `system_mutation` audit events (with pre-execution `intent` checks in strict mode) and surfaces any `EmitOutcome` failures via metrics and diagnostic logs
 
 ### Requirement: Hard-Coded Audit Secret Denylist and HKDF-SHA256 PII Redaction
-Audit records MUST enforce a hard-coded, non-disableable denylist excluding `Authorization`, SigV4 signatures, `X-Amz-Signature`, `X-Amz-Security-Token`, `SSE-C` keys, Bearer tokens, cookies, passwords, master keys, and bodies. `--audit-redact-pii` (`none|hmac|omit`, default `none`) SHALL govern `key` and `source_ip`, using HKDF-SHA256 (`info="snowys3-audit-pii-hmac-v1"`) from `--secret-key` for `hmac-sha256:<hex>` digests; startup MUST fail if `hmac` lacks persistent `--secret-key`.
+Audit and diagnostic log scrubbing MUST enforce a hard-coded denylist excluding `Authorization`, SigV4 signatures, `X-Amz-Signature`, `X-Amz-Security-Token`, `SSE-C` keys, Bearer tokens, bare `snowy_tok_`/`snowy_setup_` tokens, cookies, passwords, master keys, and bodies. `--audit-redact-pii` (`none|hmac|omit`) SHALL govern `key` and `source_ip` via HKDF-SHA256 (`"snowys3-audit-pii-hmac-v1"`) from `--master-key`, failing startup if `hmac` lacks `--master-key`.
 
 #### Scenario: Secrets and SSE-C keys never leak into audit logs regardless of PII setting
-- **WHEN** clients send requests containing Bearer tokens, passwords, SigV4 `Authorization` headers, presigned `X-Amz-Signature` query parameters, or `x-amz-server-side-encryption-customer-key` headers
-- **THEN** none of those secret values or request/response bodies appear anywhere in emitted audit JSONL records
+- **WHEN** clients send requests or internal logs/errors contain Bearer tokens, bare `snowy_tok_` or `snowy_setup_` tokens, passwords, SigV4 `Authorization` headers, presigned `X-Amz-Signature` query parameters, or `x-amz-server-side-encryption-customer-key` headers
+- **THEN** none of those secret values or request/response bodies appear anywhere in emitted audit JSONL records or diagnostic logs
 
 #### Scenario: PII redaction modes apply verbatim, deterministic HKDF-HMAC, or omission to key and source_ip
-- **WHEN** identical uploads occur under `--audit-redact-pii=hmac` (with a persistent `--secret-key`) versus `--audit-redact-pii=omit`
+- **WHEN** identical uploads occur under `--audit-redact-pii=hmac` (with a persistent `--master-key`) versus `--audit-redact-pii=omit`
 - **THEN** `hmac` replaces `key` and `source_ip` with deterministic `hmac-sha256:<hex>` digests (identical across repeated events and matching `snowy audit hash`) with zero cleartext leakage, while `omit` removes `key` and `source_ip` from the JSONL records
 
 #### Scenario: Startup fails closed when hmac PII redaction lacks a persistent secret key
-- **WHEN** `snowy serve` is configured with `--audit-redact-pii=hmac` and no persistent `--secret-key` (even under `--dev`)
+- **WHEN** `snowy serve` is configured with `--audit-redact-pii=hmac` and no persistent `--master-key` (even under `--dev`)
 - **THEN** startup fails non-zero before binding the listener
 
 ### Requirement: Admin-Managed Webhook Targets, Encrypted Secrets, and Key Rotation
-SnowyS3 SHALL persist admin-managed webhook targets in `webhooks` (Migration `0010`: slug `name`, ARN `arn:snowy:webhook::<name>`, `url`, `encrypted_secret`, `encrypted_auth_token`, `enabled`, timestamps) via `/snowy/api/v1/webhooks` with OpenAPI 3.1 parity and `control` audit. Optional credentials MUST use HKDF-SHA256 (`"snowy-webhook-secret-v1"`) AES-256-GCM encryption (`--secret-key`/`--previous-secret-keys`, `422` if unkeyed in `!Dev`, zeroed after use) and rotate in `rewrapped_webhooks`.
+SnowyS3 SHALL persist admin-managed webhook targets in `webhooks` (`name`, ARN `arn:snowy:webhook::<name>`, `url`, `encrypted_secret`, `encrypted_auth_token`, `enabled`, timestamps) via `/snowy/api/v1/webhooks` and `/webhooks/{webhook}` with OpenAPI 3.1 parity and `control` audit. Optional credentials MUST use HKDF-SHA256 (`"snowy-webhook-secret-v1"`) AES-256-GCM encryption (`422` if unkeyed in `!Dev`, zeroed after use) and rotate in `rewrapped_webhooks`.
 
 #### Scenario: Admin manages webhook targets, tests live signed s3:TestEvent delivery, and rotates master keys
-- **WHEN** an `admin` creates a webhook target with a `whsec_` signing secret and Bearer auth token, triggers `POST /snowy/api/v1/webhooks/{name}/test` against healthy, `500`, `302`, and SSRF-blocked destinations, and rotates the master secret key online via `POST /snowy/api/v1/encryption/rotate` and offline via `snowy rotate-key`
+- **WHEN** an `admin` creates a webhook target with a `whsec_` signing secret and Bearer auth token, triggers `POST /snowy/api/v1/webhooks/{webhook}/test` against healthy, `500`, `302`, and SSRF-blocked destinations, and rotates the master secret key online via `POST /snowy/api/v1/encryption/rotate` and offline via `snowy rotate-key`
 - **THEN** the healthy ping delivers valid AWS S3 `s3:TestEvent` JSON with CloudEvents `ce-*` headers, Standard Webhooks HMAC signature, and Bearer token; `500`, `302`, and SSRF failures return `200 OK` with `delivered: false` and sanitized `error` (never leaking secrets or query credentials); and both online and offline rotation re-wrap `webhooks.{encrypted_secret,encrypted_auth_token}` (`rewrapped_webhooks`) so subsequent pings succeed after retiring previous keys
 
 #### Scenario: Production server without persistent secret key rejects storing encrypted webhook credentials
-- **WHEN** `snowy serve` runs without `--dev` and without `--secret-key` and an `admin` calls `POST /snowy/api/v1/webhooks` or `PATCH /snowy/api/v1/webhooks/{name}` supplying `secret` or `auth_token`
+- **WHEN** `snowy serve` runs without `--dev` and without `--master-key` and an `admin` calls `POST /snowy/api/v1/webhooks` or `PATCH /snowy/api/v1/webhooks/{webhook}` supplying `secret` or `auth_token`
 - **THEN** the Control Plane rejects the request with `422 Unprocessable Entity` without persisting plaintext credentials, while still allowing unauthenticated HTTPS webhook targets with empty `secret` and `auth_token`
 
 #### Scenario: Webhook auth_token rejects control characters without echoing the token
-- **WHEN** an `admin` calls `POST /snowy/api/v1/webhooks` or `PATCH /snowy/api/v1/webhooks/{name}` with an `auth_token` containing ASCII or Unicode control characters (`\r`, `\n`, `\x00`..`\x1f`, `\x7f`)
+- **WHEN** an `admin` calls `POST /snowy/api/v1/webhooks` or `PATCH /snowy/api/v1/webhooks/{webhook}` with an `auth_token` containing ASCII or Unicode control characters (`\r`, `\n`, `\x00`..`\x1f`, `\x7f`)
 - **THEN** the Control Plane rejects the request with `422 Unprocessable Entity` without persisting the token or echoing its raw value in the error response
 
 ### Requirement: Synchronous Live Webhook Test Ping
-`POST /snowy/api/v1/webhooks/{name}/test` (`admin` only) SHALL send a synchronous AWS S3 `s3:TestEvent` JSON body with CloudEvents v1.0 Binary headers (`ce-specversion`, `ce-id`, `ce-source`, `ce-type: s3.TestEvent`, `ce-time`), optional Standard Webhooks HMAC signature, and optional Bearer token via the SSRF-hardened `webhook.Client`, returning `200 OK` `{delivered, status_code, latency_ms, error}` without leaking secrets or query credentials.
+`POST /snowy/api/v1/webhooks/{webhook}/test` (`admin` only) SHALL send a synchronous AWS S3 `s3:TestEvent` JSON body with CloudEvents v1.0 Binary headers (`ce-specversion`, `ce-id`, `ce-source`, `ce-type: s3.TestEvent`, `ce-time`), optional Standard Webhooks HMAC signature, and optional Bearer token via the SSRF-hardened `webhook.Client`, returning `200 OK` `{delivered, status_code, latency_ms, error}` without leaking secrets or query credentials.
 
 #### Scenario: Live test ping validates signing, CloudEvents headers, and sanitized fault reporting
-- **WHEN** an `admin` calls `POST /snowy/api/v1/webhooks/{name}/test` for a target pointing at a healthy receiver versus one returning `500`, `302`, or blocked by SSRF policy
+- **WHEN** an `admin` calls `POST /snowy/api/v1/webhooks/{webhook}/test` for a target pointing at a healthy receiver versus one returning `500`, `302`, or blocked by SSRF policy
 - **THEN** healthy delivery returns `200 OK` with `delivered: true` and valid `s3:TestEvent`, CloudEvents, HMAC, and Bearer headers, whereas failures return `200 OK` with `delivered: false` and sanitized `error` omitting credentials and URL query strings
 
 ### Requirement: Pure In-Memory Bucket Event Dispatcher, Control-Plane Notification API, and Bounded Metrics
-SnowyS3 SHALL deliver bucket event notifications via a pure in-memory dispatcher (`internal/notifications`, zero hot-path SQLite writes, `--webhook-queue-size`/`--webhook-concurrency`, graceful shutdown drain, 5-attempt exponential retries with capped `Retry-After`, fast-fail on non-retryable `4xx`/`3xx`, 100-entry per-target ring) with Control-Plane `/buckets/{bucket}/notifications` & `/webhooks/{name}/deliveries`, OpenAPI 3.1 parity, `409` delete guard, and bounded webhook metrics.
+SnowyS3 SHALL deliver bucket event notifications via a pure in-memory dispatcher (`internal/notifications`, zero hot-path SQLite writes, `--webhook-queue-size`/`--webhook-concurrency`, graceful shutdown drain, 5-attempt exponential retries with capped `Retry-After`, fast-fail on `4xx`/`3xx`, 100-entry ring) with `/buckets/{bucket}/notifications` & paginated `/webhooks/{webhook}/deliveries`, OpenAPI 3.1 parity, `409` delete guard, and bounded webhook metrics.
 
 #### Scenario: In-memory dispatcher handles retries, fast-fail, redirect block, read-only SQLite, graceful drain, and 409 delete guard
-- **WHEN** S3 events match bucket rules targeting healthy, `500`, `429` (`Retry-After`), `400`, `302`, disabled, and read-only SQLite-backed webhook targets, an operator queries `/snowy/api/v1/webhooks/{name}/deliveries` and `/snowy/metrics`, attempts `DELETE /snowy/api/v1/webhooks/{name}` while referenced, and initiates graceful shutdown
-- **THEN** dispatch performs zero SQLite writes, retries transient `500`/`429` errors to success, fast-fails `400` and blocked `302` after one attempt, skips disabled targets cleanly, drains queued deliveries on shutdown, exposes bounded ring records and Prometheus counters/gauges, and rejects deleting referenced targets with `409 Conflict` until bucket rules are cleared
+- **WHEN** S3 events match bucket rules targeting healthy, `500`, `429` (`Retry-After`), `400`, `302`, disabled, and read-only SQLite-backed webhook targets, an operator queries `/snowy/api/v1/webhooks/{webhook}/deliveries` and `/snowy/metrics`, attempts `DELETE /snowy/api/v1/webhooks/{webhook}` while referenced, and initiates graceful shutdown
+- **THEN** dispatch performs zero SQLite writes, retries transient `500`/`429` errors to success, fast-fails `400` and blocked `302` after one attempt, skips disabled targets cleanly, drains queued deliveries on shutdown, exposes paginated ring records (`{"items": [...]}`) and Prometheus counters/gauges, and rejects deleting referenced targets with `409 Conflict` until bucket rules are cleared
 
 #### Scenario: Webhook transport failures never disclose destination URLs in delivery history, test responses, or failure logs
-- **WHEN** an outbound webhook delivery or `POST /snowy/api/v1/webhooks/{name}/test` encounters a transport or policy failure (DNS failure, timeout, connection refused, TLS failure, invalid URL, or dial-time SSRF block) and an `admin` or `auditor` inspects `GET /snowy/api/v1/webhooks/{name}/deliveries`, the `/test` response, or structured server failure logs
+- **WHEN** an outbound webhook delivery or `POST /snowy/api/v1/webhooks/{webhook}/test` encounters a transport or policy failure (DNS failure, timeout, connection refused, TLS failure, invalid URL, or dial-time SSRF block) and an `admin` or `auditor` inspects `GET /snowy/api/v1/webhooks/{webhook}/deliveries`, the `/test` response, or structured server failure logs
 - **THEN** `last_error`, `/test` `error`, and failure logs report only a generic failure reason category without exposing the destination scheme, host, IP, port, path, query string, or credentials
+
+### Requirement: Rate Limiting on Expensive Control-Plane Operations
+Expensive Control-Plane mutations (`POST /snowy/api/v1/encryption/rotate`, `POST /snowy/api/v1/backups`, `POST /snowy/api/v1/webhooks/{webhook}/test`, `POST /snowy/api/v1/buckets/{bucket}/scan`, and `POST /snowy/api/v1/buckets/{bucket}/lifecycle/run`) SHALL enforce per-actor and global rate limits via `go.laravel.com/rate` after authorization, returning `429 Too Many Requests` with `Retry-After` and `X-RateLimit-*` headers when exceeded, and documenting `429` in `/snowy/api/v1/openapi.json`.
+
+#### Scenario: Bursting expensive admin endpoints triggers 429 with Retry-After after authorization
+- **WHEN** an authorized `admin` (or bucket owner for `scan` and `lifecycle/run`) exceeds the per-minute rate limit on `POST /encryption/rotate`, `POST /backups`, `POST /webhooks/{webhook}/test`, `POST /buckets/{bucket}/scan`, or `POST /buckets/{bucket}/lifecycle/run`, versus an unauthorized `member` caller
+- **THEN** the unauthorized caller receives `403 Forbidden` without consuming rate-limit quota, while the bursting authorized caller receives `429 Too Many Requests` with a positive `Retry-After` header and recovers cleanly once the window elapses
+
+### Requirement: Bounded Graceful Shutdown Drain
+`snowy serve` graceful shutdown SHALL share one `--shutdown-timeout` deadline (default `10s`) across HTTP draining, bounded active HTTP handler teardown, background worker draining (`queue:work` and `schedule:work`), and notification draining (logging warnings instead of hanging indefinitely on stuck handlers or workers), while bounding the shutdown SQLite snapshot under `--shutdown-backup-timeout` (default `10s`) and WAL checkpointing (`<= 5s`).
+
+#### Scenario: Background worker exceeding shutdown budget logs a warning instead of hanging forever
+- **WHEN** a server receives a shutdown signal while a background worker goroutine does not exit within `--shutdown-timeout`
+- **THEN** the shutdown sequence logs a structured warning and proceeds to close resources instead of blocking indefinitely

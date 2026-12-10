@@ -228,10 +228,12 @@ func GenerateVersionID() (string, error) {
 
 // ValidateVersioningStatus validates a target bucket versioning status ("enabled" or "suspended").
 // Reverting a bucket to "unversioned" is not permitted.
-func ValidateVersioningStatus(status string) error {
+func ValidateVersioningStatus(status VersioningStatus) error {
 	switch status {
 	case VersioningEnabled, VersioningSuspended:
 		return nil
+	case VersioningUnversioned:
+		return fmt.Errorf("%w: invalid versioning status %q", ErrInvalidArgument, status)
 	default:
 		return fmt.Errorf("%w: invalid versioning status %q", ErrInvalidArgument, status)
 	}

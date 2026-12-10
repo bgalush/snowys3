@@ -27,8 +27,8 @@ func (e *EncryptionRotatePartialError) Error() string {
 }
 
 // RotateEncryptionKeys re-wraps all blobs.wrapped_dek and encv1: s3_credentials
-// encrypted under any configured --previous-secret-keys onto the current persistent
-// --secret-key in bounded batches (admin-only).
+// encrypted under any configured --previous-master-keys onto the current persistent
+// --master-key in bounded batches (admin-only).
 //
 // When one or more rows cannot be decrypted or have invalid metadata, rotation still
 // commits all decryptable rows and returns both the partial sse.RotateResult and an
@@ -42,11 +42,14 @@ func RotateEncryptionKeys(ctx context.Context) (sse.RotateResult, error) {
 	}); err != nil {
 		return sse.RotateResult{}, err
 	}
+	if err := enforceExpensiveActionRateLimit(ctx, "encryption_rotate", adminRotateActorLimit, adminRotateGlobalLimit); err != nil {
+		return sse.RotateResult{}, err
+	}
 
 	svc := services.From(ctx)
 	if svc == nil || svc.SSEKeyRing == nil || svc.S3SecretCodec == nil || svc.WebhookSecretCodec == nil ||
 		!svc.SSEKeyRing.HasPersistentKey() || !svc.S3SecretCodec.HasPersistentKey() || !svc.WebhookSecretCodec.HasPersistentKey() {
-		return sse.RotateResult{}, web.Errorf(http.StatusUnprocessableEntity, "Encryption key rotation requires a persistent --secret-key.")
+		return sse.RotateResult{}, web.Errorf(http.StatusUnprocessableEntity, "Encryption key rotation requires a persistent --master-key.")
 	}
 
 	if svc.RotateMu != nil {
@@ -63,7 +66,7 @@ func RotateEncryptionKeys(ctx context.Context) (sse.RotateResult, error) {
 		case errors.Is(err, sse.ErrRotationRequiresPersistentKey),
 			errors.Is(err, sse.ErrMissingSecretKey),
 			errors.Is(err, webhook.ErrMissingSecretKey):
-			return res, web.Errorf(http.StatusUnprocessableEntity, "Encryption key rotation requires a persistent --secret-key.")
+			return res, web.Errorf(http.StatusUnprocessableEntity, "Encryption key rotation requires a persistent --master-key.")
 		case errors.Is(err, sse.ErrPartialRotation),
 			errors.Is(err, sse.ErrDEKDecryptFailed),
 			errors.Is(err, sse.ErrInvalidWrappedDEK),
@@ -72,6 +75,14 @@ func RotateEncryptionKeys(ctx context.Context) (sse.RotateResult, error) {
 			errors.Is(err, s3auth.ErrInvalidSecretFormat),
 			errors.Is(err, webhook.ErrSecretDecrypt),
 			errors.Is(err, webhook.ErrInvalidSecretFormat):
+			actionLogger(ctx).WarnContext(ctx, "online encryption key rotation encountered undecryptable rows",
+				"rewrapped_blobs", res.RewrappedBlobs,
+				"rewrapped_credentials", res.RewrappedCredentials,
+				"rewrapped_webhooks", res.RewrappedWebhooks,
+				"failed_blobs", res.FailedBlobs,
+				"failed_credentials", res.FailedCredentials,
+				"failed_webhooks", res.FailedWebhooks,
+			)
 			msg := "Unable to decrypt one or more stored keys with the configured current and previous secret keys."
 			if res.HasProgressOrFailures() {
 				return res, &EncryptionRotatePartialError{
@@ -81,8 +92,15 @@ func RotateEncryptionKeys(ctx context.Context) (sse.RotateResult, error) {
 			}
 			return res, web.Errorf(http.StatusUnprocessableEntity, "%s", msg)
 		default:
+			actionLogger(ctx).ErrorContext(ctx, "online encryption key rotation failed", "error", err)
 			return res, err
 		}
 	}
+	actionLogger(ctx).InfoContext(ctx, "online encryption key rotation completed",
+		"rewrapped_blobs", res.RewrappedBlobs,
+		"rewrapped_credentials", res.RewrappedCredentials,
+		"rewrapped_webhooks", res.RewrappedWebhooks,
+		"skipped_current", res.SkippedCurrent,
+	)
 	return res, nil
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/internal/webhook"
+	"github.com/bgalush/snowys3/middleware"
 	"github.com/bgalush/snowys3/models"
 )
 
@@ -62,11 +63,11 @@ func validWebhookName() validation.Rule {
 
 // Index handles GET /snowy/api/v1/webhooks.
 func Index(r *web.Request) *web.Response {
-	list, err := actions.ListWebhooks(r)
+	page, err := actions.ListWebhooksPage(r, actions.ExtractPageQuery(r.URL.Query()))
 	if err != nil {
 		return web.Fail(err)
 	}
-	return web.JSON(list)
+	return web.JSON(page)
 }
 
 // Store handles POST /snowy/api/v1/webhooks.
@@ -87,26 +88,27 @@ func Store(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
+	middleware.SetAuditResource(r, "webhook", view.Name)
 	return web.Created(view)
 }
 
-// Show handles GET /snowy/api/v1/webhooks/{name}.
+// Show handles GET /snowy/api/v1/webhooks/{webhook}.
 func Show(r *web.Request) *web.Response {
-	view, err := actions.GetWebhook(r, r.PathValue("name"))
+	view, err := actions.GetWebhook(r, r.PathValue("webhook"))
 	if err != nil {
 		return web.Fail(err)
 	}
 	return web.JSON(view)
 }
 
-// Update handles PATCH /snowy/api/v1/webhooks/{name}.
+// Update handles PATCH /snowy/api/v1/webhooks/{webhook}.
 func Update(r *web.Request) *web.Response {
 	form, err := r.Validate[UpdateWebhook]()
 	if err != nil {
 		return web.Fail(err)
 	}
 
-	view, err := actions.UpdateWebhook(r, r.PathValue("name"), actions.UpdateWebhookInput{
+	view, err := actions.UpdateWebhook(r, r.PathValue("webhook"), actions.UpdateWebhookInput{
 		SetURL:         form.URL.Present,
 		URL:            form.URL.Value,
 		SetEnabled:     form.Enabled.Present,
@@ -124,9 +126,9 @@ func Update(r *web.Request) *web.Response {
 	return web.JSON(view)
 }
 
-// Destroy handles DELETE /snowy/api/v1/webhooks/{name}.
+// Destroy handles DELETE /snowy/api/v1/webhooks/{webhook}.
 func Destroy(r *web.Request) *web.Response {
-	if err := actions.DeleteWebhook(r, r.PathValue("name")); err != nil {
+	if err := actions.DeleteWebhook(r, r.PathValue("webhook")); err != nil {
 		return web.Fail(err)
 	}
 	return web.NoContent()

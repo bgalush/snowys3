@@ -2,6 +2,7 @@ package sse
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -58,11 +59,13 @@ func (r RotateResult) HasProgressOrFailures() bool {
 		r.FailedWebhooks > 0
 }
 
-// CredentialRewrapper re-wraps an encv1: S3 credential secret onto the current master key.
-// Implemented by *s3auth.SecretCodec once ReencodeSecret is exposed.
+// CredentialRewrapper upgrades legacy plain: values or re-wraps encv1: S3
+// credential secrets and session tokens onto the current persistent master key.
+// Implemented by *s3auth.SecretCodec.
 type CredentialRewrapper interface {
 	HasPersistentKey() bool
 	ReencodeSecret(accessKeyID string, userID int64, stored string) (newStored string, rotated bool, err error)
+	ReencodeSessionToken(accessKeyID string, userID int64, stored string) (newStored string, rotated bool, err error)
 }
 
 // WebhookRewrapper re-wraps an encv1: webhook signing secret or auth token onto the current master key.
@@ -85,16 +88,19 @@ type blobRotateUpdate struct {
 }
 
 type credRotateRow struct {
-	ID              int64  `db:"id"`
-	UserID          int64  `db:"user_id"`
-	AccessKeyID     string `db:"access_key_id"`
-	SecretAccessKey string `db:"secret_access_key"`
+	ID              int64   `db:"id"`
+	UserID          int64   `db:"user_id"`
+	AccessKeyID     string  `db:"access_key_id"`
+	SecretAccessKey string  `db:"secret_access_key"`
+	SessionToken    *string `db:"session_token"`
 }
 
 type credRotateUpdate struct {
 	id        int64
 	oldStored string
 	newStored string
+	oldToken  *string
+	newToken  *string
 }
 
 type webhookRotateRow struct {
@@ -354,21 +360,36 @@ func rotateCredentialBatchLoop(
 	dryRun bool,
 	res *RotateResult,
 ) (firstRowErr error, fatalErr error) {
+	hasSessionTokenCol, err := tableHasColumn(ctx, "s3_credentials", "session_token")
+	if err != nil {
+		return nil, fmt.Errorf("sse: inspect s3_credentials schema: %w", err)
+	}
+
 	var lastID int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return firstRowErr, err
 		}
 
-		rows, err := db.Select[credRotateRow](ctx, `
+		query := `
 			SELECT id, user_id, access_key_id, secret_access_key
 			FROM s3_credentials
-			WHERE secret_access_key LIKE 'encv1:%' AND id > ?
+			WHERE id > ?
 			ORDER BY id ASC
 			LIMIT ?
-		`, lastID, batchSize)
+		`
+		if hasSessionTokenCol {
+			query = `
+				SELECT id, user_id, access_key_id, secret_access_key, session_token
+				FROM s3_credentials
+				WHERE id > ?
+				ORDER BY id ASC
+				LIMIT ?
+			`
+		}
+		rows, err := db.Select[credRotateRow](ctx, query, lastID, batchSize)
 		if err != nil {
-			return firstRowErr, fmt.Errorf("sse: query encrypted s3_credentials: %w", err)
+			return firstRowErr, fmt.Errorf("sse: query s3_credentials: %w", err)
 		}
 		if len(rows) == 0 {
 			return firstRowErr, nil
@@ -388,7 +409,7 @@ func rotateCredentialBatchLoop(
 			if dryRun {
 				res.RewrappedCredentials += int64(len(updates))
 			} else {
-				applied, err := applyCredentialUpdates(ctx, gate, updates)
+				applied, err := applyCredentialUpdates(ctx, gate, updates, hasSessionTokenCol)
 				if err != nil {
 					return firstRowErr, err
 				}
@@ -407,7 +428,7 @@ func prepareCredentialUpdates(credCodec CredentialRewrapper, rows []credRotateRo
 	updates = make([]credRotateUpdate, 0, len(rows))
 
 	for _, row := range rows {
-		newStored, rotated, err := credCodec.ReencodeSecret(row.AccessKeyID, row.UserID, row.SecretAccessKey)
+		newStored, secretRotated, err := credCodec.ReencodeSecret(row.AccessKeyID, row.UserID, row.SecretAccessKey)
 		if err != nil {
 			failedIDs = append(failedIDs, row.ID)
 			if firstErr == nil {
@@ -415,7 +436,26 @@ func prepareCredentialUpdates(credCodec CredentialRewrapper, rows []credRotateRo
 			}
 			continue
 		}
-		if !rotated {
+
+		newToken := row.SessionToken
+		tokenRotated := false
+		if row.SessionToken != nil && *row.SessionToken != "" {
+			rotatedToken, changed, tokErr := credCodec.ReencodeSessionToken(row.AccessKeyID, row.UserID, *row.SessionToken)
+			if tokErr != nil {
+				failedIDs = append(failedIDs, row.ID)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("sse: rewrap credential %d session_token: %w", row.ID, tokErr)
+				}
+				continue
+			}
+			if changed {
+				tokenRotated = true
+				t := rotatedToken
+				newToken = &t
+			}
+		}
+
+		if !secretRotated && !tokenRotated {
 			skipped++
 			continue
 		}
@@ -423,21 +463,35 @@ func prepareCredentialUpdates(credCodec CredentialRewrapper, rows []credRotateRo
 			id:        row.ID,
 			oldStored: row.SecretAccessKey,
 			newStored: newStored,
+			oldToken:  row.SessionToken,
+			newToken:  newToken,
 		})
 	}
 	return updates, skipped, failedIDs, firstErr
 }
 
-func applyCredentialUpdates(ctx context.Context, gate *sqlitex.WriterGate, updates []credRotateUpdate) (int64, error) {
+func applyCredentialUpdates(ctx context.Context, gate *sqlitex.WriterGate, updates []credRotateUpdate, hasSessionTokenCol bool) (int64, error) {
 	now := rotateNowUTC(ctx)
 	return sqlitex.WriteValue(ctx, gate, func(txCtx context.Context) (int64, error) {
 		var applied int64
 		for _, u := range updates {
-			execRes, err := db.Exec(txCtx, `
-				UPDATE s3_credentials
-				SET secret_access_key = ?, updated_at = ?
-				WHERE id = ? AND secret_access_key = ?
-			`, u.newStored, now, u.id, u.oldStored)
+			var (
+				execRes sql.Result
+				err     error
+			)
+			if hasSessionTokenCol {
+				execRes, err = db.Exec(txCtx, `
+					UPDATE s3_credentials
+					SET secret_access_key = ?, session_token = ?, updated_at = ?
+					WHERE id = ? AND secret_access_key = ? AND session_token IS ?
+				`, u.newStored, u.newToken, now, u.id, u.oldStored, u.oldToken)
+			} else {
+				execRes, err = db.Exec(txCtx, `
+					UPDATE s3_credentials
+					SET secret_access_key = ?, updated_at = ?
+					WHERE id = ? AND secret_access_key = ?
+				`, u.newStored, now, u.id, u.oldStored)
+			}
 			if err != nil {
 				return applied, fmt.Errorf("sse: update s3_credentials %d: %w", u.id, err)
 			}

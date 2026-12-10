@@ -70,7 +70,7 @@ In `--dev` mode:
 - A temporary data directory is created automatically and removed on exit (unless `--data-dir` / `SNOWY_SERVER_DATA_DIR` is explicitly set).
 - Default bucket type is `memory` (override with `--default-bucket-type cas` or `filetree`).
 - An ephemeral dev `admin` account is seeded and printed to `stderr` on startup.
-- An ephemeral random 32-byte `SSE-S3` KEK is generated in memory and plaintext HTTP `SSE-C` is permitted for local testing (in production, `SSE-S3` requires persistent `--secret-key` and `SSE-C` requires HTTPS).
+- An ephemeral random 32-byte `SSE-S3` KEK is generated in memory and plaintext HTTP `SSE-C` is permitted for local testing (in production, `SSE-S3` requires persistent `--master-key` and `SSE-C` requires HTTPS).
 - Diagnostic logs default to human-readable `text` on `stderr` and `--audit-level` defaults to `off` (production defaults to `json` diagnostics on `stderr` and `--audit-level=mutations` JSONL audit records on `stdout`).
 
 Endpoints served on the single HTTP port (`127.0.0.1:9000` by default):

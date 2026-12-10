@@ -29,7 +29,7 @@ func TestStoreVersioningTransitionsAndFiletreeRejection(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateBucket(filetree): %v", err)
 	}
-	for _, st := range []string{storage.VersioningEnabled, storage.VersioningSuspended} {
+	for _, st := range []storage.VersioningStatus{storage.VersioningEnabled, storage.VersioningSuspended} {
 		err := h.store.SetBucketVersioning(h.ctx, "ft-ver", st)
 		if !errors.Is(err, storage.ErrInvalidBucketState) {
 			t.Fatalf("filetree SetBucketVersioning(%s) err = %v, want ErrInvalidBucketState", st, err)
@@ -64,14 +64,14 @@ func TestStoreVersioningTransitionsAndFiletreeRejection(t *testing.T) {
 			}
 
 			// Invalid target statuses rejected (including reverting to unversioned).
-			for _, bad := range []string{"", storage.VersioningUnversioned, "Enabled", "bogus"} {
+			for _, bad := range []storage.VersioningStatus{"", storage.VersioningUnversioned, "Enabled", "bogus"} {
 				if err := h.store.SetBucketVersioning(h.ctx, b1, bad); !errors.Is(err, storage.ErrInvalidArgument) {
 					t.Fatalf("SetBucketVersioning(%s, %q) err = %v, want ErrInvalidArgument", b1, bad, err)
 				}
 			}
 
 			// unversioned -> enabled -> suspended -> enabled
-			for _, want := range []string{
+			for _, want := range []storage.VersioningStatus{
 				storage.VersioningEnabled,
 				storage.VersioningEnabled, // idempotent
 				storage.VersioningSuspended,

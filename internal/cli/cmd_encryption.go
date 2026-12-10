@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+
+	"github.com/bgalush/snowys3/bootstrap"
+	"github.com/bgalush/snowys3/internal/audit"
 )
 
 type encryptionRotateResult struct {
@@ -41,48 +44,152 @@ func newEncryptionCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "encryption",
 		Short: "Manage at-rest encryption and master key rotation",
+		Long: "Manage at-rest encryption key rotation for stored SSE-S3 data encryption keys,\n" +
+			"S3 credentials, and webhook secrets—either online against a running server or\n" +
+			"offline directly against SQLite using `--offline`.",
+		Example: "  # Rotate keys online against a running server\n" +
+			"  snowy encryption rotate\n\n" +
+			"  # Rotate keys offline while snowy serve is stopped\n" +
+			"  snowy encryption rotate --offline --data-dir /var/lib/snowy \\\n" +
+			"    --master-key-file ./new.key --previous-master-keys-file ./old.key",
 	}
 	cmd.AddCommand(newEncryptionRotateCmd())
 	return cmd
 }
 
+var (
+	onlineRotateOnlyFlags  = []string{"addr", "token", "profile", "ca-cert", "insecure"}
+	offlineRotateOnlyFlags = []string{
+		"data-dir", "db-dir",
+		"master-key", "master-key-file",
+		"previous-master-keys", "previous-master-keys-file",
+		"dry-run", "log-level", "log-format",
+		"audit-level", "audit-log-path", "audit-stdout",
+	}
+)
+
 func newEncryptionRotateCmd() *cobra.Command {
-	var cFlags clientFlagValues
+	var offline bool
+	var offlineFlags rotateKeyFlagValues
 
 	cmd := &cobra.Command{
 		Use:   "rotate",
-		Short: "Re-wrap stored SSE-S3 DEKs, S3 credentials, and webhook secrets onto the server's current master key",
-		Args:  cobra.NoArgs,
+		Short: "Re-wrap stored SSE-S3 DEKs, S3 credentials, and webhook secrets onto the current master key",
+		Long: "Re-wrap stored SSE-S3 DEKs, S3 credentials, and webhook secrets onto the current\n" +
+			"master encryption key.\n\n" +
+			"By default, this command sends POST /snowy/api/v1/encryption/rotate to the\n" +
+			"Control Plane (admin token required). Pass --offline to rotate SQLite directly\n" +
+			"while `snowy serve` is stopped (acquires exclusive db/snowy.lock). Online client\n" +
+			"flags and --offline local flags cannot be mixed.",
+		Example: "  # Online rotation via Control Plane (server configured with --master-key and --previous-master-keys)\n" +
+			"  snowy encryption rotate -o json\n\n" +
+			"  # Offline dry-run preview against local SQLite\n" +
+			"  snowy encryption rotate --offline --dry-run --data-dir /var/lib/snowy \\\n" +
+			"    --master-key-file ./new.key --previous-master-keys-file ./old.key\n\n" +
+			"  # Offline rotation with audit log file\n" +
+			"  snowy encryption rotate --offline --data-dir /var/lib/snowy \\\n" +
+			"    --master-key-file ./new.key --previous-master-keys-file ./old.key \\\n" +
+			"    --audit-log-path /var/log/snowy/audit.jsonl -o json",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
-			if err != nil {
+			if err := validateRotateModeFlags(cmd.Flags(), offline); err != nil {
 				return err
 			}
-
-			var res encryptionRotateResult
-			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/encryption/rotate", nil, &res); err != nil {
-				var apiErr *APIError
-				if errors.As(err, &apiErr) && len(apiErr.RawBody) > 0 {
-					var partial encryptionRotateResult
-					if json.Unmarshal(apiErr.RawBody, &partial) == nil && partial.hasProgressOrFailures() {
-						_ = renderEncryptionRotateResultTo(cmd.ErrOrStderr(), cfg.Output, partial)
-					}
-				}
-				return err
+			if offline {
+				return runEncryptionRotateOffline(cmd, &offlineFlags)
 			}
-			return renderEncryptionRotateResult(cmd, cfg.Output, res)
+			return runEncryptionRotateOnline(cmd)
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
+	bindClientFlags(cmd, false)
+	cmd.Flags().BoolVar(&offline, "offline", false, "Rotate SQLite directly on disk while snowy serve is stopped")
+	offlineFlags.bindOffline(cmd.Flags())
+	_ = cmd.RegisterFlagCompletionFunc("log-level", completeLogLevels)
+	_ = cmd.RegisterFlagCompletionFunc("log-format", completeLogFormats)
+	_ = cmd.RegisterFlagCompletionFunc("audit-level", completeAuditLevels)
 	return cmd
 }
 
-func renderEncryptionRotateResult(cmd *cobra.Command, format OutputFormat, res encryptionRotateResult) error {
-	return renderEncryptionRotateResultTo(cmd.OutOrStdout(), format, res)
+func validateRotateModeFlags(fs *pflag.FlagSet, offline bool) error {
+	if offline {
+		for _, name := range onlineRotateOnlyFlags {
+			if fs.Changed(name) {
+				return usageErrorf("--%s cannot be used with --offline", name)
+			}
+		}
+		return nil
+	}
+	for _, name := range offlineRotateOnlyFlags {
+		if fs.Changed(name) {
+			return usageErrorf("--%s requires --offline", name)
+		}
+	}
+	return nil
 }
 
-func renderEncryptionRotateResultTo(w io.Writer, format OutputFormat, res encryptionRotateResult) error {
+func runEncryptionRotateOnline(cmd *cobra.Command) error {
+	cfg, client, err := authenticatedClient(cmd)
+	if err != nil {
+		return err
+	}
+
+	var res encryptionRotateResult
+	if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/encryption/rotate", nil, &res); err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && len(apiErr.RawBody) > 0 {
+			var partial encryptionRotateResult
+			if json.Unmarshal(apiErr.RawBody, &partial) == nil && partial.hasProgressOrFailures() {
+				if cfg.Output == OutputJSON {
+					return withErrorDetails(err, partial)
+				}
+				_ = renderEncryptionRotateResultTo(cmd.ErrOrStderr(), lookupEnv(cmd), cfg.Output, partial)
+			}
+		}
+		return err
+	}
+	if cfg.Output == OutputTable && cfg.Quiet {
+		return nil
+	}
+	return renderEncryptionRotateResult(cmd, cfg.Output, res)
+}
+
+func runEncryptionRotateOffline(cmd *cobra.Command, flags *rotateKeyFlagValues) error {
+	if f := lookupCmdFlagAny(cmd, "output"); f != nil && f.Changed {
+		flags.output = f.Value.String()
+	}
+	cfg, err := ResolveRotateKeyConfig(cmd.Flags(), flags, lookupEnv(cmd))
+	if err != nil {
+		return usageError(err.Error())
+	}
+	auditToStdout := cfg.AuditLevel != string(audit.LevelOff) && (cfg.AuditLogPath == "" || cfg.AuditStdout)
+	res, err := runOfflineRotateKey(cmd, cfg)
+	if err != nil {
+		if res.hasProgressOrFailures() {
+			if cfg.Output == OutputJSON {
+				return withErrorDetails(err, res)
+			}
+			_ = renderEncryptionRotateResultTo(cmd.ErrOrStderr(), lookupEnv(cmd), cfg.Output, res)
+		}
+		return err
+	}
+	if auditToStdout {
+		if cfg.LogFormat != bootstrap.LogFormatJSON && !isQuiet(cmd) {
+			return renderEncryptionRotateResultTo(cmd.ErrOrStderr(), lookupEnv(cmd), cfg.Output, res)
+		}
+		return nil
+	}
+	if cfg.Output == OutputTable && isQuiet(cmd) {
+		return nil
+	}
+	return renderEncryptionRotateResult(cmd, cfg.Output, res)
+}
+
+func renderEncryptionRotateResult(cmd *cobra.Command, format OutputFormat, res encryptionRotateResult) error {
+	return renderEncryptionRotateResultTo(cmd.OutOrStdout(), lookupEnv(cmd), format, res)
+}
+
+func renderEncryptionRotateResultTo(w io.Writer, lookup envLookup, format OutputFormat, res encryptionRotateResult) error {
 	if format != OutputTable {
 		return WriteStructured(w, format, res)
 	}
@@ -113,7 +220,7 @@ func renderEncryptionRotateResultTo(w io.Writer, format OutputFormat, res encryp
 	if len(res.FailedWebhookNames) > 0 {
 		rows = append(rows, [2]string{"FAILED_WEBHOOK_NAMES", strings.Join(res.FailedWebhookNames, ",")})
 	}
-	return WriteKeyValueTable(w, os.LookupEnv, rows)
+	return WriteKeyValueTable(w, lookup, rows)
 }
 
 func joinInt64s(ids []int64) string {

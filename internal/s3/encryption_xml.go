@@ -2,13 +2,13 @@ package s3
 
 import (
 	"encoding/xml"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
 	"github.com/bgalush/snowys3/internal/sse"
+	"github.com/bgalush/snowys3/internal/storage"
 )
 
 const (
@@ -44,7 +44,7 @@ const (
 )
 
 // ErrServerSideEncryptionConfigurationNotFound indicates a bucket has no default encryption configuration.
-var ErrServerSideEncryptionConfigurationNotFound = errors.New("the server side encryption configuration was not found")
+var ErrServerSideEncryptionConfigurationNotFound = storage.ErrServerSideEncryptionConfigurationNotFound
 
 // ServerSideEncryptionConfigurationNotFoundError returns a canonical S3
 // 404 ServerSideEncryptionConfigurationNotFoundError APIError.

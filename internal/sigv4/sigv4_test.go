@@ -51,12 +51,20 @@ func newTestCredential(t *testing.T, accessKey, secret string, sessionToken *str
 	if err != nil {
 		t.Fatalf("EncodeSecret: %v", err)
 	}
+	var storedToken *string
+	if sessionToken != nil && *sessionToken != "" {
+		encTok, tokErr := codec.EncodeSessionToken(accessKey, 42, *sessionToken)
+		if tokErr != nil {
+			t.Fatalf("EncodeSessionToken: %v", tokErr)
+		}
+		storedToken = &encTok
+	}
 	return s3auth.NewCredential(models.S3Credential{
 		ID:              1,
 		UserID:          42,
 		AccessKeyID:     accessKey,
 		SecretAccessKey: stored,
-		SessionToken:    sessionToken,
+		SessionToken:    storedToken,
 	}, models.User{
 		ID:       42,
 		Username: "tester",
@@ -156,6 +164,7 @@ func buildUnsignedChunkedStream(chunks [][]byte, trailers map[string]string) []b
 }
 
 func TestOfficialAWSSigV4TestVectors(t *testing.T) {
+	t.Parallel()
 	cred := newTestCredential(t, awsTestAccessKey, awsTestSecretKey, nil, false)
 	resolver := staticResolver(cred)
 	baseTime := time.Date(2013, 5, 24, 0, 0, 0, 0, time.UTC)
@@ -358,6 +367,7 @@ func TestOfficialAWSSigV4TestVectors(t *testing.T) {
 }
 
 func TestCanonicalURIAndVirtualHostedAndHeaders(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		requestURI string
@@ -410,6 +420,7 @@ func TestCanonicalURIAndVirtualHostedAndHeaders(t *testing.T) {
 }
 
 func TestHeaderAuthSecurityAndEdgeCases(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	sessTok := "session-tok-abc123"
 	longCred := newTestCredential(t, "AKIALONGTERM123456", "secret-longterm-1234567890", nil, false)
@@ -622,6 +633,7 @@ func makePresignedRequest(t *testing.T, method, host, rawPath, extraQuery, acces
 }
 
 func TestPresignedURLVerificationAndRejections(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	sessTok := "presign-session-token"
 	cred := newTestCredential(t, "AKIAPRESIGN123456", "presign-secret-key-0123456789", nil, false)
@@ -720,6 +732,7 @@ func computeChecksumBase64(t *testing.T, alg storage.ChecksumAlgorithm, data []b
 }
 
 func TestAWSChunkedSignedAndUnsignedTrailersAndValidatorIntegration(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
 	amzDate := now.Format(ISO8601BasicFormat)
 	scope := Scope{Date: now.Format(DateScopeFormat), Region: awsTestRegion, Service: RequiredService}
@@ -889,6 +902,7 @@ func TestAWSChunkedSignedAndUnsignedTrailersAndValidatorIntegration(t *testing.T
 }
 
 func TestAWSChunkedAttacksAndDoSCaps(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
 	amzDate := now.Format(ISO8601BasicFormat)
 	scope := Scope{Date: now.Format(DateScopeFormat), Region: awsTestRegion, Service: RequiredService}
@@ -1149,6 +1163,7 @@ func (f *failOnReadReader) Read(p []byte) (int, error) {
 }
 
 func TestPostPolicyVerificationAndSecurity(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
 	amzDate := now.Format(ISO8601BasicFormat)
 	scope := Scope{Date: now.Format(DateScopeFormat), Region: awsTestRegion, Service: RequiredService}
@@ -1537,6 +1552,7 @@ func TestPostPolicyVerificationAndSecurity(t *testing.T) {
 }
 
 func TestVerifyHeaderAWSChunkedContentEncodingValidation(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
 	const secret = "chunked-enc-secret-0123456789"
 	cred := newTestCredential(t, "AKIAENCTEST", secret, nil, false)
@@ -1613,6 +1629,7 @@ func TestVerifyHeaderAWSChunkedContentEncodingValidation(t *testing.T) {
 }
 
 func TestVerifyPresignedDuplicateSecurityTokenHeaderRejected(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
 	sessTok := "sts-presign-dup-token"
 	cred := newTestCredential(t, "AKIASTSPRESIGN", "secret-presign-key-1234567890", &sessTok, false)

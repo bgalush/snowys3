@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 
 	"github.com/bgalush/snowys3/internal/sqlitex"
@@ -21,6 +22,7 @@ type Config struct {
 	CASDir           string
 	BucketsDir       string
 	FreeSpaceFunc    func(dir string) (int64, error) // defaults to layout.FreeSpace
+	Logger           *slog.Logger
 }
 
 // ReserveRequest describes an upload/copy reservation before payload streaming.
@@ -65,6 +67,12 @@ func NewManager(cfg Config) *Manager {
 		cfg:                   cfg,
 		inFlightBucketBytes:   make(map[int64]int64),
 		inFlightBucketObjects: make(map[int64]int64),
+	}
+}
+
+func (m *Manager) logWarn(ctx context.Context, msg string, args ...any) {
+	if m != nil && m.cfg.Logger != nil {
+		m.cfg.Logger.WarnContext(ctx, msg, args...)
 	}
 }
 
@@ -140,6 +148,14 @@ func (m *Manager) Reserve(ctx context.Context, req ReserveRequest, snapFn func(c
 	// 1. Disk Free-Space Floor (persistent kinds cas & filetree when DiskMinFreeBytes > 0).
 	if m.cfg.DiskMinFreeBytes > 0 && req.StorageType != storage.StorageMemory {
 		if err := m.checkDiskFloorLocked(req.StorageType, knownPhysical); err != nil {
+			if errors.Is(err, storage.ErrInsufficientStorage) {
+				m.logWarn(ctx, "storage write rejected: disk free-space floor reached",
+					"bucket_id", req.BucketID,
+					"storage_type", string(req.StorageType),
+					"requested_bytes", knownPhysical,
+					"min_free_bytes", m.cfg.DiskMinFreeBytes,
+				)
+			}
 			return nil, err
 		}
 	}
@@ -147,22 +163,42 @@ func (m *Manager) Reserve(ctx context.Context, req ReserveRequest, snapFn func(c
 	// 2. Global Cap (physical bytes coexist during staging before old payload is released).
 	if req.StorageType == storage.StorageMemory {
 		if m.cfg.MemoryMaxBytes > 0 && knownPhysical > m.cfg.MemoryMaxBytes-snap.GlobalMemUsed-m.inFlightMemBytes {
+			m.logWarn(ctx, "storage write rejected: global memory quota exceeded",
+				"bucket_id", req.BucketID,
+				"requested_bytes", knownPhysical,
+				"limit_bytes", m.cfg.MemoryMaxBytes,
+			)
 			return nil, storage.ErrQuotaExceeded
 		}
 	} else {
 		if m.cfg.DiskMaxBytes > 0 && knownPhysical > m.cfg.DiskMaxBytes-snap.GlobalDiskUsed-m.inFlightDiskBytesLocked() {
+			m.logWarn(ctx, "storage write rejected: global disk quota exceeded",
+				"bucket_id", req.BucketID,
+				"storage_type", string(req.StorageType),
+				"requested_bytes", knownPhysical,
+				"limit_bytes", m.cfg.DiskMaxBytes,
+			)
 			return nil, storage.ErrQuotaExceeded
 		}
 	}
 
 	// 3. Per-Bucket max_bytes (logical net increase over replaced object/part).
 	if snap.BucketMaxBytes > 0 && netBucketBytes > snap.BucketMaxBytes-snap.CommittedBytes-m.inFlightBucketBytes[req.BucketID] {
+		m.logWarn(ctx, "storage write rejected: bucket byte quota exceeded",
+			"bucket_id", req.BucketID,
+			"net_bytes", netBucketBytes,
+			"limit_bytes", snap.BucketMaxBytes,
+		)
 		return nil, storage.ErrQuotaExceeded
 	}
 
 	// 4. Per-Bucket max_objects.
 	if req.IsNewObject && snap.BucketMaxObjects > 0 {
 		if 1 > snap.BucketMaxObjects-snap.CommittedObjects-m.inFlightBucketObjects[req.BucketID] {
+			m.logWarn(ctx, "storage write rejected: bucket object quota exceeded",
+				"bucket_id", req.BucketID,
+				"limit_objects", snap.BucketMaxObjects,
+			)
 			return nil, storage.ErrQuotaExceeded
 		}
 	}

@@ -1,10 +1,10 @@
 # Verify fail-fast server config validation and restore non-TTY confirmation guards.
 
-env SNOWY_SERVER_SECRET_KEY_FILE=$WORK/missing-secret.txt
+env SNOWY_SERVER_MASTER_KEY_FILE=$WORK/missing-secret.txt
 ! snowy serve
-stderr 'SNOWY_SERVER_SECRET_KEY_FILE'
+stderr 'SNOWY_SERVER_MASTER_KEY_FILE'
 
-env SNOWY_SERVER_SECRET_KEY_FILE=
+env SNOWY_SERVER_MASTER_KEY_FILE=
 ! snowy serve --tls-cert=$WORK/cert.pem
 stderr '--tls-cert and --tls-key'
 

@@ -7,11 +7,11 @@ Defines the content-addressable storage engine backing `cas` (on-disk) and `memo
 ## Requirements
 
 ### Requirement: Single-Part PutObject Blob Deduplication
-In `cas` and `memory` buckets, an unencrypted (`encoding = 'raw'`) single-part `PutObject` SHALL store its payload as one immutable blob keyed by lowercase hex `sha256(plaintext)` (`cas/blobs/{aa}/{sha256}`, mode `0444`) linked via `object_segments` (`seq = 0`). Encrypted (`encoding = 'aes256gcm-v1'`) blobs MUST use a fresh random `nonce_prefix` (and fresh random 256-bit DEK for `SSE-S3`) and be keyed by `sha256(ciphertext)` with zero cross-upload deduplication.
+In `cas` and `memory` buckets, unencrypted (`encoding = 'raw'`) single-part `PutObject` SHALL store an immutable blob keyed by lowercase hex `sha256(plaintext)` (`cas/blobs/{aa}/{sha256}`, mode `0400`, with scrubs tightening legacy modes to `0400`) via `object_segments` (`seq = 0`). Encrypted (`aes256gcm-v1`) blobs MUST use fresh random `nonce_prefix` (and DEK for `SSE-S3`) keyed by `sha256(ciphertext)` with zero dedup.
 
 #### Scenario: Identical uploads deduplicate across CAS buckets
 - **WHEN** identical unencrypted payloads are uploaded via `PutObject` to two different `cas` buckets
-- **THEN** only one physical blob file is stored in `cas/blobs/{aa}/{sha256}` and each bucket holds independent `objects` and `object_segments` rows
+- **THEN** only one physical blob file is stored in `cas/blobs/{aa}/{sha256}` with mode `0400` and each bucket holds independent `objects` and `object_segments` rows
 
 #### Scenario: Identical encrypted uploads produce distinct ciphertext blobs with zero dedup leakage
 - **WHEN** identical plaintext payloads are uploaded twice with `SSE-S3` (or with `SSE-C`) to `cas` buckets
@@ -143,7 +143,7 @@ In `cas` and `memory` buckets, the storage engine SHALL atomically enforce Objec
 - **THEN** live execution permanently deletes only the unlocked noncurrent version, preserves both locked versions and their CAS blobs, completes the bucket sweep without error, and reports `SkippedLockedVersions = 2` (in both dry-run and live results)
 
 ### Requirement: Envelope DEK Wrapping, Zero-Persistence SSE-C, and Bounded-Batch Key Rotation
-`SSE-S3` MUST wrap each blob's random 256-bit DEK under an HKDF-SHA256 KEK (`"snowy-sse-s3-kek-v1"`) as `encv1:<base64(nonce12||gcm(dek32, aad="s3dek:v1:<nonce_prefix_hex>"))>`, zeroing key slices via `defer clear(...)`. `SSE-C` MUST never persist raw keys (storing only `sse_customer_key_md5` + `nonce_prefix`, checked in constant time). Key rotation MUST re-wrap `blobs.wrapped_dek` and `s3_credentials.secret_access_key` in bounded batches without touching blob files.
+`SSE-S3` MUST wrap each blob's 256-bit DEK with an HKDF-SHA256 KEK (`"snowy-sse-s3-kek-v1"`) as `encv1:` bound to `s3dek:v1:<nonce_prefix_hex>`, zeroing key slices. `SSE-C` MUST never persist raw keys (`sse_customer_key_md5` + `nonce_prefix` only). Key rotation MUST re-wrap `blobs.wrapped_dek`, `s3_credentials.secret_access_key`, and `session_token` (upgrading legacy `plain:` rows to `encv1:`) in bounded batches without touching blob files.
 
 #### Scenario: SSE-S3 wraps per-blob DEK with domain-separated HKDF KEK
 - **WHEN** a `cas` or `memory` blob is written with `SSE-S3`
@@ -158,5 +158,5 @@ In `cas` and `memory` buckets, the storage engine SHALL atomically enforce Objec
 - **THEN** the system stores a 0-byte canonical representation with `size = 0`, `stored_size = 0`, `wrapped_dek = NULL`, and SSE metadata preserved, returning `200 OK` (with SSE headers) on `GetObject` and `416 InvalidRange` on any `Range` request; 0-byte `SSE-S3` objects remain readable even when no `KeyRing` is configured because no DEK unwrap is required
 
 #### Scenario: Bounded-batch key rotation re-wraps envelopes without rewriting CAS blobs or blocking on a single bad row
-- **WHEN** the rotation engine runs with a new `--secret-key` and `--previous-secret-keys` containing the old key (including when an unrelated blob or credential row cannot be decrypted)
-- **THEN** every decryptable previous-key `blobs.wrapped_dek` (including active multipart part blobs, without bumping `blobs.updated_at` so concurrent scrub passes are not invalidated) and `s3_credentials.secret_access_key` is re-wrapped under the current key in bounded batches, already-current rows are counted in `skipped_current`, any undecryptable rows are skipped and reported with counts and IDs alongside the error, and zero `cas/blobs/` files are modified on disk
+- **WHEN** the rotation engine runs with a new `--master-key` and `--previous-master-keys` containing the old key (including when legacy `plain:` credentials exist or an unrelated blob or credential row cannot be decrypted)
+- **THEN** every decryptable previous-key `blobs.wrapped_dek` (including active multipart part blobs, without bumping `blobs.updated_at` so concurrent scrub passes are not invalidated) and every previous-key or `plain:` `s3_credentials.secret_access_key` and `session_token` is re-wrapped under the current key in bounded batches, already-current rows are counted in `skipped_current`, any undecryptable rows are skipped and reported with counts and IDs alongside the error, and zero `cas/blobs/` files are modified on disk

@@ -102,6 +102,70 @@ func ListKeys(ctx context.Context, targetUsername string) ([]models.S3Credential
 	return creds, nil
 }
 
+// ListKeysPage returns a cursor-paginated page of S3 credentials ordered by id ASC.
+func ListKeysPage(ctx context.Context, targetUsername string, q PageQuery) (Page[models.S3Credential], error) {
+	currentUser := models.CurrentUser(ctx)
+	if currentUser == nil {
+		return Page[models.S3Credential]{}, auth.ErrUnauthenticated
+	}
+
+	var filterUserID *int64
+	if targetUsername == "" {
+		if err := auth.Authorize(ctx, models.ViewAnyKey(nil)); err != nil {
+			return Page[models.S3Credential]{}, err
+		}
+		if currentUser.Role == models.RoleMember {
+			filterUserID = new(currentUser.ID)
+		}
+	} else {
+		if currentUser.Role == models.RoleMember && currentUser.Username != targetUsername {
+			var otherID int64
+			return Page[models.S3Credential]{}, auth.Authorize(ctx, models.ViewAnyKey(&otherID))
+		}
+		targetUser, err := findUserByUsername(ctx, targetUsername)
+		if err != nil {
+			return Page[models.S3Credential]{}, err
+		}
+		if err := auth.Authorize(ctx, models.ViewAnyKey(&targetUser.ID)); err != nil {
+			return Page[models.S3Credential]{}, err
+		}
+		filterUserID = new(targetUser.ID)
+	}
+
+	cursorScope := "*"
+	if filterUserID != nil {
+		cursorScope = fmt.Sprintf("u:%d", *filterUserID)
+	}
+	page, err := parseScopedPageQuery(q, "keys", cursorScope)
+	if err != nil {
+		return Page[models.S3Credential]{}, err
+	}
+	if page.HasCursor {
+		if err := validateIntIDCursor(page.Cursor); err != nil {
+			return Page[models.S3Credential]{}, err
+		}
+	}
+
+	query := model.Query[models.S3Credential]()
+	if filterUserID != nil {
+		query = query.WhereEq("user_id", *filterUserID)
+	}
+	if page.HasCursor {
+		query = query.WhereGt("id", page.Cursor.I)
+	}
+	rows, err := query.OrderBy("id").Limit(page.Limit + 1).Get(ctx)
+	if err != nil {
+		return Page[models.S3Credential]{}, fmt.Errorf("list keys: %w", err)
+	}
+
+	var nextCursor string
+	if len(rows) > page.Limit {
+		rows = rows[:page.Limit]
+		nextCursor = encodeCursor(pageCursor{R: "keys", S: cursorScope, I: rows[len(rows)-1].ID})
+	}
+	return NewPage(rows, nextCursor), nil
+}
+
 // GetKey retrieves an S3 credential by access_key_id for admin, auditor, or owning member.
 func GetKey(ctx context.Context, accessKeyID string) (models.S3Credential, error) {
 	cred, err := findKeyByAccessKeyID(ctx, accessKeyID)
@@ -134,7 +198,7 @@ func CreateKey(ctx context.Context, in CreateKeyInput) (CreateKeyResult, error) 
 		return CreateKeyResult{}, fmt.Errorf("create key: check uniqueness: %w", err)
 	}
 	if exists {
-		return CreateKeyResult{}, invalidField("name", "The key name has already been taken.")
+		return CreateKeyResult{}, conflictErr("The key name has already been taken.")
 	}
 
 	svc := services.From(ctx)
@@ -162,7 +226,7 @@ func CreateKey(ctx context.Context, in CreateKeyInput) (CreateKeyResult, error) 
 			ExpiresAt:         in.ExpiresAt,
 		}
 		if err := model.Create(txCtx, &row); err != nil {
-			return models.S3Credential{}, mapUniqueViolation(err, "name", "The key name has already been taken.")
+			return models.S3Credential{}, mapUniqueConflict(err, "The key name has already been taken.")
 		}
 		return row, nil
 	})
@@ -259,7 +323,7 @@ func UpdateKey(ctx context.Context, accessKeyID string, in UpdateKeyInput) (mode
 		if _, err := db.Table("s3_credentials").
 			Where("id", "=", current.ID).
 			Update(txCtx, values); err != nil {
-			return models.S3Credential{}, mapUniqueViolation(err, "name", "The key name has already been taken.")
+			return models.S3Credential{}, mapUniqueConflict(err, "The key name has already been taken.")
 		}
 
 		return model.Find[models.S3Credential](txCtx, current.ID)
@@ -297,7 +361,7 @@ func validateUpdateKeyInput(ctx context.Context, cred models.S3Credential, in Up
 			return models.CredentialGrants{}, fmt.Errorf("update key: check uniqueness: %w", err)
 		}
 		if taken {
-			return models.CredentialGrants{}, invalidField("name", "The key name has already been taken.")
+			return models.CredentialGrants{}, conflictErr("The key name has already been taken.")
 		}
 	}
 

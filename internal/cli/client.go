@@ -66,11 +66,11 @@ type ControlPlaneClient struct {
 func NewControlPlaneClient(cfg ClientConfig) (*ControlPlaneClient, error) {
 	base := strings.TrimRight(strings.TrimSpace(cfg.Addr), "/")
 	if base == "" {
-		return nil, errors.New("server address is required: pass --addr, set SNOWY_ADDR, or run 'snowy login'")
+		return nil, usageError("server address is required: pass --addr, set SNOWY_ADDR, or run 'snowy login'")
 	}
 	parsed, err := url.Parse(base)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, fmt.Errorf("invalid server address %q: expected http:// or https:// URL", base)
+		return nil, usageErrorf("invalid server address %q: expected http:// or https:// URL", base)
 	}
 
 	tlsCfg, err := buildClientTLSConfig(cfg.CACert, cfg.Insecure)
@@ -115,7 +115,7 @@ func buildClientTLSConfig(caCertPath string, insecure bool) (*tls.Config, error)
 
 func requireAuthToken(cfg ClientConfig) error {
 	if strings.TrimSpace(cfg.Token) == "" {
-		return errors.New("authentication token is required: pass --token, set SNOWY_TOKEN, or run 'snowy login'")
+		return authError("authentication token is required: pass --token, set SNOWY_TOKEN, or run 'snowy login'")
 	}
 	return nil
 }
@@ -160,6 +160,50 @@ func (c *ControlPlaneClient) DoJSON(ctx context.Context, method, path string, re
 		return resp.StatusCode, fmt.Errorf("decode response: %w", err)
 	}
 	return resp.StatusCode, nil
+}
+
+type apiPage[T any] struct {
+	Items      []T    `json:"items"`
+	NextCursor string `json:"next_cursor,omitempty"`
+}
+
+func listAllPages[T any](ctx context.Context, client *ControlPlaneClient, rawPath string) ([]T, error) {
+	u, err := url.Parse(rawPath)
+	if err != nil {
+		return nil, fmt.Errorf("parse list path %q: %w", rawPath, err)
+	}
+	baseQuery := u.Query()
+	var all []T
+	seenCursors := make(map[string]struct{})
+	cursor := ""
+
+	for {
+		q := make(url.Values, len(baseQuery)+2)
+		for k, v := range baseQuery {
+			q[k] = append([]string(nil), v...)
+		}
+		if q.Get("limit") == "" {
+			q.Set("limit", "1000")
+		}
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		u.RawQuery = q.Encode()
+
+		var page apiPage[T]
+		if _, err := client.DoJSON(ctx, http.MethodGet, u.RequestURI(), nil, &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page.Items...)
+		if page.NextCursor == "" {
+			return all, nil
+		}
+		if _, dup := seenCursors[page.NextCursor]; dup {
+			return nil, errors.New("server returned duplicate pagination cursor")
+		}
+		seenCursors[page.NextCursor] = struct{}{}
+		cursor = page.NextCursor
+	}
 }
 
 // DownloadToFile streams a GET response directly to destPath atomically via a temporary file.

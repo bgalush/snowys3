@@ -1,15 +1,11 @@
 package cli
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"sort"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -45,12 +41,12 @@ func IsS3URI(raw string) bool {
 // ParseS3URI parses an explicit `s3://<bucket>[/<key>]` URI.
 func ParseS3URI(raw string) (S3URI, error) {
 	if !IsS3URI(raw) {
-		return S3URI{}, fmt.Errorf("invalid S3 URI %q: must start with s3://", raw)
+		return S3URI{}, usageErrorf("invalid S3 URI %q: must start with s3://", raw)
 	}
 	rest := strings.TrimPrefix(raw, "s3://")
 	bucket, key, _ := strings.Cut(rest, "/")
 	if bucket == "" || bucket == "." || bucket == ".." || strings.ContainsAny(bucket, " \t\r\n") {
-		return S3URI{}, fmt.Errorf("invalid S3 URI %q: missing or invalid bucket name", raw)
+		return S3URI{}, usageErrorf("invalid S3 URI %q: missing or invalid bucket name", raw)
 	}
 	return S3URI{Bucket: bucket, Key: key}, nil
 }
@@ -62,7 +58,7 @@ func ParseS3ObjectURI(raw string) (S3URI, error) {
 		return S3URI{}, err
 	}
 	if u.Key == "" {
-		return S3URI{}, fmt.Errorf("invalid S3 object URI %q: missing object key", raw)
+		return S3URI{}, usageErrorf("invalid S3 object URI %q: missing object key", raw)
 	}
 	return u, nil
 }
@@ -103,8 +99,18 @@ func newS3Cmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "s3",
 		Short: "S3 data-plane operations (ls, cp, mv, stat, rm, tag, lock, presign)",
+		Long: "Run S3 object operations against SnowyS3 using S3 SigV4 access keys.\n\n" +
+			"Credentials resolve in precedence: --access-key/--secret-key/--session-token flags,\n" +
+			"SNOWY_* or AWS_* environment variables, then the active profile in profiles.yaml.\n" +
+			"~/.aws/* files and EC2 IMDS are always disabled.",
+		Example: "  snowy s3 ls s3://backups/\n" +
+			"  snowy s3 cp ./archive.tar.gz s3://backups/archive.tar.gz\n" +
+			"  snowy s3 stat s3://backups/archive.tar.gz -o json\n" +
+			"  snowy s3 presign s3://backups/archive.tar.gz --ttl 15m",
 	}
 	flags.bind(cmd.PersistentFlags())
+	_ = cmd.RegisterFlagCompletionFunc("profile", completeProfileNames)
+	_ = cmd.RegisterFlagCompletionFunc("output", completeOutputFormats)
 
 	cmd.AddCommand(
 		newS3LsCmd(rt),
@@ -167,6 +173,26 @@ type s3StatResult struct {
 	Metadata                  map[string]string `json:"metadata,omitempty" yaml:"metadata,omitempty"`
 }
 
+type s3DeletedItem struct {
+	Key       string `json:"key" yaml:"key"`
+	VersionID string `json:"version_id,omitempty" yaml:"version_id,omitempty"`
+}
+
+type s3RmBatchResult struct {
+	Bucket  string          `json:"bucket" yaml:"bucket"`
+	Prefix  string          `json:"prefix,omitempty" yaml:"prefix,omitempty"`
+	Deleted []s3DeletedItem `json:"deleted" yaml:"deleted"`
+	Count   int             `json:"count" yaml:"count"`
+}
+
+type s3PresignResult struct {
+	URL       string `json:"url" yaml:"url"`
+	Method    string `json:"method" yaml:"method"`
+	Bucket    string `json:"bucket" yaml:"bucket"`
+	Key       string `json:"key" yaml:"key"`
+	ExpiresIn string `json:"expires_in" yaml:"expires_in"`
+}
+
 func newS3LsCmd(rt *s3Runtime) *cobra.Command {
 	var (
 		recursive bool
@@ -174,8 +200,12 @@ func newS3LsCmd(rt *s3Runtime) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:               "ls [s3://bucket[/prefix]]",
-		Short:             "List buckets or objects under an S3 URI",
+		Use:   "ls [s3://<bucket>[/<prefix>]]",
+		Short: "List buckets or objects under an S3 URI",
+		Long:  "List accessible S3 buckets (with no arguments) or list objects/versions under an s3:// URI.",
+		Example: "  snowy s3 ls\n" +
+			"  snowy s3 ls s3://docs/guides/ -r\n" +
+			"  snowy s3 ls --versions s3://backups/ -o json",
 		Args:              cobra.MaximumNArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -184,7 +214,7 @@ func newS3LsCmd(rt *s3Runtime) *cobra.Command {
 				return err
 			}
 			if versions && len(args) == 0 {
-				return fmt.Errorf("--versions requires an s3://<bucket>[/<prefix>] URI")
+				return usageError("--versions requires an s3://<bucket>[/<prefix>] URI")
 			}
 			_, client, cleanup, err := rt.connect(cmd)
 			if err != nil {
@@ -210,7 +240,7 @@ func newS3LsCmd(rt *s3Runtime) *cobra.Command {
 	return cmd
 }
 
-func runS3LsBuckets(cmd *cobra.Command, client *s3.Client, format string) error {
+func runS3LsBuckets(cmd *cobra.Command, client *s3.Client, format OutputFormat) error {
 	resp, err := client.ListBuckets(cmd.Context(), &s3.ListBucketsInput{})
 	if err != nil {
 		return formatS3ErrorValue(err)
@@ -229,23 +259,28 @@ func runS3LsBuckets(cmd *cobra.Command, client *s3.Client, format string) error 
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
 
-	if format != "table" {
-		return writeS3Structured(cmd.OutOrStdout(), format, items)
-	}
 	if len(items) == 0 {
-		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "No buckets found.")
-		return nil
+		return WriteEmptyList(cmd, format, "buckets")
+	}
+	if format != OutputTable {
+		return WriteStructured(cmd.OutOrStdout(), format, items)
+	}
+	if isQuiet(cmd) {
+		ids := make([]string, len(items))
+		for i, item := range items {
+			ids[i] = item.Name
+		}
+		return WriteQuietList(cmd.OutOrStdout(), ids)
 	}
 
-	tw := newS3TabWriter(cmd.OutOrStdout())
-	_, _ = fmt.Fprintln(tw, "NAME\tCREATED")
-	for _, item := range items {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\n", item.Name, item.Created)
+	rows := make([][]string, len(items))
+	for i, item := range items {
+		rows[i] = []string{item.Name, item.Created}
 	}
-	return tw.Flush()
+	return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "CREATED"}, rows)
 }
 
-func runS3LsObjects(cmd *cobra.Command, client *s3.Client, uri S3URI, recursive bool, format string) error {
+func runS3LsObjects(cmd *cobra.Command, client *s3.Client, uri S3URI, recursive bool, format OutputFormat) error {
 	input := &s3.ListObjectsV2Input{
 		Bucket: aws.String(uri.Bucket),
 	}
@@ -290,28 +325,42 @@ func runS3LsObjects(cmd *cobra.Command, client *s3.Client, uri S3URI, recursive 
 		return items[i].Type < items[j].Type
 	})
 
-	if format != "table" {
-		return writeS3Structured(cmd.OutOrStdout(), format, items)
-	}
 	if len(items) == 0 {
-		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "No objects found.")
-		return nil
+		return WriteEmptyList(cmd, format, "objects")
+	}
+	if format != OutputTable {
+		return WriteStructured(cmd.OutOrStdout(), format, items)
+	}
+	if isQuiet(cmd) {
+		ids := make([]string, len(items))
+		for i, item := range items {
+			ids[i] = sanitizeDisplayText(item.Key)
+		}
+		return WriteQuietList(cmd.OutOrStdout(), ids)
 	}
 
-	tw := newS3TabWriter(cmd.OutOrStdout())
-	_, _ = fmt.Fprintln(tw, "KEY\tSIZE\tMODIFIED")
-	for _, item := range items {
+	rows := make([][]string, len(items))
+	for i, item := range items {
 		displayKey := sanitizeDisplayText(item.Key)
 		if item.Type == "prefix" {
-			_, _ = fmt.Fprintf(tw, "%s\tPRE\t\n", displayKey)
+			rows[i] = []string{displayKey, "PRE", ""}
 			continue
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n", displayKey, formatIECBytes(item.Size), item.Modified)
+		rows[i] = []string{displayKey, FormatIECBytes(item.Size), item.Modified}
 	}
-	return tw.Flush()
+	return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"KEY", "SIZE", "MODIFIED"}, rows)
 }
 
-func runS3LsVersions(cmd *cobra.Command, client *s3.Client, uri S3URI, recursive bool, format string) error {
+func runS3LsVersions(cmd *cobra.Command, client *s3.Client, uri S3URI, recursive bool, format OutputFormat) error {
+	items, err := collectS3VersionItems(cmd.Context(), client, uri, recursive)
+	if err != nil {
+		return err
+	}
+	sortS3VersionItems(items)
+	return renderS3VersionItems(cmd, format, items)
+}
+
+func collectS3VersionItems(ctx context.Context, client *s3.Client, uri S3URI, recursive bool) ([]s3VersionListItem, error) {
 	input := &s3.ListObjectVersionsInput{
 		Bucket: aws.String(uri.Bucket),
 	}
@@ -325,47 +374,52 @@ func runS3LsVersions(cmd *cobra.Command, client *s3.Client, uri S3URI, recursive
 	items := make([]s3VersionListItem, 0)
 	paginator := s3.NewListObjectVersionsPaginator(client, input)
 	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(cmd.Context())
+		page, err := paginator.NextPage(ctx)
 		if err != nil {
-			return formatS3ErrorValue(err)
+			return nil, formatS3ErrorValue(err)
 		}
-		for _, cp := range page.CommonPrefixes {
-			items = append(items, s3VersionListItem{
-				Key:  aws.ToString(cp.Prefix),
-				Type: "prefix",
-			})
-		}
-		for _, v := range page.Versions {
-			modified := ""
-			if v.LastModified != nil {
-				modified = v.LastModified.UTC().Format(time.RFC3339)
-			}
-			items = append(items, s3VersionListItem{
-				Key:       aws.ToString(v.Key),
-				Type:      "version",
-				VersionID: aws.ToString(v.VersionId),
-				IsLatest:  aws.ToBool(v.IsLatest),
-				Size:      aws.ToInt64(v.Size),
-				Modified:  modified,
-				ETag:      strings.Trim(aws.ToString(v.ETag), "\""),
-			})
-		}
-		for _, dm := range page.DeleteMarkers {
-			modified := ""
-			if dm.LastModified != nil {
-				modified = dm.LastModified.UTC().Format(time.RFC3339)
-			}
-			items = append(items, s3VersionListItem{
-				Key:            aws.ToString(dm.Key),
-				Type:           "delete_marker",
-				VersionID:      aws.ToString(dm.VersionId),
-				IsLatest:       aws.ToBool(dm.IsLatest),
-				IsDeleteMarker: true,
-				Modified:       modified,
-			})
-		}
+		items = appendS3VersionPage(items, page)
 	}
+	return items, nil
+}
 
+func appendS3VersionPage(items []s3VersionListItem, page *s3.ListObjectVersionsOutput) []s3VersionListItem {
+	for _, cp := range page.CommonPrefixes {
+		items = append(items, s3VersionListItem{Key: aws.ToString(cp.Prefix), Type: "prefix"})
+	}
+	for _, v := range page.Versions {
+		modified := ""
+		if v.LastModified != nil {
+			modified = v.LastModified.UTC().Format(time.RFC3339)
+		}
+		items = append(items, s3VersionListItem{
+			Key:       aws.ToString(v.Key),
+			Type:      "version",
+			VersionID: aws.ToString(v.VersionId),
+			IsLatest:  aws.ToBool(v.IsLatest),
+			Size:      aws.ToInt64(v.Size),
+			Modified:  modified,
+			ETag:      strings.Trim(aws.ToString(v.ETag), "\""),
+		})
+	}
+	for _, dm := range page.DeleteMarkers {
+		modified := ""
+		if dm.LastModified != nil {
+			modified = dm.LastModified.UTC().Format(time.RFC3339)
+		}
+		items = append(items, s3VersionListItem{
+			Key:            aws.ToString(dm.Key),
+			Type:           "delete_marker",
+			VersionID:      aws.ToString(dm.VersionId),
+			IsLatest:       aws.ToBool(dm.IsLatest),
+			IsDeleteMarker: true,
+			Modified:       modified,
+		})
+	}
+	return items
+}
+
+func sortS3VersionItems(items []s3VersionListItem) {
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Key != items[j].Key {
 			return items[i].Key < items[j].Key
@@ -381,31 +435,42 @@ func runS3LsVersions(cmd *cobra.Command, client *s3.Client, uri S3URI, recursive
 		}
 		return items[i].VersionID < items[j].VersionID
 	})
+}
 
-	if format != "table" {
-		return writeS3Structured(cmd.OutOrStdout(), format, items)
-	}
+func renderS3VersionItems(cmd *cobra.Command, format OutputFormat, items []s3VersionListItem) error {
 	if len(items) == 0 {
-		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "No object versions found.")
-		return nil
+		return WriteEmptyList(cmd, format, "object versions")
+	}
+	if format != OutputTable {
+		return WriteStructured(cmd.OutOrStdout(), format, items)
+	}
+	if isQuiet(cmd) {
+		ids := make([]string, len(items))
+		for i, item := range items {
+			if item.VersionID != "" {
+				ids[i] = sanitizeDisplayText(item.Key) + "\t" + sanitizeDisplayText(item.VersionID)
+			} else {
+				ids[i] = sanitizeDisplayText(item.Key)
+			}
+		}
+		return WriteQuietList(cmd.OutOrStdout(), ids)
 	}
 
-	tw := newS3TabWriter(cmd.OutOrStdout())
-	_, _ = fmt.Fprintln(tw, "KEY\tVERSION_ID\tLATEST\tSIZE\tMODIFIED")
-	for _, item := range items {
+	rows := make([][]string, len(items))
+	for i, item := range items {
 		displayKey := sanitizeDisplayText(item.Key)
 		if item.Type == "prefix" {
-			_, _ = fmt.Fprintf(tw, "%s\t\t\tPRE\t\n", displayKey)
+			rows[i] = []string{displayKey, "", "", "PRE", ""}
 			continue
 		}
 		displayVID := sanitizeDisplayText(item.VersionID)
 		if item.IsDeleteMarker {
-			_, _ = fmt.Fprintf(tw, "%s\t%s\t%t\t[DELETE MARKER]\t%s\n", displayKey, displayVID, item.IsLatest, item.Modified)
+			rows[i] = []string{displayKey, displayVID, strconv.FormatBool(item.IsLatest), "[DELETE MARKER]", item.Modified}
 			continue
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%t\t%s\t%s\n", displayKey, displayVID, item.IsLatest, formatIECBytes(item.Size), item.Modified)
+		rows[i] = []string{displayKey, displayVID, strconv.FormatBool(item.IsLatest), FormatIECBytes(item.Size), item.Modified}
 	}
-	return tw.Flush()
+	return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"KEY", "VERSION_ID", "LATEST", "SIZE", "MODIFIED"}, rows)
 }
 
 func newS3StatCmd(rt *s3Runtime) *cobra.Command {
@@ -416,8 +481,14 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:               "stat s3://<bucket>/<key>",
-		Short:             "Show metadata for an S3 object",
+		Use:   "stat s3://<bucket>/<key>",
+		Short: "Show metadata for an S3 object",
+		Long: "Issue HeadObject (with x-amz-checksum-mode: ENABLED) and print size, ETag,\n" +
+			"content type, lifecycle expiration, website redirect, checksums, Object Lock,\n" +
+			"SSE metadata, and custom user metadata.",
+		Example: "  snowy s3 stat s3://docs/guide.pdf\n" +
+			"  snowy s3 stat s3://docs/guide.pdf --version-id <id> -o json\n" +
+			"  snowy s3 stat s3://vault/secret.bin --sse-c-key-file ./key.bin",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -496,10 +567,13 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 				Metadata:                  resp.Metadata,
 			}
 
-			if format != "table" {
-				return writeS3Structured(cmd.OutOrStdout(), format, res)
+			if format != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), format, res)
 			}
-			return writeS3StatTable(cmd.OutOrStdout(), res)
+			if isQuiet(cmd) {
+				return nil
+			}
+			return writeS3StatTable(cmd, res)
 		},
 	}
 
@@ -576,55 +650,58 @@ func resolveStatPartsCount(
 	return aws.ToInt32(partResp.PartsCount)
 }
 
-func writeS3StatTable(out io.Writer, res s3StatResult) error {
-	tw := newS3TabWriter(out)
-	_, _ = fmt.Fprintf(tw, "Bucket:\t%s\n", sanitizeDisplayText(res.Bucket))
-	_, _ = fmt.Fprintf(tw, "Key:\t%s\n", sanitizeDisplayText(res.Key))
-	if res.VersionID != "" {
-		_, _ = fmt.Fprintf(tw, "VersionId:\t%s\n", sanitizeDisplayText(res.VersionID))
+func writeS3StatTable(cmd *cobra.Command, res s3StatResult) error {
+	pairs := [][2]string{
+		{"BUCKET", sanitizeDisplayText(res.Bucket)},
+		{"KEY", sanitizeDisplayText(res.Key)},
 	}
-	_, _ = fmt.Fprintf(tw, "Size:\t%s\n", formatIECBytes(res.Size))
-	_, _ = fmt.Fprintf(tw, "ETag:\t%s\n", sanitizeDisplayText(res.ETag))
-	_, _ = fmt.Fprintf(tw, "Content-Type:\t%s\n", sanitizeDisplayText(res.ContentType))
-	_, _ = fmt.Fprintf(tw, "Last-Modified:\t%s\n", sanitizeDisplayText(res.LastModified))
+	if res.VersionID != "" {
+		pairs = append(pairs, [2]string{"VERSION_ID", sanitizeDisplayText(res.VersionID)})
+	}
+	pairs = append(pairs,
+		[2]string{"SIZE", FormatIECBytes(res.Size)},
+		[2]string{"ETAG", sanitizeDisplayText(res.ETag)},
+		[2]string{"CONTENT_TYPE", sanitizeDisplayText(res.ContentType)},
+		[2]string{"LAST_MODIFIED", sanitizeDisplayText(res.LastModified)},
+	)
 	if res.Expiration != "" {
-		_, _ = fmt.Fprintf(tw, "Expiration:\t%s\n", sanitizeDisplayText(res.Expiration))
+		pairs = append(pairs, [2]string{"EXPIRATION", sanitizeDisplayText(res.Expiration)})
 	}
 	if res.WebsiteRedirectLocation != "" {
-		_, _ = fmt.Fprintf(tw, "WebsiteRedirectLocation:\t%s\n", sanitizeDisplayText(res.WebsiteRedirectLocation))
+		pairs = append(pairs, [2]string{"WEBSITE_REDIRECT_LOCATION", sanitizeDisplayText(res.WebsiteRedirectLocation)})
 	}
 	if res.ChecksumAlgorithm != "" {
-		_, _ = fmt.Fprintf(tw, "ChecksumAlgorithm:\t%s\n", sanitizeDisplayText(res.ChecksumAlgorithm))
+		pairs = append(pairs, [2]string{"CHECKSUM_ALGORITHM", sanitizeDisplayText(res.ChecksumAlgorithm)})
 	}
 	if res.ChecksumType != "" {
-		_, _ = fmt.Fprintf(tw, "ChecksumType:\t%s\n", sanitizeDisplayText(res.ChecksumType))
+		pairs = append(pairs, [2]string{"CHECKSUM_TYPE", sanitizeDisplayText(res.ChecksumType)})
 	}
 	if res.ChecksumValue != "" {
-		_, _ = fmt.Fprintf(tw, "ChecksumValue:\t%s\n", sanitizeDisplayText(res.ChecksumValue))
+		pairs = append(pairs, [2]string{"CHECKSUM_VALUE", sanitizeDisplayText(res.ChecksumValue)})
 	}
 	if res.PartsCount > 0 {
-		_, _ = fmt.Fprintf(tw, "PartsCount:\t%d\n", res.PartsCount)
+		pairs = append(pairs, [2]string{"PARTS_COUNT", strconv.FormatInt(int64(res.PartsCount), 10)})
 	}
 	if res.TagCount > 0 {
-		_, _ = fmt.Fprintf(tw, "TagCount:\t%d\n", res.TagCount)
+		pairs = append(pairs, [2]string{"TAG_COUNT", strconv.FormatInt(int64(res.TagCount), 10)})
 	}
 	if res.ObjectLockMode != "" {
-		_, _ = fmt.Fprintf(tw, "ObjectLockMode:\t%s\n", sanitizeDisplayText(res.ObjectLockMode))
+		pairs = append(pairs, [2]string{"OBJECT_LOCK_MODE", sanitizeDisplayText(res.ObjectLockMode)})
 	}
 	if res.ObjectLockRetainUntilDate != "" {
-		_, _ = fmt.Fprintf(tw, "ObjectLockRetainUntilDate:\t%s\n", sanitizeDisplayText(res.ObjectLockRetainUntilDate))
+		pairs = append(pairs, [2]string{"OBJECT_LOCK_RETAIN_UNTIL", sanitizeDisplayText(res.ObjectLockRetainUntilDate)})
 	}
 	if res.ObjectLockLegalHoldStatus != "" {
-		_, _ = fmt.Fprintf(tw, "ObjectLockLegalHoldStatus:\t%s\n", sanitizeDisplayText(res.ObjectLockLegalHoldStatus))
+		pairs = append(pairs, [2]string{"OBJECT_LOCK_LEGAL_HOLD", sanitizeDisplayText(res.ObjectLockLegalHoldStatus)})
 	}
 	if res.SSEAlgorithm != "" {
-		_, _ = fmt.Fprintf(tw, "SSEAlgorithm:\t%s\n", sanitizeDisplayText(res.SSEAlgorithm))
+		pairs = append(pairs, [2]string{"SSE_ALGORITHM", sanitizeDisplayText(res.SSEAlgorithm)})
 	}
 	if res.SSECustomerAlgorithm != "" {
-		_, _ = fmt.Fprintf(tw, "SSECustomerAlgorithm:\t%s\n", sanitizeDisplayText(res.SSECustomerAlgorithm))
+		pairs = append(pairs, [2]string{"SSE_CUSTOMER_ALGORITHM", sanitizeDisplayText(res.SSECustomerAlgorithm)})
 	}
 	if res.SSECustomerKeyMD5 != "" {
-		_, _ = fmt.Fprintf(tw, "SSECustomerKeyMD5:\t%s\n", sanitizeDisplayText(res.SSECustomerKeyMD5))
+		pairs = append(pairs, [2]string{"SSE_CUSTOMER_KEY_MD5", sanitizeDisplayText(res.SSECustomerKeyMD5)})
 	}
 	if len(res.Metadata) > 0 {
 		keys := make([]string, 0, len(res.Metadata))
@@ -633,10 +710,10 @@ func writeS3StatTable(out io.Writer, res s3StatResult) error {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			_, _ = fmt.Fprintf(tw, "Metadata.%s:\t%s\n", sanitizeDisplayText(k), sanitizeDisplayText(res.Metadata[k]))
+			pairs = append(pairs, [2]string{"METADATA_" + strings.ToUpper(sanitizeDisplayText(k)), sanitizeDisplayText(res.Metadata[k])})
 		}
 	}
-	return tw.Flush()
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), pairs)
 }
 
 func sanitizeDisplayText(s string) string {
@@ -669,66 +746,18 @@ func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:               "rm s3://<bucket>[/<key>]",
-		Short:             "Delete an S3 object, specific version, all versions, or recursively delete a prefix",
+		Use:     "rm s3://<bucket>[/<key>]",
+		Aliases: []string{"delete"},
+		Short:   "Delete an S3 object, specific version, all versions, or recursively delete a prefix",
+		Long: "Delete an S3 object or version, or pass --recursive / --all-versions (guarded by\n" +
+			"confirmation or -y/--yes) to purge an entire prefix or version history.",
+		Example: "  snowy s3 rm s3://docs/old.pdf\n" +
+			"  snowy s3 rm s3://docs/tmp/ --recursive -y\n" +
+			"  snowy s3 rm s3://backups/snap.tar --all-versions --bypass-governance -y -o json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			vid := strings.TrimSpace(versionID)
-			if vid != "" && (recursive || allVersions) {
-				return fmt.Errorf("--version-id cannot be combined with --recursive or --all-versions")
-			}
-
-			if allVersions {
-				return runS3RmAllVersionsCmd(cmd, rt, args[0], recursive, bypassGovernance, yes)
-			}
-
-			if !recursive {
-				uri, err := ParseS3ObjectURI(args[0])
-				if err != nil {
-					return err
-				}
-				_, client, cleanup, err := rt.connect(cmd)
-				if err != nil {
-					return err
-				}
-				defer cleanup()
-
-				input := &s3.DeleteObjectInput{
-					Bucket: aws.String(uri.Bucket),
-					Key:    aws.String(uri.Key),
-				}
-				if vid != "" {
-					input.VersionId = aws.String(vid)
-				}
-				if bypassGovernance {
-					input.BypassGovernanceRetention = aws.Bool(true)
-				}
-				if _, err := client.DeleteObject(cmd.Context(), input); err != nil {
-					return formatS3ErrorValue(err)
-				}
-				if vid != "" {
-					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s (version %s)\n", sanitizeDisplayText(uri.String()), sanitizeDisplayText(vid))
-					return nil
-				}
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s\n", sanitizeDisplayText(uri.String()))
-				return nil
-			}
-
-			uri, err := ParseS3URI(args[0])
-			if err != nil {
-				return err
-			}
-			if err := ConfirmDestructive(cmd, yes, fmt.Sprintf("Delete all objects under %s?", uri.String())); err != nil {
-				return err
-			}
-			_, client, cleanup, err := rt.connect(cmd)
-			if err != nil {
-				return err
-			}
-			defer cleanup()
-
-			return runS3RmRecursive(cmd.Context(), client, uri, bypassGovernance, cmd.OutOrStdout())
+			return runS3RmCmd(cmd, rt, args[0], recursive, allVersions, strings.TrimSpace(versionID), bypassGovernance, yes)
 		},
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "Recursively delete all objects under prefix")
@@ -739,7 +768,85 @@ func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 	return cmd
 }
 
-func runS3RmAllVersionsCmd(cmd *cobra.Command, rt *s3Runtime, rawURI string, recursive, bypassGovernance, yes bool) error {
+func runS3RmCmd(cmd *cobra.Command, rt *s3Runtime, rawURI string, recursive, allVersions bool, vid string, bypassGovernance, yes bool) error {
+	format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
+	if err != nil {
+		return err
+	}
+	quiet := isQuiet(cmd)
+	if vid != "" && (recursive || allVersions) {
+		return usageError("--version-id cannot be combined with --recursive or --all-versions")
+	}
+	if allVersions {
+		return runS3RmAllVersionsCmd(cmd, rt, rawURI, recursive, bypassGovernance, yes, format, quiet)
+	}
+	if !recursive {
+		return runS3RmSingleObject(cmd, rt, rawURI, vid, bypassGovernance, format, quiet)
+	}
+
+	uri, err := ParseS3URI(rawURI)
+	if err != nil {
+		return err
+	}
+	if err := ConfirmDestructive(cmd, yes, fmt.Sprintf("Delete all objects under %s?", uri.String())); err != nil {
+		return err
+	}
+	_, client, cleanup, err := rt.connect(cmd)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	return runS3RmRecursive(cmd, client, uri, bypassGovernance, format, quiet)
+}
+
+func runS3RmSingleObject(cmd *cobra.Command, rt *s3Runtime, rawURI, vid string, bypassGovernance bool, format OutputFormat, quiet bool) error {
+	uri, err := ParseS3ObjectURI(rawURI)
+	if err != nil {
+		return err
+	}
+	_, client, cleanup, err := rt.connect(cmd)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	input := &s3.DeleteObjectInput{
+		Bucket: aws.String(uri.Bucket),
+		Key:    aws.String(uri.Key),
+	}
+	if vid != "" {
+		input.VersionId = aws.String(vid)
+	}
+	if bypassGovernance {
+		input.BypassGovernanceRetention = aws.Bool(true)
+	}
+	if _, err := client.DeleteObject(cmd.Context(), input); err != nil {
+		return formatS3ErrorValue(err)
+	}
+	if format != OutputTable {
+		payload := map[string]any{
+			"bucket":  uri.Bucket,
+			"key":     uri.Key,
+			"deleted": true,
+		}
+		if vid != "" {
+			payload["version_id"] = vid
+		}
+		return WriteStructured(cmd.OutOrStdout(), format, payload)
+	}
+	if quiet {
+		return nil
+	}
+	if vid != "" {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s (version %s)\n", sanitizeDisplayText(uri.String()), sanitizeDisplayText(vid))
+		return nil
+	}
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s\n", sanitizeDisplayText(uri.String()))
+	return nil
+}
+
+func runS3RmAllVersionsCmd(cmd *cobra.Command, rt *s3Runtime, rawURI string, recursive, bypassGovernance, yes bool, format OutputFormat, quiet bool) error {
 	var (
 		uri    S3URI
 		err    error
@@ -770,21 +877,21 @@ func runS3RmAllVersionsCmd(cmd *cobra.Command, rt *s3Runtime, rawURI string, rec
 	}
 	defer cleanup()
 
-	return runS3RmAllVersions(cmd.Context(), client, uri, recursive, bypassGovernance, cmd.OutOrStdout())
+	return runS3RmAllVersions(cmd, client, uri, recursive, bypassGovernance, format, quiet)
 }
 
-func runS3RmAllVersions(ctx context.Context, client *s3.Client, uri S3URI, recursive, bypassGovernance bool, out io.Writer) error {
+func runS3RmAllVersions(cmd *cobra.Command, client *s3.Client, uri S3URI, recursive, bypassGovernance bool, format OutputFormat, quiet bool) error {
 	var prefix *string
 	if uri.Key != "" {
 		prefix = aws.String(uri.Key)
 	}
 
-	totalDeleted := 0
+	deleted := make([]s3DeletedItem, 0)
 	// Re-list from the start after deleting each page instead of passing deleted
 	// (NextKeyMarker, NextVersionIdMarker) values, which can be invalidated when
 	// a single key spans >1,000 versions across pages.
 	for {
-		page, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+		page, err := client.ListObjectVersions(cmd.Context(), &s3.ListObjectVersionsInput{
 			Bucket: aws.String(uri.Bucket),
 			Prefix: prefix,
 		})
@@ -793,18 +900,16 @@ func runS3RmAllVersions(ctx context.Context, client *s3.Client, uri S3URI, recur
 		}
 
 		matches := collectMatchingVersionIDs(page, uri.Key, recursive)
-		// With Prefix=uri.Key, exact key matches always sort before any suffixed keys;
-		// zero matches from the start means no target versions remain.
 		if len(matches) == 0 {
 			break
 		}
 
-		deletedThisPage, err := deleteS3VersionBatches(ctx, client, uri.Bucket, matches, bypassGovernance, out)
-		totalDeleted += deletedThisPage
+		pageDeleted, err := deleteS3VersionBatches(cmd, client, uri.Bucket, matches, bypassGovernance, format, quiet)
+		deleted = append(deleted, pageDeleted...)
 		if err != nil {
 			return err
 		}
-		if deletedThisPage == 0 {
+		if len(pageDeleted) == 0 {
 			return fmt.Errorf("failed to make progress deleting object versions for %s", uri.String())
 		}
 		if !aws.ToBool(page.IsTruncated) {
@@ -812,8 +917,16 @@ func runS3RmAllVersions(ctx context.Context, client *s3.Client, uri S3URI, recur
 		}
 	}
 
-	if totalDeleted == 0 {
-		_, _ = fmt.Fprintf(out, "deleted 0 object versions for %s\n", sanitizeDisplayText(uri.String()))
+	if format != OutputTable {
+		return WriteStructured(cmd.OutOrStdout(), format, s3RmBatchResult{
+			Bucket:  uri.Bucket,
+			Prefix:  uri.Key,
+			Deleted: deleted,
+			Count:   len(deleted),
+		})
+	}
+	if len(deleted) == 0 && !quiet {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted 0 object versions for %s\n", sanitizeDisplayText(uri.String()))
 	}
 	return nil
 }
@@ -833,8 +946,9 @@ func collectMatchingVersionIDs(page *s3.ListObjectVersionsOutput, targetKey stri
 	return matches
 }
 
-func deleteS3VersionBatches(ctx context.Context, client *s3.Client, bucket string, objects []types.ObjectIdentifier, bypassGovernance bool, out io.Writer) (int, error) {
-	deletedTotal := 0
+func deleteS3VersionBatches(cmd *cobra.Command, client *s3.Client, bucket string, objects []types.ObjectIdentifier, bypassGovernance bool, format OutputFormat, quiet bool) ([]s3DeletedItem, error) {
+	out := cmd.OutOrStdout()
+	deleted := make([]s3DeletedItem, 0, len(objects))
 	for start := 0; start < len(objects); start += s3DeleteBatchSize {
 		end := min(start+s3DeleteBatchSize, len(objects))
 		delInput := &s3.DeleteObjectsInput{
@@ -847,32 +961,38 @@ func deleteS3VersionBatches(ctx context.Context, client *s3.Client, bucket strin
 		if bypassGovernance {
 			delInput.BypassGovernanceRetention = aws.Bool(true)
 		}
-		resp, err := client.DeleteObjects(ctx, delInput)
+		resp, err := client.DeleteObjects(cmd.Context(), delInput)
 		if err != nil {
-			return deletedTotal, formatS3ErrorValue(err)
+			return deleted, formatS3ErrorValue(err)
 		}
 		for _, del := range resp.Deleted {
-			deletedTotal++
+			key := aws.ToString(del.Key)
 			vid := aws.ToString(del.VersionId)
-			if vid != "" {
-				_, _ = fmt.Fprintf(out, "deleted s3://%s/%s (version %s)\n", sanitizeDisplayText(bucket), sanitizeDisplayText(aws.ToString(del.Key)), sanitizeDisplayText(vid))
-			} else {
-				_, _ = fmt.Fprintf(out, "deleted s3://%s/%s\n", sanitizeDisplayText(bucket), sanitizeDisplayText(aws.ToString(del.Key)))
+			deleted = append(deleted, s3DeletedItem{Key: key, VersionID: vid})
+			if format == OutputTable && !quiet {
+				if vid != "" {
+					_, _ = fmt.Fprintf(out, "deleted s3://%s/%s (version %s)\n", sanitizeDisplayText(bucket), sanitizeDisplayText(key), sanitizeDisplayText(vid))
+				} else {
+					_, _ = fmt.Fprintf(out, "deleted s3://%s/%s\n", sanitizeDisplayText(bucket), sanitizeDisplayText(key))
+				}
 			}
 		}
 		if len(resp.Errors) > 0 {
 			first := resp.Errors[0]
-			return deletedTotal, fmt.Errorf("S3 error (%s) deleting %s: %s",
-				aws.ToString(first.Code),
-				aws.ToString(first.Key),
-				ensureSentence(collapseWhitespace(aws.ToString(first.Message))),
-			)
+			return deleted, &s3CLIError{
+				Code: aws.ToString(first.Code),
+				Message: fmt.Sprintf("S3 error (%s) deleting %s: %s",
+					aws.ToString(first.Code),
+					aws.ToString(first.Key),
+					ensureSentence(collapseWhitespace(aws.ToString(first.Message))),
+				),
+			}
 		}
 	}
-	return deletedTotal, nil
+	return deleted, nil
 }
 
-func runS3RmRecursive(ctx context.Context, client *s3.Client, uri S3URI, bypassGovernance bool, out io.Writer) error {
+func runS3RmRecursive(cmd *cobra.Command, client *s3.Client, uri S3URI, bypassGovernance bool, format OutputFormat, quiet bool) error {
 	input := &s3.ListObjectsV2Input{
 		Bucket: aws.String(uri.Bucket),
 	}
@@ -880,8 +1000,9 @@ func runS3RmRecursive(ctx context.Context, client *s3.Client, uri S3URI, bypassG
 		input.Prefix = aws.String(uri.Key)
 	}
 
+	out := cmd.OutOrStdout()
 	batch := make([]types.ObjectIdentifier, 0, s3DeleteBatchSize)
-	totalDeleted := 0
+	deleted := make([]s3DeletedItem, 0)
 	flushBatch := func() error {
 		if len(batch) == 0 {
 			return nil
@@ -896,21 +1017,27 @@ func runS3RmRecursive(ctx context.Context, client *s3.Client, uri S3URI, bypassG
 		if bypassGovernance {
 			delInput.BypassGovernanceRetention = aws.Bool(true)
 		}
-		resp, err := client.DeleteObjects(ctx, delInput)
+		resp, err := client.DeleteObjects(cmd.Context(), delInput)
 		if err != nil {
 			return formatS3ErrorValue(err)
 		}
 		for _, del := range resp.Deleted {
-			totalDeleted++
-			_, _ = fmt.Fprintf(out, "deleted s3://%s/%s\n", sanitizeDisplayText(uri.Bucket), sanitizeDisplayText(aws.ToString(del.Key)))
+			key := aws.ToString(del.Key)
+			deleted = append(deleted, s3DeletedItem{Key: key})
+			if format == OutputTable && !quiet {
+				_, _ = fmt.Fprintf(out, "deleted s3://%s/%s\n", sanitizeDisplayText(uri.Bucket), sanitizeDisplayText(key))
+			}
 		}
 		if len(resp.Errors) > 0 {
 			first := resp.Errors[0]
-			return fmt.Errorf("S3 error (%s) deleting %s: %s",
-				aws.ToString(first.Code),
-				aws.ToString(first.Key),
-				ensureSentence(collapseWhitespace(aws.ToString(first.Message))),
-			)
+			return &s3CLIError{
+				Code: aws.ToString(first.Code),
+				Message: fmt.Sprintf("S3 error (%s) deleting %s: %s",
+					aws.ToString(first.Code),
+					aws.ToString(first.Key),
+					ensureSentence(collapseWhitespace(aws.ToString(first.Message))),
+				),
+			}
 		}
 		batch = batch[:0]
 		return nil
@@ -918,7 +1045,7 @@ func runS3RmRecursive(ctx context.Context, client *s3.Client, uri S3URI, bypassG
 
 	paginator := s3.NewListObjectsV2Paginator(client, input)
 	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
+		page, err := paginator.NextPage(cmd.Context())
 		if err != nil {
 			return formatS3ErrorValue(err)
 		}
@@ -934,7 +1061,15 @@ func runS3RmRecursive(ctx context.Context, client *s3.Client, uri S3URI, bypassG
 	if err := flushBatch(); err != nil {
 		return err
 	}
-	if totalDeleted == 0 {
+	if format != OutputTable {
+		return WriteStructured(out, format, s3RmBatchResult{
+			Bucket:  uri.Bucket,
+			Prefix:  uri.Key,
+			Deleted: deleted,
+			Count:   len(deleted),
+		})
+	}
+	if len(deleted) == 0 && !quiet {
 		_, _ = fmt.Fprintf(out, "deleted 0 objects under %s\n", sanitizeDisplayText(uri.String()))
 	}
 	return nil
@@ -947,26 +1082,34 @@ func newS3PresignCmd(rt *s3Runtime) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:               "presign s3://<bucket>/<key>",
-		Short:             "Generate a SigV4 presigned URL for an S3 object",
+		Use:   "presign s3://<bucket>/<key>",
+		Short: "Generate a SigV4 presigned URL for an S3 object",
+		Long: "Generate a time-limited SigV4 presigned GET or PUT URL for an S3 object (up to 7d).\n" +
+			"Prints the bare URL in table mode or structured JSON/YAML with -o json|yaml.",
+		Example: "  snowy s3 presign s3://docs/guide.pdf --ttl 15m\n" +
+			"  snowy s3 presign s3://uploads/new.bin --method PUT --ttl 1h -o json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
+			if err != nil {
+				return err
+			}
 			uri, err := ParseS3ObjectURI(args[0])
 			if err != nil {
 				return err
 			}
 			ttl, err := ParseDuration(ttlRaw)
 			if err != nil || ttl <= 0 {
-				return fmt.Errorf("invalid --ttl %q: must be a positive duration", ttlRaw)
+				return usageErrorf("invalid --ttl %q: must be a positive duration", ttlRaw)
 			}
 			if ttl > s3MaxPresignTTL {
-				return fmt.Errorf("invalid --ttl %q: maximum presign duration is 7d", ttlRaw)
+				return usageErrorf("invalid --ttl %q: maximum presign duration is 7d", ttlRaw)
 			}
 
 			normMethod := strings.ToUpper(strings.TrimSpace(method))
 			if normMethod != "GET" && normMethod != "PUT" {
-				return fmt.Errorf("invalid --method %q: expected GET or PUT", method)
+				return usageErrorf("invalid --method %q: expected GET or PUT", method)
 			}
 
 			_, client, cleanup, err := rt.connect(cmd)
@@ -998,202 +1141,21 @@ func newS3PresignCmd(rt *s3Runtime) *cobra.Command {
 				signedURL = res.URL
 			}
 
-			_, _ = fmt.Fprintln(cmd.OutOrStdout(), signedURL)
-			return nil
+			if format != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), format, s3PresignResult{
+					URL:       signedURL,
+					Method:    normMethod,
+					Bucket:    uri.Bucket,
+					Key:       uri.Key,
+					ExpiresIn: ttl.String(),
+				})
+			}
+			_, err = fmt.Fprintln(cmd.OutOrStdout(), signedURL)
+			return err
 		},
 	}
 	cmd.Flags().StringVar(&ttlRaw, "ttl", "15m", "Presigned URL lifetime (e.g. 15m, 1h, 7d)")
 	cmd.Flags().StringVar(&method, "method", "GET", "HTTP method to sign: GET or PUT")
+	_ = cmd.RegisterFlagCompletionFunc("method", completePresignMethods)
 	return cmd
-}
-
-func newS3TabWriter(out io.Writer) *tabwriter.Writer {
-	return tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-}
-
-func formatIECBytes(n int64) string {
-	if n < 0 {
-		return fmt.Sprintf("%d B", n)
-	}
-	const unit = int64(1024)
-	if n < unit {
-		return fmt.Sprintf("%d B", n)
-	}
-	units := []string{"KiB", "MiB", "GiB", "TiB", "PiB", "EiB"}
-	val := float64(n)
-	idx := -1
-	for val >= float64(unit) && idx < len(units)-1 {
-		val /= float64(unit)
-		idx++
-	}
-	return fmt.Sprintf("%.1f %s", val, units[idx])
-}
-
-func writeS3Structured(out io.Writer, format string, value any) error {
-	switch format {
-	case "json":
-		enc := json.NewEncoder(out)
-		enc.SetEscapeHTML(false)
-		enc.SetIndent("", "  ")
-		return enc.Encode(value)
-	case "yaml":
-		if s3YAMLMarshaler != nil {
-			b, err := s3YAMLMarshaler(value)
-			if err != nil {
-				return err
-			}
-			_, err = out.Write(b)
-			return err
-		}
-		b, err := marshalFallbackYAML(value)
-		if err != nil {
-			return err
-		}
-		_, err = out.Write(b)
-		return err
-	default:
-		return fmt.Errorf("unsupported structured output format %q", format)
-	}
-}
-
-func marshalFallbackYAML(v any) ([]byte, error) {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var generic any
-	if err := dec.Decode(&generic); err != nil {
-		return nil, err
-	}
-	var buf bytes.Buffer
-	writeYAMLNode(&buf, generic, 0)
-	if buf.Len() == 0 || buf.Bytes()[buf.Len()-1] != '\n' {
-		buf.WriteByte('\n')
-	}
-	return buf.Bytes(), nil
-}
-
-func writeYAMLNode(buf *bytes.Buffer, node any, indent int) {
-	prefix := strings.Repeat("  ", indent)
-	switch val := node.(type) {
-	case []any:
-		if len(val) == 0 {
-			buf.WriteString("[]\n")
-			return
-		}
-		for _, elem := range val {
-			if m, ok := elem.(map[string]any); ok {
-				writeYAMLMapListItem(buf, m, indent)
-				continue
-			}
-			buf.WriteString(prefix + "- ")
-			writeYAMLScalar(buf, elem)
-			buf.WriteByte('\n')
-		}
-	case map[string]any:
-		if len(val) == 0 {
-			buf.WriteString("{}\n")
-			return
-		}
-		writeYAMLMap(buf, val, indent)
-	default:
-		buf.WriteString(prefix)
-		writeYAMLScalar(buf, val)
-		buf.WriteByte('\n')
-	}
-}
-
-func writeYAMLMap(buf *bytes.Buffer, m map[string]any, indent int) {
-	prefix := strings.Repeat("  ", indent)
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		v := m[k]
-		switch child := v.(type) {
-		case map[string]any:
-			if len(child) == 0 {
-				buf.WriteString(prefix + k + ": {}\n")
-				continue
-			}
-			buf.WriteString(prefix + k + ":\n")
-			writeYAMLMap(buf, child, indent+1)
-		case []any:
-			if len(child) == 0 {
-				buf.WriteString(prefix + k + ": []\n")
-				continue
-			}
-			buf.WriteString(prefix + k + ":\n")
-			writeYAMLNode(buf, child, indent+1)
-		default:
-			buf.WriteString(prefix + k + ": ")
-			writeYAMLScalar(buf, v)
-			buf.WriteByte('\n')
-		}
-	}
-}
-
-func writeYAMLMapListItem(buf *bytes.Buffer, m map[string]any, indent int) {
-	prefix := strings.Repeat("  ", indent)
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	if len(keys) == 0 {
-		buf.WriteString(prefix + "- {}\n")
-		return
-	}
-	for i, k := range keys {
-		lead := prefix + "  "
-		if i == 0 {
-			lead = prefix + "- "
-		}
-		v := m[k]
-		switch child := v.(type) {
-		case map[string]any:
-			buf.WriteString(lead + k + ":\n")
-			writeYAMLMap(buf, child, indent+2)
-		case []any:
-			buf.WriteString(lead + k + ":\n")
-			writeYAMLNode(buf, child, indent+2)
-		default:
-			buf.WriteString(lead + k + ": ")
-			writeYAMLScalar(buf, v)
-			buf.WriteByte('\n')
-		}
-	}
-}
-
-func writeYAMLScalar(buf *bytes.Buffer, v any) {
-	switch s := v.(type) {
-	case nil:
-		buf.WriteString("null")
-	case bool:
-		buf.WriteString(strconv.FormatBool(s))
-	case json.Number:
-		buf.WriteString(s.String())
-	case string:
-		if needsYAMLQuote(s) {
-			buf.WriteString(strconv.Quote(s))
-		} else {
-			buf.WriteString(s)
-		}
-	default:
-		buf.WriteString(strconv.Quote(fmt.Sprint(v)))
-	}
-}
-
-func needsYAMLQuote(s string) bool {
-	if s == "" || s == "true" || s == "false" || s == "null" || s == "~" {
-		return true
-	}
-	if strings.ContainsAny(s, ":#{}[]&*!|>'\"%@`\n\r\t") {
-		return true
-	}
-	return s[0] == ' ' || s[len(s)-1] == ' ' || s[0] == '-' || s[0] == '?'
 }

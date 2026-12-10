@@ -1,30 +1,39 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/spf13/cobra"
+
+	"github.com/bgalush/snowys3/internal/storage"
 )
 
-type bucketLockConfigResult struct {
-	Bucket            string `json:"bucket" yaml:"bucket"`
-	ObjectLockEnabled string `json:"object_lock_enabled" yaml:"object_lock_enabled"`
-	DefaultMode       string `json:"default_mode,omitempty" yaml:"default_mode,omitempty"`
-	DefaultDays       int32  `json:"default_days,omitempty" yaml:"default_days,omitempty"`
-	DefaultYears      int32  `json:"default_years,omitempty" yaml:"default_years,omitempty"`
+type apiBucketLockDefaultRetention struct {
+	Mode  storage.LockMode `json:"mode" yaml:"mode"`
+	Days  int              `json:"days,omitempty" yaml:"days,omitempty"`
+	Years int              `json:"years,omitempty" yaml:"years,omitempty"`
+}
+
+type apiBucketLock struct {
+	Bucket           string                         `json:"bucket" yaml:"bucket"`
+	Enabled          bool                           `json:"enabled" yaml:"enabled"`
+	DefaultRetention *apiBucketLockDefaultRetention `json:"default_retention,omitempty" yaml:"default_retention,omitempty"`
 }
 
 func newBucketLockCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "lock",
 		Short: "Manage S3 Object Lock (WORM) configuration on a bucket",
+		Long:  "Inspect, enable, or set default retention for S3 Object Lock on a bucket via the Control Plane.",
+		Example: "  snowy bucket lock get backups\n" +
+			"  snowy bucket lock enable existing-versioned\n" +
+			"  snowy bucket lock set-default backups --mode GOVERNANCE --days 30",
 	}
 	cmd.AddCommand(
 		newBucketLockGetCmd(),
@@ -35,189 +44,171 @@ func newBucketLockCmd() *cobra.Command {
 }
 
 func newBucketLockGetCmd() *cobra.Command {
-	var sFlags s3FlagValues
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "get <bucket>",
 		Short: "Display the S3 Object Lock configuration for a bucket",
-		Args:  cobra.ExactArgs(1),
+		Long:  "Fetch a bucket's Object Lock status and optional default retention rule via the Control Plane.",
+		Example: "  snowy bucket lock get backups\n" +
+			"  snowy bucket lock get backups -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveBucketS3OutputFormat(cmd, &sFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
-			_, client, cleanup, err := connectBucketS3(cmd, &sFlags)
-			if err != nil {
+			var res apiBucketLock
+			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/lock"
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &res); err != nil {
 				return err
 			}
-			defer cleanup()
-
-			resp, err := client.GetObjectLockConfiguration(cmd.Context(), &s3.GetObjectLockConfigurationInput{
-				Bucket: aws.String(args[0]),
-			})
-			if err != nil {
-				return formatS3ErrorValue(err)
+			if cfg.Output == OutputTable && cfg.Quiet {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), strconv.FormatBool(res.Enabled))
+				return err
 			}
-
-			res := bucketLockConfigResult{Bucket: args[0]}
-			if resp.ObjectLockConfiguration != nil {
-				res.ObjectLockEnabled = string(resp.ObjectLockConfiguration.ObjectLockEnabled)
-				if resp.ObjectLockConfiguration.Rule != nil && resp.ObjectLockConfiguration.Rule.DefaultRetention != nil {
-					dr := resp.ObjectLockConfiguration.Rule.DefaultRetention
-					res.DefaultMode = string(dr.Mode)
-					res.DefaultDays = aws.ToInt32(dr.Days)
-					res.DefaultYears = aws.ToInt32(dr.Years)
-				}
-			}
-			return renderBucketLockConfig(cmd, format, res)
+			return renderBucketLockConfig(cmd, cfg.Output, res)
 		},
 	}
-
-	sFlags.bind(cmd.Flags())
-	return cmd
 }
 
 func newBucketLockEnableCmd() *cobra.Command {
-	var sFlags s3FlagValues
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "enable <bucket>",
 		Short: "Enable S3 Object Lock on an existing versioned bucket",
-		Args:  cobra.ExactArgs(1),
+		Long:  "Enable S3 Object Lock (WORM) on an existing versioned cas or memory bucket via the Control Plane.",
+		Example: "  snowy bucket lock enable existing-versioned\n" +
+			"  snowy bucket lock enable existing-versioned -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveBucketS3OutputFormat(cmd, &sFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
-			_, client, cleanup, err := connectBucketS3(cmd, &sFlags)
-			if err != nil {
+			payload := map[string]any{"enabled": true}
+			var res apiBucketLock
+			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/lock"
+			if _, err := client.DoJSON(cmd.Context(), http.MethodPut, path, payload, &res); err != nil {
 				return err
 			}
-			defer cleanup()
-
-			if _, err := client.PutObjectLockConfiguration(cmd.Context(), &s3.PutObjectLockConfigurationInput{
-				Bucket: aws.String(args[0]),
-				ObjectLockConfiguration: &types.ObjectLockConfiguration{
-					ObjectLockEnabled: types.ObjectLockEnabledEnabled,
-				},
-				ChecksumAlgorithm: types.ChecksumAlgorithmCrc32,
-			}); err != nil {
-				return formatS3ErrorValue(err)
+			if cfg.Output == OutputTable && cfg.Quiet {
+				return nil
 			}
-
-			return renderBucketLockConfig(cmd, format, bucketLockConfigResult{
-				Bucket:            args[0],
-				ObjectLockEnabled: string(types.ObjectLockEnabledEnabled),
-			})
+			return renderBucketLockConfig(cmd, cfg.Output, res)
 		},
 	}
-
-	sFlags.bind(cmd.Flags())
-	return cmd
 }
 
 func newBucketLockSetDefaultCmd() *cobra.Command {
-	var sFlags s3FlagValues
 	var modeRaw string
-	var days, years int32
+	var days, years int
 
 	cmd := &cobra.Command{
-		Use:   "set-default <bucket> --mode GOVERNANCE|COMPLIANCE (--days N | --years N)",
+		Use:   "set-default <bucket>",
 		Short: "Configure bucket-level default Object Lock retention",
-		Args:  cobra.ExactArgs(1),
+		Long: "Set a bucket's default Object Lock retention mode (GOVERNANCE or COMPLIANCE) and\n" +
+			"retention duration (--days or --years) via the Control Plane.",
+		Example: "  snowy bucket lock set-default backups --mode GOVERNANCE --days 30\n" +
+			"  snowy bucket lock set-default archive --mode COMPLIANCE --years 7 -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveBucketS3OutputFormat(cmd, &sFlags)
+			mode, err := parseStorageLockMode("--mode", modeRaw)
 			if err != nil {
 				return err
 			}
-			mode, err := parseObjectLockRetentionMode("--mode", modeRaw)
-			if err != nil {
-				return err
-			}
-			dr, err := buildDefaultRetention(mode, cmd.Flags().Changed("days"), days, cmd.Flags().Changed("years"), years)
+			dr, err := buildAPIDefaultRetention(mode, cmd.Flags().Changed("days"), days, cmd.Flags().Changed("years"), years)
 			if err != nil {
 				return err
 			}
 
-			_, client, cleanup, err := connectBucketS3(cmd, &sFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
-			defer cleanup()
-
-			if _, err := client.PutObjectLockConfiguration(cmd.Context(), &s3.PutObjectLockConfigurationInput{
-				Bucket: aws.String(args[0]),
-				ObjectLockConfiguration: &types.ObjectLockConfiguration{
-					ObjectLockEnabled: types.ObjectLockEnabledEnabled,
-					Rule: &types.ObjectLockRule{
-						DefaultRetention: dr,
-					},
-				},
-				ChecksumAlgorithm: types.ChecksumAlgorithmCrc32,
-			}); err != nil {
-				return formatS3ErrorValue(err)
+			payload := map[string]any{
+				"enabled":           true,
+				"default_retention": dr,
 			}
-
-			return renderBucketLockConfig(cmd, format, bucketLockConfigResult{
-				Bucket:            args[0],
-				ObjectLockEnabled: string(types.ObjectLockEnabledEnabled),
-				DefaultMode:       string(dr.Mode),
-				DefaultDays:       aws.ToInt32(dr.Days),
-				DefaultYears:      aws.ToInt32(dr.Years),
-			})
+			var res apiBucketLock
+			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/lock"
+			if _, err := client.DoJSON(cmd.Context(), http.MethodPut, path, payload, &res); err != nil {
+				return err
+			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				return nil
+			}
+			return renderBucketLockConfig(cmd, cfg.Output, res)
 		},
 	}
 
-	sFlags.bind(cmd.Flags())
 	cmd.Flags().StringVar(&modeRaw, "mode", "", "Default retention mode: GOVERNANCE or COMPLIANCE")
-	cmd.Flags().Int32Var(&days, "days", 0, "Default retention period in days (mutually exclusive with --years)")
-	cmd.Flags().Int32Var(&years, "years", 0, "Default retention period in years (mutually exclusive with --days)")
+	cmd.Flags().IntVar(&days, "days", 0, "Default retention period in days (mutually exclusive with --years)")
+	cmd.Flags().IntVar(&years, "years", 0, "Default retention period in years (mutually exclusive with --days)")
 	_ = cmd.RegisterFlagCompletionFunc("mode", completeObjectLockModes)
 	return cmd
 }
 
-func buildDefaultRetention(mode types.ObjectLockRetentionMode, hasDays bool, days int32, hasYears bool, years int32) (*types.DefaultRetention, error) {
+func buildAPIDefaultRetention(mode storage.LockMode, hasDays bool, days int, hasYears bool, years int) (*apiBucketLockDefaultRetention, error) {
 	if hasDays && hasYears {
-		return nil, errors.New("--days and --years are mutually exclusive")
+		return nil, usageError("--days and --years are mutually exclusive")
 	}
 	if !hasDays && !hasYears {
-		return nil, errors.New("exactly one of --days or --years is required")
+		return nil, usageError("exactly one of --days or --years is required")
 	}
-	dr := &types.DefaultRetention{Mode: mode}
+	dr := &apiBucketLockDefaultRetention{Mode: mode}
 	if hasDays {
 		if days <= 0 {
-			return nil, errors.New("--days must be greater than 0")
+			return nil, usageError("--days must be greater than 0")
 		}
-		dr.Days = aws.Int32(days)
+		dr.Days = days
 	} else {
 		if years <= 0 {
-			return nil, errors.New("--years must be greater than 0")
+			return nil, usageError("--years must be greater than 0")
 		}
-		dr.Years = aws.Int32(years)
+		dr.Years = years
 	}
 	return dr, nil
 }
 
-func renderBucketLockConfig(cmd *cobra.Command, format OutputFormat, res bucketLockConfigResult) error {
+func renderBucketLockConfig(cmd *cobra.Command, format OutputFormat, res apiBucketLock) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, res)
 	}
+	if isQuiet(cmd) {
+		return nil
+	}
+	enabledLabel := "disabled"
+	if res.Enabled {
+		enabledLabel = "enabled"
+	}
 	pairs := [][2]string{
 		{"BUCKET", sanitizeDisplayText(res.Bucket)},
-		{"OBJECT_LOCK", sanitizeDisplayText(res.ObjectLockEnabled)},
+		{"OBJECT_LOCK", enabledLabel},
 	}
-	if res.DefaultMode != "" {
-		pairs = append(pairs, [2]string{"DEFAULT_MODE", sanitizeDisplayText(res.DefaultMode)})
-		if res.DefaultDays > 0 {
-			pairs = append(pairs, [2]string{"DEFAULT_DAYS", strconv.FormatInt(int64(res.DefaultDays), 10)})
+	if res.DefaultRetention != nil && res.DefaultRetention.Mode != "" {
+		pairs = append(pairs, [2]string{"DEFAULT_MODE", sanitizeDisplayText(string(res.DefaultRetention.Mode))})
+		if res.DefaultRetention.Days > 0 {
+			pairs = append(pairs, [2]string{"DEFAULT_DAYS", strconv.Itoa(res.DefaultRetention.Days)})
 		}
-		if res.DefaultYears > 0 {
-			pairs = append(pairs, [2]string{"DEFAULT_YEARS", strconv.FormatInt(int64(res.DefaultYears), 10)})
+		if res.DefaultRetention.Years > 0 {
+			pairs = append(pairs, [2]string{"DEFAULT_YEARS", strconv.Itoa(res.DefaultRetention.Years)})
 		}
 	} else {
 		pairs = append(pairs, [2]string{"DEFAULT_RETENTION", "none"})
 	}
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), pairs)
+}
+
+func parseStorageLockMode(flagName, raw string) (storage.LockMode, error) {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "GOVERNANCE":
+		return storage.RetentionModeGovernance, nil
+	case "COMPLIANCE":
+		return storage.RetentionModeCompliance, nil
+	default:
+		return "", usageErrorf("invalid %s %q: expected GOVERNANCE or COMPLIANCE", flagName, raw)
+	}
 }
 
 func parseObjectLockRetentionMode(flagName, raw string) (types.ObjectLockRetentionMode, error) {
@@ -227,7 +218,7 @@ func parseObjectLockRetentionMode(flagName, raw string) (types.ObjectLockRetenti
 	case "COMPLIANCE":
 		return types.ObjectLockRetentionModeCompliance, nil
 	default:
-		return "", fmt.Errorf("invalid %s %q: expected GOVERNANCE or COMPLIANCE", flagName, raw)
+		return "", usageErrorf("invalid %s %q: expected GOVERNANCE or COMPLIANCE", flagName, raw)
 	}
 }
 
@@ -238,7 +229,7 @@ func parseObjectLockMode(flagName, raw string) (types.ObjectLockMode, error) {
 	case "COMPLIANCE":
 		return types.ObjectLockModeCompliance, nil
 	default:
-		return "", fmt.Errorf("invalid %s %q: expected GOVERNANCE or COMPLIANCE", flagName, raw)
+		return "", usageErrorf("invalid %s %q: expected GOVERNANCE or COMPLIANCE", flagName, raw)
 	}
 }
 
@@ -249,18 +240,18 @@ func parseObjectLockLegalHoldStatus(flagName, raw string) (types.ObjectLockLegal
 	case "OFF":
 		return types.ObjectLockLegalHoldStatusOff, nil
 	default:
-		return "", fmt.Errorf("invalid %s %q: expected ON or OFF", flagName, raw)
+		return "", usageErrorf("invalid %s %q: expected ON or OFF", flagName, raw)
 	}
 }
 
 func parseObjectLockRetainUntil(flagName, raw string) (time.Time, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return time.Time{}, fmt.Errorf("%s is required (expected RFC3339 timestamp)", flagName)
+		return time.Time{}, usageErrorf("%s is required (expected RFC3339 timestamp)", flagName)
 	}
 	ts, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("invalid %s %q: expected RFC3339 timestamp (e.g. 2027-01-01T00:00:00Z)", flagName, raw)
+		return time.Time{}, usageErrorf("invalid %s %q: expected RFC3339 timestamp (e.g. 2027-01-01T00:00:00Z)", flagName, raw)
 	}
 	return ts.UTC(), nil
 }

@@ -39,6 +39,7 @@ func randomKeyBytes(t *testing.T) []byte {
 }
 
 func TestSecretCodecLifecycleAndRotation(t *testing.T) {
+	t.Parallel()
 	plainCodec, err := s3auth.NewSecretCodec(false, "")
 	if err != nil {
 		t.Fatalf("NewSecretCodec(false, \"\"): %v", err)
@@ -204,19 +205,90 @@ func TestSecretCodecLifecycleAndRotation(t *testing.T) {
 	if err != nil || rotatedAgain || sameVal != reencoded {
 		t.Fatalf("ReencodeSecret(reencoded) = (%q, %v, %v), want unchanged with rotated=false", sameVal, rotatedAgain, err)
 	}
-	// Unkeyed / plain: / unknown-key errors.
+	// ReencodeSecret upgrades legacy plain: secrets onto encv1: under the current key.
+	upgradedPlain, upgraded, err := codec2WithPrev.ReencodeSecret("SNOWY1", 1, encodedPlain)
+	if err != nil || !upgraded || !strings.HasPrefix(upgradedPlain, "encv1:") {
+		t.Fatalf("ReencodeSecret(plain) = (%q, %v, %v), want encv1: with rotated=true", upgradedPlain, upgraded, err)
+	}
+	gotUpgraded, err := codec2NoPrev.DecodeSecret("SNOWY1", 1, upgradedPlain)
+	if err != nil || string(gotUpgraded) != "raw-secret-value" {
+		t.Fatalf("codec2NoPrev.DecodeSecret(upgradedPlain) = (%q, %v), want raw-secret-value", gotUpgraded, err)
+	}
+	// Unkeyed / missing-prefix / unknown-key errors.
 	if _, _, err := plainCodec.ReencodeSecret("SNOWYABC", 42, enc1); !errors.Is(err, s3auth.ErrMissingSecretKey) {
 		t.Fatalf("plainCodec.ReencodeSecret err = %v, want ErrMissingSecretKey", err)
 	}
-	if _, _, err := codec2WithPrev.ReencodeSecret("SNOWY1", 1, encodedPlain); !errors.Is(err, s3auth.ErrInvalidSecretFormat) {
-		t.Fatalf("ReencodeSecret(plain) err = %v, want ErrInvalidSecretFormat", err)
+	if _, _, err := codec2WithPrev.ReencodeSecret("SNOWY1", 1, "unprefixed-secret"); !errors.Is(err, s3auth.ErrInvalidSecretFormat) {
+		t.Fatalf("ReencodeSecret(unprefixed) err = %v, want ErrInvalidSecretFormat", err)
 	}
 	if _, _, err := codec2NoPrev.ReencodeSecret("SNOWYABC", 42, enc1); !errors.Is(err, s3auth.ErrSecretDecrypt) {
 		t.Fatalf("codec2NoPrev.ReencodeSecret(enc1) err = %v, want ErrSecretDecrypt", err)
 	}
+
+	// Session token encryption: distinct HKDF subkey + AAD, plain fallback, fail-closed, and upgrade/rotation.
+	plainTok, err := plainCodec.EncodeSessionToken("SNOWYABC", 42, "raw-session-token")
+	if err != nil || plainTok != "plain:raw-session-token" {
+		t.Fatalf("plainCodec.EncodeSessionToken = (%q, %v), want plain:raw-session-token", plainTok, err)
+	}
+	encTok1, err := codec1.EncodeSessionToken("SNOWYABC", 42, "sts-secret-token")
+	if err != nil || !strings.HasPrefix(encTok1, "encv1:") {
+		t.Fatalf("codec1.EncodeSessionToken = (%q, %v), want encv1:", encTok1, err)
+	}
+	// Cross-field swap between secret_access_key and session_token MUST fail GCM authentication.
+	if _, err := codec1.DecodeSessionToken("SNOWYABC", 42, enc1); !errors.Is(err, s3auth.ErrSecretDecrypt) {
+		t.Fatalf("DecodeSessionToken(secret ciphertext) err = %v, want ErrSecretDecrypt", err)
+	}
+	if _, err := codec1.DecodeSecret("SNOWYABC", 42, encTok1); !errors.Is(err, s3auth.ErrSecretDecrypt) {
+		t.Fatalf("DecodeSecret(session token ciphertext) err = %v, want ErrSecretDecrypt", err)
+	}
+	// Row-bound AAD prevents swapping session_token across access keys or users.
+	if _, err := codec1.DecodeSessionToken("SNOWYOTHER", 42, encTok1); !errors.Is(err, s3auth.ErrSecretDecrypt) {
+		t.Fatalf("DecodeSessionToken wrong accessKey err = %v, want ErrSecretDecrypt", err)
+	}
+	if _, err := codec1.DecodeSessionToken("SNOWYABC", 99, encTok1); !errors.Is(err, s3auth.ErrSecretDecrypt) {
+		t.Fatalf("DecodeSessionToken wrong userID err = %v, want ErrSecretDecrypt", err)
+	}
+	// Unkeyed codec fails closed on encv1: session tokens.
+	if _, err := plainCodec.DecodeSessionToken("SNOWYABC", 42, encTok1); !errors.Is(err, s3auth.ErrMissingSecretKey) {
+		t.Fatalf("plainCodec.DecodeSessionToken(encTok1) err = %v, want ErrMissingSecretKey", err)
+	}
+	// ReencodeSessionToken rotates previous-key tokens and upgrades plain: tokens.
+	rotTok, tokRotated, err := codec2WithPrev.ReencodeSessionToken("SNOWYABC", 42, encTok1)
+	if err != nil || !tokRotated || !strings.HasPrefix(rotTok, "encv1:") {
+		t.Fatalf("ReencodeSessionToken(encTok1) = (%q, %v, %v), want rotated encv1:", rotTok, tokRotated, err)
+	}
+	gotTok, err := codec2NoPrev.DecodeSessionToken("SNOWYABC", 42, rotTok)
+	if err != nil || string(gotTok) != "sts-secret-token" {
+		t.Fatalf("codec2NoPrev.DecodeSessionToken(rotTok) = (%q, %v), want sts-secret-token", gotTok, err)
+	}
+	if sameTok, again, err := codec2NoPrev.ReencodeSessionToken("SNOWYABC", 42, rotTok); err != nil || again || sameTok != rotTok {
+		t.Fatalf("ReencodeSessionToken idempotent = (%q, %v, %v)", sameTok, again, err)
+	}
+	upgTok, tokUpg, err := codec2NoPrev.ReencodeSessionToken("SNOWYABC", 42, plainTok)
+	if err != nil || !tokUpg || !strings.HasPrefix(upgTok, "encv1:") {
+		t.Fatalf("ReencodeSessionToken(plainTok) = (%q, %v, %v), want upgraded encv1:", upgTok, tokUpg, err)
+	}
+	gotUpgTok, err := codec2NoPrev.DecodeSessionToken("SNOWYABC", 42, upgTok)
+	if err != nil || string(gotUpgTok) != "raw-session-token" {
+		t.Fatalf("codec2NoPrev.DecodeSessionToken(upgTok) = (%q, %v), want raw-session-token", gotUpgTok, err)
+	}
+	// Legacy bare (unprefixed) session_token remains decodable and upgrades cleanly to encv1:.
+	gotBareTok, err := codec2NoPrev.DecodeSessionToken("SNOWYABC", 42, "legacy-bare-sts-token")
+	if err != nil || string(gotBareTok) != "legacy-bare-sts-token" {
+		t.Fatalf("DecodeSessionToken(bare) = (%q, %v), want legacy-bare-sts-token", gotBareTok, err)
+	}
+	upgBare, bareUpg, err := codec2NoPrev.ReencodeSessionToken("SNOWYABC", 42, "legacy-bare-sts-token")
+	if err != nil || !bareUpg || !strings.HasPrefix(upgBare, "encv1:") {
+		t.Fatalf("ReencodeSessionToken(bare) = (%q, %v, %v), want upgraded encv1:", upgBare, bareUpg, err)
+	}
+	gotUpgBare, err := codec2NoPrev.DecodeSessionToken("SNOWYABC", 42, upgBare)
+	if err != nil || string(gotUpgBare) != "legacy-bare-sts-token" {
+		t.Fatalf("DecodeSessionToken(upgBare) = (%q, %v), want legacy-bare-sts-token", gotUpgBare, err)
+	}
 }
 
 func TestLookupCredentialAndSessionToken(t *testing.T) {
+	t.Parallel()
 	client, ctx := openAuthTestDB(t)
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	client.TravelTo(now)
@@ -244,7 +316,13 @@ func TestLookupCredentialAndSessionToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeSecret: %v", err)
 	}
-	sessTok := "sts-token-123"
+	sessTok, err := codec.EncodeSessionToken("SNOWYALICE000001", activeUser.ID, "sts-token-123")
+	if err != nil {
+		t.Fatalf("EncodeSessionToken: %v", err)
+	}
+	if !strings.HasPrefix(sessTok, "encv1:") {
+		t.Fatalf("EncodeSessionToken = %q, want encv1: prefix", sessTok)
+	}
 	activeCred := models.S3Credential{
 		UserID:          activeUser.ID,
 		Name:            "active",
@@ -313,6 +391,15 @@ func TestLookupCredentialAndSessionToken(t *testing.T) {
 	if err := loaded.VerifySessionToken("wrong"); !errors.Is(err, s3auth.ErrInvalidToken) {
 		t.Fatalf("VerifySessionToken wrong err = %v, want ErrInvalidToken", err)
 	}
+	// Fail closed when verifying an encv1: session token with an unkeyed codec.
+	unkeyedCodec, err := s3auth.NewSecretCodec(false, "")
+	if err != nil {
+		t.Fatalf("NewSecretCodec unkeyed: %v", err)
+	}
+	unkeyedCred := s3auth.NewCredential(loaded.Model, loaded.Owner, unkeyedCodec)
+	if err := unkeyedCred.VerifySessionToken("sts-token-123"); !errors.Is(err, s3auth.ErrMissingSecretKey) {
+		t.Fatalf("unkeyed VerifySessionToken err = %v, want ErrMissingSecretKey", err)
+	}
 
 	// Long-term key must reject any X-Amz-Security-Token.
 	longTerm := s3auth.NewCredential(expiredCred, activeUser, codec)
@@ -325,6 +412,7 @@ func TestLookupCredentialAndSessionToken(t *testing.T) {
 }
 
 func TestAuthorizeCapabilityMatrixAndFilterListBuckets(t *testing.T) {
+	t.Parallel()
 	_, ctx := openAuthTestDB(t)
 	now := time.Now().UTC()
 
@@ -602,6 +690,7 @@ func TestAuthorizeCapabilityMatrixAndFilterListBuckets(t *testing.T) {
 }
 
 func TestCredentialGrantsAndPolicies(t *testing.T) {
+	t.Parallel()
 	// ParseCredentialGrants & DB Value/Scan/JSON round-trip.
 	inherit, err := models.ParseCredentialGrants("inherit")
 	if err != nil || !inherit.Inherit {

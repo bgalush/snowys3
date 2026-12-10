@@ -96,8 +96,12 @@ func (d Dirs) CASStagingDir() string {
 	return filepath.Join(d.CASDir, "staging")
 }
 
-// Ensure creates all canonical storage directories and enforces restricted permissions.
+// Ensure creates all canonical storage directories, enforces restricted permissions,
+// and validates/initializes .snowy-layout-version markers across active storage roots.
 func (d Dirs) Ensure() error {
+	if err := d.ValidateVersion(); err != nil {
+		return err
+	}
 	for _, dir := range []string{
 		d.DBDir,
 		d.CASDir,
@@ -110,12 +114,24 @@ func (d Dirs) Ensure() error {
 			return err
 		}
 	}
-	return nil
+	return d.EnsureVersion()
 }
 
-// EnsureDBDir creates the database directory and enforces restricted permissions before opening SQLite or snowy.lock.
+// EnsureDBDir creates the database directory, enforces restricted permissions, and
+// validates/initializes its .snowy-layout-version marker before opening SQLite or snowy.lock.
 func (d Dirs) EnsureDBDir() error {
-	return ensurePrivateDir(d.DBDir)
+	if isAncestorDir(d.DataDir, d.DBDir) {
+		if err := ValidateDirVersion(d.DataDir); err != nil {
+			return err
+		}
+	}
+	if err := ValidateDirVersion(d.DBDir); err != nil {
+		return err
+	}
+	if err := ensurePrivateDir(d.DBDir); err != nil {
+		return err
+	}
+	return EnsureDirVersion(d.DBDir)
 }
 
 // ErrLocked reports that another snowy serve or snowy restore process holds snowy.lock.

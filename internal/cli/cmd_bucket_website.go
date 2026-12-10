@@ -2,7 +2,6 @@ package cli
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,6 +30,10 @@ func newBucketWebsiteCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "website",
 		Short: "Manage S3 Static Website Hosting configuration on a bucket",
+		Long:  "Inspect, configure, or delete S3 Static Website Hosting settings on a bucket via the Control Plane.",
+		Example: "  snowy bucket website set docs --index index.html --error 404.html\n" +
+			"  snowy bucket website get docs\n" +
+			"  snowy bucket website delete docs -y",
 	}
 	cmd.AddCommand(
 		newBucketWebsiteGetCmd(),
@@ -41,14 +44,16 @@ func newBucketWebsiteCmd() *cobra.Command {
 }
 
 func newBucketWebsiteGetCmd() *cobra.Command {
-	var cFlags clientFlagValues
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "get <bucket>",
 		Short: "Show Static Website Hosting configuration for a bucket",
-		Args:  cobra.ExactArgs(1),
+		Long:  "Fetch a bucket's static website hosting configuration via GET /snowy/api/v1/buckets/{bucket}/website.",
+		Example: "  snowy bucket website get docs\n" +
+			"  snowy bucket website get docs -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -60,13 +65,9 @@ func newBucketWebsiteGetCmd() *cobra.Command {
 			return renderBucketWebsiteResult(cmd, cfg.Output, res)
 		},
 	}
-
-	cFlags.bind(cmd.Flags())
-	return cmd
 }
 
 func newBucketWebsiteSetCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var (
 		indexSuffix         string
 		errorKey            string
@@ -78,7 +79,13 @@ func newBucketWebsiteSetCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "set <bucket>",
 		Short: "Configure Static Website Hosting on a bucket",
-		Args:  cobra.ExactArgs(1),
+		Long: "Configure static website index/error documents, full-bucket redirects, or a JSON\n" +
+			"website document (including routing rules) via PUT /snowy/api/v1/buckets/{bucket}/website.",
+		Example: "  snowy bucket website set docs --index index.html --error 404.html\n" +
+			"  snowy bucket website set legacy --redirect-all-host docs.example --redirect-all-protocol https\n" +
+			"  snowy bucket website set docs -f website.json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			fs := cmd.Flags()
 			hasFile := fs.Changed("file")
@@ -92,7 +99,7 @@ func newBucketWebsiteSetCmd() *cobra.Command {
 				return err
 			}
 
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -102,16 +109,19 @@ func newBucketWebsiteSetCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPut, path, payload, &res); err != nil {
 				return err
 			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				return nil
+			}
 			return renderBucketWebsiteResult(cmd, cfg.Output, res)
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().StringVar(&indexSuffix, "index", "", "Index document suffix (e.g. index.html)")
 	cmd.Flags().StringVar(&errorKey, "error", "", "Error document object key (e.g. 404.html)")
 	cmd.Flags().StringVar(&redirectAllHost, "redirect-all-host", "", "Redirect all website requests to this hostname")
 	cmd.Flags().StringVar(&redirectAllProtocol, "redirect-all-protocol", "", "Protocol for --redirect-all-host (http or https)")
-	cmd.Flags().StringVar(&configFile, "file", "", "Path to a JSON website configuration file (or '-' for stdin)")
+	cmd.Flags().StringVarP(&configFile, "file", "f", "", "Path to a JSON website configuration file (or '-' for stdin)")
+	_ = cmd.RegisterFlagCompletionFunc("redirect-all-protocol", completeRedirectProtocols)
 	return cmd
 }
 
@@ -125,7 +135,7 @@ func buildWebsiteSetPayload(
 ) (storage.WebsiteConfig, error) {
 	if hasFile {
 		if hasIndex || hasError || hasRedirectHost || hasRedirectProto {
-			return storage.WebsiteConfig{}, errors.New("--file cannot be combined with --index, --error, --redirect-all-host, or --redirect-all-protocol")
+			return storage.WebsiteConfig{}, usageError("--file cannot be combined with --index, --error, --redirect-all-host, or --redirect-all-protocol")
 		}
 		var (
 			raw []byte
@@ -146,26 +156,26 @@ func buildWebsiteSetPayload(
 			return storage.WebsiteConfig{}, fmt.Errorf("read website config file: %w", err)
 		}
 		if len(raw) > maxCLIWebsiteFileBytes {
-			return storage.WebsiteConfig{}, errors.New("website config file exceeds 64 KiB limit")
+			return storage.WebsiteConfig{}, usageError("website config file exceeds 64 KiB limit")
 		}
 		var cfg storage.WebsiteConfig
 		dec := json.NewDecoder(strings.NewReader(string(raw)))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&cfg); err != nil {
-			return storage.WebsiteConfig{}, fmt.Errorf("parse website config JSON: %w", err)
+			return storage.WebsiteConfig{}, usageErrorf("parse website config JSON: %v", err)
 		}
 		if err := storage.ValidateWebsiteConfig(cfg); err != nil {
-			return storage.WebsiteConfig{}, err
+			return storage.WebsiteConfig{}, usageError(err.Error())
 		}
 		return cfg, nil
 	}
 
 	if hasRedirectProto && !hasRedirectHost {
-		return storage.WebsiteConfig{}, errors.New("--redirect-all-protocol requires --redirect-all-host")
+		return storage.WebsiteConfig{}, usageError("--redirect-all-protocol requires --redirect-all-host")
 	}
 	if hasRedirectHost {
 		if hasIndex || hasError {
-			return storage.WebsiteConfig{}, errors.New("--redirect-all-host cannot be combined with --index or --error")
+			return storage.WebsiteConfig{}, usageError("--redirect-all-host cannot be combined with --index or --error")
 		}
 		cfg := storage.WebsiteConfig{
 			RedirectAllRequestsTo: &storage.WebsiteRedirectAll{
@@ -174,7 +184,7 @@ func buildWebsiteSetPayload(
 			},
 		}
 		if err := storage.ValidateWebsiteConfig(cfg); err != nil {
-			return storage.WebsiteConfig{}, err
+			return storage.WebsiteConfig{}, usageError(err.Error())
 		}
 		return cfg, nil
 	}
@@ -187,24 +197,28 @@ func buildWebsiteSetPayload(
 			cfg.ErrorDocument = &storage.WebsiteErrorDocument{Key: strings.TrimSpace(errorKey)}
 		}
 		if err := storage.ValidateWebsiteConfig(cfg); err != nil {
-			return storage.WebsiteConfig{}, err
+			return storage.WebsiteConfig{}, usageError(err.Error())
 		}
 		return cfg, nil
 	}
 
-	return storage.WebsiteConfig{}, errors.New("specify --index, --redirect-all-host, or --file")
+	return storage.WebsiteConfig{}, usageError("specify --index, --redirect-all-host, or --file")
 }
 
 func newBucketWebsiteDeleteCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var yes bool
 
 	cmd := &cobra.Command{
-		Use:   "delete <bucket>",
-		Short: "Remove Static Website Hosting configuration from a bucket",
-		Args:  cobra.ExactArgs(1),
+		Use:     "delete <bucket>",
+		Aliases: []string{"rm"},
+		Short:   "Remove Static Website Hosting configuration from a bucket",
+		Long:    "Remove static website hosting configuration from a bucket via DELETE /snowy/api/v1/buckets/{bucket}/website.",
+		Example: "  snowy bucket website delete docs -y\n" +
+			"  snowy bucket website rm docs -y -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -223,12 +237,14 @@ func newBucketWebsiteDeleteCmd() *cobra.Command {
 					"deleted": true,
 				})
 			}
+			if cfg.Quiet {
+				return nil
+			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted static website configuration for bucket %s.\n", sanitizeDisplayText(args[0]))
 			return err
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	return cmd
 }
@@ -236,6 +252,9 @@ func newBucketWebsiteDeleteCmd() *cobra.Command {
 func renderBucketWebsiteResult(cmd *cobra.Command, format OutputFormat, res apiBucketWebsite) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, res)
+	}
+	if isQuiet(cmd) {
+		return nil
 	}
 	pairs := [][2]string{
 		{"BUCKET", sanitizeDisplayText(res.Bucket)},

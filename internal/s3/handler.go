@@ -39,7 +39,8 @@ type Config struct {
 	// BaseURL optionally overrides external URL generation for Location XML elements.
 	BaseURL func(*http.Request) string
 	// RequestScheme optionally resolves the effective external scheme ("http" or "https")
-	// honoring trusted reverse proxies (used for Static Website Hosting redirects).
+	// honoring trusted reverse proxies (used for SSE-C HTTPS enforcement, virtual-hosted
+	// Location URLs, and Static Website Hosting redirects).
 	RequestScheme func(*http.Request) string
 	// ClientIP optionally resolves the caller IP honoring trusted reverse proxies.
 	ClientIP func(*http.Request) string
@@ -161,11 +162,13 @@ func buildRouteTable() map[routeKey]routeEntry {
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqID := NewRequestID()
 	w.Header().Set("x-amz-request-id", reqID)
+	r, span := startS3Span(r, reqID)
 
 	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 	svc := services.From(r.Context())
 	if svc == nil || svc.Store == nil {
 		WriteError(sw, r, NewError(http.StatusInternalServerError, "InternalError", "Storage services are not initialized."), reqID)
+		finishS3Span(span, metrics.S3OpUnknown, "", sw.status)
 		return
 	}
 
@@ -178,11 +181,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		op:    metrics.S3OpUnknown,
 		audit: s3AuditState{started: time.Now()},
 	}
-	defer rc.recordOperationMetric()
+	defer func() {
+		rc.recordOperationMetric()
+		finishS3Span(span, rc.op, rc.target.Bucket, rc.w.status)
+	}()
 
 	target, err := parseTarget(r, h.cfg.S3Domain)
 	if err != nil {
 		rc.writeError(err)
+		rc.emitMalformedAudit(err)
 		return
 	}
 	rc.target = target
@@ -190,12 +197,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sub, err := validateAndResolveSubresource(target.Query)
 	if err != nil {
 		rc.writeError(err)
+		rc.emitMalformedAudit(err)
 		return
 	}
 	rc.target.Subresource = sub
 
 	if r.Method == http.MethodOptions {
 		rc.op = metrics.S3OpOptions
+		rc.audit.category = audit.CategoryDataRead
+		rc.audit.action = metrics.S3OpOptions
+		if err := rc.emitAuditIntent(); err != nil {
+			rc.writeError(NewError(http.StatusServiceUnavailable, "ServiceUnavailable", "Audit logging is temporarily unavailable."))
+			return
+		}
+		defer rc.emitAuditOutcome()
 		rc.handleOptionsPreflight()
 		return
 	}
@@ -214,14 +229,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	entry, err := h.resolveRoute(rc.target, r)
 	if err != nil {
 		rc.writeError(err)
+		rc.emitMalformedAudit(err)
 		return
 	}
 	rc.op = entry.op
 	rc.audit.category, rc.audit.action = classifyS3Request(rc.target, r.Method, entry.op)
 
-	if err := rc.emitAuditIntent(); err != nil {
-		rc.writeError(NewError(http.StatusServiceUnavailable, "ServiceUnavailable", "Audit logging is temporarily unavailable."))
-		return
+	// POST /{bucket} authenticates and parses the target key inside handlePostObject
+	// before emitting strict-mode intent so intent records include actor and key.
+	if entry.op != metrics.S3OpPostObject {
+		if err := rc.emitAuditIntent(); err != nil {
+			rc.writeError(NewError(http.StatusServiceUnavailable, "ServiceUnavailable", "Audit logging is temporarily unavailable."))
+			return
+		}
 	}
 	defer rc.emitAuditOutcome()
 
@@ -474,16 +494,25 @@ func (rc *requestContext) objectLocationForKey(key string) string {
 	return base + "/" + EncodeS3URL(rc.target.Bucket) + "/" + encodedKey
 }
 
+func (rc *requestContext) requestScheme() string {
+	if rc.h.cfg.RequestScheme != nil {
+		if scheme := strings.ToLower(strings.TrimSpace(rc.h.cfg.RequestScheme(rc.r))); scheme == "http" || scheme == "https" {
+			return scheme
+		}
+	}
+	if rc.r != nil && rc.r.TLS != nil {
+		return "https"
+	}
+	return "http"
+}
+
 func (rc *requestContext) resolveExternalBaseURL() string {
 	if rc.h.cfg.BaseURL != nil && !rc.target.VirtualHosted {
 		if base := strings.TrimRight(strings.TrimSpace(rc.h.cfg.BaseURL(rc.r)), "/"); base != "" {
 			return base
 		}
 	}
-	scheme := "http"
-	if rc.r.TLS != nil {
-		scheme = "https"
-	}
+	scheme := rc.requestScheme()
 	host := strings.TrimSpace(rc.r.Host)
 	if host == "" {
 		host = "localhost"

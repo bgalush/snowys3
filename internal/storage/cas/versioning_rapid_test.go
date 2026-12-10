@@ -28,18 +28,20 @@ type casVersioningMachine struct {
 	ctx     context.Context
 	dirs    layout.Dirs
 	backend *cas.Backend
+	store   *storage.Store
 
-	bucket  string
-	status  string
-	history map[string][]modelVerEntry // key -> newest-first entries
-	pool    [][]byte
+	bucket     string
+	status     storage.VersioningStatus
+	history    map[string][]modelVerEntry // key -> newest-first entries
+	pool       [][]byte
+	checkSteps int
 }
 
 func newCASVersioningMachine(t *rapid.T, env *casRapidEnv) *casVersioningMachine {
-	resetCasRapidEnv(t, env)
+	_, be := resetCasRapidEnv(t, env)
 
 	const bucket = "ver-prop"
-	if _, err := env.backend.CreateBucket(env.ctx, storage.CreateBucketInput{
+	if _, err := be.CreateBucket(env.ctx, storage.CreateBucketInput{
 		Name:        bucket,
 		StorageType: storage.StorageCAS,
 	}); err != nil {
@@ -49,7 +51,8 @@ func newCASVersioningMachine(t *rapid.T, env *casRapidEnv) *casVersioningMachine
 	return &casVersioningMachine{
 		ctx:     env.ctx,
 		dirs:    env.dirs,
-		backend: env.backend,
+		backend: be,
+		store:   storage.NewStore(be, nil, nil),
 		bucket:  bucket,
 		status:  storage.VersioningUnversioned,
 		history: make(map[string][]modelVerEntry),
@@ -65,8 +68,8 @@ func newCASVersioningMachine(t *rapid.T, env *casRapidEnv) *casVersioningMachine
 var versionedPropKeys = []string{"a", "b", "dir/x", "dir/y", "z"}
 
 func (m *casVersioningMachine) SetVersioning(t *rapid.T) {
-	next := rapid.SampledFrom([]string{storage.VersioningEnabled, storage.VersioningSuspended}).Draw(t, "status")
-	if err := m.backend.SetBucketVersioning(m.ctx, m.bucket, next); err != nil {
+	next := rapid.SampledFrom([]storage.VersioningStatus{storage.VersioningEnabled, storage.VersioningSuspended}).Draw(t, "status")
+	if err := m.store.SetBucketVersioning(m.ctx, m.bucket, next); err != nil {
 		t.Fatalf("SetBucketVersioning(%s): %v", next, err)
 	}
 	m.status = next
@@ -149,6 +152,11 @@ func (m *casVersioningMachine) recordWrite(t *rapid.T, key, versionID string, pa
 			return e.versionID == storage.NullVersionID
 		})
 		m.history[key] = append([]modelVerEntry{entry}, cur...)
+	case storage.VersioningUnversioned:
+		if versionID != storage.NullVersionID {
+			t.Fatalf("unversioned write got VersionID %q, want null", versionID)
+		}
+		m.history[key] = []modelVerEntry{entry}
 	default:
 		if versionID != storage.NullVersionID {
 			t.Fatalf("unversioned write got VersionID %q, want null", versionID)
@@ -181,6 +189,11 @@ func (m *casVersioningMachine) DeleteUnversioned(t *rapid.T) {
 			return e.versionID == storage.NullVersionID
 		})
 		m.history[key] = append([]modelVerEntry{{versionID: storage.NullVersionID, isDeleteMarker: true}}, cur...)
+	case storage.VersioningUnversioned:
+		if out.DeleteMarker {
+			t.Fatalf("unversioned delete returned DeleteMarker=true")
+		}
+		delete(m.history, key)
 	default:
 		if out.DeleteMarker {
 			t.Fatalf("unversioned delete returned DeleteMarker=true")
@@ -279,6 +292,14 @@ func (m *casVersioningMachine) GetAndVerify(t *rapid.T) {
 }
 
 func (m *casVersioningMachine) Check(t *rapid.T) {
+	m.checkFast(t)
+	m.checkSteps++
+	if m.checkSteps%rapidFullCheckInterval == 0 {
+		m.checkFullBody(t)
+	}
+}
+
+func (m *casVersioningMachine) checkFast(t *rapid.T) {
 	// 1. Verify bucket quota counters match model.
 	bkt, err := m.backend.GetBucket(m.ctx, m.bucket)
 	if err != nil {
@@ -299,7 +320,11 @@ func (m *casVersioningMachine) Check(t *rapid.T) {
 }
 
 func (m *casVersioningMachine) checkFull(t *rapid.T) {
-	m.Check(t)
+	m.checkFast(t)
+	m.checkFullBody(t)
+}
+
+func (m *casVersioningMachine) checkFullBody(t *rapid.T) {
 
 	bkt, err := m.backend.GetBucket(m.ctx, m.bucket)
 	if err != nil {

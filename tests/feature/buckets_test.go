@@ -39,8 +39,8 @@ func TestBucketsUnauthenticatedAndRBACCRUD(t *testing.T) {
 	client.PatchJSON("/snowy/api/v1/buckets/alpha", map[string]any{}).AssertUnauthorized()
 	client.DeleteJSON("/snowy/api/v1/buckets/alpha").AssertUnauthorized()
 
-	// Empty list emits [] (not null).
-	client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets").AssertOK().AssertJSONCount("", 0)
+	// Empty list emits {"items":[]} (not null).
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets").AssertOK().AssertJSONCount("items", 0)
 
 	// Auditor is strictly read-only on mutations.
 	client.ActingAs(&auditor).PostJSON("/snowy/api/v1/buckets", map[string]any{
@@ -63,7 +63,7 @@ func TestBucketsUnauthenticatedAndRBACCRUD(t *testing.T) {
 		AssertJSONPath("owner_id", admin.ID).
 		AssertJSONPath("owner", admin.Username).
 		AssertJSONPath("anonymous_access", "private").
-		AssertJSONPath("cors_rules", nil)
+		AssertJSONPath("cors_rules", []any{})
 
 	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{
 		"name":         "my.dotted.bucket",
@@ -87,24 +87,28 @@ func TestBucketsUnauthenticatedAndRBACCRUD(t *testing.T) {
 		"owner": bob.Username,
 	}).AssertForbidden()
 
-	corsJSON := `[{"AllowedOrigins":["https://app.example"],"AllowedMethods":["GET","PUT"]}]`
+	corsRules := []map[string]any{
+		{"AllowedOrigins": []string{"https://app.example"}, "AllowedMethods": []string{"GET", "PUT"}},
+	}
 	client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets", map[string]any{
 		"name":             "alice-data",
 		"storage_type":     "cas",
 		"anonymous_access": "download",
-		"cors_rules":       corsJSON,
+		"cors_rules":       corsRules,
 	}).
 		AssertCreated().
 		AssertJSONPath("name", "alice-data").
 		AssertJSONPath("owner_id", alice.ID).
 		AssertJSONPath("owner", alice.Username).
 		AssertJSONPath("anonymous_access", "download").
-		AssertJSONPath("cors_rules", corsJSON)
+		AssertJSONCount("cors_rules", 1).
+		AssertJSONPath("cors_rules.0.AllowedOrigins.0", "https://app.example").
+		AssertJSONPath("cors_rules.0.AllowedMethods.1", "PUT")
 
 	// Validation rejects malformed CORS rules, invalid storage_type, and invalid anonymous_access.
 	client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets", map[string]any{
 		"name":       "bad-cors-bucket",
-		"cors_rules": "not-json",
+		"cors_rules": []map[string]any{{"AllowedOrigins": []string{"*"}, "AllowedMethods": []string{"INVALID"}}},
 	}).AssertUnprocessable().AssertInvalid("cors_rules")
 	client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets", map[string]any{
 		"name":         "bad-kind-bucket",
@@ -130,32 +134,32 @@ func TestBucketsUnauthenticatedAndRBACCRUD(t *testing.T) {
 	}).AssertCreated().JSON[actions.CreateTokenResult]()
 	client.WithToken(aliceTok.Token).GetJSON("/snowy/api/v1/buckets").
 		AssertOK().
-		AssertJSONCount("", 2).
-		AssertJSONPath("0.name", "alice-data").
-		AssertJSONPath("1.name", "my.dotted.bucket")
+		AssertJSONCount("items", 2).
+		AssertJSONPath("items.0.name", "alice-data").
+		AssertJSONPath("items.1.name", "my.dotted.bucket")
 
 	// GET /buckets: admin and auditor see all 3 sorted by name ASC; Alice sees owned + granted (2); Bob sees own (1).
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets").
 		AssertOK().
-		AssertJSONCount("", 3).
-		AssertJSONPath("0.name", "alice-data").
-		AssertJSONPath("1.name", "metrics").
-		AssertJSONPath("2.name", "my.dotted.bucket")
+		AssertJSONCount("items", 3).
+		AssertJSONPath("items.0.name", "alice-data").
+		AssertJSONPath("items.1.name", "metrics").
+		AssertJSONPath("items.2.name", "my.dotted.bucket")
 
 	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/buckets").
 		AssertOK().
-		AssertJSONCount("", 3)
+		AssertJSONCount("items", 3)
 
 	client.ActingAs(&alice).GetJSON("/snowy/api/v1/buckets").
 		AssertOK().
-		AssertJSONCount("", 2).
-		AssertJSONPath("0.name", "alice-data").
-		AssertJSONPath("1.name", "my.dotted.bucket")
+		AssertJSONCount("items", 2).
+		AssertJSONPath("items.0.name", "alice-data").
+		AssertJSONPath("items.1.name", "my.dotted.bucket")
 
 	client.ActingAs(&bob).GetJSON("/snowy/api/v1/buckets").
 		AssertOK().
-		AssertJSONCount("", 1).
-		AssertJSONPath("0.name", "my.dotted.bucket")
+		AssertJSONCount("items", 1).
+		AssertJSONPath("items.0.name", "my.dotted.bucket")
 
 	// GET /buckets/{bucket}: admin, auditor, owner, and granted member succeed; unrelated member -> 403; missing -> 404.
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/alice-data").AssertOK()
@@ -199,7 +203,7 @@ func TestBucketsUnauthenticatedAndRBACCRUD(t *testing.T) {
 	}).
 		AssertOK().
 		AssertJSONPath("anonymous_access", "public").
-		AssertJSONPath("cors_rules", nil)
+		AssertJSONPath("cors_rules", []any{})
 
 	// Empty PATCH is a safe no-op.
 	client.ActingAs(&alice).PatchJSON("/snowy/api/v1/buckets/alice-data", map[string]any{}).
@@ -305,10 +309,10 @@ func TestBucketsMemberCreationFlagAndQuotaCeilings(t *testing.T) {
 	alice := client.Create(factories.User, func(u *models.User) { u.Username = "alice" })
 
 	svc := services.From(client.Context())
-	svc.AllowMemberBucketCreate = false
-	svc.DefaultBucketType = storage.StorageFiletree
-	svc.DefaultBucketMaxBytes = 1000
-	svc.DefaultBucketMaxObjects = 10
+	svc.Security.AllowMemberBucketCreate = false
+	svc.Storage.DefaultBucketType = storage.StorageFiletree
+	svc.Storage.DefaultBucketMaxBytes = 1000
+	svc.Storage.DefaultBucketMaxObjects = 10
 
 	// When allow_member_bucket_create == false, member receives 403 while admin succeeds.
 	client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets", map[string]any{
@@ -324,7 +328,7 @@ func TestBucketsMemberCreationFlagAndQuotaCeilings(t *testing.T) {
 		AssertJSONPath("max_objects", 10)
 
 	// Re-enable member creation and test default inheritance + quota ceiling enforcement.
-	svc.AllowMemberBucketCreate = true
+	svc.Security.AllowMemberBucketCreate = true
 
 	client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets", map[string]any{
 		"name": "alice-defaults",
@@ -463,18 +467,19 @@ func TestBucketsMemoryRAMSyncAndNonEmptyDelete(t *testing.T) {
 	}
 
 	// PATCH updates max_bytes=100, max_objects=2, anonymous_access=download and syncs memory.Backend RAM!
-	corsJSON := `[{"AllowedOrigins":["*"],"AllowedMethods":["GET"]}]`
+	corsRules := []map[string]any{{"AllowedOrigins": []string{"*"}, "AllowedMethods": []string{"GET"}}}
 	updated := client.ActingAs(&alice).PatchJSON("/snowy/api/v1/buckets/ram-cache", map[string]any{
 		"max_bytes":        100,
 		"max_objects":      2,
 		"anonymous_access": "download",
-		"cors_rules":       corsJSON,
+		"cors_rules":       corsRules,
 	}).
 		AssertOK().
 		AssertJSONPath("max_bytes", 100).
 		AssertJSONPath("max_objects", 2).
 		AssertJSONPath("anonymous_access", "download").
-		AssertJSONPath("cors_rules", corsJSON).
+		AssertJSONCount("cors_rules", 1).
+		AssertJSONPath("cors_rules.0.AllowedOrigins.0", "*").
 		JSON[actions.Bucket]()
 	if updated.LogicalBytes != 60 || updated.ObjectCount != 1 {
 		t.Fatalf("PATCH dropped RAM counters: got (%d, %d), want (60, 1)", updated.LogicalBytes, updated.ObjectCount)
@@ -710,13 +715,13 @@ func TestBucketsObjectLockCreateFieldsAndForceDeleteGuardrails(t *testing.T) {
 	}).AssertUnprocessable().AssertInvalid("object_lock_enabled")
 
 	// Also rejected when storage_type is omitted and server default is filetree.
-	origDefault := svc.DefaultBucketType
-	svc.DefaultBucketType = storage.StorageFiletree
+	origDefault := svc.Storage.DefaultBucketType
+	svc.Storage.DefaultBucketType = storage.StorageFiletree
 	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{
 		"name":                "ol-ft-default-nope",
 		"object_lock_enabled": true,
 	}).AssertUnprocessable().AssertInvalid("object_lock_enabled")
-	svc.DefaultBucketType = origDefault
+	svc.Storage.DefaultBucketType = origDefault
 
 	// 2. cas & memory create with object_lock_enabled=true -> auto-enables versioning_status="enabled".
 	for _, kind := range []string{"cas", "memory"} {
@@ -740,11 +745,11 @@ func TestBucketsObjectLockCreateFieldsAndForceDeleteGuardrails(t *testing.T) {
 	// GET /buckets list includes object_lock_enabled and versioning_status.
 	client.ActingAs(&owner).GetJSON("/snowy/api/v1/buckets").
 		AssertOK().
-		AssertJSONCount("", 2).
-		AssertJSONPath("0.object_lock_enabled", true).
-		AssertJSONPath("0.versioning_status", "enabled").
-		AssertJSONPath("1.object_lock_enabled", true).
-		AssertJSONPath("1.versioning_status", "enabled")
+		AssertJSONCount("items", 2).
+		AssertJSONPath("items.0.object_lock_enabled", true).
+		AssertJSONPath("items.0.versioning_status", "enabled").
+		AssertJSONPath("items.1.object_lock_enabled", true).
+		AssertJSONPath("items.1.versioning_status", "enabled")
 
 	// Grant collab full permissions including manage -> still 403 on DELETE.
 	client.ActingAs(&owner).PutJSON("/snowy/api/v1/buckets/ol-cp-cas/grants/ol-cp-collab", map[string]any{

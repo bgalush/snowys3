@@ -29,7 +29,7 @@ type memModelLockEntry struct {
 	isDeleteMarker bool
 	size           int64
 	retention      *storage.ObjectRetention
-	legalHold      string
+	legalHold      storage.LegalHoldStatus
 }
 
 type memObjectLockMachine struct {
@@ -62,11 +62,11 @@ func (m *memObjectLockMachine) PutObjectLockConfig(t *rapid.T) {
 	case 0:
 		def = nil
 	case 1:
-		mode := rapid.SampledFrom([]string{storage.RetentionModeGovernance, storage.RetentionModeCompliance}).Draw(t, "mode")
+		mode := rapid.SampledFrom([]storage.LockMode{storage.RetentionModeGovernance, storage.RetentionModeCompliance}).Draw(t, "mode")
 		days := rapid.IntRange(1, 30).Draw(t, "days")
 		def = &storage.ObjectLockDefaultRetention{Mode: mode, Days: days}
 	case 2:
-		mode := rapid.SampledFrom([]string{storage.RetentionModeGovernance, storage.RetentionModeCompliance}).Draw(t, "mode")
+		mode := rapid.SampledFrom([]storage.LockMode{storage.RetentionModeGovernance, storage.RetentionModeCompliance}).Draw(t, "mode")
 		years := rapid.IntRange(1, 2).Draw(t, "years")
 		def = &storage.ObjectLockDefaultRetention{Mode: mode, Years: years}
 	}
@@ -102,7 +102,7 @@ func (m *memObjectLockMachine) PutObject(t *rapid.T) {
 			RetainUntilDate: m.now.Add(-time.Hour),
 		}
 	}
-	lh := rapid.SampledFrom([]string{"", storage.LegalHoldOn, storage.LegalHoldOff}).Draw(t, "legalHold")
+	lh := rapid.SampledFrom([]storage.LegalHoldStatus{"", storage.LegalHoldOn, storage.LegalHoldOff}).Draw(t, "legalHold")
 
 	obj, err := m.backend.PutObject(m.ctx(), storage.PutObjectInput{
 		Bucket:        m.bucket,
@@ -143,13 +143,13 @@ func (m *memObjectLockMachine) CopyObject(t *rapid.T) {
 
 	var ret *storage.ObjectRetention
 	if rapid.Bool().Draw(t, "explicitRet") {
-		mode := rapid.SampledFrom([]string{storage.RetentionModeGovernance, storage.RetentionModeCompliance}).Draw(t, "copyMode")
+		mode := rapid.SampledFrom([]storage.LockMode{storage.RetentionModeGovernance, storage.RetentionModeCompliance}).Draw(t, "copyMode")
 		ret = &storage.ObjectRetention{
 			Mode:            mode,
 			RetainUntilDate: m.now.Add(24 * time.Hour),
 		}
 	}
-	lh := rapid.SampledFrom([]string{"", storage.LegalHoldOn, storage.LegalHoldOff}).Draw(t, "copyLH")
+	lh := rapid.SampledFrom([]storage.LegalHoldStatus{"", storage.LegalHoldOn, storage.LegalHoldOff}).Draw(t, "copyLH")
 
 	obj, err := m.backend.CopyObject(m.ctx(), storage.CopyObjectInput{
 		SourceBucket:    m.bucket,
@@ -201,7 +201,7 @@ func (m *memObjectLockMachine) PutObjectRetention(t *rapid.T) {
 	case 3:
 		next = &storage.ObjectRetention{Mode: storage.RetentionModeCompliance, RetainUntilDate: m.now.Add(12 * time.Hour)}
 	case 4:
-		mode := rapid.SampledFrom([]string{storage.RetentionModeGovernance, storage.RetentionModeCompliance}).Draw(t, "extMode")
+		mode := rapid.SampledFrom([]storage.LockMode{storage.RetentionModeGovernance, storage.RetentionModeCompliance}).Draw(t, "extMode")
 		base := m.now
 		if target.retention != nil && target.retention.RetainUntilDate.After(base) {
 			base = target.retention.RetainUntilDate
@@ -257,7 +257,7 @@ func (m *memObjectLockMachine) PutObjectLegalHold(t *rapid.T) {
 	}
 	idx := rapid.IntRange(0, len(versions)-1).Draw(t, "verIdx")
 	target := &versions[idx]
-	status := rapid.SampledFrom([]string{storage.LegalHoldOn, storage.LegalHoldOff}).Draw(t, "status")
+	status := rapid.SampledFrom([]storage.LegalHoldStatus{storage.LegalHoldOn, storage.LegalHoldOff}).Draw(t, "status")
 
 	err := m.backend.PutObjectLegalHold(m.ctx(), storage.PutObjectLegalHoldInput{
 		Bucket:    m.bucket,

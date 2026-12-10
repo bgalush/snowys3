@@ -45,9 +45,56 @@ func ListBackups(ctx context.Context) ([]backups.BackupInfo, error) {
 	return list, nil
 }
 
+// ListBackupsPage returns a cursor-paginated page of SQLite backup snapshots sorted newest-first (admin-only).
+func ListBackupsPage(ctx context.Context, q PageQuery) (Page[backups.BackupInfo], error) {
+	all, err := ListBackups(ctx)
+	if err != nil {
+		return Page[backups.BackupInfo]{}, err
+	}
+
+	page, err := parsePageQuery(q, "backups")
+	if err != nil {
+		return Page[backups.BackupInfo]{}, err
+	}
+	if page.HasCursor {
+		if err := validateBackupCursor(page.Cursor); err != nil {
+			return Page[backups.BackupInfo]{}, err
+		}
+	}
+
+	return paginateByKeyOrFallback(
+		all,
+		page.Limit,
+		page.HasCursor,
+		func(b backups.BackupInfo) bool { return b.Name == page.Cursor.K },
+		func(b backups.BackupInfo) bool {
+			ts := b.CreatedAt.UTC().UnixNano()
+			if ts != page.Cursor.T {
+				return ts < page.Cursor.T
+			}
+			seq := int64(backups.ParseSnapshotSeq(b.Name))
+			if seq != page.Cursor.I {
+				return seq < page.Cursor.I
+			}
+			return b.Name < page.Cursor.K
+		},
+		func(b backups.BackupInfo) pageCursor {
+			return pageCursor{
+				R: "backups",
+				K: b.Name,
+				I: int64(backups.ParseSnapshotSeq(b.Name)),
+				T: b.CreatedAt.UTC().UnixNano(),
+			}
+		},
+	), nil
+}
+
 // CreateBackup creates a new online SQLite snapshot via VACUUM INTO (admin-only).
 func CreateBackup(ctx context.Context) (backups.BackupInfo, error) {
 	if err := authorizeBackupsAdmin(ctx); err != nil {
+		return backups.BackupInfo{}, err
+	}
+	if err := enforceExpensiveActionRateLimit(ctx, "backup_create", adminBackupActorLimit, adminBackupGlobalLimit); err != nil {
 		return backups.BackupInfo{}, err
 	}
 	mgr, err := requireBackupManager(ctx)

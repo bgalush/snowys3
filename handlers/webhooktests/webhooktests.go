@@ -6,9 +6,9 @@ import (
 	"github.com/bgalush/snowys3/actions"
 )
 
-// Store handles POST /snowy/api/v1/webhooks/{name}/test.
+// Store handles POST /snowy/api/v1/webhooks/{webhook}/test.
 func Store(r *web.Request) *web.Response {
-	res, err := actions.TestWebhook(r, r.PathValue("name"), r.ID())
+	res, err := actions.TestWebhook(r, r.PathValue("webhook"), r.ID())
 	if err != nil {
 		return web.Fail(err)
 	}

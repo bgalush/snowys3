@@ -18,6 +18,7 @@ import (
 
 	"go.laravel.com/hash"
 
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/internal/webhook"
@@ -143,17 +144,8 @@ func TestWebhookCLILiveCRUDTestAndRoleCatalog(t *testing.T) {
 
 	allowHTTP := true
 	srv, err := server.New(ctx, server.Config{
-		DataDir:                  t.TempDir(),
-		Dev:                      true,
-		HashingRounds:            hash.MinRounds,
-		DisableBackgroundWorkers: true,
-		DisableShutdownBackup:    true,
-		SQLiteSyncOff:            true,
-		TemplateDB:               testutil.MustTemplateDBBytes(t),
-		BootstrapAdminUsername:   "admin",
-		BootstrapAdminPassword:   "cli-admin-password-123",
-		WebhookAllowHTTP:         &allowHTTP,
-		WebhookAllowedCIDRs:      []string{"127.0.0.0/8", "::1/128"},
+
+		Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir(), SQLiteSyncOff: true, TemplateDB: testutil.MustTemplateDBBytes(t)}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "admin", BootstrapAdminPassword: "cli-admin-password-123"}, Maintenance: snowycfg.MaintenanceConfig{DisableBackgroundWorkers: true, DisableShutdownBackup: true}, Telemetry: snowycfg.TelemetryConfig{WebhookAllowHTTP: &allowHTTP, WebhookAllowedCIDRs: []string{"127.0.0.0/8", "::1/128"}},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)

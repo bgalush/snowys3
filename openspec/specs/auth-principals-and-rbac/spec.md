@@ -60,11 +60,23 @@ Control-Plane API routes (`/snowy/api/v1/*`) SHALL authenticate via `Authorizati
 - **THEN** only the public `<id>` prefix and SHA-256 hash are stored in SQLite, and expired tokens are rejected automatically
 
 ### Requirement: Safe First-Boot Admin Bootstrap
-`snowy serve --dev` SHALL auto-seed ephemeral dev admin credentials printed to stderr, whereas production `snowy serve` with an empty `users` table MUST NEVER create silent default passwords—supporting declarative bootstrap via `SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME` and `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD` (`*_FILE`) and a hashed single-use setup token logged once at startup.
+`snowy serve --dev` SHALL auto-seed ephemeral dev admin credentials, whereas production on an empty `users` table MUST NEVER create silent defaults—supporting declarative bootstrap (`--bootstrap-admin-username`, `--bootstrap-admin-password` / `-file`, `>= 8` chars) and a single-use setup token validated in constant time before bcrypt, with per-IP `429` (`Retry-After`) rate limiting on `POST /snowy/api/v1/bootstrap`.
 
 #### Scenario: First production boot without env vars requires one-time setup token
 - **WHEN** `snowy serve` starts on an empty database without `--dev` and without `SNOWY_SERVER_BOOTSTRAP_ADMIN_*`
 - **THEN** the server logs a single-use setup token that `snowy init` / `POST /snowy/api/v1/bootstrap` redeems once inside a serialized transaction to create the initial `human` `admin`, invalidating the setup token and returning an initial Bearer token
+
+#### Scenario: Invalid setup token rejected before password hashing
+- **WHEN** an unauthenticated caller sends `POST /snowy/api/v1/bootstrap` with an invalid `setup_token`
+- **THEN** the server validates the setup token in constant time and rejects the request with `401 Unauthorized` before invoking bcrypt password hashing
+
+#### Scenario: Repeated bootstrap attempts from one IP are rate-limited
+- **WHEN** a client IP exceeds the per-minute attempt budget on `POST /snowy/api/v1/bootstrap`
+- **THEN** subsequent requests from that IP fail with `429 Too Many Requests` carrying a `Retry-After` header without invoking setup-token redemption or bcrypt, while another IP remains unaffected
+
+#### Scenario: Declarative bootstrap rejects passwords shorter than 8 characters
+- **WHEN** `snowy serve` or startup declarative bootstrap is configured with a `bootstrap-admin-password` shorter than 8 characters
+- **THEN** validation fails before creating the initial admin user
 
 #### Scenario: Bootstrap rejected once initialized
 - **WHEN** a client sends `POST /snowy/api/v1/bootstrap` after at least one user already exists
@@ -78,11 +90,19 @@ Role demotion, disablement, or deletion of a principal MUST execute the last-ena
 - **THEN** at most one succeeds and the second fails with `409 Conflict`
 
 ### Requirement: Bearer Token Lifecycle and Constant-Time Login Throttling
-Bearer tokens SHALL use `snowy_tok_<id>_<secret>` with underscore-free non-sequential `<id>` and debounced `last_used_at` updates on reads. `POST /snowy/api/v1/login` MUST enforce constant-time password checks returning `401` across unknown, disabled, and `service` accounts with dual-key `(username+ip, username, ip)` `429` throttling; `POST /snowy/api/v1/logout` revokes the presenting token and `PATCH /snowy/api/v1/auth/tokens/{token}` updates `name`/`expires_at`.
+Bearer tokens SHALL use `snowy_tok_<id>_<secret>` with debounced `last_used_at` updates. `POST /login` MUST enforce constant-time checks (`401`) with dual-key `429` throttling and `409` on duplicate `token_name`; `POST /logout` revokes the presenting token; `GET /auth/tokens/{token}` SHALL allow `admin` or owner without exposing secrets/hashes; and `POST`/`PATCH /auth/tokens*` MUST authorize before validating (`403` before `422`) and return `409` on duplicate names.
 
 #### Scenario: Logout revokes only the presenting Bearer token
 - **WHEN** a user holding two active Bearer tokens calls `POST /snowy/api/v1/logout` using token A
 - **THEN** token A immediately fails authentication with `401 Unauthorized` while token B remains valid
+
+#### Scenario: Unprivileged callers receive 403 before 422 on token mutations
+- **WHEN** an `auditor` or a `member` targeting another user's token sends an invalid payload to `POST /snowy/api/v1/auth/tokens` or `PATCH /snowy/api/v1/auth/tokens/{token}`
+- **THEN** the Control Plane rejects the request with `403 Forbidden` before returning any `422 Unprocessable Entity` validation error
+
+#### Scenario: Single-token GET allows admin or owner and denies other principals
+- **WHEN** an `admin`, owning `member`, owning `auditor`, or non-owning `member`/`auditor` calls `GET /snowy/api/v1/auth/tokens/{token}` (by `token_id` or `name`)
+- **THEN** the `admin` and owning principal receive `200 OK` with token metadata omitting raw secret and hash, while non-owning non-admin callers receive `403 Forbidden`
 
 ### Requirement: Bucket Grant Delegation Boundary
 Only `admin` principals and a bucket's owner (`owner_id`) SHALL create, modify, or revoke `bucket_grants` rows on that bucket. A collaborator holding the `manage` grant permission MAY perform S3 bucket-level management (`PutBucketPolicy`, `PutBucketCors`, `ListBucketMultipartUploads`, `AbortMultipartUpload`) without delegating new `bucket_grants` or deleting the bucket unless they own it or hold `admin`.
@@ -92,15 +112,15 @@ Only `admin` principals and a bucket's owner (`owner_id`) SHALL create, modify, 
 - **THEN** the Control Plane rejects the request with `403 Forbidden`
 
 ### Requirement: Webhook Target RBAC and Non-Admin Catalog Redaction
-Mutating or testing webhook targets (`POST/PATCH/DELETE /snowy/api/v1/webhooks*`, `POST /snowy/api/v1/webhooks/{name}/test`) SHALL be `admin`-only (`403` for `member`/`auditor`). `GET /snowy/api/v1/webhooks` and `GET /snowy/api/v1/webhooks/{name}` SHALL return full non-secret metadata to `admin` and a redacted catalog (`name`, `arn`, `enabled`, timestamps; omitting `url`, `has_secret`, `has_auth_token`) to non-admins; raw secrets MUST NEVER be returned.
+Mutating or testing webhook targets (`POST/PATCH/DELETE /snowy/api/v1/webhooks*`, `POST /snowy/api/v1/webhooks/{webhook}/test`) SHALL be `admin`-only (`403` for `member`/`auditor`). `GET /snowy/api/v1/webhooks` and `GET /snowy/api/v1/webhooks/{webhook}` SHALL return full non-secret metadata to `admin` and a redacted catalog (`name`, `arn`, `enabled`, timestamps; omitting `url`, `has_secret`, `has_auth_token`) to non-admins; raw secrets MUST NEVER be returned.
 
 #### Scenario: Member and auditor receive redacted webhook catalog and cannot mutate or probe targets
-- **WHEN** an authenticated `member` or `auditor` calls `GET /snowy/api/v1/webhooks`, `GET /snowy/api/v1/webhooks/{name}`, and mutating/test webhook endpoints
+- **WHEN** an authenticated `member` or `auditor` calls `GET /snowy/api/v1/webhooks`, `GET /snowy/api/v1/webhooks/{webhook}`, and mutating/test webhook endpoints
 - **THEN** `GET` endpoints return `200 OK` containing only `{name, arn, enabled, created_at, updated_at}` without `url`, `has_secret`, `has_auth_token`, or raw secrets, while `POST`, `PATCH`, `DELETE`, and `/test` return `403 Forbidden`
 
 ### Requirement: Bucket Event Notification and Webhook Delivery History RBAC
-`GET/PUT/DELETE /snowy/api/v1/buckets/{bucket}/notifications` and S3 `GET/PUT /{bucket}?notification` SHALL allow `admin` and bucket owner (`owner_id`) to read and mutate rules binding to existing `enabled` admin-managed webhook targets, allow `auditor` read-only Control-Plane `GET`, and deny non-owner collaborators (`403`). `GET /snowy/api/v1/webhooks/{name}/deliveries` SHALL allow `admin` and `auditor` and deny `member` (`403`).
+`GET/PUT/DELETE /snowy/api/v1/buckets/{bucket}/notifications` and S3 `GET/PUT /{bucket}?notification` SHALL allow `admin` and bucket owner (`owner_id`) to read and mutate rules binding to existing `enabled` admin-managed webhook targets, allow `auditor` read-only Control-Plane `GET`, and deny non-owner collaborators (`403`). `GET /snowy/api/v1/webhooks/{webhook}/deliveries` SHALL allow `admin` and `auditor` and deny `member` (`403`).
 
 #### Scenario: Bucket owner configures notifications against admin targets while collaborators and members respect RBAC boundaries
 - **WHEN** a bucket owner, `admin`, `auditor`, and collaborator with `manage` grant call bucket notification and webhook delivery endpoints
-- **THEN** owner and `admin` can read/put/delete bucket notification rules referencing enabled targets, `auditor` can read notifications and webhook deliveries (`403` on mutations), collaborators receive `403` on bucket notifications, and `member` callers receive `403` on `/webhooks/{name}/deliveries`
+- **THEN** owner and `admin` can read/put/delete bucket notification rules referencing enabled targets, `auditor` can read notifications and webhook deliveries (`403` on mutations), collaborators receive `403` on bucket notifications, and `member` callers receive `403` on `/webhooks/{webhook}/deliveries`

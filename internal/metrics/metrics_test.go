@@ -40,6 +40,7 @@ var forbiddenLabelNames = map[string]bool{
 }
 
 func TestRegistryPrometheusExpositionAndValidation(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 
 	reg.RecordHTTPRequest(metrics.PlaneControl, http.MethodGet, http.StatusOK, 15*time.Millisecond)
@@ -83,7 +84,7 @@ func TestRegistryPrometheusExpositionAndValidation(t *testing.T) {
 		`snowy_auth_outcomes_total{mechanism="sigv4_header",outcome="forbidden"} 1`,
 		"snowy_integrity_corrupted_objects 2",
 		"snowy_integrity_corrupted_blobs 1",
-		fmt.Sprintf("snowy_scrubber_last_run_timestamp_seconds %d", runAt.Unix()),
+		"snowy_scrubber_last_run_timestamp_seconds " + strconv.FormatFloat(float64(runAt.Unix()), 'g', -1, 64),
 	}
 	for _, want := range expectedSubstrings {
 		if !strings.Contains(out, want) {
@@ -93,6 +94,7 @@ func TestRegistryPrometheusExpositionAndValidation(t *testing.T) {
 }
 
 func TestRegistryStrictCardinalityBounds(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 
 	const iterations = 250
@@ -156,6 +158,7 @@ func TestRegistryStrictCardinalityBounds(t *testing.T) {
 }
 
 func TestRegistryDeletedBucketPruningAndSync(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 
 	reg.SetBucketStats("keep-bucket", storage.StorageCAS, 512, 2)
@@ -218,6 +221,7 @@ func TestRegistryDeletedBucketPruningAndSync(t *testing.T) {
 }
 
 func TestRegistryInstrumentHTTPAndStatusHelpers(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 
 	flushed := false
@@ -290,6 +294,7 @@ func TestRegistryInstrumentHTTPAndStatusHelpers(t *testing.T) {
 }
 
 func TestRegistryScrubberTimestampAndNilSafety(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	if reg.ScrubberLastRun() != nil {
 		t.Fatalf("expected nil initial ScrubberLastRun")
@@ -339,6 +344,7 @@ func TestRegistryScrubberTimestampAndNilSafety(t *testing.T) {
 }
 
 func TestRegistryConcurrencyRace(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	var wg sync.WaitGroup
 
@@ -641,6 +647,7 @@ func histogramSeriesKey(base string, labels map[string]string) string {
 }
 
 func TestLifecycleMetricsRecordingAndBucketPruning(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	reg.RecordLifecycleRun(metrics.LifecycleOutcomeSuccess)
 	reg.RecordLifecycleRun(metrics.LifecycleOutcomeError)
@@ -685,6 +692,7 @@ func TestLifecycleMetricsRecordingAndBucketPruning(t *testing.T) {
 }
 
 func TestAuditMetricsBoundedLabels(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	reg.RecordAuditEvent(metrics.AuditCategoryControl, metrics.AuditOutcomeSuccess)
 	reg.RecordAuditEvent(metrics.AuditCategoryDataMutation, metrics.AuditOutcomeDenied)
@@ -719,6 +727,7 @@ func TestAuditMetricsBoundedLabels(t *testing.T) {
 }
 
 func TestWebhookNotificationMetricsBoundedLabels(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	reg.RecordS3Operation(metrics.S3OpGetBucketNotification, metrics.S3StatusOK)
 	reg.RecordS3Operation(metrics.S3OpPutBucketNotification, metrics.S3StatusOK)
@@ -754,6 +763,7 @@ func TestWebhookNotificationMetricsBoundedLabels(t *testing.T) {
 }
 
 func TestRecordHTTPRecords5xxOnAbortHandlerPanicAndUnverifiableBlobsGauge(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	reg.SetScrubberUnverifiableBlobs(4)
 
@@ -784,5 +794,89 @@ func TestRecordHTTPRecords5xxOnAbortHandlerPanicAndUnverifiableBlobsGauge(t *tes
 	}
 	if !strings.Contains(out, "snowy_integrity_unverifiable_blobs 4") {
 		t.Fatalf("missing snowy_integrity_unverifiable_blobs 4:\n%s", out)
+	}
+}
+
+type countingBucketLister struct {
+	mu      sync.Mutex
+	calls   int
+	buckets []storage.Bucket
+	err     error
+}
+
+func (c *countingBucketLister) ListBuckets(_ context.Context) ([]storage.Bucket, error) {
+	c.mu.Lock()
+	c.calls++
+	buckets := append([]storage.Bucket(nil), c.buckets...)
+	err := c.err
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return buckets, nil
+}
+
+func (c *countingBucketLister) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+func TestRegistryCachedBucketRefreshTTLAndInvalidation(t *testing.T) {
+	t.Parallel()
+	reg := metrics.NewRegistry()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	reg.SetClock(func() time.Time { return now })
+	reg.SetRefreshTTL(5 * time.Second)
+
+	lister := &countingBucketLister{
+		buckets: []storage.Bucket{
+			{Name: "cached-bkt", StorageType: storage.StorageCAS, LogicalBytes: 128, ObjectCount: 2},
+		},
+	}
+
+	if err := reg.RefreshBucketsCached(context.Background(), lister); err != nil {
+		t.Fatalf("first RefreshBucketsCached: %v", err)
+	}
+	if got := lister.count(); got != 1 {
+		t.Fatalf("lister calls = %d, want 1", got)
+	}
+
+	// Second call inside TTL reuses cached snapshot without re-querying.
+	now = now.Add(2 * time.Second)
+	lister.buckets[0].LogicalBytes = 256
+	if err := reg.RefreshBucketsCached(context.Background(), lister); err != nil {
+		t.Fatalf("second RefreshBucketsCached: %v", err)
+	}
+	if got := lister.count(); got != 1 {
+		t.Fatalf("lister calls within TTL = %d, want 1", got)
+	}
+	if out := renderPrometheus(t, reg); !strings.Contains(out, `snowy_bucket_logical_bytes{bucket="cached-bkt",storage_type="cas"} 128`) {
+		t.Fatalf("expected cached bytes 128 within TTL, got:\n%s", out)
+	}
+
+	// Explicit InvalidateCache forces immediate refresh on next call.
+	reg.InvalidateCache()
+	if err := reg.RefreshBucketsCached(context.Background(), lister); err != nil {
+		t.Fatalf("RefreshBucketsCached after invalidate: %v", err)
+	}
+	if got := lister.count(); got != 2 {
+		t.Fatalf("lister calls after invalidate = %d, want 2", got)
+	}
+	if out := renderPrometheus(t, reg); !strings.Contains(out, `snowy_bucket_logical_bytes{bucket="cached-bkt",storage_type="cas"} 256`) {
+		t.Fatalf("expected refreshed bytes 256 after invalidate, got:\n%s", out)
+	}
+
+	// Advancing clock past TTL triggers refresh again.
+	now = now.Add(6 * time.Second)
+	lister.buckets[0].LogicalBytes = 512
+	if err := reg.RefreshBucketsCached(context.Background(), lister); err != nil {
+		t.Fatalf("RefreshBucketsCached after TTL expiry: %v", err)
+	}
+	if got := lister.count(); got != 3 {
+		t.Fatalf("lister calls after TTL expiry = %d, want 3", got)
+	}
+	if out := renderPrometheus(t, reg); !strings.Contains(out, `snowy_bucket_logical_bytes{bucket="cached-bkt",storage_type="cas"} 512`) {
+		t.Fatalf("expected refreshed bytes 512 after TTL expiry, got:\n%s", out)
 	}
 }

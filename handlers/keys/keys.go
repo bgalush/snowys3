@@ -16,6 +16,7 @@ import (
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/middleware"
 	"github.com/bgalush/snowys3/models"
 )
 
@@ -119,12 +120,12 @@ func Index(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	list, err := actions.ListKeys(r, targetUser)
+	page, err := actions.ListKeysPage(r, targetUser, actions.ExtractPageQuery(r.URL.Query()))
 	if err != nil {
 		return web.Fail(err)
 	}
 
-	return web.JSON(list)
+	return web.JSON(page)
 }
 
 // Store handles POST /snowy/api/v1/keys.
@@ -144,6 +145,7 @@ func Store(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
+	middleware.SetAuditResource(r, "key", res.Credential.AccessKeyID)
 
 	return web.Created(res)
 }

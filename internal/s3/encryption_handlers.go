@@ -15,13 +15,8 @@ func (rc *requestContext) enforceSSECTransport() error {
 	if rc.h.cfg.DevMode || (rc.svc != nil && rc.svc.Dev) {
 		return nil
 	}
-	if rc.r.TLS != nil {
+	if rc.requestScheme() == "https" {
 		return nil
-	}
-	if rc.h.cfg.BaseURL != nil {
-		if base := strings.ToLower(strings.TrimSpace(rc.h.cfg.BaseURL(rc.r))); strings.HasPrefix(base, "https://") {
-			return nil
-		}
 	}
 	return WrapError(http.StatusBadRequest, "InvalidRequest", errMsgSSECRequiresHTTPS, ErrInvalidRequest)
 }
@@ -72,16 +67,16 @@ func (rc *requestContext) parseCopySourceSSECHeaders() (*SSECustomerKey, error) 
 	return ParseCopySourceSSECHeaders(rc.r.Header)
 }
 
-func writeSSEResponseHeaders(h http.Header, sseAlg, sseCustAlg, sseCustKeyMD5 string) {
+func writeSSEResponseHeaders(h http.Header, sseAlg, sseCustAlg storage.SSEAlgorithm, sseCustKeyMD5 string) {
 	if sseCustAlg != "" {
-		h.Set(HeaderSSECustomerAlgorithm, sseCustAlg)
+		h.Set(HeaderSSECustomerAlgorithm, string(sseCustAlg))
 		if sseCustKeyMD5 != "" {
 			h.Set(HeaderSSECustomerKeyMD5, sseCustKeyMD5)
 		}
 		return
 	}
 	if sseAlg != "" {
-		h.Set(HeaderSSEAlgorithm, sseAlg)
+		h.Set(HeaderSSEAlgorithm, string(sseAlg))
 	}
 }
 
@@ -89,11 +84,11 @@ func writeObjectSSEResponseHeaders(h http.Header, obj storage.Object) {
 	writeSSEResponseHeaders(h, obj.SSEAlgorithm, obj.SSECustomerAlgorithm, obj.SSECustomerKeyMD5)
 }
 
-func sseCustomerParams(k *SSECustomerKey) (alg string, key []byte, keyMD5 string) {
+func sseCustomerParams(k *SSECustomerKey) (alg storage.SSEAlgorithm, key []byte, keyMD5 string) {
 	if k == nil {
 		return "", nil, ""
 	}
-	return k.Algorithm, k.Key, k.KeyMD5
+	return storage.SSEAlgorithm(k.Algorithm), k.Key, k.KeyMD5
 }
 
 func (rc *requestContext) handleGetBucketEncryption() error {
@@ -113,7 +108,7 @@ func (rc *requestContext) handleGetBucketEncryption() error {
 	if err != nil {
 		return err
 	}
-	body, err := MarshalBucketEncryptionXML(alg)
+	body, err := MarshalBucketEncryptionXML(string(alg))
 	if err != nil {
 		return err
 	}
@@ -141,7 +136,7 @@ func (rc *requestContext) handlePutBucketEncryption() error {
 	if err != nil {
 		return err
 	}
-	if err := rc.svc.Store.PutBucketEncryption(rc.ctx(), bkt.Name, alg); err != nil {
+	if err := rc.svc.Store.PutBucketEncryption(rc.ctx(), bkt.Name, storage.SSEAlgorithm(alg)); err != nil {
 		return err
 	}
 	rc.w.WriteHeader(http.StatusOK)

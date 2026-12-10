@@ -17,6 +17,7 @@ import (
 	"github.com/spf13/pflag"
 	"go.laravel.com/hash"
 
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/testutil"
 )
@@ -45,8 +46,8 @@ func TestServeWebhookQueueAndConcurrencyConfigResolution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveServeConfigFromFlags defaults: %v", err)
 	}
-	if cfg.WebhookQueueSize != DefaultWebhookQueueSize || cfg.WebhookConcurrency != DefaultWebhookConcurrency {
-		t.Fatalf("defaults = (%d, %d), want (%d, %d)", cfg.WebhookQueueSize, cfg.WebhookConcurrency, DefaultWebhookQueueSize, DefaultWebhookConcurrency)
+	if cfg.Telemetry.WebhookQueueSize != DefaultWebhookQueueSize || cfg.Telemetry.WebhookConcurrency != DefaultWebhookConcurrency {
+		t.Fatalf("defaults = (%d, %d), want (%d, %d)", cfg.Telemetry.WebhookQueueSize, cfg.Telemetry.WebhookConcurrency, DefaultWebhookQueueSize, DefaultWebhookConcurrency)
 	}
 
 	// Env var overrides.
@@ -63,8 +64,8 @@ func TestServeWebhookQueueAndConcurrencyConfigResolution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveServeConfigFromFlags env: %v", err)
 	}
-	if cfgEnv.WebhookQueueSize != 512 || cfgEnv.WebhookConcurrency != 4 {
-		t.Fatalf("env = (%d, %d), want (512, 4)", cfgEnv.WebhookQueueSize, cfgEnv.WebhookConcurrency)
+	if cfgEnv.Telemetry.WebhookQueueSize != 512 || cfgEnv.Telemetry.WebhookConcurrency != 4 {
+		t.Fatalf("env = (%d, %d), want (512, 4)", cfgEnv.Telemetry.WebhookQueueSize, cfgEnv.Telemetry.WebhookConcurrency)
 	}
 
 	// CLI flags win over env.
@@ -81,8 +82,8 @@ func TestServeWebhookQueueAndConcurrencyConfigResolution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveServeConfigFromFlags flags: %v", err)
 	}
-	if cfgFlag.WebhookQueueSize != 1024 || cfgFlag.WebhookConcurrency != 16 {
-		t.Fatalf("flags = (%d, %d), want (1024, 16)", cfgFlag.WebhookQueueSize, cfgFlag.WebhookConcurrency)
+	if cfgFlag.Telemetry.WebhookQueueSize != 1024 || cfgFlag.Telemetry.WebhookConcurrency != 16 {
+		t.Fatalf("flags = (%d, %d), want (1024, 16)", cfgFlag.Telemetry.WebhookQueueSize, cfgFlag.Telemetry.WebhookConcurrency)
 	}
 
 	// Validation rejects < 1.
@@ -118,18 +119,8 @@ func TestBucketNotificationAndWebhookDeliveriesCLILive(t *testing.T) {
 
 	allowHTTP := true
 	srv, err := server.New(ctx, server.Config{
-		DataDir:                  t.TempDir(),
-		Dev:                      true,
-		HashingRounds:            hash.MinRounds,
-		DisableBackgroundWorkers: true,
-		DisableShutdownBackup:    true,
-		SQLiteSyncOff:            true,
-		TemplateDB:               testutil.MustTemplateDBBytes(t),
-		BootstrapAdminUsername:   "admin",
-		BootstrapAdminPassword:   "cli-notif-password-123",
-		WebhookAllowHTTP:         &allowHTTP,
-		WebhookAllowedCIDRs:      []string{"127.0.0.0/8", "::1/128"},
-		WebhookBackoffs:          []time.Duration{0, 10 * time.Millisecond},
+
+		Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir(), SQLiteSyncOff: true, TemplateDB: testutil.MustTemplateDBBytes(t)}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "admin", BootstrapAdminPassword: "cli-notif-password-123"}, Maintenance: snowycfg.MaintenanceConfig{DisableBackgroundWorkers: true, DisableShutdownBackup: true}, Telemetry: snowycfg.TelemetryConfig{WebhookAllowHTTP: &allowHTTP, WebhookAllowedCIDRs: []string{"127.0.0.0/8", "::1/128"}, WebhookBackoffs: []time.Duration{0, 10 * time.Millisecond}},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)

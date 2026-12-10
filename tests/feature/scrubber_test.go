@@ -141,14 +141,15 @@ func TestScrubberJobCASBitRotDegradesStatusMetricsLandingAndS3Get(t *testing.T) 
 			},
 		})
 
-	// /snowy HTML landing page displays degraded integrity banner while keeping existing assertions.
+	// /snowy HTML landing page stays minimal and MUST NOT disclose corruption counts or version.
 	client.Get("/snowy").
 		AssertOK().
 		AssertSee("SnowyS3").
 		AssertSee("/snowy/api/v1/openapi.json").
-		AssertSee("Status: Degraded").
-		AssertSee("1 corrupted object(s)").
-		AssertSee("1 corrupted blob(s)")
+		AssertDontSee("Status: Degraded").
+		AssertDontSee("corrupted object(s)").
+		AssertDontSee("corrupted blob(s)").
+		AssertDontSee("Version:")
 
 	// /snowy/metrics exports corrupted blob/object gauges and scrubber last run timestamp.
 	metricsRec := doMetricsRequest(client, metricshandler.Handler(false, svc.Metrics), http.MethodGet, "127.0.0.1:9000", "Bearer "+auditorToken)
@@ -159,7 +160,7 @@ func TestScrubberJobCASBitRotDegradesStatusMetricsLandingAndS3Get(t *testing.T) 
 	for _, want := range []string{
 		"snowy_integrity_corrupted_blobs 1",
 		"snowy_integrity_corrupted_objects 1",
-		"snowy_scrubber_last_run_timestamp_seconds " + strconv.FormatInt(client.Now().UTC().Unix(), 10),
+		"snowy_scrubber_last_run_timestamp_seconds " + strconv.FormatFloat(float64(client.Now().UTC().Unix()), 'g', -1, 64),
 	} {
 		if !strings.Contains(metricsBody, want) {
 			t.Errorf("/snowy/metrics missing %q:\n%s", want, metricsBody)
@@ -297,9 +298,12 @@ func TestScrubberJobFiletreeBitRotAndOutOfBandEditSkip(t *testing.T) {
 
 	client.Get("/snowy").
 		AssertOK().
-		AssertSee("Status: Degraded").
-		AssertSee("1 corrupted object(s)").
-		AssertSee("0 corrupted blob(s)")
+		AssertSee("SnowyS3").
+		AssertSee("/snowy/api/v1/openapi.json").
+		AssertDontSee("Status: Degraded").
+		AssertDontSee("corrupted object(s)").
+		AssertDontSee("corrupted blob(s)").
+		AssertDontSee("Version:")
 
 	metricsRec := doMetricsRequest(client, metricshandler.Handler(false, svc.Metrics), http.MethodGet, "127.0.0.1:9000", "Bearer "+auditorToken)
 	if metricsRec.Code != http.StatusOK {

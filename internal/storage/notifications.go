@@ -157,75 +157,102 @@ func NormalizeAndValidateNotificationConfig(cfg NotificationConfig) (Notificatio
 		return NotificationConfig{}, NewS3Error(ErrInvalidArgument, fmt.Sprintf("Notification configuration exceeds the maximum of %d rules.", MaxNotificationRules))
 	}
 
-	seenIDs := make(map[string]struct{}, len(cfg.Rules))
-	for _, r := range cfg.Rules {
-		id := strings.TrimSpace(r.ID)
-		if id == "" {
-			continue
-		}
-		if len(id) > MaxNotificationRuleIDBytes || !utf8.ValidString(id) || containsControlChar(id) {
-			return NotificationConfig{}, NewS3Error(ErrInvalidArgument, fmt.Sprintf("Invalid notification rule ID %q.", id))
-		}
-		if _, dup := seenIDs[id]; dup {
-			return NotificationConfig{}, NewS3Error(ErrInvalidArgument, fmt.Sprintf("Duplicate notification rule ID %q.", id))
-		}
-		seenIDs[id] = struct{}{}
+	seenIDs, err := collectExplicitNotificationRuleIDs(cfg.Rules)
+	if err != nil {
+		return NotificationConfig{}, err
 	}
 
 	nextAuto := 1
 	out := NotificationConfig{Rules: make([]NotificationRule, 0, len(cfg.Rules))}
 	for i, raw := range cfg.Rules {
-		id := strings.TrimSpace(raw.ID)
-		if id == "" {
-			for {
-				cand := fmt.Sprintf("rule-%d", nextAuto)
-				nextAuto++
-				if _, exists := seenIDs[cand]; !exists {
-					id = cand
-					seenIDs[id] = struct{}{}
-					break
-				}
-			}
-		}
-
-		target := strings.TrimSpace(raw.TargetName)
-		if !webhook.ValidTargetName(target) {
-			return NotificationConfig{}, NewS3Error(ErrInvalidArgument, fmt.Sprintf("Rule %d has invalid webhook target name %q.", i+1, raw.TargetName))
-		}
-
-		if len(raw.Events) == 0 {
-			return NotificationConfig{}, NewS3Error(ErrInvalidArgument, fmt.Sprintf("Rule %q must specify at least one S3 event.", id))
-		}
-		dedupEvents := make([]string, 0, len(raw.Events))
-		seenEv := make(map[string]struct{}, len(raw.Events))
-		for _, ev := range raw.Events {
-			ev = strings.TrimSpace(ev)
-			if !IsSupportedNotificationEvent(ev) {
-				return NotificationConfig{}, NewS3Error(ErrInvalidArgument, fmt.Sprintf("Unsupported notification event %q.", ev))
-			}
-			if _, ok := seenEv[ev]; ok {
-				continue
-			}
-			seenEv[ev] = struct{}{}
-			dedupEvents = append(dedupEvents, ev)
-		}
-
-		if err := validateNotificationFilterValue("prefix", raw.Prefix); err != nil {
+		rule, err := normalizeNotificationRule(i, raw, seenIDs, &nextAuto)
+		if err != nil {
 			return NotificationConfig{}, err
 		}
-		if err := validateNotificationFilterValue("suffix", raw.Suffix); err != nil {
-			return NotificationConfig{}, err
-		}
-
-		out.Rules = append(out.Rules, NotificationRule{
-			ID:         id,
-			TargetName: target,
-			Events:     dedupEvents,
-			Prefix:     raw.Prefix,
-			Suffix:     raw.Suffix,
-		})
+		out.Rules = append(out.Rules, rule)
 	}
 	return out, nil
+}
+
+func collectExplicitNotificationRuleIDs(rules []NotificationRule) (map[string]struct{}, error) {
+	seenIDs := make(map[string]struct{}, len(rules))
+	for _, r := range rules {
+		id := strings.TrimSpace(r.ID)
+		if id == "" {
+			continue
+		}
+		if len(id) > MaxNotificationRuleIDBytes || !utf8.ValidString(id) || containsControlChar(id) {
+			return nil, NewS3Error(ErrInvalidArgument, fmt.Sprintf("Invalid notification rule ID %q.", id))
+		}
+		if _, dup := seenIDs[id]; dup {
+			return nil, NewS3Error(ErrInvalidArgument, fmt.Sprintf("Duplicate notification rule ID %q.", id))
+		}
+		seenIDs[id] = struct{}{}
+	}
+	return seenIDs, nil
+}
+
+func assignNotificationRuleID(rawID string, seenIDs map[string]struct{}, nextAuto *int) string {
+	if id := strings.TrimSpace(rawID); id != "" {
+		return id
+	}
+	for {
+		cand := fmt.Sprintf("rule-%d", *nextAuto)
+		*nextAuto++
+		if _, exists := seenIDs[cand]; !exists {
+			seenIDs[cand] = struct{}{}
+			return cand
+		}
+	}
+}
+
+func normalizeNotificationRule(idx int, raw NotificationRule, seenIDs map[string]struct{}, nextAuto *int) (NotificationRule, error) {
+	id := assignNotificationRuleID(raw.ID, seenIDs, nextAuto)
+
+	target := strings.TrimSpace(raw.TargetName)
+	if !webhook.ValidTargetName(target) {
+		return NotificationRule{}, NewS3Error(ErrInvalidArgument, fmt.Sprintf("Rule %d has invalid webhook target name %q.", idx+1, raw.TargetName))
+	}
+
+	dedupEvents, err := normalizeNotificationEvents(id, raw.Events)
+	if err != nil {
+		return NotificationRule{}, err
+	}
+
+	if err := validateNotificationFilterValue("prefix", raw.Prefix); err != nil {
+		return NotificationRule{}, err
+	}
+	if err := validateNotificationFilterValue("suffix", raw.Suffix); err != nil {
+		return NotificationRule{}, err
+	}
+
+	return NotificationRule{
+		ID:         id,
+		TargetName: target,
+		Events:     dedupEvents,
+		Prefix:     raw.Prefix,
+		Suffix:     raw.Suffix,
+	}, nil
+}
+
+func normalizeNotificationEvents(ruleID string, rawEvents []string) ([]string, error) {
+	if len(rawEvents) == 0 {
+		return nil, NewS3Error(ErrInvalidArgument, fmt.Sprintf("Rule %q must specify at least one S3 event.", ruleID))
+	}
+	dedupEvents := make([]string, 0, len(rawEvents))
+	seenEv := make(map[string]struct{}, len(rawEvents))
+	for _, ev := range rawEvents {
+		ev = strings.TrimSpace(ev)
+		if !IsSupportedNotificationEvent(ev) {
+			return nil, NewS3Error(ErrInvalidArgument, fmt.Sprintf("Unsupported notification event %q.", ev))
+		}
+		if _, ok := seenEv[ev]; ok {
+			continue
+		}
+		seenEv[ev] = struct{}{}
+		dedupEvents = append(dedupEvents, ev)
+	}
+	return dedupEvents, nil
 }
 
 func validateNotificationFilterValue(name, val string) error {

@@ -9,10 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"go.laravel.com/hash"
-
 	"github.com/bgalush/snowys3/database/factories"
 	"github.com/bgalush/snowys3/internal/audit"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/tests"
@@ -108,9 +107,9 @@ func TestBucketNotificationsControlPlaneCRUDRBACAndDeleteGuard(t *testing.T) {
 	client.ActingAs(&admin).DeleteJSON("/snowy/api/v1/webhooks/enabled-hook").
 		AssertStatus(http.StatusConflict)
 
-	// Deliveries ring endpoint RBAC: admin & auditor -> 200 [], member -> 403, missing -> 404.
-	client.ActingAs(&admin).GetJSON("/snowy/api/v1/webhooks/enabled-hook/deliveries").AssertOK().AssertExactJSON([]any{})
-	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/webhooks/enabled-hook/deliveries").AssertOK().AssertExactJSON([]any{})
+	// Deliveries ring endpoint RBAC: admin & auditor -> 200 {"items":[]}, member -> 403, missing -> 404.
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/webhooks/enabled-hook/deliveries").AssertOK().AssertExactJSON(map[string]any{"items": []any{}})
+	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/webhooks/enabled-hook/deliveries").AssertOK().AssertExactJSON(map[string]any{"items": []any{}})
 	client.ActingAs(&owner).GetJSON("/snowy/api/v1/webhooks/enabled-hook/deliveries").AssertStatus(http.StatusForbidden)
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/webhooks/no-such-target/deliveries").AssertStatus(http.StatusNotFound)
 
@@ -137,20 +136,13 @@ func TestBucketNotificationsControlAuditAndStrictMode503(t *testing.T) {
 	}
 	defer func() { _ = disp.Close() }()
 
-	srv, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                t.TempDir(),
-		Dev:                    true,
-		BootstrapAdminUsername: "admin",
-		BootstrapAdminPassword: "audit-admin-password-123",
-		AuditDispatcher:        disp,
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	defer func() { _ = srv.Close() }()
+	srv := tests.StartServer(t,
+		tests.WithDev(true),
+		tests.WithBootstrapAdmin("admin", "audit-admin-password-123"),
+		tests.WithAudit(snowycfg.AuditConfig{Dispatcher: disp}),
+	)
 
-	token := loginServerAdmin(t, srv, "admin", "audit-admin-password-123")
+	token := tests.LoginAdmin(t, srv, "admin", "audit-admin-password-123")
 
 	// Create bucket + webhook target while sink is healthy.
 	doControlJSON(t, srv, http.MethodPost, "/snowy/api/v1/buckets", token, map[string]any{

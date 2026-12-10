@@ -41,7 +41,7 @@ Across all surfaces, the server default bucket kind SHALL be `cas` (`memory` und
 ### Requirement: Concrete Split-Volume Data Directory Layout
 Under `SNOWY_SERVER_DATA_DIR` (or `DB_DIR`/`CAS_DIR`/`BUCKETS_DIR`/`BACKUP_DIR` via `filepath.Abs`), paths MUST follow:
 - `db/snowy.sqlite` (`-wal`, `-shm`, `db/snowy.lock`)
-- `cas/blobs/{aa}/{sha256}` (`00`..`ff`, `0444`; plaintext SHA-256 for `'raw'`, ciphertext SHA-256 for `'aes256gcm-v1'`) and `cas/staging/put-{uuid}.tmp`
+- `cas/blobs/{aa}/{sha256}` (`00`..`ff`, `0400`; plaintext SHA-256 for `'raw'`, ciphertext SHA-256 for `'aes256gcm-v1'`) and `cas/staging/put-{uuid}.tmp`
 - `buckets/{bucket}/{key...}` and `buckets/{bucket}/.snowy-staging/`
 - `backups/snowy-{YYYYMMDDTHHMMSSZ}.sqlite`
 
@@ -54,19 +54,19 @@ Under `SNOWY_SERVER_DATA_DIR` (or `DB_DIR`/`CAS_DIR`/`BUCKETS_DIR`/`BACKUP_DIR` 
 - **THEN** the database opens at `<abs_data_dir>/db/snowy.sqlite` rather than joining relative paths twice
 
 ### Requirement: Bucket Versioning Lifecycle Across Storage Kinds
-Buckets SHALL initialize as `Unversioned`, except `cas`/`memory` buckets created with Object Lock which initialize `Enabled`. Without Object Lock, `PutBucketVersioning` transitions `Unversioned` to `Enabled` and toggles `Enabled`/`Suspended` (never back to `Unversioned`); once Object Lock is enabled, `PutBucketVersioning(Suspended)` MUST fail with `409 InvalidBucketState`. On `filetree`, `PutBucketVersioning` and Object Lock MUST fail with `400 InvalidBucketState`.
+Buckets SHALL initialize as `Unversioned`, except `cas`/`memory` buckets created with Object Lock (`Enabled`). Without Object Lock, S3 `PutBucketVersioning` and Control-Plane `PUT /buckets/{bucket}/versioning` transition `Unversioned` to `Enabled` and toggle `Enabled`/`Suspended` (never back to `Unversioned`); with Object Lock enabled, suspending MUST fail (`409`). On `filetree`, versioning and Object Lock mutations MUST fail (`400` on S3; `409` on Control Plane).
 
 #### Scenario: Enabling and suspending versioning on a CAS or memory bucket
-- **WHEN** a bucket owner calls `PutBucketVersioning` with `Status=Enabled` followed by `Status=Suspended` on a `cas` or `memory` bucket without Object Lock enabled
-- **THEN** `GetBucketVersioning` reflects `Enabled` then `Suspended`, uploads while `Enabled` receive unique opaque `version_id`s, and uploads while `Suspended` write version `"null"` overwriting any prior `"null"` version
+- **WHEN** a bucket owner calls `PutBucketVersioning` or `PUT /snowy/api/v1/buckets/{bucket}/versioning` with `Enabled`/`enabled` followed by `Suspended`/`suspended` on a `cas` or `memory` bucket without Object Lock enabled
+- **THEN** `GetBucketVersioning` and `GET /snowy/api/v1/buckets/{bucket}/versioning` reflect `Enabled`/`enabled` then `Suspended`/`suspended`, uploads while `Enabled` receive unique opaque `version_id`s, and uploads while `Suspended` write version `"null"` overwriting any prior `"null"` version
 
 #### Scenario: Suspending versioning rejected on Object Lock-enabled bucket
-- **WHEN** a bucket owner calls `PutBucketVersioning` with `Status=Suspended` on a `cas` or `memory` bucket with `object_lock_enabled = true`
-- **THEN** the server rejects the request with `409 InvalidBucketState` and leaves `versioning_status = 'enabled'`
+- **WHEN** a bucket owner calls `PutBucketVersioning` or `PUT /snowy/api/v1/buckets/{bucket}/versioning` with `Suspended`/`suspended` on a `cas` or `memory` bucket with `object_lock_enabled = true`
+- **THEN** the server rejects the request with `409` (`InvalidBucketState` on S3 / `409 Conflict` on Control Plane) and leaves `versioning_status = 'enabled'`
 
 #### Scenario: PutBucketVersioning rejected on filetree buckets
-- **WHEN** an owner or admin calls `PutBucketVersioning` with `Status=Enabled` or `Status=Suspended` on a `filetree` bucket
-- **THEN** the server rejects the request with `400 InvalidBucketState` and leaves the bucket unversioned
+- **WHEN** an owner or admin calls `PutBucketVersioning` or `PUT /snowy/api/v1/buckets/{bucket}/versioning` with `Enabled`/`enabled` or `Suspended`/`suspended` on a `filetree` bucket
+- **THEN** the server rejects the request (`400 InvalidBucketState` on S3 / `409 Conflict` on Control Plane) and leaves the bucket unversioned
 
 ### Requirement: Linearizable Unversioned Conditional Writes
 Unversioned `PutObject` with `If-None-Match: *` or `If-Match: "<etag>"` MUST execute as a linearizable compare-and-swap across all three bucket kinds (`cas`, `filetree`, and `memory`), normalizing quoted/unquoted ETags, and `GetObject`/`HeadObject`/`CopyObject` MUST enforce conditional `If-Match`, `If-None-Match`, `If-Modified-Since`, and `If-Unmodified-Since` preconditions (`304` or `412`).
@@ -115,7 +115,7 @@ SQLite storage tables (`buckets`, `objects`, `object_segments`, `object_parts`, 
 - **THEN** `buckets` gains `notification_config TEXT NOT NULL DEFAULT ''`, existing bucket rows default to `''` without data loss, and `NULL` writes are rejected by `NOT NULL` enforcement
 
 ### Requirement: Uniform Public Access Block Persistence and Atomic Policy Guard
-Across `cas`, `filetree`, and `memory` buckets, `buckets.public_access_block_config` SHALL default to `''` (unset) unless `DefaultBlockPublicAccess` is enabled (in which case newly created buckets atomically persist all four flags as `true`). Storage `CreateBucket` and `UpdateBucket` write transactions MUST atomically reject setting `anonymous_access` to `download` or `public` when `BlockPublicPolicy=true`.
+Across `cas`, `filetree`, and `memory` buckets, `buckets.public_access_block_config` SHALL persist all four flags as `true` on new buckets when `DefaultBlockPublicAccess` is enabled (`snowy serve` default, overridable via `--default-block-public-access=false`), and `''` when disabled. Storage `CreateBucket`/`UpdateBucket` MUST atomically reject `anonymous_access` `download`/`public` when `BlockPublicPolicy=true`.
 
 #### Scenario: Storage layer enforces BlockPublicPolicy across cas, filetree, and memory
 - **WHEN** a bucket on `cas`, `filetree`, or `memory` has `BlockPublicPolicy=true` and an update attempts to set `anonymous_access` to `download` or `public`

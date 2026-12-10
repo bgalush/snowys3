@@ -7,11 +7,11 @@
 # - snowy s3 rm --bypass-governance (--version-id & --all-versions)
 # - snowy bucket delete --force --bypass-governance (including guard requiring --force)
 
-# 1. Start an ephemeral SnowyS3 server on dedicated port 19890 and authenticate.
-exec snowy-bin serve --dev --listen=127.0.0.1:19890 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
-waitready http://127.0.0.1:19890
+# 1. Start an ephemeral SnowyS3 server on dynamic $PORT and authenticate.
+exec snowy-bin serve --dev --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+waitready http://127.0.0.1:$PORT
 
-snowy login --addr=http://127.0.0.1:19890 --username=admin --password=supersecretpass
+snowy login --addr=http://127.0.0.1:$PORT --username=admin --password=supersecretpass
 snowy key create ol-key --grants=inherit --save
 
 # 2. Create an Object Lock-enabled CAS bucket; verify filetree rejection and `bucket get` / `bucket list` output.
@@ -32,38 +32,38 @@ stderr 'filetree|object_lock'
 # 3. Enable Object Lock on an existing versioned bucket and configure default retention.
 snowy bucket create existing --type=cas
 
-! snowy bucket lock get existing
-stderr 'ObjectLockConfigurationNotFoundError'
+snowy bucket lock get existing
+stdout 'OBJECT_LOCK\s+disabled'
 
 ! snowy bucket lock enable existing
-stderr 'InvalidBucketState'
+stderr 'InvalidBucketState|Versioning'
 
 snowy bucket versioning enable existing
 snowy bucket lock enable existing
-stdout 'OBJECT_LOCK\s+Enabled'
+stdout 'OBJECT_LOCK\s+enabled'
 
 snowy bucket lock set-default existing --mode GOVERNANCE --days 30
 stdout 'DEFAULT_MODE\s+GOVERNANCE'
 stdout 'DEFAULT_DAYS\s+30'
 
 snowy bucket lock get existing -o json
-stdout '"object_lock_enabled": "Enabled"'
-stdout '"default_mode": "GOVERNANCE"'
-stdout '"default_days": 30'
+stdout '"enabled": true'
+stdout '"mode": "GOVERNANCE"'
+stdout '"days": 30'
 
 # Upload without explicit --lock-* or --checksum-algorithm to a DefaultRetention bucket.
 snowy s3 cp payload.txt s3://existing/default.txt
 snowy s3 stat s3://existing/default.txt
-stdout 'ObjectLockMode:\s+GOVERNANCE'
-stdout 'ObjectLockRetainUntilDate:'
+stdout 'OBJECT_LOCK_MODE\s+GOVERNANCE'
+stdout 'OBJECT_LOCK_RETAIN_UNTIL'
 
 # 4. Upload with explicit --lock-* flags, inspect via `s3 stat` & `s3 lock get`, mutate retention & legal hold.
 snowy s3 cp --lock-mode GOVERNANCE --lock-retain-until 2099-01-01T00:00:00Z --lock-legal-hold ON payload.txt s3://worm/snap.txt
 
 snowy s3 stat s3://worm/snap.txt
-stdout 'ObjectLockMode:\s+GOVERNANCE'
-stdout 'ObjectLockRetainUntilDate:\s+2099-01-01T00:00:00Z'
-stdout 'ObjectLockLegalHoldStatus:\s+ON'
+stdout 'OBJECT_LOCK_MODE\s+GOVERNANCE'
+stdout 'OBJECT_LOCK_RETAIN_UNTIL\s+2099-01-01T00:00:00Z'
+stdout 'OBJECT_LOCK_LEGAL_HOLD\s+ON'
 
 snowy s3 stat s3://worm/snap.txt -o json
 stdout '"object_lock_mode": "GOVERNANCE"'

@@ -15,11 +15,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/web"
 
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/storage"
@@ -46,6 +46,7 @@ type BackupInfo struct {
 	Name      string    `json:"name"`
 	Size      int64     `json:"size"`
 	CreatedAt time.Time `json:"created_at"`
+	RunID     string    `json:"-"`
 }
 
 // Config configures an online SQLite snapshot Manager.
@@ -70,10 +71,40 @@ type Manager struct {
 	logger           *slog.Logger
 	freeSpace        func(dir string) (int64, error)
 
-	mu sync.Mutex
+	// sem is a capacity-1 channel semaphore serializing Create calls while
+	// allowing callers waiting to acquire serialization to honor ctx.Done().
+	sem chan struct{}
+	// beforePromoteHook is an unexported test hook (nil in production).
+	// It runs while Create holds Manager's serialization lock (sem), so hooks
+	// MUST NOT re-enter Manager.Create or block waiting on another Create call.
+	beforePromoteHook func(tmpPath string)
 }
 
 type managerContextKey struct{}
+type runIDContextKey struct{}
+
+// WithRunID attaches a pre-generated backup run correlation ID to ctx so
+// ControlPlane.CreateBackup and Backup.Create share one run_id across both intent and outcome.
+func WithRunID(ctx context.Context, runID string) context.Context {
+	if ctx == nil || strings.TrimSpace(runID) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, runIDContextKey{}, strings.TrimSpace(runID))
+}
+
+// RunIDFromContext extracts a pre-generated backup run ID attached via WithRunID, if present.
+func RunIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(runIDContextKey{}).(string)
+	return v
+}
+
+// NewRunID generates a unique backup operation correlation ID.
+func NewRunID() string {
+	return newBackupRunID()
+}
 
 // WithManager attaches mgr to ctx for tests or custom wiring.
 func WithManager(ctx context.Context, mgr *Manager) context.Context {
@@ -92,6 +123,13 @@ func ManagerFromContext(ctx context.Context) *Manager {
 // ValidFilename reports whether name matches the strict SnowyS3 backup snapshot allowlist.
 func ValidFilename(name string) bool {
 	return validBackupNameRe.MatchString(name)
+}
+
+// ParseSnapshotSeq extracts the same-second numeric collision suffix from a valid backup
+// filename (0 for base snowy-<ts>.sqlite, N for snowy-<ts>-N.sqlite).
+func ParseSnapshotSeq(name string) int {
+	_, seq := parseSnapshotMetadata(name, time.Time{})
+	return seq
 }
 
 // New constructs a backup Manager rooted at cfg.Dirs.BackupDir.
@@ -132,6 +170,7 @@ func New(cfg Config) (*Manager, error) {
 		audit:            cfg.Audit,
 		logger:           logger,
 		freeSpace:        freeFn,
+		sem:              make(chan struct{}, 1),
 	}, nil
 }
 
@@ -150,27 +189,49 @@ func (m *Manager) DevMode() bool {
 	return m.devMode
 }
 
+func (m *Manager) acquire(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.sem == nil {
+		return nil
+	}
+	select {
+	case m.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *Manager) release() {
+	if m.sem != nil {
+		<-m.sem
+	}
+}
+
 // Create produces a consistent online SQLite snapshot via VACUUM INTO, fsyncs file and
 // directory (outside dev mode), atomically promotes it to .sqlite, and prunes oldest snapshots.
 func (m *Manager) Create(ctx context.Context) (BackupInfo, error) {
-	if err := ctx.Err(); err != nil {
+	if err := m.acquire(ctx); err != nil {
 		return BackupInfo{}, err
 	}
+	defer m.release()
 
 	start := time.Now()
-	runID := newBackupRunID()
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	runID := RunIDFromContext(ctx)
+	if runID == "" {
+		runID = newBackupRunID()
+	}
 
 	if err := ensureBackupDir(m.backupDir); err != nil {
 		m.logger.ErrorContext(ctx, "sqlite backup failed", "run_id", runID, "error", err)
-		m.emitBackupAudit(ctx, runID, "Backup.Create", 0, time.Since(start).Milliseconds(), "BackupError")
+		m.emitBackupAudit(ctx, runID, "Backup.Create", "", 0, time.Since(start).Milliseconds(), "BackupError")
 		return BackupInfo{}, err
 	}
 	if err := m.checkDiskFloor(); err != nil {
 		m.logger.ErrorContext(ctx, "sqlite backup aborted by disk floor", "run_id", runID, "error", err)
-		m.emitBackupAudit(ctx, runID, "Backup.Create", 0, time.Since(start).Milliseconds(), "InsufficientStorage")
+		m.emitBackupAudit(ctx, runID, "Backup.Create", "", 0, time.Since(start).Milliseconds(), "InsufficientStorage")
 		return BackupInfo{}, err
 	}
 
@@ -178,28 +239,36 @@ func (m *Manager) Create(ctx context.Context) (BackupInfo, error) {
 	finalName, err := m.chooseSnapshotNameLocked(now)
 	if err != nil {
 		m.logger.ErrorContext(ctx, "sqlite backup failed", "run_id", runID, "error", err)
-		m.emitBackupAudit(ctx, runID, "Backup.Create", 0, time.Since(start).Milliseconds(), "BackupError")
+		m.emitBackupAudit(ctx, runID, "Backup.Create", "", 0, time.Since(start).Milliseconds(), "BackupError")
 		return BackupInfo{}, err
+	}
+
+	if err := m.emitBackupIntent(ctx, runID, "Backup.Create", finalName); err != nil {
+		m.logger.ErrorContext(ctx, "sqlite backup aborted: strict audit intent failed", "run_id", runID, "name", finalName, "error", err)
+		return BackupInfo{}, fmt.Errorf("create backup %s: audit intent failed: %w", finalName, err)
 	}
 
 	absFinalPath := filepath.Join(m.backupDir, finalName)
 	absTmpPath := absFinalPath + ".tmp"
 	if err := m.writeVacuumSnapshot(ctx, absTmpPath); err != nil {
 		m.logger.ErrorContext(ctx, "sqlite backup failed", "run_id", runID, "name", finalName, "error", err)
-		m.emitBackupAudit(ctx, runID, "Backup.Create", 0, time.Since(start).Milliseconds(), "BackupError")
+		m.emitBackupAudit(ctx, runID, "Backup.Create", finalName, 0, time.Since(start).Milliseconds(), "BackupError")
 		return BackupInfo{}, fmt.Errorf("create backup %s: %w", finalName, err)
+	}
+	if m.beforePromoteHook != nil {
+		m.beforePromoteHook(absTmpPath)
 	}
 
 	if err := m.promoteSnapshot(absTmpPath, absFinalPath); err != nil {
 		m.logger.ErrorContext(ctx, "sqlite backup promotion failed", "run_id", runID, "name", finalName, "error", err)
-		m.emitBackupAudit(ctx, runID, "Backup.Create", 0, time.Since(start).Milliseconds(), "BackupError")
+		m.emitBackupAudit(ctx, runID, "Backup.Create", finalName, 0, time.Since(start).Milliseconds(), "BackupError")
 		return BackupInfo{}, fmt.Errorf("promote backup %s: %w", finalName, err)
 	}
 
 	info, err := os.Stat(absFinalPath)
 	if err != nil {
 		m.logger.ErrorContext(ctx, "sqlite backup stat failed", "run_id", runID, "name", finalName, "error", err)
-		m.emitBackupAudit(ctx, runID, "Backup.Create", 0, time.Since(start).Milliseconds(), "BackupError")
+		m.emitBackupAudit(ctx, runID, "Backup.Create", finalName, 0, time.Since(start).Milliseconds(), "BackupError")
 		return BackupInfo{}, fmt.Errorf("stat backup %s: %w", finalName, err)
 	}
 
@@ -208,8 +277,8 @@ func (m *Manager) Create(ctx context.Context) (BackupInfo, error) {
 		pruned, err = m.pruneLocked()
 		if err != nil {
 			m.logger.ErrorContext(ctx, "sqlite backup pruning failed", "run_id", runID, "name", finalName, "error", err)
-			m.emitBackupAudit(ctx, runID, "Backup.Prune", 0, time.Since(start).Milliseconds(), "BackupPruneError")
-			return BackupInfo{}, fmt.Errorf("prune backups: %w", err)
+			m.emitBackupAudit(ctx, runID, "Backup.Prune", finalName, 0, time.Since(start).Milliseconds(), "BackupPruneError")
+			return BackupInfo{}, fmt.Errorf("backup %s created, but prune backups failed: %w", finalName, err)
 		}
 	}
 
@@ -217,6 +286,7 @@ func (m *Manager) Create(ctx context.Context) (BackupInfo, error) {
 		Name:      finalName,
 		Size:      info.Size(),
 		CreatedAt: snapshotCreatedAt(finalName, info.ModTime()),
+		RunID:     runID,
 	}
 	durationMS := time.Since(start).Milliseconds()
 	m.logger.InfoContext(ctx, "sqlite backup created",
@@ -226,9 +296,9 @@ func (m *Manager) Create(ctx context.Context) (BackupInfo, error) {
 		"pruned", pruned,
 		"duration_ms", durationMS,
 	)
-	m.emitBackupAudit(ctx, runID, "Backup.Create", result.Size, durationMS, "")
+	m.emitBackupAudit(ctx, runID, "Backup.Create", result.Name, result.Size, durationMS, "")
 	if pruned > 0 {
-		m.emitBackupAudit(ctx, runID, "Backup.Prune", 0, durationMS, "")
+		m.emitBackupAudit(ctx, runID, "Backup.Prune", result.Name, 0, durationMS, "")
 	}
 	return result, nil
 }
@@ -447,19 +517,39 @@ func newBackupRunID() string {
 	return "backup-" + hex.EncodeToString(raw[:])
 }
 
-func (m *Manager) emitBackupAudit(ctx context.Context, runID, action string, bytesOut, durationMS int64, errCode string) {
+func (m *Manager) emitBackupIntent(ctx context.Context, runID, action, backupName string) error {
+	if m.audit == nil || !m.audit.ShouldAudit(audit.CategorySystemMutation) {
+		return nil
+	}
+	return m.audit.EmitIntent(ctx, audit.Event{
+		RequestID:    web.RequestID(ctx),
+		RunID:        runID,
+		Category:     audit.CategorySystemMutation,
+		Action:       action,
+		Actor:        audit.Actor{AuthType: audit.AuthTypeSystem},
+		ResourceType: "backup",
+		ResourceID:   backupName,
+	})
+}
+
+func (m *Manager) emitBackupAudit(ctx context.Context, runID, action, backupName string, bytesOut, durationMS int64, errCode string) {
 	if m.audit == nil || !m.audit.ShouldAudit(audit.CategorySystemMutation) {
 		return
 	}
-	_ = m.audit.EmitOutcome(ctx, audit.Event{
-		RunID:      runID,
-		Category:   audit.CategorySystemMutation,
-		Action:     action,
-		Actor:      audit.Actor{AuthType: audit.AuthTypeSystem},
-		BytesOut:   bytesOut,
-		DurationMS: durationMS,
-		ErrorCode:  errCode,
-	})
+	if err := m.audit.EmitOutcome(ctx, audit.Event{
+		RequestID:    web.RequestID(ctx),
+		RunID:        runID,
+		Category:     audit.CategorySystemMutation,
+		Action:       action,
+		Actor:        audit.Actor{AuthType: audit.AuthTypeSystem},
+		ResourceType: "backup",
+		ResourceID:   backupName,
+		BytesOut:     bytesOut,
+		DurationMS:   durationMS,
+		ErrorCode:    errCode,
+	}); err != nil {
+		m.logger.WarnContext(ctx, "backup audit outcome emission failed", "run_id", runID, "action", action, "error", err)
+	}
 }
 
 type snapshotEntry struct {

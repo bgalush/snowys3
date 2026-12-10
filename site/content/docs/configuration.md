@@ -3,7 +3,7 @@ title: Configuration Reference
 weight: 2
 ---
 
-SnowyS3 strictly separates **host/server configuration** (`snowy serve` / `snowy restore` / `snowy rotate-key` / `snowy audit hash`) from **client configuration** (remote Control-Plane and `snowy s3` commands):
+SnowyS3 strictly separates **host/server configuration** (`snowy serve` / `snowy restore` / `snowy encryption rotate --offline` / `snowy audit hash`) from **client configuration** (remote Control-Plane and `snowy s3` commands):
 
 - **Server (`snowy serve`):** Configured exclusively via CLI flags mapped 1:1 to `SNOWY_SERVER_*` environment variables (with `*_FILE` support for secrets). There is no `server.yaml` file and SnowyS3 never loads unprefixed `.env` globals.
 - **Client (`snowy <cmd>` / `snowy s3`):** Configured via CLI flags, `SNOWY_*` environment variables, and `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`~/.config/snowy/profiles.yaml`).
@@ -14,9 +14,9 @@ SnowyS3 strictly separates **host/server configuration** (`snowy serve` / `snowy
 
 Configuration resolves in strict order (highest to lowest):
 
-1. Explicit CLI flag (`--listen`, `--secret-key`, etc.)
+1. Explicit CLI flag (`--listen`, `--master-key`, `--master-key-file`, etc.)
 2. `SNOWY_SERVER_<NAME>` environment variable
-3. `SNOWY_SERVER_<NAME>_FILE` environment variable (supported for secret inputs: `SNOWY_SERVER_SECRET_KEY_FILE`, `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE`, and `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE`; whitespace is trimmed)
+3. `SNOWY_SERVER_<NAME>_FILE` environment variable (supported for secret inputs: `SNOWY_SERVER_MASTER_KEY_FILE`, `SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE`, `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE`, `SNOWY_SERVER_AUDIT_WEBHOOK_SECRET_FILE`, and `SNOWY_SERVER_AUDIT_WEBHOOK_TOKEN_FILE`; whitespace is trimmed)
 4. Built-in default
 
 ### Client (`snowy` Control-Plane & `snowy s3`)
@@ -54,12 +54,12 @@ Configuration resolves in strict order (highest to lowest):
 
 | CLI Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--secret-key` | `SNOWY_SERVER_SECRET_KEY` / `*_FILE` | *(unset)* | Persistent master encryption key (redacted from logs/errors). Derives domain-separated HKDF-SHA256 subkeys for S3 `secret_access_key` rows (`"snowy-s3-credential-v1"`), `SSE-S3` blob DEKs (`"snowy-sse-s3-kek-v1"`, `encv1:`), and audit PII HMAC redaction (`"snowys3-audit-pii-hmac-v1"`). Required in production for `SSE-S3`, key rotation, and `--audit-redact-pii=hmac`. |
-| `--previous-secret-keys` | `SNOWY_SERVER_PREVIOUS_SECRET_KEYS` / `*_FILE` | *(unset)* | Comma-separated prior master keys (redacted from logs/errors) for zero-downtime decryption of existing `s3_credentials.secret_access_key` and `blobs.wrapped_dek` during master key rotation. Requires `--secret-key` to be set. |
-| `--bootstrap-admin-username` | `SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME` | *(unset)* | Declarative first-boot `human` `admin` username (must be paired with `--bootstrap-admin-password`). |
-| `--bootstrap-admin-password` | `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD` / `*_FILE` | *(unset)* | Declarative first-boot `human` `admin` password (must be paired with `--bootstrap-admin-username`). |
+| `--master-key` / `--master-key-file` | `SNOWY_SERVER_MASTER_KEY` / `*_FILE` | *(unset)* | Persistent master encryption key (redacted from logs/errors). Derives domain-separated HKDF-SHA256 subkeys for S3 `secret_access_key` & `session_token` rows (`"snowy-s3-credential-v1"`), `SSE-S3` blob DEKs (`"snowy-sse-s3-kek-v1"`, `encv1:`), webhook credentials, and audit PII HMAC redaction (`"snowys3-audit-pii-hmac-v1"`). Optional for zero-config homelabs; required in production for `SSE-S3`, key rotation, encrypted webhook credentials, and `--audit-redact-pii=hmac`. |
+| `--previous-master-keys` / `--previous-master-keys-file` | `SNOWY_SERVER_PREVIOUS_MASTER_KEYS` / `*_FILE` | *(unset)* | Comma-separated prior master keys (redacted from logs/errors) for zero-downtime decryption of existing `s3_credentials`, `blobs.wrapped_dek`, and webhook secrets during master key rotation. Requires `--master-key` (or `--master-key-file`) to be set. |
+| `--bootstrap-admin-username` | `SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME` | *(unset)* | Declarative first-boot `human` `admin` username (must be paired with `--bootstrap-admin-password` or `--bootstrap-admin-password-file`). |
+| `--bootstrap-admin-password` / `--bootstrap-admin-password-file` | `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD` / `*_FILE` | *(unset)* | Declarative first-boot `human` `admin` password (minimum 8 characters; must be paired with `--bootstrap-admin-username`). |
 | `--allow-member-bucket-create` | `SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE` | `true` | Allow `member` principals to create buckets (becoming `owner_id` with default bucket quotas). |
-| `--default-block-public-access` | `SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS` | `false` | Automatically persist all four S3 Public Access Block flags (`BlockPublicAcls`, `IgnorePublicAcls`, `BlockPublicPolicy`, `RestrictPublicBuckets`) as `true` on every newly created bucket (via S3 `CreateBucket` or Control-Plane `POST /snowy/api/v1/buckets`), blocking public bucket creation with `403 Forbidden`. |
+| `--default-block-public-access` | `SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS` | `true` | Automatically persist all four S3 Public Access Block flags (`BlockPublicAcls`, `IgnorePublicAcls`, `BlockPublicPolicy`, `RestrictPublicBuckets`) as `true` on every newly created bucket (via S3 `CreateBucket` or Control-Plane `POST /snowy/api/v1/buckets`), blocking public bucket creation with `403 Forbidden`. Set to `false` (or delete PAB per bucket) to opt out. |
 
 ### Quotas & Storage Limits
 
@@ -96,7 +96,7 @@ Configuration resolves in strict order (highest to lowest):
 | `--audit-log-max-backups` | `SNOWY_SERVER_AUDIT_LOG_MAX_BACKUPS` | `10` | Maximum number of rotated audit log files to retain (`0` keeps all rotated files). |
 | `--audit-log-max-age` | `SNOWY_SERVER_AUDIT_LOG_MAX_AGE` | `30d` | Maximum age of rotated audit log files before pruning (`0` disables age pruning). |
 | `--audit-log-compress` | `SNOWY_SERVER_AUDIT_LOG_COMPRESS` | `true` | Gzip-compress rotated audit log backups (`.gz`, mode `0600`). |
-| `--audit-redact-pii` | `SNOWY_SERVER_AUDIT_REDACT_PII` | `none` | Redaction mode for `key` and `source_ip` in audit records: `none` (verbatim), `hmac` (deterministic HKDF-SHA256 `hmac-sha256:<hex>` requiring persistent `--secret-key`), or `omit`. |
+| `--audit-redact-pii` | `SNOWY_SERVER_AUDIT_REDACT_PII` | `none` | Redaction mode for `key` and `source_ip` in audit records: `none` (verbatim), `hmac` (deterministic HKDF-SHA256 `hmac-sha256:<hex>` requiring persistent `--master-key`), or `omit`. |
 | `--audit-webhook-url` | `SNOWY_SERVER_AUDIT_WEBHOOK_URL` | *(unset)* | HTTP(S) webhook destination for NDJSON (`application/x-ndjson`) audit delivery. Switches away from default `stdout` unless `--audit-stdout=true` is set; combinable with `--audit-log-path` and/or `--audit-stdout=true`. Requires `https://` in production unless `--webhook-allow-http` is set. |
 | `--audit-webhook-secret` / `--audit-webhook-secret-file` | `SNOWY_SERVER_AUDIT_WEBHOOK_SECRET` / `*_FILE` | *(unset)* | Optional Standard Webhooks HMAC-SHA256 signing secret (raw string or `whsec_<base64>`, always redacted; prefer `*_FILE` over argv). |
 | `--audit-webhook-token` / `--audit-webhook-token-file` | `SNOWY_SERVER_AUDIT_WEBHOOK_TOKEN` / `*_FILE` | *(unset)* | Optional Bearer token sent in `Authorization: Bearer <token>` on audit webhook POSTs (always redacted; prefer `*_FILE` over argv). |
@@ -124,48 +124,54 @@ Configuration resolves in strict order (highest to lowest):
 | `--allowed-hosts` | `SNOWY_SERVER_ALLOWED_HOSTS` | *(unset)* | Comma-separated additional trusted Control-Plane hostnames (e.g., `nas.local,192.168.1.50`). |
 | `--trusted-proxies` | `SNOWY_SERVER_TRUSTED_PROXIES` | `127.0.0.1/8,::1/128` | Comma-separated CIDRs/IPs allowed to supply `X-Forwarded-*` headers. |
 | `--metrics-public` | `SNOWY_SERVER_METRICS_PUBLIC` | `false` | Expose `/snowy/metrics` without Bearer authentication (default requires `admin` or `auditor` Bearer token). |
-| `--tls-cert` | `SNOWY_SERVER_TLS_CERT` | *(unset)* | Path to PEM TLS certificate file (must be paired with `--tls-key`; serves TLS 1.2+). |
+| `--tls-cert` | `SNOWY_SERVER_TLS_CERT` | *(unset)* | Path to PEM TLS certificate file (must be paired with `--tls-key`; serves TLS 1.2+ with atomic `SIGHUP` hot-reload). |
 | `--tls-key` | `SNOWY_SERVER_TLS_KEY` | *(unset)* | Path to PEM TLS private key file (must be paired with `--tls-cert`). |
+| `--hsts-max-age` | `SNOWY_SERVER_HSTS_MAX_AGE` | `31536000` | `Strict-Transport-Security` `max-age` in seconds emitted ONLY when serving native TLS (`0` disables; never emitted over plain HTTP). |
+| `--shutdown-timeout` | `SNOWY_SERVER_SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown timeout budget for HTTP draining, background worker draining, notification draining, and WAL checkpointing. |
+| `--shutdown-backup-timeout` | `SNOWY_SERVER_SHUTDOWN_BACKUP_TIMEOUT` | `10s` | Graceful shutdown timeout budget for the final online SQLite snapshot backup. |
 
 {{< callout type="warning" >}}
-`--tls-cert` and `--tls-key` must always be configured together. Likewise, `--bootstrap-admin-username` and `--bootstrap-admin-password` must be set together, `--previous-secret-keys` requires `--secret-key`, and `--audit-redact-pii=hmac` requires a persistent `--secret-key` (even in `--dev`). Invalid combinations fail fast before binding the listener.
+`--tls-cert` and `--tls-key` must always be configured together. Likewise, `--bootstrap-admin-username` and `--bootstrap-admin-password`/`-file` must be set together, `--previous-master-keys`/`-file` requires `--master-key`/`-file`, and `--audit-redact-pii=hmac` requires a persistent `--master-key` (even in `--dev`). Invalid combinations fail fast before binding the listener.
 {{< /callout >}}
 
 ### Production Encryption Guards vs. `--dev` Mode
 
 Outside `--dev` mode, SnowyS3 fails closed on unsafe encryption configurations:
 
-- **`SSE-C` Requires HTTPS in Production:** Any S3 request carrying `x-amz-server-side-encryption-customer-*` or `x-amz-copy-source-server-side-encryption-customer-*` headers MUST arrive over HTTPS—either via direct TLS (`--tls-cert`/`--tls-key`), an unambiguous `X-Forwarded-Proto: https` header from a peer inside `--trusted-proxies`, or an `https://` `--public-url`. Plaintext HTTP `SSE-C` requests are rejected with `400 InvalidRequest` (`"Requests specifying Server Side Encryption with Customer provided keys must be made over a secure connection."`).
-- **`SSE-S3` Requires Persistent `--secret-key` in Production:** Enabling bucket default encryption (`PutBucketEncryption`) or performing `SSE-S3` writes/reads without a configured `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `*_FILE`) fails closed rather than wrapping object DEKs under an unrecoverable ephemeral key.
+- **`SSE-C` Requires HTTPS in Production:** Any S3 request carrying `x-amz-server-side-encryption-customer-*` or `x-amz-copy-source-server-side-encryption-customer-*` headers MUST arrive over HTTPS—either via direct TLS (`--tls-cert`/`--tls-key`) or an unambiguous `X-Forwarded-Proto: https` header from a peer inside `--trusted-proxies`. Plaintext HTTP `SSE-C` requests are rejected with `400 InvalidRequest` (`"Requests specifying Server Side Encryption with Customer provided keys must be made over a secure connection."`).
+- **`SSE-S3` Requires Persistent `--master-key` in Production:** Enabling bucket default encryption (`PutBucketEncryption`) or performing `SSE-S3` writes/reads without a configured `--master-key` (`--master-key-file` / `SNOWY_SERVER_MASTER_KEY` / `*_FILE`) fails closed rather than wrapping object DEKs under an unrecoverable ephemeral key.
 - **`--dev` Mode Ergonomics:** `snowy serve --dev` automatically generates an ephemeral random 32-byte `SSE-S3` KEK in memory at boot and permits plaintext HTTP `SSE-C` requests so local development, CI, Tigris, and Ceph `s3-tests` work out of the box against `http://127.0.0.1`.
 
 ---
 
-## Offline Host Flags (`snowy restore`, `snowy rotate-key` & `snowy audit hash`)
+## Offline Host Flags (`snowy restore`, `snowy encryption rotate --offline` & `snowy audit hash`)
 
-`snowy restore` and `snowy rotate-key` accept the same split-volume directory flags and `SNOWY_SERVER_*_DIR` environment variables as `snowy serve` (and never inherit client `--addr`, `--token`, or `--profile` flags):
+`snowy restore` accepts the same split-volume directory flags and `SNOWY_SERVER_*_DIR` environment variables as `snowy serve` (and never inherits client `--addr`, `--token`, or `--profile` flags); `snowy encryption rotate --offline` accepts `--data-dir` and `--db-dir`:
 
 - `--data-dir` (`SNOWY_SERVER_DATA_DIR`)
 - `--db-dir` (`SNOWY_SERVER_DB_DIR`)
-- `--cas-dir` (`SNOWY_SERVER_CAS_DIR`)
-- `--buckets-dir` (`SNOWY_SERVER_BUCKETS_DIR`)
-- `--backup-dir` (`SNOWY_SERVER_BACKUP_DIR`)
+- `--cas-dir` (`SNOWY_SERVER_CAS_DIR`, `snowy serve` / `snowy restore`)
+- `--buckets-dir` (`SNOWY_SERVER_BUCKETS_DIR`, `snowy serve` / `snowy restore`)
+- `--backup-dir` (`SNOWY_SERVER_BACKUP_DIR`, `snowy serve` / `snowy restore`)
 
 Additional command-specific flags:
 
 - **`snowy restore <snapshot-file>`:**
   - `-y`, `--yes` — Confirm restore without interactive prompt.
+  - `-o`, `--output` (`table` | `json` | `yaml`, default `table`) & `-q`, `--quiet` — Structured or silent output (honors `SNOWY_OUTPUT`).
   - `--log-level` (`SNOWY_SERVER_LOG_LEVEL`, default `info`), `--log-format` (`SNOWY_SERVER_LOG_FORMAT`, default `json`) — Configure `run_id`-correlated `slog` diagnostics emitted to `stderr`.
   - `--audit-level` (`SNOWY_SERVER_AUDIT_LEVEL`, default `mutations`), `--audit-log-path` (`SNOWY_SERVER_AUDIT_LOG_PATH`), `--audit-stdout` (`SNOWY_SERVER_AUDIT_STDOUT`, default `false`) — Record the `run_id`-correlated `system_mutation` (`Restore.Run`) JSONL audit event (writes to `stdout` when `--audit-log-path` is unset, or to `--audit-log-path` when set unless `--audit-stdout=true` is also passed).
-- **`snowy rotate-key`:**
-  - `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `SNOWY_SERVER_SECRET_KEY_FILE`) — New persistent master key to wrap envelopes onto (required; redacted from logs/errors).
-  - `--previous-secret-keys` (`SNOWY_SERVER_PREVIOUS_SECRET_KEYS` / `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE`) — Comma-separated previous master key(s) used to unwrap existing envelopes (required; redacted from logs/errors).
-  - `-o`, `--output` (`table` | `json` | `yaml`, default `table`) — Rotation summary output format.
+- **`snowy encryption rotate --offline`:**
+  - `--offline` — Operate directly on the local SQLite database instead of calling the Control Plane (mutually exclusive with `--addr`, `--token`, `--profile`, `--ca-cert`, and `--insecure`).
+  - `--master-key` / `--master-key-file` (`SNOWY_SERVER_MASTER_KEY` / `SNOWY_SERVER_MASTER_KEY_FILE`) — New persistent master key to wrap envelopes onto (required; redacted from logs/errors).
+  - `--previous-master-keys` / `--previous-master-keys-file` (`SNOWY_SERVER_PREVIOUS_MASTER_KEYS` / `SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE`) — Comma-separated previous master key(s) used to unwrap existing envelopes (required; redacted from logs/errors).
+  - `--dry-run` — Preview rotation counts in SQLite `query_only` mode without mutating rows.
+  - `-o`, `--output` (`table` | `json` | `yaml`, default `table`) & `-q`, `--quiet` — Rotation summary output format.
 - **`snowy audit hash [value]`:** Strictly offline host hash utility (never accesses `--data-dir`, SQLite, or the network):
   - `--stdin` — Read newline-delimited values from `stdin` and print one `hmac-sha256:<hex>` digest per line.
-  - `--secret-key` (`SNOWY_SERVER_SECRET_KEY`) — Persistent master key used to derive the `"snowys3-audit-pii-hmac-v1"` HMAC key (redacted from logs/errors).
-  - `--secret-key-file` (`SNOWY_SERVER_SECRET_KEY_FILE`) — Path to file containing the persistent master key (whitespace trimmed).
-  - `--json` / `-o`, `--output` (`text` | `json` | `yaml`, default `text`) — Format output as plain digest lines (`text`) or structured `{value, hash}` objects (`json`/`yaml`).
+  - `--master-key` (`SNOWY_SERVER_MASTER_KEY`) — Persistent master key used to derive the `"snowys3-audit-pii-hmac-v1"` HMAC key (redacted from logs/errors).
+  - `--master-key-file` (`SNOWY_SERVER_MASTER_KEY_FILE`) — Path to file containing the persistent master key (whitespace trimmed).
+  - `-o`, `--output` (`table` | `json` | `yaml`, default `table`, honors `SNOWY_OUTPUT`) & `-q`, `--quiet` — Format output as plain digest lines (`table`/`-q`) or structured `{value, hash}` objects (`json`/`yaml`).
 
 ---
 
@@ -179,7 +185,7 @@ Additional command-specific flags:
 | `SNOWY_CA_CERT` | `--ca-cert` | Control Plane & `snowy s3` | Custom CA certificate PEM file path. |
 | `SNOWY_INSECURE` | `--insecure` | Control Plane & `snowy s3` | Skip TLS certificate verification (`true`/`false`). |
 | `SNOWY_OUTPUT` | `-o`, `--output` | Control Plane & `snowy s3` | Output format: `table`, `json`, or `yaml`. |
-| `SNOWY_ACCESS_KEY_ID` | *(profile)* | `snowy s3` | S3 Access Key ID (falls back to `AWS_ACCESS_KEY_ID` if unset). |
-| `SNOWY_SECRET_ACCESS_KEY` | *(profile)* | `snowy s3` | S3 Secret Access Key (falls back to `AWS_SECRET_ACCESS_KEY` if unset). |
-| `SNOWY_SESSION_TOKEN` | *(profile)* | `snowy s3` | Optional S3 Session Token (falls back to `AWS_SESSION_TOKEN` if unset). |
+| `SNOWY_ACCESS_KEY_ID` | `--access-key` | `snowy s3` | S3 Access Key ID (falls back to `AWS_ACCESS_KEY_ID` if unset). |
+| `SNOWY_SECRET_ACCESS_KEY` | `--secret-key` | `snowy s3` | S3 Secret Access Key (falls back to `AWS_SECRET_ACCESS_KEY` if unset). |
+| `SNOWY_SESSION_TOKEN` | `--session-token` | `snowy s3` | Optional S3 Session Token (falls back to `AWS_SESSION_TOKEN` if unset). |
 | `XDG_CONFIG_HOME` | — | Client profiles | Base config directory (`$XDG_CONFIG_HOME/snowy/profiles.yaml`). Defaults to `$HOME/.config`. |

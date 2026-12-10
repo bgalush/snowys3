@@ -358,17 +358,17 @@ func TestWebhookTargetSSRFFailureReportingAndMasterKeyRotation(t *testing.T) {
 	}
 	env3SSRF.shutdown()
 
-	// Phase 4: Offline `snowy rotate-key` from key2 -> key3 while server is stopped!
+	// Phase 4: Offline `snowy encryption rotate --offline` from key2 -> key3 while server is stopped!
 	var outBuf, errBuf bytes.Buffer
 	code := cli.Execute([]string{
-		"rotate-key",
+		"encryption", "rotate", "--offline",
 		"--data-dir=" + dataDir,
-		"--secret-key=" + key3,
-		"--previous-secret-keys=" + key2,
+		"--master-key=" + key3,
+		"--previous-master-keys=" + key2,
 		"-o", "json",
 	}, strings.NewReader(""), &outBuf, &errBuf)
 	if code != 0 {
-		t.Fatalf("offline snowy rotate-key exit=%d stdout=%s stderr=%s", code, outBuf.String(), errBuf.String())
+		t.Fatalf("offline snowy encryption rotate --offline exit=%d stdout=%s stderr=%s", code, outBuf.String(), errBuf.String())
 	}
 	var offlineRes struct {
 		RewrappedWebhooks int64 `json:"rewrapped_webhooks"`

@@ -9,93 +9,19 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/bgalush/snowys3/internal/storage"
 )
 
 // CORSVaryHeaderValue is the canonical Vary header emitted on S3 CORS responses.
 const CORSVaryHeaderValue = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
 
-const maxCORSRuleIDBytes = 255
-
-// CORSRule represents a single S3 bucket CORS rule, matching both S3 XML <CORSRule>
-// and the bucket CORSRules JSON array validated by actions.ValidateCORSRulesJSON.
-type CORSRule struct {
-	ID             string   `xml:"ID,omitempty" json:"ID,omitempty"`
-	AllowedOrigins []string `xml:"AllowedOrigin" json:"AllowedOrigins"`
-	AllowedMethods []string `xml:"AllowedMethod" json:"AllowedMethods"`
-	AllowedHeaders []string `xml:"AllowedHeader,omitempty" json:"AllowedHeaders,omitempty"`
-	ExposeHeaders  []string `xml:"ExposeHeader,omitempty" json:"ExposeHeaders,omitempty"`
-	MaxAgeSeconds  *int     `xml:"MaxAgeSeconds,omitempty" json:"MaxAgeSeconds,omitempty"`
-}
+// CORSRule represents a single S3 bucket CORS rule, aliased to the canonical storage.CORSRule.
+type CORSRule = storage.CORSRule
 
 // ValidateCORSRules validates a non-empty slice of S3 CORS rules (1..100 rules).
 func ValidateCORSRules(rules []CORSRule) error {
-	if len(rules) < 1 || len(rules) > MaxCORSRules {
-		return fmt.Errorf("invalid CORS configuration: must contain between 1 and %d rules", MaxCORSRules)
-	}
-	for i, rule := range rules {
-		if err := validateCORSRule(rule); err != nil {
-			return fmt.Errorf("invalid CORSRule[%d]: %w", i, err)
-		}
-	}
-	return nil
-}
-
-func validateCORSRule(rule CORSRule) error {
-	if len(rule.ID) > maxCORSRuleIDBytes || !utf8.ValidString(rule.ID) || hasCORSControlChar(rule.ID) {
-		return errors.New("rule ID must be <= 255 valid UTF-8 bytes without control characters")
-	}
-	if len(rule.AllowedOrigins) == 0 {
-		return errors.New("rule must contain at least one AllowedOrigin")
-	}
-	for _, origin := range rule.AllowedOrigins {
-		if err := validateCORSWildcardPattern(origin, false); err != nil {
-			return fmt.Errorf("invalid AllowedOrigin %q: %w", origin, err)
-		}
-	}
-	if len(rule.AllowedMethods) == 0 {
-		return errors.New("rule must contain at least one AllowedMethod")
-	}
-	for _, method := range rule.AllowedMethods {
-		if !isValidCORSMethod(method) {
-			return fmt.Errorf("unsupported AllowedMethod %q", method)
-		}
-	}
-	for _, hdr := range rule.AllowedHeaders {
-		if err := validateCORSWildcardPattern(hdr, true); err != nil {
-			return fmt.Errorf("invalid AllowedHeader %q: %w", hdr, err)
-		}
-	}
-	for _, hdr := range rule.ExposeHeaders {
-		if hdr == "" || !isValidHeaderToken(hdr) {
-			return fmt.Errorf("invalid ExposeHeader %q", hdr)
-		}
-	}
-	if rule.MaxAgeSeconds != nil && *rule.MaxAgeSeconds < 0 {
-		return errors.New("negative MaxAgeSeconds is not allowed")
-	}
-	return nil
-}
-
-func isValidCORSMethod(method string) bool {
-	switch method {
-	case http.MethodGet, http.MethodPut, http.MethodHead, http.MethodPost, http.MethodDelete:
-		return true
-	default:
-		return false
-	}
-}
-
-func validateCORSWildcardPattern(pattern string, headerTokenOnly bool) error {
-	if pattern == "" || !utf8.ValidString(pattern) || hasCORSControlChar(pattern) {
-		return errors.New("must be non-empty valid UTF-8 without control characters")
-	}
-	if strings.Count(pattern, "*") > 1 {
-		return errors.New("may contain at most one '*' wildcard character")
-	}
-	if headerTokenOnly && !isValidHeaderToken(pattern) {
-		return errors.New("must be a valid HTTP header token or wildcard pattern")
-	}
-	return nil
+	return storage.ValidateCORSRules(rules)
 }
 
 // ParseCORSRulesJSON parses a bucket's stored CORSRules JSON string into validated rules.

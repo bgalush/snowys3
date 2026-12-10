@@ -1,21 +1,21 @@
 # End-to-end Control-Plane CLI workflow against a live SnowyS3 server
 # with isolated HOME and XDG_CONFIG_HOME (configured by tests/cli/cli_test.go).
 
-# 1. Start a real SnowyS3 server in the background with declarative admin bootstrap.
-exec snowy-bin serve --data-dir=$WORK/server --listen=127.0.0.1:19876 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+# 1. Start a real SnowyS3 server in the background with declarative admin bootstrap (opt out of default PAB to test --access=download).
+exec snowy-bin serve --data-dir=$WORK/server --default-block-public-access=false --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
 
 # Wait for /snowy/api/v1/status to respond.
-waitready http://127.0.0.1:19876
+waitready http://127.0.0.1:$PORT
 
 # 2. Check unauthenticated status in table and JSON formats.
-snowy status --addr=http://127.0.0.1:19876
+snowy status --addr=http://127.0.0.1:$PORT
 stdout 'STATUS\s+ok'
 
-snowy status --addr=http://127.0.0.1:19876 -o json
+snowy status --addr=http://127.0.0.1:$PORT -o json
 stdout '"status": "ok"'
 
 # 3. Login stores active profile in $XDG_CONFIG_HOME/snowy/profiles.yaml.
-snowy login --addr=http://127.0.0.1:19876 --username=admin --password=supersecretpass
+snowy login --addr=http://127.0.0.1:$PORT --username=admin --password=supersecretpass
 stdout 'USER\s+admin'
 stdout 'PROFILE\s+default'
 exists $XDG_CONFIG_HOME/snowy/profiles.yaml
@@ -64,13 +64,16 @@ stdout 'docs\s+cas\s+private\s+0\s+0 B'
 snowy bucket update docs --access=download
 stdout 'ACCESS\s+download'
 
-snowy bucket grant docs alice --permissions=read,list
+snowy bucket grant set docs alice --permissions=read,list
 stdout 'PERMISSIONS\s+read,list'
 
-snowy bucket grants docs
+snowy bucket grant list docs
 stdout 'alice\s+read,list'
 
-snowy bucket ungrant docs alice
+! snowy bucket grant delete docs alice
+stderr '-y'
+
+snowy bucket grant delete docs alice -y
 stdout 'Revoked grant for alice on docs\.'
 
 # 8. S3 key creation with --save persists access_key_id into active profile.
@@ -93,6 +96,16 @@ stdout 'TOKEN\s+snowy_tok_'
 snowy token list
 stdout 'TOKEN_ID\s+NAME\s+EXPIRES\s+LAST_USED\s+CREATED'
 stdout 'deploy-token'
+
+snowy token get deploy-token
+stdout 'NAME\s+deploy-token'
+
+# 9b. Profile create / update / clear CRUD.
+snowy profile create scratch --addr=http://127.0.0.1:$PORT --access-key=AK_TEST --secret-key=SK_TEST
+! snowy profile create scratch --addr=http://127.0.0.1:$PORT
+stderr 'already exists'
+snowy profile update scratch --clear-access-key --clear-secret-key
+snowy profile delete scratch -y
 
 # 10. Online backup create and list.
 snowy backup create

@@ -24,7 +24,7 @@ type memVersioningSM struct {
 	ctx     context.Context
 	backend *Backend
 	bucket  string
-	status  string
+	status  storage.VersioningStatus
 	history map[string][]memModelVerEntry
 	pool    [][]byte
 }
@@ -57,7 +57,7 @@ func newMemVersioningSM(t *rapid.T) *memVersioningSM {
 }
 
 func (sm *memVersioningSM) SetVersioning(t *rapid.T) {
-	next := rapid.SampledFrom([]string{storage.VersioningEnabled, storage.VersioningSuspended}).Draw(t, "status")
+	next := rapid.SampledFrom([]storage.VersioningStatus{storage.VersioningEnabled, storage.VersioningSuspended}).Draw(t, "status")
 	if err := sm.backend.SetBucketVersioning(sm.ctx, sm.bucket, next); err != nil {
 		t.Fatalf("SetBucketVersioning(%s): %v", next, err)
 	}
@@ -136,7 +136,7 @@ func (sm *memVersioningSM) recordWrite(t *rapid.T, key, versionID string, payloa
 			return e.versionID == storage.NullVersionID
 		})
 		sm.history[key] = append([]memModelVerEntry{entry}, cur...)
-	default:
+	case storage.VersioningUnversioned:
 		sm.history[key] = []memModelVerEntry{entry}
 	}
 }
@@ -161,7 +161,7 @@ func (sm *memVersioningSM) DeleteUnversioned(t *rapid.T) {
 			return e.versionID == storage.NullVersionID
 		})
 		sm.history[key] = append([]memModelVerEntry{{versionID: storage.NullVersionID, isDeleteMarker: true}}, cur...)
-	default:
+	case storage.VersioningUnversioned:
 		delete(sm.history, key)
 	}
 }

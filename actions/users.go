@@ -50,6 +50,39 @@ func ListUsers(ctx context.Context) ([]models.User, error) {
 	return users, nil
 }
 
+// ListUsersPage returns a cursor-paginated page of principals ordered by username ASC.
+func ListUsersPage(ctx context.Context, q PageQuery) (Page[models.User], error) {
+	if err := auth.Authorize(ctx, models.ViewAnyUser()); err != nil {
+		return Page[models.User]{}, err
+	}
+
+	page, err := parsePageQuery(q, "users")
+	if err != nil {
+		return Page[models.User]{}, err
+	}
+	if page.HasCursor {
+		if err := validateStringKeyCursor(page.Cursor); err != nil {
+			return Page[models.User]{}, err
+		}
+	}
+
+	query := model.Query[models.User]()
+	if page.HasCursor {
+		query = query.WhereGt("username", page.Cursor.K)
+	}
+	rows, err := query.OrderBy("username").Limit(page.Limit + 1).Get(ctx)
+	if err != nil {
+		return Page[models.User]{}, fmt.Errorf("list users: %w", err)
+	}
+
+	var nextCursor string
+	if len(rows) > page.Limit {
+		rows = rows[:page.Limit]
+		nextCursor = encodeCursor(pageCursor{R: "users", K: rows[len(rows)-1].Username})
+	}
+	return NewPage(rows, nextCursor), nil
+}
+
 // GetUser retrieves a principal by username for admin, auditor, or self.
 func GetUser(ctx context.Context, username string) (models.User, error) {
 	currentUser := models.CurrentUser(ctx)
@@ -86,7 +119,7 @@ func CreateUser(ctx context.Context, in CreateUserInput) (models.User, error) {
 		return models.User{}, fmt.Errorf("create user: check uniqueness: %w", err)
 	}
 	if exists {
-		return models.User{}, invalidField("username", "The username has already been taken.")
+		return models.User{}, conflictErr("The username has already been taken.")
 	}
 
 	var passwordPtr *string
@@ -112,7 +145,7 @@ func CreateUser(ctx context.Context, in CreateUserInput) (models.User, error) {
 			CreatedByID: createdByID,
 		}
 		if err := model.Create(txCtx, &user); err != nil {
-			return models.User{}, mapUniqueViolation(err, "username", "The username has already been taken.")
+			return models.User{}, mapUniqueConflict(err, "The username has already been taken.")
 		}
 		return user, nil
 	})

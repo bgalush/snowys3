@@ -11,6 +11,7 @@ import (
 
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/internal/naming"
+	"github.com/bgalush/snowys3/middleware"
 	"github.com/bgalush/snowys3/models"
 )
 
@@ -77,12 +78,12 @@ func validResourceSlug() validation.Rule {
 
 // Index handles GET /snowy/api/v1/users.
 func Index(r *web.Request) *web.Response {
-	list, err := actions.ListUsers(r)
+	page, err := actions.ListUsersPage(r, actions.ExtractPageQuery(r.URL.Query()))
 	if err != nil {
 		return web.Fail(err)
 	}
 
-	return web.JSON(list)
+	return web.JSON(page)
 }
 
 // Store handles POST /snowy/api/v1/users.
@@ -101,6 +102,7 @@ func Store(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
+	middleware.SetAuditResource(r, "user", user.Username)
 
 	return web.Created(user)
 }

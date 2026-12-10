@@ -852,12 +852,29 @@ func TestEncryptionProductionTransportAndSecretKeyGuardsVsDev(t *testing.T) {
 			t.Fatalf("untrusted proxy SSE-C PUT = %d %s, want 400 InvalidRequest", status, body)
 		}
 
-		// Explicit https:// --public-url also satisfies the production SSE-C HTTPS guard.
+		// Explicit https:// --public-url MUST NOT bypass the production SSE-C HTTPS guard for plaintext HTTP.
 		envPublicHTTPS := startTestServer(t, withPersistentSecretKey(), withPublicURL("https://s3.example.test"))
 		envPublicHTTPS.createBucketCP(envPublicHTTPS.adminToken, "pub-https", storage.StorageCAS)
-		status, body = doRawSSECPut(t, envPublicHTTPS, "pub-https", "via-public-url.bin", custKey, nil)
+		status, body = doRawSSECPut(t, envPublicHTTPS, "pub-https", "via-public-url-http.bin", custKey, nil)
+		if status != http.StatusBadRequest || !strings.Contains(body, "InvalidRequest") {
+			t.Fatalf("plaintext HTTP SSE-C PUT with https --public-url = %d %s, want 400 InvalidRequest", status, body)
+		}
+		// With https --public-url, trusted proxy X-Forwarded-Proto: https still passes.
+		status, body = doRawSSECPut(t, envPublicHTTPS, "pub-https", "via-public-url-proxy.bin", custKey, map[string]string{
+			"X-Forwarded-Proto": "https",
+		})
 		if status != http.StatusOK {
-			t.Fatalf("https --public-url SSE-C PUT = %d %s, want 200", status, body)
+			t.Fatalf("trusted proxy SSE-C PUT with https --public-url = %d %s, want 200", status, body)
+		}
+
+		// Untrusted peer with https --public-url + spoofed X-Forwarded-Proto: https MUST still reject.
+		envPublicUntrusted := startTestServer(t, withPersistentSecretKey(), withPublicURL("https://s3.example.test"), withTrustedProxies([]string{"10.99.0.0/16"}))
+		envPublicUntrusted.createBucketCP(envPublicUntrusted.adminToken, "pub-untrusted", storage.StorageCAS)
+		status, body = doRawSSECPut(t, envPublicUntrusted, "pub-untrusted", "spoofed-pub.bin", custKey, map[string]string{
+			"X-Forwarded-Proto": "https",
+		})
+		if status != http.StatusBadRequest || !strings.Contains(body, "InvalidRequest") {
+			t.Fatalf("untrusted proxy SSE-C PUT with https --public-url = %d %s, want 400 InvalidRequest", status, body)
 		}
 	})
 

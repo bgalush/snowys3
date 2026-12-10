@@ -19,6 +19,7 @@ func (f *fakeMetricsPruner) PruneBucketMetrics(name string) {
 }
 
 func TestBucketPoliciesDirect(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	admin := &models.User{ID: 1, Username: "admin", Kind: models.KindHuman, Role: models.RoleAdmin}
 	owner := &models.User{ID: 2, Username: "alice", Kind: models.KindHuman, Role: models.RoleMember}
@@ -139,6 +140,7 @@ func TestBucketPoliciesDirect(t *testing.T) {
 }
 
 func TestValidateCORSRulesJSON(t *testing.T) {
+	t.Parallel()
 	if err := ValidateCORSRulesJSON(`[{"AllowedOrigins":["*"],"AllowedMethods":["GET"]}]`); err != nil {
 		t.Fatalf("valid CORS rules rejected: %v", err)
 	}
@@ -163,6 +165,7 @@ func TestValidateCORSRulesJSON(t *testing.T) {
 }
 
 func TestNormalizeGrantPermissions(t *testing.T) {
+	t.Parallel()
 	got, err := normalizeGrantPermissions([]models.GrantPermission{
 		models.PermRead, models.PermList, models.PermRead,
 	})
@@ -182,6 +185,7 @@ func TestNormalizeGrantPermissions(t *testing.T) {
 }
 
 func TestNotifyBucketDeletedHook(t *testing.T) {
+	t.Parallel()
 	pruner := &fakeMetricsPruner{}
 	notifyBucketDeleted(pruner, "deleted-bucket")
 	if len(pruner.pruned) != 1 || pruner.pruned[0] != "deleted-bucket" {

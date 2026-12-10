@@ -283,7 +283,26 @@ func (rc *requestContext) emitAuditOutcome() {
 		return
 	}
 	rc.audit.emittedOutcome = true
-	_ = disp.EmitOutcome(rc.ctx(), rc.buildAuditEvent(true))
+	if err := disp.EmitOutcome(rc.ctx(), rc.buildAuditEvent(true)); err != nil {
+		rc.logger().WarnContext(rc.ctx(), "s3 audit outcome emission failed",
+			"action", rc.audit.action,
+			"bucket", rc.target.Bucket,
+			"error", err,
+		)
+	}
+}
+
+func (rc *requestContext) emitMalformedAudit(err error) {
+	disp := rc.auditDispatcher()
+	if disp == nil || !disp.ShouldAudit(audit.CategoryDataRead) {
+		return
+	}
+	rc.audit.category = audit.CategoryDataRead
+	rc.audit.action = "S3Request"
+	if apiErr := MapError(err); apiErr != nil {
+		rc.audit.errorCode = apiErr.Code
+	}
+	rc.emitAuditOutcome()
 }
 
 func (rc *requestContext) emitAuthFailureAudit(mode sigv4.AuthMode, err error) {

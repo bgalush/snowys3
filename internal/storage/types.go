@@ -55,15 +55,56 @@ func (a AnonymousAccess) Valid() bool {
 	}
 }
 
+// VersioningStatus represents a bucket's versioning lifecycle state.
+type VersioningStatus string
+
 const (
-	VersioningUnversioned = "unversioned"
-	VersioningEnabled     = "enabled"
-	VersioningSuspended   = "suspended"
+	VersioningUnversioned VersioningStatus = "unversioned"
+	VersioningEnabled     VersioningStatus = "enabled"
+	VersioningSuspended   VersioningStatus = "suspended"
 
 	// NullVersionID is the canonical S3 version identifier for unversioned and
 	// suspended-versioning objects and delete markers.
 	NullVersionID = "null"
 )
+
+// Valid reports whether s is a recognized bucket versioning status.
+func (s VersioningStatus) Valid() bool {
+	switch s {
+	case VersioningUnversioned, VersioningEnabled, VersioningSuspended:
+		return true
+	default:
+		return false
+	}
+}
+
+// String returns the canonical wire/SQL string representation of s.
+func (s VersioningStatus) String() string {
+	return string(s)
+}
+
+// BlobEncoding identifies the on-disk/in-RAM encoding of a CAS/memory blob payload.
+type BlobEncoding string
+
+const (
+	BlobEncodingRaw         BlobEncoding = "raw"
+	BlobEncodingAES256GCMV1 BlobEncoding = "aes256gcm-v1"
+)
+
+// Valid reports whether e is a recognized blob encoding.
+func (e BlobEncoding) Valid() bool {
+	switch e {
+	case BlobEncodingRaw, BlobEncodingAES256GCMV1:
+		return true
+	default:
+		return false
+	}
+}
+
+// String returns the canonical wire/SQL string representation of e.
+func (e BlobEncoding) String() string {
+	return string(e)
+}
 
 type Bucket struct {
 	ID                  int64
@@ -72,10 +113,10 @@ type Bucket struct {
 	OwnerID             *int64
 	AnonymousAccess     AnonymousAccess
 	CORSRules           string
-	VersioningStatus    string // "unversioned" | "enabled" | "suspended"
+	VersioningStatus    VersioningStatus // "unversioned" | "enabled" | "suspended"
 	ObjectLockEnabled   bool
 	ObjectLockDefault   *ObjectLockDefaultRetention
-	DefaultSSEAlgorithm string // "" | "AES256"
+	DefaultSSEAlgorithm SSEAlgorithm // "" | "AES256"
 	PublicAccessBlock   *PublicAccessBlock
 	WebsiteConfig       *WebsiteConfig
 	NotificationConfig  string
@@ -117,9 +158,9 @@ type Object struct {
 	PartRange               *ResolvedRange   // populated when HeadObject/GetObject specifies PartNumber > 0 for non-empty slices
 	CopySourceVersionID     string           // populated by CopyObject when source bucket is versioned or suspended
 	Retention               *ObjectRetention // nil when unset
-	LegalHold               string           // "" | "ON" | "OFF"
-	SSEAlgorithm            string           // "" | "AES256"
-	SSECustomerAlgorithm    string           // "" | "AES256"
+	LegalHold               LegalHoldStatus  // "" | "ON" | "OFF"
+	SSEAlgorithm            SSEAlgorithm     // "" | "AES256"
+	SSECustomerAlgorithm    SSEAlgorithm     // "" | "AES256"
 	SSECustomerKeyMD5       string
 	WebsiteRedirectLocation string
 	CreatedAt               time.Time
@@ -141,7 +182,7 @@ type Blob struct {
 	SHA256            string
 	Size              int64
 	StoredSize        int64
-	Encoding          string // "raw" | "aes256gcm-v1"
+	Encoding          BlobEncoding // "raw" | "aes256gcm-v1"
 	StorageKey        string
 	WrappedDEK        *string
 	ChunkSize         int
@@ -383,11 +424,11 @@ type PutObjectInput struct {
 	Preconditions                             Preconditions
 	Checksum                                  ChecksumSpec
 	Retention                                 *ObjectRetention
-	LegalHold                                 string // "" | "ON" | "OFF"
+	LegalHold                                 LegalHoldStatus // "" | "ON" | "OFF"
 	RequireIntegrityHeaderForDefaultRetention bool
-	SSEAlgorithm                              string // "" | "AES256"
-	SSECustomerAlgorithm                      string // "" | "AES256"
-	SSECustomerKey                            []byte // ephemeral; caller MUST clear via defer clear(...)
+	SSEAlgorithm                              SSEAlgorithm // "" | "AES256"
+	SSECustomerAlgorithm                      SSEAlgorithm // "" | "AES256"
+	SSECustomerKey                            []byte       // ephemeral; caller MUST clear via defer clear(...)
 	SSECustomerKeyMD5                         string
 	WebsiteRedirectLocation                   string
 }
@@ -399,7 +440,7 @@ type GetObjectInput struct {
 	Range                *ByteRange
 	PartNumber           int // optional 1..10000; mutually exclusive with Range
 	Preconditions        Preconditions
-	SSECustomerAlgorithm string
+	SSECustomerAlgorithm SSEAlgorithm
 	SSECustomerKey       []byte // ephemeral; caller MUST clear via defer clear(...)
 	SSECustomerKeyMD5    string
 }
@@ -417,7 +458,7 @@ type HeadObjectInput struct {
 	VersionID            string
 	PartNumber           int // optional 1..10000
 	Preconditions        Preconditions
-	SSECustomerAlgorithm string
+	SSECustomerAlgorithm SSEAlgorithm
 	SSECustomerKey       []byte // ephemeral; caller MUST clear via defer clear(...)
 	SSECustomerKeyMD5    string
 	// SkipSSEValidation bypasses SSE-C/SSE-S3 read key checks for metadata-only
@@ -438,7 +479,7 @@ type ListObjectPartsInput struct {
 	VersionID            string
 	MaxParts             int // 0 defaults to 1000; 1..1000
 	PartNumberMarker     int // >= 0
-	SSECustomerAlgorithm string
+	SSECustomerAlgorithm SSEAlgorithm
 	SSECustomerKey       []byte // ephemeral; caller MUST clear via defer clear(...)
 	SSECustomerKeyMD5    string
 }
@@ -539,7 +580,7 @@ type ObjectVersion struct {
 	ETag         string
 	LastModified time.Time
 	Retention    *ObjectRetention
-	LegalHold    string
+	LegalHold    LegalHoldStatus
 }
 
 type DeleteMarkerEntry struct {
@@ -593,12 +634,12 @@ type CopyObjectInput struct {
 	SourcePreconditions            Preconditions
 	DestPreconditions              Preconditions
 	Retention                      *ObjectRetention
-	LegalHold                      string // "" | "ON" | "OFF"
-	SSEAlgorithm                   string // "" | "AES256"
-	SSECustomerAlgorithm           string // "" | "AES256"
-	SSECustomerKey                 []byte // ephemeral; caller MUST clear via defer clear(...)
+	LegalHold                      LegalHoldStatus // "" | "ON" | "OFF"
+	SSEAlgorithm                   SSEAlgorithm    // "" | "AES256"
+	SSECustomerAlgorithm           SSEAlgorithm    // "" | "AES256"
+	SSECustomerKey                 []byte          // ephemeral; caller MUST clear via defer clear(...)
 	SSECustomerKeyMD5              string
-	CopySourceSSECustomerAlgorithm string
+	CopySourceSSECustomerAlgorithm SSEAlgorithm
 	CopySourceSSECustomerKey       []byte // ephemeral; caller MUST clear via defer clear(...)
 	CopySourceSSECustomerKeyMD5    string
 	WebsiteRedirectLocation        string
@@ -629,10 +670,10 @@ type CreateMultipartUploadInput struct {
 	ChecksumAlgorithm       ChecksumAlgorithm
 	ChecksumType            ChecksumType
 	Retention               *ObjectRetention
-	LegalHold               string // "" | "ON" | "OFF"
-	SSEAlgorithm            string // "" | "AES256"
-	SSECustomerAlgorithm    string // "" | "AES256"
-	SSECustomerKey          []byte // ephemeral; validated at initiation only, never persisted
+	LegalHold               LegalHoldStatus // "" | "ON" | "OFF"
+	SSEAlgorithm            SSEAlgorithm    // "" | "AES256"
+	SSECustomerAlgorithm    SSEAlgorithm    // "" | "AES256"
+	SSECustomerKey          []byte          // ephemeral; validated at initiation only, never persisted
 	SSECustomerKeyMD5       string
 	WebsiteRedirectLocation string
 }
@@ -654,9 +695,9 @@ type MultipartUpload struct {
 	ChecksumAlgorithm       ChecksumAlgorithm
 	ChecksumType            ChecksumType
 	Retention               *ObjectRetention
-	LegalHold               string // "" | "ON" | "OFF"
-	SSEAlgorithm            string // "" | "AES256"
-	SSECustomerAlgorithm    string // "" | "AES256"
+	LegalHold               LegalHoldStatus // "" | "ON" | "OFF"
+	SSEAlgorithm            SSEAlgorithm    // "" | "AES256"
+	SSECustomerAlgorithm    SSEAlgorithm    // "" | "AES256"
 	SSECustomerKeyMD5       string
 	WebsiteRedirectLocation string
 	StagedBytes             int64
@@ -673,7 +714,7 @@ type UploadPartInput struct {
 	ContentLength        int64 // >= 0 if known, < 0 if unknown/chunked
 	Body                 io.Reader
 	Checksum             ChecksumSpec
-	SSECustomerAlgorithm string
+	SSECustomerAlgorithm SSEAlgorithm
 	SSECustomerKey       []byte // ephemeral; caller MUST clear via defer clear(...)
 	SSECustomerKeyMD5    string
 }
@@ -688,10 +729,10 @@ type UploadPartCopyInput struct {
 	PartNumber                     int
 	CopySourceRange                *ByteRange
 	SourcePreconditions            Preconditions
-	SSECustomerAlgorithm           string
+	SSECustomerAlgorithm           SSEAlgorithm
 	SSECustomerKey                 []byte // ephemeral; caller MUST clear via defer clear(...)
 	SSECustomerKeyMD5              string
-	CopySourceSSECustomerAlgorithm string
+	CopySourceSSECustomerAlgorithm SSEAlgorithm
 	CopySourceSSECustomerKey       []byte // ephemeral; caller MUST clear via defer clear(...)
 	CopySourceSSECustomerKeyMD5    string
 }
@@ -706,8 +747,8 @@ type MultipartPart struct {
 	BlobOffset           int64
 	Checksum             ChecksumValues
 	CopySourceVersionID  string // populated by UploadPartCopy when source bucket is versioned or suspended
-	SSEAlgorithm         string
-	SSECustomerAlgorithm string
+	SSEAlgorithm         SSEAlgorithm
+	SSECustomerAlgorithm SSEAlgorithm
 	SSECustomerKeyMD5    string
 	CreatedAt            time.Time
 	UpdatedAt            time.Time
@@ -729,7 +770,7 @@ type CompleteMultipartUploadInput struct {
 	ExpectedChecksum          string
 	ExpectedChecksumType      ChecksumType
 	DestinationPreconditions  Preconditions
-	SSECustomerAlgorithm      string
+	SSECustomerAlgorithm      SSEAlgorithm
 	SSECustomerKey            []byte // optional ephemeral; caller MUST clear via defer clear(...)
 	SSECustomerKeyMD5         string
 }
@@ -832,9 +873,9 @@ type LifecycleObjectVersion struct {
 	UpdatedAt       time.Time
 	NoncurrentSince *time.Time
 	Tags            map[string]string
-	RetentionMode   string
+	RetentionMode   LockMode
 	RetainUntilDate *time.Time
-	LegalHoldStatus string
+	LegalHoldStatus LegalHoldStatus
 }
 
 // LifecycleKeyGroup groups all versions and delete markers for a single object key

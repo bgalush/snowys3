@@ -3,20 +3,16 @@ package feature_test
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"log/slog"
 	"net/http"
 	"slices"
 	"sync"
 	"testing"
 
 	"go.laravel.com/db"
-	"go.laravel.com/hash"
 	"go.laravel.com/model"
 
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/database/factories"
-	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
@@ -48,17 +44,18 @@ func TestUsersRBACServiceConstraintsAndSelfPasswordUpdate(t *testing.T) {
 	// GET /users: admin and auditor succeed (sorted username ASC, zero secrets); member receives 403.
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/users").
 		AssertOK().
-		AssertJSONCount("", 3).
-		AssertJSONPath("0.username", "alpha-admin").
-		AssertJSONPath("1.username", "bravo-auditor").
-		AssertJSONPath("2.username", "charlie-member").
-		AssertJSONMissingPath("0.password").
-		AssertJSONMissingPath("0.remember_token")
+		AssertJSONCount("items", 3).
+		AssertJSONPath("items.0.username", "alpha-admin").
+		AssertJSONPath("items.1.username", "bravo-auditor").
+		AssertJSONPath("items.2.username", "charlie-member").
+		AssertJSONMissingPath("items.0.password").
+		AssertJSONMissingPath("items.0.remember_token").
+		AssertJSONMissingPath("next_cursor")
 
 	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/users").
 		AssertOK().
-		AssertJSONCount("", 3).
-		AssertJSONMissingPath("0.password")
+		AssertJSONCount("items", 3).
+		AssertJSONMissingPath("items.0.password")
 
 	client.ActingAs(&member).GetJSON("/snowy/api/v1/users").AssertForbidden()
 
@@ -118,7 +115,7 @@ func TestUsersRBACServiceConstraintsAndSelfPasswordUpdate(t *testing.T) {
 		"password": "should-not-be-allowed",
 	}).AssertUnauthorized()
 
-	// Validation: invalid username slug or duplicate username returns 422.
+	// Validation: invalid username slug returns 422; duplicate username returns 409 Conflict.
 	client.ActingAs(&admin).PostJSON("/snowy/api/v1/users", map[string]any{
 		"username": "Bad_User",
 		"kind":     "human",
@@ -131,7 +128,7 @@ func TestUsersRBACServiceConstraintsAndSelfPasswordUpdate(t *testing.T) {
 		"kind":     "human",
 		"role":     "member",
 		"password": "strong-password-123",
-	}).AssertUnprocessable().AssertInvalid("username")
+	}).AssertStatus(http.StatusConflict)
 
 	// GET /users/{user}: admin, auditor, and self succeed; member querying another user gets 403; missing -> 404.
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/users/" + member.Username).AssertOK()
@@ -237,29 +234,13 @@ func TestLastHumanAdminConflictProtectionAndBucketOwnershipRestrict(t *testing.T
 func TestConcurrentLastHumanAdminDemotionAndDeletionRace(t *testing.T) {
 	t.Parallel()
 
-	srv, err := tests.NewServer(t, context.Background(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                t.TempDir(),
-		WorkerConcurrency:      1,
-		Dev:                    false,
-		BootstrapAdminUsername: "admin-one",
-		BootstrapAdminPassword: "admin-password-123",
-		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	t.Cleanup(func() { _ = srv.Close() })
+	srv := tests.StartServer(t,
+		tests.WithBootstrapAdmin("admin-one", "admin-password-123"),
+		tests.WithWorkerConcurrency(1),
+	)
 
 	// Log in as admin-one, create service admin + second human admin, and mint a bearer token for svc-admin.
-	loginRec := doServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/login", "", map[string]any{
-		"username": "admin-one",
-		"password": "admin-password-123",
-	})
-	if loginRec.Code != http.StatusOK {
-		t.Fatalf("admin-one login = %d, want 200 (body=%s)", loginRec.Code, loginRec.Body.String())
-	}
-	adminBearer := decodeJSON[actions.LoginResult](t, loginRec.Body.Bytes()).Token
+	adminBearer := tests.LoginAdmin(t, srv, "admin-one", "admin-password-123")
 
 	if rec := doServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/users", adminBearer, map[string]any{
 		"username": "svc-admin",

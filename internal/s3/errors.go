@@ -17,6 +17,8 @@ import (
 )
 
 // S3 protocol sentinel errors returned by decoders, parsers, policy adapters, and CORS evaluators.
+// Sentinels that share exact semantics with internal/storage alias the canonical storage sentinels
+// so both packages share a single mapping table without drift.
 var (
 	ErrMalformedXML                  = errors.New("the XML you provided was not well-formed or did not validate against our published schema")
 	ErrMalformedPolicy               = errors.New("policy has invalid syntax or unsupported statement")
@@ -24,16 +26,17 @@ var (
 	ErrNoSuchCORSConfiguration       = errors.New("the CORS configuration does not exist")
 	ErrAccessControlListNotSupported = errors.New("the bucket does not allow ACLs")
 	ErrNotImplemented                = errors.New("a header or query parameter you provided implies functionality that is not implemented")
-	ErrInvalidArgument               = errors.New("invalid argument")
-	ErrInvalidRequest                = errors.New("invalid request")
-	ErrInvalidRange                  = errors.New("the requested range is not satisfiable")
-	ErrInvalidDigest                 = errors.New("the Content-MD5 or checksum you specified is not valid")
-	ErrBadDigest                     = errors.New("the Content-MD5 or checksum you specified did not match what we received")
 	ErrEntityTooLarge                = errors.New("your proposed upload exceeds the maximum allowed object size")
-	ErrMetadataTooLarge              = errors.New("your metadata headers exceed the maximum allowed metadata size")
 	ErrKeyTooLong                    = errors.New("your key is too long")
-	ErrMethodNotAllowed              = errors.New("the specified method is not allowed against this resource")
 	ErrCORSForbidden                 = errors.New("this CORS request is not allowed")
+
+	ErrInvalidArgument  = storage.ErrInvalidArgument
+	ErrInvalidRequest   = storage.ErrInvalidRequest
+	ErrInvalidRange     = storage.ErrInvalidRange
+	ErrInvalidDigest    = storage.ErrInvalidDigest
+	ErrBadDigest        = storage.ErrBadDigest
+	ErrMetadataTooLarge = storage.ErrMetadataTooLarge
+	ErrMethodNotAllowed = storage.ErrMethodNotAllowed
 )
 
 // ErrorResponse is the canonical S3 XML <Error> document.
@@ -112,7 +115,8 @@ type errorMapping struct {
 }
 
 // errorMappings defines canonical S3 HTTP status + XML <Code> mappings for
-// sigv4, s3auth, storage, and s3 protocol sentinels.
+// sigv4, s3auth, and s3-protocol-only sentinels. All storage.* sentinels are
+// resolved directly from storage.LookupError (single source of truth).
 var errorMappings = []errorMapping{
 	// sigv4 sentinel mappings
 	{sentinel: sigv4.ErrInvalidAccessKeyID, status: http.StatusForbidden, code: "InvalidAccessKeyId", message: "The AWS Access Key Id you provided does not exist in our records."},
@@ -137,70 +141,16 @@ var errorMappings = []errorMapping{
 	{sentinel: s3auth.ErrInvalidToken, status: http.StatusForbidden, code: "InvalidToken", message: "The provided token is malformed or otherwise invalid."},
 	{sentinel: s3auth.ErrAccessDenied, status: http.StatusForbidden, code: "AccessDenied", message: "Access Denied"},
 
-	// storage sentinel mappings
-	{sentinel: storage.ErrNoSuchBucket, status: http.StatusNotFound, code: "NoSuchBucket", message: "The specified bucket does not exist."},
-	{sentinel: storage.ErrBucketAlreadyExists, status: http.StatusConflict, code: "BucketAlreadyExists", message: "The requested bucket name is not available."},
-	{sentinel: storage.ErrBucketNotEmpty, status: http.StatusConflict, code: "BucketNotEmpty", message: "The bucket you tried to delete is not empty."},
-	{sentinel: storage.ErrInvalidBucketName, status: http.StatusBadRequest, code: "InvalidBucketName", message: "The specified bucket is not valid."},
-	{sentinel: storage.ErrInvalidStorageType, status: http.StatusBadRequest, code: "InvalidArgument", message: "The specified storage type is not valid."},
-	{sentinel: storage.ErrNoSuchKey, status: http.StatusNotFound, code: "NoSuchKey", message: "The specified key does not exist."},
-	{sentinel: storage.ErrInvalidKey, status: http.StatusBadRequest, code: "InvalidKey", message: "The specified key is not valid."},
-	{sentinel: storage.ErrMetadataTooLarge, status: http.StatusBadRequest, code: "MetadataTooLarge", message: "Your metadata headers exceed the maximum allowed metadata size."},
-	{sentinel: storage.ErrInvalidRange, status: http.StatusRequestedRangeNotSatisfiable, code: "InvalidRange", message: "The requested range is not satisfiable."},
-	{sentinel: storage.ErrPreconditionFailed, status: http.StatusPreconditionFailed, code: "PreconditionFailed", message: "At least one of the pre-conditions you specified did not hold."},
-	{sentinel: storage.ErrNotModified, status: http.StatusNotModified, code: "NotModified", message: ""},
-	{sentinel: storage.ErrNoSuchUpload, status: http.StatusNotFound, code: "NoSuchUpload", message: "The specified upload does not exist."},
-	{sentinel: storage.ErrInvalidPart, status: http.StatusBadRequest, code: "InvalidPart", message: "One or more of the specified parts could not be found or did not match."},
-	{sentinel: storage.ErrInvalidPartOrder, status: http.StatusBadRequest, code: "InvalidPartOrder", message: "The list of parts was not in ascending order."},
-	{sentinel: storage.ErrEntityTooSmall, status: http.StatusBadRequest, code: "EntityTooSmall", message: "Your proposed upload is smaller than the minimum allowed object size."},
-	{sentinel: storage.ErrQuotaExceeded, status: http.StatusForbidden, code: "QuotaExceeded", message: "Storage quota exceeded."},
-	{sentinel: storage.ErrInsufficientStorage, status: http.StatusInsufficientStorage, code: "InsufficientStorage", message: "Insufficient storage space available."},
-	{sentinel: storage.ErrConflict, status: http.StatusConflict, code: "Conflict", message: "Operation conflicts with current resource state."},
-	{sentinel: storage.ErrCorruptedObject, status: http.StatusInternalServerError, code: "InternalError", message: "We encountered an internal error. Please try again."},
-	{sentinel: storage.ErrBadDigest, status: http.StatusBadRequest, code: "BadDigest", message: "The Content-MD5 or checksum you specified did not match what we received."},
-	{sentinel: storage.ErrInvalidDigest, status: http.StatusBadRequest, code: "InvalidDigest", message: "The Content-MD5 or checksum you specified is not valid."},
-	{sentinel: storage.ErrInvalidRetentionDate, status: http.StatusBadRequest, code: "InvalidArgument", message: "The retain until date must be in the future!"},
-	{sentinel: storage.ErrInvalidArgument, status: http.StatusBadRequest, code: "InvalidArgument", message: "Invalid Argument"},
-	{sentinel: storage.ErrInvalidRequest, status: http.StatusBadRequest, code: "InvalidRequest", message: "Invalid Request"},
-	{sentinel: storage.ErrInvalidTag, status: http.StatusBadRequest, code: "InvalidTag", message: "The tag provided was not a valid tag."},
-	{sentinel: storage.ErrNoSuchTagSet, status: http.StatusNotFound, code: "NoSuchTagSet", message: "The TagSet does not exist."},
-	{sentinel: storage.ErrMethodNotAllowed, status: http.StatusMethodNotAllowed, code: "MethodNotAllowed", message: "The specified method is not allowed against this resource."},
-	{sentinel: storage.ErrNoSuchVersion, status: http.StatusNotFound, code: "NoSuchVersion", message: "The specified version does not exist."},
-	{sentinel: storage.ErrInvalidBucketState, status: http.StatusBadRequest, code: "InvalidBucketState", message: "The request is not valid with the current state of the bucket."},
-	{sentinel: storage.ErrDeleteMarker, status: http.StatusMethodNotAllowed, code: "MethodNotAllowed", message: "The specified method is not allowed against this resource."},
-	{sentinel: storage.ErrNoSuchLifecycleConfiguration, status: http.StatusNotFound, code: "NoSuchLifecycleConfiguration", message: "The lifecycle configuration does not exist."},
-	{sentinel: storage.ErrObjectLockConfigurationNotFound, status: http.StatusNotFound, code: "ObjectLockConfigurationNotFoundError", message: "Object Lock configuration does not exist for this bucket"},
-	{sentinel: storage.ErrNoSuchObjectLockConfiguration, status: http.StatusNotFound, code: "NoSuchObjectLockConfiguration", message: "The specified object does not have an Object Lock configuration."},
-	{sentinel: storage.ErrObjectLocked, status: http.StatusForbidden, code: "AccessDenied", message: "Access Denied"},
-	{sentinel: storage.ErrServerSideEncryptionConfigurationNotFound, status: http.StatusNotFound, code: "ServerSideEncryptionConfigurationNotFoundError", message: "The server side encryption configuration was not found"},
-	{sentinel: storage.ErrSSECustomerKeyMissing, status: http.StatusBadRequest, code: "BadRequest", message: "The object was stored using a form of Server Side Encryption. The correct parameters must be provided to retrieve the object."},
-	{sentinel: storage.ErrSSECustomerKeyMismatch, status: http.StatusForbidden, code: "AccessDenied", message: "Access Denied"},
-	{sentinel: storage.ErrSSENotConfigured, status: http.StatusBadRequest, code: "InvalidRequest", message: "Server-side encryption requires a configured --secret-key in production."},
-	{sentinel: storage.ErrNoSuchPublicAccessBlockConfiguration, status: http.StatusNotFound, code: "NoSuchPublicAccessBlockConfiguration", message: "The public access block configuration was not found"},
-	{sentinel: storage.ErrPublicPolicyBlocked, status: http.StatusForbidden, code: "AccessDenied", message: "Access Denied"},
-	{sentinel: storage.ErrNoSuchWebsiteConfiguration, status: http.StatusNotFound, code: "NoSuchWebsiteConfiguration", message: "The specified bucket does not have a website configuration"},
-
-	// s3 protocol sentinel mappings
+	// s3-protocol-only sentinel mappings
 	{sentinel: ErrMalformedXML, status: http.StatusBadRequest, code: "MalformedXML", message: "The XML you provided was not well-formed or did not validate against our published schema."},
 	{sentinel: ErrMalformedPolicy, status: http.StatusBadRequest, code: "MalformedPolicy", message: "Policy has invalid syntax or unsupported statement."},
 	{sentinel: ErrNoSuchBucketPolicy, status: http.StatusNotFound, code: "NoSuchBucketPolicy", message: "The bucket policy does not exist."},
 	{sentinel: ErrNoSuchCORSConfiguration, status: http.StatusNotFound, code: "NoSuchCORSConfiguration", message: "The CORS configuration does not exist."},
-	{sentinel: ErrNoSuchLifecycleConfiguration, status: http.StatusNotFound, code: "NoSuchLifecycleConfiguration", message: "The lifecycle configuration does not exist."},
-	{sentinel: ErrServerSideEncryptionConfigurationNotFound, status: http.StatusNotFound, code: "ServerSideEncryptionConfigurationNotFoundError", message: "The server side encryption configuration was not found"},
 	{sentinel: ErrAccessControlListNotSupported, status: http.StatusBadRequest, code: "AccessControlListNotSupported", message: "The bucket does not allow ACLs."},
-	{sentinel: ErrInvalidTag, status: http.StatusBadRequest, code: "InvalidTag", message: "The tag provided was not a valid tag."},
-	{sentinel: ErrNoSuchTagSet, status: http.StatusNotFound, code: "NoSuchTagSet", message: "The TagSet does not exist."},
 	{sentinel: ErrIllegalVersioningConfiguration, status: http.StatusBadRequest, code: "IllegalVersioningConfigurationException", message: "The versioning configuration specified in the request is invalid."},
 	{sentinel: ErrNotImplemented, status: http.StatusNotImplemented, code: "NotImplemented", message: "A header or query parameter you provided implies functionality that is not implemented."},
-	{sentinel: ErrInvalidArgument, status: http.StatusBadRequest, code: "InvalidArgument", message: "Invalid Argument"},
-	{sentinel: ErrInvalidRequest, status: http.StatusBadRequest, code: "InvalidRequest", message: "Invalid Request"},
-	{sentinel: ErrInvalidRange, status: http.StatusRequestedRangeNotSatisfiable, code: "InvalidRange", message: "The requested range is not satisfiable."},
-	{sentinel: ErrInvalidDigest, status: http.StatusBadRequest, code: "InvalidDigest", message: "The Content-MD5 or checksum you specified is not valid."},
-	{sentinel: ErrBadDigest, status: http.StatusBadRequest, code: "BadDigest", message: "The Content-MD5 or checksum you specified did not match what we received."},
 	{sentinel: ErrEntityTooLarge, status: http.StatusBadRequest, code: "EntityTooLarge", message: "Your proposed upload exceeds the maximum allowed object size."},
-	{sentinel: ErrMetadataTooLarge, status: http.StatusBadRequest, code: "MetadataTooLarge", message: "Your metadata headers exceed the maximum allowed metadata size."},
 	{sentinel: ErrKeyTooLong, status: http.StatusBadRequest, code: "KeyTooLongError", message: "Your key is too long."},
-	{sentinel: ErrMethodNotAllowed, status: http.StatusMethodNotAllowed, code: "MethodNotAllowed", message: "The specified method is not allowed against this resource."},
 	{sentinel: ErrCORSForbidden, status: http.StatusForbidden, code: "AccessForbidden", message: "CORSResponse: This CORS request is not allowed."},
 }
 
@@ -220,6 +170,14 @@ func MapError(err error) *APIError {
 	var s3Err *storage.S3Error
 	if errors.As(err, &s3Err) {
 		return mapStorageS3Error(s3Err, err)
+	}
+
+	if desc, ok := storage.LookupError(err); ok {
+		return normalizeAPIError(&APIError{
+			Status:  desc.HTTPStatus,
+			Code:    desc.Code,
+			Message: desc.Message,
+		}, err)
 	}
 
 	for _, m := range errorMappings {

@@ -266,7 +266,7 @@ func TestBucketScanConcurrent409AndDatabaseWorkflowStoreDurability(t *testing.T)
 		}).AssertCreated()
 		writeScanDiskFile(t, dirs, "active-bkt", "file.txt", []byte("hello"))
 
-		first := client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/active-bkt/scan", nil).
+		first := client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/active-bkt/scan", map[string]any{}).
 			AssertStatus(http.StatusAccepted).
 			JSON[actions.ScanRunResponse]()
 		if first.RunID == "" || first.Status != workflow.Pending {
@@ -301,7 +301,7 @@ func TestBucketScanConcurrent409AndDatabaseWorkflowStoreDurability(t *testing.T)
 		}
 
 		// After completion, starting a new scan succeeds with a fresh run_id.
-		second := client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/active-bkt/scan", nil).
+		second := client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/active-bkt/scan", map[string]any{}).
 			AssertStatus(http.StatusAccepted).
 			JSON[actions.ScanRunResponse]()
 		if second.RunID == "" || second.RunID == first.RunID {
@@ -328,7 +328,7 @@ func TestBucketScanConcurrent409AndDatabaseWorkflowStoreDurability(t *testing.T)
 		}
 
 		// Concurrent start returns 409 with active run_id persisted in workflow_runs.
-		conflict := client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/durable-bkt/scan", nil).
+		conflict := client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/durable-bkt/scan", map[string]any{}).
 			AssertConflict().
 			JSON[actions.ScanConflictResponse]()
 		if conflict.RunID != first.RunID {
@@ -434,7 +434,7 @@ func TestBucketScanRunIsolatedAcrossBucketDeleteAndRecreate(t *testing.T) {
 	}).AssertCreated()
 
 	writeScanDiskFile(t, dirs, "reused-ft", "alice-secret.txt", []byte("alice-data"))
-	oldRun := client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets/reused-ft/scan", nil).
+	oldRun := client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets/reused-ft/scan", map[string]any{}).
 		AssertStatus(http.StatusAccepted).
 		JSON[actions.ScanRunResponse]()
 
@@ -477,7 +477,7 @@ func TestBucketScanStartOnceNotBlockedAfterDeleteAndRecreateWhilePending(t *test
 	}).AssertCreated()
 
 	// Start a scan on Alice's empty bucket (stays pending while queue is held).
-	aliceRun := client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets/recycled-ft/scan", nil).
+	aliceRun := client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets/recycled-ft/scan", map[string]any{}).
 		AssertStatus(http.StatusAccepted).
 		JSON[actions.ScanRunResponse]()
 	if aliceRun.RunID == "" || aliceRun.Status != workflow.Pending {
@@ -492,7 +492,7 @@ func TestBucketScanStartOnceNotBlockedAfterDeleteAndRecreateWhilePending(t *test
 	}).AssertCreated()
 
 	// Bob MUST be able to start a fresh scan (202 Accepted, new run_id) rather than 409 on Alice's stale run.
-	bobRun := client.ActingAs(&bob).PostJSON("/snowy/api/v1/buckets/recycled-ft/scan", nil).
+	bobRun := client.ActingAs(&bob).PostJSON("/snowy/api/v1/buckets/recycled-ft/scan", map[string]any{}).
 		AssertStatus(http.StatusAccepted).
 		JSON[actions.ScanRunResponse]()
 	if bobRun.RunID == "" || bobRun.RunID == aliceRun.RunID {
@@ -517,7 +517,7 @@ func TestBucketScanOverQuotaOutOfBandIndexedReadableAndDeletable(t *testing.T) {
 	oversize := bytes.Repeat([]byte("Q"), 100)
 	writeScanDiskFile(t, dirs, "tight-quota", "oversize.bin", oversize)
 
-	start := client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/tight-quota/scan", nil).
+	start := client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/tight-quota/scan", map[string]any{}).
 		AssertStatus(http.StatusAccepted).
 		JSON[actions.ScanRunResponse]()
 
@@ -615,7 +615,7 @@ func TestBucketScanRBACStorageTypesAndCrossBucketRunIsolation(t *testing.T) {
 	}).AssertCreated().JSON[actions.CreateTokenResult]()
 
 	// Owner runs a scan so we have a real run_id on owner-ft.
-	ownerRun := client.WithToken(ownerTok.Token).PostJSON("/snowy/api/v1/buckets/owner-ft/scan", nil).
+	ownerRun := client.WithToken(ownerTok.Token).PostJSON("/snowy/api/v1/buckets/owner-ft/scan", map[string]any{}).
 		AssertStatus(http.StatusAccepted).
 		JSON[actions.ScanRunResponse]()
 	client.WithToken(ownerTok.Token).PostJSON("/snowy/api/v1/buckets/owner-ft/scan", map[string]any{
@@ -655,7 +655,7 @@ func TestBucketScanRBACStorageTypesAndCrossBucketRunIsolation(t *testing.T) {
 		client.ActingAs(&owner).PostJSON("/snowy/api/v1/buckets/"+bucket+"/scan", map[string]any{
 			"dry_run": true,
 		}).AssertUnprocessable()
-		client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/"+bucket+"/scan", nil).AssertUnprocessable()
+		client.ActingAs(&admin).Post("/snowy/api/v1/buckets/"+bucket+"/scan", nil).AssertUnprocessable()
 		client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/" + bucket + "/scan/" + ownerRun.RunID).AssertUnprocessable()
 	}
 
@@ -664,9 +664,9 @@ func TestBucketScanRBACStorageTypesAndCrossBucketRunIsolation(t *testing.T) {
 	client.ActingAs(&owner).GetJSON("/snowy/api/v1/buckets/other-ft/scan/" + ownerRun.RunID).AssertNotFound()
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/owner-ft/scan/does-not-exist").AssertNotFound()
 
-	// Empty body (no JSON payload) defaults dry_run=false, prune=false; invalid types fail with 422.
+	// Empty body (no JSON payload) defaults dry_run=false, prune=false; invalid JSON types fail with 400.
 	client.ActingAs(&owner).Post("/snowy/api/v1/buckets/owner-ft/scan", nil).AssertStatus(http.StatusAccepted)
 	client.ActingAs(&owner).PostJSON("/snowy/api/v1/buckets/owner-ft/scan", map[string]any{
 		"dry_run": "not-a-bool",
-	}).AssertUnprocessable()
+	}).AssertStatus(http.StatusBadRequest)
 }

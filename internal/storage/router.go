@@ -5,25 +5,23 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"time"
+	"reflect"
 
 	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/naming"
+	"github.com/bgalush/snowys3/internal/sqlitex"
 )
 
-// MultipartReaper is optionally implemented by storage backends to abort expired multipart uploads.
-type MultipartReaper interface {
-	ReapExpiredMultipartUploads(ctx context.Context) (int, error)
-}
-
 // Store routes bucket, object, and multipart storage operations across cas, filetree,
-// and memory backends, delegating intra-kind zero-copy operations where supported and
-// streaming cross-kind (and filetree->filetree) copies.
+// and memory backends, centralizes SQLite bucket-configuration CRUD, enforces backend
+// capability guards, delegates intra-kind zero-copy operations where supported, and
+// streams cross-kind (and filetree->filetree) copies.
 type Store struct {
-	cas      Backend
-	filetree Backend
-	memory   Backend
+	cas          CoreBackend
+	filetree     CoreBackend
+	memory       CoreBackend
+	bucketConfig *sqliteBucketConfigStore
 }
 
 var (
@@ -32,12 +30,40 @@ var (
 )
 
 // NewStore constructs a top-level storage router across the three backend kinds.
-func NewStore(casBackend, filetreeBackend, memoryBackend Backend) *Store {
-	return &Store{
-		cas:      casBackend,
-		filetree: filetreeBackend,
-		memory:   memoryBackend,
+func NewStore(casBackend, filetreeBackend, memoryBackend CoreBackend) *Store {
+	casBackend = normalizeBackend(casBackend)
+	filetreeBackend = normalizeBackend(filetreeBackend)
+	memoryBackend = normalizeBackend(memoryBackend)
+
+	var gate *sqlitex.WriterGate
+	for _, b := range []CoreBackend{casBackend, filetreeBackend, memoryBackend} {
+		if b == nil {
+			continue
+		}
+		if provider, ok := b.(WriterGateProvider); ok {
+			if g := provider.WriterGate(); g != nil {
+				gate = g
+				break
+			}
+		}
 	}
+	return &Store{
+		cas:          casBackend,
+		filetree:     filetreeBackend,
+		memory:       memoryBackend,
+		bucketConfig: newSQLiteBucketConfigStore(gate),
+	}
+}
+
+func normalizeBackend(b CoreBackend) CoreBackend {
+	if b == nil {
+		return nil
+	}
+	v := reflect.ValueOf(b)
+	if v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil
+	}
+	return b
 }
 
 // Kind returns the empty StorageType because Store routes across all bucket kinds.
@@ -45,8 +71,8 @@ func (s *Store) Kind() StorageType {
 	return ""
 }
 
-// BackendFor returns the configured Backend for kind or ErrInvalidStorageType.
-func (s *Store) BackendFor(kind StorageType) (Backend, error) {
+// BackendFor returns the configured CoreBackend for kind or ErrInvalidStorageType.
+func (s *Store) BackendFor(kind StorageType) (CoreBackend, error) {
 	switch kind {
 	case StorageCAS:
 		if s.cas == nil {
@@ -76,7 +102,7 @@ func (s *Store) OpenRange(ctx context.Context, blob Blob, offset, length int64) 
 	return nil, fmt.Errorf("%w: cas blob store not configured", ErrInvalidStorageType)
 }
 
-func (s *Store) resolveBucketBackend(ctx context.Context, bucketName string) (Backend, error) {
+func (s *Store) resolveBucketBackend(ctx context.Context, bucketName string) (CoreBackend, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -113,6 +139,19 @@ func (s *Store) resolveBucketBackend(ctx context.Context, bucketName string) (Ba
 		return nil, err
 	}
 	return s.BackendFor(kind)
+}
+
+func (s *Store) useSQLiteBucketConfig(target CoreBackend) bool {
+	if s.bucketConfig == nil {
+		return false
+	}
+	// If a standalone gate-less memory backend is paired with SQLite backends in tests,
+	// only use SQLite bucket-config CRUD for memory when memory itself has a WriterGate.
+	if target.Kind() == StorageMemory {
+		provider, ok := target.(WriterGateProvider)
+		return ok && provider.WriterGate() != nil
+	}
+	return true
 }
 
 // CreateBucket validates bucket name and storage type and delegates creation to the target backend.
@@ -152,89 +191,16 @@ func (s *Store) ListBuckets(ctx context.Context) ([]Bucket, error) {
 		return s.memory.ListBuckets(ctx)
 	}
 
-	type bucketRow struct {
-		ID                      int64     `db:"id"`
-		Name                    string    `db:"name"`
-		StorageType             string    `db:"storage_type"`
-		OwnerID                 *int64    `db:"owner_id"`
-		AnonymousAccess         string    `db:"anonymous_access"`
-		CORSRules               *string   `db:"cors_rules"`
-		VersioningStatus        string    `db:"versioning_status"`
-		ObjectLockEnabled       bool      `db:"object_lock_enabled"`
-		ObjectLockDefaultMode   *string   `db:"object_lock_default_mode"`
-		ObjectLockDefaultDays   *int      `db:"object_lock_default_days"`
-		ObjectLockDefaultYears  *int      `db:"object_lock_default_years"`
-		DefaultSSEAlgorithm     *string   `db:"default_sse_algorithm"`
-		PublicAccessBlockConfig string    `db:"public_access_block_config"`
-		WebsiteConfig           string    `db:"website_config"`
-		NotificationConfig      string    `db:"notification_config"`
-		LifecycleJSON           *string   `db:"lifecycle_json"`
-		MaxBytes                int64     `db:"max_bytes"`
-		MaxObjects              int64     `db:"max_objects"`
-		LogicalBytes            int64     `db:"logical_bytes"`
-		ObjectCount             int64     `db:"object_count"`
-		DirtyScan               bool      `db:"dirty_scan"`
-		CreatedAt               time.Time `db:"created_at"`
-		UpdatedAt               time.Time `db:"updated_at"`
-	}
-
-	rows, err := db.Select[bucketRow](ctx, `
-		SELECT id, name, storage_type, owner_id, anonymous_access, cors_rules,
-		       versioning_status, object_lock_enabled, object_lock_default_mode,
-		       object_lock_default_days, object_lock_default_years, default_sse_algorithm,
-		       public_access_block_config, website_config, notification_config, lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
-		       created_at, updated_at
-		FROM buckets
-		ORDER BY name COLLATE BINARY ASC
-	`)
+	rows, err := ListSQLiteBucketRows(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	out := make([]Bucket, 0, len(rows))
 	for _, r := range rows {
-		var cors string
-		if r.CORSRules != nil {
-			cors = *r.CORSRules
-		}
-		var lifecycle string
-		if r.LifecycleJSON != nil {
-			lifecycle = *r.LifecycleJSON
-		}
-		var defaultSSE string
-		if r.DefaultSSEAlgorithm != nil {
-			defaultSSE = *r.DefaultSSEAlgorithm
-		}
-		pab, pabErr := DecodePublicAccessBlockJSON(r.PublicAccessBlockConfig)
-		if pabErr != nil {
-			return nil, pabErr
-		}
-		websiteCfg, webErr := DecodeWebsiteConfigJSON(r.WebsiteConfig)
-		if webErr != nil {
-			return nil, webErr
-		}
-		bkt := Bucket{
-			ID:                  r.ID,
-			Name:                r.Name,
-			StorageType:         StorageType(r.StorageType),
-			OwnerID:             r.OwnerID,
-			AnonymousAccess:     AnonymousAccess(r.AnonymousAccess),
-			CORSRules:           cors,
-			VersioningStatus:    r.VersioningStatus,
-			ObjectLockEnabled:   r.ObjectLockEnabled,
-			ObjectLockDefault:   ObjectLockDefaultFromColumns(r.ObjectLockDefaultMode, r.ObjectLockDefaultDays, r.ObjectLockDefaultYears),
-			DefaultSSEAlgorithm: defaultSSE,
-			PublicAccessBlock:   pab,
-			WebsiteConfig:       websiteCfg,
-			NotificationConfig:  r.NotificationConfig,
-			LifecycleJSON:       lifecycle,
-			MaxBytes:            r.MaxBytes,
-			MaxObjects:          r.MaxObjects,
-			LogicalBytes:        r.LogicalBytes,
-			ObjectCount:         r.ObjectCount,
-			DirtyScan:           r.DirtyScan,
-			CreatedAt:           r.CreatedAt,
-			UpdatedAt:           r.UpdatedAt,
+		bkt, convErr := r.ToBucket()
+		if convErr != nil {
+			return nil, convErr
 		}
 		if bkt.StorageType == StorageMemory && s.memory != nil {
 			if live, liveErr := s.memory.GetBucket(ctx, bkt.Name); liveErr == nil {
@@ -261,7 +227,7 @@ func (s *Store) UpdateBucket(ctx context.Context, in UpdateBucketInput) (Bucket,
 // ReapExpiredMultipartUploads aborts expired multipart uploads across all configured backends.
 func (s *Store) ReapExpiredMultipartUploads(ctx context.Context) (int, error) {
 	total := 0
-	for _, b := range []Backend{s.cas, s.filetree, s.memory} {
+	for _, b := range []CoreBackend{s.cas, s.filetree, s.memory} {
 		if b == nil {
 			continue
 		}
@@ -278,27 +244,23 @@ func (s *Store) ReapExpiredMultipartUploads(ctx context.Context) (int, error) {
 	return total, nil
 }
 
-// DeleteBucket resolves the bucket's storage backend and deletes the empty bucket.
-type bucketPurger interface {
-	PurgeBucket(ctx context.Context, name string, bypassGovernance bool) error
-}
-
 // TryAtomicPurgeBucket atomically validates Object Lock immutability and purges
 // all objects, multipart uploads, and the bucket row when the bucket's backend
-// supports atomic lock-checked purging (cas, memory). Returns handled=false when
-// the backend (such as filetree) requires paginated object deletion.
+// implements PurgeableBackend (cas, memory). Returns handled=false when the backend
+// (such as filetree) requires paginated object deletion.
 func (s *Store) TryAtomicPurgeBucket(ctx context.Context, name string, bypassGovernance bool) (bool, error) {
 	b, err := s.resolveBucketBackend(ctx, name)
 	if err != nil {
 		return false, err
 	}
-	purger, ok := b.(bucketPurger)
+	purger, ok := b.(PurgeableBackend)
 	if !ok {
 		return false, nil
 	}
 	return true, purger.PurgeBucket(ctx, name, bypassGovernance)
 }
 
+// DeleteBucket resolves the bucket's storage backend and deletes the empty bucket.
 func (s *Store) DeleteBucket(ctx context.Context, name string) error {
 	b, err := s.resolveBucketBackend(ctx, name)
 	if err != nil {
@@ -307,8 +269,9 @@ func (s *Store) DeleteBucket(ctx context.Context, name string) error {
 	return b.DeleteBucket(ctx, name)
 }
 
-// SetBucketVersioning validates status and routes bucket versioning state updates to the bucket's backend.
-func (s *Store) SetBucketVersioning(ctx context.Context, bucket string, status string) error {
+// SetBucketVersioning validates status and updates bucket versioning state for backends
+// implementing VersionedBackend.
+func (s *Store) SetBucketVersioning(ctx context.Context, bucket string, status VersioningStatus) error {
 	if err := ValidateVersioningStatus(status); err != nil {
 		return err
 	}
@@ -316,7 +279,17 @@ func (s *Store) SetBucketVersioning(ctx context.Context, bucket string, status s
 	if err != nil {
 		return err
 	}
-	return b.SetBucketVersioning(ctx, bucket, status)
+	vb, ok := b.(VersionedBackend)
+	if !ok || !vb.SupportsVersioning() {
+		return NewS3Error(ErrInvalidBucketState, fmt.Sprintf("%s buckets do not support object versioning", b.Kind()))
+	}
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.setBucketVersioning(ctx, bucket, b, status)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.SetBucketVersioning(ctx, bucket, status)
+	}
+	return NewS3Error(ErrInvalidBucketState, fmt.Sprintf("%s buckets do not support object versioning", b.Kind()))
 }
 
 // PutObject routes object creation/overwrite to the bucket's backend.
@@ -707,58 +680,100 @@ func (s *Store) DeleteObjectTagging(ctx context.Context, in DeleteObjectTaggingI
 	return b.DeleteObjectTagging(ctx, in)
 }
 
-// GetBucketTagging routes bucket tag lookup to the bucket's backend.
+// GetBucketTagging returns the bucket's tag set via the centralized SQLite store (or standalone memory adapter).
 func (s *Store) GetBucketTagging(ctx context.Context, bucket string) (map[string]string, error) {
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return nil, err
 	}
-	return b.GetBucketTagging(ctx, bucket)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.getBucketTagging(ctx, bucket)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.GetBucketTagging(ctx, bucket)
+	}
+	return nil, ErrNoSuchTagSet
 }
 
-// PutBucketTagging routes bucket tag replacement to the bucket's backend.
+// PutBucketTagging validates and persists bucket tags via the centralized SQLite store (or standalone memory adapter).
 func (s *Store) PutBucketTagging(ctx context.Context, bucket string, tags map[string]string) error {
+	if err := ValidateBucketTags(tags); err != nil {
+		return err
+	}
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return err
 	}
-	return b.PutBucketTagging(ctx, bucket, tags)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.putBucketTagging(ctx, bucket, b, tags)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.PutBucketTagging(ctx, bucket, tags)
+	}
+	return ErrNoSuchBucket
 }
 
-// DeleteBucketTagging routes bucket tag deletion to the bucket's backend.
+// DeleteBucketTagging clears all bucket tags via the centralized SQLite store (or standalone memory adapter).
 func (s *Store) DeleteBucketTagging(ctx context.Context, bucket string) error {
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return err
 	}
-	return b.DeleteBucketTagging(ctx, bucket)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.deleteBucketTagging(ctx, bucket, b)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.DeleteBucketTagging(ctx, bucket)
+	}
+	return ErrNoSuchBucket
 }
 
-// GetBucketLifecycle routes bucket lifecycle configuration lookup to the bucket's backend.
+// GetBucketLifecycle returns the bucket's lifecycle JSON via the centralized SQLite store (or standalone memory adapter).
 func (s *Store) GetBucketLifecycle(ctx context.Context, bucket string) (string, error) {
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return "", err
 	}
-	return b.GetBucketLifecycle(ctx, bucket)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.getBucketLifecycle(ctx, bucket)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.GetBucketLifecycle(ctx, bucket)
+	}
+	return "", ErrNoSuchLifecycleConfiguration
 }
 
-// PutBucketLifecycle routes bucket lifecycle configuration updates to the bucket's backend.
+// PutBucketLifecycle validates and persists bucket lifecycle JSON via the centralized SQLite store (or standalone memory adapter).
 func (s *Store) PutBucketLifecycle(ctx context.Context, bucket string, lifecycleJSON string) error {
+	if err := ValidateLifecycleJSON(lifecycleJSON); err != nil {
+		return err
+	}
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return err
 	}
-	return b.PutBucketLifecycle(ctx, bucket, lifecycleJSON)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.putBucketLifecycle(ctx, bucket, b, lifecycleJSON)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.PutBucketLifecycle(ctx, bucket, lifecycleJSON)
+	}
+	return ErrNoSuchBucket
 }
 
-// DeleteBucketLifecycle routes bucket lifecycle configuration deletion to the bucket's backend.
+// DeleteBucketLifecycle clears the bucket's lifecycle configuration via the centralized SQLite store (or standalone memory adapter).
 func (s *Store) DeleteBucketLifecycle(ctx context.Context, bucket string) error {
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return err
 	}
-	return b.DeleteBucketLifecycle(ctx, bucket)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.deleteBucketLifecycle(ctx, bucket, b)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.DeleteBucketLifecycle(ctx, bucket)
+	}
+	return ErrNoSuchBucket
 }
 
 // ListLifecycleObjectPage routes bounded lifecycle object page scans to the bucket's backend.
@@ -770,16 +785,25 @@ func (s *Store) ListLifecycleObjectPage(ctx context.Context, in ListLifecycleObj
 	return b.ListLifecycleObjectPage(ctx, in)
 }
 
-// GetObjectLockConfiguration routes bucket Object Lock configuration lookup to the bucket's backend.
+// GetObjectLockConfiguration returns bucket Object Lock configuration or ErrObjectLockConfigurationNotFound.
 func (s *Store) GetObjectLockConfiguration(ctx context.Context, bucket string) (ObjectLockConfig, error) {
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return ObjectLockConfig{}, err
 	}
-	return b.GetObjectLockConfiguration(ctx, bucket)
+	if _, ok := b.(LockableBackend); !ok {
+		return ObjectLockConfig{}, ErrObjectLockConfigurationNotFound
+	}
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.getObjectLockConfiguration(ctx, bucket)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.GetObjectLockConfiguration(ctx, bucket)
+	}
+	return ObjectLockConfig{}, ErrObjectLockConfigurationNotFound
 }
 
-// PutObjectLockConfiguration routes bucket Object Lock configuration updates to the bucket's backend.
+// PutObjectLockConfiguration validates and persists bucket Object Lock configuration on lockable backends.
 func (s *Store) PutObjectLockConfiguration(ctx context.Context, bucket string, cfg ObjectLockConfig) error {
 	if err := ValidateObjectLockConfig(cfg); err != nil {
 		return err
@@ -788,56 +812,110 @@ func (s *Store) PutObjectLockConfiguration(ctx context.Context, bucket string, c
 	if err != nil {
 		return err
 	}
-	return b.PutObjectLockConfiguration(ctx, bucket, cfg)
+	if _, ok := b.(LockableBackend); !ok {
+		return NewS3Error(ErrInvalidBucketState, fmt.Sprintf("%s buckets do not support object lock", b.Kind()))
+	}
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.putObjectLockConfiguration(ctx, bucket, b, cfg)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.PutObjectLockConfiguration(ctx, bucket, cfg)
+	}
+	return NewS3Error(ErrInvalidBucketState, fmt.Sprintf("%s buckets do not support object lock", b.Kind()))
 }
 
-// GetObjectRetention routes object retention lookup to the bucket's backend.
+// GetObjectRetention routes object retention lookup to lockable backends, rejecting non-lockable backends cleanly.
 func (s *Store) GetObjectRetention(ctx context.Context, in GetObjectRetentionInput) (ObjectRetention, error) {
+	if in.Key == "" {
+		return ObjectRetention{}, ErrInvalidKey
+	}
 	b, err := s.resolveBucketBackend(ctx, in.Bucket)
 	if err != nil {
 		return ObjectRetention{}, err
 	}
-	return b.GetObjectRetention(ctx, in)
+	lb, ok := b.(LockableBackend)
+	if !ok {
+		return ObjectRetention{}, NewS3Error(ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+	}
+	return lb.GetObjectRetention(ctx, in)
 }
 
-// PutObjectRetention routes object retention updates to the bucket's backend.
+// PutObjectRetention validates syntax and routes object retention updates to lockable backends.
 func (s *Store) PutObjectRetention(ctx context.Context, in PutObjectRetentionInput) error {
+	if in.Key == "" {
+		return ErrInvalidKey
+	}
+	if in.Retention != nil {
+		if err := ValidateWriteObjectLockSyntax(in.Retention, ""); err != nil {
+			return err
+		}
+	}
 	b, err := s.resolveBucketBackend(ctx, in.Bucket)
 	if err != nil {
 		return err
 	}
-	return b.PutObjectRetention(ctx, in)
+	lb, ok := b.(LockableBackend)
+	if !ok {
+		return NewS3Error(ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+	}
+	return lb.PutObjectRetention(ctx, in)
 }
 
-// GetObjectLegalHold routes object legal hold lookup to the bucket's backend.
+// GetObjectLegalHold routes object legal hold lookup to lockable backends.
 func (s *Store) GetObjectLegalHold(ctx context.Context, in GetObjectLegalHoldInput) (ObjectLegalHold, error) {
+	if in.Key == "" {
+		return ObjectLegalHold{}, ErrInvalidKey
+	}
 	b, err := s.resolveBucketBackend(ctx, in.Bucket)
 	if err != nil {
 		return ObjectLegalHold{}, err
 	}
-	return b.GetObjectLegalHold(ctx, in)
+	lb, ok := b.(LockableBackend)
+	if !ok {
+		return ObjectLegalHold{}, NewS3Error(ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+	}
+	return lb.GetObjectLegalHold(ctx, in)
 }
 
-// PutObjectLegalHold routes object legal hold updates to the bucket's backend.
+// PutObjectLegalHold validates status and routes object legal hold updates to lockable backends.
 func (s *Store) PutObjectLegalHold(ctx context.Context, in PutObjectLegalHoldInput) error {
+	if in.Key == "" {
+		return ErrInvalidKey
+	}
+	if err := ValidateLegalHoldStatus(in.Status); err != nil {
+		return err
+	}
 	b, err := s.resolveBucketBackend(ctx, in.Bucket)
 	if err != nil {
 		return err
 	}
-	return b.PutObjectLegalHold(ctx, in)
+	lb, ok := b.(LockableBackend)
+	if !ok {
+		return NewS3Error(ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
+	}
+	return lb.PutObjectLegalHold(ctx, in)
 }
 
-// GetBucketEncryption routes bucket default SSE configuration lookup to the bucket's backend.
-func (s *Store) GetBucketEncryption(ctx context.Context, bucket string) (string, error) {
+// GetBucketEncryption returns bucket default SSE algorithm or ErrServerSideEncryptionConfigurationNotFound.
+func (s *Store) GetBucketEncryption(ctx context.Context, bucket string) (SSEAlgorithm, error) {
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
-		return "", err
+		return SSEAlgorithmNone, err
 	}
-	return b.GetBucketEncryption(ctx, bucket)
+	if _, ok := b.(EncryptedBackend); !ok {
+		return SSEAlgorithmNone, ErrServerSideEncryptionConfigurationNotFound
+	}
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.getBucketEncryption(ctx, bucket)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.GetBucketEncryption(ctx, bucket)
+	}
+	return SSEAlgorithmNone, ErrServerSideEncryptionConfigurationNotFound
 }
 
-// PutBucketEncryption validates the algorithm and routes bucket default SSE updates to the bucket's backend.
-func (s *Store) PutBucketEncryption(ctx context.Context, bucket string, algorithm string) error {
+// PutBucketEncryption validates algorithm and backend encryption capability before persisting default SSE.
+func (s *Store) PutBucketEncryption(ctx context.Context, bucket string, algorithm SSEAlgorithm) error {
 	if err := ValidateBucketEncryptionAlgorithm(algorithm); err != nil {
 		return err
 	}
@@ -845,55 +923,101 @@ func (s *Store) PutBucketEncryption(ctx context.Context, bucket string, algorith
 	if err != nil {
 		return err
 	}
-	return b.PutBucketEncryption(ctx, bucket, algorithm)
+	eb, ok := b.(EncryptedBackend)
+	if !ok {
+		return NewS3Error(ErrInvalidBucketState, fmt.Sprintf("%s buckets do not support server-side encryption", b.Kind()))
+	}
+	if !eb.CanEncrypt() {
+		return ErrSSENotConfigured
+	}
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.putBucketEncryption(ctx, bucket, b, algorithm)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.PutBucketEncryption(ctx, bucket, algorithm)
+	}
+	return NewS3Error(ErrInvalidBucketState, fmt.Sprintf("%s buckets do not support server-side encryption", b.Kind()))
 }
 
-// DeleteBucketEncryption routes bucket default SSE deletion to the bucket's backend.
+// DeleteBucketEncryption clears default SSE idempotently.
 func (s *Store) DeleteBucketEncryption(ctx context.Context, bucket string) error {
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return err
 	}
-	return b.DeleteBucketEncryption(ctx, bucket)
+	if _, ok := b.(EncryptedBackend); !ok {
+		return nil
+	}
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.deleteBucketEncryption(ctx, bucket, b)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.DeleteBucketEncryption(ctx, bucket)
+	}
+	return nil
 }
 
-// GetPublicAccessBlock routes bucket Public Access Block configuration lookup to the bucket's backend.
+// GetPublicAccessBlock returns bucket Public Access Block configuration.
 func (s *Store) GetPublicAccessBlock(ctx context.Context, bucket string) (PublicAccessBlock, error) {
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return PublicAccessBlock{}, err
 	}
-	return b.GetPublicAccessBlock(ctx, bucket)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.getPublicAccessBlock(ctx, bucket)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.GetPublicAccessBlock(ctx, bucket)
+	}
+	return PublicAccessBlock{}, ErrNoSuchPublicAccessBlockConfiguration
 }
 
-// PutPublicAccessBlock routes bucket Public Access Block configuration updates to the bucket's backend.
+// PutPublicAccessBlock persists bucket Public Access Block configuration.
 func (s *Store) PutPublicAccessBlock(ctx context.Context, bucket string, cfg PublicAccessBlock) error {
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return err
 	}
-	return b.PutPublicAccessBlock(ctx, bucket, cfg)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.putPublicAccessBlock(ctx, bucket, b, cfg)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.PutPublicAccessBlock(ctx, bucket, cfg)
+	}
+	return ErrNoSuchBucket
 }
 
-// DeletePublicAccessBlock routes bucket Public Access Block deletion to the bucket's backend.
+// DeletePublicAccessBlock clears bucket Public Access Block configuration idempotently.
 func (s *Store) DeletePublicAccessBlock(ctx context.Context, bucket string) error {
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return err
 	}
-	return b.DeletePublicAccessBlock(ctx, bucket)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.deletePublicAccessBlock(ctx, bucket, b)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.DeletePublicAccessBlock(ctx, bucket)
+	}
+	return ErrNoSuchBucket
 }
 
-// GetBucketWebsite routes bucket Static Website Hosting configuration lookup to the bucket's backend.
+// GetBucketWebsite returns bucket Static Website Hosting configuration.
 func (s *Store) GetBucketWebsite(ctx context.Context, bucket string) (WebsiteConfig, error) {
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return WebsiteConfig{}, err
 	}
-	return b.GetBucketWebsite(ctx, bucket)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.getBucketWebsite(ctx, bucket)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.GetBucketWebsite(ctx, bucket)
+	}
+	return WebsiteConfig{}, ErrNoSuchWebsiteConfiguration
 }
 
-// PutBucketWebsite validates cfg and routes bucket Static Website Hosting updates to the bucket's backend.
+// PutBucketWebsite validates and persists bucket Static Website Hosting configuration.
 func (s *Store) PutBucketWebsite(ctx context.Context, bucket string, cfg WebsiteConfig) error {
 	if err := ValidateWebsiteConfig(cfg); err != nil {
 		return err
@@ -902,28 +1026,46 @@ func (s *Store) PutBucketWebsite(ctx context.Context, bucket string, cfg Website
 	if err != nil {
 		return err
 	}
-	return b.PutBucketWebsite(ctx, bucket, cfg)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.putBucketWebsite(ctx, bucket, b, cfg)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.PutBucketWebsite(ctx, bucket, cfg)
+	}
+	return ErrNoSuchBucket
 }
 
-// DeleteBucketWebsite routes bucket Static Website Hosting deletion to the bucket's backend.
+// DeleteBucketWebsite clears bucket Static Website Hosting configuration idempotently.
 func (s *Store) DeleteBucketWebsite(ctx context.Context, bucket string) error {
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return err
 	}
-	return b.DeleteBucketWebsite(ctx, bucket)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.deleteBucketWebsite(ctx, bucket, b)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.DeleteBucketWebsite(ctx, bucket)
+	}
+	return ErrNoSuchBucket
 }
 
-// GetBucketNotification routes bucket event notification configuration lookup to the bucket's backend.
+// GetBucketNotification returns bucket event notification configuration.
 func (s *Store) GetBucketNotification(ctx context.Context, bucket string) (NotificationConfig, error) {
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return NotificationConfig{}, err
 	}
-	return b.GetBucketNotification(ctx, bucket)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.getBucketNotification(ctx, bucket)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.GetBucketNotification(ctx, bucket)
+	}
+	return NotificationConfig{Rules: []NotificationRule{}}, nil
 }
 
-// PutBucketNotification validates cfg and routes bucket event notification updates to the bucket's backend.
+// PutBucketNotification validates and persists bucket event notification configuration.
 func (s *Store) PutBucketNotification(ctx context.Context, bucket string, cfg NotificationConfig) error {
 	norm, err := NormalizeAndValidateNotificationConfig(cfg)
 	if err != nil {
@@ -933,14 +1075,26 @@ func (s *Store) PutBucketNotification(ctx context.Context, bucket string, cfg No
 	if err != nil {
 		return err
 	}
-	return b.PutBucketNotification(ctx, bucket, norm)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.putBucketNotification(ctx, bucket, b, norm)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.PutBucketNotification(ctx, bucket, norm)
+	}
+	return ErrNoSuchBucket
 }
 
-// DeleteBucketNotification clears the bucket's event notification configuration idempotently.
+// DeleteBucketNotification clears bucket event notification configuration idempotently.
 func (s *Store) DeleteBucketNotification(ctx context.Context, bucket string) error {
 	b, err := s.resolveBucketBackend(ctx, bucket)
 	if err != nil {
 		return err
 	}
-	return b.DeleteBucketNotification(ctx, bucket)
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.deleteBucketNotification(ctx, bucket, b)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.DeleteBucketNotification(ctx, bucket)
+	}
+	return ErrNoSuchBucket
 }

@@ -164,10 +164,10 @@ func TestTokensCRUDSelfAdminAndMemberRBAC(t *testing.T) {
 		"expires_at": futureExp,
 	}).AssertCreated().JSON[actions.CreateTokenResult]()
 
-	// Duplicate token name for same user returns 422.
+	// Duplicate token name for same user returns 409 Conflict.
 	client.ActingAs(&alice).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
 		"name": "ci-token",
-	}).AssertUnprocessable().AssertInvalid("name")
+	}).AssertStatus(409)
 
 	// Invalid slug or past expires_at returns 422.
 	client.ActingAs(&alice).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
@@ -181,20 +181,20 @@ func TestTokensCRUDSelfAdminAndMemberRBAC(t *testing.T) {
 	// Alice lists her tokens ordered by id ASC with no secrets.
 	client.ActingAs(&alice).GetJSON("/snowy/api/v1/auth/tokens").
 		AssertOK().
-		AssertJSONCount("", 2).
-		AssertJSONPath("0.token_id", t1.TokenInfo.TokenID).
-		AssertJSONPath("1.token_id", t2.TokenInfo.TokenID).
-		AssertJSONMissingPath("0.token_hash").
-		AssertJSONMissingPath("0.token")
+		AssertJSONCount("items", 2).
+		AssertJSONPath("items.0.token_id", t1.TokenInfo.TokenID).
+		AssertJSONPath("items.1.token_id", t2.TokenInfo.TokenID).
+		AssertJSONMissingPath("items.0.token_hash").
+		AssertJSONMissingPath("items.0.token")
 
-	// Idempotent same-name PATCH succeeds (200); colliding with sibling name fails (422).
+	// Idempotent same-name PATCH succeeds (200); colliding with sibling name fails (409).
 	client.ActingAs(&alice).PatchJSON("/snowy/api/v1/auth/tokens/"+t1.TokenInfo.TokenID, map[string]any{
 		"name": "ci-token",
 	}).AssertOK().AssertJSONPath("name", "ci-token")
 
 	client.ActingAs(&alice).PatchJSON("/snowy/api/v1/auth/tokens/"+t1.TokenInfo.TokenID, map[string]any{
 		"name": "temp-token",
-	}).AssertUnprocessable().AssertInvalid("name")
+	}).AssertStatus(409)
 
 	// PATCH by name clears expires_at to null and renames token.
 	client.ActingAs(&alice).PatchJSON("/snowy/api/v1/auth/tokens/temp-token", map[string]any{
@@ -234,7 +234,7 @@ func TestTokensCRUDSelfAdminAndMemberRBAC(t *testing.T) {
 
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/auth/tokens?user="+alice.Username).
 		AssertOK().
-		AssertJSONCount("", 3)
+		AssertJSONCount("items", 3)
 
 	client.ActingAs(&admin).PatchJSON("/snowy/api/v1/auth/tokens/"+adminForAlice.TokenInfo.TokenID, map[string]any{
 		"name": "admin-renamed",
@@ -277,8 +277,8 @@ func TestAuditorTokensReadOnlyAndLogout(t *testing.T) {
 	// Auditor can list its own tokens, but not another user's tokens.
 	client.WithToken(audTok.Token).GetJSON("/snowy/api/v1/auth/tokens").
 		AssertOK().
-		AssertJSONCount("", 1).
-		AssertJSONPath("0.token_id", audTok.TokenInfo.TokenID)
+		AssertJSONCount("items", 1).
+		AssertJSONPath("items.0.token_id", audTok.TokenInfo.TokenID)
 	client.WithToken(audTok.Token).GetJSON("/snowy/api/v1/auth/tokens?user=" + alice.Username).
 		AssertForbidden()
 
@@ -295,4 +295,57 @@ func TestAuditorTokensReadOnlyAndLogout(t *testing.T) {
 	// Auditor can still revoke its presenting session token via POST /snowy/api/v1/logout.
 	client.WithToken(audTok.Token).PostJSON("/snowy/api/v1/logout", nil).AssertNoContent()
 	client.WithToken(audTok.Token).GetJSON("/snowy/api/v1/whoami").AssertUnauthorized()
+}
+
+func TestTokensAuthPrecedesValidation(t *testing.T) {
+	t.Parallel()
+
+	client := tests.New(t)
+	client.FreezeSecond()
+
+	alice := client.Create(factories.User, func(u *models.User) {
+		u.Username = "alice"
+	})
+	bob := client.Create(factories.User, func(u *models.User) {
+		u.Username = "bob"
+	})
+	auditor := client.Create(factories.Auditor, func(u *models.User) {
+		u.Username = "sec-auditor"
+	})
+
+	aliceTok := client.ActingAs(&alice).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
+		"name": "alice-tok",
+	}).AssertCreated().JSON[actions.CreateTokenResult]()
+
+	// Auditor receives 403 (never 422) even when sending invalid payloads to POST or PATCH /auth/tokens.
+	client.ActingAs(&auditor).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
+		"name": "Bad_Slug",
+	}).AssertForbidden()
+	client.ActingAs(&auditor).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{}).AssertForbidden()
+	client.ActingAs(&auditor).PatchJSON("/snowy/api/v1/auth/tokens/"+aliceTok.TokenInfo.TokenID, map[string]any{
+		"name": "Bad_Slug",
+	}).AssertForbidden()
+	client.ActingAs(&auditor).PatchJSON("/snowy/api/v1/auth/tokens/nonexistent", map[string]any{
+		"name": "Bad_Slug",
+	}).AssertForbidden()
+
+	// Member targeting another user receives 403 (never 422) on invalid payloads to POST or PATCH /auth/tokens.
+	client.ActingAs(&bob).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
+		"name": "Bad_Slug",
+		"user": alice.Username,
+	}).AssertForbidden()
+	client.ActingAs(&bob).PatchJSON("/snowy/api/v1/auth/tokens/"+aliceTok.TokenInfo.TokenID, map[string]any{
+		"name": "Bad_Slug",
+	}).AssertForbidden()
+	client.ActingAs(&bob).PatchJSON("/snowy/api/v1/auth/tokens/alice-tok?user="+alice.Username, map[string]any{
+		"name": "Bad_Slug",
+	}).AssertForbidden()
+	// Without ?user=, name-addressed lookup resolves against Bob's own namespace -> 404 (not 422, and no leak of Alice's token).
+	client.ActingAs(&bob).PatchJSON("/snowy/api/v1/auth/tokens/alice-tok", map[string]any{
+		"name": "Bad_Slug",
+	}).AssertNotFound()
+	// Owner PATCHing own token by name with invalid payload still receives 422 validation error.
+	client.ActingAs(&alice).PatchJSON("/snowy/api/v1/auth/tokens/alice-tok", map[string]any{
+		"name": "Bad_Slug",
+	}).AssertUnprocessable().AssertInvalid("name")
 }

@@ -25,7 +25,10 @@ import (
 	"github.com/bgalush/snowys3/internal/testutil"
 )
 
-const rapidMinMultipartPartSize = 64 << 10 // 64 KiB for fast rapid multipart coverage under -race
+const (
+	rapidMinMultipartPartSize = 64 << 10 // 64 KiB for fast rapid multipart coverage under -race
+	rapidFullCheckInterval    = 12       // run full disk/SQLite/byte-parity sweep periodically during shrinking
+)
 
 type modelObject struct {
 	data        []byte
@@ -62,19 +65,20 @@ type casMachine struct {
 	quota   *quota.Manager
 	backend *cas.Backend
 
-	buckets []string
-	objects map[string]map[string]modelObject // bucket -> key -> modelObject
-	uploads map[string]*modelUpload           // uploadID -> *modelUpload
+	buckets    []string
+	objects    map[string]map[string]modelObject // bucket -> key -> modelObject
+	uploads    map[string]*modelUpload           // uploadID -> *modelUpload
+	checkSteps int
 
 	dedupPool [][]byte
-	largePool [][]byte // >= 5 MiB payloads for multi-part completion tests
+	largePool [][]byte // >= rapidMinMultipartPartSize payloads for multi-part completion tests
 }
 
 type casRapidEnv struct {
-	ctx     context.Context
-	dirs    layout.Dirs
-	quota   *quota.Manager
-	backend *cas.Backend
+	ctx         context.Context
+	dirs        layout.Dirs
+	gate        *sqlitex.WriterGate
+	minPartSize int64
 }
 
 func newCasRapidEnv(t *testing.T, minPartSize int64) *casRapidEnv {
@@ -89,31 +93,18 @@ func newCasRapidEnv(t *testing.T, minPartSize int64) *casRapidEnv {
 	}
 	_, ctx := testutil.OpenMigratedApp(t, dirs.DataDir, dirs.DBPath())
 
-	gate := sqlitex.NewWriterGate()
-	qm := quota.NewManager(quota.Config{
-		DBDir:      dirs.DBDir,
-		CASDir:     dirs.CASDir,
-		BucketsDir: dirs.BucketsDir,
-	})
-	be, err := cas.New(cas.Config{
-		Dirs:                 dirs,
-		Gate:                 gate,
-		Quota:                qm,
-		DevMode:              true,
-		MinMultipartPartSize: minPartSize,
-	})
-	if err != nil {
-		t.Fatalf("cas.New: %v", err)
-	}
 	return &casRapidEnv{
-		ctx:     ctx,
-		dirs:    dirs,
-		quota:   qm,
-		backend: be,
+		ctx:         ctx,
+		dirs:        dirs,
+		gate:        sqlitex.NewWriterGate(),
+		minPartSize: minPartSize,
 	}
 }
 
-func resetCasRapidEnv(t *rapid.T, env *casRapidEnv) {
+// resetCasRapidEnv truncates storage tables, wipes CAS directories, and
+// constructs a fresh quota.Manager + cas.Backend for the iteration so in-memory
+// StagingRegistry and blobPinRegistry never carry stale state across iterations.
+func resetCasRapidEnv(t *rapid.T, env *casRapidEnv) (*quota.Manager, *cas.Backend) {
 	t.Helper()
 	for _, stmt := range []string{
 		"DELETE FROM object_segments",
@@ -137,15 +128,32 @@ func resetCasRapidEnv(t *rapid.T, env *casRapidEnv) {
 			t.Fatalf("MkdirAll(%s): %v", dir, err)
 		}
 	}
+
+	qm := quota.NewManager(quota.Config{
+		DBDir:      env.dirs.DBDir,
+		CASDir:     env.dirs.CASDir,
+		BucketsDir: env.dirs.BucketsDir,
+	})
+	be, err := cas.New(cas.Config{
+		Dirs:                 env.dirs,
+		Gate:                 env.gate,
+		Quota:                qm,
+		DevMode:              true,
+		MinMultipartPartSize: env.minPartSize,
+	})
+	if err != nil {
+		t.Fatalf("cas.New: %v", err)
+	}
+	return qm, be
 }
 
 func newCasMachine(t *rapid.T, env *casRapidEnv, largePool [][]byte) *casMachine {
-	resetCasRapidEnv(t, env)
+	qm, be := resetCasRapidEnv(t, env)
 
 	buckets := []string{"alpha", "beta"}
 	objects := make(map[string]map[string]modelObject, len(buckets))
 	for _, b := range buckets {
-		if _, err := env.backend.CreateBucket(env.ctx, storage.CreateBucketInput{
+		if _, err := be.CreateBucket(env.ctx, storage.CreateBucketInput{
 			Name:        b,
 			StorageType: storage.StorageCAS,
 		}); err != nil {
@@ -157,8 +165,8 @@ func newCasMachine(t *rapid.T, env *casRapidEnv, largePool [][]byte) *casMachine
 	return &casMachine{
 		ctx:     env.ctx,
 		dirs:    env.dirs,
-		quota:   env.quota,
-		backend: env.backend,
+		quota:   qm,
+		backend: be,
 		buckets: buckets,
 		objects: objects,
 		uploads: make(map[string]*modelUpload),
@@ -681,6 +689,14 @@ func (m *casMachine) ListObjects(t *rapid.T) {
 }
 
 func (m *casMachine) Check(t *rapid.T) {
+	m.checkFast(t)
+	m.checkSteps++
+	if m.checkSteps%rapidFullCheckInterval == 0 {
+		m.checkFullBody(t)
+	}
+}
+
+func (m *casMachine) checkFast(t *rapid.T) {
 	// 1. In-flight quota counters must be 0.
 	c, b, mem := m.quota.InFlightBytes()
 	if c != 0 || b != 0 || mem != 0 {
@@ -719,7 +735,11 @@ func (m *casMachine) Check(t *rapid.T) {
 }
 
 func (m *casMachine) checkFull(t *rapid.T) {
-	m.Check(t)
+	m.checkFast(t)
+	m.checkFullBody(t)
+}
+
+func (m *casMachine) checkFullBody(t *rapid.T) {
 
 	// 4. Zero leaked blobs: disk files == SQLite blobs rows == refcounted live blobs.
 	diskBlobs := make(map[string]struct{})
@@ -735,8 +755,8 @@ func (m *casMachine) checkFull(t *rapid.T) {
 			if infoErr != nil {
 				return infoErr
 			}
-			if info.Mode().Perm() != 0o444 {
-				return fmt.Errorf("blob %s mode = %o, want 0444", path, info.Mode().Perm())
+			if info.Mode().Perm() != 0o400 {
+				return fmt.Errorf("blob %s mode = %o, want 0400", path, info.Mode().Perm())
 			}
 		}
 		rel, err := filepath.Rel(m.dirs.CASBlobsDir(), path)

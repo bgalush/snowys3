@@ -10,17 +10,16 @@ import (
 
 	"github.com/bgalush/snowys3/bootstrap"
 	"github.com/bgalush/snowys3/commands"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/jobs"
 )
 
 func TestScheduleHonorsConfiguredAndDisabledIntervals(t *testing.T) {
+	t.Parallel()
 	t.Run("disabled when intervals are zero", func(t *testing.T) {
 		app, err := bootstrap.New(bootstrap.Config{
-			DataDir:           t.TempDir(),
-			Dev:               true,
-			ScrubberInterval:  0,
-			BackupInterval:    0,
-			LifecycleInterval: 0,
+			Storage: snowycfg.StorageConfig{DataDir: t.TempDir()},
+			Dev:     true,
 		})
 		if err != nil {
 			t.Fatalf("bootstrap.New: %v", err)
@@ -107,11 +106,13 @@ func TestScheduleHonorsConfiguredAndDisabledIntervals(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				app, err := bootstrap.New(bootstrap.Config{
-					DataDir:           t.TempDir(),
-					Dev:               true,
-					ScrubberInterval:  tc.scrubber,
-					BackupInterval:    tc.backup,
-					LifecycleInterval: tc.lifecycle,
+					Storage: snowycfg.StorageConfig{DataDir: t.TempDir()},
+					Dev:     true,
+					Maintenance: snowycfg.MaintenanceConfig{
+						ScrubberInterval:  tc.scrubber,
+						BackupInterval:    tc.backup,
+						LifecycleInterval: tc.lifecycle,
+					},
 				})
 				if err != nil {
 					t.Fatalf("bootstrap.New: %v", err)
@@ -143,9 +144,8 @@ func TestScheduleHonorsConfiguredAndDisabledIntervals(t *testing.T) {
 
 	t.Run("scheduled backup job is a no-op when BackupInterval is zero", func(t *testing.T) {
 		app, err := bootstrap.New(bootstrap.Config{
-			DataDir:        t.TempDir(),
-			Dev:            true,
-			BackupInterval: 0,
+			Storage: snowycfg.StorageConfig{DataDir: t.TempDir()},
+			Dev:     true,
 		})
 		if err != nil {
 			t.Fatalf("bootstrap.New: %v", err)

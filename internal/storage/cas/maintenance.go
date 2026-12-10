@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -626,9 +627,9 @@ func (b *Backend) verifyEncryptedBlobForScrub(
 					return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "wrapped DEK format invalid")
 				}
 				// DEK unwrap failed with the currently configured master keys (likely missing or
-				// mistyped --secret-key / --previous-secret-keys). Verify on-disk ciphertext integrity
+				// mistyped --master-key / --previous-master-keys). Verify on-disk ciphertext integrity
 				// without recording durable blobs.corrupted_at unless the ciphertext itself is missing/corrupt.
-				unverifiableReason = "wrapped DEK could not be unwrapped with configured secret keys; verify --secret-key and --previous-secret-keys"
+				unverifiableReason = "wrapped DEK could not be unwrapped with configured master keys; verify --master-key and --previous-master-keys"
 			} else {
 				defer clear(dek)
 			}
@@ -745,6 +746,7 @@ func (b *Backend) verifyEncryptedBlobUnderRoot(
 		return 0, "", false, false, nil, fmt.Errorf("open cas blob: %w", err)
 	}
 	defer func() { _ = f.Close() }()
+	tightenBlobModeIfNeeded(f, linfo)
 
 	if len(dek) == 0 {
 		// SSE-C or unverifiable SSE-S3 blob (no DEK available): verify ciphertext SHA-256 without decryption.
@@ -803,12 +805,20 @@ func (b *Backend) hashBlobUnderRoot(
 		return 0, "", false, false, fmt.Errorf("open cas blob: %w", err)
 	}
 	defer func() { _ = f.Close() }()
+	tightenBlobModeIfNeeded(f, linfo)
 
 	n, digestHex, err := hashReaderPaced(ctx, f, pace)
 	if err != nil {
 		return n, "", false, false, err
 	}
 	return n, digestHex, false, false, nil
+}
+
+func tightenBlobModeIfNeeded(f *os.File, info os.FileInfo) {
+	if runtime.GOOS == "windows" || info == nil || info.Mode().Perm() == blobFileMode {
+		return
+	}
+	_ = f.Chmod(blobFileMode)
 }
 
 type blobScrubVersion struct {

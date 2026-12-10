@@ -220,6 +220,8 @@ type pendingTimer struct {
 type bucketState struct {
 	bucket      storage.Bucket
 	rootDir     string
+	rootInfo    os.FileInfo
+	attaching   bool
 	watchedDirs map[string]struct{}
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -236,25 +238,19 @@ type Watcher struct {
 	audit      *audit.Dispatcher
 	logger     *slog.Logger
 
-	mu                sync.Mutex
-	started           bool
-	stopping          bool
-	closed            bool
-	runCtx            context.Context
-	cancel            context.CancelFunc
-	fsw               *fsnotify.Watcher
-	fswCloseOnce      sync.Once
-	fswCloseErr       error
-	bucketsDirWatched bool
-	buckets           map[string]*bucketState
-	timers            map[debounceKey]*pendingTimer
-	nextGen           uint64
-	readyQueue        []debounceKey
-	readySet          map[debounceKey]struct{}
-	overflowPending   bool
-	bucketRecoveries  map[string]struct{}
-	workSignal        chan struct{}
-	wg                sync.WaitGroup
+	mu           sync.Mutex
+	state        watcherState
+	fswCloseOnce sync.Once
+	fswCloseErr  error
+	wg           sync.WaitGroup
+
+	// Unexported test synchronization hooks (nil in production).
+	onDirWatched func(bucket, absDir string)
+	// onAfterAddRootWatch runs while Watcher.mu is held (immediately after fsw.Add
+	// on bs.rootDir and before the post-Add Lstat). Test hooks MUST perform raw
+	// filesystem operations only and MUST NOT re-enter Watcher methods that lock w.mu.
+	onAfterAddRootWatch func(bucket, absDir string)
+	onTimerScheduled    func(dk debounceKey)
 }
 
 // New constructs a live filesystem Watcher from cfg.
@@ -316,12 +312,7 @@ func (w *Watcher) WatchedBuckets() []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	names := make([]string, 0, len(w.buckets))
-	for name := range w.buckets {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names
+	return w.state.sortedBucketNames()
 }
 
 // Start validates watch targets, installs recursive fsnotify watches on all
@@ -375,41 +366,13 @@ func (w *Watcher) Start(ctx context.Context) error {
 func (w *Watcher) checkStartable() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.closed {
-		return errors.New("watcher already closed")
-	}
-	if w.started {
-		return errors.New("watcher already started")
-	}
-	return nil
+	return w.state.canStart()
 }
 
 func (w *Watcher) initRunningState(ctx context.Context, fsw *fsnotify.Watcher) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-
-	if w.closed {
-		return errors.New("watcher already closed")
-	}
-	if w.started {
-		return errors.New("watcher already started")
-	}
-
-	runCtx, cancel := context.WithCancel(ctx)
-	w.started = true
-	w.stopping = false
-	w.runCtx = runCtx
-	w.cancel = cancel
-	w.fsw = fsw
-	w.bucketsDirWatched = false
-	w.buckets = make(map[string]*bucketState)
-	w.timers = make(map[debounceKey]*pendingTimer)
-	w.readyQueue = nil
-	w.readySet = make(map[debounceKey]struct{})
-	w.overflowPending = false
-	w.bucketRecoveries = make(map[string]struct{})
-	w.workSignal = make(chan struct{}, 1)
-	return nil
+	return w.state.transitionToRunning(ctx, fsw)
 }
 
 func (w *Watcher) attachInitialTargets(targets []storage.Bucket) error {
@@ -432,13 +395,13 @@ func (w *Watcher) ensureBucketsDirWatch() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.stopping || w.fsw == nil || w.bucketsDir == "" || w.bucketsDirWatched {
+	if !w.state.isRunning() || w.state.fsw == nil || w.bucketsDir == "" || w.state.bucketsDirWatched {
 		return nil
 	}
-	if err := w.fsw.Add(w.bucketsDir); err != nil {
+	if err := w.state.fsw.Add(w.bucketsDir); err != nil {
 		return fmt.Errorf("watch buckets dir %q: %w", w.bucketsDir, err)
 	}
-	w.bucketsDirWatched = true
+	w.state.bucketsDirWatched = true
 	return nil
 }
 
@@ -446,17 +409,17 @@ func (w *Watcher) rewatchBucketsDir() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.stopping || w.fsw == nil || w.bucketsDir == "" {
+	if !w.state.isRunning() || w.state.fsw == nil || w.bucketsDir == "" {
 		return nil
 	}
-	if w.bucketsDirWatched {
-		_ = w.fsw.Remove(w.bucketsDir)
-		w.bucketsDirWatched = false
+	if w.state.bucketsDirWatched {
+		_ = w.state.fsw.Remove(w.bucketsDir)
+		w.state.bucketsDirWatched = false
 	}
-	if err := w.fsw.Add(w.bucketsDir); err != nil {
+	if err := w.state.fsw.Add(w.bucketsDir); err != nil {
 		return fmt.Errorf("watch buckets dir %q: %w", w.bucketsDir, err)
 	}
-	w.bucketsDirWatched = true
+	w.state.bucketsDirWatched = true
 	return nil
 }
 
@@ -483,31 +446,7 @@ func (w *Watcher) Close() error {
 
 func (w *Watcher) beginStop(markClosed bool) {
 	w.mu.Lock()
-	if markClosed {
-		w.closed = true
-	}
-	if w.stopping {
-		w.mu.Unlock()
-		return
-	}
-	w.stopping = true
-	cancel := w.cancel
-
-	for dk, pt := range w.timers {
-		pt.timer.Stop()
-		delete(w.timers, dk)
-	}
-	w.readyQueue = nil
-	clear(w.readySet)
-	w.overflowPending = false
-	clear(w.bucketRecoveries)
-	w.bucketsDirWatched = false
-
-	bucketCancels := make([]context.CancelFunc, 0, len(w.buckets))
-	for name, bs := range w.buckets {
-		bucketCancels = append(bucketCancels, bs.cancel)
-		delete(w.buckets, name)
-	}
+	cancel, bucketCancels := w.state.transitionToStopping(markClosed)
 	w.mu.Unlock()
 
 	for _, c := range bucketCancels {
@@ -522,7 +461,7 @@ func (w *Watcher) beginStop(markClosed bool) {
 
 func (w *Watcher) closeFSW() error {
 	w.mu.Lock()
-	fsw := w.fsw
+	fsw := w.state.fsw
 	w.mu.Unlock()
 	if fsw == nil {
 		return nil
@@ -559,6 +498,7 @@ func (w *Watcher) OnBucketCreated(ctx context.Context, bucket storage.Bucket) er
 		w.OnBucketDeleted(bucket.Name)
 		return err
 	}
+	w.finishDynamicAttach(bs)
 
 	baseCtx := ctx
 	if baseCtx == nil {
@@ -579,22 +519,23 @@ func (w *Watcher) OnBucketCreated(ctx context.Context, bucket storage.Bucket) er
 
 func (w *Watcher) acquireDynamicAttach(bucket storage.Bucket) (*bucketState, bool) {
 	w.mu.Lock()
-	if !w.started || w.stopping || w.closed {
+	if !w.state.isRunning() {
 		w.mu.Unlock()
 		return nil, false
 	}
 
 	var oldCancel context.CancelFunc
-	if existing, ok := w.buckets[bucket.Name]; ok {
+	if existing, ok := w.state.buckets[bucket.Name]; ok {
 		if existing.bucket.ID == bucket.ID {
 			w.mu.Unlock()
 			return nil, false
 		}
-		oldCancel = w.detachBucketLocked(bucket.Name)
+		oldCancel = w.state.detachBucket(bucket.Name)
 	}
 
-	bs := w.newBucketStateLocked(bucket)
-	w.buckets[bucket.Name] = bs
+	bs := w.state.newBucketState(w.bucketsDir, bucket)
+	bs.attaching = true
+	w.state.buckets[bucket.Name] = bs
 	w.wg.Add(1)
 	w.mu.Unlock()
 
@@ -602,6 +543,29 @@ func (w *Watcher) acquireDynamicAttach(bucket storage.Bucket) (*bucketState, boo
 		oldCancel()
 	}
 	return bs, true
+}
+
+func (w *Watcher) finishDynamicAttach(bs *bucketState) {
+	w.mu.Lock()
+	cur, ok := w.state.buckets[bs.bucket.Name]
+	if !ok || cur != bs {
+		w.mu.Unlock()
+		return
+	}
+	bs.attaching = false
+	_, watched := bs.watchedDirs[bs.rootDir]
+	watchedInfo := bs.rootInfo
+	rootDir := bs.rootDir
+	w.mu.Unlock()
+
+	if !watched || watchedInfo == nil {
+		w.scheduleBucketRecovery(bs.bucket.Name)
+		return
+	}
+	curInfo, err := os.Lstat(rootDir)
+	if err != nil || curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.IsDir() || !os.SameFile(watchedInfo, curInfo) {
+		w.scheduleBucketRecovery(bs.bucket.Name)
+	}
 }
 
 // OnBucketDeleted removes all filesystem watches and cancels pending debounce
@@ -612,7 +576,7 @@ func (w *Watcher) OnBucketDeleted(bucketName string) {
 	}
 
 	w.mu.Lock()
-	cancel := w.detachBucketLocked(bucketName)
+	cancel := w.state.detachBucket(bucketName)
 	w.mu.Unlock()
 
 	if cancel != nil {
@@ -620,64 +584,16 @@ func (w *Watcher) OnBucketDeleted(bucketName string) {
 	}
 }
 
-func (w *Watcher) detachBucketLocked(bucketName string) context.CancelFunc {
-	bs, ok := w.buckets[bucketName]
-	if !ok {
-		return nil
-	}
-	delete(w.buckets, bucketName)
-	delete(w.bucketRecoveries, bucketName)
-
-	for dir := range bs.watchedDirs {
-		if w.fsw != nil {
-			_ = w.fsw.Remove(dir)
-		}
-		delete(bs.watchedDirs, dir)
-	}
-
-	for dk, pt := range w.timers {
-		if dk.bucket == bucketName {
-			pt.timer.Stop()
-			delete(w.timers, dk)
-		}
-	}
-
-	if len(w.readyQueue) > 0 {
-		filtered := w.readyQueue[:0]
-		for _, dk := range w.readyQueue {
-			if dk.bucket == bucketName {
-				delete(w.readySet, dk)
-				continue
-			}
-			filtered = append(filtered, dk)
-		}
-		w.readyQueue = filtered
-	}
-
-	return bs.cancel
-}
-
 func (w *Watcher) registerBucketState(bucket storage.Bucket) *bucketState {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.stopping {
+	if !w.state.isRunning() {
 		return nil
 	}
-	bs := w.newBucketStateLocked(bucket)
-	w.buckets[bucket.Name] = bs
+	bs := w.state.newBucketState(w.bucketsDir, bucket)
+	w.state.buckets[bucket.Name] = bs
 	return bs
-}
-
-func (w *Watcher) newBucketStateLocked(bucket storage.Bucket) *bucketState {
-	bsCtx, bsCancel := context.WithCancel(w.runCtx) //nolint:gosec // G118: cancel stored in bucketState.cancel and called by detachBucketLocked/beginStop
-	return &bucketState{
-		bucket:      bucket,
-		rootDir:     filepath.Join(w.bucketsDir, bucket.Name),
-		watchedDirs: make(map[string]struct{}),
-		ctx:         bsCtx,
-		cancel:      bsCancel,
-	}
 }
 
 func (w *Watcher) attachBucketTree(bucketName string, discoverFiles bool) error {
@@ -734,9 +650,21 @@ func (w *Watcher) watchSingleDir(
 		absDir = filepath.Join(absDir, filepath.FromSlash(safeDir))
 	}
 
+	var expectedRootInfo os.FileInfo
+	if relDir == "" {
+		info, err := root.Stat(".")
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		expectedRootInfo = info
+	}
+
 	// Add the watch BEFORE listing directory entries so concurrent creates inside
 	// this directory cannot fall between ReadDir and fsnotify.Add.
-	if err := w.addDirWatch(bucketName, absDir); err != nil {
+	if err := w.addDirWatch(bucketName, absDir, expectedRootInfo); err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, fsnotify.ErrClosed) {
 			return nil
 		}
@@ -788,24 +716,78 @@ func (w *Watcher) inspectDirEntry(
 	}
 }
 
-func (w *Watcher) addDirWatch(bucketName, absDir string) error {
+func (w *Watcher) addDirWatch(bucketName, absDir string, expectedRootInfo os.FileInfo) error {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if w.stopping || w.fsw == nil {
+	if !w.state.isRunning() || w.state.fsw == nil {
+		w.mu.Unlock()
 		return nil
 	}
-	bs, ok := w.buckets[bucketName]
+	bs, ok := w.state.buckets[bucketName]
 	if !ok {
+		w.mu.Unlock()
 		return nil
 	}
 	if _, exists := bs.watchedDirs[absDir]; exists {
+		w.mu.Unlock()
 		return nil
 	}
-	if err := w.fsw.Add(absDir); err != nil {
+	if absDir == bs.rootDir {
+		return w.addBucketRootWatchLocked(bucketName, absDir, bs, expectedRootInfo)
+	}
+	if err := w.state.fsw.Add(absDir); err != nil {
+		w.mu.Unlock()
 		return err
 	}
 	bs.watchedDirs[absDir] = struct{}{}
+	hook := w.onDirWatched
+	w.mu.Unlock()
+
+	if hook != nil {
+		hook(bucketName, absDir)
+	}
+	return nil
+}
+
+// addBucketRootWatchLocked attaches an fsnotify watch to bs.rootDir while holding w.mu,
+// verifying via before/after Lstat + os.SameFile that the directory inode was not replaced
+// before or during fsw.Add. It always releases w.mu before returning.
+func (w *Watcher) addBucketRootWatchLocked(bucketName, absDir string, bs *bucketState, expectedRootInfo os.FileInfo) error {
+	beforeInfo, err := os.Lstat(absDir)
+	if err != nil {
+		w.mu.Unlock()
+		return err
+	}
+	if beforeInfo.Mode()&os.ModeSymlink != 0 || !beforeInfo.IsDir() ||
+		(expectedRootInfo != nil && !os.SameFile(expectedRootInfo, beforeInfo)) {
+		bs.rootInfo = nil
+		w.state.enqueueBucketRecovery(bucketName)
+		w.mu.Unlock()
+		return nil
+	}
+	if err := w.state.fsw.Add(absDir); err != nil {
+		w.mu.Unlock()
+		return err
+	}
+	// Test hook invoked while w.mu is held (raw filesystem ops only; must not re-enter Watcher).
+	if w.onAfterAddRootWatch != nil {
+		w.onAfterAddRootWatch(bucketName, absDir)
+	}
+	afterInfo, afterErr := os.Lstat(absDir)
+	if afterErr != nil || afterInfo.Mode()&os.ModeSymlink != 0 || !afterInfo.IsDir() || !os.SameFile(beforeInfo, afterInfo) {
+		_ = w.state.fsw.Remove(absDir)
+		bs.rootInfo = nil
+		w.state.enqueueBucketRecovery(bucketName)
+		w.mu.Unlock()
+		return nil
+	}
+	bs.watchedDirs[absDir] = struct{}{}
+	bs.rootInfo = afterInfo
+	hook := w.onDirWatched
+	w.mu.Unlock()
+
+	if hook != nil {
+		hook(bucketName, absDir)
+	}
 	return nil
 }
 
@@ -813,13 +795,14 @@ func (w *Watcher) clearBucketWatches(bucketName string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	bs, ok := w.buckets[bucketName]
+	bs, ok := w.state.buckets[bucketName]
 	if !ok {
 		return
 	}
+	bs.rootInfo = nil
 	for dir := range bs.watchedDirs {
-		if w.fsw != nil {
-			_ = w.fsw.Remove(dir)
+		if w.state.fsw != nil {
+			_ = w.state.fsw.Remove(dir)
 		}
 		delete(bs.watchedDirs, dir)
 	}
@@ -829,17 +812,20 @@ func (w *Watcher) removeDirWatchesUnder(bucketName, absPath string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	bs, ok := w.buckets[bucketName]
+	bs, ok := w.state.buckets[bucketName]
 	if !ok {
 		return
 	}
 	prefix := absPath + string(filepath.Separator)
 	for dir := range bs.watchedDirs {
 		if dir == absPath || strings.HasPrefix(dir, prefix) {
-			if w.fsw != nil {
-				_ = w.fsw.Remove(dir)
+			if w.state.fsw != nil {
+				_ = w.state.fsw.Remove(dir)
 			}
 			delete(bs.watchedDirs, dir)
+			if dir == bs.rootDir {
+				bs.rootInfo = nil
+			}
 		}
 	}
 }
@@ -847,17 +833,17 @@ func (w *Watcher) removeDirWatchesUnder(bucketName, absPath string) {
 func (w *Watcher) isBucketWatched(bucketName string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.stopping {
+	if !w.state.isRunning() {
 		return false
 	}
-	_, ok := w.buckets[bucketName]
+	_, ok := w.state.buckets[bucketName]
 	return ok
 }
 
 func (w *Watcher) isDirWatched(bucketName, absPath string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	bs, ok := w.buckets[bucketName]
+	bs, ok := w.state.buckets[bucketName]
 	if !ok {
 		return false
 	}
@@ -873,7 +859,7 @@ func (w *Watcher) eventLoop(fsw *fsnotify.Watcher) {
 
 	for {
 		select {
-		case <-w.runCtx.Done():
+		case <-w.state.runCtx.Done():
 			return
 		case ev, ok := <-fsw.Events:
 			if !ok {
@@ -928,20 +914,53 @@ func (w *Watcher) handleBucketRootEvent(bucketName string, op fsnotify.Op) {
 		return
 	}
 	if op.Has(fsnotify.Create) {
+		// Ignore a delayed CREATE event from initial bucket creation when the
+		// bucket root is actively being attached or already watched on the same
+		// directory inode; otherwise runBucketRecovery would tear down and
+		// re-add the watch, opening a blind window for immediate file writes.
+		if w.isBucketRootWatchCurrent(bucketName) {
+			return
+		}
 		w.scheduleBucketRecovery(bucketName)
 	}
 }
 
+func (w *Watcher) isBucketRootWatchCurrent(bucketName string) bool {
+	w.mu.Lock()
+	if w.state.isStoppingOrClosed() {
+		w.mu.Unlock()
+		return true
+	}
+	bs, ok := w.state.buckets[bucketName]
+	if !ok || bs.attaching {
+		w.mu.Unlock()
+		return true
+	}
+	_, watched := bs.watchedDirs[bs.rootDir]
+	watchedInfo := bs.rootInfo
+	rootDir := bs.rootDir
+	w.mu.Unlock()
+
+	if !watched || watchedInfo == nil {
+		return false
+	}
+	curInfo, err := os.Lstat(rootDir)
+	if err != nil || curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.IsDir() {
+		return false
+	}
+	return os.SameFile(watchedInfo, curInfo)
+}
+
 func (w *Watcher) handleWatchError(err error) {
-	if err == nil || w.runCtx.Err() != nil || errors.Is(err, fsnotify.ErrClosed) {
+	if err == nil || w.state.runCtx.Err() != nil || errors.Is(err, fsnotify.ErrClosed) {
 		return
 	}
 	if errors.Is(err, fsnotify.ErrEventOverflow) {
-		w.logger.WarnContext(w.runCtx, "filesystem watch event queue overflow; scheduling catch-up scan", "error", err)
+		w.logger.WarnContext(w.state.runCtx, "filesystem watch event queue overflow; scheduling catch-up scan", "error", err)
 		w.scheduleOverflowRecovery()
 		return
 	}
-	w.logger.WarnContext(w.runCtx, "filesystem watch error", "error", err)
+	w.logger.WarnContext(w.state.runCtx, "filesystem watch error", "error", err)
 }
 
 func (w *Watcher) inspectCreatedPath(bucketName, relKey string) bool {
@@ -1005,92 +1024,48 @@ func (w *Watcher) resolveEventPath(evName string) (bucketName, relKey string, ok
 	return bucket, safeKey, true
 }
 
-func (w *Watcher) scheduleKey(bucketName, relKey string) {
+func (w *Watcher) pendingTimerCount() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return len(w.state.timers)
+}
 
-	if w.stopping {
-		return
-	}
-	if _, ok := w.buckets[bucketName]; !ok {
-		return
-	}
-
+func (w *Watcher) scheduleKey(bucketName, relKey string) {
 	dk := debounceKey{bucket: bucketName, key: relKey}
-	if existing, ok := w.timers[dk]; ok {
-		existing.timer.Stop()
-	}
+	w.mu.Lock()
+	scheduled := w.state.scheduleDebounce(dk, w.debounce, w.onTimerFire)
+	hook := w.onTimerScheduled
+	w.mu.Unlock()
 
-	w.nextGen++
-	gen := w.nextGen
-	pt := &pendingTimer{gen: gen}
-	pt.timer = time.AfterFunc(w.debounce, func() {
-		w.onTimerFire(dk, gen)
-	})
-	w.timers[dk] = pt
+	if scheduled && hook != nil {
+		hook(dk)
+	}
 }
 
 func (w *Watcher) onTimerFire(dk debounceKey, gen uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-
-	if w.stopping {
-		return
-	}
-	cur, ok := w.timers[dk]
-	if !ok || cur.gen != gen {
-		return
-	}
-	delete(w.timers, dk)
-
-	if _, ok := w.buckets[dk.bucket]; !ok {
-		return
-	}
-	if _, queued := w.readySet[dk]; !queued {
-		w.readySet[dk] = struct{}{}
-		w.readyQueue = append(w.readyQueue, dk)
-	}
-	w.signalWorkLocked()
+	w.state.fireTimer(dk, gen)
 }
 
 func (w *Watcher) scheduleOverflowRecovery() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-
-	if w.stopping {
-		return
-	}
-	w.overflowPending = true
-	w.signalWorkLocked()
+	w.state.enqueueOverflow()
 }
 
 func (w *Watcher) scheduleBucketRecovery(bucketName string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-
-	if w.stopping {
-		return
-	}
-	if _, ok := w.buckets[bucketName]; !ok {
-		return
-	}
-	w.bucketRecoveries[bucketName] = struct{}{}
-	w.signalWorkLocked()
-}
-
-func (w *Watcher) signalWorkLocked() {
-	select {
-	case w.workSignal <- struct{}{}:
-	default:
-	}
+	w.state.enqueueBucketRecovery(bucketName)
 }
 
 func (w *Watcher) workerLoop() {
 	for {
 		select {
-		case <-w.runCtx.Done():
+		case <-w.state.runCtx.Done():
 			return
-		case <-w.workSignal:
+		case <-w.state.workSignal:
 			w.drainWork()
 		}
 	}
@@ -1098,74 +1073,33 @@ func (w *Watcher) workerLoop() {
 
 func (w *Watcher) drainWork() {
 	for {
-		if w.runCtx.Err() != nil {
+		if w.state.runCtx.Err() != nil {
 			return
 		}
-		if w.takeOverflowPending() {
+		item := w.popNextWork()
+		switch item.kind {
+		case workNone:
+			return
+		case workOverflow:
 			w.runOverflowRecovery()
-			continue
+		case workBucketRecovery:
+			w.runBucketRecovery(item.bucket)
+		case workReconcileKey:
+			w.reconcileKey(item.key)
 		}
-		if bucketName, ok := w.popBucketRecovery(); ok {
-			w.runBucketRecovery(bucketName)
-			continue
-		}
-		dk, ok := w.popReadyKey()
-		if !ok {
-			return
-		}
-		w.reconcileKey(dk)
 	}
 }
 
-func (w *Watcher) takeOverflowPending() bool {
+func (w *Watcher) popNextWork() workItem {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-
-	if !w.overflowPending {
-		return false
-	}
-	w.overflowPending = false
-	return true
-}
-
-func (w *Watcher) popBucketRecovery() (string, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if len(w.bucketRecoveries) == 0 {
-		return "", false
-	}
-	var next string
-	for name := range w.bucketRecoveries {
-		if next == "" || name < next {
-			next = name
-		}
-	}
-	delete(w.bucketRecoveries, next)
-	return next, true
-}
-
-func (w *Watcher) popReadyKey() (debounceKey, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if len(w.readyQueue) == 0 {
-		return debounceKey{}, false
-	}
-	dk := w.readyQueue[0]
-	w.readyQueue[0] = debounceKey{}
-	w.readyQueue = w.readyQueue[1:]
-	if len(w.readyQueue) == 0 {
-		w.readyQueue = nil
-	}
-	delete(w.readySet, dk)
-	return dk, true
+	return w.state.popNextWork()
 }
 
 func (w *Watcher) runOverflowRecovery() {
 	runID := newWatchRunID()
-	if err := w.rewatchBucketsDir(); err != nil && w.runCtx.Err() == nil {
-		w.logger.WarnContext(w.runCtx, "rewatch buckets dir after overflow failed", "run_id", runID, "error", err)
+	if err := w.rewatchBucketsDir(); err != nil && w.state.runCtx.Err() == nil {
+		w.logger.WarnContext(w.state.runCtx, "rewatch buckets dir after overflow failed", "run_id", runID, "error", err)
 	}
 	states := w.snapshotBucketStates()
 	for _, bs := range states {
@@ -1209,15 +1143,10 @@ func (w *Watcher) snapshotBucketStates() []*bucketState {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	names := make([]string, 0, len(w.buckets))
-	for name := range w.buckets {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-
+	names := w.state.sortedBucketNames()
 	states := make([]*bucketState, 0, len(names))
 	for _, name := range names {
-		states = append(states, w.buckets[name])
+		states = append(states, w.state.buckets[name])
 	}
 	return states
 }
@@ -1225,10 +1154,10 @@ func (w *Watcher) snapshotBucketStates() []*bucketState {
 func (w *Watcher) lookupBucketState(bucketName string) (*bucketState, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.stopping {
+	if !w.state.isRunning() {
 		return nil, false
 	}
-	bs, ok := w.buckets[bucketName]
+	bs, ok := w.state.buckets[bucketName]
 	return bs, ok
 }
 
@@ -1274,6 +1203,10 @@ func (w *Watcher) reconcileKey(dk debounceKey) {
 	}
 
 	runID := newWatchRunID()
+	if err := w.emitWatchIntent(bs.ctx, runID, "Watch.SyncFile", dk.bucket, safeKey); err != nil {
+		w.logger.ErrorContext(bs.ctx, "watch sync file aborted: strict audit intent failed", "run_id", runID, "bucket", dk.bucket, "key", safeKey, "error", err)
+		return
+	}
 	if syncErr := w.reconciler.SyncFile(bs.ctx, bs.bucket, safeKey); syncErr != nil && bs.ctx.Err() == nil {
 		w.logger.WarnContext(bs.ctx, "watch sync file failed", "run_id", runID, "bucket", dk.bucket, "key", safeKey, "error", syncErr)
 		w.emitWatchAudit(bs.ctx, runID, "Watch.SyncFile", dk.bucket, safeKey, "SyncError")
@@ -1295,6 +1228,10 @@ func (w *Watcher) reconcileStatError(bs *bucketState, safeKey string, statErr er
 
 func (w *Watcher) prunePath(bs *bucketState, safeKey string) {
 	runID := newWatchRunID()
+	if err := w.emitWatchIntent(bs.ctx, runID, "Watch.PrunePath", bs.bucket.Name, safeKey); err != nil {
+		w.logger.ErrorContext(bs.ctx, "watch prune path aborted: strict audit intent failed", "run_id", runID, "bucket", bs.bucket.Name, "key", safeKey, "error", err)
+		return
+	}
 	w.removeDirWatchesUnder(bs.bucket.Name, filepath.Join(bs.rootDir, filepath.FromSlash(safeKey)))
 	if pruneErr := w.reconciler.PrunePath(bs.ctx, bs.bucket, safeKey); pruneErr != nil && bs.ctx.Err() == nil {
 		w.logger.WarnContext(bs.ctx, "watch prune path failed", "run_id", runID, "bucket", bs.bucket.Name, "key", safeKey, "error", pruneErr)
@@ -1311,11 +1248,25 @@ func newWatchRunID() string {
 	return "watch-" + hex.EncodeToString(raw[:])
 }
 
+func (w *Watcher) emitWatchIntent(ctx context.Context, runID, action, bucket, key string) error {
+	if w.audit == nil || !w.audit.ShouldAudit(audit.CategorySystemMutation) {
+		return nil
+	}
+	return w.audit.EmitIntent(ctx, audit.Event{
+		RunID:    runID,
+		Category: audit.CategorySystemMutation,
+		Action:   action,
+		Actor:    audit.Actor{AuthType: audit.AuthTypeSystem},
+		Bucket:   bucket,
+		Key:      key,
+	})
+}
+
 func (w *Watcher) emitWatchAudit(ctx context.Context, runID, action, bucket, key, errCode string) {
 	if w.audit == nil || !w.audit.ShouldAudit(audit.CategorySystemMutation) {
 		return
 	}
-	_ = w.audit.EmitOutcome(ctx, audit.Event{
+	if err := w.audit.EmitOutcome(ctx, audit.Event{
 		RunID:     runID,
 		Category:  audit.CategorySystemMutation,
 		Action:    action,
@@ -1323,7 +1274,9 @@ func (w *Watcher) emitWatchAudit(ctx context.Context, runID, action, bucket, key
 		Bucket:    bucket,
 		Key:       key,
 		ErrorCode: errCode,
-	})
+	}); err != nil && w.logger != nil {
+		w.logger.WarnContext(ctx, "watch audit outcome emission failed", "run_id", runID, "action", action, "bucket", bucket, "error", err)
+	}
 }
 
 func lstatNoSymlinkPath(root *os.Root, safeKey string) (os.FileInfo, bool, error) {
