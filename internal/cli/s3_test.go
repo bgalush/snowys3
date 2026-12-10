@@ -131,8 +131,17 @@ func extractTestSetupToken(t *testing.T, stderr string) string {
 	t.Helper()
 	const prefix = "First-boot setup token (single-use): "
 	for line := range strings.SplitSeq(stderr, "\n") {
-		if tok, ok := strings.CutPrefix(strings.TrimSpace(line), prefix); ok && tok != "" {
+		trimmed := strings.TrimSpace(line)
+		if tok, ok := strings.CutPrefix(trimmed, prefix); ok && tok != "" {
 			return strings.TrimSpace(tok)
+		}
+		if strings.HasPrefix(trimmed, "{") {
+			var notice struct {
+				SetupToken string `json:"setup_token"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &notice); err == nil && notice.SetupToken != "" {
+				return notice.SetupToken
+			}
 		}
 	}
 	t.Fatalf("setup token missing from bootstrap stderr: %q", stderr)

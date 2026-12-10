@@ -16,6 +16,7 @@ import (
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/middleware"
 	"github.com/bgalush/snowys3/models"
 )
 
@@ -144,6 +145,7 @@ func Store(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
+	middleware.SetAuditResource(r, "key", res.Credential.AccessKeyID)
 
 	return web.Created(res)
 }

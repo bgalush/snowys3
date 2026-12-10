@@ -2,6 +2,7 @@ package maintenance
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"math"
 	"time"
@@ -133,6 +134,17 @@ func (s *Scrubber) Run(ctx context.Context) (ScrubReport, error) {
 	start := time.Now()
 	report.RunID = newMaintenanceRunID("scrub")
 	runStart := scrubberNowUTC(ctx)
+	if s.audit != nil && s.audit.ShouldAudit(audit.CategorySystemMutation) {
+		if err := s.audit.EmitIntent(ctx, audit.Event{
+			RunID:    report.RunID,
+			Category: audit.CategorySystemMutation,
+			Action:   "Scrubber.Run",
+			Actor:    audit.Actor{AuthType: audit.AuthTypeSystem},
+		}); err != nil {
+			s.logger.ErrorContext(ctx, "storage integrity scrub aborted: strict audit intent failed", "run_id", report.RunID, "error", err)
+			return report, fmt.Errorf("scrubber: audit intent failed: %w", err)
+		}
+	}
 	limiter := newByteRateLimiter(s.budgetBytesPerSec, s.nowFn, s.sleepFn)
 
 	var (
@@ -662,7 +674,7 @@ func (s *Scrubber) emitScrubAudit(ctx context.Context, runID, action, bucket, ke
 	if s.audit == nil || !s.audit.ShouldAudit(audit.CategorySystemMutation) {
 		return
 	}
-	_ = s.audit.EmitOutcome(ctx, audit.Event{
+	if err := s.audit.EmitOutcome(ctx, audit.Event{
 		RunID:     runID,
 		Category:  audit.CategorySystemMutation,
 		Action:    action,
@@ -671,5 +683,7 @@ func (s *Scrubber) emitScrubAudit(ctx context.Context, runID, action, bucket, ke
 		Key:       key,
 		BlobHash:  blobHash,
 		ErrorCode: errCode,
-	})
+	}); err != nil && s.logger != nil {
+		s.logger.WarnContext(ctx, "scrubber audit outcome emission failed", "run_id", runID, "action", action, "error", err)
+	}
 }

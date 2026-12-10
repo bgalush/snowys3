@@ -1,0 +1,296 @@
+package metrics
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	"go.laravel.com/db"
+)
+
+// DefaultRefreshTTL is the default cache TTL for SQLite bucket and integrity scrape collectors.
+const DefaultRefreshTTL = 5 * time.Second
+
+// IntegritySummary holds aggregate bucket and corruption counts read from SQLite.
+type IntegritySummary struct {
+	BucketsCount     int64
+	CorruptedObjects int64
+	CorruptedBlobs   int64
+	LastVerifiedAt   *time.Time
+}
+
+type refreshCache struct {
+	mu                sync.RWMutex
+	ttl               time.Duration
+	nowFn             func() time.Time
+	bucketsUpdatedAt  time.Time
+	integrityUpdated  time.Time
+	lastIntegritySnap IntegritySummary
+
+	bucketsRefreshMu   sync.Mutex
+	integrityRefreshMu sync.Mutex
+}
+
+func newRefreshCache(ttl time.Duration) refreshCache {
+	return refreshCache{
+		ttl:   ttl,
+		nowFn: time.Now,
+	}
+}
+
+func (c *refreshCache) now() time.Time {
+	c.mu.RLock()
+	fn := c.nowFn
+	c.mu.RUnlock()
+	if fn == nil {
+		return time.Now()
+	}
+	return fn()
+}
+
+func (c *refreshCache) isBucketsFresh(now time.Time) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.ttl > 0 && !c.bucketsUpdatedAt.IsZero() && now.Sub(c.bucketsUpdatedAt) < c.ttl
+}
+
+func (c *refreshCache) isIntegrityFresh(now time.Time) (IntegritySummary, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.ttl > 0 && !c.integrityUpdated.IsZero() && now.Sub(c.integrityUpdated) < c.ttl {
+		return cloneIntegritySummary(c.lastIntegritySnap), true
+	}
+	return IntegritySummary{}, false
+}
+
+func (c *refreshCache) markBucketsUpdated(at time.Time) {
+	c.mu.Lock()
+	c.bucketsUpdatedAt = at
+	c.mu.Unlock()
+}
+
+func (c *refreshCache) markIntegrityUpdated(at time.Time, snap IntegritySummary) {
+	c.mu.Lock()
+	c.integrityUpdated = at
+	c.lastIntegritySnap = cloneIntegritySummary(snap)
+	c.mu.Unlock()
+}
+
+func (c *refreshCache) invalidateBuckets() {
+	c.mu.Lock()
+	c.bucketsUpdatedAt = time.Time{}
+	c.mu.Unlock()
+}
+
+func (c *refreshCache) invalidateIntegrity() {
+	c.mu.Lock()
+	c.integrityUpdated = time.Time{}
+	c.mu.Unlock()
+}
+
+func (c *refreshCache) invalidateAll() {
+	c.mu.Lock()
+	c.bucketsUpdatedAt = time.Time{}
+	c.integrityUpdated = time.Time{}
+	c.mu.Unlock()
+}
+
+func cloneIntegritySummary(s IntegritySummary) IntegritySummary {
+	if s.LastVerifiedAt != nil {
+		cp := s.LastVerifiedAt.UTC()
+		s.LastVerifiedAt = &cp
+	}
+	return s
+}
+
+// SetRefreshTTL configures the cache TTL used by RefreshBucketsCached and RefreshIntegrityCached.
+// A non-positive TTL disables caching (every scrape queries SQLite directly).
+func (r *Registry) SetRefreshTTL(ttl time.Duration) {
+	if r == nil {
+		return
+	}
+	r.cache.mu.Lock()
+	r.cache.ttl = ttl
+	r.cache.mu.Unlock()
+}
+
+// SetClock overrides the clock used for TTL freshness checks (intended for deterministic tests).
+func (r *Registry) SetClock(nowFn func() time.Time) {
+	if r == nil {
+		return
+	}
+	r.cache.mu.Lock()
+	if nowFn == nil {
+		r.cache.nowFn = time.Now
+	} else {
+		r.cache.nowFn = nowFn
+	}
+	r.cache.mu.Unlock()
+}
+
+// InvalidateCache forces the next cached scrape refresh to re-query SQLite buckets and integrity state.
+func (r *Registry) InvalidateCache() {
+	if r == nil {
+		return
+	}
+	r.cache.invalidateAll()
+}
+
+// RefreshBuckets lists all buckets from lister and synchronizes bucket gauges,
+// pruning any deleted bucket series and updating the cache timestamp.
+func (r *Registry) RefreshBuckets(ctx context.Context, lister BucketLister) error {
+	if r == nil || lister == nil {
+		return nil
+	}
+
+	buckets, err := lister.ListBuckets(ctx)
+	if err != nil {
+		return fmt.Errorf("refresh bucket metrics: %w", err)
+	}
+	r.SyncBuckets(buckets)
+	r.cache.markBucketsUpdated(r.cache.now())
+	return nil
+}
+
+// RefreshBucketsCached synchronizes bucket gauges from lister at most once per cache TTL,
+// coalescing concurrent scrape refreshes under a singleflight mutex.
+func (r *Registry) RefreshBucketsCached(ctx context.Context, lister BucketLister) error {
+	if r == nil || lister == nil {
+		return nil
+	}
+	if r.cache.isBucketsFresh(r.cache.now()) {
+		return nil
+	}
+
+	r.cache.bucketsRefreshMu.Lock()
+	defer r.cache.bucketsRefreshMu.Unlock()
+
+	if r.cache.isBucketsFresh(r.cache.now()) {
+		return nil
+	}
+	return r.RefreshBuckets(ctx, lister)
+}
+
+// RefreshIntegrity queries SQLite integrity counts and updates the registry's integrity gauges
+// and cached summary snapshot.
+func (r *Registry) RefreshIntegrity(ctx context.Context) (IntegritySummary, error) {
+	summary, err := QueryIntegritySummary(ctx)
+	if err != nil {
+		return IntegritySummary{}, err
+	}
+	if r != nil {
+		r.SetIntegrityCounts(summary.CorruptedObjects, summary.CorruptedBlobs)
+		r.cache.markIntegrityUpdated(r.cache.now(), summary)
+	}
+	return summary, nil
+}
+
+// RefreshIntegrityCached queries SQLite integrity counts at most once per cache TTL,
+// coalescing concurrent scrape refreshes under a singleflight mutex.
+func (r *Registry) RefreshIntegrityCached(ctx context.Context) (IntegritySummary, error) {
+	if r == nil {
+		return QueryIntegritySummary(ctx)
+	}
+	if cached, ok := r.cache.isIntegrityFresh(r.cache.now()); ok {
+		return cached, nil
+	}
+
+	r.cache.integrityRefreshMu.Lock()
+	defer r.cache.integrityRefreshMu.Unlock()
+
+	if cached, ok := r.cache.isIntegrityFresh(r.cache.now()); ok {
+		return cached, nil
+	}
+	return r.RefreshIntegrity(ctx)
+}
+
+// QueryIntegritySummary reads aggregate bucket, corruption, and latest verification state from SQLite.
+func QueryIntegritySummary(ctx context.Context) (IntegritySummary, error) {
+	bucketsCount, err := db.SelectOne[int64](ctx, "SELECT COUNT(*) FROM buckets")
+	if err != nil {
+		return IntegritySummary{}, fmt.Errorf("query buckets count: %w", err)
+	}
+
+	corruptedBlobs, err := db.SelectOne[int64](ctx, "SELECT COUNT(*) FROM blobs WHERE corrupted_at IS NOT NULL")
+	if err != nil {
+		return IntegritySummary{}, fmt.Errorf("query corrupted blobs count: %w", err)
+	}
+
+	corruptedObjects, err := db.SelectOne[int64](ctx, `
+		SELECT COUNT(*)
+		FROM objects o
+		WHERE o.is_delete_marker = 0 AND (
+			o.corrupted_at IS NOT NULL
+			OR EXISTS (
+				SELECT 1
+				FROM object_segments os
+				JOIN blobs b ON b.id = os.blob_id
+				WHERE os.object_id = o.id AND b.corrupted_at IS NOT NULL
+			)
+		)
+	`)
+	if err != nil {
+		return IntegritySummary{}, fmt.Errorf("query corrupted objects count: %w", err)
+	}
+
+	lastVerifiedAt, err := queryLatestVerifiedAt(ctx)
+	if err != nil {
+		return IntegritySummary{}, err
+	}
+
+	return IntegritySummary{
+		BucketsCount:     bucketsCount,
+		CorruptedObjects: corruptedObjects,
+		CorruptedBlobs:   corruptedBlobs,
+		LastVerifiedAt:   lastVerifiedAt,
+	}, nil
+}
+
+func queryLatestVerifiedAt(ctx context.Context) (*time.Time, error) {
+	blobVerified, err := selectOptionalTimestamp(ctx, `
+		SELECT last_verified_at
+		FROM blobs
+		WHERE last_verified_at IS NOT NULL
+		ORDER BY last_verified_at DESC
+		LIMIT 1
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("query latest blob verification: %w", err)
+	}
+
+	objVerified, err := selectOptionalTimestamp(ctx, `
+		SELECT last_verified_at
+		FROM objects
+		WHERE is_delete_marker = 0 AND last_verified_at IS NOT NULL
+		ORDER BY last_verified_at DESC
+		LIMIT 1
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("query latest object verification: %w", err)
+	}
+
+	return latestTimestamp(blobVerified, objVerified), nil
+}
+
+func selectOptionalTimestamp(ctx context.Context, query string) (*time.Time, error) {
+	ts, err := db.SelectOne[time.Time](ctx, query)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	utc := ts.UTC()
+	return &utc, nil
+}
+
+func latestTimestamp(a, b *time.Time) *time.Time {
+	if a == nil {
+		return b
+	}
+	if b == nil || !b.After(*a) {
+		return a
+	}
+	return b
+}

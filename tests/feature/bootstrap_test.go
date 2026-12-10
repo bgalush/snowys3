@@ -364,8 +364,23 @@ func TestBootstrapValidatesSetupTokenBeforeBcryptAndEnforcesDeclarativePasswordL
 func extractPrefixedLineValue(t *testing.T, output, prefix string) string {
 	t.Helper()
 	for line := range strings.SplitSeq(output, "\n") {
-		if val, ok := strings.CutPrefix(strings.TrimSpace(line), prefix); ok {
+		trimmed := strings.TrimSpace(line)
+		if val, ok := strings.CutPrefix(trimmed, prefix); ok {
 			return strings.TrimSpace(val)
+		}
+		if strings.HasPrefix(trimmed, "{") {
+			var notice struct {
+				SetupToken string `json:"setup_token"`
+				Password   string `json:"password"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &notice); err == nil {
+				if strings.Contains(prefix, "setup token") && notice.SetupToken != "" {
+					return notice.SetupToken
+				}
+				if strings.Contains(prefix, "password=") && notice.Password != "" {
+					return notice.Password
+				}
+			}
 		}
 	}
 	t.Fatalf("prefix %q not found in output %q", prefix, output)

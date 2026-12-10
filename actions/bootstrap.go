@@ -3,10 +3,12 @@ package actions
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"time"
 	"unicode/utf8"
 
 	"go.laravel.com/date"
@@ -14,6 +16,7 @@ import (
 	"go.laravel.com/hash"
 	"go.laravel.com/model"
 
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/models"
@@ -34,6 +37,7 @@ type StartupBootstrapConfig struct {
 	Dev                    bool
 	BootstrapAdminUsername string
 	BootstrapAdminPassword string
+	LogFormat              string
 	Stderr                 io.Writer
 	Logger                 *slog.Logger
 }
@@ -69,15 +73,15 @@ func EnsureStartupBootstrap(ctx context.Context, cfg StartupBootstrapConfig) err
 	}
 
 	if hasUser && hasPass {
-		return ensureDeclarativeAdmin(ctx, cfg.BootstrapAdminUsername, cfg.BootstrapAdminPassword)
+		return ensureDeclarativeAdmin(ctx, cfg.BootstrapAdminUsername, cfg.BootstrapAdminPassword, cfg.Logger)
 	}
 	if cfg.Dev {
-		return ensureDevAdmin(ctx, cfg.Stderr)
+		return ensureDevAdmin(ctx, cfg.Stderr, cfg.LogFormat)
 	}
-	return ensureSetupToken(ctx, cfg.Stderr, cfg.Logger)
+	return ensureSetupToken(ctx, cfg.Stderr, cfg.LogFormat, cfg.Logger)
 }
 
-func ensureDeclarativeAdmin(ctx context.Context, username, password string) error {
+func ensureDeclarativeAdmin(ctx context.Context, username, password string, logger *slog.Logger) error {
 	if !naming.ValidResourceSlug(username) {
 		return fmt.Errorf("startup bootstrap: invalid bootstrap-admin-username %q", username)
 	}
@@ -93,16 +97,48 @@ func ensureDeclarativeAdmin(ctx context.Context, username, password string) erro
 		return fmt.Errorf("startup bootstrap: hash password: %w", err)
 	}
 
+	var aud *audit.Dispatcher
+	if svc := services.From(ctx); svc != nil {
+		aud = svc.Audit
+	}
+	start := time.Now()
+	auditEv := audit.Event{
+		Category:     audit.CategorySystemMutation,
+		Action:       "Bootstrap.DeclarativeAdmin",
+		Actor:        audit.Actor{AuthType: audit.AuthTypeSystem},
+		ResourceType: "user",
+		ResourceID:   username,
+	}
+	if aud != nil && aud.ShouldAudit(audit.CategorySystemMutation) {
+		if err := aud.EmitIntent(ctx, auditEv); err != nil {
+			return fmt.Errorf("startup bootstrap: audit intent failed: %w", err)
+		}
+	}
+
 	err = writerGate(ctx).Write(ctx, func(txCtx context.Context) error {
 		return insertInitialAdminIfEmpty(txCtx, username, hashed)
 	})
 	if errors.Is(err, errBootstrapAlreadyInitialized) {
 		return nil
 	}
-	return err
+
+	auditEv.DurationMS = time.Since(start).Milliseconds()
+	if err != nil {
+		auditEv.ErrorCode = "BootstrapFailed"
+	}
+	if aud != nil && aud.ShouldAudit(audit.CategorySystemMutation) {
+		if outErr := aud.EmitOutcome(ctx, auditEv); outErr != nil {
+			bootstrapLogger(ctx, logger).WarnContext(ctx, "declarative bootstrap audit outcome failed", "error", outErr)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	bootstrapLogger(ctx, logger).InfoContext(ctx, "created declarative bootstrap admin user", "username", username)
+	return nil
 }
 
-func ensureDevAdmin(ctx context.Context, stderr io.Writer) error {
+func ensureDevAdmin(ctx context.Context, stderr io.Writer, logFormat string) error {
 	rawPass, err := randomAlphabetString(devPasswordLen, base62Alphabet)
 	if err != nil {
 		return fmt.Errorf("startup bootstrap: generate dev password: %w", err)
@@ -124,12 +160,19 @@ func ensureDevAdmin(ctx context.Context, stderr io.Writer) error {
 	}
 
 	if stderr != nil {
-		_, _ = fmt.Fprintf(stderr, "Dev admin credentials: username=admin password=%s\n", rawPass)
+		if logFormat == "json" {
+			writeBootstrapJSONNotice(stderr, "dev admin credentials initialized", map[string]any{
+				"username": "admin",
+				"password": rawPass,
+			})
+		} else {
+			_, _ = fmt.Fprintf(stderr, "Dev admin credentials: username=admin password=%s\n", rawPass)
+		}
 	}
 	return nil
 }
 
-func ensureSetupToken(ctx context.Context, stderr io.Writer, logger *slog.Logger) error {
+func ensureSetupToken(ctx context.Context, stderr io.Writer, logFormat string, logger *slog.Logger) error {
 	secret, err := randomAlphabetString(setupTokenSecretLen, base62Alphabet)
 	if err != nil {
 		return fmt.Errorf("startup bootstrap: generate setup token: %w", err)
@@ -159,10 +202,30 @@ func ensureSetupToken(ctx context.Context, stderr io.Writer, logger *slog.Logger
 	}
 
 	if stderr != nil {
-		_, _ = fmt.Fprintf(stderr, "First-boot setup token (single-use): %s\n", rawToken)
+		if logFormat == "json" {
+			writeBootstrapJSONNotice(stderr, "first-boot setup token generated", map[string]any{
+				"setup_token": rawToken,
+			})
+		} else {
+			_, _ = fmt.Fprintf(stderr, "First-boot setup token (single-use): %s\n", rawToken)
+		}
 	}
 	bootstrapLogger(ctx, logger).InfoContext(ctx, "server awaiting initial bootstrap via POST /snowy/api/v1/bootstrap")
 	return nil
+}
+
+func writeBootstrapJSONNotice(w io.Writer, msg string, fields map[string]any) {
+	record := map[string]any{
+		"time":  time.Now().UTC().Format(time.RFC3339Nano),
+		"level": "INFO",
+		"msg":   msg,
+	}
+	for k, v := range fields {
+		record[k] = v
+	}
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(record)
 }
 
 func bootstrapLogger(ctx context.Context, explicit *slog.Logger) *slog.Logger {

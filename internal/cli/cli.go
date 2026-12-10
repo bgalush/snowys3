@@ -182,11 +182,13 @@ func newServeCmd() *cobra.Command {
 			stopSIGHUP := startSIGHUPReopen(ctx, srv.ReopenAudit, srv.Logger)
 			defer stopSIGHUP()
 
-			scheme := "http"
-			if srv.TLSEnabled() {
-				scheme = "https"
+			if cfg.Telemetry.LogFormat != bootstrap.LogFormatJSON {
+				scheme := "http"
+				if srv.TLSEnabled() {
+					scheme = "https"
+				}
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "SnowyS3 listening on %s://%s (control plane: %s://%s/snowy)\n", scheme, ln.Addr(), scheme, ln.Addr())
 			}
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "SnowyS3 listening on %s://%s (control plane: %s://%s/snowy)\n", scheme, ln.Addr(), scheme, ln.Addr())
 			return srv.ServeListener(ctx, ln)
 		},
 	}
@@ -244,6 +246,7 @@ func newRestoreCmd() *cobra.Command {
 			}
 
 			var auditDisp *audit.Dispatcher
+			auditToStdout := false
 			if cfg.AuditLevel != string(audit.LevelOff) {
 				var sinks []audit.Sink
 				if cfg.AuditLogPath != "" {
@@ -254,9 +257,11 @@ func newRestoreCmd() *cobra.Command {
 					sinks = append(sinks, fileSink)
 					if cfg.AuditStdout {
 						sinks = append(sinks, audit.NewStdoutSink(cmd.OutOrStdout()))
+						auditToStdout = true
 					}
 				} else {
 					sinks = append(sinks, audit.NewStdoutSink(cmd.OutOrStdout()))
+					auditToStdout = true
 				}
 				auditDisp, err = audit.NewDispatcher(audit.Config{
 					Level:  audit.Level(cfg.AuditLevel),
@@ -283,7 +288,11 @@ func newRestoreCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintln(cmd.OutOrStdout(), summary.String())
+			if !auditToStdout {
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), summary.String())
+			} else if cfg.LogFormat != bootstrap.LogFormatJSON {
+				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), summary.String())
+			}
 			return nil
 		},
 	}

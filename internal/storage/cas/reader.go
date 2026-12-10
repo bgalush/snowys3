@@ -104,10 +104,16 @@ func (b *Backend) openEncryptedRange(blob storage.Blob, offset, length int64) (i
 	var key []byte
 	if hasWrappedDEK {
 		if b.keyRing == nil || !b.keyRing.CanEncrypt() {
+			if b.logger != nil {
+				b.logger.Error("live SSE-S3 decrypt failed: secret key not configured", "blob_id", blob.ID, "blob_sha256", blob.SHA256)
+			}
 			return nil, fmt.Errorf("%w: SSE-S3 secret key is not configured", storage.ErrCorruptedObject)
 		}
 		dek, _, unwrapErr := b.keyRing.UnwrapDEK(*blob.WrappedDEK, noncePrefix)
 		if unwrapErr != nil {
+			if b.logger != nil {
+				b.logger.Error("live SSE-S3 DEK unwrap failed", "blob_id", blob.ID, "blob_sha256", blob.SHA256, "error", unwrapErr)
+			}
 			return nil, fmt.Errorf("%w: unwrap DEK for blob %s: %w", storage.ErrCorruptedObject, blob.SHA256, unwrapErr)
 		}
 		defer clear(dek)

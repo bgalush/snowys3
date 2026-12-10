@@ -409,8 +409,17 @@ func extractSetupToken(t *testing.T, stderrText string) string {
 	t.Helper()
 	const prefix = "First-boot setup token (single-use): "
 	for line := range strings.SplitSeq(stderrText, "\n") {
-		if tok, ok := strings.CutPrefix(strings.TrimSpace(line), prefix); ok && tok != "" {
+		trimmed := strings.TrimSpace(line)
+		if tok, ok := strings.CutPrefix(trimmed, prefix); ok && tok != "" {
 			return strings.TrimSpace(tok)
+		}
+		if strings.HasPrefix(trimmed, "{") {
+			var notice struct {
+				SetupToken string `json:"setup_token"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &notice); err == nil && notice.SetupToken != "" {
+				return notice.SetupToken
+			}
 		}
 	}
 	t.Fatalf("setup token not found in bootstrap stderr: %q", stderrText)
@@ -421,8 +430,17 @@ func extractDevAdminPassword(t *testing.T, stderrText string) string {
 	t.Helper()
 	const marker = "password="
 	for line := range strings.SplitSeq(stderrText, "\n") {
-		if _, after, ok := strings.Cut(strings.TrimSpace(line), marker); ok && after != "" {
+		trimmed := strings.TrimSpace(line)
+		if _, after, ok := strings.Cut(trimmed, marker); ok && after != "" {
 			return strings.TrimSpace(after)
+		}
+		if strings.HasPrefix(trimmed, "{") {
+			var notice struct {
+				Password string `json:"password"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &notice); err == nil && notice.Password != "" {
+				return notice.Password
+			}
 		}
 	}
 	t.Fatalf("dev admin password not found in bootstrap stderr: %q", stderrText)

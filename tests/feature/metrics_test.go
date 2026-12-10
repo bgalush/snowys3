@@ -2,9 +2,9 @@ package feature_test
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -285,7 +285,7 @@ func TestMetricsBucketGaugesDeletedPruningAndIntegrity(t *testing.T) {
 	for _, want := range []string{
 		"snowy_integrity_corrupted_blobs 1",
 		"snowy_integrity_corrupted_objects 2",
-		fmt.Sprintf("snowy_scrubber_last_run_timestamp_seconds %d", scrubAt.Unix()),
+		"snowy_scrubber_last_run_timestamp_seconds " + strconv.FormatFloat(float64(scrubAt.Unix()), 'g', -1, 64),
 	} {
 		if !strings.Contains(out3, want) {
 			t.Errorf("scrape 3 missing %q\n%s", want, out3)

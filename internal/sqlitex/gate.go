@@ -2,6 +2,8 @@ package sqlitex
 
 import (
 	"context"
+	"log/slog"
+	"sync/atomic"
 
 	"go.laravel.com/db"
 )
@@ -15,11 +17,29 @@ type gateHeldKey struct {
 // WriterGate serializes in-process SQLite write transactions so concurrent
 // writers do not saturate the sql.DB connection pool and starve WAL readers.
 type WriterGate struct {
-	sem chan struct{}
+	sem    chan struct{}
+	logger atomic.Pointer[slog.Logger]
 }
 
 func NewWriterGate() *WriterGate {
 	return &WriterGate{sem: make(chan struct{}, 1)}
+}
+
+// SetLogger attaches a scoped logger for SQLite lock-retry diagnostic warnings.
+func (g *WriterGate) SetLogger(l *slog.Logger) {
+	if g == nil {
+		return
+	}
+	g.logger.Store(l)
+}
+
+func (g *WriterGate) log() *slog.Logger {
+	if g != nil {
+		if l := g.logger.Load(); l != nil {
+			return l
+		}
+	}
+	return slog.Default()
 }
 
 func (g *WriterGate) acquire(ctx context.Context) (context.Context, func(), error) {
@@ -52,7 +72,17 @@ func (g *WriterGate) WriteWithPostCommit(ctx context.Context, fn func(ctx contex
 	}
 	defer release()
 
-	if err := db.TransactionWithAttempts(heldCtx, DefaultWriteAttempts, fn); err != nil {
+	attempt := 0
+	if err := db.TransactionWithAttempts(heldCtx, DefaultWriteAttempts, func(txCtx context.Context) error {
+		attempt++
+		if attempt > 1 {
+			g.log().WarnContext(txCtx, "retrying sqlite write transaction after lock contention", "attempt", attempt)
+		}
+		return fn(txCtx)
+	}); err != nil {
+		if attempt > 1 {
+			g.log().ErrorContext(heldCtx, "sqlite write transaction failed after retries", "attempts", attempt, "error", err)
+		}
 		return err
 	}
 	if afterCommit != nil {
@@ -70,5 +100,16 @@ func WriteValue[T any](ctx context.Context, g *WriterGate, fn func(ctx context.C
 	}
 	defer release()
 
-	return db.TransactionValueWithAttempts(heldCtx, DefaultWriteAttempts, fn)
+	attempt := 0
+	val, err := db.TransactionValueWithAttempts(heldCtx, DefaultWriteAttempts, func(txCtx context.Context) (T, error) {
+		attempt++
+		if attempt > 1 {
+			g.log().WarnContext(txCtx, "retrying sqlite write transaction after lock contention", "attempt", attempt)
+		}
+		return fn(txCtx)
+	})
+	if err != nil && attempt > 1 {
+		g.log().ErrorContext(heldCtx, "sqlite write transaction failed after retries", "attempts", attempt, "error", err)
+	}
+	return val, err
 }

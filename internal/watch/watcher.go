@@ -1107,6 +1107,10 @@ func (w *Watcher) reconcileKey(dk debounceKey) {
 	}
 
 	runID := newWatchRunID()
+	if err := w.emitWatchIntent(bs.ctx, runID, "Watch.SyncFile", dk.bucket, safeKey); err != nil {
+		w.logger.ErrorContext(bs.ctx, "watch sync file aborted: strict audit intent failed", "run_id", runID, "bucket", dk.bucket, "key", safeKey, "error", err)
+		return
+	}
 	if syncErr := w.reconciler.SyncFile(bs.ctx, bs.bucket, safeKey); syncErr != nil && bs.ctx.Err() == nil {
 		w.logger.WarnContext(bs.ctx, "watch sync file failed", "run_id", runID, "bucket", dk.bucket, "key", safeKey, "error", syncErr)
 		w.emitWatchAudit(bs.ctx, runID, "Watch.SyncFile", dk.bucket, safeKey, "SyncError")
@@ -1128,6 +1132,10 @@ func (w *Watcher) reconcileStatError(bs *bucketState, safeKey string, statErr er
 
 func (w *Watcher) prunePath(bs *bucketState, safeKey string) {
 	runID := newWatchRunID()
+	if err := w.emitWatchIntent(bs.ctx, runID, "Watch.PrunePath", bs.bucket.Name, safeKey); err != nil {
+		w.logger.ErrorContext(bs.ctx, "watch prune path aborted: strict audit intent failed", "run_id", runID, "bucket", bs.bucket.Name, "key", safeKey, "error", err)
+		return
+	}
 	w.removeDirWatchesUnder(bs.bucket.Name, filepath.Join(bs.rootDir, filepath.FromSlash(safeKey)))
 	if pruneErr := w.reconciler.PrunePath(bs.ctx, bs.bucket, safeKey); pruneErr != nil && bs.ctx.Err() == nil {
 		w.logger.WarnContext(bs.ctx, "watch prune path failed", "run_id", runID, "bucket", bs.bucket.Name, "key", safeKey, "error", pruneErr)
@@ -1144,11 +1152,25 @@ func newWatchRunID() string {
 	return "watch-" + hex.EncodeToString(raw[:])
 }
 
+func (w *Watcher) emitWatchIntent(ctx context.Context, runID, action, bucket, key string) error {
+	if w.audit == nil || !w.audit.ShouldAudit(audit.CategorySystemMutation) {
+		return nil
+	}
+	return w.audit.EmitIntent(ctx, audit.Event{
+		RunID:    runID,
+		Category: audit.CategorySystemMutation,
+		Action:   action,
+		Actor:    audit.Actor{AuthType: audit.AuthTypeSystem},
+		Bucket:   bucket,
+		Key:      key,
+	})
+}
+
 func (w *Watcher) emitWatchAudit(ctx context.Context, runID, action, bucket, key, errCode string) {
 	if w.audit == nil || !w.audit.ShouldAudit(audit.CategorySystemMutation) {
 		return
 	}
-	_ = w.audit.EmitOutcome(ctx, audit.Event{
+	if err := w.audit.EmitOutcome(ctx, audit.Event{
 		RunID:     runID,
 		Category:  audit.CategorySystemMutation,
 		Action:    action,
@@ -1156,7 +1178,9 @@ func (w *Watcher) emitWatchAudit(ctx context.Context, runID, action, bucket, key
 		Bucket:    bucket,
 		Key:       key,
 		ErrorCode: errCode,
-	})
+	}); err != nil && w.logger != nil {
+		w.logger.WarnContext(ctx, "watch audit outcome emission failed", "run_id", runID, "action", action, "bucket", bucket, "error", err)
+	}
 }
 
 func lstatNoSymlinkPath(root *os.Root, safeKey string) (os.FileInfo, bool, error) {

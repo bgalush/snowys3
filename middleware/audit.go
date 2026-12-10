@@ -21,6 +21,9 @@ type controlPlaneAuditState struct {
 	mu               sync.Mutex
 	actor            audit.Actor
 	bucket           string
+	resourceType     string
+	resourceID       string
+	runID            string
 	forceDelete      bool
 	bypassGovernance bool
 }
@@ -49,6 +52,39 @@ func SetAuditBucket(ctx context.Context, bucket string) {
 	}
 	st.mu.Lock()
 	st.bucket = bucket
+	if st.resourceType == "" {
+		st.resourceType = "bucket"
+	}
+	if st.resourceID == "" {
+		st.resourceID = bucket
+	}
+	st.mu.Unlock()
+}
+
+// SetAuditResource records the target Control-Plane resource type and identifier on the request's audit state.
+func SetAuditResource(ctx context.Context, resourceType, resourceID string) {
+	st := auditStateFromContext(ctx)
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	if resourceType != "" {
+		st.resourceType = resourceType
+	}
+	if resourceID != "" {
+		st.resourceID = resourceID
+	}
+	st.mu.Unlock()
+}
+
+// SetAuditRunID records a correlated background/system run ID (e.g., backup or scan run) on the request's audit state.
+func SetAuditRunID(ctx context.Context, runID string) {
+	st := auditStateFromContext(ctx)
+	if st == nil || runID == "" {
+		return
+	}
+	st.mu.Lock()
+	st.runID = runID
 	st.mu.Unlock()
 }
 
@@ -75,9 +111,12 @@ func (Audit) Handle(r *web.Request, next web.Next) *web.Response {
 	}
 
 	start := time.Now()
+	resType, resID := inferControlPlaneResource(r)
 	st := &controlPlaneAuditState{
 		actor:            initialControlActor(r, svc.Audit.IsStrict()),
 		bucket:           r.PathValue("bucket"),
+		resourceType:     resType,
+		resourceID:       resID,
 		forceDelete:      r.URL.Query().Get("force") == "true",
 		bypassGovernance: r.URL.Query().Get("bypass_governance") == "true",
 	}
@@ -89,8 +128,10 @@ func (Audit) Handle(r *web.Request, next web.Next) *web.Response {
 	sourceIP := r.IP()
 	userAgent := r.Header.Get("User-Agent")
 
+	intentResType, intentResID := st.snapshotResource()
 	intentEvent := audit.Event{
 		RequestID:        reqID,
+		RunID:            st.snapshotRunID(),
 		TraceID:          traceID,
 		SpanID:           spanID,
 		Category:         audit.CategoryControl,
@@ -98,6 +139,8 @@ func (Audit) Handle(r *web.Request, next web.Next) *web.Response {
 		Actor:            st.snapshotActor(),
 		SourceIP:         sourceIP,
 		UserAgent:        userAgent,
+		ResourceType:     intentResType,
+		ResourceID:       intentResID,
 		Bucket:           st.snapshotBucket(),
 		ForceDelete:      st.forceDelete,
 		BypassGovernance: st.bypassGovernance,
@@ -116,8 +159,10 @@ func (Audit) Handle(r *web.Request, next web.Next) *web.Response {
 		statusCode = res.Status
 	}
 
+	outResType, outResID := st.snapshotResource()
 	outcomeEvent := audit.Event{
 		RequestID:        reqID,
+		RunID:            st.snapshotRunID(),
 		TraceID:          traceID,
 		SpanID:           spanID,
 		Category:         audit.CategoryControl,
@@ -125,6 +170,8 @@ func (Audit) Handle(r *web.Request, next web.Next) *web.Response {
 		Actor:            st.snapshotActor(),
 		SourceIP:         sourceIP,
 		UserAgent:        userAgent,
+		ResourceType:     outResType,
+		ResourceID:       outResID,
 		Bucket:           st.snapshotBucket(),
 		StatusCode:       statusCode,
 		ErrorCode:        controlPlaneErrorCode(statusCode),
@@ -132,7 +179,9 @@ func (Audit) Handle(r *web.Request, next web.Next) *web.Response {
 		ForceDelete:      st.forceDelete,
 		BypassGovernance: st.bypassGovernance,
 	}
-	_ = svc.Audit.EmitOutcome(reqWithState, outcomeEvent)
+	if err := svc.Audit.EmitOutcome(reqWithState, outcomeEvent); err != nil && svc.Logger != nil {
+		svc.Logger.WarnContext(reqWithState, "control-plane audit outcome emission failed", "action", action, "error", err)
+	}
 
 	return res
 }
@@ -147,6 +196,63 @@ func (s *controlPlaneAuditState) snapshotBucket() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.bucket
+}
+
+func (s *controlPlaneAuditState) snapshotResource() (string, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resourceType, s.resourceID
+}
+
+func (s *controlPlaneAuditState) snapshotRunID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.runID
+}
+
+func inferControlPlaneResource(r *web.Request) (string, string) {
+	rel := strings.TrimPrefix(r.URL.Path, "/snowy/api/v1")
+	rel = strings.TrimRight(rel, "/")
+	parts := strings.Split(strings.TrimPrefix(rel, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		return "", ""
+	}
+	switch parts[0] {
+	case "bootstrap":
+		return "user", ""
+	case "login", "logout", "whoami":
+		return "session", ""
+	case "encryption":
+		return "encryption", "master-key"
+	case "auth":
+		if len(parts) >= 2 && parts[1] == "tokens" {
+			return "token", r.PathValue("token")
+		}
+	case "users":
+		return "user", r.PathValue("user")
+	case "keys":
+		return "key", r.PathValue("key")
+	case "backups":
+		return "backup", r.PathValue("backup")
+	case "webhooks":
+		return "webhook", r.PathValue("webhook")
+	case "buckets":
+		bucket := r.PathValue("bucket")
+		if len(parts) >= 3 && parts[2] == "grants" {
+			if targetUser := r.PathValue("user"); targetUser != "" {
+				return "bucket_grant", bucket + "/" + targetUser
+			}
+			return "bucket_grant", bucket
+		}
+		if len(parts) >= 3 && parts[2] == "scan" {
+			if runID := r.PathValue("run_id"); runID != "" {
+				return "bucket_scan", runID
+			}
+			return "bucket_scan", bucket
+		}
+		return "bucket", bucket
+	}
+	return "", ""
 }
 
 func initialControlActor(r *web.Request, resolveUser bool) audit.Actor {

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	laravel "go.laravel.com"
@@ -78,6 +79,7 @@ type Server struct {
 
 	closeOnce sync.Once
 	closeErr  error
+	draining  atomic.Bool
 }
 
 func New(ctx context.Context, cfg Config) (*Server, error) {
@@ -172,7 +174,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 
 	rt := resolveRuntimeServices(ctx, app, cfg)
-	if err := runServerStartupChecks(ctx, app, cfg, watchSpec, rt.logger, seededFreshFromTemplate); err != nil {
+	if err := runServerStartupChecks(ctx, app, cfg, watchSpec, rt.logger, rt.logFormat, seededFreshFromTemplate); err != nil {
 		cleanupFailedServerInit(app, cfg, rt, lock)
 		return nil, err
 	}
@@ -218,6 +220,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 
 type runtimeServices struct {
 	logger        *slog.Logger
+	logFormat     string
 	metrics       *imetrics.Registry
 	audit         *audit.Dispatcher
 	notifications *notifications.Dispatcher
@@ -225,10 +228,13 @@ type runtimeServices struct {
 }
 
 func resolveRuntimeServices(ctx context.Context, app *laravel.App, cfg Config) runtimeServices {
-	rt := runtimeServices{logger: cfg.Telemetry.Logger}
+	rt := runtimeServices{logger: cfg.Telemetry.Logger, logFormat: cfg.Telemetry.LogFormat}
 	if svc := services.From(app.Context(ctx)); svc != nil {
 		if svc.Logger != nil {
 			rt.logger = svc.Logger
+		}
+		if svc.Telemetry.LogFormat != "" {
+			rt.logFormat = svc.Telemetry.LogFormat
 		}
 		rt.metrics = svc.Metrics
 		rt.audit = svc.Audit
@@ -269,10 +275,14 @@ func runServerStartupChecks(
 	cfg Config,
 	watchSpec watch.Spec,
 	logger *slog.Logger,
+	logFormat string,
 	seededFreshFromTemplate bool,
 ) error {
 	if !seededFreshFromTemplate {
 		if err := bootstrap.Migrate(ctx, app); err != nil {
+			if logger != nil {
+				logger.ErrorContext(ctx, "database migration failed", "error", err)
+			}
 			return fmt.Errorf("run migrations: %w", err)
 		}
 	}
@@ -280,6 +290,7 @@ func runServerStartupChecks(
 		Dev:                    cfg.Dev,
 		BootstrapAdminUsername: cfg.Security.BootstrapAdminUsername,
 		BootstrapAdminPassword: cfg.Security.BootstrapAdminPassword,
+		LogFormat:              logFormat,
 		Stderr:                 cfg.BootstrapStderr,
 		Logger:                 logger,
 	}); err != nil {
@@ -450,10 +461,18 @@ func (s *Server) ReopenAudit() error {
 	return nil
 }
 
+// SetDraining marks the server as shutting down so /snowy/readyz returns 503 Service Unavailable.
+func (s *Server) SetDraining(draining bool) {
+	if s != nil {
+		s.draining.Store(draining)
+	}
+}
+
 // Close drains in-memory bucket event notifications, closes the embedded Laravel
 // application, flushes/closes audit sinks, closes idle outbound webhook connections,
 // and releases <DBDir>/snowy.lock.
 func (s *Server) Close() error {
+	s.draining.Store(true)
 	s.closeOnce.Do(func() {
 		var notifErr, appErr, auditErr, lockErr error
 		if s.Notifications != nil && s.cfg.Telemetry.NotificationDispatcher == nil {
@@ -464,6 +483,9 @@ func (s *Server) Close() error {
 			drainCtx, cancel := context.WithTimeout(context.Background(), timeout)
 			notifErr = s.Notifications.Close(drainCtx)
 			cancel()
+			if notifErr != nil {
+				s.logger().Warn("notification dispatcher graceful drain timed out", "timeout", timeout.String(), "error", notifErr)
+			}
 		}
 		if s.App != nil {
 			s.checkpointWALOnShutdown()
@@ -514,7 +536,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if shouldRedirectRootToSnowy(r, rawPath) {
-		s.Metrics.RecordHTTP(imetrics.PlaneControl, w, r, func(w http.ResponseWriter, r *http.Request) {
+		s.serveObserved(imetrics.PlaneControl, w, r, func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/snowy", http.StatusFound)
 		})
 		return
@@ -578,7 +600,7 @@ func (s *Server) lookupWebsiteBucket(ctx context.Context, reqHost string) (stora
 
 func (s *Server) dispatchSnowyPath(w http.ResponseWriter, r *http.Request, rawPath string) {
 	if isReservedSnowyS3Request(r, rawPath) {
-		s.Metrics.RecordHTTP(imetrics.PlaneS3, w, r, func(w http.ResponseWriter, r *http.Request) {
+		s.serveObserved(imetrics.PlaneS3, w, r, func(w http.ResponseWriter, r *http.Request) {
 			s3.WriteError(w, r, s3.NewError(http.StatusBadRequest, "InvalidBucketName", "The bucket name 'snowy' is reserved."), "")
 		})
 		return
@@ -586,11 +608,11 @@ func (s *Server) dispatchSnowyPath(w http.ResponseWriter, r *http.Request, rawPa
 
 	isProbeMethod := r.Method == http.MethodGet || r.Method == http.MethodHead
 	if rawPath == "/snowy/healthz" && isProbeMethod {
-		s.Metrics.RecordHTTP(imetrics.PlaneProbe, w, r, s.handleHealthz)
+		s.serveObserved(imetrics.PlaneProbe, w, r, s.handleHealthz)
 		return
 	}
 	if rawPath == "/snowy/readyz" && isProbeMethod {
-		s.Metrics.RecordHTTP(imetrics.PlaneProbe, w, r, s.handleReadyz)
+		s.serveObserved(imetrics.PlaneProbe, w, r, s.handleReadyz)
 		return
 	}
 	if rawPath == "/snowy/metrics" {
@@ -598,7 +620,7 @@ func (s *Server) dispatchSnowyPath(w http.ResponseWriter, r *http.Request, rawPa
 		return
 	}
 
-	s.Metrics.RecordHTTP(imetrics.PlaneControl, w, r, func(w http.ResponseWriter, r *http.Request) {
+	s.serveObserved(imetrics.PlaneControl, w, r, func(w http.ResponseWriter, r *http.Request) {
 		s.App.ServeHTTP(w, s.ProxyResolver.SanitizeForwardedRequest(r))
 	})
 }
@@ -621,19 +643,19 @@ func (s *Server) isPrimaryControlHost(reqHost string) bool {
 }
 
 func (s *Server) serveWebsite(w http.ResponseWriter, r *http.Request, bucketName string, preloaded *storage.Bucket) {
-	s.Metrics.RecordHTTP(imetrics.PlaneS3, w, r, func(w http.ResponseWriter, r *http.Request) {
+	s.serveObserved(imetrics.PlaneS3, w, r, func(w http.ResponseWriter, r *http.Request) {
 		s.websiteHandler.ServeBucket(w, r.WithContext(s.App.Context(r.Context())), bucketName, preloaded)
 	})
 }
 
 func (s *Server) serveMetrics(w http.ResponseWriter, r *http.Request) {
-	s.Metrics.RecordHTTP(imetrics.PlaneMetrics, w, r, func(w http.ResponseWriter, r *http.Request) {
+	s.serveObserved(imetrics.PlaneMetrics, w, r, func(w http.ResponseWriter, r *http.Request) {
 		s.metricsHandler.ServeHTTP(w, r.WithContext(s.App.Context(r.Context())))
 	})
 }
 
 func (s *Server) serveS3(w http.ResponseWriter, r *http.Request) {
-	s.Metrics.RecordHTTP(imetrics.PlaneS3, w, r, func(w http.ResponseWriter, r *http.Request) {
+	s.serveObserved(imetrics.PlaneS3, w, r, func(w http.ResponseWriter, r *http.Request) {
 		s.s3Handler.ServeHTTP(w, r.WithContext(s.App.Context(r.Context())))
 	})
 }
@@ -648,6 +670,20 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if s.draining.Load() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("draining\n"))
+		}
+		return
+	}
+	if s.Audit != nil && s.Audit.IsStrict() && !s.Audit.QuorumHealthy() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("audit unavailable\n"))
+		}
+		return
+	}
 	if _, err := db.SelectOne[int](s.App.Context(r.Context()), "select 1"); err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		if r.Method != http.MethodHead {
@@ -919,6 +955,7 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 		runErr = err
 		cancelReqs()
 	case <-ctx.Done():
+		s.draining.Store(true)
 		s.logger().Info("snowys3 server shutting down")
 		timeout := s.cfg.HTTP.ShutdownTimeout
 		if timeout <= 0 {
@@ -928,6 +965,7 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 		runErr = httpServer.Shutdown(shutdownCtx)
 		cancelShutdown()
 		if runErr != nil {
+			s.logger().Warn("http server graceful shutdown timed out; forcing close", "timeout", timeout.String(), "error", runErr)
 			cancelReqs()
 			_ = httpServer.Close()
 		}

@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
+	"time"
 
 	"go.laravel.com/workflow"
 
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/filetreescan"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/services"
@@ -63,12 +66,17 @@ func (w ScanBucketWorkflow) Handle(run *workflow.Run) (filetreescan.ScanResult, 
 	run.SetAttribute("prune", strconv.FormatBool(w.Prune))
 	run.SetAttribute("phase", "listing")
 
+	start := time.Now()
 	bucketID, err := run.Step("resolve-bucket", w.resolveBucket)
 	if err != nil {
 		return filetreescan.ScanResult{}, err
 	}
 	if bucketID > 0 {
 		run.SetAttribute("bucket_id", strconv.FormatInt(bucketID, 10))
+	}
+
+	if _, err := run.Step("audit-intent", w.emitAuditIntent(string(run.ID()))); err != nil {
+		return filetreescan.ScanResult{}, err
 	}
 
 	run.SetAttribute("keys_total", "0")
@@ -126,13 +134,111 @@ func (w ScanBucketWorkflow) Handle(run *workflow.Run) (filetreescan.ScanResult, 
 	run.SetAttribute("phase", "reconciling")
 	counters, err := run.Step("reconcile-counters", w.reconcileCounters(bucketID))
 	if err != nil {
+		w.recordFailureOutcome(run, start, err)
 		return filetreescan.ScanResult{}, err
 	}
 	result.LogicalBytes = counters.LogicalBytes
 	result.ObjectCount = counters.ObjectCount
 	run.SetAttribute("phase", "completed")
 
+	_, _ = run.Step("audit-outcome", w.emitAuditOutcome(string(run.ID()), result, time.Since(start).Milliseconds()))
+
 	return result, nil
+}
+
+func (w ScanBucketWorkflow) emitAuditIntent(runID string) func(context.Context) (bool, error) {
+	return func(ctx context.Context) (bool, error) {
+		svc := services.From(ctx)
+		if svc == nil || svc.Audit == nil || !svc.Audit.ShouldAudit(audit.CategorySystemMutation) {
+			return true, nil
+		}
+		if err := svc.Audit.EmitIntent(ctx, audit.Event{
+			RunID:        runID,
+			Category:     audit.CategorySystemMutation,
+			Action:       "Filetree.ScanBucket",
+			Actor:        audit.Actor{AuthType: audit.AuthTypeSystem},
+			ResourceType: "bucket",
+			ResourceID:   w.BucketName,
+			Bucket:       w.BucketName,
+		}); err != nil {
+			scanLogger(svc).ErrorContext(ctx, "filetree scan aborted: strict audit intent failed",
+				"run_id", runID,
+				"bucket", w.BucketName,
+				"error", err,
+			)
+			return false, workflow.Fatal(fmt.Errorf("scan bucket audit intent failed: %w", err))
+		}
+		return true, nil
+	}
+}
+
+func (w ScanBucketWorkflow) emitAuditOutcome(runID string, res filetreescan.ScanResult, durationMS int64) func(context.Context) (bool, error) {
+	return func(ctx context.Context) (bool, error) {
+		svc := services.From(ctx)
+		logger := scanLogger(svc)
+		logger.InfoContext(ctx, "filetree bucket scan completed",
+			"run_id", runID,
+			"bucket", w.BucketName,
+			"prune", w.Prune,
+			"added", res.Added,
+			"modified", res.Modified,
+			"pruned", res.Pruned,
+			"bytes_read", res.BytesRead,
+			"duration_ms", durationMS,
+		)
+		if svc != nil && svc.Audit != nil && svc.Audit.ShouldAudit(audit.CategorySystemMutation) {
+			if err := svc.Audit.EmitOutcome(ctx, audit.Event{
+				RunID:        runID,
+				Category:     audit.CategorySystemMutation,
+				Action:       "Filetree.ScanBucket",
+				Actor:        audit.Actor{AuthType: audit.AuthTypeSystem},
+				ResourceType: "bucket",
+				ResourceID:   w.BucketName,
+				Bucket:       w.BucketName,
+				BytesOut:     res.BytesRead,
+				DurationMS:   durationMS,
+			}); err != nil {
+				logger.WarnContext(ctx, "filetree bucket scan audit outcome failed", "run_id", runID, "bucket", w.BucketName, "error", err)
+			}
+		}
+		return true, nil
+	}
+}
+
+func (w ScanBucketWorkflow) recordFailureOutcome(run *workflow.Run, start time.Time, scanErr error) {
+	ctx := run
+	runID := string(run.ID())
+	svc := services.From(ctx)
+	logger := scanLogger(svc)
+	durationMS := time.Since(start).Milliseconds()
+	logger.ErrorContext(ctx, "filetree bucket scan failed",
+		"run_id", runID,
+		"bucket", w.BucketName,
+		"duration_ms", durationMS,
+		"error", scanErr,
+	)
+	if svc != nil && svc.Audit != nil && svc.Audit.ShouldAudit(audit.CategorySystemMutation) {
+		if err := svc.Audit.EmitOutcome(ctx, audit.Event{
+			RunID:        runID,
+			Category:     audit.CategorySystemMutation,
+			Action:       "Filetree.ScanBucket",
+			Actor:        audit.Actor{AuthType: audit.AuthTypeSystem},
+			ResourceType: "bucket",
+			ResourceID:   w.BucketName,
+			Bucket:       w.BucketName,
+			DurationMS:   durationMS,
+			ErrorCode:    "ScanFailed",
+		}); err != nil {
+			logger.WarnContext(ctx, "filetree bucket scan failure audit outcome failed", "run_id", runID, "bucket", w.BucketName, "error", err)
+		}
+	}
+}
+
+func scanLogger(svc *services.Services) *slog.Logger {
+	if svc != nil && svc.Logger != nil {
+		return svc.Logger
+	}
+	return slog.Default()
 }
 
 func (w ScanBucketWorkflow) resolveBucket(ctx context.Context) (int64, error) {

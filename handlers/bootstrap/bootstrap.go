@@ -53,6 +53,7 @@ func Store(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 	middleware.SetAuditActor(r, res.User.ID, audit.AuthTypeBearer)
+	middleware.SetAuditResource(r, "user", res.User.Username)
 
 	return web.Created(res)
 }

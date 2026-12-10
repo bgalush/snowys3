@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/notifications"
@@ -99,10 +101,16 @@ type MaintenanceConfig struct {
 	DisableShutdownBackup bool
 }
 
-// TelemetryConfig configures logging, Prometheus metrics exposure, and outbound webhook transport/delivery.
+// TelemetryConfig configures logging, access logs, OTel tracing, Prometheus metrics exposure,
+// and outbound webhook transport/delivery.
 type TelemetryConfig struct {
 	LogLevel            string
 	LogFormat           string
+	AccessLog           bool
+	OTELEndpoint        string
+	OTELServiceName     string
+	OTELSampleRatio     *float64
+	OTELHeaders         map[string]string
 	MetricsPublic       bool
 	WebhookAllowedCIDRs []string
 	WebhookAllowHTTP    *bool
@@ -115,6 +123,7 @@ type TelemetryConfig struct {
 	LogWriter              io.Writer
 	Logger                 *slog.Logger
 	Metrics                *metrics.Registry
+	TracerProvider         trace.TracerProvider
 	WebhookClient          *webhook.Client
 	NotificationDispatcher *notifications.Dispatcher
 }
