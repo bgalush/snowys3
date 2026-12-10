@@ -245,9 +245,9 @@ type Watcher struct {
 	wg           sync.WaitGroup
 
 	// Unexported test synchronization hooks (nil in production).
-	onDirWatched     func(bucket, absDir string)
-	onTimerScheduled func(dk debounceKey)
-	onWorkDrained    func()
+	onDirWatched        func(bucket, absDir string)
+	onAfterAddRootWatch func(bucket, absDir string)
+	onTimerScheduled    func(dk debounceKey)
 }
 
 // New constructs a live filesystem Watcher from cfg.
@@ -544,9 +544,24 @@ func (w *Watcher) acquireDynamicAttach(bucket storage.Bucket) (*bucketState, boo
 
 func (w *Watcher) finishDynamicAttach(bs *bucketState) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if cur, ok := w.state.buckets[bs.bucket.Name]; ok && cur == bs {
-		bs.attaching = false
+	cur, ok := w.state.buckets[bs.bucket.Name]
+	if !ok || cur != bs {
+		w.mu.Unlock()
+		return
+	}
+	bs.attaching = false
+	_, watched := bs.watchedDirs[bs.rootDir]
+	watchedInfo := bs.rootInfo
+	rootDir := bs.rootDir
+	w.mu.Unlock()
+
+	if !watched || watchedInfo == nil {
+		w.scheduleBucketRecovery(bs.bucket.Name)
+		return
+	}
+	curInfo, err := os.Lstat(rootDir)
+	if err != nil || curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.IsDir() || !os.SameFile(watchedInfo, curInfo) {
+		w.scheduleBucketRecovery(bs.bucket.Name)
 	}
 }
 
@@ -632,9 +647,21 @@ func (w *Watcher) watchSingleDir(
 		absDir = filepath.Join(absDir, filepath.FromSlash(safeDir))
 	}
 
+	var expectedRootInfo os.FileInfo
+	if relDir == "" {
+		info, err := root.Stat(".")
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		expectedRootInfo = info
+	}
+
 	// Add the watch BEFORE listing directory entries so concurrent creates inside
 	// this directory cannot fall between ReadDir and fsnotify.Add.
-	if err := w.addDirWatch(bucketName, absDir); err != nil {
+	if err := w.addDirWatch(bucketName, absDir, expectedRootInfo); err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, fsnotify.ErrClosed) {
 			return nil
 		}
@@ -686,7 +713,7 @@ func (w *Watcher) inspectDirEntry(
 	}
 }
 
-func (w *Watcher) addDirWatch(bucketName, absDir string) error {
+func (w *Watcher) addDirWatch(bucketName, absDir string, expectedRootInfo os.FileInfo) error {
 	w.mu.Lock()
 	if !w.state.isRunning() || w.state.fsw == nil {
 		w.mu.Unlock()
@@ -701,16 +728,56 @@ func (w *Watcher) addDirWatch(bucketName, absDir string) error {
 		w.mu.Unlock()
 		return nil
 	}
+	if absDir == bs.rootDir {
+		return w.addBucketRootWatchLocked(bucketName, absDir, bs, expectedRootInfo)
+	}
 	if err := w.state.fsw.Add(absDir); err != nil {
 		w.mu.Unlock()
 		return err
 	}
 	bs.watchedDirs[absDir] = struct{}{}
-	if absDir == bs.rootDir {
-		if info, err := os.Lstat(absDir); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-			bs.rootInfo = info
-		}
+	hook := w.onDirWatched
+	w.mu.Unlock()
+
+	if hook != nil {
+		hook(bucketName, absDir)
 	}
+	return nil
+}
+
+// addBucketRootWatchLocked attaches an fsnotify watch to bs.rootDir while holding w.mu,
+// verifying via before/after Lstat + os.SameFile that the directory inode was not replaced
+// before or during fsw.Add. It always releases w.mu before returning.
+func (w *Watcher) addBucketRootWatchLocked(bucketName, absDir string, bs *bucketState, expectedRootInfo os.FileInfo) error {
+	beforeInfo, err := os.Lstat(absDir)
+	if err != nil {
+		w.mu.Unlock()
+		return err
+	}
+	if beforeInfo.Mode()&os.ModeSymlink != 0 || !beforeInfo.IsDir() ||
+		(expectedRootInfo != nil && !os.SameFile(expectedRootInfo, beforeInfo)) {
+		bs.rootInfo = nil
+		w.state.enqueueBucketRecovery(bucketName)
+		w.mu.Unlock()
+		return nil
+	}
+	if err := w.state.fsw.Add(absDir); err != nil {
+		w.mu.Unlock()
+		return err
+	}
+	if w.onAfterAddRootWatch != nil {
+		w.onAfterAddRootWatch(bucketName, absDir)
+	}
+	afterInfo, afterErr := os.Lstat(absDir)
+	if afterErr != nil || afterInfo.Mode()&os.ModeSymlink != 0 || !afterInfo.IsDir() || !os.SameFile(beforeInfo, afterInfo) {
+		_ = w.state.fsw.Remove(absDir)
+		bs.rootInfo = nil
+		w.state.enqueueBucketRecovery(bucketName)
+		w.mu.Unlock()
+		return nil
+	}
+	bs.watchedDirs[absDir] = struct{}{}
+	bs.rootInfo = afterInfo
 	hook := w.onDirWatched
 	w.mu.Unlock()
 
@@ -1008,12 +1075,6 @@ func (w *Watcher) drainWork() {
 		item := w.popNextWork()
 		switch item.kind {
 		case workNone:
-			w.mu.Lock()
-			hook := w.onWorkDrained
-			w.mu.Unlock()
-			if hook != nil {
-				hook()
-			}
 			return
 		case workOverflow:
 			w.runOverflowRecovery()

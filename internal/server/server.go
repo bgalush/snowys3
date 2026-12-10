@@ -80,9 +80,11 @@ type Server struct {
 	webhookClient        *webhook.Client
 	lock                 *layout.FileLock
 
-	closeOnce sync.Once
-	closeErr  error
-	draining  atomic.Bool
+	notifCloseOnce sync.Once
+	notifCloseErr  error
+	closeOnce      sync.Once
+	closeErr       error
+	draining       atomic.Bool
 }
 
 func New(ctx context.Context, cfg Config) (*Server, error) {
@@ -135,6 +137,9 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 
 	if err := dirs.ValidateVersion(); err != nil {
+		return nil, err
+	}
+	if err := bootstrap.ValidateExistingSQLiteSchema(ctx, dirs.DBPath()); err != nil {
 		return nil, err
 	}
 	if err := dirs.EnsureDBDir(); err != nil {
@@ -508,19 +513,28 @@ func (s *Server) Close() error {
 	return s.closeWithDeadline(time.Now().Add(s.shutdownTimeout()))
 }
 
+func (s *Server) drainNotifications(drainDeadline time.Time) error {
+	if s == nil || s.Notifications == nil || s.cfg.Telemetry.NotificationDispatcher != nil {
+		return nil
+	}
+	s.notifCloseOnce.Do(func() {
+		remaining := time.Until(drainDeadline)
+		drainCtx, cancel := context.WithDeadline(context.Background(), drainDeadline)
+		err := s.Notifications.Close(drainCtx)
+		cancel()
+		if err != nil {
+			s.logger().Warn("notification dispatcher graceful drain timed out", "remaining", max(remaining, 0).String(), "error", err)
+		}
+		s.notifCloseErr = err
+	})
+	return s.notifCloseErr
+}
+
 func (s *Server) closeWithDeadline(drainDeadline time.Time) error {
 	s.draining.Store(true)
 	s.closeOnce.Do(func() {
-		var notifErr, appErr, auditErr, lockErr error
-		if s.Notifications != nil && s.cfg.Telemetry.NotificationDispatcher == nil {
-			remaining := time.Until(drainDeadline)
-			drainCtx, cancel := context.WithDeadline(context.Background(), drainDeadline)
-			notifErr = s.Notifications.Close(drainCtx)
-			cancel()
-			if notifErr != nil {
-				s.logger().Warn("notification dispatcher graceful drain timed out", "remaining", max(remaining, 0).String(), "error", notifErr)
-			}
-		}
+		notifErr := s.drainNotifications(drainDeadline)
+		var appErr, auditErr, lockErr error
 		if s.App != nil {
 			s.checkpointWALOnShutdown()
 			appErr = s.App.Close()
@@ -1068,6 +1082,11 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	if !waitGroupWithTimeout(&bgWG, bgWaitBudget) {
 		s.logger().Warn("background workers did not exit within shutdown timeout", "timeout", bgWaitBudget.String())
 	}
+
+	// Drain queued bucket event notifications under the shared --shutdown-timeout
+	// deadline BEFORE running the shutdown backup so a slow VACUUM INTO never
+	// exhausts the notification drain budget.
+	_ = s.drainNotifications(drainDeadline)
 
 	s.runShutdownBackup()
 

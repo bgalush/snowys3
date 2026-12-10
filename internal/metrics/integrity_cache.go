@@ -24,8 +24,11 @@ type refreshCache struct {
 	mu                sync.RWMutex
 	ttl               time.Duration
 	nowFn             func() time.Time
+	integrityQueryFn  func(context.Context) (IntegritySummary, error)
 	bucketsUpdatedAt  time.Time
+	bucketsGen        uint64
 	integrityUpdated  time.Time
+	integrityGen      uint64
 	lastIntegritySnap IntegritySummary
 
 	bucketsRefreshMu   sync.Mutex
@@ -34,9 +37,34 @@ type refreshCache struct {
 
 func newRefreshCache(ttl time.Duration) refreshCache {
 	return refreshCache{
-		ttl:   ttl,
-		nowFn: time.Now,
+		ttl:              ttl,
+		nowFn:            time.Now,
+		integrityQueryFn: QueryIntegritySummary,
 	}
+}
+
+func (c *refreshCache) queryIntegrity(ctx context.Context) (IntegritySummary, error) {
+	c.mu.RLock()
+	fn := c.integrityQueryFn
+	c.mu.RUnlock()
+	if fn == nil {
+		return QueryIntegritySummary(ctx)
+	}
+	return fn(ctx)
+}
+
+func (c *refreshCache) currentBucketsGen() uint64 {
+	c.mu.RLock()
+	gen := c.bucketsGen
+	c.mu.RUnlock()
+	return gen
+}
+
+func (c *refreshCache) currentIntegrityGen() uint64 {
+	c.mu.RLock()
+	gen := c.integrityGen
+	c.mu.RUnlock()
+	return gen
 }
 
 func (c *refreshCache) now() time.Time {
@@ -64,34 +92,25 @@ func (c *refreshCache) isIntegrityFresh(now time.Time) (IntegritySummary, bool) 
 	return IntegritySummary{}, false
 }
 
-func (c *refreshCache) markBucketsUpdated(at time.Time) {
-	c.mu.Lock()
-	c.bucketsUpdatedAt = at
-	c.mu.Unlock()
-}
-
-func (c *refreshCache) markIntegrityUpdated(at time.Time, snap IntegritySummary) {
-	c.mu.Lock()
-	c.integrityUpdated = at
-	c.lastIntegritySnap = cloneIntegritySummary(snap)
-	c.mu.Unlock()
-}
-
 func (c *refreshCache) invalidateBuckets() {
 	c.mu.Lock()
+	c.bucketsGen++
 	c.bucketsUpdatedAt = time.Time{}
 	c.mu.Unlock()
 }
 
 func (c *refreshCache) invalidateIntegrity() {
 	c.mu.Lock()
+	c.integrityGen++
 	c.integrityUpdated = time.Time{}
 	c.mu.Unlock()
 }
 
 func (c *refreshCache) invalidateAll() {
 	c.mu.Lock()
+	c.bucketsGen++
 	c.bucketsUpdatedAt = time.Time{}
+	c.integrityGen++
 	c.integrityUpdated = time.Time{}
 	c.mu.Unlock()
 }
@@ -138,18 +157,35 @@ func (r *Registry) InvalidateCache() {
 }
 
 // RefreshBuckets lists all buckets from lister and synchronizes bucket gauges,
-// pruning any deleted bucket series and updating the cache timestamp.
+// pruning any deleted bucket series and updating the cache timestamp unless an
+// invalidation occurred while the listing was in flight.
 func (r *Registry) RefreshBuckets(ctx context.Context, lister BucketLister) error {
 	if r == nil || lister == nil {
 		return nil
 	}
 
+	r.cache.bucketsRefreshMu.Lock()
+	defer r.cache.bucketsRefreshMu.Unlock()
+	return r.refreshBucketsLocked(ctx, lister)
+}
+
+func (r *Registry) refreshBucketsLocked(ctx context.Context, lister BucketLister) error {
+	gen := r.cache.currentBucketsGen()
+
 	buckets, err := lister.ListBuckets(ctx)
 	if err != nil {
 		return fmt.Errorf("refresh bucket metrics: %w", err)
 	}
-	r.SyncBuckets(buckets)
-	r.cache.markBucketsUpdated(r.cache.now())
+	at := r.cache.now()
+
+	r.stateMu.Lock()
+	r.cache.mu.Lock()
+	if r.cache.bucketsGen == gen {
+		r.syncBucketsLocked(buckets)
+		r.cache.bucketsUpdatedAt = at
+	}
+	r.cache.mu.Unlock()
+	r.stateMu.Unlock()
 	return nil
 }
 
@@ -169,20 +205,37 @@ func (r *Registry) RefreshBucketsCached(ctx context.Context, lister BucketLister
 	if r.cache.isBucketsFresh(r.cache.now()) {
 		return nil
 	}
-	return r.RefreshBuckets(ctx, lister)
+	return r.refreshBucketsLocked(ctx, lister)
 }
 
 // RefreshIntegrity queries SQLite integrity counts and updates the registry's integrity gauges
-// and cached summary snapshot.
+// and cached summary snapshot unless an invalidation occurred while the query was in flight.
 func (r *Registry) RefreshIntegrity(ctx context.Context) (IntegritySummary, error) {
-	summary, err := QueryIntegritySummary(ctx)
+	if r == nil {
+		return QueryIntegritySummary(ctx)
+	}
+
+	r.cache.integrityRefreshMu.Lock()
+	defer r.cache.integrityRefreshMu.Unlock()
+	return r.refreshIntegrityLocked(ctx)
+}
+
+func (r *Registry) refreshIntegrityLocked(ctx context.Context) (IntegritySummary, error) {
+	gen := r.cache.currentIntegrityGen()
+
+	summary, err := r.cache.queryIntegrity(ctx)
 	if err != nil {
 		return IntegritySummary{}, err
 	}
-	if r != nil {
+	at := r.cache.now()
+
+	r.cache.mu.Lock()
+	if r.cache.integrityGen == gen {
 		r.SetIntegrityCounts(summary.CorruptedObjects, summary.CorruptedBlobs)
-		r.cache.markIntegrityUpdated(r.cache.now(), summary)
+		r.cache.integrityUpdated = at
+		r.cache.lastIntegritySnap = cloneIntegritySummary(summary)
 	}
+	r.cache.mu.Unlock()
 	return summary, nil
 }
 
@@ -202,7 +255,7 @@ func (r *Registry) RefreshIntegrityCached(ctx context.Context) (IntegritySummary
 	if cached, ok := r.cache.isIntegrityFresh(r.cache.now()); ok {
 		return cached, nil
 	}
-	return r.RefreshIntegrity(ctx)
+	return r.refreshIntegrityLocked(ctx)
 }
 
 // QueryIntegritySummary reads aggregate bucket, corruption, and latest verification state from SQLite.

@@ -12,7 +12,6 @@ import (
 	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/naming"
-	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/sqlitecommon"
 )
@@ -60,7 +59,24 @@ func (b *Backend) CreateBucket(ctx context.Context, in storage.CreateBucketInput
 	if in.ObjectLockEnabled {
 		versioningStatus = storage.VersioningEnabled
 	}
-	var bucketID int64
+
+	buildBucket := func(id int64) storage.Bucket {
+		return storage.Bucket{
+			ID:                id,
+			Name:              in.Name,
+			StorageType:       storage.StorageMemory,
+			OwnerID:           cloneInt64Ptr(in.OwnerID),
+			AnonymousAccess:   access,
+			CORSRules:         in.CORSRules,
+			VersioningStatus:  versioningStatus,
+			ObjectLockEnabled: in.ObjectLockEnabled,
+			PublicAccessBlock: in.PublicAccessBlock.Clone(),
+			MaxBytes:          in.MaxBytes,
+			MaxObjects:        in.MaxObjects,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		}
+	}
 
 	if b.gate != nil {
 		var corsPtr *string
@@ -68,8 +84,12 @@ func (b *Backend) CreateBucket(ctx context.Context, in storage.CreateBucketInput
 			cors := in.CORSRules
 			corsPtr = &cors
 		}
-		id, err := sqlitex.WriteValue(ctx, b.gate, func(txCtx context.Context) (int64, error) {
-			return db.Table("buckets").InsertGetID(txCtx, db.Values{
+		var (
+			bucketID int64
+			created  storage.Bucket
+		)
+		if err := b.gate.WriteWithPostCommit(ctx, func(txCtx context.Context) error {
+			id, insertErr := db.Table("buckets").InsertGetID(txCtx, db.Values{
 				"name":                       in.Name,
 				"storage_type":               string(storage.StorageMemory),
 				"owner_id":                   in.OwnerID,
@@ -86,47 +106,46 @@ func (b *Backend) CreateBucket(ctx context.Context, in storage.CreateBucketInput
 				"created_at":                 now,
 				"updated_at":                 now,
 			})
-		})
-		if err != nil {
+			if insertErr != nil {
+				return insertErr
+			}
+			bucketID = id
+			return nil
+		}, func() {
+			// Insert into the RAM map before releasing WriterGate so a concurrent
+			// bucket-config observer update cannot interleave between SQLite commit
+			// and RAM mirror creation.
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if existing, exists := b.buckets[in.Name]; exists && !existing.deleting {
+				created = cloneBucket(existing.bucket)
+				return
+			}
+			bkt := buildBucket(bucketID)
+			b.buckets[in.Name] = &memBucket{
+				bucket:  bkt,
+				tags:    map[string]string{},
+				objects: make(map[string][]*memObject),
+				uploads: make(map[string]*memUpload),
+			}
+			created = cloneBucket(bkt)
+		}); err != nil {
 			if db.IsUniqueViolation(err) {
 				return storage.Bucket{}, storage.ErrBucketAlreadyExists
 			}
 			return storage.Bucket{}, fmt.Errorf("create memory bucket in sqlite: %w", err)
 		}
-		bucketID = id
+		return created, nil
 	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if existing, exists := b.buckets[in.Name]; exists {
-		if b.gate == nil {
-			return storage.Bucket{}, storage.ErrBucketAlreadyExists
-		}
-		if !existing.deleting {
-			return cloneBucket(existing.bucket), nil
-		}
+	if existing, exists := b.buckets[in.Name]; exists && !existing.deleting {
+		return storage.Bucket{}, storage.ErrBucketAlreadyExists
 	}
-	if b.gate == nil {
-		b.nextBucketID++
-		bucketID = b.nextBucketID
-	}
-
-	bkt := storage.Bucket{
-		ID:                bucketID,
-		Name:              in.Name,
-		StorageType:       storage.StorageMemory,
-		OwnerID:           cloneInt64Ptr(in.OwnerID),
-		AnonymousAccess:   access,
-		CORSRules:         in.CORSRules,
-		VersioningStatus:  versioningStatus,
-		ObjectLockEnabled: in.ObjectLockEnabled,
-		PublicAccessBlock: in.PublicAccessBlock.Clone(),
-		MaxBytes:          in.MaxBytes,
-		MaxObjects:        in.MaxObjects,
-		CreatedAt:         now,
-		UpdatedAt:         now,
-	}
+	b.nextBucketID++
+	bkt := buildBucket(b.nextBucketID)
 	b.buckets[in.Name] = &memBucket{
 		bucket:  bkt,
 		tags:    map[string]string{},

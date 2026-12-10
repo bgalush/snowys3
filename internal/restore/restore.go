@@ -38,6 +38,7 @@ var (
 	knownMigrationNames  = defaultKnownMigrationNames
 	migrateStagedDB      = bootstrap.MigrateSQLiteFile
 	installSnapshotFn    = installSnapshot
+	renameDBFn           = func(dbRoot *os.Root, oldname, newname string) error { return dbRoot.Rename(oldname, newname) }
 )
 
 // Options configures an offline SQLite snapshot restore and storage reconciliation run.
@@ -401,6 +402,11 @@ func choosePreRestoreBackupName(dbRoot *os.Root, dbName string, now time.Time) (
 	return "", fmt.Errorf("exhausted pre-restore backup suffixes for timestamp %s", ts)
 }
 
+type movedSidecar struct {
+	live  string
+	aside string
+}
+
 func installSnapshot(dbRoot *os.Root, tmpName, dbName, dbDir string) error {
 	if err := layout.TightenFileIfExists(filepath.Join(dbDir, tmpName)); err != nil {
 		return fmt.Errorf("tighten staged snapshot permissions: %w", err)
@@ -409,15 +415,41 @@ func installSnapshot(dbRoot *os.Root, tmpName, dbName, dbDir string) error {
 		return fmt.Errorf("sync staged snapshot: %w", err)
 	}
 
-	for _, sidecar := range []string{dbName + "-wal", dbName + "-shm"} {
-		if err := dbRoot.Remove(sidecar); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove stale sqlite sidecar %s: %w", sidecar, err)
+	// Move live -wal/-shm sidecars aside BEFORE swapping the staged DB so a failed
+	// Rename can restore them intact without truncating the live database's WAL.
+	var moved []movedSidecar
+	for _, suffix := range []string{"-wal", "-shm"} {
+		live := dbName + suffix
+		aside := tmpName + ".aside" + suffix
+		if err := dbRoot.Rename(live, aside); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			for _, m := range moved {
+				_ = dbRoot.Rename(m.aside, m.live)
+			}
+			return fmt.Errorf("move aside live sqlite sidecar %s: %w", live, err)
+		}
+		moved = append(moved, movedSidecar{live: live, aside: aside})
+	}
+
+	if err := renameDBFn(dbRoot, tmpName, dbName); err != nil {
+		errs := []error{fmt.Errorf("install restored snapshot: %w", err)}
+		for _, m := range moved {
+			if rErr := dbRoot.Rename(m.aside, m.live); rErr != nil {
+				errs = append(errs, fmt.Errorf("restore live sqlite sidecar %s: %w", m.live, rErr))
+			}
+		}
+		return errors.Join(errs...)
+	}
+
+	// Remove the aside sidecar copies only AFTER the atomic DB rename succeeds.
+	for _, m := range moved {
+		if rmErr := dbRoot.Remove(m.aside); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("remove superseded sqlite sidecar %s: %w", m.aside, rmErr)
 		}
 	}
 
-	if err := dbRoot.Rename(tmpName, dbName); err != nil {
-		return fmt.Errorf("install restored snapshot: %w", err)
-	}
 	if err := syncRootFile(dbRoot, dbName); err != nil {
 		return fmt.Errorf("sync restored database: %w", err)
 	}

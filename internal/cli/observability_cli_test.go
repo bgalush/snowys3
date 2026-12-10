@@ -115,13 +115,17 @@ func (b *safeBuffer) String() string {
 	return b.buf.String()
 }
 
+func isolatedEmptyEnvCtx() context.Context {
+	return cli.WithEnvLookup(context.Background(), func(string) (string, bool) { return "", false })
+}
+
 func TestServeSuppressesBannerInJSONModeAndEmitsPureJSONStderr(t *testing.T) {
 	// Not parallel because it starts a real listener via cli.NewRootCmd and isolates env via t.Setenv.
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(homeDir, ".config"))
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(isolatedEmptyEnvCtx())
 	defer cancel()
 
 	var stdout, stderr safeBuffer
@@ -204,7 +208,7 @@ func TestRestoreStdoutPurityWithAuditStdoutAndJSONLogs(t *testing.T) {
 
 	dstDir := t.TempDir()
 	var stdout, stderr bytes.Buffer
-	code := cli.Execute([]string{
+	code := cli.ExecuteContext(isolatedEmptyEnvCtx(), []string{
 		"restore",
 		backupPath,
 		"--yes",
@@ -281,7 +285,7 @@ func TestOfflineRotateKeyAuditAndStructuredLogging(t *testing.T) {
 
 	auditFile := filepath.Join(t.TempDir(), "rotate-audit.jsonl")
 	var stdout, stderr bytes.Buffer
-	code := cli.Execute([]string{
+	code := cli.ExecuteContext(isolatedEmptyEnvCtx(), []string{
 		"encryption", "rotate", "--offline",
 		"--data-dir=" + dataDir,
 		"--master-key=" + newKey,

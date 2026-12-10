@@ -207,4 +207,44 @@ func TestExpensiveAdminEndpointsRateLimits(t *testing.T) {
 			"dry_run": true,
 		}).AssertOK()
 	})
+
+	t.Run("bucket lifecycle run rate limit", func(t *testing.T) {
+		t.Parallel()
+
+		client := tests.New(t)
+		admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "rl-lc-admin" })
+		member := client.Create(factories.User, func(u *models.User) { u.Username = "rl-lc-member" })
+
+		client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{
+			"name":         "rl-lc-bkt",
+			"storage_type": "cas",
+		}).AssertCreated()
+
+		for range 18 {
+			client.ActingAs(&member).PostJSON("/snowy/api/v1/buckets/rl-lc-bkt/lifecycle/run", map[string]any{
+				"dry_run": true,
+			}).AssertForbidden()
+		}
+
+		for range 15 {
+			client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/rl-lc-bkt/lifecycle/run", map[string]any{
+				"dry_run": true,
+			}).AssertOK()
+		}
+		res := client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/rl-lc-bkt/lifecycle/run", map[string]any{
+			"dry_run": true,
+		}).AssertTooManyRequests().
+			AssertHeaderPresent("Retry-After").
+			AssertHeader("X-RateLimit-Limit", "15").
+			AssertHeader("X-RateLimit-Remaining", "0").
+			AssertHeaderPresent("X-RateLimit-Reset")
+		if !strings.Contains(res.Body, "Too Many Attempts") {
+			t.Fatalf("unexpected 429 body: %s", res.Body)
+		}
+
+		client.Travel(2 * time.Minute)
+		client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/rl-lc-bkt/lifecycle/run", map[string]any{
+			"dry_run": true,
+		}).AssertOK()
+	})
 }

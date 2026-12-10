@@ -312,8 +312,8 @@ func (r *Registry) PruneBucket(bucketName string) {
 	r.stateMu.Lock()
 	delete(r.buckets, bucketName)
 	delete(r.lifecycleBuckets, bucketName)
-	r.stateMu.Unlock()
 	r.cache.invalidateBuckets()
+	r.stateMu.Unlock()
 }
 
 // SyncBuckets replaces all bucket-labeled gauges with the supplied snapshot,
@@ -323,6 +323,12 @@ func (r *Registry) SyncBuckets(buckets []storage.Bucket) {
 		return
 	}
 
+	r.stateMu.Lock()
+	r.syncBucketsLocked(buckets)
+	r.stateMu.Unlock()
+}
+
+func (r *Registry) syncBucketsLocked(buckets []storage.Bucket) {
 	next := make(map[string]bucketStats, len(buckets))
 	for _, b := range buckets {
 		if !naming.ValidBucketName(b.Name) {
@@ -335,14 +341,12 @@ func (r *Registry) SyncBuckets(buckets []storage.Bucket) {
 		}
 	}
 
-	r.stateMu.Lock()
 	r.buckets = next
 	for name := range r.lifecycleBuckets {
 		if _, ok := next[name]; !ok {
 			delete(r.lifecycleBuckets, name)
 		}
 	}
-	r.stateMu.Unlock()
 }
 
 // RecordLifecycleRun increments snowy_lifecycle_runs_total using a bounded outcome label ("success" | "error").
@@ -474,8 +478,8 @@ func (r *Registry) SetScrubberLastRun(t time.Time) {
 		utc := t.UTC()
 		r.scrubberLastRun = &utc
 	}
-	r.stateMu.Unlock()
 	r.cache.invalidateIntegrity()
+	r.stateMu.Unlock()
 }
 
 // ScrubberLastRun returns a copy of the latest recorded scrubber run timestamp, or nil if unset.
