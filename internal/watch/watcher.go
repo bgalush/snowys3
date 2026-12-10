@@ -245,7 +245,10 @@ type Watcher struct {
 	wg           sync.WaitGroup
 
 	// Unexported test synchronization hooks (nil in production).
-	onDirWatched        func(bucket, absDir string)
+	onDirWatched func(bucket, absDir string)
+	// onAfterAddRootWatch runs while Watcher.mu is held (immediately after fsw.Add
+	// on bs.rootDir and before the post-Add Lstat). Test hooks MUST perform raw
+	// filesystem operations only and MUST NOT re-enter Watcher methods that lock w.mu.
 	onAfterAddRootWatch func(bucket, absDir string)
 	onTimerScheduled    func(dk debounceKey)
 }
@@ -765,6 +768,7 @@ func (w *Watcher) addBucketRootWatchLocked(bucketName, absDir string, bs *bucket
 		w.mu.Unlock()
 		return err
 	}
+	// Test hook invoked while w.mu is held (raw filesystem ops only; must not re-enter Watcher).
 	if w.onAfterAddRootWatch != nil {
 		w.onAfterAddRootWatch(bucketName, absDir)
 	}

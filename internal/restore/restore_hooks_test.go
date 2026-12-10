@@ -183,6 +183,12 @@ func TestInstallSnapshotRestoresLiveSidecarsOnRenameFailure(t *testing.T) {
 		}
 	}
 
+	// Seed a stale aside sidecar from a simulated prior crashed restore to verify cleanup on success.
+	staleAside := filepath.Join(dirs.DBDir, dbName+".restore.priorcrash.tmp.aside-wal")
+	if err := os.WriteFile(staleAside, []byte("stale-aside"), 0o600); err != nil {
+		t.Fatalf("write stale aside sidecar: %v", err)
+	}
+
 	// Restoring normal rename succeeds, swaps the staged DB into place, and deletes aside sidecars.
 	renameDBFn = origRename
 	if err := installSnapshot(dbRoot, tmpName, dbName, dirs.DBDir); err != nil {

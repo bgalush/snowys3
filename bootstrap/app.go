@@ -634,9 +634,6 @@ func sqliteSchemaCheckDSN(dbPath string) string {
 	q.Set("mode", "ro")
 	q.Add("_pragma", "query_only(1)")
 	q.Add("_pragma", "busy_timeout(5000)")
-	if walInfo, err := os.Lstat(dbPath + "-wal"); err != nil || walInfo.Size() == 0 {
-		q.Set("immutable", "1")
-	}
 	u.RawQuery = q.Encode()
 	return u.String()
 }

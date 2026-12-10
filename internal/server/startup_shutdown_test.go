@@ -179,19 +179,29 @@ func TestServerRejectsPreV1AndFutureSQLiteSchemasBeforeStampingLayoutVersion(t *
 func TestCleanShutdownDrainsNotificationsBeforeShutdownBackup(t *testing.T) {
 	t.Parallel()
 
+	dataDir := t.TempDir()
+	expectedBackupDir := filepath.Join(dataDir, "backups")
+
 	var delivered atomic.Int64
+	var backupSeenDuringDelivery atomic.Bool
 	allowHTTP := true
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		// Simulate a slightly slow receiver so the notification is still in-flight
 		// when shutdown starts, verifying Notifications.Close completes cleanly
-		// under the shutdown timeout before runShutdownBackup runs.
+		// under the shutdown timeout BEFORE runShutdownBackup runs.
 		time.Sleep(150 * time.Millisecond)
+		if entries, err := os.ReadDir(expectedBackupDir); err == nil {
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), "snowy-") {
+					backupSeenDuringDelivery.Store(true)
+				}
+			}
+		}
 		delivered.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer receiver.Close()
 
-	dataDir := t.TempDir()
 	srv, err := server.New(context.Background(), server.Config{
 		Dev: false,
 		Storage: snowycfg.StorageConfig{
@@ -305,6 +315,9 @@ func TestCleanShutdownDrainsNotificationsBeforeShutdownBackup(t *testing.T) {
 
 	if got := delivered.Load(); got != 1 {
 		t.Fatalf("delivered notifications = %d, want 1", got)
+	}
+	if backupSeenDuringDelivery.Load() {
+		t.Fatal("shutdown backup file appeared before webhook notification delivery finished; notifications must drain before runShutdownBackup")
 	}
 
 	// Confirm the shutdown backup was also created cleanly after draining notifications.

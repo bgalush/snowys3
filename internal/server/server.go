@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -139,14 +140,8 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err := dirs.ValidateVersion(); err != nil {
 		return nil, err
 	}
-	if err := bootstrap.ValidateExistingSQLiteSchema(ctx, dirs.DBPath()); err != nil {
-		return nil, err
-	}
-	if err := dirs.EnsureDBDir(); err != nil {
-		return nil, err
-	}
 
-	lock, err := layout.AcquireLock(dirs.LockPath())
+	lock, err := acquireLockAndValidateExistingSchema(ctx, dirs)
 	if err != nil {
 		return nil, err
 	}
@@ -239,6 +234,33 @@ type runtimeServices struct {
 	audit         *audit.Dispatcher
 	notifications *notifications.Dispatcher
 	webhookClient *webhook.Client
+}
+
+// acquireLockAndValidateExistingSchema acquires <DBDir>/snowy.lock before
+// validating any pre-existing SQLite schema so no concurrent writer can race
+// the read-only schema check, and runs the check before EnsureDBDir stamps
+// .snowy-layout-version=1 on legacy pre-v1 directories.
+func acquireLockAndValidateExistingSchema(ctx context.Context, dirs layout.Dirs) (*layout.FileLock, error) {
+	if info, err := os.Stat(dirs.DBDir); err == nil && info.IsDir() {
+		lock, err := layout.AcquireLock(dirs.LockPath())
+		if err != nil {
+			return nil, err
+		}
+		if err := bootstrap.ValidateExistingSQLiteSchema(ctx, dirs.DBPath()); err != nil {
+			_ = lock.Release()
+			return nil, err
+		}
+		if err := dirs.EnsureDBDir(); err != nil {
+			_ = lock.Release()
+			return nil, err
+		}
+		return lock, nil
+	}
+
+	if err := dirs.EnsureDBDir(); err != nil {
+		return nil, err
+	}
+	return layout.AcquireLock(dirs.LockPath())
 }
 
 func resolveRuntimeServices(ctx context.Context, app *laravel.App, cfg Config) runtimeServices {
@@ -518,12 +540,12 @@ func (s *Server) drainNotifications(drainDeadline time.Time) error {
 		return nil
 	}
 	s.notifCloseOnce.Do(func() {
-		remaining := time.Until(drainDeadline)
-		drainCtx, cancel := context.WithDeadline(context.Background(), drainDeadline)
+		budget := remainingBudget(drainDeadline, 100*time.Millisecond)
+		drainCtx, cancel := context.WithTimeout(context.Background(), budget)
 		err := s.Notifications.Close(drainCtx)
 		cancel()
 		if err != nil {
-			s.logger().Warn("notification dispatcher graceful drain timed out", "remaining", max(remaining, 0).String(), "error", err)
+			s.logger().Warn("notification dispatcher graceful drain timed out", "timeout", budget.String(), "error", err)
 		}
 		s.notifCloseErr = err
 	})

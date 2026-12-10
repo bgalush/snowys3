@@ -432,6 +432,20 @@ func installSnapshot(dbRoot *os.Root, tmpName, dbName, dbDir string) error {
 		}
 		moved = append(moved, movedSidecar{live: live, aside: aside})
 	}
+	if len(moved) > 0 {
+		// Persist the sidecar renames before renaming the staged DB so a power
+		// loss cannot reorder the two renames and re-attach old WAL frames to
+		// the newly restored database file.
+		if err := layout.SyncDir(dbDir); err != nil {
+			errs := []error{fmt.Errorf("sync db dir after moving sidecars aside: %w", err)}
+			for _, m := range moved {
+				if rErr := dbRoot.Rename(m.aside, m.live); rErr != nil {
+					errs = append(errs, fmt.Errorf("restore live sqlite sidecar %s: %w", m.live, rErr))
+				}
+			}
+			return errors.Join(errs...)
+		}
+	}
 
 	if err := renameDBFn(dbRoot, tmpName, dbName); err != nil {
 		errs := []error{fmt.Errorf("install restored snapshot: %w", err)}
@@ -443,11 +457,15 @@ func installSnapshot(dbRoot *os.Root, tmpName, dbName, dbDir string) error {
 		return errors.Join(errs...)
 	}
 
-	// Remove the aside sidecar copies only AFTER the atomic DB rename succeeds.
+	// Remove the aside sidecar copies and sweep any stale aside sidecars from
+	// prior interrupted restores only AFTER the atomic DB rename succeeds.
 	for _, m := range moved {
 		if rmErr := dbRoot.Remove(m.aside); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			return fmt.Errorf("remove superseded sqlite sidecar %s: %w", m.aside, rmErr)
 		}
+	}
+	if err := sweepStaleAsideSidecars(dbRoot, dbDir, dbName); err != nil {
+		return err
 	}
 
 	if err := syncRootFile(dbRoot, dbName); err != nil {
@@ -455,6 +473,27 @@ func installSnapshot(dbRoot *os.Root, tmpName, dbName, dbDir string) error {
 	}
 	if err := layout.SyncDir(dbDir); err != nil {
 		return fmt.Errorf("sync db dir: %w", err)
+	}
+	return nil
+}
+
+func sweepStaleAsideSidecars(dbRoot *os.Root, dbDir, dbName string) error {
+	entries, err := os.ReadDir(dbDir)
+	if err != nil {
+		return fmt.Errorf("read db dir for stale aside sidecars: %w", err)
+	}
+	prefix := dbName + ".restore."
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		if !strings.HasSuffix(name, ".aside-wal") && !strings.HasSuffix(name, ".aside-shm") {
+			continue
+		}
+		if rmErr := dbRoot.Remove(name); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("remove stale aside sidecar %s: %w", name, rmErr)
+		}
 	}
 	return nil
 }

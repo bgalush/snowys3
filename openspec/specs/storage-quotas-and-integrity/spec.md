@@ -133,7 +133,7 @@ Under `--audit-mode=strict`, destructive background mutators (orphan sweeper and
 - **THEN** the sweeper and lifecycle worker fail the `"intent"` audit check, skip deleting any blobs or expiring any objects/versions/multiparts, emit a loud `slog.Error`, and successfully resume deletion on the next cycle once an audit sink recovers
 
 ### Requirement: Versioned On-Disk Layout and SQLite v1 Schema Contract
-SnowyS3 SHALL initialize a squashed v1 SQLite baseline (`PRAGMA user_version = 1`) enforcing `UNIQUE(bucket_id, key) WHERE is_latest = 1` on `objects`, `CHECK (enabled IN (0, 1))` on `webhooks`, operational indexes on `objects` and `blobs`, and omitting unused `cache` tables and `users.remember_token`. Active storage directories MUST carry atomic `0600` `.snowy-layout-version` markers (`{"version":1}`), and commands MUST fail fast on unsupported versions (`> 1`).
+SnowyS3 SHALL initialize a squashed v1 SQLite baseline (`PRAGMA user_version = 1`) enforcing `UNIQUE(bucket_id, key) WHERE is_latest = 1` on `objects`, `CHECK (enabled IN (0, 1))` on `webhooks`, operational indexes, and omitting unused `cache` tables and `users.remember_token`. Active directories MUST carry `0600` `.snowy-layout-version` markers (`{"version":1}`), and commands MUST fail fast on unsupported layout versions (`> 1`) or schemas (`user_version = 0` or `> 1`).
 
 #### Scenario: Fresh initialization stamps v1 layout markers and SQLite schema version
 - **WHEN** SnowyS3 initializes a new data directory (unified or split-volume) and runs baseline migrations
@@ -142,6 +142,10 @@ SnowyS3 SHALL initialize a squashed v1 SQLite baseline (`PRAGMA user_version = 1
 #### Scenario: Unsupported future on-disk layout version fails fast
 - **WHEN** a storage directory contains `.snowy-layout-version` with `{"version":2}` and `snowy serve`, `snowy restore`, or `snowy encryption rotate --offline` starts against it
 - **THEN** the command fails immediately with a clear unsupported-layout-version error before modifying SQLite or storage files
+
+#### Scenario: Pre-v1 or future SQLite schema fails fast before stamping layout markers
+- **WHEN** `snowy serve` or `snowy encryption rotate --offline` targets an existing populated SQLite database with `PRAGMA user_version = 0` (such as a pre-v1 0.x database or missing/unknown `migrations` rows) or `PRAGMA user_version > 1`
+- **THEN** the command fails immediately with an unsupported-schema-version error before stamping `.snowy-layout-version` markers or running migrations
 
 ### Requirement: Clean Shutdown WAL Checkpoint Hygiene
 On clean `snowy serve` shutdown (after draining HTTP requests, background workers, shutdown backup, and notifications, and before closing SQLite and releasing `db/snowy.lock`), the server MUST execute `PRAGMA wal_checkpoint(TRUNCATE)` so offline file copies of `db/snowy.sqlite` taken after stopping the server are self-contained without uncheckpointed `-wal`/`-shm` sidecars.

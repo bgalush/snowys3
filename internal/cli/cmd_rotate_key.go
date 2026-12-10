@@ -399,15 +399,16 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (out encryptio
 	if err := validateOfflineRotateDBPath(dbPath); err != nil {
 		return encryptionRotateResult{}, err
 	}
-	if err := bootstrap.ValidateExistingSQLiteSchema(cmd.Context(), dbPath); err != nil {
-		return encryptionRotateResult{}, err
-	}
 
 	lock, err := layout.AcquireLock(cfg.Dirs.LockPath())
 	if err != nil {
 		return encryptionRotateResult{}, err
 	}
 	defer func() { _ = lock.Release() }()
+
+	if err := bootstrap.ValidateExistingSQLiteSchema(cmd.Context(), dbPath); err != nil {
+		return encryptionRotateResult{}, err
+	}
 
 	if err := prepareOfflineSQLiteFiles(dbPath, cfg.DryRun); err != nil {
 		return encryptionRotateResult{}, err
