@@ -668,6 +668,23 @@ func (s *Store) CompleteMultipartUploadWithStatus(ctx context.Context, in Comple
 	if err != nil {
 		return Object{}, false, err
 	}
+	if in.Key != "" && in.UploadID != "" {
+		if bkt, bErr := b.GetBucket(ctx, in.Bucket); bErr == nil {
+			unlock, lockErr := s.completedMP.acquire(ctx, completedMultipartKey{
+				bucketID: bkt.ID,
+				key:      in.Key,
+				uploadID: in.UploadID,
+			})
+			if lockErr != nil {
+				return Object{}, false, lockErr
+			}
+			defer unlock()
+
+			if replayedObj, replayErr, hit := s.completedMP.lookup(date.Now(ctx).UTC(), bkt.ID, in); hit {
+				return replayedObj, true, replayErr
+			}
+		}
+	}
 	obj, err := b.CompleteMultipartUpload(ctx, in)
 	if err == nil {
 		if obj.VersionID == "" || obj.VersionID == NullVersionID {
@@ -675,13 +692,6 @@ func (s *Store) CompleteMultipartUploadWithStatus(ctx context.Context, in Comple
 		}
 		s.completedMP.record(date.Now(ctx).UTC(), in.Bucket, in, obj)
 		return obj, false, nil
-	}
-	if errors.Is(err, ErrNoSuchUpload) {
-		if bkt, bErr := b.GetBucket(ctx, in.Bucket); bErr == nil {
-			if replayedObj, replayErr, hit := s.completedMP.lookup(date.Now(ctx).UTC(), bkt.ID, in); hit {
-				return replayedObj, true, replayErr
-			}
-		}
 	}
 	return Object{}, false, err
 }

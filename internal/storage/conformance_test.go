@@ -2,13 +2,18 @@ package storage_test
 
 import (
 	"bytes"
-	"crypto/md5" // #nosec G501 -- SSE-C key MD5 test fixture
+	"context"
+	"crypto/md5" // #nosec G501 -- S3 Content-MD5/SSE-C key MD5 test fixture
 	"encoding/base64"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/storage/memory"
 )
 
 func TestStoreBucketOwnershipControlsAcrossBackends(t *testing.T) {
@@ -140,7 +145,8 @@ func TestStoreCompleteMultipartUploadIdempotency(t *testing.T) {
 				t.Fatalf("replayed object mismatch: got %+v, want %+v", obj2, obj1)
 			}
 
-			// Mismatched parts or preconditions MUST NOT replay (returns ErrNoSuchUpload).
+			// Mismatched parts or preconditions MUST NOT replay (returns ErrNoSuchUpload),
+			// even if unexpected SSE-C headers are supplied (no uploadID existence oracle).
 			badParts := completeIn
 			badParts.Parts = []storage.CompletePart{{
 				PartNumber:        1,
@@ -150,6 +156,20 @@ func TestStoreCompleteMultipartUploadIdempotency(t *testing.T) {
 			}}
 			if _, _, err := h.store.CompleteMultipartUploadWithStatus(h.ctx, badParts); !errors.Is(err, storage.ErrNoSuchUpload) {
 				t.Fatalf("mismatched parts retry err = %v, want ErrNoSuchUpload", err)
+			}
+
+			probeKey := bytes.Repeat([]byte{0x11}, 32)
+			probeSum := md5.Sum(probeKey) // #nosec G401 -- S3 SSE-C key MD5
+			badPartsWithSSEC := badParts
+			badPartsWithSSEC.SSECustomerAlgorithm = storage.SSEAlgorithmAES256
+			badPartsWithSSEC.SSECustomerKey = probeKey
+			badPartsWithSSEC.SSECustomerKeyMD5 = base64.StdEncoding.EncodeToString(probeSum[:])
+			wantSSEProbeErr := storage.ErrNoSuchUpload
+			if kind == storage.StorageFiletree {
+				wantSSEProbeErr = storage.ErrInvalidBucketState
+			}
+			if _, _, err := h.store.CompleteMultipartUploadWithStatus(h.ctx, badPartsWithSSEC); !errors.Is(err, wantSSEProbeErr) {
+				t.Fatalf("mismatched parts + SSE-C retry on plain upload err = %v, want %v", err, wantSSEProbeErr)
 			}
 
 			badPrecond := completeIn
@@ -250,6 +270,16 @@ func TestStoreCompleteMultipartUploadIdempotency(t *testing.T) {
 					t.Fatalf("CompleteMultipartUpload(SSE-C): %v", err)
 				}
 
+				// Wrong key + wrong parts MUST return ErrNoSuchUpload rather than 403.
+				badSSEAndParts := ssecComplete
+				badSSEAndParts.Parts = []storage.CompletePart{{PartNumber: 1, ETag: strings.Repeat("0", 32)}}
+				badSSEAndParts.SSECustomerKey = wrongKey
+				badSSEAndParts.SSECustomerKeyMD5 = wrongMD5
+				if _, _, err := h.store.CompleteMultipartUploadWithStatus(h.ctx, badSSEAndParts); !errors.Is(err, storage.ErrNoSuchUpload) {
+					t.Fatalf("SSE-C wrong-key + wrong-parts retry err = %v, want ErrNoSuchUpload", err)
+				}
+
+				// Matching parts + wrong key MUST reject with ErrSSECustomerKeyMismatch.
 				badSSE := ssecComplete
 				badSSE.SSECustomerKey = wrongKey
 				badSSE.SSECustomerKeyMD5 = wrongMD5
@@ -261,6 +291,200 @@ func TestStoreCompleteMultipartUploadIdempotency(t *testing.T) {
 				if err != nil || !replayedSSE {
 					t.Fatalf("SSE-C matching-key retry = (replayed=%v, err=%v), want (true, nil)", replayedSSE, err)
 				}
+			}
+		})
+	}
+}
+
+type blockingCompleteBackend struct {
+	storage.CoreBackend
+	calls   atomic.Int32
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingCompleteBackend) CompleteMultipartUpload(ctx context.Context, in storage.CompleteMultipartUploadInput) (storage.Object, error) {
+	if b.calls.Add(1) == 1 {
+		close(b.entered)
+		<-b.release
+	}
+	return b.CoreBackend.CompleteMultipartUpload(ctx, in)
+}
+
+func TestStoreCompleteMultipartUploadConcurrentRetry(t *testing.T) {
+	t.Parallel()
+	h := newRouterHarness(t)
+
+	t.Run("in_flight_singleflight_and_cancel", func(t *testing.T) {
+		ctx := h.ctx
+		blocking := &blockingCompleteBackend{
+			CoreBackend: memory.New(nil, nil),
+			entered:     make(chan struct{}),
+			release:     make(chan struct{}),
+		}
+		store := storage.NewStore(nil, nil, blocking)
+
+		if _, err := store.CreateBucket(ctx, storage.CreateBucketInput{
+			Name:        "mp-inflight",
+			StorageType: storage.StorageMemory,
+		}); err != nil {
+			t.Fatalf("CreateBucket: %v", err)
+		}
+		up, err := store.CreateMultipartUpload(ctx, storage.CreateMultipartUploadInput{
+			Bucket: "mp-inflight",
+			Key:    "race.bin",
+		})
+		if err != nil {
+			t.Fatalf("CreateMultipartUpload: %v", err)
+		}
+		payload := []byte("concurrent in-flight multipart payload")
+		part, err := store.UploadPart(ctx, storage.UploadPartInput{
+			Bucket:        "mp-inflight",
+			Key:           "race.bin",
+			UploadID:      up.UploadID,
+			PartNumber:    1,
+			ContentLength: int64(len(payload)),
+			Body:          bytes.NewReader(payload),
+		})
+		if err != nil {
+			t.Fatalf("UploadPart: %v", err)
+		}
+		in := storage.CompleteMultipartUploadInput{
+			Bucket:   "mp-inflight",
+			Key:      "race.bin",
+			UploadID: up.UploadID,
+			Parts:    []storage.CompletePart{{PartNumber: 1, ETag: part.ETag}},
+		}
+
+		type result struct {
+			obj      storage.Object
+			replayed bool
+			err      error
+		}
+		firstCh := make(chan result, 1)
+		go func() {
+			obj, replayed, cErr := store.CompleteMultipartUploadWithStatus(ctx, in)
+			firstCh <- result{obj: obj, replayed: replayed, err: cErr}
+		}()
+
+		<-blocking.entered
+
+		// Second identical caller arrives while first is still inside the backend.
+		secondCh := make(chan result, 1)
+		go func() {
+			obj, replayed, cErr := store.CompleteMultipartUploadWithStatus(ctx, in)
+			secondCh <- result{obj: obj, replayed: replayed, err: cErr}
+		}()
+
+		// Third caller with a short timeout cancels cleanly while waiting on the gate.
+		cancelCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+		defer cancel()
+		if _, _, cErr := store.CompleteMultipartUploadWithStatus(cancelCtx, in); !errors.Is(cErr, context.DeadlineExceeded) {
+			t.Fatalf("cancelled waiter err = %v, want context.DeadlineExceeded", cErr)
+		}
+
+		close(blocking.release)
+
+		r1 := <-firstCh
+		r2 := <-secondCh
+		if r1.err != nil || r1.replayed {
+			t.Fatalf("first completion = (%+v, replayed=%v, err=%v), want (obj, false, nil)", r1.obj, r1.replayed, r1.err)
+		}
+		if r2.err != nil || !r2.replayed {
+			t.Fatalf("second concurrent retry = (%+v, replayed=%v, err=%v), want (obj, true, nil)", r2.obj, r2.replayed, r2.err)
+		}
+		if r2.obj.ETag != r1.obj.ETag || r2.obj.VersionID != r1.obj.VersionID {
+			t.Fatalf("replayed object mismatch: got %+v, want %+v", r2.obj, r1.obj)
+		}
+		if got := blocking.calls.Load(); got != 1 {
+			t.Fatalf("backend CompleteMultipartUpload calls = %d, want 1", got)
+		}
+	})
+
+	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageFiletree, storage.StorageMemory} {
+		t.Run("parallel_fanout_"+string(kind), func(t *testing.T) {
+			bucket := "mp-race-" + string(kind)
+			if _, err := h.store.CreateBucket(h.ctx, storage.CreateBucketInput{
+				Name:        bucket,
+				StorageType: kind,
+			}); err != nil {
+				t.Fatalf("CreateBucket(%s): %v", bucket, err)
+			}
+			up, err := h.store.CreateMultipartUpload(h.ctx, storage.CreateMultipartUploadInput{
+				Bucket:            bucket,
+				Key:               "fanout.bin",
+				ChecksumAlgorithm: storage.ChecksumSHA256,
+			})
+			if err != nil {
+				t.Fatalf("CreateMultipartUpload: %v", err)
+			}
+			payload := bytes.Repeat([]byte("R"), 64*1024)
+			part, err := h.store.UploadPart(h.ctx, storage.UploadPartInput{
+				Bucket:        bucket,
+				Key:           "fanout.bin",
+				UploadID:      up.UploadID,
+				PartNumber:    1,
+				ContentLength: int64(len(payload)),
+				Body:          bytes.NewReader(payload),
+				Checksum:      storage.ChecksumSpec{Algorithm: storage.ChecksumSHA256},
+			})
+			if err != nil {
+				t.Fatalf("UploadPart: %v", err)
+			}
+			in := storage.CompleteMultipartUploadInput{
+				Bucket:   bucket,
+				Key:      "fanout.bin",
+				UploadID: up.UploadID,
+				Parts: []storage.CompletePart{{
+					PartNumber:        1,
+					ETag:              part.ETag,
+					ChecksumAlgorithm: storage.ChecksumSHA256,
+					ChecksumValue:     part.Checksum.Value,
+				}},
+			}
+
+			const workers = 8
+			start := make(chan struct{})
+			type outcome struct {
+				obj      storage.Object
+				replayed bool
+				err      error
+			}
+			results := make([]outcome, workers)
+			var wg sync.WaitGroup
+			for i := range workers {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					obj, replayed, cErr := h.store.CompleteMultipartUploadWithStatus(h.ctx, in)
+					results[idx] = outcome{obj: obj, replayed: replayed, err: cErr}
+				}(i)
+			}
+			close(start)
+			wg.Wait()
+
+			var firstCount, replayCount int
+			var wantETag string
+			var wantChecksum storage.ChecksumValues
+			for i, r := range results {
+				if r.err != nil {
+					t.Fatalf("worker %d err = %v, want nil", i, r.err)
+				}
+				if wantETag == "" {
+					wantETag = r.obj.ETag
+					wantChecksum = r.obj.Checksum
+				} else if r.obj.ETag != wantETag || r.obj.Checksum != wantChecksum {
+					t.Fatalf("worker %d object mismatch: got (%q, %+v), want (%q, %+v)", i, r.obj.ETag, r.obj.Checksum, wantETag, wantChecksum)
+				}
+				if r.replayed {
+					replayCount++
+				} else {
+					firstCount++
+				}
+			}
+			if firstCount != 1 || replayCount != workers-1 {
+				t.Fatalf("firstCount=%d replayCount=%d, want 1 and %d", firstCount, replayCount, workers-1)
 			}
 		})
 	}

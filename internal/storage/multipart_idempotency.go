@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"maps"
 	"slices"
 	"sync"
@@ -18,6 +19,11 @@ type completedMultipartKey struct {
 	uploadID string
 }
 
+type uploadGate struct {
+	sem  chan struct{}
+	refs int
+}
+
 type completedMultipartEntry struct {
 	key                  completedMultipartKey
 	bucketName           string
@@ -31,12 +37,14 @@ type completedMultipartEntry struct {
 }
 
 // completedMultipartCache retains a bounded, TTL-expiring record of recently completed
-// multipart uploads so identical network retries of CompleteMultipartUpload return the
-// original result idempotently across cas, filetree, and memory without re-mutating state.
+// multipart uploads and serializes concurrent duplicate completions for the same
+// (bucketID, key, uploadID) so identical retries return the original result idempotently
+// across cas, filetree, and memory without re-mutating state.
 type completedMultipartCache struct {
 	mu      sync.Mutex
 	entries map[completedMultipartKey]*completedMultipartEntry
 	order   []completedMultipartKey
+	gates   map[completedMultipartKey]*uploadGate
 	maxSize int
 	ttl     time.Duration
 }
@@ -44,8 +52,46 @@ type completedMultipartCache struct {
 func newCompletedMultipartCache() *completedMultipartCache {
 	return &completedMultipartCache{
 		entries: make(map[completedMultipartKey]*completedMultipartEntry),
+		gates:   make(map[completedMultipartKey]*uploadGate),
 		maxSize: completedMultipartCacheMaxEntries,
 		ttl:     completedMultipartCacheTTL,
+	}
+}
+
+// acquire serializes concurrent CompleteMultipartUpload calls for the same
+// (bucketID, key, uploadID) while respecting context cancellation.
+func (c *completedMultipartCache) acquire(ctx context.Context, k completedMultipartKey) (func(), error) {
+	if c == nil || k.bucketID <= 0 || k.key == "" || k.uploadID == "" {
+		return func() {}, nil
+	}
+
+	c.mu.Lock()
+	g := c.gates[k]
+	if g == nil {
+		g = &uploadGate{sem: make(chan struct{}, 1)}
+		c.gates[k] = g
+	}
+	g.refs++
+	c.mu.Unlock()
+
+	releaseRef := func() {
+		c.mu.Lock()
+		g.refs--
+		if g.refs == 0 {
+			delete(c.gates, k)
+		}
+		c.mu.Unlock()
+	}
+
+	select {
+	case g.sem <- struct{}{}:
+		return func() {
+			<-g.sem
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
 	}
 }
 
@@ -124,16 +170,6 @@ func (c *completedMultipartCache) lookup(now time.Time, bucketID int64, in Compl
 	recordedPreconds := clonePreconditions(entry.destPreconditions)
 	c.mu.Unlock()
 
-	if err := ValidateCompleteMultipartSSECustomer(
-		recordedObj.SSECustomerAlgorithm,
-		recordedObj.SSECustomerKeyMD5,
-		in.SSECustomerAlgorithm,
-		in.SSECustomerKey,
-		in.SSECustomerKeyMD5,
-	); err != nil {
-		return Object{}, err, true
-	}
-
 	if !completePartsEqual(recordedParts, in.Parts) {
 		return Object{}, nil, false
 	}
@@ -144,6 +180,15 @@ func (c *completedMultipartCache) lookup(now time.Time, bucketID int64, in Compl
 	}
 	if !preconditionsEqual(recordedPreconds, in.DestinationPreconditions) {
 		return Object{}, nil, false
+	}
+	if err := ValidateCompleteMultipartSSECustomer(
+		recordedObj.SSECustomerAlgorithm,
+		recordedObj.SSECustomerKeyMD5,
+		in.SSECustomerAlgorithm,
+		in.SSECustomerKey,
+		in.SSECustomerKeyMD5,
+	); err != nil {
+		return Object{}, err, true
 	}
 	return recordedObj, nil, true
 }
