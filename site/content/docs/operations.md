@@ -181,24 +181,24 @@ When `--master-key` (`SNOWY_SERVER_MASTER_KEY` / `SNOWY_SERVER_MASTER_KEY_FILE`)
 4. **Verify idempotency and retire the old key:**
    Run `snowy encryption rotate -o json` once more and confirm `"rewrapped_blobs": 0`, `"rewrapped_credentials": 0`, and `"rewrapped_webhooks": 0`. Then remove `SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE` (`--previous-master-keys`), restart `snowy serve`, and securely destroy the retired key material.
 
-### Option B: Offline / Incident Rotation (`snowy rotate-key`)
+### Option B: Offline / Incident Rotation (`snowy encryption rotate --offline`)
 
-For planned maintenance windows or incident recovery where `snowy serve` is stopped, rotate directly on the host using the offline `snowy rotate-key` command:
+For planned maintenance windows or incident recovery where `snowy serve` is stopped, rotate directly on the host using the offline `snowy encryption rotate --offline` command:
 
 ```sh
 # 1. Stop snowy serve so db/snowy.lock is released
 sudo systemctl stop snowy.service
 
-# 2. Re-wrap all DEKs and S3 credential envelopes offline (supports split-dir flags too)
+# 2. Re-wrap all DEKs, S3 credential envelopes, and webhook secrets offline (supports --data-dir / --db-dir)
 SNOWY_SERVER_MASTER_KEY_FILE=/etc/snowy/master-key-v2 \
 SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE=/etc/snowy/master-key-v1 \
-snowy rotate-key --data-dir /var/lib/snowy -o json
+snowy encryption rotate --offline --data-dir /var/lib/snowy -o json
 
 # 3. Point /etc/snowy/snowy.env solely at master-key-v2 and start snowy serve
 sudo systemctl start snowy.service
 ```
 
-- `snowy rotate-key` acquires the exclusive `<DBDir>/snowy.lock` (failing fast if `snowy serve` is still running), runs pre-flight regular-file/symlink/permission checks before opening SQLite, requires distinct persistent `--master-key` and `--previous-master-keys` (prefer `SNOWY_SERVER_MASTER_KEY_FILE` and `SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE` over argv flags to avoid exposing keys in process listings or shell history), supports `--dry-run` (opening SQLite in `query_only` mode with no row updates or file-mode changes), continues past undecryptable rows while reporting committed progress and up to 100 failed row IDs/names per category on stderr, and outputs `{rewrapped_blobs, rewrapped_credentials, rewrapped_webhooks, skipped_current}`.
+- `snowy encryption rotate --offline` acquires the exclusive `<DBDir>/snowy.lock` (failing fast if `snowy serve` is still running), runs pre-flight regular-file/symlink/permission checks before opening SQLite, requires distinct persistent `--master-key` and `--previous-master-keys` (prefer `SNOWY_SERVER_MASTER_KEY_FILE` and `SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE` over argv flags to avoid exposing keys in process listings or shell history), supports `--dry-run` (opening SQLite in `query_only` mode with no row updates or file-mode changes), continues past undecryptable rows while reporting committed progress and up to 100 failed row IDs/names per category on stderr, and outputs `{rewrapped_blobs, rewrapped_credentials, rewrapped_webhooks, skipped_current}`.
 
 {{< callout type="info" >}}
 **What about `SSE-C` objects and `--audit-redact-pii=hmac`?** Because SnowyS3 never persists customer-provided keys (`wrapped_dek IS NULL`), `SSE-C` objects are unaffected by server master key rotation—rotate a customer's `SSE-C` key via S3 `CopyObject` with `--sse-c-copy-source-key-file` and `--sse-c-key-file`. Note that `--audit-redact-pii=hmac` derives its HMAC key from the active `--master-key`, so after rotating `--master-key` new audit records will hash under the new key; pass either the current or archived key to `snowy audit hash` when searching historical logs.

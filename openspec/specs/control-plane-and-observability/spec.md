@@ -248,7 +248,7 @@ Outbound webhooks SHALL use `internal/webhook.Client` enforcing HTTPS-by-default
 - **THEN** audited operations continue succeeding with both `"intent"` and `"outcome"` records written to `stdout`, `/snowy/readyz` stays `200 OK`, and `snowy_audit_sink_errors_total{sink="file"}` increments
 
 #### Scenario: Background reapers, scan workflow, declarative bootstrap, and offline rotate-key emit system_mutation audits
-- **WHEN** `ReapExpiredMultipartUploads`, `ReapExpiredS3Credentials`, `ScanBucketWorkflow`, startup declarative bootstrap, or offline `snowy rotate-key` execute with auditing enabled
+- **WHEN** `ReapExpiredMultipartUploads`, `ReapExpiredS3Credentials`, `ScanBucketWorkflow`, startup declarative bootstrap, or offline `snowy encryption rotate --offline` execute with auditing enabled
 - **THEN** each emits structured `system_mutation` audit events (with pre-execution `intent` checks in strict mode) and surfaces any `EmitOutcome` failures via metrics and diagnostic logs
 
 ### Requirement: Hard-Coded Audit Secret Denylist and HKDF-SHA256 PII Redaction

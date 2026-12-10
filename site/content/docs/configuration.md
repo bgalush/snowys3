@@ -3,7 +3,7 @@ title: Configuration Reference
 weight: 2
 ---
 
-SnowyS3 strictly separates **host/server configuration** (`snowy serve` / `snowy restore` / `snowy rotate-key` / `snowy audit hash`) from **client configuration** (remote Control-Plane and `snowy s3` commands):
+SnowyS3 strictly separates **host/server configuration** (`snowy serve` / `snowy restore` / `snowy encryption rotate --offline` / `snowy audit hash`) from **client configuration** (remote Control-Plane and `snowy s3` commands):
 
 - **Server (`snowy serve`):** Configured exclusively via CLI flags mapped 1:1 to `SNOWY_SERVER_*` environment variables (with `*_FILE` support for secrets). There is no `server.yaml` file and SnowyS3 never loads unprefixed `.env` globals.
 - **Client (`snowy <cmd>` / `snowy s3`):** Configured via CLI flags, `SNOWY_*` environment variables, and `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`~/.config/snowy/profiles.yaml`).
@@ -144,31 +144,34 @@ Outside `--dev` mode, SnowyS3 fails closed on unsafe encryption configurations:
 
 ---
 
-## Offline Host Flags (`snowy restore`, `snowy rotate-key` & `snowy audit hash`)
+## Offline Host Flags (`snowy restore`, `snowy encryption rotate --offline` & `snowy audit hash`)
 
-`snowy restore` and `snowy rotate-key` accept the same split-volume directory flags and `SNOWY_SERVER_*_DIR` environment variables as `snowy serve` (and never inherit client `--addr`, `--token`, or `--profile` flags):
+`snowy restore` accepts the same split-volume directory flags and `SNOWY_SERVER_*_DIR` environment variables as `snowy serve` (and never inherits client `--addr`, `--token`, or `--profile` flags); `snowy encryption rotate --offline` accepts `--data-dir` and `--db-dir`:
 
 - `--data-dir` (`SNOWY_SERVER_DATA_DIR`)
 - `--db-dir` (`SNOWY_SERVER_DB_DIR`)
-- `--cas-dir` (`SNOWY_SERVER_CAS_DIR`)
-- `--buckets-dir` (`SNOWY_SERVER_BUCKETS_DIR`)
-- `--backup-dir` (`SNOWY_SERVER_BACKUP_DIR`)
+- `--cas-dir` (`SNOWY_SERVER_CAS_DIR`, `snowy serve` / `snowy restore`)
+- `--buckets-dir` (`SNOWY_SERVER_BUCKETS_DIR`, `snowy serve` / `snowy restore`)
+- `--backup-dir` (`SNOWY_SERVER_BACKUP_DIR`, `snowy serve` / `snowy restore`)
 
 Additional command-specific flags:
 
 - **`snowy restore <snapshot-file>`:**
   - `-y`, `--yes` — Confirm restore without interactive prompt.
+  - `-o`, `--output` (`table` | `json` | `yaml`, default `table`) & `-q`, `--quiet` — Structured or silent output (honors `SNOWY_OUTPUT`).
   - `--log-level` (`SNOWY_SERVER_LOG_LEVEL`, default `info`), `--log-format` (`SNOWY_SERVER_LOG_FORMAT`, default `json`) — Configure `run_id`-correlated `slog` diagnostics emitted to `stderr`.
   - `--audit-level` (`SNOWY_SERVER_AUDIT_LEVEL`, default `mutations`), `--audit-log-path` (`SNOWY_SERVER_AUDIT_LOG_PATH`), `--audit-stdout` (`SNOWY_SERVER_AUDIT_STDOUT`, default `false`) — Record the `run_id`-correlated `system_mutation` (`Restore.Run`) JSONL audit event (writes to `stdout` when `--audit-log-path` is unset, or to `--audit-log-path` when set unless `--audit-stdout=true` is also passed).
-- **`snowy rotate-key`:**
+- **`snowy encryption rotate --offline`:**
+  - `--offline` — Operate directly on the local SQLite database instead of calling the Control Plane (mutually exclusive with `--addr`, `--token`, `--profile`, `--ca-cert`, and `--insecure`).
   - `--master-key` / `--master-key-file` (`SNOWY_SERVER_MASTER_KEY` / `SNOWY_SERVER_MASTER_KEY_FILE`) — New persistent master key to wrap envelopes onto (required; redacted from logs/errors).
   - `--previous-master-keys` / `--previous-master-keys-file` (`SNOWY_SERVER_PREVIOUS_MASTER_KEYS` / `SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE`) — Comma-separated previous master key(s) used to unwrap existing envelopes (required; redacted from logs/errors).
-  - `-o`, `--output` (`table` | `json` | `yaml`, default `table`) — Rotation summary output format.
+  - `--dry-run` — Preview rotation counts in SQLite `query_only` mode without mutating rows.
+  - `-o`, `--output` (`table` | `json` | `yaml`, default `table`) & `-q`, `--quiet` — Rotation summary output format.
 - **`snowy audit hash [value]`:** Strictly offline host hash utility (never accesses `--data-dir`, SQLite, or the network):
   - `--stdin` — Read newline-delimited values from `stdin` and print one `hmac-sha256:<hex>` digest per line.
   - `--master-key` (`SNOWY_SERVER_MASTER_KEY`) — Persistent master key used to derive the `"snowys3-audit-pii-hmac-v1"` HMAC key (redacted from logs/errors).
   - `--master-key-file` (`SNOWY_SERVER_MASTER_KEY_FILE`) — Path to file containing the persistent master key (whitespace trimmed).
-  - `--json` / `-o`, `--output` (`text` | `json` | `yaml`, default `text`) — Format output as plain digest lines (`text`) or structured `{value, hash}` objects (`json`/`yaml`).
+  - `-o`, `--output` (`table` | `json` | `yaml`, default `table`, honors `SNOWY_OUTPUT`) & `-q`, `--quiet` — Format output as plain digest lines (`table`/`-q`) or structured `{value, hash}` objects (`json`/`yaml`).
 
 ---
 
@@ -182,7 +185,7 @@ Additional command-specific flags:
 | `SNOWY_CA_CERT` | `--ca-cert` | Control Plane & `snowy s3` | Custom CA certificate PEM file path. |
 | `SNOWY_INSECURE` | `--insecure` | Control Plane & `snowy s3` | Skip TLS certificate verification (`true`/`false`). |
 | `SNOWY_OUTPUT` | `-o`, `--output` | Control Plane & `snowy s3` | Output format: `table`, `json`, or `yaml`. |
-| `SNOWY_ACCESS_KEY_ID` | *(profile)* | `snowy s3` | S3 Access Key ID (falls back to `AWS_ACCESS_KEY_ID` if unset). |
-| `SNOWY_SECRET_ACCESS_KEY` | *(profile)* | `snowy s3` | S3 Secret Access Key (falls back to `AWS_SECRET_ACCESS_KEY` if unset). |
-| `SNOWY_SESSION_TOKEN` | *(profile)* | `snowy s3` | Optional S3 Session Token (falls back to `AWS_SESSION_TOKEN` if unset). |
+| `SNOWY_ACCESS_KEY_ID` | `--access-key` | `snowy s3` | S3 Access Key ID (falls back to `AWS_ACCESS_KEY_ID` if unset). |
+| `SNOWY_SECRET_ACCESS_KEY` | `--secret-key` | `snowy s3` | S3 Secret Access Key (falls back to `AWS_SECRET_ACCESS_KEY` if unset). |
+| `SNOWY_SESSION_TOKEN` | `--session-token` | `snowy s3` | Optional S3 Session Token (falls back to `AWS_SESSION_TOKEN` if unset). |
 | `XDG_CONFIG_HOME` | — | Client profiles | Base config directory (`$XDG_CONFIG_HOME/snowy/profiles.yaml`). Defaults to `$HOME/.config`. |

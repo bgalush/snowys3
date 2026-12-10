@@ -39,8 +39,57 @@ func ParseOutputFormat(raw string) (OutputFormat, error) {
 	case OutputYAML:
 		return OutputYAML, nil
 	default:
-		return "", fmt.Errorf("invalid output format %q: expected table, json, or yaml", raw)
+		return "", usageErrorf("invalid output format %q: expected table, json, or yaml", raw)
 	}
+}
+
+// WriteQuietList writes one primary identifier per line for -q/--quiet list mode.
+func WriteQuietList(out io.Writer, ids []string) error {
+	for _, id := range ids {
+		if _, err := fmt.Fprintln(out, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// isQuiet reports whether -q/--quiet is enabled on cmd or its ancestors.
+func isQuiet(cmd *cobra.Command) bool {
+	if cmd == nil {
+		return false
+	}
+	f := lookupCmdFlagAny(cmd, "quiet")
+	if f == nil {
+		return false
+	}
+	return strings.EqualFold(f.Value.String(), "true")
+}
+
+// resolveCmdOutputFormat resolves -o/--output or SNOWY_OUTPUT for commands that bind -o/--output.
+func resolveCmdOutputFormat(cmd *cobra.Command) (OutputFormat, error) {
+	raw := ""
+	if f := lookupCmdFlagAny(cmd, "output"); f != nil && f.Changed {
+		raw = f.Value.String()
+	} else {
+		lookup := lookupEnv(cmd)
+		if lookup == nil {
+			lookup = os.LookupEnv
+		}
+		if v, ok := lookup("SNOWY_OUTPUT"); ok && strings.TrimSpace(v) != "" {
+			raw = v
+		}
+	}
+	return ParseOutputFormat(raw)
+}
+
+func bindOutputAndQuietFlags(cmd *cobra.Command, persistent bool) {
+	fs := cmd.Flags()
+	if persistent {
+		fs = cmd.PersistentFlags()
+	}
+	fs.StringP("output", "o", "", "Output format: table, json, or yaml (SNOWY_OUTPUT)")
+	fs.BoolP("quiet", "q", false, "Suppress non-essential output")
+	_ = cmd.RegisterFlagCompletionFunc("output", completeOutputFormats)
 }
 
 // SupportsColor reports whether ANSI escapes are permitted for out.
@@ -127,7 +176,7 @@ func WriteKeyValueTable(out io.Writer, lookup envLookup, pairs [][2]string) erro
 }
 
 // WriteEmptyList handles empty list output per spec:
-// - table: writes "No <resources> found.\n" to stderr and nothing to stdout.
+// - table: writes "No <resources> found.\n" to stderr (unless -q/--quiet) and nothing to stdout.
 // - json/yaml: writes "[]\n" to stdout.
 func WriteEmptyList(cmd *cobra.Command, format OutputFormat, resourcePlural string) error {
 	switch format {
@@ -135,10 +184,13 @@ func WriteEmptyList(cmd *cobra.Command, format OutputFormat, resourcePlural stri
 		_, err := fmt.Fprintln(cmd.OutOrStdout(), "[]")
 		return err
 	case OutputTable:
+		if isQuiet(cmd) {
+			return nil
+		}
 		_, err := fmt.Fprintf(cmd.ErrOrStderr(), "No %s found.\n", resourcePlural)
 		return err
 	default:
-		return fmt.Errorf("unsupported output format %q", format)
+		return usageErrorf("unsupported output format %q", format)
 	}
 }
 
@@ -188,7 +240,7 @@ func ConfirmDestructive(cmd *cobra.Command, yes bool, prompt string) error {
 		return nil
 	}
 	if !isTerminalReader(cmd.InOrStdin()) {
-		return errors.New("confirmation required; pass -y/--yes in non-interactive mode")
+		return usageError("confirmation required; pass -y/--yes in non-interactive mode")
 	}
 
 	if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "%s [y/N]: ", prompt); err != nil {

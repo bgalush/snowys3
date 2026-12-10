@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -22,6 +21,10 @@ func newBucketPublicAccessBlockCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "public-access-block",
 		Short: "Manage S3 Public Access Block configuration on a bucket",
+		Long:  "Inspect, set, or remove the four S3 Public Access Block flags on a bucket via the Control Plane.",
+		Example: "  snowy bucket public-access-block get assets\n" +
+			"  snowy bucket public-access-block set assets --all\n" +
+			"  snowy bucket public-access-block delete assets -y",
 	}
 	cmd.AddCommand(
 		newBucketPublicAccessBlockGetCmd(),
@@ -32,14 +35,16 @@ func newBucketPublicAccessBlockCmd() *cobra.Command {
 }
 
 func newBucketPublicAccessBlockGetCmd() *cobra.Command {
-	var cFlags clientFlagValues
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "get <bucket>",
 		Short: "Show Public Access Block configuration for a bucket",
-		Args:  cobra.ExactArgs(1),
+		Long:  "Fetch a bucket's Public Access Block flags via GET /snowy/api/v1/buckets/{bucket}/public-access-block.",
+		Example: "  snowy bucket public-access-block get assets\n" +
+			"  snowy bucket public-access-block get assets -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -51,19 +56,19 @@ func newBucketPublicAccessBlockGetCmd() *cobra.Command {
 			return renderBucketPublicAccessBlockResult(cmd, cfg.Output, res)
 		},
 	}
-
-	cFlags.bind(cmd.Flags())
-	return cmd
 }
 
 func newBucketPublicAccessBlockSetCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var blockPublicAcls, ignorePublicAcls, blockPublicPolicy, restrictPublicBuckets, all bool
 
 	cmd := &cobra.Command{
 		Use:   "set <bucket>",
 		Short: "Configure Public Access Block flags on a bucket",
-		Args:  cobra.ExactArgs(1),
+		Long:  "Set one or more Public Access Block flags (or --all) on a bucket via PUT /snowy/api/v1/buckets/{bucket}/public-access-block.",
+		Example: "  snowy bucket public-access-block set assets --all\n" +
+			"  snowy bucket public-access-block set assets --block-public-policy=false --restrict-public-buckets=true",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			fs := cmd.Flags()
 			if !fs.Changed("all") &&
@@ -71,10 +76,10 @@ func newBucketPublicAccessBlockSetCmd() *cobra.Command {
 				!fs.Changed("ignore-public-acls") &&
 				!fs.Changed("block-public-policy") &&
 				!fs.Changed("restrict-public-buckets") {
-				return errors.New("at least one of --all, --block-public-acls, --ignore-public-acls, --block-public-policy, or --restrict-public-buckets must be specified")
+				return usageError("at least one of --all, --block-public-acls, --ignore-public-acls, --block-public-policy, or --restrict-public-buckets must be specified")
 			}
 
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -103,11 +108,13 @@ func newBucketPublicAccessBlockSetCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPut, path, payload, &res); err != nil {
 				return err
 			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				return nil
+			}
 			return renderBucketPublicAccessBlockResult(cmd, cfg.Output, res)
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().BoolVar(&blockPublicAcls, "block-public-acls", false, "Reject public ACLs on bucket and object operations")
 	cmd.Flags().BoolVar(&ignorePublicAcls, "ignore-public-acls", false, "Ignore any public ACLs on bucket and object operations")
 	cmd.Flags().BoolVar(&blockPublicPolicy, "block-public-policy", false, "Reject bucket policies and anonymous access updates granting public access")
@@ -117,15 +124,19 @@ func newBucketPublicAccessBlockSetCmd() *cobra.Command {
 }
 
 func newBucketPublicAccessBlockDeleteCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var yes bool
 
 	cmd := &cobra.Command{
-		Use:   "delete <bucket>",
-		Short: "Remove Public Access Block configuration from a bucket",
-		Args:  cobra.ExactArgs(1),
+		Use:     "delete <bucket>",
+		Aliases: []string{"rm"},
+		Short:   "Remove Public Access Block configuration from a bucket",
+		Long:    "Delete a bucket's Public Access Block configuration via DELETE /snowy/api/v1/buckets/{bucket}/public-access-block.",
+		Example: "  snowy bucket public-access-block delete assets -y\n" +
+			"  snowy bucket public-access-block rm assets -y -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -144,12 +155,14 @@ func newBucketPublicAccessBlockDeleteCmd() *cobra.Command {
 					"deleted": true,
 				})
 			}
+			if cfg.Quiet {
+				return nil
+			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted public access block configuration for bucket %s.\n", sanitizeDisplayText(args[0]))
 			return err
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	return cmd
 }

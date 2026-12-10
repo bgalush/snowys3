@@ -21,6 +21,10 @@ func newS3TagCmd(rt *s3Runtime) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "tag",
 		Short: "Get, set, or remove S3 object tags",
+		Long:  "Inspect, replace, or delete S3 key=value tags on an object or specific object version.",
+		Example: "  snowy s3 tag set s3://docs/guide.pdf env=prod team=infra\n" +
+			"  snowy s3 tag get s3://docs/guide.pdf\n" +
+			"  snowy s3 tag rm s3://docs/guide.pdf",
 	}
 	cmd.AddCommand(
 		newS3TagGetCmd(rt),
@@ -34,8 +38,11 @@ func newS3TagGetCmd(rt *s3Runtime) *cobra.Command {
 	var versionID string
 
 	cmd := &cobra.Command{
-		Use:               "get s3://<bucket>/<key>",
-		Short:             "Show tags on an S3 object or object version",
+		Use:   "get s3://<bucket>/<key>",
+		Short: "Show tags on an S3 object or object version",
+		Long:  "Fetch and display the sorted tag set on an S3 object or object version.",
+		Example: "  snowy s3 tag get s3://docs/guide.pdf\n" +
+			"  snowy s3 tag get s3://docs/guide.pdf --version-id <id> -o json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -75,19 +82,24 @@ func newS3TagGetCmd(rt *s3Runtime) *cobra.Command {
 			}
 			sort.Slice(items, func(i, j int) bool { return items[i].Key < items[j].Key })
 
-			if format != "table" {
-				return writeS3Structured(cmd.OutOrStdout(), format, items)
-			}
 			if len(items) == 0 {
-				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "No tags found.")
-				return nil
+				return WriteEmptyList(cmd, format, "tags")
 			}
-			tw := newS3TabWriter(cmd.OutOrStdout())
-			_, _ = fmt.Fprintln(tw, "KEY\tVALUE")
-			for _, item := range items {
-				_, _ = fmt.Fprintf(tw, "%s\t%s\n", sanitizeDisplayText(item.Key), sanitizeDisplayText(item.Value))
+			if format != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), format, items)
 			}
-			return tw.Flush()
+			if isQuiet(cmd) {
+				ids := make([]string, len(items))
+				for i, item := range items {
+					ids[i] = sanitizeDisplayText(item.Key) + "=" + sanitizeDisplayText(item.Value)
+				}
+				return WriteQuietList(cmd.OutOrStdout(), ids)
+			}
+			rows := make([][]string, len(items))
+			for i, item := range items {
+				rows[i] = []string{sanitizeDisplayText(item.Key), sanitizeDisplayText(item.Value)}
+			}
+			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"KEY", "VALUE"}, rows)
 		},
 	}
 
@@ -99,8 +111,11 @@ func newS3TagSetCmd(rt *s3Runtime) *cobra.Command {
 	var versionID string
 
 	cmd := &cobra.Command{
-		Use:               "set s3://<bucket>/<key> <k1=v1> [k2=v2 ...]",
-		Short:             "Replace all tags on an S3 object or object version",
+		Use:   "set s3://<bucket>/<key> <k1=v1> [k2=v2 ...]",
+		Short: "Replace all tags on an S3 object or object version",
+		Long:  "Replace the entire tag set on an S3 object or specific version with the given key=value pairs.",
+		Example: "  snowy s3 tag set s3://docs/guide.pdf env=prod tier=gold\n" +
+			"  snowy s3 tag set s3://docs/guide.pdf env=staging --version-id <id> -o json",
 		Args:              cobra.MinimumNArgs(2),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -144,15 +159,17 @@ func newS3TagSetCmd(rt *s3Runtime) *cobra.Command {
 				return formatS3ErrorValue(err)
 			}
 
-			if format != "table" {
-				return writeS3Structured(cmd.OutOrStdout(), format, tags)
+			if format != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), format, tags)
 			}
-			tw := newS3TabWriter(cmd.OutOrStdout())
-			_, _ = fmt.Fprintln(tw, "KEY\tVALUE")
-			for _, item := range tags {
-				_, _ = fmt.Fprintf(tw, "%s\t%s\n", sanitizeDisplayText(item.Key), sanitizeDisplayText(item.Value))
+			if isQuiet(cmd) {
+				return nil
 			}
-			return tw.Flush()
+			rows := make([][]string, len(tags))
+			for i, item := range tags {
+				rows[i] = []string{sanitizeDisplayText(item.Key), sanitizeDisplayText(item.Value)}
+			}
+			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"KEY", "VALUE"}, rows)
 		},
 	}
 
@@ -164,8 +181,12 @@ func newS3TagRmCmd(rt *s3Runtime) *cobra.Command {
 	var versionID string
 
 	cmd := &cobra.Command{
-		Use:               "rm s3://<bucket>/<key>",
-		Short:             "Delete all tags from an S3 object or object version",
+		Use:     "rm s3://<bucket>/<key>",
+		Aliases: []string{"delete"},
+		Short:   "Delete all tags from an S3 object or object version",
+		Long:    "Remove all tags from an S3 object or specific object version.",
+		Example: "  snowy s3 tag rm s3://docs/guide.pdf\n" +
+			"  snowy s3 tag delete s3://docs/guide.pdf --version-id <id> -o json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -195,7 +216,7 @@ func newS3TagRmCmd(rt *s3Runtime) *cobra.Command {
 				return formatS3ErrorValue(err)
 			}
 
-			if format != "table" {
+			if format != OutputTable {
 				payload := map[string]any{
 					"bucket":  uri.Bucket,
 					"key":     uri.Key,
@@ -204,7 +225,10 @@ func newS3TagRmCmd(rt *s3Runtime) *cobra.Command {
 				if strings.TrimSpace(versionID) != "" {
 					payload["version_id"] = versionID
 				}
-				return writeS3Structured(cmd.OutOrStdout(), format, payload)
+				return WriteStructured(cmd.OutOrStdout(), format, payload)
+			}
+			if isQuiet(cmd) {
+				return nil
 			}
 			if strings.TrimSpace(versionID) != "" {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted tags on %s (version %s)\n", sanitizeDisplayText(uri.String()), sanitizeDisplayText(versionID))
@@ -225,13 +249,13 @@ func parseTagPairs(raw []string) ([]s3TagItem, error) {
 	for _, entry := range raw {
 		k, v, ok := strings.Cut(entry, "=")
 		if !ok {
-			return nil, fmt.Errorf("invalid tag %q: expected key=value", entry)
+			return nil, usageErrorf("invalid tag %q: expected key=value", entry)
 		}
 		if k == "" {
-			return nil, fmt.Errorf("invalid tag %q: key must not be empty", entry)
+			return nil, usageErrorf("invalid tag %q: key must not be empty", entry)
 		}
 		if _, dup := seen[k]; dup {
-			return nil, fmt.Errorf("duplicate tag key %q", k)
+			return nil, usageErrorf("duplicate tag key %q", k)
 		}
 		seen[k] = struct{}{}
 		tags = append(tags, s3TagItem{Key: k, Value: v})

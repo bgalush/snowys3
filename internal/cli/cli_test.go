@@ -249,10 +249,10 @@ func TestHostCommandsDoNotAdvertiseClientFlags(t *testing.T) {
 		}
 	}
 
-	for _, cmdName := range []string{"serve", "restore", "rotate-key"} {
+	for _, cmdName := range []string{"serve", "restore"} {
 		cmd := findSubcommand(t, root, cmdName)
 		for _, flagName := range forbidden {
-			if cmdName == "rotate-key" && flagName == "output" {
+			if cmdName == "restore" && flagName == "output" {
 				if f := cmd.InheritedFlags().Lookup(flagName); f != nil {
 					t.Errorf("host command %q must not inherit client flag --%s", cmdName, flagName)
 				}
@@ -270,13 +270,23 @@ func TestHostCommandsDoNotAdvertiseClientFlags(t *testing.T) {
 		}
 	}
 
-	// Verify full Control-Plane and S3 command tree is wired onto root.
+	// Verify top-level rotate-key was folded into `encryption rotate --offline`.
+	for _, sub := range root.Commands() {
+		if sub.Name() == "rotate-key" {
+			t.Fatal("legacy top-level rotate-key command must be removed")
+		}
+	}
+
+	// Verify full Control-Plane and S3 command tree is wired onto root in groups.
 	for _, expected := range []string{
-		"version", "serve", "restore", "rotate-key", "healthcheck", "completion",
+		"version", "serve", "restore", "healthcheck", "audit", "completion",
 		"init", "login", "logout", "whoami", "status", "encryption",
-		"user", "bucket", "key", "token", "backup", "profile", "s3",
+		"user", "bucket", "key", "token", "backup", "webhook", "profile", "s3",
 	} {
-		_ = findSubcommand(t, root, expected)
+		c := findSubcommand(t, root, expected)
+		if c.GroupID == "" {
+			t.Errorf("top-level command %q missing Cobra GroupID", expected)
+		}
 	}
 }
 

@@ -27,7 +27,7 @@ stdout '"key": "404\.html"'
 snowy s3 cp hello.html s3://docs/index.html
 snowy s3 cp hello.html s3://docs/moved.html --website-redirect /index.html
 snowy s3 stat s3://docs/moved.html
-stdout 'WebsiteRedirectLocation:\s+/index\.html'
+stdout 'WEBSITE_REDIRECT_LOCATION\s+/index\.html'
 
 snowy s3 stat s3://docs/moved.html -o json
 stdout '"website_redirect_location": "/index\.html"'

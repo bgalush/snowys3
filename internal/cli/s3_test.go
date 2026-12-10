@@ -815,9 +815,13 @@ func TestS3FlagsNotOnServeOrRestore(t *testing.T) {
 		if err != nil {
 			t.Fatalf("find %s: %v", hostCmdName, err)
 		}
-		for _, forbidden := range []string{"addr", "profile", "ca-cert", "insecure", "output"} {
-			if cmd.Flags().Lookup(forbidden) != nil || cmd.InheritedFlags().Lookup(forbidden) != nil {
-				t.Fatalf("host command %q must not advertise --%s", hostCmdName, forbidden)
+		forbidden := []string{"addr", "profile", "ca-cert", "insecure", "access-key", "secret-key", "session-token"}
+		if hostCmdName == "serve" {
+			forbidden = append(forbidden, "output")
+		}
+		for _, flagName := range forbidden {
+			if cmd.Flags().Lookup(flagName) != nil || cmd.InheritedFlags().Lookup(flagName) != nil {
+				t.Fatalf("host command %q must not advertise --%s", hostCmdName, flagName)
 			}
 		}
 	}
@@ -1083,7 +1087,9 @@ func TestS3OverlapGuardDirMarkersAndControlCharSanitization(t *testing.T) {
 		t.Fatalf("sanitizeDisplayText = %q", got)
 	}
 	var statBuf bytes.Buffer
-	if err := writeS3StatTable(&statBuf, s3StatResult{
+	statCmd := &cobra.Command{}
+	statCmd.SetOut(&statBuf)
+	if err := writeS3StatTable(statCmd, s3StatResult{
 		Bucket:      "src-bkt",
 		Key:         "esc\x1b[31m.txt",
 		ContentType: "text/plain\r\nX-Injected: 1",

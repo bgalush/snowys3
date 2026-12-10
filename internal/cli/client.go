@@ -66,11 +66,11 @@ type ControlPlaneClient struct {
 func NewControlPlaneClient(cfg ClientConfig) (*ControlPlaneClient, error) {
 	base := strings.TrimRight(strings.TrimSpace(cfg.Addr), "/")
 	if base == "" {
-		return nil, errors.New("server address is required: pass --addr, set SNOWY_ADDR, or run 'snowy login'")
+		return nil, usageError("server address is required: pass --addr, set SNOWY_ADDR, or run 'snowy login'")
 	}
 	parsed, err := url.Parse(base)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, fmt.Errorf("invalid server address %q: expected http:// or https:// URL", base)
+		return nil, usageErrorf("invalid server address %q: expected http:// or https:// URL", base)
 	}
 
 	tlsCfg, err := buildClientTLSConfig(cfg.CACert, cfg.Insecure)
@@ -115,7 +115,7 @@ func buildClientTLSConfig(caCertPath string, insecure bool) (*tls.Config, error)
 
 func requireAuthToken(cfg ClientConfig) error {
 	if strings.TrimSpace(cfg.Token) == "" {
-		return errors.New("authentication token is required: pass --token, set SNOWY_TOKEN, or run 'snowy login'")
+		return authError("authentication token is required: pass --token, set SNOWY_TOKEN, or run 'snowy login'")
 	}
 	return nil
 }

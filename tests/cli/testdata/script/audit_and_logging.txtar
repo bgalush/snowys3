@@ -39,7 +39,7 @@ stderr 'does-not-exist.token'
 stderr 'SNOWY_SERVER_MASTER_KEY'
 
 # 3. snowy audit hash computes deterministic hmac-sha256:<hex> via --master-key-file,
-#    SNOWY_SERVER_MASTER_KEY, --stdin, and --json without leaking the master key.
+#    SNOWY_SERVER_MASTER_KEY, --stdin, and -o json without leaking the master key.
 snowy audit hash hr/alice-passport.pdf --master-key-file=master.key
 stdout '^hmac-sha256:[0-9a-f]{64}$'
 ! stdout '0102030405060708'
@@ -53,9 +53,16 @@ stdin values.txt
 exec snowy-bin audit hash --stdin
 stdout '^hmac-sha256:[0-9a-f]{64}\nhmac-sha256:[0-9a-f]{64}$'
 
-snowy audit hash hr/alice-passport.pdf --json
+snowy audit hash hr/alice-passport.pdf -o json
 stdout '"value": "hr/alice-passport.pdf"'
 stdout '"hash": "hmac-sha256:[0-9a-f]{64}"'
+
+snowy audit hash hr/alice-passport.pdf -o yaml
+stdout 'value: hr/alice-passport.pdf'
+stdout 'hash: hmac-sha256:[0-9a-f]{64}'
+
+! snowy audit hash hr/alice-passport.pdf --json
+stderr 'unknown flag: --json'
 env SNOWY_SERVER_MASTER_KEY=
 
 # 4. snowy restore emits structured JSON diagnostics on stderr and system_mutation audit JSONL.

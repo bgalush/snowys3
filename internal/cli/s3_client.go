@@ -9,8 +9,10 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -19,7 +21,6 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/aws/smithy-go/logging"
 	"github.com/spf13/pflag"
-	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -41,17 +42,16 @@ type S3ClientConfig struct {
 // s3ProfileLoader resolves S3 connection and credential settings from a named (or active) profile.
 var s3ProfileLoader = loadProfileForS3
 
-// s3YAMLMarshaler marshals structured output to YAML for `snowy s3 ... -o yaml`.
-var s3YAMLMarshaler = yaml.Marshal
-
 type s3FlagValues struct {
-	addr      string
-	profile   string
-	accessKey string
-	secretKey string
-	caCert    string
-	insecure  bool
-	output    string
+	addr         string
+	profile      string
+	accessKey    string
+	secretKey    string
+	sessionToken string
+	caCert       string
+	insecure     bool
+	output       string
+	quiet        bool
 }
 
 func (f *s3FlagValues) bind(fs *pflag.FlagSet) {
@@ -59,9 +59,11 @@ func (f *s3FlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.profile, "profile", "", "Profile name to use (SNOWY_PROFILE)")
 	fs.StringVar(&f.accessKey, "access-key", "", "S3 access key ID (SNOWY_ACCESS_KEY_ID)")
 	fs.StringVar(&f.secretKey, "secret-key", "", "S3 secret access key (SNOWY_SECRET_ACCESS_KEY)")
+	fs.StringVar(&f.sessionToken, "session-token", "", "Optional S3 session token (SNOWY_SESSION_TOKEN)")
 	fs.StringVar(&f.caCert, "ca-cert", "", "Path to custom CA certificate PEM file (SNOWY_CA_CERT)")
 	fs.BoolVar(&f.insecure, "insecure", false, "Skip TLS certificate verification (SNOWY_INSECURE)")
 	fs.StringVarP(&f.output, "output", "o", "", "Output format: table, json, or yaml (SNOWY_OUTPUT)")
+	fs.BoolVarP(&f.quiet, "quiet", "q", false, "Suppress non-essential output")
 }
 
 // ResolveS3ClientConfig resolves `snowy s3` connection and credential settings in strict precedence:
@@ -94,13 +96,13 @@ func ResolveS3ClientConfig(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(s
 
 	cfg.Addr = strings.TrimRight(strings.TrimSpace(cfg.Addr), "/")
 	if cfg.Addr == "" {
-		return S3ClientConfig{}, errors.New("missing SnowyS3 server address; pass --addr, set SNOWY_ADDR, or configure a profile with `snowy login`")
+		return S3ClientConfig{}, usageError("missing SnowyS3 server address; pass --addr, set SNOWY_ADDR, or configure a profile with `snowy login`")
 	}
 	if err := validateS3Addr(cfg.Addr); err != nil {
 		return S3ClientConfig{}, err
 	}
 	if strings.TrimSpace(cfg.AccessKeyID) == "" || strings.TrimSpace(cfg.SecretAccessKey) == "" {
-		return S3ClientConfig{}, errors.New(errMissingS3Credentials)
+		return S3ClientConfig{}, authError(errMissingS3Credentials)
 	}
 	return cfg, nil
 }
@@ -125,7 +127,7 @@ func overlayS3Env(cfg *S3ClientConfig, lookup func(string) (string, bool)) error
 	if v, ok := lookup("SNOWY_INSECURE"); ok && strings.TrimSpace(v) != "" {
 		parsed, err := parseBoolValue("SNOWY_INSECURE", v)
 		if err != nil {
-			return err
+			return usageError(err.Error())
 		}
 		cfg.Insecure = parsed
 	}
@@ -155,6 +157,9 @@ func overlayS3Flags(cfg *S3ClientConfig, fs *pflag.FlagSet, flags *s3FlagValues)
 	if fs.Changed("secret-key") {
 		cfg.SecretAccessKey = strings.TrimSpace(flags.secretKey)
 	}
+	if fs.Changed("session-token") {
+		cfg.SessionToken = strings.TrimSpace(flags.sessionToken)
+	}
 	if fs.Changed("ca-cert") {
 		cfg.CACert = strings.TrimSpace(flags.caCert)
 	}
@@ -175,32 +180,26 @@ func lookupFirstNonEmpty(lookup func(string) (string, bool), keys ...string) str
 func validateS3Addr(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("invalid server address %q: %w", raw, err)
+		return usageErrorf("invalid server address %q: %v", raw, err)
 	}
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("invalid server address %q: expected http:// or https:// URL", raw)
+		return usageErrorf("invalid server address %q: expected http:// or https:// URL", raw)
 	}
 	return nil
 }
 
-func resolveS3OutputFormat(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(string) (string, bool)) (string, error) {
+func resolveS3OutputFormat(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(string) (string, bool)) (OutputFormat, error) {
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
-	raw := "table"
+	raw := string(OutputTable)
 	if v, ok := lookup("SNOWY_OUTPUT"); ok && strings.TrimSpace(v) != "" {
 		raw = strings.TrimSpace(v)
 	}
 	if fs != nil && fs.Changed("output") && flags != nil {
 		raw = strings.TrimSpace(flags.output)
 	}
-	format := strings.ToLower(raw)
-	switch format {
-	case "table", "json", "yaml":
-		return format, nil
-	default:
-		return "", fmt.Errorf("invalid output format %q: expected table, json, or yaml", raw)
-	}
+	return ParseOutputFormat(raw)
 }
 
 func buildS3HTTPClient(cfg S3ClientConfig) (*http.Client, error) {
@@ -256,6 +255,44 @@ func newS3Client(ctx context.Context, cfg S3ClientConfig) (*s3.Client, *http.Cli
 	return client, hc, nil
 }
 
+func signS3HTTPRequest(ctx context.Context, cfg S3ClientConfig, req *http.Request, payloadHash string) error {
+	signer := v4.NewSigner()
+	creds := aws.Credentials{
+		AccessKeyID:     cfg.AccessKeyID,
+		SecretAccessKey: cfg.SecretAccessKey,
+		SessionToken:    cfg.SessionToken,
+	}
+	return signer.SignHTTP(
+		ctx,
+		creds,
+		req,
+		payloadHash,
+		"s3",
+		defaultS3Region,
+		time.Now().UTC(),
+		func(o *v4.SignerOptions) {
+			o.DisableURIPathEscaping = true
+		},
+	)
+}
+
+// s3CLIError wraps a formatted single-sentence S3 error while preserving HTTP status
+// and S3 error code metadata for structured CLI exit code classification.
+type s3CLIError struct {
+	StatusCode int
+	Code       string
+	Message    string
+	Err        error
+}
+
+func (e *s3CLIError) Error() string {
+	return e.Message
+}
+
+func (e *s3CLIError) Unwrap() error {
+	return e.Err
+}
+
 // formatS3Error formats an AWS SDK v2 or HTTP transport error into a single clean sentence
 // without multi-line Smithy operation dumps.
 func formatS3Error(err error) string {
@@ -307,7 +344,22 @@ func formatS3ErrorValue(err error) error {
 	if err == nil {
 		return nil
 	}
-	return errors.New(formatS3Error(err))
+	var status int
+	var code string
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		code = collapseWhitespace(apiErr.ErrorCode())
+	}
+	var respErr *awshttp.ResponseError
+	if errors.As(err, &respErr) {
+		status = respErr.HTTPStatusCode()
+	}
+	return &s3CLIError{
+		StatusCode: status,
+		Code:       code,
+		Message:    formatS3Error(err),
+		Err:        err,
+	}
 }
 
 type s3XMLErrorBody struct {
@@ -316,7 +368,7 @@ type s3XMLErrorBody struct {
 }
 
 // s3RawHTTPError carries structured status/code metadata for direct SigV4 HTTP calls
-// (e.g. RenameObject and raw PutBucketLifecycleConfiguration) while formatting as a single sentence.
+// (e.g. RenameObject) while formatting as a single sentence.
 type s3RawHTTPError struct {
 	StatusCode int
 	Code       string

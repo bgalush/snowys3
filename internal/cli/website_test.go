@@ -309,7 +309,7 @@ func TestBucketWebsiteCLICommands(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("s3 stat failed (%d): %s %s", code, out, errOut)
 	}
-	if !strings.Contains(out, "WebsiteRedirectLocation:") || !strings.Contains(out, "/destination.html") {
+	if !strings.Contains(out, "WEBSITE_REDIRECT_LOCATION") || !strings.Contains(out, "/destination.html") {
 		t.Fatalf("s3 stat table missing website redirect location:\n%s", out)
 	}
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"gopkg.in/yaml.v3"
 
@@ -39,6 +40,7 @@ type ClientConfig struct {
 	CACert      string
 	Insecure    bool
 	Output      OutputFormat
+	Quiet       bool
 }
 
 type clientFlagValues struct {
@@ -48,6 +50,7 @@ type clientFlagValues struct {
 	caCert   string
 	insecure bool
 	output   string
+	quiet    bool
 }
 
 func (f *clientFlagValues) bind(fs *pflag.FlagSet) {
@@ -57,6 +60,54 @@ func (f *clientFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.caCert, "ca-cert", "", "Path to custom CA certificate PEM file (SNOWY_CA_CERT)")
 	fs.BoolVar(&f.insecure, "insecure", false, "Skip TLS certificate verification (SNOWY_INSECURE)")
 	fs.StringVarP(&f.output, "output", "o", "", "Output format: table, json, or yaml (SNOWY_OUTPUT)")
+	fs.BoolVarP(&f.quiet, "quiet", "q", false, "Suppress non-essential output")
+}
+
+func bindClientFlags(cmd *cobra.Command, persistent bool) {
+	var flags clientFlagValues
+	fs := cmd.Flags()
+	if persistent {
+		fs = cmd.PersistentFlags()
+	}
+	flags.bind(fs)
+	_ = cmd.RegisterFlagCompletionFunc("profile", completeProfileNames)
+	_ = cmd.RegisterFlagCompletionFunc("output", completeOutputFormats)
+}
+
+func lookupCmdFlagAny(cmd *cobra.Command, name string) *pflag.Flag {
+	if cmd == nil {
+		return nil
+	}
+	if f := cmd.Flags().Lookup(name); f != nil {
+		return f
+	}
+	return cmd.InheritedFlags().Lookup(name)
+}
+
+func resolveClientConfigFromCmd(cmd *cobra.Command, allowMissingProfile bool) (ClientConfig, error) {
+	fs := cmd.Flags()
+	str := func(name string) string {
+		if f := lookupCmdFlagAny(cmd, name); f != nil {
+			return f.Value.String()
+		}
+		return ""
+	}
+	boolVal := func(name string) bool {
+		if f := lookupCmdFlagAny(cmd, name); f != nil {
+			return strings.EqualFold(f.Value.String(), "true")
+		}
+		return false
+	}
+	flags := clientFlagValues{
+		addr:     str("addr"),
+		token:    str("token"),
+		profile:  str("profile"),
+		caCert:   str("ca-cert"),
+		insecure: boolVal("insecure"),
+		output:   str("output"),
+		quiet:    boolVal("quiet"),
+	}
+	return ResolveClientConfig(fs, &flags, lookupEnv(cmd), allowMissingProfile)
 }
 
 // ProfilesPath resolves the path to profiles.yaml using XDG_CONFIG_HOME or HOME.
@@ -205,7 +256,7 @@ func ResolveClientConfig(fs *pflag.FlagSet, flags *clientFlagValues, lookup envL
 		profileName = pf.ActiveProfile
 	}
 	if profileName != "" && !naming.ValidResourceSlug(profileName) {
-		return ClientConfig{}, fmt.Errorf("invalid profile name %q", profileName)
+		return ClientConfig{}, usageErrorf("invalid profile name %q", profileName)
 	}
 
 	var prof Profile
@@ -213,7 +264,7 @@ func ResolveClientConfig(fs *pflag.FlagSet, flags *clientFlagValues, lookup envL
 		var ok bool
 		prof, ok = pf.Profiles[profileName]
 		if !ok && profileExplicit && !allowMissingProfile {
-			return ClientConfig{}, fmt.Errorf("profile %q not found", profileName)
+			return ClientConfig{}, notFoundErrorf("profile %q not found", profileName)
 		}
 	}
 
@@ -222,7 +273,7 @@ func ResolveClientConfig(fs *pflag.FlagSet, flags *clientFlagValues, lookup envL
 	caCert := pickClientString(fs, lookup, "ca-cert", "SNOWY_CA_CERT", flags.caCert, prof.CACert)
 	insecure, err := pickClientBool(fs, lookup, "insecure", "SNOWY_INSECURE", flags.insecure, prof.Insecure)
 	if err != nil {
-		return ClientConfig{}, err
+		return ClientConfig{}, usageError(err.Error())
 	}
 
 	rawOut := pickClientString(fs, lookup, "output", "SNOWY_OUTPUT", flags.output, string(OutputTable))
@@ -238,56 +289,8 @@ func ResolveClientConfig(fs *pflag.FlagSet, flags *clientFlagValues, lookup envL
 		CACert:      strings.TrimSpace(caCert),
 		Insecure:    insecure,
 		Output:      outFmt,
+		Quiet:       flags.quiet,
 	}, nil
-}
-
-// ResolveProfileForS3 resolves endpoint, S3 credentials, and TLS settings for `snowy s3`
-// in precedence: (1) CLI flags, (2) SNOWY_* / AWS_* env vars, (3) active profile in profiles.yaml.
-func ResolveProfileForS3(flags *pflag.FlagSet, lookupEnv func(string) (string, bool)) (addr, accessKeyID, secretAccessKey, sessionToken, caCert string, insecure bool, err error) {
-	pf, err := LoadProfiles(lookupEnv)
-	if err != nil {
-		return "", "", "", "", "", false, err
-	}
-	if lookupEnv == nil {
-		lookupEnv = os.LookupEnv
-	}
-
-	profileFlag := flagStringValue(flags, "profile")
-	profileName, profileExplicit := pickFlagOrEnv(flags, lookupEnv, "profile", "SNOWY_PROFILE", profileFlag)
-	if profileName == "" {
-		profileName = pf.ActiveProfile
-	}
-	if profileName != "" && !naming.ValidResourceSlug(profileName) {
-		return "", "", "", "", "", false, fmt.Errorf("invalid profile name %q", profileName)
-	}
-
-	var prof Profile
-	if profileName != "" {
-		var ok bool
-		prof, ok = pf.Profiles[profileName]
-		if !ok && profileExplicit {
-			return "", "", "", "", "", false, fmt.Errorf("profile %q not found", profileName)
-		}
-	}
-
-	addr = strings.TrimRight(strings.TrimSpace(pickClientString(flags, lookupEnv, "addr", "SNOWY_ADDR", flagStringValue(flags, "addr"), prof.Addr)), "/")
-	caCert = strings.TrimSpace(pickClientString(flags, lookupEnv, "ca-cert", "SNOWY_CA_CERT", flagStringValue(flags, "ca-cert"), prof.CACert))
-	insecure, err = pickClientBool(flags, lookupEnv, "insecure", "SNOWY_INSECURE", flagBoolValue(flags, "insecure"), prof.Insecure)
-	if err != nil {
-		return "", "", "", "", "", false, err
-	}
-
-	accessKeyID = pickEnvPair(lookupEnv, "SNOWY_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID", prof.AccessKeyID)
-	secretAccessKey = pickEnvPair(lookupEnv, "SNOWY_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY", prof.SecretAccessKey)
-	sessionToken = pickEnvPair(lookupEnv, "SNOWY_SESSION_TOKEN", "AWS_SESSION_TOKEN", prof.SessionToken)
-	if flags != nil && flags.Changed("access-key") {
-		accessKeyID = strings.TrimSpace(flagStringValue(flags, "access-key"))
-	}
-	if flags != nil && flags.Changed("secret-key") {
-		secretAccessKey = strings.TrimSpace(flagStringValue(flags, "secret-key"))
-	}
-
-	return addr, accessKeyID, secretAccessKey, sessionToken, caCert, insecure, nil
 }
 
 // loadProfileForS3 loads the explicit or active profile from profiles.yaml into S3ClientConfig.
@@ -306,13 +309,13 @@ func loadProfileForS3(profileName string, lookup func(string) (string, bool)) (S
 		return S3ClientConfig{}, nil
 	}
 	if !naming.ValidResourceSlug(name) {
-		return S3ClientConfig{}, fmt.Errorf("invalid profile name %q", name)
+		return S3ClientConfig{}, usageErrorf("invalid profile name %q", name)
 	}
 
 	prof, ok := pf.Profiles[name]
 	if !ok {
 		if explicit {
-			return S3ClientConfig{}, fmt.Errorf("profile %q not found", name)
+			return S3ClientConfig{}, notFoundErrorf("profile %q not found", name)
 		}
 		return S3ClientConfig{}, nil
 	}
@@ -358,39 +361,4 @@ func pickClientBool(fs *pflag.FlagSet, lookup envLookup, flagName, envName strin
 		return parseBoolValue(envName, v)
 	}
 	return fallback, nil
-}
-
-func pickEnvPair(lookup envLookup, primary, secondary, fallback string) string {
-	if lookup == nil {
-		lookup = os.LookupEnv
-	}
-	if v, ok := lookup(primary); ok && strings.TrimSpace(v) != "" {
-		return strings.TrimSpace(v)
-	}
-	if v, ok := lookup(secondary); ok && strings.TrimSpace(v) != "" {
-		return strings.TrimSpace(v)
-	}
-	return strings.TrimSpace(fallback)
-}
-
-func flagStringValue(fs *pflag.FlagSet, name string) string {
-	if fs == nil {
-		return ""
-	}
-	v, err := fs.GetString(name)
-	if err != nil {
-		return ""
-	}
-	return v
-}
-
-func flagBoolValue(fs *pflag.FlagSet, name string) bool {
-	if fs == nil {
-		return false
-	}
-	v, err := fs.GetBool(name)
-	if err != nil {
-		return false
-	}
-	return v
 }

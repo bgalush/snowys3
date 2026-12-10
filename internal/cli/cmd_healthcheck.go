@@ -37,6 +37,13 @@ type healthcheckFlagValues struct {
 	insecure bool
 }
 
+type healthcheckOutput struct {
+	Status     string `json:"status" yaml:"status"`
+	Probe      string `json:"probe" yaml:"probe"`
+	URL        string `json:"url" yaml:"url"`
+	StatusCode int    `json:"status_code" yaml:"status_code"`
+}
+
 func (f *healthcheckFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.url, "url", "", "Target server base URL or full probe URL (defaults from SNOWY_SERVER_LISTEN and SNOWY_SERVER_TLS_CERT)")
 	fs.StringVar(&f.probe, "probe", DefaultHealthcheckProbe, "Probe endpoint to query: readyz or healthz")
@@ -74,7 +81,7 @@ func ResolveHealthcheckConfig(fs *pflag.FlagSet, flags *healthcheckFlagValues, l
 		probe = DefaultHealthcheckProbe
 	}
 	if probe != "readyz" && probe != "healthz" {
-		return HealthcheckConfig{}, fmt.Errorf("invalid --probe %q: expected readyz or healthz", flags.probe)
+		return HealthcheckConfig{}, usageErrorf("invalid --probe %q: expected readyz or healthz", flags.probe)
 	}
 
 	rawTimeout := strings.TrimSpace(flags.timeout)
@@ -83,18 +90,18 @@ func ResolveHealthcheckConfig(fs *pflag.FlagSet, flags *healthcheckFlagValues, l
 	}
 	timeout, err := ParseDuration(rawTimeout)
 	if err != nil || timeout <= 0 {
-		return HealthcheckConfig{}, fmt.Errorf("invalid --timeout %q: must be a positive duration", flags.timeout)
+		return HealthcheckConfig{}, usageErrorf("invalid --timeout %q: must be a positive duration", flags.timeout)
 	}
 
 	caCert, _, err := resolveStringFlag(fs, lookup, "ca-cert", "SNOWY_CA_CERT", flags.caCert, "", false)
 	if err != nil {
-		return HealthcheckConfig{}, err
+		return HealthcheckConfig{}, usageError(err.Error())
 	}
 	caCert = strings.TrimSpace(caCert)
 
 	insecure, _, err := resolveBoolFlag(fs, lookup, "insecure", "SNOWY_INSECURE", flags.insecure, false)
 	if err != nil {
-		return HealthcheckConfig{}, err
+		return HealthcheckConfig{}, usageError(err.Error())
 	}
 
 	targetURL, err := resolveHealthcheckURL(flags.url, probe, lookup)
@@ -116,7 +123,7 @@ func resolveHealthcheckURL(rawURL, probe string, lookup envLookup) (string, erro
 	if trimmed != "" {
 		parsed, err := url.Parse(trimmed)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			return "", fmt.Errorf("invalid --url %q: expected http:// or https:// URL", rawURL)
+			return "", usageErrorf("invalid --url %q: expected http:// or https:// URL", rawURL)
 		}
 		if parsed.Path == "" || parsed.Path == "/" {
 			parsed.Path = "/snowy/" + probe
@@ -130,7 +137,7 @@ func resolveHealthcheckURL(rawURL, probe string, lookup envLookup) (string, erro
 	}
 	host, port, err := net.SplitHostPort(listenAddr)
 	if err != nil || strings.TrimSpace(port) == "" {
-		return "", fmt.Errorf("invalid SNOWY_SERVER_LISTEN %q: expected host:port", listenAddr)
+		return "", usageErrorf("invalid SNOWY_SERVER_LISTEN %q: expected host:port", listenAddr)
 	}
 	normHost := strings.TrimSpace(host)
 	switch normHost {
@@ -154,17 +161,41 @@ func newHealthcheckCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "healthcheck",
 		Short: "Probe a running SnowyS3 server readiness or liveness endpoint",
-		Args:  cobra.NoArgs,
+		Long: "Probe a running SnowyS3 server over HTTP(S) without touching local SQLite or\n" +
+			"storage files. Intended for container HEALTHCHECK directives and load-balancer\n" +
+			"probes. Exits 0 only on HTTP 200.",
+		Example: "  # Zero-flag container probe (derives URL from SNOWY_SERVER_LISTEN / SNOWY_SERVER_TLS_CERT)\n" +
+			"  snowy healthcheck\n\n" +
+			"  # Probe /snowy/healthz over HTTPS with a custom CA and JSON output\n" +
+			"  snowy healthcheck --url https://127.0.0.1:9443 --probe healthz --ca-cert ./ca.pem -o json",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			format, err := resolveCmdOutputFormat(cmd)
+			if err != nil {
+				return err
+			}
 			cfg, err := ResolveHealthcheckConfig(cmd.Flags(), &flags, lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
-			return runHealthcheck(cmd.Context(), cfg)
+			if err := runHealthcheck(cmd.Context(), cfg); err != nil {
+				return err
+			}
+			if format != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), format, healthcheckOutput{
+					Status:     "ok",
+					Probe:      cfg.Probe,
+					URL:        cfg.URL,
+					StatusCode: http.StatusOK,
+				})
+			}
+			return nil
 		},
 	}
 
 	flags.bind(cmd.Flags())
+	bindOutputAndQuietFlags(cmd, false)
+	_ = cmd.RegisterFlagCompletionFunc("probe", completeHealthcheckProbes)
 	return cmd
 }
 

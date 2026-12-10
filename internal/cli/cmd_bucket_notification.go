@@ -27,6 +27,10 @@ func newBucketNotificationCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "notification",
 		Short: "Manage S3 bucket event notification rules",
+		Long:  "Inspect, set, or clear webhook event notification rules on a bucket via the Control Plane.",
+		Example: "  snowy bucket notification set uploads --target indexer --event s3:ObjectCreated:*\n" +
+			"  snowy bucket notification get uploads\n" +
+			"  snowy bucket notification delete uploads -y",
 	}
 	cmd.AddCommand(
 		newBucketNotificationGetCmd(),
@@ -37,14 +41,16 @@ func newBucketNotificationCmd() *cobra.Command {
 }
 
 func newBucketNotificationGetCmd() *cobra.Command {
-	var cFlags clientFlagValues
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "get <bucket>",
 		Short: "Show event notification rules configured on a bucket",
-		Args:  cobra.ExactArgs(1),
+		Long:  "Fetch a bucket's configured webhook event notification rules via GET /snowy/api/v1/buckets/{bucket}/notifications.",
+		Example: "  snowy bucket notification get uploads\n" +
+			"  snowy bucket notification get uploads -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -56,13 +62,9 @@ func newBucketNotificationGetCmd() *cobra.Command {
 			return renderBucketNotificationsResult(cmd, cfg.Output, res)
 		},
 	}
-
-	cFlags.bind(cmd.Flags())
-	return cmd
 }
 
 func newBucketNotificationSetCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var (
 		ruleID     string
 		targetName string
@@ -75,7 +77,12 @@ func newBucketNotificationSetCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "set <bucket>",
 		Short: "Replace event notification rules on a bucket",
-		Args:  cobra.ExactArgs(1),
+		Long: "Replace a bucket's webhook event notification rules using inline flags or a JSON\n" +
+			"file (-f/--file, or '-' for stdin) via PUT /snowy/api/v1/buckets/{bucket}/notifications.",
+		Example: "  snowy bucket notification set uploads --target indexer --event s3:ObjectCreated:* --prefix incoming/\n" +
+			"  snowy bucket notification set uploads -f notifications.json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			fs := cmd.Flags()
 			payload, err := buildNotificationSetPayload(
@@ -91,7 +98,7 @@ func newBucketNotificationSetCmd() *cobra.Command {
 				return err
 			}
 
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -101,17 +108,20 @@ func newBucketNotificationSetCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPut, path, payload, &res); err != nil {
 				return err
 			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				return nil
+			}
 			return renderBucketNotificationsResult(cmd, cfg.Output, res)
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().StringVar(&ruleID, "id", "", "Optional rule ID (auto-assigned if omitted)")
 	cmd.Flags().StringVar(&targetName, "target", "", "Enabled admin-managed webhook target name")
 	cmd.Flags().StringArrayVar(&events, "event", nil, "S3 event pattern (repeatable or comma-separated, e.g. s3:ObjectCreated:*)")
 	cmd.Flags().StringVar(&prefix, "prefix", "", "Optional object key prefix filter")
 	cmd.Flags().StringVar(&suffix, "suffix", "", "Optional object key suffix filter")
-	cmd.Flags().StringVar(&configFile, "file", "", "Path to a JSON notification config file ({\"rules\":[...]}) or '-' for stdin")
+	cmd.Flags().StringVarP(&configFile, "file", "f", "", "Path to a JSON notification config file ({\"rules\":[...]}) or '-' for stdin")
+	_ = cmd.RegisterFlagCompletionFunc("target", completeWebhooks)
 	return cmd
 }
 
@@ -126,7 +136,7 @@ func buildNotificationSetPayload(
 ) (storage.NotificationConfig, error) {
 	if hasFile {
 		if hasID || hasTarget || hasEvents || hasPrefix || hasSuffix {
-			return storage.NotificationConfig{}, errors.New("--file cannot be combined with --id, --target, --event, --prefix, or --suffix")
+			return storage.NotificationConfig{}, usageError("--file cannot be combined with --id, --target, --event, --prefix, or --suffix")
 		}
 		var (
 			raw []byte
@@ -147,23 +157,27 @@ func buildNotificationSetPayload(
 			return storage.NotificationConfig{}, fmt.Errorf("read notification config file: %w", err)
 		}
 		if len(raw) > maxCLINotificationFileBytes {
-			return storage.NotificationConfig{}, errors.New("notification config file exceeds 64 KiB limit")
+			return storage.NotificationConfig{}, usageError("notification config file exceeds 64 KiB limit")
 		}
 
 		var cfg storage.NotificationConfig
 		dec := json.NewDecoder(strings.NewReader(string(raw)))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&cfg); err != nil {
-			return storage.NotificationConfig{}, fmt.Errorf("parse notification config JSON: %w", err)
+			return storage.NotificationConfig{}, usageErrorf("parse notification config JSON: %v", err)
 		}
 		if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-			return storage.NotificationConfig{}, errors.New("unexpected trailing JSON content in notification config file")
+			return storage.NotificationConfig{}, usageError("unexpected trailing JSON content in notification config file")
 		}
-		return storage.NormalizeAndValidateNotificationConfig(cfg)
+		norm, err := storage.NormalizeAndValidateNotificationConfig(cfg)
+		if err != nil {
+			return storage.NotificationConfig{}, usageError(err.Error())
+		}
+		return norm, nil
 	}
 
 	if !hasTarget || strings.TrimSpace(targetName) == "" {
-		return storage.NotificationConfig{}, errors.New("specify --target and --event, or --file")
+		return storage.NotificationConfig{}, usageError("specify --target and --event, or --file")
 	}
 	var parsedEvents []string
 	for _, entry := range rawEvents {
@@ -174,7 +188,7 @@ func buildNotificationSetPayload(
 		}
 	}
 	if len(parsedEvents) == 0 {
-		return storage.NotificationConfig{}, errors.New("at least one --event must be specified")
+		return storage.NotificationConfig{}, usageError("at least one --event must be specified")
 	}
 
 	cfg := storage.NotificationConfig{
@@ -188,19 +202,27 @@ func buildNotificationSetPayload(
 			},
 		},
 	}
-	return storage.NormalizeAndValidateNotificationConfig(cfg)
+	norm, err := storage.NormalizeAndValidateNotificationConfig(cfg)
+	if err != nil {
+		return storage.NotificationConfig{}, usageError(err.Error())
+	}
+	return norm, nil
 }
 
 func newBucketNotificationDeleteCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var yes bool
 
 	cmd := &cobra.Command{
-		Use:   "delete <bucket>",
-		Short: "Clear all event notification rules from a bucket",
-		Args:  cobra.ExactArgs(1),
+		Use:     "delete <bucket>",
+		Aliases: []string{"rm"},
+		Short:   "Clear all event notification rules from a bucket",
+		Long:    "Remove all event notification rules from a bucket via DELETE /snowy/api/v1/buckets/{bucket}/notifications.",
+		Example: "  snowy bucket notification delete uploads -y\n" +
+			"  snowy bucket notification rm uploads -y -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -219,12 +241,14 @@ func newBucketNotificationDeleteCmd() *cobra.Command {
 					"deleted": true,
 				})
 			}
+			if cfg.Quiet {
+				return nil
+			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted event notification configuration for bucket %s.\n", sanitizeDisplayText(args[0]))
 			return err
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	return cmd
 }
@@ -234,8 +258,14 @@ func renderBucketNotificationsResult(cmd *cobra.Command, format OutputFormat, re
 		return WriteStructured(cmd.OutOrStdout(), format, res)
 	}
 	if len(res.Rules) == 0 {
-		_, err := fmt.Fprintf(cmd.OutOrStdout(), "No event notification rules configured for bucket %s.\n", sanitizeDisplayText(res.Bucket))
-		return err
+		return WriteEmptyList(cmd, OutputTable, "event notification rules")
+	}
+	if isQuiet(cmd) {
+		ids := make([]string, len(res.Rules))
+		for i, r := range res.Rules {
+			ids[i] = r.ID
+		}
+		return WriteQuietList(cmd.OutOrStdout(), ids)
 	}
 	rows := make([][]string, len(res.Rules))
 	for i, r := range res.Rules {
