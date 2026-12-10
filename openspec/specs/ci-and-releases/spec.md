@@ -7,7 +7,7 @@ Defines SnowyS3's public GitHub pull request workflow, Conventional Commit and `
 ## Requirements
 
 ### Requirement: Squash-Merged Conventional PRs and Synced Specs
-`main` SHALL require pull requests with Conventional Commit titles (`feat:`, `fix:`, `perf:`, `docs:`, `chore:`, `test:`, `ci:`), linear squash-merge history, synced `openspec/specs/` updates, and green parallel CI gates (`lint-and-spec`, dynamic `test-unit`, `test-cas`, `test-integration-feature`, `test-cli`, and `s3-conformance` with static `CGO_ENABLED=0` build and Tigris ratchet).
+`main` SHALL require pull requests with Conventional Commit titles (`feat:`, `fix:`, `perf:`, `docs:`, `chore:`, `test:`, `ci:`), linear squash-merge history, synced `openspec/specs/` updates, and green parallel CI gates (`lint-and-spec`, unified `test` running `go test -race ./...` across every package, and `s3-conformance` with static `CGO_ENABLED=0` build and Tigris ratchet).
 
 #### Scenario: Non-conventional PR title or unsynced spec fails PR validation
 - **WHEN** a pull request has an unstructured title or introduces a malformed OpenSpec file
@@ -17,9 +17,9 @@ Defines SnowyS3's public GitHub pull request workflow, Conventional Commit and `
 - **WHEN** pull request CI runs `.github/workflows/ci.yml`
 - **THEN** `golangci-lint` (matching root `mise.toml`) and `govulncheck` run at explicitly pinned versions, using pre-baked runner binaries when present and falling back cleanly when absent
 
-#### Scenario: Parallel CI test jobs cover every Go package without blind spots
+#### Scenario: CI race-test job covers every Go package without blind spots
 - **WHEN** a pull request adds a new Go package and triggers `.github/workflows/ci.yml`
-- **THEN** `test-unit` dynamically includes the new package via `go list ./...` exclusion filtering alongside the dedicated `test-cas`, `test-integration-feature`, and `test-cli` race-test jobs
+- **THEN** the `test` job runs `go test -race ./...` so every unit, property, feature, integration, and CLI package is compiled and tested under the race detector without manual package lists
 
 ### Requirement: Dual-Model OpenCode PR Review and Pre-Release Audits
 Pull request review automation (`.github/workflows/opencode-review.yml`) SHALL enforce headless `external_directory: deny` permissions and route reviews by PR type, label, and maintainer comment triggers using `opencode-go/muse-ember-1.1-free` for standard feature PRs and `opencode-go/glm-5.3` for `deep-review`-labeled PRs, `/oc-deep` comments, and `release-please--branches--main` pre-release audits.
@@ -37,11 +37,11 @@ Pull request review automation (`.github/workflows/opencode-review.yml`) SHALL e
 - **THEN** `/oc-deep` (and `/oc` or `/opencode` on release or `deep-review`-labeled PRs) runs `opencode-go/glm-5.3`, while `/oc` or `/opencode` on standard PRs runs `opencode-go/muse-ember-1.1-free`
 
 ### Requirement: Mise-Managed Custom ARC Runner Image
-The custom ARC runner image (`docker/actions-runner/Dockerfile`, built by `.github/workflows/runner-image.yml` on `main` pushes touching runner files, `mise.toml`, or `site/mise.toml`) SHALL install `mise` and pre-bake the exact repo-pinned tool versions from `mise.toml` and `site/mise.toml` alongside CI-only tools (`govulncheck`, `node`, `@fission-ai/openspec`, and `python`) exposed on `PATH` via `mise` shims while keeping root `mise.toml` Go-only.
+The custom ARC runner image (`docker/actions-runner/Dockerfile`, rebuilt by `.github/workflows/runner-image.yml` on `main` changes to runner files, manifests, `go.mod`/`go.sum`, or `run_tigris.sh`) SHALL install `mise`, pre-bake repo-pinned tools plus CI tools (`govulncheck`, `node`, `openspec`, `python`), pre-download `GOMODCACHE`, and pre-build the pinned `tigris-s3-compat` binary while keeping root `mise.toml` Go-only.
 
-#### Scenario: Runner image stays synchronized with repository mise manifests
-- **WHEN** `mise.toml` or `site/mise.toml` is updated on `main`
-- **THEN** `.github/workflows/runner-image.yml` rebuilds and pushes `ghcr.io/bgalush/snowys3-runner` with the updated repo-pinned tool versions verified via `mise` shims
+#### Scenario: Runner image stays synchronized with repository mise manifests and dependencies
+- **WHEN** `mise.toml`, `site/mise.toml`, `go.mod`, `go.sum`, or `tests/conformance/run_tigris.sh` is updated on `main`
+- **THEN** `.github/workflows/runner-image.yml` rebuilds and pushes `ghcr.io/bgalush/snowys3-runner` with the updated repo-pinned tool versions, pre-baked `GOMODCACHE`, and pinned `tigris-s3-compat` binary verified before push
 
 ### Requirement: Automated Release PRs and Changelogs via Release Please
 Merges to `main` SHALL run Google `release-please` on `GITHUB_TOKEN` to maintain an automated Release PR computing the next SemVer version and updating `CHANGELOG.md`; merging that Release PR SHALL tag `vX.Y.Z` and trigger the downstream GoReleaser job within the same GitHub Actions workflow (`if: needs.release-please.outputs.release_created == 'true'`).

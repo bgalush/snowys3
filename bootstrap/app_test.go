@@ -57,6 +57,7 @@ func TestRelativeDataDirAvoidsDoubleJoinAndUsesDBSubdir(t *testing.T) {
 }
 
 func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	dbDir := filepath.Join(base, "nvme-db")
 
@@ -76,9 +77,10 @@ func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
 
 	validKey := crypt.GenerateKey(crypt.AES256CBC)
 	app, err := bootstrap.New(bootstrap.Config{
-		DataDir:   filepath.Join(base, "data"),
-		DBDir:     dbDir,
-		SecretKey: validKey,
+		DataDir:       filepath.Join(base, "data"),
+		DBDir:         dbDir,
+		SecretKey:     validKey,
+		SQLiteSyncOff: true,
 	})
 	if err != nil {
 		t.Fatalf("bootstrap.New split volume: %v", err)
@@ -126,6 +128,7 @@ func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
 }
 
 func TestProductionTrustHostsAndTrustedProxies(t *testing.T) {
+	t.Parallel()
 	app, err := bootstrap.New(bootstrap.Config{
 		DataDir:    t.TempDir(),
 		ListenAddr: "127.0.0.1:9000",
@@ -188,6 +191,7 @@ func TestProductionTrustHostsAndTrustedProxies(t *testing.T) {
 }
 
 func TestAllowedHostsAndPublicURLS3DomainOverlap(t *testing.T) {
+	t.Parallel()
 	// Overlapping public-url subdomain under s3-domain is rejected.
 	if _, err := bootstrap.New(bootstrap.Config{
 		DataDir:   t.TempDir(),

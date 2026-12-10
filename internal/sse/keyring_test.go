@@ -23,6 +23,7 @@ func randomBytes(t *testing.T, n int) []byte {
 }
 
 func TestParseSecretKeyFormatsAndErrors(t *testing.T) {
+	t.Parallel()
 	raw := make([]byte, 32)
 	for i := range raw {
 		raw[i] = byte('a' + (i % 26)) // printable non-whitespace for raw-32 format
@@ -82,6 +83,7 @@ func TestParseSecretKeyFormatsAndErrors(t *testing.T) {
 }
 
 func TestParseSecretKeyList(t *testing.T) {
+	t.Parallel()
 	k1 := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
 	k2 := "hex:" + hex.EncodeToString(randomBytes(t, 32))
 	k3 := hex.EncodeToString(randomBytes(t, 32))
@@ -116,6 +118,7 @@ func TestParseSecretKeyList(t *testing.T) {
 }
 
 func TestKeyRingDisabledAndEphemeral(t *testing.T) {
+	t.Parallel()
 	disabled, err := sse.NewKeyRing(false, "")
 	if err != nil {
 		t.Fatalf("NewKeyRing(false, \"\"): %v", err)
@@ -187,6 +190,7 @@ func TestKeyRingDisabledAndEphemeral(t *testing.T) {
 }
 
 func TestKeyRingWrapUnwrapRotationAndDomainSeparation(t *testing.T) {
+	t.Parallel()
 	k1Raw := randomBytes(t, 32)
 	k2Raw := randomBytes(t, 32)
 	k3Raw := randomBytes(t, 32)
@@ -317,6 +321,7 @@ func TestKeyRingWrapUnwrapRotationAndDomainSeparation(t *testing.T) {
 }
 
 func TestEncodeDecodeNoncePrefix(t *testing.T) {
+	t.Parallel()
 	prefix := randomBytes(t, sse.NoncePrefixSize)
 	encoded, err := sse.EncodeNoncePrefix(prefix)
 	if err != nil {

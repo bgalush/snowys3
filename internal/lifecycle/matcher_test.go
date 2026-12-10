@@ -10,6 +10,7 @@ import (
 )
 
 func TestRuleMatchesObject(t *testing.T) {
+	t.Parallel()
 	gt100 := int64(100)
 	lt500 := int64(500)
 
@@ -144,6 +145,7 @@ func TestRuleMatchesObject(t *testing.T) {
 }
 
 func TestRuleMatchesMultipart(t *testing.T) {
+	t.Parallel()
 	gt0 := int64(0)
 	cases := []struct {
 		name string
@@ -199,6 +201,7 @@ func TestRuleMatchesMultipart(t *testing.T) {
 }
 
 func TestShouldExpireCurrent(t *testing.T) {
+	t.Parallel()
 	created := time.Date(2026, 6, 1, 14, 30, 0, 500_000_000, time.UTC)
 	days7 := 7
 	hugeDays := math.MaxInt32
@@ -281,6 +284,7 @@ func TestShouldExpireCurrent(t *testing.T) {
 }
 
 func TestShouldExpireDeleteMarker(t *testing.T) {
+	t.Parallel()
 	ruleTrue := lifecycle.Rule{
 		Status:     lifecycle.StatusEnabled,
 		Expiration: &lifecycle.Expiration{ExpiredObjectDeleteMarker: boolPtr(true)},
@@ -327,6 +331,7 @@ func TestShouldExpireDeleteMarker(t *testing.T) {
 }
 
 func TestNoncurrentVersionsToExpire(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 6, 30, 12, 0, 0, 0, time.UTC)
 
 	// Newest-first noncurrent versions for a single key.
@@ -386,6 +391,7 @@ func TestNoncurrentVersionsToExpire(t *testing.T) {
 }
 
 func TestShouldAbortMultipart(t *testing.T) {
+	t.Parallel()
 	initiated := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
 
 	rule := lifecycle.Rule{

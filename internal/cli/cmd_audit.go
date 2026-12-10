@@ -56,7 +56,7 @@ func newAuditHashCmd() *cobra.Command {
 		Short: "Compute deterministic hmac-sha256:<hex> PII lookup hashes matching --audit-redact-pii=hmac",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runAuditHash(cmd, &flags, args, os.LookupEnv)
+			return runAuditHash(cmd, &flags, args, lookupEnv(cmd))
 		},
 	}
 

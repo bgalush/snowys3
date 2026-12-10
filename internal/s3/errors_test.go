@@ -13,6 +13,7 @@ import (
 )
 
 func TestMapErrorSigV4Sentinels(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		err        error
@@ -65,6 +66,7 @@ func TestMapErrorSigV4Sentinels(t *testing.T) {
 }
 
 func TestMapErrorObjectLockSentinels(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		err        error

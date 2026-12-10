@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +25,7 @@ import (
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/storage/memory"
 	"github.com/bgalush/snowys3/internal/storage/quota"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
 
 type objectLockHarness struct {
@@ -45,11 +45,13 @@ func newObjectLockHarness(t *testing.T, start time.Time) *objectLockHarness {
 		t.Fatalf("dirs.Ensure: %v", err)
 	}
 
+	testutil.SeedSQLiteDB(t, dirs.DBPath())
+
 	lcfg := config.Default()
 	lcfg.App.Env = config.Local
 	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
 	lcfg.App.BasePath = dirs.DataDir
-	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
+	lcfg.Database.URL = testutil.SQLiteURL(dirs.DBPath())
 	lcfg.Cache.Store = "memory"
 
 	client := laraveltest.New(t, laravel.Options{
@@ -57,7 +59,7 @@ func newObjectLockHarness(t *testing.T, start time.Time) *objectLockHarness {
 		Config:     lcfg,
 		Drivers:    []db.Driver{sqlite.Driver},
 		Migrations: migrations.All,
-	}, laraveltest.RefreshDatabase)
+	})
 	client.TravelTo(start.UTC())
 
 	gate := sqlitex.NewWriterGate()
@@ -87,6 +89,7 @@ func (h *objectLockHarness) ctx() context.Context {
 }
 
 func TestObjectLockErrorMappingsAndValidation(t *testing.T) {
+	t.Parallel()
 	if storage.StatusCode(storage.ErrObjectLockConfigurationNotFound) != http.StatusNotFound ||
 		storage.ErrorCode(storage.ErrObjectLockConfigurationNotFound) != "ObjectLockConfigurationNotFoundError" {
 		t.Fatalf("ErrObjectLockConfigurationNotFound mapping = (%d, %q)",
@@ -141,6 +144,7 @@ func TestObjectLockErrorMappingsAndValidation(t *testing.T) {
 }
 
 func TestStoreObjectLockBucketCreationEnableAndVersioningBlock(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
 	h := newObjectLockHarness(t, t0)
 
@@ -316,6 +320,7 @@ func TestStoreObjectLockBucketCreationEnableAndVersioningBlock(t *testing.T) {
 }
 
 func TestStoreObjectLockDefaultRetentionAndWriteTimeHeaders(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 10, 10, 8, 30, 0, 0, time.UTC)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {
@@ -526,6 +531,7 @@ func TestStoreObjectLockDefaultRetentionAndWriteTimeHeaders(t *testing.T) {
 }
 
 func TestStoreObjectLockCrossBackendCopyForwardsHeadersAndDoesNotInherit(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 10, 15, 0, 0, 0, 0, time.UTC)
 	h := newObjectLockHarness(t, t0)
 
@@ -594,6 +600,7 @@ func TestStoreObjectLockCrossBackendCopyForwardsHeadersAndDoesNotInherit(t *test
 }
 
 func TestStoreObjectLockWORMTransitionsLegalHoldAndDeleteEnforcement(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {

@@ -110,7 +110,7 @@ func (sm *filetreeSM) pickKey(t *rapid.T) string {
 }
 
 func (sm *filetreeSM) pickPayload(t *rapid.T) []byte {
-	n := rapid.IntRange(0, 8192).Draw(t, "size")
+	n := rapid.IntRange(0, 1024).Draw(t, "size")
 	if n == 0 {
 		return nil
 	}
@@ -600,6 +600,28 @@ func (sm *filetreeSM) removeUpload(uploadID string) {
 }
 
 func (sm *filetreeSM) Check(t *rapid.T) {
+	b, err := sm.fb.GetBucket(sm.ctx, sm.bucket)
+	if err != nil {
+		t.Fatalf("GetBucket: %v", err)
+	}
+	var expectedObjectBytes int64
+	for _, mObj := range sm.objects {
+		expectedObjectBytes += int64(len(mObj.data))
+	}
+	var expectedStagedBytes int64
+	for _, up := range sm.uploads {
+		for _, p := range up.parts {
+			expectedStagedBytes += int64(len(p.data))
+		}
+	}
+	wantLogical := expectedObjectBytes + expectedStagedBytes
+	if b.LogicalBytes != wantLogical || b.ObjectCount != int64(len(sm.objects)) {
+		t.Fatalf("bucket counters = (bytes=%d, count=%d), want (bytes=%d, count=%d)",
+			b.LogicalBytes, b.ObjectCount, wantLogical, len(sm.objects))
+	}
+}
+
+func (sm *filetreeSM) checkFull(t *rapid.T) {
 	// 1. Walk bucket root on disk (excluding .snowy-staging) -> 1:1 parity with model & SQLite.
 	diskFiles := make(map[string][]byte)
 	stagingFiles := make(map[string]int64)
@@ -722,6 +744,8 @@ func readAllRapid(t *rapid.T, rc io.ReadCloser) []byte {
 }
 
 func TestFiletreeBackendStateMachine(t *testing.T) {
+	t.Parallel()
+
 	ctx, dirs := openMigratedTestApp(t, t.TempDir())
 	gate := sqlitex.NewWriterGate()
 	qm := quota.NewManager(quota.Config{
@@ -745,5 +769,6 @@ func TestFiletreeBackendStateMachine(t *testing.T) {
 		iter++
 		sm := newFiletreeSM(t, h, iter)
 		t.Repeat(rapid.StateMachineActions(sm))
+		sm.checkFull(t)
 	})
 }

@@ -6,24 +6,16 @@ import (
 	"errors"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
-	laravel "go.laravel.com"
-	"go.laravel.com/config"
-	"go.laravel.com/crypt"
 	"go.laravel.com/db"
-	"go.laravel.com/db/sqlite"
 	"pgregory.net/rapid"
 
-	"github.com/bgalush/snowys3/database/migrations"
-	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/cas"
 	"github.com/bgalush/snowys3/internal/storage/layout"
-	"github.com/bgalush/snowys3/internal/storage/quota"
 )
 
 type modelVerEntry struct {
@@ -36,7 +28,6 @@ type casVersioningMachine struct {
 	ctx     context.Context
 	dirs    layout.Dirs
 	backend *cas.Backend
-	cleanup func()
 
 	bucket  string
 	status  string
@@ -44,74 +35,21 @@ type casVersioningMachine struct {
 	pool    [][]byte
 }
 
-func newCASVersioningMachine(t *rapid.T, templateDB []byte) *casVersioningMachine {
-	dataDir, err := os.MkdirTemp("", "snowy-cas-ver-rapid-*")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
-	if err != nil {
-		_ = os.RemoveAll(dataDir)
-		t.Fatalf("layout.Resolve: %v", err)
-	}
-	if err := dirs.Ensure(); err != nil {
-		_ = os.RemoveAll(dataDir)
-		t.Fatalf("dirs.Ensure: %v", err)
-	}
-	if err := os.WriteFile(dirs.DBPath(), templateDB, 0o600); err != nil {
-		_ = os.RemoveAll(dataDir)
-		t.Fatalf("WriteFile(template db): %v", err)
-	}
-
-	lcfg := config.Default()
-	lcfg.App.Env = config.Local
-	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
-	lcfg.App.BasePath = dirs.DataDir
-	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
-	lcfg.Cache.Store = "memory"
-
-	app, err := laravel.New(laravel.Options{
-		Env:        config.NewEnv(nil),
-		Config:     lcfg,
-		Drivers:    []db.Driver{sqlite.Driver},
-		Migrations: migrations.All,
-	})
-	if err != nil {
-		_ = os.RemoveAll(dataDir)
-		t.Fatalf("laravel.New: %v", err)
-	}
-	ctx := app.Context(context.Background())
-
-	be, err := cas.New(cas.Config{
-		Dirs:    dirs,
-		Gate:    sqlitex.NewWriterGate(),
-		Quota:   quota.NewManager(quota.Config{DBDir: dirs.DBDir, CASDir: dirs.CASDir, BucketsDir: dirs.BucketsDir}),
-		DevMode: true,
-	})
-	if err != nil {
-		_ = app.Close()
-		_ = os.RemoveAll(dataDir)
-		t.Fatalf("cas.New: %v", err)
-	}
+func newCASVersioningMachine(t *rapid.T, env *casRapidEnv) *casVersioningMachine {
+	resetCasRapidEnv(t, env)
 
 	const bucket = "ver-prop"
-	if _, err := be.CreateBucket(ctx, storage.CreateBucketInput{
+	if _, err := env.backend.CreateBucket(env.ctx, storage.CreateBucketInput{
 		Name:        bucket,
 		StorageType: storage.StorageCAS,
 	}); err != nil {
-		_ = app.Close()
-		_ = os.RemoveAll(dataDir)
 		t.Fatalf("CreateBucket: %v", err)
 	}
 
 	return &casVersioningMachine{
-		ctx:     ctx,
-		dirs:    dirs,
-		backend: be,
-		cleanup: func() {
-			_ = app.Close()
-			_ = os.RemoveAll(dataDir)
-		},
+		ctx:     env.ctx,
+		dirs:    env.dirs,
+		backend: env.backend,
 		bucket:  bucket,
 		status:  storage.VersioningUnversioned,
 		history: make(map[string][]modelVerEntry),
@@ -347,32 +285,54 @@ func (m *casVersioningMachine) Check(t *rapid.T) {
 		t.Fatalf("GetBucket: %v", err)
 	}
 	var wantBytes, wantCount int64
+	for _, vers := range m.history {
+		for _, v := range vers {
+			wantCount++
+			if !v.isDeleteMarker {
+				wantBytes += int64(len(v.data))
+			}
+		}
+	}
+	if bkt.LogicalBytes != wantBytes || bkt.ObjectCount != wantCount {
+		t.Fatalf("quota mismatch: got (%dB, %d objs), want (%dB, %d objs)", bkt.LogicalBytes, bkt.ObjectCount, wantBytes, wantCount)
+	}
+}
+
+func (m *casVersioningMachine) checkFull(t *rapid.T) {
+	m.Check(t)
+
+	bkt, err := m.backend.GetBucket(m.ctx, m.bucket)
+	if err != nil {
+		t.Fatalf("GetBucket: %v", err)
+	}
+	dupLatest, err := db.SelectOne[int](m.ctx, `
+		SELECT COUNT(*) FROM (
+			SELECT key FROM objects WHERE bucket_id = ? AND is_latest = 1 GROUP BY key HAVING COUNT(*) > 1
+		)
+	`, bkt.ID)
+	if err != nil || dupLatest != 0 {
+		t.Fatalf("duplicate is_latest=1 rows: %d (err=%v)", dupLatest, err)
+	}
+
 	var wantLiveKeys []string
 	var wantEntries []string
-
 	sortedKeys := make([]string, 0, len(m.history))
 	for k := range m.history {
 		sortedKeys = append(sortedKeys, k)
 	}
 	slices.Sort(sortedKeys)
-
 	for _, k := range sortedKeys {
 		vers := m.history[k]
 		if len(vers) > 0 && !vers[0].isDeleteMarker {
 			wantLiveKeys = append(wantLiveKeys, k)
 		}
 		for idx, v := range vers {
-			wantCount++
 			if !v.isDeleteMarker {
-				wantBytes += int64(len(v.data))
 				wantEntries = append(wantEntries, "V:"+k+":"+v.versionID+":"+boolStr(idx == 0))
 			} else {
 				wantEntries = append(wantEntries, "D:"+k+":"+v.versionID+":"+boolStr(idx == 0))
 			}
 		}
-	}
-	if bkt.LogicalBytes != wantBytes || bkt.ObjectCount != wantCount {
-		t.Fatalf("quota mismatch: got (%dB, %d objs), want (%dB, %d objs)", bkt.LogicalBytes, bkt.ObjectCount, wantBytes, wantCount)
 	}
 
 	// 2. Verify ListObjectsV2 returns exact live keys.
@@ -438,15 +398,6 @@ func (m *casVersioningMachine) Check(t *rapid.T) {
 	if err != nil || unreferenced != 0 {
 		t.Fatalf("unreferenced CAS blobs in SQLite: %d (err=%v)", unreferenced, err)
 	}
-	// Verify zero duplicate is_latest=1 per key.
-	dupLatest, err := db.SelectOne[int](m.ctx, `
-		SELECT COUNT(*) FROM (
-			SELECT key FROM objects WHERE bucket_id = ? AND is_latest = 1 GROUP BY key HAVING COUNT(*) > 1
-		)
-	`, bkt.ID)
-	if err != nil || dupLatest != 0 {
-		t.Fatalf("duplicate is_latest=1 rows: %d (err=%v)", dupLatest, err)
-	}
 }
 
 func boolStr(b bool) string {
@@ -461,10 +412,10 @@ func TestCASVersioningStateMachineRapid(t *testing.T) {
 		t.Skip("SKIP_RAPID=1")
 	}
 	t.Parallel()
-	templateDB := createMigratedTemplateDB(t)
+	env := newCasRapidEnv(t, 0)
 	rapid.Check(t, func(t *rapid.T) {
-		m := newCASVersioningMachine(t, templateDB)
-		defer m.cleanup()
+		m := newCASVersioningMachine(t, env)
 		t.Repeat(rapid.StateMachineActions(m))
+		m.checkFull(t)
 	})
 }

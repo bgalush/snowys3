@@ -304,6 +304,7 @@ func (sm *memVersioningSM) Check(t *rapid.T) {
 }
 
 func TestMemoryVersioningStateMachineRapid(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		sm := newMemVersioningSM(t)
 		t.Repeat(rapid.StateMachineActions(sm))

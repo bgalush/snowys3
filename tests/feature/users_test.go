@@ -237,7 +237,7 @@ func TestLastHumanAdminConflictProtectionAndBucketOwnershipRestrict(t *testing.T
 func TestConcurrentLastHumanAdminDemotionAndDeletionRace(t *testing.T) {
 	t.Parallel()
 
-	srv, err := server.New(context.Background(), server.Config{
+	srv, err := tests.NewServer(t, context.Background(), server.Config{
 		HashingRounds:          hash.MinRounds,
 		DataDir:                t.TempDir(),
 		WorkerConcurrency:      1,

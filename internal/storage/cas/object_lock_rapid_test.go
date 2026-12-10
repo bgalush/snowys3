@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -24,6 +23,7 @@ import (
 	"github.com/bgalush/snowys3/internal/storage/cas"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/storage/quota"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
 
 type modelLockEntry struct {
@@ -341,6 +341,29 @@ func (m *casObjectLockMachine) DeleteByVersion(t *rapid.T) {
 }
 
 func (m *casObjectLockMachine) Check(t *rapid.T) {
+	var wantCount, wantBytes int64
+	for _, key := range objectLockPropKeys {
+		for _, v := range m.history[key] {
+			wantCount++
+			wantBytes += v.size
+		}
+	}
+
+	bkt, err := m.backend.GetBucket(m.ctx(), m.bucket)
+	if err != nil {
+		t.Fatalf("GetBucket: %v", err)
+	}
+	if bkt.ObjectCount != wantCount || bkt.LogicalBytes != wantBytes {
+		t.Fatalf("bucket counters = (%d, %d), want (%d, %d)", bkt.ObjectCount, bkt.LogicalBytes, wantCount, wantBytes)
+	}
+	if !bkt.ObjectLockEnabled || bkt.VersioningStatus != storage.VersioningEnabled {
+		t.Fatalf("bucket lock/versioning mutated: %+v", bkt)
+	}
+}
+
+func (m *casObjectLockMachine) checkFull(t *rapid.T) {
+	m.Check(t)
+
 	cfg, err := m.backend.GetObjectLockConfiguration(m.ctx(), m.bucket)
 	if err != nil {
 		t.Fatalf("GetObjectLockConfiguration: %v", err)
@@ -349,12 +372,9 @@ func (m *casObjectLockMachine) Check(t *rapid.T) {
 		t.Fatal("ObjectLockConfig.Enabled became false")
 	}
 
-	var wantCount, wantBytes int64
 	for _, key := range objectLockPropKeys {
 		versions := m.history[key]
 		for _, v := range versions {
-			wantCount++
-			wantBytes += v.size
 			if v.isDeleteMarker {
 				continue
 			}
@@ -385,17 +405,6 @@ func (m *casObjectLockMachine) Check(t *rapid.T) {
 			}
 		}
 	}
-
-	bkt, err := m.backend.GetBucket(m.ctx(), m.bucket)
-	if err != nil {
-		t.Fatalf("GetBucket: %v", err)
-	}
-	if bkt.ObjectCount != wantCount || bkt.LogicalBytes != wantBytes {
-		t.Fatalf("bucket counters = (%d, %d), want (%d, %d)", bkt.ObjectCount, bkt.LogicalBytes, wantCount, wantBytes)
-	}
-	if !bkt.ObjectLockEnabled || bkt.VersioningStatus != storage.VersioningEnabled {
-		t.Fatalf("bucket lock/versioning mutated: %+v", bkt)
-	}
 }
 
 func TestCASObjectLockRapidProperties(t *testing.T) {
@@ -409,12 +418,13 @@ func TestCASObjectLockRapidProperties(t *testing.T) {
 	if err := dirs.Ensure(); err != nil {
 		t.Fatalf("dirs.Ensure: %v", err)
 	}
+	testutil.SeedSQLiteDB(t, dirs.DBPath())
 
 	lcfg := config.Default()
 	lcfg.App.Env = config.Local
 	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
 	lcfg.App.BasePath = dirs.DataDir
-	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
+	lcfg.Database.URL = testutil.SQLiteURL(dirs.DBPath())
 	lcfg.Cache.Store = "memory"
 
 	client := laraveltest.New(t, laravel.Options{
@@ -422,7 +432,7 @@ func TestCASObjectLockRapidProperties(t *testing.T) {
 		Config:     lcfg,
 		Drivers:    []db.Driver{sqlite.Driver},
 		Migrations: migrations.All,
-	}, laraveltest.RefreshDatabase)
+	})
 
 	be, err := cas.New(cas.Config{
 		Dirs:    dirs,
@@ -458,5 +468,6 @@ func TestCASObjectLockRapidProperties(t *testing.T) {
 			pool:    [][]byte{{}, []byte("worm-a"), []byte("worm-payload-bbbb")},
 		}
 		rt.Repeat(rapid.StateMachineActions(m))
+		m.checkFull(rt)
 	})
 }

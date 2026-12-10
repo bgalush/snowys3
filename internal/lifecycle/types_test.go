@@ -18,6 +18,7 @@ func boolPtr(v bool) *bool           { return &v }
 func timePtr(t time.Time) *time.Time { return &t }
 
 func TestConfigurationNormalizeAndValidateHappyPaths(t *testing.T) {
+	t.Parallel()
 	midnight := time.Date(2027, 1, 15, 0, 0, 0, 0, time.FixedZone("UTC+0", 0))
 
 	cfg := lifecycle.Configuration{
@@ -133,6 +134,7 @@ func TestConfigurationNormalizeAndValidateHappyPaths(t *testing.T) {
 }
 
 func TestGeneratedIDAvoidsCollisionWithExplicitID(t *testing.T) {
+	t.Parallel()
 	// Obtain what ID index 0 normally generates.
 	seedCfg := lifecycle.Configuration{
 		Rules: []lifecycle.Rule{
@@ -165,6 +167,7 @@ func TestGeneratedIDAvoidsCollisionWithExplicitID(t *testing.T) {
 }
 
 func TestConfigurationValidationErrors(t *testing.T) {
+	t.Parallel()
 	tooManyRules := make([]lifecycle.Rule, lifecycle.MaxRules+1)
 	for i := range tooManyRules {
 		tooManyRules[i] = lifecycle.Rule{
@@ -552,6 +555,7 @@ func TestConfigurationValidationErrors(t *testing.T) {
 }
 
 func TestMaxRulesExactBoundary(t *testing.T) {
+	t.Parallel()
 	rules := make([]lifecycle.Rule, lifecycle.MaxRules)
 	for i := range rules {
 		rules[i] = lifecycle.Rule{
@@ -566,6 +570,7 @@ func TestMaxRulesExactBoundary(t *testing.T) {
 }
 
 func TestJSONRoundTripAndErrors(t *testing.T) {
+	t.Parallel()
 	date := time.Date(2028, 6, 1, 0, 0, 0, 0, time.UTC)
 	cfg := lifecycle.Configuration{
 		Rules: []lifecycle.Rule{

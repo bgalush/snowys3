@@ -255,5 +255,5 @@ func renderBucketNotificationsResult(cmd *cobra.Command, format OutputFormat, re
 			suf,
 		}
 	}
-	return WriteTable(cmd.OutOrStdout(), os.LookupEnv, []string{"ID", "TARGET", "EVENTS", "PREFIX", "SUFFIX"}, rows)
+	return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"ID", "TARGET", "EVENTS", "PREFIX", "SUFFIX"}, rows)
 }

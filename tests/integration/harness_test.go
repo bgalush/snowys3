@@ -49,6 +49,7 @@ import (
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/services"
 )
 
@@ -286,7 +287,8 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 	t.Helper()
 
 	cfgOpts := serverOptions{
-		defaultBucketType: storage.StorageCAS,
+		defaultBucketType:        storage.StorageCAS,
+		disableBackgroundWorkers: true,
 	}
 	for _, fn := range opts {
 		fn(&cfgOpts)
@@ -356,6 +358,9 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 		WorkerConcurrency:         2,
 		HashingRounds:             hash.MinRounds,
 		DisableBackgroundWorkers:  cfgOpts.disableBackgroundWorkers,
+		DisableShutdownBackup:     true,
+		SQLiteSyncOff:             true,
+		TemplateDB:                testutil.MustTemplateDBBytes(t),
 		DefaultBucketType:         cfgOpts.defaultBucketType,
 		AllowMemberBucketCreate:   cfgOpts.allowMemberBucketCreate,
 		DefaultBlockPublicAccess:  cfgOpts.defaultBlockPublicAccess,
@@ -482,7 +487,7 @@ func (e *testEnv) waitReady() {
 				return
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 	e.t.Fatalf("server at %s did not become ready in time", e.baseURL)
 }

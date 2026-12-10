@@ -36,6 +36,7 @@ func assertInvalidArgument(t *testing.T, err error) {
 }
 
 func TestParseObjectAttributesHeaderHappy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		values []string
@@ -114,6 +115,7 @@ func TestParseObjectAttributesHeaderHappy(t *testing.T) {
 }
 
 func TestParseObjectAttributesHeaderErrors(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		values []string
@@ -146,6 +148,7 @@ func TestParseObjectAttributesHeaderErrors(t *testing.T) {
 }
 
 func TestParseObjectAttributesPartsHeaders(t *testing.T) {
+	t.Parallel()
 	happy := []struct {
 		name        string
 		maxPartsRaw string
@@ -205,6 +208,7 @@ func TestParseObjectAttributesPartsHeaders(t *testing.T) {
 }
 
 func TestMarshalGetObjectAttributesXMLSubsetsAndZeroByte(t *testing.T) {
+	t.Parallel()
 	zeroSize := int64(0)
 	nonZeroSize := int64(15728640)
 
@@ -370,6 +374,7 @@ func TestMarshalGetObjectAttributesXMLSubsetsAndZeroByte(t *testing.T) {
 }
 
 func TestGetObjectAttributesChecksumAllAlgorithms(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		alg          storage.ChecksumAlgorithm
 		val          string
@@ -422,6 +427,7 @@ func TestGetObjectAttributesChecksumAllAlgorithms(t *testing.T) {
 // and REST-XML deserializer (including <PartsCount> -> TotalPartsCount and
 // unquoted <ETag>).
 func TestGetObjectAttributesAWSSDKv2WireInterop(t *testing.T) {
+	t.Parallel()
 	totalSize := int64(15728640)
 	allParts := []s3.ObjectAttributePartXML{
 		s3.BuildObjectAttributePartXML(1, 5242880, storage.ChecksumCRC32C, "p1=="),
@@ -527,6 +533,7 @@ func TestGetObjectAttributesAWSSDKv2WireInterop(t *testing.T) {
 }
 
 func TestListBucketsTokenRoundTripAndErrors(t *testing.T) {
+	t.Parallel()
 	if tok := s3.EncodeListBucketsToken(""); tok != "" {
 		t.Fatalf("EncodeListBucketsToken(\"\") = %q, want empty", tok)
 	}
@@ -591,6 +598,7 @@ func TestListBucketsTokenRoundTripAndErrors(t *testing.T) {
 }
 
 func TestParseListBucketsQuery(t *testing.T) {
+	t.Parallel()
 	validTok := s3.EncodeListBucketsToken("app-b")
 
 	happy := []struct {

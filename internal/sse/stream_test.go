@@ -53,6 +53,7 @@ func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func TestChunkAADNonceAndEncryptedSize(t *testing.T) {
+	t.Parallel()
 	prefix := []byte{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}
 
 	aad0 := sse.ChunkAAD(prefix, 0, false)
@@ -100,6 +101,7 @@ func TestChunkAADNonceAndEncryptedSize(t *testing.T) {
 }
 
 func TestEncryptDecryptAndVerifyBoundaries(t *testing.T) {
+	t.Parallel()
 	key := randomBytes(t, sse.KeySize)
 	defer clear(key)
 	prefix := randomBytes(t, sse.NoncePrefixSize)
@@ -154,6 +156,7 @@ func TestEncryptDecryptAndVerifyBoundaries(t *testing.T) {
 }
 
 func TestRangeReaderIsO1Seekable(t *testing.T) {
+	t.Parallel()
 	key := randomBytes(t, sse.KeySize)
 	defer clear(key)
 	prefix := randomBytes(t, sse.NoncePrefixSize)
@@ -201,6 +204,7 @@ func TestRangeReaderIsO1Seekable(t *testing.T) {
 }
 
 func TestAdversarialStreamTamperingRejected(t *testing.T) {
+	t.Parallel()
 	key := randomBytes(t, sse.KeySize)
 	defer clear(key)
 	prefix := randomBytes(t, sse.NoncePrefixSize)
@@ -298,6 +302,7 @@ func TestAdversarialStreamTamperingRejected(t *testing.T) {
 }
 
 func TestStreamValidationErrors(t *testing.T) {
+	t.Parallel()
 	key := randomBytes(t, sse.KeySize)
 	defer clear(key)
 	prefix := randomBytes(t, sse.NoncePrefixSize)
@@ -337,6 +342,7 @@ func TestStreamValidationErrors(t *testing.T) {
 }
 
 func TestRapidSeekableRangeRoundTrip(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(rt *rapid.T) {
 		payloadLen := rapid.IntRange(0, 300*1024).Draw(rt, "payloadLen")
 		chunkSize := rapid.SampledFrom([]int{1, 17, 64, 512, 4096, 16384, sse.DefaultChunkSize}).Draw(rt, "chunkSize")
@@ -435,6 +441,7 @@ func (f *failingReader) Read(p []byte) (int, error) {
 }
 
 func TestVerifyEncryptedStreamPropagatesTransientIOErrorsWithoutErrDecryptFailed(t *testing.T) {
+	t.Parallel()
 	key := randomBytes(t, sse.KeySize)
 	defer clear(key)
 	prefix := randomBytes(t, sse.NoncePrefixSize)

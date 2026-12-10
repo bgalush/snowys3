@@ -15,10 +15,10 @@ import (
 	"go.laravel.com/db"
 	"go.laravel.com/db/sqlite"
 
-	"github.com/bgalush/snowys3/database/migrations"
 	"github.com/bgalush/snowys3/internal/backups"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
 
 func openTestSQLiteDB(t *testing.T, dbPath string) (*db.DB, context.Context) {
@@ -26,16 +26,14 @@ func openTestSQLiteDB(t *testing.T, dbPath string) (*db.DB, context.Context) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), layout.DirMode); err != nil {
 		t.Fatalf("mkdir db dir: %v", err)
 	}
-	conn, err := db.Open(db.Config{URL: "sqlite://" + filepath.ToSlash(dbPath)}, sqlite.Driver)
+	testutil.SeedSQLiteDB(t, dbPath)
+	conn, err := db.Open(db.Config{URL: testutil.SQLiteURL(dbPath)}, sqlite.Driver)
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 
 	ctx := conn.Context(context.Background())
-	if _, err := (db.Migrator{DB: conn, Migrations: migrations.All}).Migrate(ctx); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 	return conn, ctx
 }
 
@@ -58,6 +56,7 @@ func verifySnapshotIntegrity(t *testing.T, snapPath string) *sql.DB {
 }
 
 func TestValidFilenameAllowlist(t *testing.T) {
+	t.Parallel()
 	valid := []string{
 		"snowy-20261206T120000Z.sqlite",
 		"snowy-20261206T120000Z-1.sqlite",
@@ -91,6 +90,7 @@ func TestValidFilenameAllowlist(t *testing.T) {
 }
 
 func TestNewValidation(t *testing.T) {
+	t.Parallel()
 	if _, err := backups.New(backups.Config{}); err == nil {
 		t.Fatal("expected error for empty BackupDir")
 	}
@@ -109,6 +109,7 @@ func TestNewValidation(t *testing.T) {
 }
 
 func TestCreateVerifyPermissionsAndSingleQuotePath(t *testing.T) {
+	t.Parallel()
 	// Include a single quote in the backup dir name to verify SQL escaping in VACUUM INTO.
 	baseDir := filepath.Join(t.TempDir(), "ops's-backups")
 	dirs, err := layout.Resolve(layout.Options{
@@ -189,6 +190,7 @@ func TestCreateVerifyPermissionsAndSingleQuotePath(t *testing.T) {
 }
 
 func TestCreateDiskFloorGuard(t *testing.T) {
+	t.Parallel()
 	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("layout.Resolve: %v", err)
@@ -221,6 +223,7 @@ func TestCreateDiskFloorGuard(t *testing.T) {
 }
 
 func TestConcurrentCreateSerializationAndRetentionPruning(t *testing.T) {
+	t.Parallel()
 	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("layout.Resolve: %v", err)
@@ -290,6 +293,7 @@ func TestConcurrentCreateSerializationAndRetentionPruning(t *testing.T) {
 }
 
 func TestListOrderingOpenDeleteAndTraversalProtection(t *testing.T) {
+	t.Parallel()
 	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("layout.Resolve: %v", err)
@@ -416,6 +420,7 @@ func TestListOrderingOpenDeleteAndTraversalProtection(t *testing.T) {
 }
 
 func TestCreateBackupWithSingleQuoteInDirPath(t *testing.T) {
+	t.Parallel()
 	base := filepath.Join(t.TempDir(), "dir'with'quote")
 	dirs, err := layout.Resolve(layout.Options{DataDir: base})
 	if err != nil {

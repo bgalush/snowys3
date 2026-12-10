@@ -81,7 +81,7 @@ func TestEncryptionRotateAPIZeroDowntimeAndRewrapLifecycle(t *testing.T) {
 	key2 := randomMasterKeyB64(t)
 
 	// Phase 1: Boot with key1, create admin token, encrypted S3 credential, and SSE-S3 object.
-	srv1, err := server.New(t.Context(), server.Config{
+	srv1, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:          hash.MinRounds,
 		DataDir:                dataDir,
 		SecretKey:              key1,
@@ -147,7 +147,7 @@ func TestEncryptionRotateAPIZeroDowntimeAndRewrapLifecycle(t *testing.T) {
 	}
 
 	// Phase 2: Restart with key2 + previous=[key1]; verify zero-downtime read + rotate re-wrap.
-	srv2, err := server.New(t.Context(), server.Config{
+	srv2, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:      hash.MinRounds,
 		DataDir:            dataDir,
 		SecretKey:          key2,
@@ -219,7 +219,7 @@ func TestEncryptionRotateAPIZeroDowntimeAndRewrapLifecycle(t *testing.T) {
 	}
 
 	// Phase 3: Restart with ONLY key2 (key1 removed!) — BOTH objects & cred1 remain readable!
-	srv3, err := server.New(t.Context(), server.Config{
+	srv3, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds: hash.MinRounds,
 		DataDir:       dataDir,
 		SecretKey:     key2,
@@ -277,7 +277,7 @@ func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
 	key2 := randomMasterKeyB64(t)
 
 	// 1. Seed a valid SSE-S3 object and S3 credential under key1.
-	srv1, err := server.New(t.Context(), server.Config{
+	srv1, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:          hash.MinRounds,
 		DataDir:                dataDir,
 		SecretKey:              key1,
@@ -323,7 +323,7 @@ func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
 	_ = srv1.Close()
 
 	// 2. Restart with key2 + previous key1 and insert a malformed blob row (id before/after valid row).
-	srv, err := server.New(t.Context(), server.Config{
+	srv, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:      hash.MinRounds,
 		DataDir:            dataDir,
 		SecretKey:          key2,
@@ -400,7 +400,7 @@ func TestScrubberWrongMasterKeySurfacesUnverifiableNotCorrupted(t *testing.T) {
 	keyWrong := randomMasterKeyB64(t)
 
 	// 1. Boot with key1 and write an SSE-S3 object.
-	srv1, err := server.New(t.Context(), server.Config{
+	srv1, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:          hash.MinRounds,
 		DataDir:                dataDir,
 		SecretKey:              key1,
@@ -427,7 +427,7 @@ func TestScrubberWrongMasterKeySurfacesUnverifiableNotCorrupted(t *testing.T) {
 	_ = srv1.Close()
 
 	// 2. Boot with wrong key (simulating fat-fingered --previous-secret-keys) and run scrubber job.
-	srv2, err := server.New(t.Context(), server.Config{
+	srv2, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds: hash.MinRounds,
 		DataDir:       dataDir,
 		SecretKey:     keyWrong,

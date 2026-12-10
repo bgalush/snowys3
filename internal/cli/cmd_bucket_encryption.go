@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -167,7 +166,7 @@ func renderBucketEncryptionResult(cmd *cobra.Command, format OutputFormat, res b
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, res)
 	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"BUCKET", sanitizeDisplayText(res.Bucket)},
 		{"SSE_ALGORITHM", sanitizeDisplayText(res.SSEAlgorithm)},
 	})

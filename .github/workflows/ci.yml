@@ -13,6 +13,10 @@ concurrency:
   group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  TMPDIR: /tmp
+  GOTMPDIR: /tmp
+
 jobs:
   pr-title:
     name: Conventional PR Title
@@ -45,7 +49,6 @@ jobs:
               if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
                 prebaked_go="true"
                 echo "goversion=${have_go}" >> "$GITHUB_OUTPUT"
-                echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
                 echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
                 echo "Using pre-baked Go ${have_go}"
               fi
@@ -74,16 +77,14 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Restore Go caches (pre-baked Go)
+      - name: Restore Go build cache (pre-baked Go)
         if: steps.tools.outputs.prebaked_go == 'true'
         uses: actions/cache@v4
         with:
-          path: |
-            ${{ steps.tools.outputs.gomodcache }}
-            ${{ steps.tools.outputs.gocache }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
+          path: ${{ steps.tools.outputs.gocache }}
+          key: gocache-lint-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            go-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.goversion }}-
+            gocache-lint-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.goversion }}-
 
       - name: Setup Node (fallback for OpenSpec)
         if: steps.tools.outputs.prebaked_openspec != 'true'
@@ -140,8 +141,8 @@ jobs:
             npx --yes @fission-ai/openspec@2.3.0 validate --all --strict
           fi
 
-  test-unit:
-    name: Test (Unit)
+  test:
+    name: Test (Go Race)
     runs-on: alvo-gvisor
     timeout-minutes: 20
     steps:
@@ -160,7 +161,6 @@ jobs:
               if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
                 prebaked_go="true"
                 echo "goversion=${have_go}" >> "$GITHUB_OUTPUT"
-                echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
                 echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
                 echo "Using pre-baked Go ${have_go}"
               fi
@@ -175,172 +175,17 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Restore Go caches (pre-baked Go)
+      - name: Restore Go build cache (pre-baked Go)
         if: steps.go-env.outputs.prebaked_go == 'true'
         uses: actions/cache@v4
         with:
-          path: |
-            ${{ steps.go-env.outputs.gomodcache }}
-            ${{ steps.go-env.outputs.gocache }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: gocache-race-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-
+            gocache-race-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-
 
-      - name: Run unit tests with race detector
-        run: |
-          mapfile -t pkgs < <(go list ./... | grep -vE '^github\.com/bgalush/snowys3/(internal/storage/cas|internal/cli|tests/feature|tests/integration|tests/cli)(/|$)')
-          if [ "${#pkgs[@]}" -eq 0 ]; then
-            echo "No unit test packages matched" >&2
-            exit 1
-          fi
-          go test -race -timeout 15m "${pkgs[@]}"
-
-  test-cas:
-    name: Test (CAS & Property)
-    runs-on: alvo-gvisor
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Detect pre-baked Go toolchain
-        id: go-env
-        run: |
-          want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
-          want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
-          prebaked_go="false"
-          if command -v go >/dev/null 2>&1 && raw_go=$(go env GOVERSION 2>/dev/null) && [ -n "$raw_go" ]; then
-            have_go=${raw_go#go}
-            have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
-            if [ "$have_mm" = "$want_mm" ]; then
-              if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
-                prebaked_go="true"
-                echo "goversion=${have_go}" >> "$GITHUB_OUTPUT"
-                echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-                echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-                echo "Using pre-baked Go ${have_go}"
-              fi
-            fi
-          fi
-          echo "prebaked_go=${prebaked_go}" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Go (fallback)
-        if: steps.go-env.outputs.prebaked_go != 'true'
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Restore Go caches (pre-baked Go)
-        if: steps.go-env.outputs.prebaked_go == 'true'
-        uses: actions/cache@v4
-        with:
-          path: |
-            ${{ steps.go-env.outputs.gomodcache }}
-            ${{ steps.go-env.outputs.gocache }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-
-
-      - name: Run CAS & property tests with race detector
-        run: go test -race -timeout 20m ./internal/storage/cas/...
-
-  test-integration-feature:
-    name: Test (Feature & Integration)
-    runs-on: alvo-gvisor
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Detect pre-baked Go toolchain
-        id: go-env
-        run: |
-          want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
-          want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
-          prebaked_go="false"
-          if command -v go >/dev/null 2>&1 && raw_go=$(go env GOVERSION 2>/dev/null) && [ -n "$raw_go" ]; then
-            have_go=${raw_go#go}
-            have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
-            if [ "$have_mm" = "$want_mm" ]; then
-              if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
-                prebaked_go="true"
-                echo "goversion=${have_go}" >> "$GITHUB_OUTPUT"
-                echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-                echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-                echo "Using pre-baked Go ${have_go}"
-              fi
-            fi
-          fi
-          echo "prebaked_go=${prebaked_go}" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Go (fallback)
-        if: steps.go-env.outputs.prebaked_go != 'true'
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Restore Go caches (pre-baked Go)
-        if: steps.go-env.outputs.prebaked_go == 'true'
-        uses: actions/cache@v4
-        with:
-          path: |
-            ${{ steps.go-env.outputs.gomodcache }}
-            ${{ steps.go-env.outputs.gocache }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-
-
-      - name: Run feature and integration tests with race detector
-        run: go test -race -timeout 15m ./tests/feature/... ./tests/integration/...
-
-  test-cli:
-    name: Test (CLI)
-    runs-on: alvo-gvisor
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Detect pre-baked Go toolchain
-        id: go-env
-        run: |
-          want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
-          want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
-          prebaked_go="false"
-          if command -v go >/dev/null 2>&1 && raw_go=$(go env GOVERSION 2>/dev/null) && [ -n "$raw_go" ]; then
-            have_go=${raw_go#go}
-            have_mm=$(printf '%s' "$have_go" | cut -d. -f1,2)
-            if [ "$have_mm" = "$want_mm" ]; then
-              if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
-                prebaked_go="true"
-                echo "goversion=${have_go}" >> "$GITHUB_OUTPUT"
-                echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-                echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-                echo "Using pre-baked Go ${have_go}"
-              fi
-            fi
-          fi
-          echo "prebaked_go=${prebaked_go}" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Go (fallback)
-        if: steps.go-env.outputs.prebaked_go != 'true'
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Restore Go caches (pre-baked Go)
-        if: steps.go-env.outputs.prebaked_go == 'true'
-        uses: actions/cache@v4
-        with:
-          path: |
-            ${{ steps.go-env.outputs.gomodcache }}
-            ${{ steps.go-env.outputs.gocache }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-
-
-      - name: Run CLI tests with race detector
-        run: go test -race -timeout 15m ./internal/cli/... ./tests/cli/...
+      - name: Run full test suite with race detector
+        run: go test -race -timeout 15m ./...
 
   s3-conformance:
     name: S3 Compatibility Ratchet (Tigris)
@@ -362,7 +207,6 @@ jobs:
               if [ "$want_go" = "$want_mm" ] || [ "$(printf '%s\n%s\n' "$want_go" "$have_go" | sort -V | head -n1)" = "$want_go" ]; then
                 prebaked_go="true"
                 echo "goversion=${have_go}" >> "$GITHUB_OUTPUT"
-                echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
                 echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
                 echo "Using pre-baked Go ${have_go}"
               fi
@@ -384,16 +228,14 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Restore Go caches (pre-baked Go)
+      - name: Restore Go build cache (pre-baked Go)
         if: steps.tools.outputs.prebaked_go == 'true'
         uses: actions/cache@v4
         with:
-          path: |
-            ${{ steps.tools.outputs.gomodcache }}
-            ${{ steps.tools.outputs.gocache }}
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
+          path: ${{ steps.tools.outputs.gocache }}
+          key: gocache-build-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.goversion }}-${{ hashFiles('**/go.sum') }}
           restore-keys: |
-            go-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.goversion }}-
+            gocache-build-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.goversion }}-
 
       - name: Setup Python (fallback)
         if: steps.tools.outputs.prebaked_python != 'true'
@@ -413,6 +255,8 @@ jobs:
           SNOWY_BIN: ./target/snowy
           PASSLIST_FILE: tests/conformance/tigris_passlist.txt
           TIGRIS_SUITE_REF: 1f5a825b1c0d91c74cdb7bd31d50b38f47deabd3
+          TIGRIS_BIN: /home/runner/.local/bin/tigris-s3-compat
+          TIGRIS_BIN_REF_FILE: /home/runner/.local/share/tigris-s3-compat.ref
           RESULTS_OUT: target/tigris-results.json
         run: ./tests/conformance/run_tigris.sh
 

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,8 +64,14 @@ type Config struct {
 	Dev                    bool
 	WorkerConcurrency      int
 	// HashingRounds overrides the bcrypt cost factor when > 0 (test-only; never expose via CLI flags or env vars).
-	HashingRounds             int
-	DisableBackgroundWorkers  bool
+	HashingRounds            int
+	DisableBackgroundWorkers bool
+	// DisableShutdownBackup skips graceful-shutdown SQLite VACUUM INTO snapshots (test-only; never expose via CLI flags or env vars).
+	DisableShutdownBackup bool
+	// SQLiteSyncOff disables SQLite fsync via _pragma=synchronous(0) (test-only; never expose via CLI flags or env vars).
+	SQLiteSyncOff bool
+	// TemplateDB seeds an empty/missing DB file before opening SQLite (test-only; never expose via CLI flags or env vars).
+	TemplateDB                []byte
 	DefaultBucketType         storage.StorageType
 	AllowMemberBucketCreate   bool
 	DefaultBlockPublicAccess  bool
@@ -196,6 +203,13 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 
+	seededFreshFromTemplate := false
+	if len(cfg.TemplateDB) > 0 {
+		if info, statErr := os.Stat(dirs.DBPath()); os.IsNotExist(statErr) || (statErr == nil && info.Size() == 0) {
+			seededFreshFromTemplate = true
+		}
+	}
+
 	app, err := bootstrap.New(bootstrap.Config{
 		DataDir:                   dirs.DataDir,
 		DBDir:                     dirs.DBDir,
@@ -212,6 +226,8 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		Dev:                       cfg.Dev,
 		WorkerConcurrency:         cfg.WorkerConcurrency,
 		HashingRounds:             cfg.HashingRounds,
+		SQLiteSyncOff:             cfg.SQLiteSyncOff,
+		TemplateDB:                cfg.TemplateDB,
 		DefaultBucketType:         cfg.DefaultBucketType,
 		AllowMemberBucketCreate:   cfg.AllowMemberBucketCreate,
 		DefaultBlockPublicAccess:  cfg.DefaultBlockPublicAccess,
@@ -304,9 +320,11 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		_ = lock.Release()
 	}
 
-	if err := bootstrap.Migrate(ctx, app); err != nil {
-		cleanupOnErr()
-		return nil, fmt.Errorf("run migrations: %w", err)
+	if !seededFreshFromTemplate {
+		if err := bootstrap.Migrate(ctx, app); err != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("run migrations: %w", err)
+		}
 	}
 
 	if err := actions.EnsureStartupBootstrap(app.Context(ctx), actions.StartupBootstrapConfig{
@@ -1033,7 +1051,7 @@ func (s *Server) logger() *slog.Logger {
 }
 
 func (s *Server) runShutdownBackup() {
-	if s.cfg.Dev || s.App == nil {
+	if s.cfg.Dev || s.cfg.DisableShutdownBackup || s.App == nil {
 		return
 	}
 	svc := services.From(s.App.Context(context.Background()))

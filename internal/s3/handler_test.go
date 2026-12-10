@@ -34,6 +34,7 @@ import (
 	"github.com/bgalush/snowys3/internal/sigv4"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/quota"
+	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 )
@@ -62,18 +63,16 @@ type testCred struct {
 func newTestEnv(t *testing.T, cfg s3.Config) *testEnv {
 	t.Helper()
 	app, err := bootstrap.New(bootstrap.Config{
-		DataDir: t.TempDir(),
-		Dev:     true,
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DataDir:       t.TempDir(),
+		Dev:           true,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		SQLiteSyncOff: true,
+		TemplateDB:    testutil.MustTemplateDBBytes(t),
 	})
 	if err != nil {
 		t.Fatalf("bootstrap.New: %v", err)
 	}
 	t.Cleanup(func() { _ = app.Close() })
-
-	if err := bootstrap.Migrate(context.Background(), app); err != nil {
-		t.Fatalf("bootstrap.Migrate: %v", err)
-	}
 
 	ctx := app.Context(context.Background())
 	svc := services.From(ctx)
@@ -310,6 +309,7 @@ func crc32cBase64(data []byte) string {
 }
 
 func TestBucketLifecyclePrecedenceACLVersioningAndMetricsPruning(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{})
 	env.svc.DefaultBucketType = storage.StorageCAS
 	env.svc.DefaultBucketMaxBytes = 1024 * 1024
@@ -529,6 +529,7 @@ func TestBucketLifecyclePrecedenceACLVersioningAndMetricsPruning(t *testing.T) {
 }
 
 func TestPolicyAnonymousBoundaryCORSAndUnrecognizedSubresources(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{})
 	admin := env.createUser("admin-policy", models.RoleAdmin)
 	cred := env.createCred(admin, "admin-key", "AKIAPOL0001", "secret-policy-1", models.CredentialGrants{Inherit: true})
@@ -764,6 +765,7 @@ func TestPolicyAnonymousBoundaryCORSAndUnrecognizedSubresources(t *testing.T) {
 }
 
 func TestVirtualHostedAndUncleanedRawPaths(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{S3Domain: "s3.example.test"})
 	admin := env.createUser("vh-admin", models.RoleAdmin)
 	cred := env.createCred(admin, "vh-key", "AKIAVH00001", "secret-vh-1", models.CredentialGrants{Inherit: true})
@@ -814,6 +816,7 @@ func TestVirtualHostedAndUncleanedRawPaths(t *testing.T) {
 }
 
 func TestObjectOperationsChunkedChecksumsRangesPreconditionsCopyRename(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{})
 	admin := env.createUser("obj-admin", models.RoleAdmin)
 	cred := env.createCred(admin, "obj-key", "AKIAOBJ0001", "secret-obj-1", models.CredentialGrants{Inherit: true})
@@ -999,6 +1002,7 @@ func buildUnsignedTrailerStream(payload []byte, trailerName, trailerVal string) 
 }
 
 func TestListingPaginationPrefixRBACAndDeleteObjectsPartialRBAC(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{})
 	admin := env.createUser("list-admin", models.RoleAdmin)
 	adminCred := env.createCred(admin, "admin-key", "AKIALIST001", "secret-list-1", models.CredentialGrants{Inherit: true})
@@ -1117,6 +1121,7 @@ func TestListingPaginationPrefixRBACAndDeleteObjectsPartialRBAC(t *testing.T) {
 }
 
 func TestMultipartFullLifecycleAndAbortRBAC(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{})
 	admin := env.createUser("mp-admin", models.RoleAdmin)
 	cred := env.createCred(admin, "mp-key", "AKIAMP00001", "secret-mp-1", models.CredentialGrants{Inherit: true})
@@ -1235,6 +1240,7 @@ func TestMultipartFullLifecycleAndAbortRBAC(t *testing.T) {
 }
 
 func TestBrowserPostUploadStatusesRedirectAndBounds(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{})
 	admin := env.createUser("post-admin", models.RoleAdmin)
 	cred := env.createCred(admin, "post-key", "AKIAPOST001", "secret-post-1", models.CredentialGrants{Inherit: true})
@@ -1393,6 +1399,7 @@ func TestBrowserPostUploadStatusesRedirectAndBounds(t *testing.T) {
 }
 
 func TestIdleProgressTimeoutReleasesStalledUpload(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{IdleTimeout: 120 * time.Millisecond})
 	admin := env.createUser("slow-admin", models.RoleAdmin)
 	cred := env.createCred(admin, "slow-key", "AKIASLOW001", "secret-slow-1", models.CredentialGrants{Inherit: true})
@@ -1454,6 +1461,7 @@ func TestIdleProgressTimeoutReleasesStalledUpload(t *testing.T) {
 }
 
 func TestOptionsPreflightEnforcesSubresourceAllowlist(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{})
 	admin := env.createUser("opt-admin", models.RoleAdmin)
 	cred := env.createCred(admin, "opt-key", "AKIAOPT001", "secret-opt-1", models.CredentialGrants{Inherit: true})
@@ -1489,6 +1497,7 @@ func TestOptionsPreflightEnforcesSubresourceAllowlist(t *testing.T) {
 }
 
 func TestBrowserPostRespectsInFlightRemainingBucketQuota(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{})
 	admin := env.createUser("postq-admin", models.RoleAdmin)
 	cred := env.createCred(admin, "postq-key", "AKIAPOSTQ1", "secret-postq-1", models.CredentialGrants{Inherit: true})
@@ -1582,6 +1591,7 @@ func rawHeaderVal(h http.Header, exactKey string) string {
 }
 
 func TestS3ProtocolConformanceRegressions(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, s3.Config{})
 	admin := env.createUser("compat-admin", models.RoleAdmin)
 	cred := env.createCred(admin, "compat-key", "AKIACOMPAT1", "secret-compat-1", models.CredentialGrants{Inherit: true})

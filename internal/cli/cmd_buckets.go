@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -157,7 +156,7 @@ func newBucketListCmd() *cobra.Command {
 					FormatTimestamp(b.CreatedAt),
 				}
 			}
-			return WriteTable(cmd.OutOrStdout(), os.LookupEnv, []string{"NAME", "TYPE", "ACCESS", "OBJECTS", "SIZE", "OWNER", "CREATED"}, rows)
+			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "TYPE", "ACCESS", "OBJECTS", "SIZE", "OWNER", "CREATED"}, rows)
 		},
 	}
 
@@ -511,7 +510,7 @@ func newBucketGrantsCmd() *cobra.Command {
 					FormatTimestamp(g.CreatedAt),
 				}
 			}
-			return WriteTable(cmd.OutOrStdout(), os.LookupEnv, []string{"NAME", "PERMISSIONS", "CREATED"}, rows)
+			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "PERMISSIONS", "CREATED"}, rows)
 		},
 	}
 
@@ -545,7 +544,7 @@ func newBucketGrantCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, grant)
 			}
-			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 				{"BUCKET", grant.Bucket},
 				{"USER", grant.Username},
 				{"PERMISSIONS", strings.Join(grant.Permissions, ",")},
@@ -607,7 +606,7 @@ func renderBucketDetail(cmd *cobra.Command, format OutputFormat, b apiBucket) er
 	if versioning == "" {
 		versioning = "unversioned"
 	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"NAME", b.Name},
 		{"TYPE", b.StorageType},
 		{"ACCESS", b.AnonymousAccess},
@@ -628,7 +627,7 @@ func renderDryRunScan(cmd *cobra.Command, format OutputFormat, dry apiScanDryRun
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, dry)
 	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"BUCKET", dry.Bucket},
 		{"STATUS", dry.Status},
 		{"DRY_RUN", "true"},
@@ -663,7 +662,7 @@ func renderScanRun(cmd *cobra.Command, format OutputFormat, run apiScanRunRespon
 		)
 	}
 	pairs = append(pairs, [2]string{"CREATED", FormatTimestamp(run.CreatedAt)})
-	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, pairs)
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), pairs)
 }
 
 func optionalString(s *string) string {

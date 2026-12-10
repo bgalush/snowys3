@@ -7,79 +7,81 @@
 
 [!exec:sh] skip 'requires POSIX sh for background server readiness wait and multipart stdin pipe'
 
+[!exec:sh] skip 'requires POSIX sh for dd pipe'
+
 # 1. Invalid algorithm and download destination guards fail immediately without server.
-! exec snowy s3 cp --checksum-algorithm MD5 sample.txt s3://cstest/bad.txt
+! snowy s3 cp --checksum-algorithm MD5 sample.txt s3://cstest/bad.txt
 stderr 'invalid --checksum-algorithm'
 
-! exec snowy s3 cp --checksum-algorithm CRC32C s3://cstest/a.txt downloaded.txt
+! snowy s3 cp --checksum-algorithm CRC32C s3://cstest/a.txt downloaded.txt
 stderr 's3:// destination'
 
 # 2. Start ephemeral SnowyS3 server and configure isolated profile + S3 key.
-exec snowy serve --dev --listen=127.0.0.1:19880 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
-exec sh -c 'for i in $(seq 1 80); do snowy status --addr=http://127.0.0.1:19880 >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1'
+exec snowy-bin serve --dev --listen=127.0.0.1:19880 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+waitready http://127.0.0.1:19880
 
-exec snowy login --addr=http://127.0.0.1:19880 --username=admin --password=supersecretpass
-exec snowy key create cs-cli-key --grants=inherit --save
-exec snowy bucket create cstest
+snowy login --addr=http://127.0.0.1:19880 --username=admin --password=supersecretpass
+snowy key create cs-cli-key --grants=inherit --save
+snowy bucket create cstest
 
 # 3. Plain upload omits checksum fields and parts_count in table, json, and yaml.
-exec snowy s3 cp sample.txt s3://cstest/plain.txt
+snowy s3 cp sample.txt s3://cstest/plain.txt
 
-exec snowy s3 stat s3://cstest/plain.txt
+snowy s3 stat s3://cstest/plain.txt
 ! stdout 'ChecksumAlgorithm|ChecksumType|ChecksumValue|PartsCount'
 
-exec snowy s3 stat s3://cstest/plain.txt -o json
+snowy s3 stat s3://cstest/plain.txt -o json
 ! stdout 'checksum_algorithm|checksum_type|checksum_value|parts_count'
 
-exec snowy s3 stat s3://cstest/plain.txt -o yaml
+snowy s3 stat s3://cstest/plain.txt -o yaml
 ! stdout 'checksum_algorithm|checksum_type|checksum_value|parts_count'
 
 # 4. Single-part upload with case-insensitive --checksum-algorithm crc32c -> stat shows CRC32C FULL_OBJECT.
-exec snowy s3 cp --checksum-algorithm crc32c sample.txt s3://cstest/guide.txt
+snowy s3 cp --checksum-algorithm crc32c sample.txt s3://cstest/guide.txt
 
-exec snowy s3 stat s3://cstest/guide.txt
+snowy s3 stat s3://cstest/guide.txt
 stdout 'ChecksumAlgorithm:\s+CRC32C'
 stdout 'ChecksumType:\s+FULL_OBJECT'
 stdout 'ChecksumValue:\s+\S+'
 ! stdout 'PartsCount'
 
-exec snowy s3 stat s3://cstest/guide.txt -o json
+snowy s3 stat s3://cstest/guide.txt -o json
 stdout '"checksum_algorithm": "CRC32C"'
 stdout '"checksum_type": "FULL_OBJECT"'
 stdout '"checksum_value": "[^"]+"'
 ! stdout 'parts_count'
 
-exec snowy s3 stat s3://cstest/guide.txt -o yaml
+snowy s3 stat s3://cstest/guide.txt -o yaml
 stdout 'checksum_algorithm: CRC32C'
 stdout 'checksum_type: FULL_OBJECT'
 stdout 'checksum_value: \S+'
 ! stdout 'parts_count'
 
 # 5. S3->S3 CopyObject with explicit --checksum-algorithm SHA256.
-exec snowy s3 cp --checksum-algorithm SHA256 s3://cstest/guide.txt s3://cstest/guide-sha256.txt
+snowy s3 cp --checksum-algorithm SHA256 s3://cstest/guide.txt s3://cstest/guide-sha256.txt
 
-exec snowy s3 stat s3://cstest/guide-sha256.txt -o json
+snowy s3 stat s3://cstest/guide-sha256.txt -o json
 stdout '"checksum_algorithm": "SHA256"'
 stdout '"checksum_type": "FULL_OBJECT"'
 stdout '"checksum_value": "[^"]+"'
 
 # 6. Multipart stdin `-` uploads (>5 MiB -> 2 parts) with CRC64NVME (FULL_OBJECT) and SHA256 (COMPOSITE).
-exec sh -c 'dd if=/dev/zero bs=1048576 count=6 2>/dev/null | snowy s3 cp --checksum-algorithm CRC64NVME - s3://cstest/mp-crc64.bin'
+exec sh -c 'dd if=/dev/zero bs=1048576 count=6 2>/dev/null | snowy-bin s3 cp --checksum-algorithm CRC64NVME - s3://cstest/mp-crc64.bin'
 
-exec snowy s3 stat s3://cstest/mp-crc64.bin
+snowy s3 stat s3://cstest/mp-crc64.bin
 stdout 'ChecksumAlgorithm:\s+CRC64NVME'
 stdout 'ChecksumType:\s+FULL_OBJECT'
 stdout 'ChecksumValue:\s+\S+'
 stdout 'PartsCount:\s+2'
 
-exec snowy s3 stat s3://cstest/mp-crc64.bin -o json
+snowy s3 stat s3://cstest/mp-crc64.bin -o json
 stdout '"checksum_algorithm": "CRC64NVME"'
 stdout '"checksum_type": "FULL_OBJECT"'
 stdout '"parts_count": 2'
 
-exec sh -c 'dd if=/dev/zero bs=1048576 count=6 2>/dev/null | snowy s3 cp --checksum-algorithm SHA256 - s3://cstest/mp-sha256.bin'
+exec sh -c 'dd if=/dev/zero bs=1048576 count=6 2>/dev/null | snowy-bin s3 cp --checksum-algorithm SHA256 - s3://cstest/mp-sha256.bin'
 
-exec snowy s3 stat s3://cstest/mp-sha256.bin -o json
+snowy s3 stat s3://cstest/mp-sha256.bin -o json
 stdout '"checksum_algorithm": "SHA256"'
 stdout '"checksum_type": "COMPOSITE"'
 stdout '"checksum_value": "[^"]+-2"'

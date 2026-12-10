@@ -9,6 +9,7 @@ import (
 )
 
 func TestWebsiteConfigurationXMLRoundTrip(t *testing.T) {
+	t.Parallel()
 	rawXML := `<?xml version="1.0" encoding="UTF-8"?>
 <WebsiteConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <IndexDocument>
@@ -79,6 +80,7 @@ func TestWebsiteConfigurationXMLRoundTrip(t *testing.T) {
 }
 
 func TestWebsiteConfigurationXMLRedirectAll(t *testing.T) {
+	t.Parallel()
 	rawXML := `<WebsiteConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <RedirectAllRequestsTo>
     <HostName>docs.example.com</HostName>
@@ -103,6 +105,7 @@ func TestWebsiteConfigurationXMLRedirectAll(t *testing.T) {
 }
 
 func TestWebsiteConfigurationXMLRejectsInvalid(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		xml  string
@@ -132,6 +135,7 @@ func TestWebsiteConfigurationXMLRejectsInvalid(t *testing.T) {
 }
 
 func TestParseWebsiteRedirectLocationHeader(t *testing.T) {
+	t.Parallel()
 	h := http.Header{}
 	loc, present, err := ParseWebsiteRedirectLocationHeader(h)
 	if err != nil || present || loc != "" {

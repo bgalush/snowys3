@@ -13,6 +13,7 @@ import (
 )
 
 func TestParseVersioningConfigurationXMLHappy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		raw  string
@@ -58,6 +59,7 @@ func TestParseVersioningConfigurationXMLHappy(t *testing.T) {
 }
 
 func TestParseVersioningConfigurationXMLErrors(t *testing.T) {
+	t.Parallel()
 	oversized := `<VersioningConfiguration><Status>` + strings.Repeat("a", int(s3.MaxConfigXMLBytes)+16) + `</Status></VersioningConfiguration>`
 	deep := strings.Repeat("<a>", s3.MaxXMLDepth+3) + strings.Repeat("</a>", s3.MaxXMLDepth+3)
 
@@ -248,6 +250,7 @@ func TestParseVersioningConfigurationXMLErrors(t *testing.T) {
 }
 
 func TestMarshalVersioningConfigurationXML(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		status    string
 		wantXML   string
@@ -307,6 +310,7 @@ func TestMarshalVersioningConfigurationXML(t *testing.T) {
 }
 
 func TestMarshalListVersionsResultXML(t *testing.T) {
+	t.Parallel()
 	ts := s3.FormatS3Timestamp(time.Date(2026, 12, 7, 3, 4, 5, 0, time.UTC))
 	owner := &s3.Owner{ID: "owner-1", DisplayName: "alice"}
 
@@ -501,6 +505,7 @@ func FuzzParseVersioningConfigurationXML(f *testing.F) {
 }
 
 func TestMarshalListVersionsResultXMLPreservesInterleavedOrder(t *testing.T) {
+	t.Parallel()
 	doc := s3.ListVersionsResultXML{
 		Name:    "ver-bkt",
 		MaxKeys: 1000,
