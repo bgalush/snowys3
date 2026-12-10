@@ -20,6 +20,7 @@ func TestLoginSuccessUniformRejectionsAndTokenNameValidation(t *testing.T) {
 	t.Parallel()
 
 	client := tests.New(t)
+	client.FreezeSecond()
 	alice := client.Create(factories.User, func(u *models.User) {
 		u.Username = "alice"
 	})
@@ -110,6 +111,7 @@ func TestLoginDualKeyRateLimitingAndTravelRecovery(t *testing.T) {
 	t.Parallel()
 
 	client := tests.New(t)
+	client.FreezeSecond()
 	alice := client.Create(factories.User, func(u *models.User) {
 		u.Username = "alice"
 	})
@@ -187,6 +189,7 @@ func TestLogoutRevokesOnlyPresentingTokenAndWhoami(t *testing.T) {
 	t.Parallel()
 
 	client := tests.New(t)
+	client.FreezeSecond()
 	alice := client.Create(factories.User, func(u *models.User) {
 		u.Username = "alice"
 	})

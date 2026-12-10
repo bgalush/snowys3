@@ -18,6 +18,7 @@ func TestBootstrapRateLimitByClientIP(t *testing.T) {
 	t.Parallel()
 
 	client := tests.New(t)
+	client.FreezeSecond()
 	var stderr bytes.Buffer
 	if err := actions.EnsureStartupBootstrap(client.Context(), actions.StartupBootstrapConfig{
 		Dev:    false,
@@ -73,6 +74,7 @@ func TestExpensiveAdminEndpointsRateLimits(t *testing.T) {
 		t.Parallel()
 
 		client := tests.New(t)
+		client.FreezeSecond()
 		admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "rl-rot-admin" })
 		member := client.Create(factories.User, func(u *models.User) { u.Username = "rl-rot-member" })
 
@@ -106,6 +108,7 @@ func TestExpensiveAdminEndpointsRateLimits(t *testing.T) {
 		t.Parallel()
 
 		client := tests.New(t)
+		client.FreezeSecond()
 		admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "rl-bkp-admin" })
 		member := client.Create(factories.User, func(u *models.User) { u.Username = "rl-bkp-member" })
 
@@ -142,6 +145,7 @@ func TestExpensiveAdminEndpointsRateLimits(t *testing.T) {
 		defer receiver.Close()
 
 		client := tests.New(t)
+		client.FreezeSecond()
 		admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "rl-wh-admin" })
 		member := client.Create(factories.User, func(u *models.User) { u.Username = "rl-wh-member" })
 
@@ -172,6 +176,7 @@ func TestExpensiveAdminEndpointsRateLimits(t *testing.T) {
 		t.Parallel()
 
 		client := tests.New(t)
+		client.FreezeSecond()
 		admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "rl-scan-admin" })
 		member := client.Create(factories.User, func(u *models.User) { u.Username = "rl-scan-member" })
 
@@ -212,6 +217,7 @@ func TestExpensiveAdminEndpointsRateLimits(t *testing.T) {
 		t.Parallel()
 
 		client := tests.New(t)
+		client.FreezeSecond()
 		admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "rl-lc-admin" })
 		member := client.Create(factories.User, func(u *models.User) { u.Username = "rl-lc-member" })
 
