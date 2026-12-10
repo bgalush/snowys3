@@ -51,12 +51,20 @@ func newTestCredential(t *testing.T, accessKey, secret string, sessionToken *str
 	if err != nil {
 		t.Fatalf("EncodeSecret: %v", err)
 	}
+	var storedToken *string
+	if sessionToken != nil && *sessionToken != "" {
+		encTok, tokErr := codec.EncodeSessionToken(accessKey, 42, *sessionToken)
+		if tokErr != nil {
+			t.Fatalf("EncodeSessionToken: %v", tokErr)
+		}
+		storedToken = &encTok
+	}
 	return s3auth.NewCredential(models.S3Credential{
 		ID:              1,
 		UserID:          42,
 		AccessKeyID:     accessKey,
 		SecretAccessKey: stored,
-		SessionToken:    sessionToken,
+		SessionToken:    storedToken,
 	}, models.User{
 		ID:       42,
 		Username: "tester",

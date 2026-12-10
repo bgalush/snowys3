@@ -16,6 +16,7 @@ import (
 	"github.com/bgalush/snowys3/database/factories"
 	statushandler "github.com/bgalush/snowys3/handlers/status"
 	snowycfg "github.com/bgalush/snowys3/internal/config"
+	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage"
@@ -430,5 +431,119 @@ func TestScrubberWrongMasterKeySurfacesUnverifiableNotCorrupted(t *testing.T) {
 	if !strings.Contains(mRec.Body.String(), "snowy_integrity_unverifiable_blobs 1") ||
 		!strings.Contains(mRec.Body.String(), "snowy_integrity_corrupted_blobs 0") {
 		t.Fatalf("/snowy/metrics missing unverifiable=1 / corrupted=0:\n%s", mRec.Body.String())
+	}
+}
+
+func loginEncAdmin(t *testing.T, srv *server.Server, username, password string) string {
+	t.Helper()
+	rec := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/login", "", `{"username":"`+username+`","password":"`+password+`"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /login = %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Token == "" {
+		t.Fatalf("decode login resp: err=%v body=%s", err, rec.Body.String())
+	}
+	return resp.Token
+}
+
+func TestEncryptionRotateAPIUpgradesLegacyPlainCredentialsAndSessionTokens(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	key := randomMasterKeyB64(t)
+
+	// Phase 1: Boot WITHOUT --secret-key (unkeyed homelab mode), create an S3 credential
+	// (plain:) and attach a legacy plain: session_token directly in SQLite.
+	srvUnkeyed, err := tests.NewServer(t, t.Context(), server.Config{
+		Storage: snowycfg.StorageConfig{DataDir: dataDir},
+		Security: snowycfg.SecurityConfig{
+			HashingRounds:          hash.MinRounds,
+			BootstrapAdminUsername: "plainadmin",
+			BootstrapAdminPassword: "plainadmin-password-123",
+		},
+	})
+	if err != nil {
+		t.Fatalf("server.New(unkeyed): %v", err)
+	}
+	tok1 := loginEncAdmin(t, srvUnkeyed, "plainadmin", "plainadmin-password-123")
+	keyRec := doEncServerJSON(t, srvUnkeyed, http.MethodPost, "/snowy/api/v1/keys", tok1, `{"name":"legacy-plain-key","grants":"inherit"}`)
+	if keyRec.Code != http.StatusCreated {
+		t.Fatalf("create key unkeyed = %d %s", keyRec.Code, keyRec.Body.String())
+	}
+	var keyResp struct {
+		Credential struct {
+			AccessKeyID string `json:"access_key_id"`
+		} `json:"credential"`
+		SecretAccessKey string `json:"secret_access_key"`
+	}
+	if err := json.Unmarshal(keyRec.Body.Bytes(), &keyResp); err != nil {
+		t.Fatalf("decode keyResp: %v", err)
+	}
+
+	ctx1 := srvUnkeyed.App.Context(t.Context())
+	if _, err := db.Exec(ctx1, `UPDATE s3_credentials SET session_token = 'legacy-bare-sts-tok' WHERE access_key_id = ?`, keyResp.Credential.AccessKeyID); err != nil {
+		t.Fatalf("seed legacy bare session_token: %v", err)
+	}
+	if err := srvUnkeyed.Close(); err != nil {
+		t.Fatalf("close unkeyed server: %v", err)
+	}
+
+	// Phase 2: Reboot WITH a persistent --secret-key (no --previous-secret-keys!) and call POST /encryption/rotate.
+	srvKeyed, err := tests.NewServer(t, t.Context(), server.Config{
+		Storage: snowycfg.StorageConfig{DataDir: dataDir},
+		Security: snowycfg.SecurityConfig{
+			HashingRounds: hash.MinRounds,
+			SecretKey:     key,
+		},
+	})
+	if err != nil {
+		t.Fatalf("server.New(keyed): %v", err)
+	}
+	t.Cleanup(func() { _ = srvKeyed.Close() })
+
+	tok2 := loginEncAdmin(t, srvKeyed, "plainadmin", "plainadmin-password-123")
+	rotRec := doEncServerJSON(t, srvKeyed, http.MethodPost, "/snowy/api/v1/encryption/rotate", tok2, "")
+	if rotRec.Code != http.StatusOK {
+		t.Fatalf("POST /encryption/rotate = %d %s, want 200", rotRec.Code, rotRec.Body.String())
+	}
+	var rotRes sse.RotateResult
+	if err := json.Unmarshal(rotRec.Body.Bytes(), &rotRes); err != nil {
+		t.Fatalf("decode rotate result: %v", err)
+	}
+	if rotRes.RewrappedCredentials != 1 || rotRes.FailedCredentials != 0 {
+		t.Fatalf("RotateResult = %+v, want RewrappedCredentials=1 FailedCredentials=0", rotRes)
+	}
+
+	// Verify both secret_access_key and session_token are now encv1: and verify cleanly.
+	ctx2 := srvKeyed.App.Context(t.Context())
+	svc2 := services.From(ctx2)
+	row, err := db.SelectOne[struct {
+		Secret       string  `db:"secret_access_key"`
+		SessionToken *string `db:"session_token"`
+	}](ctx2, `SELECT secret_access_key, session_token FROM s3_credentials WHERE access_key_id = ?`, keyResp.Credential.AccessKeyID)
+	if err != nil {
+		t.Fatalf("select upgraded credential: %v", err)
+	}
+	if !strings.HasPrefix(row.Secret, "encv1:") {
+		t.Fatalf("upgraded secret_access_key = %q, want encv1:", row.Secret)
+	}
+	if row.SessionToken == nil || !strings.HasPrefix(*row.SessionToken, "encv1:") {
+		t.Fatalf("upgraded session_token = %v, want encv1:", row.SessionToken)
+	}
+
+	loaded, err := s3auth.LookupCredential(ctx2, svc2.S3SecretCodec, keyResp.Credential.AccessKeyID)
+	if err != nil {
+		t.Fatalf("LookupCredential: %v", err)
+	}
+	decSec, err := loaded.DecodeSecret()
+	if err != nil || string(decSec) != keyResp.SecretAccessKey {
+		t.Fatalf("DecodeSecret = (%q, %v), want %q", string(decSec), err, keyResp.SecretAccessKey)
+	}
+	clear(decSec)
+	if err := loaded.VerifySessionToken("legacy-bare-sts-tok"); err != nil {
+		t.Fatalf("VerifySessionToken after upgrade: %v", err)
 	}
 }

@@ -44,10 +44,16 @@ func TestAuthMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 		}
 	}
 
+	for _, unused := range []string{"cache", "cache_locks"} {
+		if slices.Contains(tableNames, unused) {
+			t.Fatalf("unexpected unused framework table %q present in v1 baseline", unused)
+		}
+	}
+
 	expectedColumns := map[string][]string{
 		"users": {
 			"id", "username", "kind", "role", "password",
-			"remember_token", "disabled_at", "created_by_id", "created_at", "updated_at",
+			"disabled_at", "created_by_id", "created_at", "updated_at",
 		},
 		"user_identities": {
 			"id", "user_id", "issuer", "subject", "created_at", "updated_at",
@@ -81,6 +87,9 @@ func TestAuthMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			if !slices.Contains(gotCols, wantCol) {
 				t.Fatalf("table %s missing column %q (got %v)", tbl, wantCol, gotCols)
 			}
+		}
+		if tbl == "users" && slices.Contains(gotCols, "remember_token") {
+			t.Fatalf("users table unexpectedly contains dropped column remember_token")
 		}
 	}
 

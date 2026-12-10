@@ -14,12 +14,13 @@ import (
 )
 
 const (
-	plainPrefix       = "plain:"
-	encV1Prefix       = "encv1:"
-	s3CredHKDFInfo    = "snowy-s3-credential-v1" // #nosec G101 -- public HKDF domain separation label, not a credential
-	s3CredKeySize     = 32
-	s3CredNonceSize   = 12
-	s3CredGCMOverhead = 16
+	plainPrefix            = "plain:"
+	encV1Prefix            = "encv1:"
+	s3CredHKDFInfo         = "snowy-s3-credential-v1"    // #nosec G101 -- public HKDF domain separation label, not a credential
+	s3SessionTokenHKDFInfo = "snowy-s3-session-token-v1" // #nosec G101 -- public HKDF domain separation label, not a credential
+	s3CredKeySize          = 32
+	s3CredNonceSize        = 12
+	s3CredGCMOverhead      = 16
 )
 
 var (
@@ -31,13 +32,15 @@ var (
 	ErrSecretDecrypt = errors.New("failed to decrypt S3 credential secret")
 )
 
-// SecretCodec encodes and decodes S3 secret access keys using either plain:
-// (for ephemeral/unkeyed development mode) or encv1: AES-256-GCM with an
-// HKDF-SHA256 derived subkey and row-bound AAD.
+// SecretCodec encodes and decodes S3 secret access keys and session tokens using
+// either plain: (for ephemeral/unkeyed development mode) or encv1: AES-256-GCM
+// with distinct domain-separated HKDF-SHA256 derived subkeys and row-bound AAD.
 type SecretCodec struct {
-	hasPersistentKey bool
-	currentKey       cipher.AEAD
-	previousKeys     []cipher.AEAD
+	hasPersistentKey    bool
+	currentKey          cipher.AEAD
+	previousKeys        []cipher.AEAD
+	currentSessionKey   cipher.AEAD
+	previousSessionKeys []cipher.AEAD
 }
 
 // NewSecretCodec constructs a SecretCodec. When hasPersistentKey is false and
@@ -45,16 +48,24 @@ type SecretCodec struct {
 // if asked to decode an encv1: payload. Any non-empty secretKey or previousKeys
 // are validated eagerly at construction time.
 func NewSecretCodec(hasPersistentKey bool, secretKey string, previousKeys ...string) (*SecretCodec, error) {
-	var current cipher.AEAD
+	var (
+		current        cipher.AEAD
+		currentSession cipher.AEAD
+	)
 	if hasPersistentKey {
 		if strings.TrimSpace(secretKey) == "" {
 			return nil, errors.New("s3auth: persistent secret key is required when hasPersistentKey is true")
 		}
-		aead, err := deriveS3CredAEAD(secretKey)
+		aead, err := deriveS3CredAEAD(secretKey, s3CredHKDFInfo)
 		if err != nil {
 			return nil, fmt.Errorf("s3auth: current secret key: %w", err)
 		}
+		sessAEAD, err := deriveS3CredAEAD(secretKey, s3SessionTokenHKDFInfo)
+		if err != nil {
+			return nil, fmt.Errorf("s3auth: current session token key: %w", err)
+		}
 		current = aead
+		currentSession = sessAEAD
 	} else if strings.TrimSpace(secretKey) != "" {
 		if _, err := parseSecretKey(secretKey); err != nil {
 			return nil, fmt.Errorf("s3auth: secret key: %w", err)
@@ -62,18 +73,26 @@ func NewSecretCodec(hasPersistentKey bool, secretKey string, previousKeys ...str
 	}
 
 	prevAEADs := make([]cipher.AEAD, 0, len(previousKeys))
+	prevSessAEADs := make([]cipher.AEAD, 0, len(previousKeys))
 	for i, prev := range previousKeys {
-		aead, err := deriveS3CredAEAD(prev)
+		aead, err := deriveS3CredAEAD(prev, s3CredHKDFInfo)
 		if err != nil {
 			return nil, fmt.Errorf("s3auth: previous secret key %d: %w", i, err)
 		}
+		sessAEAD, err := deriveS3CredAEAD(prev, s3SessionTokenHKDFInfo)
+		if err != nil {
+			return nil, fmt.Errorf("s3auth: previous session token key %d: %w", i, err)
+		}
 		prevAEADs = append(prevAEADs, aead)
+		prevSessAEADs = append(prevSessAEADs, sessAEAD)
 	}
 
 	return &SecretCodec{
-		hasPersistentKey: hasPersistentKey,
-		currentKey:       current,
-		previousKeys:     prevAEADs,
+		hasPersistentKey:    hasPersistentKey,
+		currentKey:          current,
+		previousKeys:        prevAEADs,
+		currentSessionKey:   currentSession,
+		previousSessionKeys: prevSessAEADs,
 	}, nil
 }
 
@@ -88,26 +107,94 @@ func (c *SecretCodec) EncodeSecret(accessKeyID string, userID int64, rawSecret s
 	if c == nil {
 		return "", ErrMissingSecretKey
 	}
-	if !c.hasPersistentKey {
-		return plainPrefix + rawSecret, nil
-	}
-	if c.currentKey == nil {
-		return "", ErrMissingSecretKey
-	}
-
-	nonce := make([]byte, s3CredNonceSize)
-	if _, err := rand.Read(nonce); err != nil {
-		return "", fmt.Errorf("s3auth: generate nonce: %w", err)
-	}
-
-	aad := credentialAAD(userID, accessKeyID)
-	sealed := c.currentKey.Seal(nonce, nonce, []byte(rawSecret), aad)
-	return encV1Prefix + base64.RawStdEncoding.EncodeToString(sealed), nil
+	return encodeValue(c.hasPersistentKey, c.currentKey, credentialAAD(userID, accessKeyID), rawSecret)
 }
 
-// DecodeSecret decodes a stored secret_access_key value. Calling callers MUST
-// zero the returned byte slice with clear(secret) after deriving signing keys.
+// DecodeSecret decodes a stored secret_access_key value. Callers MUST zero the
+// returned byte slice with clear(secret) after deriving signing keys.
 func (c *SecretCodec) DecodeSecret(accessKeyID string, userID int64, stored string) ([]byte, error) {
+	if c == nil {
+		return decodeValue(false, nil, nil, credentialAAD(userID, accessKeyID), stored)
+	}
+	return decodeValue(c.hasPersistentKey, c.currentKey, c.previousKeys, credentialAAD(userID, accessKeyID), stored)
+}
+
+// ReencodeSecret upgrades a legacy plain: stored credential secret or re-wraps an
+// encv1: stored secret encrypted under a previous master key onto the current
+// persistent key with a fresh nonce, zeroing plaintext on defer. If stored is
+// already encrypted under the current key, it returns (stored, false, nil).
+func (c *SecretCodec) ReencodeSecret(accessKeyID string, userID int64, stored string) (newStored string, rotated bool, err error) {
+	if c == nil {
+		return "", false, ErrMissingSecretKey
+	}
+	return reencodeValue(c.hasPersistentKey, c.currentKey, c.previousKeys, credentialAAD(userID, accessKeyID), stored)
+}
+
+// EncodeSessionToken formats rawToken for storage in s3_credentials.session_token,
+// encrypting with AES-256-GCM (encv1:) using a domain-separated HKDF subkey and AAD
+// when persistent, or prefixing plain: when unkeyed.
+func (c *SecretCodec) EncodeSessionToken(accessKeyID string, userID int64, rawToken string) (string, error) {
+	if c == nil {
+		return "", ErrMissingSecretKey
+	}
+	return encodeValue(c.hasPersistentKey, c.currentSessionKey, sessionTokenAAD(userID, accessKeyID), rawToken)
+}
+
+// DecodeSessionToken decodes a stored session_token value, handling encv1:
+// (failing closed without a persistent key), plain:, and legacy unprefixed
+// session tokens. Callers MUST zero the returned byte slice with clear(token)
+// immediately after constant-time comparison.
+func (c *SecretCodec) DecodeSessionToken(accessKeyID string, userID int64, stored string) ([]byte, error) {
+	if stored == "" {
+		return nil, ErrInvalidSecretFormat
+	}
+	if strings.HasPrefix(stored, encV1Prefix) {
+		if c == nil {
+			return decodeValue(false, nil, nil, sessionTokenAAD(userID, accessKeyID), stored)
+		}
+		return decodeValue(c.hasPersistentKey, c.currentSessionKey, c.previousSessionKeys, sessionTokenAAD(userID, accessKeyID), stored)
+	}
+	if raw, ok := strings.CutPrefix(stored, plainPrefix); ok {
+		return []byte(raw), nil
+	}
+	// Legacy pre-v1 rows stored session_token bare without a plain: prefix.
+	return []byte(stored), nil
+}
+
+// ReencodeSessionToken upgrades a legacy plain: or unprefixed session_token, or
+// re-wraps a previous-key encv1: session_token, onto the current persistent key.
+// An empty stored value returns ("", false, nil) without rotation.
+func (c *SecretCodec) ReencodeSessionToken(accessKeyID string, userID int64, stored string) (newStored string, rotated bool, err error) {
+	if c == nil || !c.hasPersistentKey || c.currentSessionKey == nil {
+		return "", false, ErrMissingSecretKey
+	}
+	if stored == "" {
+		return "", false, nil
+	}
+	if strings.HasPrefix(stored, encV1Prefix) || strings.HasPrefix(stored, plainPrefix) {
+		return reencodeValue(c.hasPersistentKey, c.currentSessionKey, c.previousSessionKeys, sessionTokenAAD(userID, accessKeyID), stored)
+	}
+	// Legacy pre-v1 bare session_token: upgrade in-place to encv1:.
+	plaintext := []byte(stored)
+	defer clear(plaintext)
+	sealed, err := sealValue(c.currentSessionKey, sessionTokenAAD(userID, accessKeyID), plaintext)
+	if err != nil {
+		return "", false, err
+	}
+	return sealed, true, nil
+}
+
+func encodeValue(hasPersistentKey bool, current cipher.AEAD, aad []byte, raw string) (string, error) {
+	if !hasPersistentKey {
+		return plainPrefix + raw, nil
+	}
+	if current == nil {
+		return "", ErrMissingSecretKey
+	}
+	return sealValue(current, aad, []byte(raw))
+}
+
+func decodeValue(hasPersistentKey bool, current cipher.AEAD, prevs []cipher.AEAD, aad []byte, stored string) ([]byte, error) {
 	if raw, ok := strings.CutPrefix(stored, plainPrefix); ok {
 		return []byte(raw), nil
 	}
@@ -117,7 +204,7 @@ func (c *SecretCodec) DecodeSecret(accessKeyID string, userID int64, stored stri
 		return nil, ErrInvalidSecretFormat
 	}
 
-	if c == nil || !c.hasPersistentKey || c.currentKey == nil {
+	if !hasPersistentKey || current == nil {
 		return nil, ErrMissingSecretKey
 	}
 
@@ -128,12 +215,11 @@ func (c *SecretCodec) DecodeSecret(accessKeyID string, userID int64, stored stri
 
 	nonce := raw[:s3CredNonceSize]
 	ciphertext := raw[s3CredNonceSize:]
-	aad := credentialAAD(userID, accessKeyID)
 
-	if plaintext, err := c.currentKey.Open(nil, nonce, ciphertext, aad); err == nil {
+	if plaintext, err := current.Open(nil, nonce, ciphertext, aad); err == nil {
 		return plaintext, nil
 	}
-	for _, prev := range c.previousKeys {
+	for _, prev := range prevs {
 		if plaintext, err := prev.Open(nil, nonce, ciphertext, aad); err == nil {
 			return plaintext, nil
 		}
@@ -142,14 +228,19 @@ func (c *SecretCodec) DecodeSecret(accessKeyID string, userID int64, stored stri
 	return nil, ErrSecretDecrypt
 }
 
-// ReencodeSecret checks whether an encv1: stored credential secret was encrypted
-// under a previous master key and, if so, decrypts it, re-encrypts it under the
-// current persistent key with a fresh nonce, zeroes the plaintext secret on defer,
-// and returns (newStored, true, nil). If stored is already encrypted under the
-// current key, it returns (stored, false, nil) without re-encrypting.
-func (c *SecretCodec) ReencodeSecret(accessKeyID string, userID int64, stored string) (newStored string, rotated bool, err error) {
-	if c == nil || !c.hasPersistentKey || c.currentKey == nil {
+func reencodeValue(hasPersistentKey bool, current cipher.AEAD, prevs []cipher.AEAD, aad []byte, stored string) (string, bool, error) {
+	if !hasPersistentKey || current == nil {
 		return "", false, ErrMissingSecretKey
+	}
+
+	if rawPlain, ok := strings.CutPrefix(stored, plainPrefix); ok {
+		plaintext := []byte(rawPlain)
+		defer clear(plaintext)
+		sealed, err := sealValue(current, aad, plaintext)
+		if err != nil {
+			return "", false, err
+		}
+		return sealed, true, nil
 	}
 
 	payload, ok := strings.CutPrefix(stored, encV1Prefix)
@@ -164,43 +255,54 @@ func (c *SecretCodec) ReencodeSecret(accessKeyID string, userID int64, stored st
 
 	nonce := raw[:s3CredNonceSize]
 	ciphertext := raw[s3CredNonceSize:]
-	aad := credentialAAD(userID, accessKeyID)
 
-	if plaintext, openErr := c.currentKey.Open(nil, nonce, ciphertext, aad); openErr == nil {
+	if plaintext, openErr := current.Open(nil, nonce, ciphertext, aad); openErr == nil {
 		clear(plaintext)
 		return stored, false, nil
 	}
 
-	for _, prev := range c.previousKeys {
+	for _, prev := range prevs {
 		plaintext, openErr := prev.Open(nil, nonce, ciphertext, aad)
 		if openErr != nil {
 			continue
 		}
 		defer clear(plaintext)
 
-		newNonce := make([]byte, s3CredNonceSize)
-		if _, randErr := rand.Read(newNonce); randErr != nil {
-			return "", false, fmt.Errorf("s3auth: generate nonce: %w", randErr)
+		sealed, sealErr := sealValue(current, aad, plaintext)
+		if sealErr != nil {
+			return "", false, sealErr
 		}
-		sealed := c.currentKey.Seal(newNonce, newNonce, plaintext, aad)
-		return encV1Prefix + base64.RawStdEncoding.EncodeToString(sealed), true, nil
+		return sealed, true, nil
 	}
 
 	return "", false, ErrSecretDecrypt
+}
+
+func sealValue(aead cipher.AEAD, aad, plaintext []byte) (string, error) {
+	nonce := make([]byte, s3CredNonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("s3auth: generate nonce: %w", err)
+	}
+	sealed := aead.Seal(nonce, nonce, plaintext, aad)
+	return encV1Prefix + base64.RawStdEncoding.EncodeToString(sealed), nil
 }
 
 func credentialAAD(userID int64, accessKeyID string) []byte {
 	return []byte(fmt.Sprintf("s3cred:v1:%d:%s", userID, accessKeyID))
 }
 
-func deriveS3CredAEAD(rawKey string) (cipher.AEAD, error) {
+func sessionTokenAAD(userID int64, accessKeyID string) []byte {
+	return []byte(fmt.Sprintf("s3cred:session_token:v1:%d:%s", userID, accessKeyID))
+}
+
+func deriveS3CredAEAD(rawKey, info string) (cipher.AEAD, error) {
 	ikm, err := parseSecretKey(rawKey)
 	if err != nil {
 		return nil, err
 	}
 	defer clear(ikm)
 
-	subkey, err := hkdf.Key(sha256.New, ikm, nil, s3CredHKDFInfo, s3CredKeySize)
+	subkey, err := hkdf.Key(sha256.New, ikm, nil, info, s3CredKeySize)
 	if err != nil {
 		return nil, fmt.Errorf("derive subkey: %w", err)
 	}

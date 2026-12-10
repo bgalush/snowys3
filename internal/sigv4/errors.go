@@ -56,7 +56,10 @@ func mapCredentialError(err error) error {
 		return fmt.Errorf("%w: %w", ErrExpiredToken, err)
 	case errors.Is(err, s3auth.ErrInvalidToken):
 		return fmt.Errorf("%w: %w", ErrInvalidToken, err)
-	case errors.Is(err, s3auth.ErrAccessDenied):
+	case errors.Is(err, s3auth.ErrAccessDenied),
+		errors.Is(err, s3auth.ErrMissingSecretKey),
+		errors.Is(err, s3auth.ErrSecretDecrypt),
+		errors.Is(err, s3auth.ErrInvalidSecretFormat):
 		return fmt.Errorf("%w: %w", ErrAccessDenied, err)
 	default:
 		return err
