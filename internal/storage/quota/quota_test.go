@@ -101,6 +101,7 @@ func sqlSnapshotFn(bucketID int64) func(context.Context) (quota.Snapshot, error)
 }
 
 func TestConcurrentMaxBytesRaceAndAtomicWriteGateCommit(t *testing.T) {
+	t.Parallel()
 	const (
 		limit = 100 << 20 // 100 MiB
 		reqSz = 60 << 20  // 60 MiB
@@ -223,6 +224,7 @@ func TestConcurrentMaxBytesRaceAndAtomicWriteGateCommit(t *testing.T) {
 }
 
 func TestUnknownLengthBoundedReaderCapsAndFloor(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1. Unknown-length stream hitting per-bucket max_bytes -> ErrQuotaExceeded.
@@ -323,6 +325,7 @@ func TestUnknownLengthBoundedReaderCapsAndFloor(t *testing.T) {
 }
 
 func TestMaxObjectsCeilingAndOverwrite(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	mgr := quota.NewManager(quota.Config{})
 
@@ -415,6 +418,7 @@ func TestMaxObjectsCeilingAndOverwrite(t *testing.T) {
 }
 
 func TestSplitVolumeDiskMinFreeBytes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	freeSpace := map[string]int64{
 		"/db":      1000, // <= floor 1000 triggers 507 for persistent kinds
@@ -493,6 +497,7 @@ func TestSplitVolumeDiskMinFreeBytes(t *testing.T) {
 }
 
 func TestDiskMaxBytesMemoryMaxBytesAndReleaseIdempotency(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	mgr := quota.NewManager(quota.Config{
 		MemoryMaxBytes: 100,
@@ -563,6 +568,7 @@ func TestDiskMaxBytesMemoryMaxBytesAndReleaseIdempotency(t *testing.T) {
 }
 
 func TestOverwriteAtBucketByteCeiling(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	mgr := quota.NewManager(quota.Config{
 		MemoryMaxBytes: 300,

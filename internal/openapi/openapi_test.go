@@ -7,6 +7,7 @@ import (
 )
 
 func TestRenderCachesPerVersionAndClonesSafely(t *testing.T) {
+	t.Parallel()
 	first := Render("1.2.3-test")
 	var doc map[string]any
 	if err := json.Unmarshal(first, &doc); err != nil {

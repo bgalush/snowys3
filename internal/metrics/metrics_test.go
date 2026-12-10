@@ -40,6 +40,7 @@ var forbiddenLabelNames = map[string]bool{
 }
 
 func TestRegistryPrometheusExpositionAndValidation(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 
 	reg.RecordHTTPRequest(metrics.PlaneControl, http.MethodGet, http.StatusOK, 15*time.Millisecond)
@@ -93,6 +94,7 @@ func TestRegistryPrometheusExpositionAndValidation(t *testing.T) {
 }
 
 func TestRegistryStrictCardinalityBounds(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 
 	const iterations = 250
@@ -156,6 +158,7 @@ func TestRegistryStrictCardinalityBounds(t *testing.T) {
 }
 
 func TestRegistryDeletedBucketPruningAndSync(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 
 	reg.SetBucketStats("keep-bucket", storage.StorageCAS, 512, 2)
@@ -218,6 +221,7 @@ func TestRegistryDeletedBucketPruningAndSync(t *testing.T) {
 }
 
 func TestRegistryInstrumentHTTPAndStatusHelpers(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 
 	flushed := false
@@ -290,6 +294,7 @@ func TestRegistryInstrumentHTTPAndStatusHelpers(t *testing.T) {
 }
 
 func TestRegistryScrubberTimestampAndNilSafety(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	if reg.ScrubberLastRun() != nil {
 		t.Fatalf("expected nil initial ScrubberLastRun")
@@ -339,6 +344,7 @@ func TestRegistryScrubberTimestampAndNilSafety(t *testing.T) {
 }
 
 func TestRegistryConcurrencyRace(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	var wg sync.WaitGroup
 
@@ -641,6 +647,7 @@ func histogramSeriesKey(base string, labels map[string]string) string {
 }
 
 func TestLifecycleMetricsRecordingAndBucketPruning(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	reg.RecordLifecycleRun(metrics.LifecycleOutcomeSuccess)
 	reg.RecordLifecycleRun(metrics.LifecycleOutcomeError)
@@ -685,6 +692,7 @@ func TestLifecycleMetricsRecordingAndBucketPruning(t *testing.T) {
 }
 
 func TestAuditMetricsBoundedLabels(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	reg.RecordAuditEvent(metrics.AuditCategoryControl, metrics.AuditOutcomeSuccess)
 	reg.RecordAuditEvent(metrics.AuditCategoryDataMutation, metrics.AuditOutcomeDenied)
@@ -719,6 +727,7 @@ func TestAuditMetricsBoundedLabels(t *testing.T) {
 }
 
 func TestWebhookNotificationMetricsBoundedLabels(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	reg.RecordS3Operation(metrics.S3OpGetBucketNotification, metrics.S3StatusOK)
 	reg.RecordS3Operation(metrics.S3OpPutBucketNotification, metrics.S3StatusOK)
@@ -754,6 +763,7 @@ func TestWebhookNotificationMetricsBoundedLabels(t *testing.T) {
 }
 
 func TestRecordHTTPRecords5xxOnAbortHandlerPanicAndUnverifiableBlobsGauge(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	reg.SetScrubberUnverifiableBlobs(4)
 
@@ -813,6 +823,7 @@ func (c *countingBucketLister) count() int {
 }
 
 func TestRegistryCachedBucketRefreshTTLAndInvalidation(t *testing.T) {
+	t.Parallel()
 	reg := metrics.NewRegistry()
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	reg.SetClock(func() time.Time { return now })

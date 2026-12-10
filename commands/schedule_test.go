@@ -15,6 +15,7 @@ import (
 )
 
 func TestScheduleHonorsConfiguredAndDisabledIntervals(t *testing.T) {
+	t.Parallel()
 	t.Run("disabled when intervals are zero", func(t *testing.T) {
 		app, err := bootstrap.New(bootstrap.Config{
 			Storage: snowycfg.StorageConfig{DataDir: t.TempDir()},

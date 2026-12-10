@@ -243,6 +243,11 @@ type Watcher struct {
 	fswCloseOnce sync.Once
 	fswCloseErr  error
 	wg           sync.WaitGroup
+
+	// Unexported test synchronization hooks (nil in production).
+	onDirWatched     func(bucket, absDir string)
+	onTimerScheduled func(dk debounceKey)
+	onWorkDrained    func()
 }
 
 // New constructs a live filesystem Watcher from cfg.
@@ -683,19 +688,21 @@ func (w *Watcher) inspectDirEntry(
 
 func (w *Watcher) addDirWatch(bucketName, absDir string) error {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-
 	if !w.state.isRunning() || w.state.fsw == nil {
+		w.mu.Unlock()
 		return nil
 	}
 	bs, ok := w.state.buckets[bucketName]
 	if !ok {
+		w.mu.Unlock()
 		return nil
 	}
 	if _, exists := bs.watchedDirs[absDir]; exists {
+		w.mu.Unlock()
 		return nil
 	}
 	if err := w.state.fsw.Add(absDir); err != nil {
+		w.mu.Unlock()
 		return err
 	}
 	bs.watchedDirs[absDir] = struct{}{}
@@ -703,6 +710,12 @@ func (w *Watcher) addDirWatch(bucketName, absDir string) error {
 		if info, err := os.Lstat(absDir); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
 			bs.rootInfo = info
 		}
+	}
+	hook := w.onDirWatched
+	w.mu.Unlock()
+
+	if hook != nil {
+		hook(bucketName, absDir)
 	}
 	return nil
 }
@@ -940,10 +953,22 @@ func (w *Watcher) resolveEventPath(evName string) (bucketName, relKey string, ok
 	return bucket, safeKey, true
 }
 
-func (w *Watcher) scheduleKey(bucketName, relKey string) {
+func (w *Watcher) pendingTimerCount() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.state.scheduleDebounce(debounceKey{bucket: bucketName, key: relKey}, w.debounce, w.onTimerFire)
+	return len(w.state.timers)
+}
+
+func (w *Watcher) scheduleKey(bucketName, relKey string) {
+	dk := debounceKey{bucket: bucketName, key: relKey}
+	w.mu.Lock()
+	scheduled := w.state.scheduleDebounce(dk, w.debounce, w.onTimerFire)
+	hook := w.onTimerScheduled
+	w.mu.Unlock()
+
+	if scheduled && hook != nil {
+		hook(dk)
+	}
 }
 
 func (w *Watcher) onTimerFire(dk debounceKey, gen uint64) {
@@ -983,6 +1008,12 @@ func (w *Watcher) drainWork() {
 		item := w.popNextWork()
 		switch item.kind {
 		case workNone:
+			w.mu.Lock()
+			hook := w.onWorkDrained
+			w.mu.Unlock()
+			if hook != nil {
+				hook()
+			}
 			return
 		case workOverflow:
 			w.runOverflowRecovery()

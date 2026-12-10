@@ -3,21 +3,16 @@ package feature_test
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"log/slog"
 	"net/http"
 	"slices"
 	"sync"
 	"testing"
 
 	"go.laravel.com/db"
-	"go.laravel.com/hash"
 	"go.laravel.com/model"
 
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/database/factories"
-	snowycfg "github.com/bgalush/snowys3/internal/config"
-	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
@@ -239,24 +234,13 @@ func TestLastHumanAdminConflictProtectionAndBucketOwnershipRestrict(t *testing.T
 func TestConcurrentLastHumanAdminDemotionAndDeletionRace(t *testing.T) {
 	t.Parallel()
 
-	srv, err := tests.NewServer(t, context.Background(), server.Config{
-
-		Dev: false, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "admin-one", BootstrapAdminPassword: "admin-password-123"}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	t.Cleanup(func() { _ = srv.Close() })
+	srv := tests.StartServer(t,
+		tests.WithBootstrapAdmin("admin-one", "admin-password-123"),
+		tests.WithWorkerConcurrency(1),
+	)
 
 	// Log in as admin-one, create service admin + second human admin, and mint a bearer token for svc-admin.
-	loginRec := doServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/login", "", map[string]any{
-		"username": "admin-one",
-		"password": "admin-password-123",
-	})
-	if loginRec.Code != http.StatusOK {
-		t.Fatalf("admin-one login = %d, want 200 (body=%s)", loginRec.Code, loginRec.Body.String())
-	}
-	adminBearer := decodeJSON[actions.LoginResult](t, loginRec.Body.Bytes()).Token
+	adminBearer := tests.LoginAdmin(t, srv, "admin-one", "admin-password-123")
 
 	if rec := doServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/users", adminBearer, map[string]any{
 		"username": "svc-admin",

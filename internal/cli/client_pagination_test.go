@@ -10,6 +10,7 @@ import (
 )
 
 func TestListAllPagesTraversesMultiplePagesAndDetectsLoops(t *testing.T) {
+	t.Parallel()
 	type item struct {
 		Name string `json:"name"`
 	}

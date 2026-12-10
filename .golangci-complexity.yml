@@ -1,5 +1,5 @@
-# Non-blocking cognitive complexity warning config (reports production functions > 35).
-# Hard blocking gate (> 60) is enforced in .golangci.yml.
+# Non-blocking cognitive complexity warning config (reports production functions > 25).
+# Hard blocking gate (> 35) is enforced in .golangci.yml.
 version: "2"
 
 linters:
@@ -9,7 +9,7 @@ linters:
 
   settings:
     gocognit:
-      min-complexity: 35
+      min-complexity: 25
 
   exclusions:
     rules:

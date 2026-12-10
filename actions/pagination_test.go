@@ -12,6 +12,7 @@ import (
 )
 
 func TestNewPageSerializesEmptySliceNeverNull(t *testing.T) {
+	t.Parallel()
 	page := NewPage[string](nil, "")
 	raw, err := json.Marshal(page)
 	if err != nil {
@@ -32,6 +33,7 @@ func TestNewPageSerializesEmptySliceNeverNull(t *testing.T) {
 }
 
 func TestParsePageQueryLimitsAndCursors(t *testing.T) {
+	t.Parallel()
 	// Default limit when omitted.
 	q, err := parsePageQuery(ExtractPageQuery(url.Values{}), "users")
 	if err != nil {
@@ -98,6 +100,7 @@ func TestParsePageQueryLimitsAndCursors(t *testing.T) {
 }
 
 func TestBackupDeletedCursorFallbackHonorsNumericSeqOrder(t *testing.T) {
+	t.Parallel()
 	ts := time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC)
 	// Same-second backups sorted by (CreatedAt desc, seq desc, name desc): seq 10 > seq 2 > seq 1 > seq 0.
 	// Note lexical order would wrongly place "-10" < "-2".
@@ -140,6 +143,7 @@ func TestBackupDeletedCursorFallbackHonorsNumericSeqOrder(t *testing.T) {
 }
 
 func TestDeliveryEvictedCursorFallbackHonorsMonotonicSeq(t *testing.T) {
+	t.Parallel()
 	ts := time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC)
 	// Deliveries ordered newest-first by Seq DESC (all sharing identical CreatedAt).
 	ring := []notifications.DeliveryRecord{
@@ -166,6 +170,7 @@ func TestDeliveryEvictedCursorFallbackHonorsMonotonicSeq(t *testing.T) {
 }
 
 func TestPaginateOrderedSliceTraversal(t *testing.T) {
+	t.Parallel()
 	items := []string{"a", "b", "c", "d", "e"}
 	var collected []string
 	cursor := ""

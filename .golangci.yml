@@ -13,9 +13,9 @@ linters:
 
   settings:
     gocognit:
-      # Hard ceiling for production functions (> 60 fails lint & CI).
-      # Non-blocking warnings (> 35) are configured in .golangci-complexity.yml.
-      min-complexity: 60
+      # Hard ceiling for production functions (> 35 fails lint & CI).
+      # Non-blocking warnings (> 25) are configured in .golangci-complexity.yml.
+      min-complexity: 35
 
   exclusions:
     rules:

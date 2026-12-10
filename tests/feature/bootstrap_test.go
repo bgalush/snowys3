@@ -17,8 +17,6 @@ import (
 	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/actions"
-	snowycfg "github.com/bgalush/snowys3/internal/config"
-	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/tests"
 )
@@ -27,14 +25,10 @@ func TestProductionBootstrapTokenRedemptionAndRejection(t *testing.T) {
 	t.Parallel()
 
 	var stderr bytes.Buffer
-	srv, err := tests.NewServer(t, context.Background(), server.Config{
-
-		Dev: false, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: &stderr,
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	t.Cleanup(func() { _ = srv.Close() })
+	srv := tests.StartServer(t,
+		tests.WithWorkerConcurrency(1),
+		tests.WithBootstrapStderr(&stderr),
+	)
 
 	setupToken := extractPrefixedLineValue(t, stderr.String(), "First-boot setup token (single-use): ")
 	if !strings.HasPrefix(setupToken, "snowy_setup_") {
@@ -131,14 +125,10 @@ func TestConcurrentBootstrapRace(t *testing.T) {
 	t.Parallel()
 
 	var stderr bytes.Buffer
-	srv, err := tests.NewServer(t, context.Background(), server.Config{
-
-		Dev: false, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: &stderr,
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	t.Cleanup(func() { _ = srv.Close() })
+	srv := tests.StartServer(t,
+		tests.WithWorkerConcurrency(1),
+		tests.WithBootstrapStderr(&stderr),
+	)
 
 	setupToken := extractPrefixedLineValue(t, stderr.String(), "First-boot setup token (single-use): ")
 
@@ -198,12 +188,12 @@ func TestDeclarativeBootstrapAdminIdempotentOnRestart(t *testing.T) {
 	t.Parallel()
 
 	dataDir := t.TempDir()
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	srv1, err := tests.NewServer(t, context.Background(), server.Config{
-
-		Dev: false, Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "ops-admin", BootstrapAdminPassword: "initial-password-123"}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: logger},
-	})
+	srv1, err := tests.TryNewServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithBootstrapAdmin("ops-admin", "initial-password-123"),
+		tests.WithWorkerConcurrency(1),
+	)
 	if err != nil {
 		t.Fatalf("first server.New: %v", err)
 	}
@@ -221,14 +211,11 @@ func TestDeclarativeBootstrapAdminIdempotentOnRestart(t *testing.T) {
 	}
 
 	// Restart on the same DataDir with a different bootstrap password: must be a no-op.
-	srv2, err := tests.NewServer(t, context.Background(), server.Config{
-
-		Dev: false, Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "ops-admin", BootstrapAdminPassword: "overwritten-password-999"}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: logger},
-	})
-	if err != nil {
-		t.Fatalf("second server.New: %v", err)
-	}
-	t.Cleanup(func() { _ = srv2.Close() })
+	srv2 := tests.StartServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithBootstrapAdmin("ops-admin", "overwritten-password-999"),
+		tests.WithWorkerConcurrency(1),
+	)
 
 	badLogin := doServerJSON(t, srv2.Handler, http.MethodPost, "/snowy/api/v1/login", "", map[string]any{
 		"username": "ops-admin",
@@ -256,14 +243,11 @@ func TestDevBootstrapAdminStderrSeeding(t *testing.T) {
 	t.Parallel()
 
 	var stderr bytes.Buffer
-	srv, err := tests.NewServer(t, context.Background(), server.Config{
-
-		Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: &stderr,
-	})
-	if err != nil {
-		t.Fatalf("server.New --dev: %v", err)
-	}
-	t.Cleanup(func() { _ = srv.Close() })
+	srv := tests.StartServer(t,
+		tests.WithDev(true),
+		tests.WithWorkerConcurrency(1),
+		tests.WithBootstrapStderr(&stderr),
+	)
 
 	password := extractPrefixedLineValue(t, stderr.String(), "Dev admin credentials: username=admin password=")
 	if password == "" {
@@ -313,36 +297,30 @@ func TestBootstrapValidatesSetupTokenBeforeBcryptAndEnforcesDeclarativePasswordL
 
 	// 1. Declarative bootstrap MUST reject passwords shorter than 8 characters (including 4 multibyte runes = 8 bytes).
 	for _, shortPass := range []string{"short77", "éééé"} {
-		_, err := server.New(context.Background(), server.Config{
-
-			Dev: false, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "ops-admin", BootstrapAdminPassword: shortPass}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
-		})
+		_, err := tests.TryNewServer(t,
+			tests.WithBootstrapAdmin("ops-admin", shortPass),
+			tests.WithWorkerConcurrency(1),
+		)
 		if err == nil || !strings.Contains(err.Error(), "at least 8 characters") {
 			t.Fatalf("server.New with declarative password %q err = %v, want min-length error", shortPass, err)
 		}
 	}
 	// An 8-rune multibyte password succeeds.
-	unicodeSrv, err := server.New(context.Background(), server.Config{
-
-		Dev: false, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "ops-admin", BootstrapAdminPassword: "éééééééé"}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
-	})
-	if err != nil {
-		t.Fatalf("server.New with 8-rune multibyte declarative password: %v", err)
-	}
+	unicodeSrv := tests.StartServer(t,
+		tests.WithBootstrapAdmin("ops-admin", "éééééééé"),
+		tests.WithWorkerConcurrency(1),
+	)
 	_ = unicodeSrv.Close()
 
 	// 2. Startup setup-token log MUST use the configured scoped logger (respecting format/level),
 	// and RedeemBootstrapToken MUST validate setup_token before password validation / bcrypt.
 	var logBuf bytes.Buffer
 	var stderr bytes.Buffer
-	srv, err := server.New(context.Background(), server.Config{
-
-		Dev: false, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))}, BootstrapStderr: &stderr,
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	t.Cleanup(func() { _ = srv.Close() })
+	srv := tests.StartServer(t,
+		tests.WithWorkerConcurrency(1),
+		tests.WithLogger(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))),
+		tests.WithBootstrapStderr(&stderr),
+	)
 
 	if !strings.Contains(logBuf.String(), `"msg":"server awaiting initial bootstrap via POST /snowy/api/v1/bootstrap"`) {
 		t.Fatalf("expected bootstrap awaiting log in configured JSON logger, got: %s", logBuf.String())
