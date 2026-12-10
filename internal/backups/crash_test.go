@@ -229,3 +229,69 @@ func TestBackupMidWriteSIGKILLRecovery(t *testing.T) {
 	}
 	assertSQLiteIntegrityOK(t, filepath.Join(dirs.BackupDir, postCrash.Name))
 }
+
+func TestBackupCreateRespectsContextCancelWhileWaitingForLock(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("layout.Resolve: %v", err)
+	}
+	if err := dirs.Ensure(); err != nil {
+		t.Fatalf("dirs.Ensure: %v", err)
+	}
+	testutil.SeedSQLiteDB(t, dirs.DBPath())
+
+	conn, err := db.Open(db.Config{URL: testutil.SQLiteURL(dirs.DBPath())}, sqlite.Driver)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	mgr, err := New(Config{
+		Dirs:      dirs,
+		Retention: 7,
+		DevMode:   true,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("backups.New: %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	mgr.beforePromoteHook = func(_ string) {
+		close(entered)
+		<-release
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, createErr := mgr.Create(conn.Context(context.Background()))
+		firstDone <- createErr
+	}()
+
+	<-entered
+
+	// Second caller waiting on serialization semaphore must abort promptly when its ctx expires.
+	waitCtx, cancel := context.WithTimeout(conn.Context(context.Background()), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, secondErr := mgr.Create(waitCtx)
+	elapsed := time.Since(start)
+	if !errors.Is(secondErr, context.DeadlineExceeded) {
+		close(release)
+		t.Fatalf("second Create err = %v, want context.DeadlineExceeded (firstErr=%v)", secondErr, <-firstDone)
+	}
+	if elapsed > 2*time.Second {
+		close(release)
+		t.Fatalf("second Create waited %v despite 100ms timeout (firstErr=%v)", elapsed, <-firstDone)
+	}
+
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first Create failed: %v", err)
+	}
+}

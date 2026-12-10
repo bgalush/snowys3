@@ -258,19 +258,34 @@ func TestAuditHashCommand(t *testing.T) {
 		t.Fatalf("expected helpful error, got: %s", errOut.String())
 	}
 
-	// 5. Legacy SNOWY_SERVER_SECRET_KEY* env vars fail fast with rename guidance without leaking value.
+	// 5. All 4 legacy SNOWY_SERVER_*SECRET_KEY* env vars fail fast with rename guidance without leaking value.
 	const legacyVal = "super-secret-legacy-env-val"
-	t.Setenv("SNOWY_SERVER_SECRET_KEY", legacyVal)
-	out.Reset()
-	errOut.Reset()
-	code = cli.Execute([]string{"audit", "hash", "hr/alice-passport.pdf"}, strings.NewReader(""), &out, &errOut)
-	if code == 0 {
-		t.Fatalf("expected non-zero exit for legacy SNOWY_SERVER_SECRET_KEY")
+	legacyCases := []struct {
+		legacyEnv string
+		wantNew   string
+	}{
+		{"SNOWY_SERVER_SECRET_KEY", "SNOWY_SERVER_MASTER_KEY"},
+		{"SNOWY_SERVER_SECRET_KEY_FILE", "SNOWY_SERVER_MASTER_KEY_FILE"},
+		{"SNOWY_SERVER_PREVIOUS_SECRET_KEYS", "SNOWY_SERVER_PREVIOUS_MASTER_KEYS"},
+		{"SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE", "SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE"},
 	}
-	if !strings.Contains(errOut.String(), "SNOWY_SERVER_MASTER_KEY") || strings.Contains(errOut.String(), legacyVal) {
-		t.Fatalf("unexpected legacy env error: %s", errOut.String())
+	for _, tc := range legacyCases {
+		out.Reset()
+		errOut.Reset()
+		legacyCtx := cli.WithEnvLookup(context.Background(), func(k string) (string, bool) {
+			if k == tc.legacyEnv {
+				return legacyVal, true
+			}
+			return "", false
+		})
+		code = cli.ExecuteContext(legacyCtx, []string{"audit", "hash", "hr/alice-passport.pdf"}, strings.NewReader(""), &out, &errOut)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit for legacy %s", tc.legacyEnv)
+		}
+		if !strings.Contains(errOut.String(), tc.wantNew) || strings.Contains(errOut.String(), legacyVal) {
+			t.Fatalf("unexpected legacy env error for %s: %s", tc.legacyEnv, errOut.String())
+		}
 	}
-	t.Setenv("SNOWY_SERVER_SECRET_KEY", "")
 }
 
 func TestStatusAuditRendering(t *testing.T) {
@@ -356,7 +371,7 @@ func TestRestoreStructuredLoggingAndAudit(t *testing.T) {
 	auditPath := filepath.Join(tmp, "audit", "restore.jsonl")
 
 	var out, errOut bytes.Buffer
-	code := cli.Execute([]string{
+	code := cli.ExecuteContext(isolatedEmptyEnvCtx(), []string{
 		"restore", snapPath,
 		"--data-dir", dataDir,
 		"--log-level", "info",
@@ -420,7 +435,7 @@ func TestRestoreDefaultAuditStdout(t *testing.T) {
 
 	dataDir := filepath.Join(tmp, "data")
 	var out, errOut bytes.Buffer
-	code := cli.Execute([]string{
+	code := cli.ExecuteContext(isolatedEmptyEnvCtx(), []string{
 		"restore", snapPath,
 		"--data-dir", dataDir,
 		"-y",
@@ -633,7 +648,7 @@ func TestServeAuditWebhookLiveDeliveryAndGracefulFlush(t *testing.T) {
 	listenAddr := probeLn.Addr().String()
 	_ = probeLn.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(isolatedEmptyEnvCtx())
 	defer cancel()
 
 	var stdoutBuf, stderrBuf bytes.Buffer

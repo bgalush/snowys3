@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"go.laravel.com/date"
@@ -72,8 +71,13 @@ type Manager struct {
 	logger           *slog.Logger
 	freeSpace        func(dir string) (int64, error)
 
-	mu                sync.Mutex
-	beforePromoteHook func(tmpPath string) // unexported test hook; nil in production
+	// sem is a capacity-1 channel semaphore serializing Create calls while
+	// allowing callers waiting to acquire serialization to honor ctx.Done().
+	sem chan struct{}
+	// beforePromoteHook is an unexported test hook (nil in production).
+	// It runs while Create holds Manager's serialization lock (sem), so hooks
+	// MUST NOT re-enter Manager.Create or block waiting on another Create call.
+	beforePromoteHook func(tmpPath string)
 }
 
 type managerContextKey struct{}
@@ -166,6 +170,7 @@ func New(cfg Config) (*Manager, error) {
 		audit:            cfg.Audit,
 		logger:           logger,
 		freeSpace:        freeFn,
+		sem:              make(chan struct{}, 1),
 	}, nil
 }
 
@@ -184,21 +189,40 @@ func (m *Manager) DevMode() bool {
 	return m.devMode
 }
 
+func (m *Manager) acquire(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.sem == nil {
+		return nil
+	}
+	select {
+	case m.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *Manager) release() {
+	if m.sem != nil {
+		<-m.sem
+	}
+}
+
 // Create produces a consistent online SQLite snapshot via VACUUM INTO, fsyncs file and
 // directory (outside dev mode), atomically promotes it to .sqlite, and prunes oldest snapshots.
 func (m *Manager) Create(ctx context.Context) (BackupInfo, error) {
-	if err := ctx.Err(); err != nil {
+	if err := m.acquire(ctx); err != nil {
 		return BackupInfo{}, err
 	}
+	defer m.release()
 
 	start := time.Now()
 	runID := RunIDFromContext(ctx)
 	if runID == "" {
 		runID = newBackupRunID()
 	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	if err := ensureBackupDir(m.backupDir); err != nil {
 		m.logger.ErrorContext(ctx, "sqlite backup failed", "run_id", runID, "error", err)
@@ -254,7 +278,7 @@ func (m *Manager) Create(ctx context.Context) (BackupInfo, error) {
 		if err != nil {
 			m.logger.ErrorContext(ctx, "sqlite backup pruning failed", "run_id", runID, "name", finalName, "error", err)
 			m.emitBackupAudit(ctx, runID, "Backup.Prune", finalName, 0, time.Since(start).Milliseconds(), "BackupPruneError")
-			return BackupInfo{}, fmt.Errorf("prune backups: %w", err)
+			return BackupInfo{}, fmt.Errorf("backup %s created, but prune backups failed: %w", finalName, err)
 		}
 	}
 

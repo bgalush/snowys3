@@ -300,10 +300,10 @@ SnowyS3 SHALL deliver bucket event notifications via a pure in-memory dispatcher
 - **THEN** `last_error`, `/test` `error`, and failure logs report only a generic failure reason category without exposing the destination scheme, host, IP, port, path, query string, or credentials
 
 ### Requirement: Rate Limiting on Expensive Control-Plane Operations
-Expensive Control-Plane mutations (`POST /snowy/api/v1/encryption/rotate`, `POST /snowy/api/v1/backups`, `POST /snowy/api/v1/webhooks/{webhook}/test`, and `POST /snowy/api/v1/buckets/{bucket}/scan`) SHALL enforce per-actor and global rate limits via `go.laravel.com/rate` after authorization, returning `429 Too Many Requests` with `Retry-After` and `X-RateLimit-*` headers when exceeded, and documenting `429` in `/snowy/api/v1/openapi.json`.
+Expensive Control-Plane mutations (`POST /snowy/api/v1/encryption/rotate`, `POST /snowy/api/v1/backups`, `POST /snowy/api/v1/webhooks/{webhook}/test`, `POST /snowy/api/v1/buckets/{bucket}/scan`, and `POST /snowy/api/v1/buckets/{bucket}/lifecycle/run`) SHALL enforce per-actor and global rate limits via `go.laravel.com/rate` after authorization, returning `429 Too Many Requests` with `Retry-After` and `X-RateLimit-*` headers when exceeded, and documenting `429` in `/snowy/api/v1/openapi.json`.
 
 #### Scenario: Bursting expensive admin endpoints triggers 429 with Retry-After after authorization
-- **WHEN** an authorized `admin` (or bucket owner for `scan`) exceeds the per-minute rate limit on `POST /encryption/rotate`, `POST /backups`, `POST /webhooks/{webhook}/test`, or `POST /buckets/{bucket}/scan`, versus an unauthorized `member` caller
+- **WHEN** an authorized `admin` (or bucket owner for `scan` and `lifecycle/run`) exceeds the per-minute rate limit on `POST /encryption/rotate`, `POST /backups`, `POST /webhooks/{webhook}/test`, `POST /buckets/{bucket}/scan`, or `POST /buckets/{bucket}/lifecycle/run`, versus an unauthorized `member` caller
 - **THEN** the unauthorized caller receives `403 Forbidden` without consuming rate-limit quota, while the bursting authorized caller receives `429 Too Many Requests` with a positive `Retry-After` header and recovers cleanly once the window elapses
 
 ### Requirement: Bounded Graceful Shutdown Drain

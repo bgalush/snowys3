@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1092,10 +1093,8 @@ func TestWatcherCleanShutdownNoGoroutineLeaks(t *testing.T) {
 	env := newWatchTestEnv(t)
 	env.createBucket(t, "photos", storage.StorageFiletree)
 
-	// Allow any runtime/SQLite setup goroutines to stabilize before measuring baseline.
-	runtime.GC()
-	runtime.Gosched()
-	baseline := runtime.NumGoroutine()
+	// Poll briefly until any runtime/SQLite setup goroutines stabilize before measuring baseline.
+	baseline := stabilizedGoroutineBaseline()
 
 	spec, _ := ParseSpec("photos")
 
@@ -1354,4 +1353,172 @@ func TestWatcherBucketRootInodeReplacementTriggersRecovery(t *testing.T) {
 	if got := rec.count("overflow", "photos", ""); got != before+1 {
 		t.Fatalf("overflow recovery count = %d, want %d", got, before+1)
 	}
+}
+
+func stabilizedGoroutineBaseline() int {
+	runtime.GC()
+	prev := runtime.NumGoroutine()
+	stable := 0
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		runtime.GC()
+		cur := runtime.NumGoroutine()
+		if cur == prev {
+			stable++
+			if stable >= 3 {
+				return cur
+			}
+		} else {
+			prev = cur
+			stable = 0
+		}
+	}
+	return runtime.NumGoroutine()
+}
+
+func TestWatcherRootReplacedMidAttachTriggersRecovery(t *testing.T) {
+	t.Parallel()
+	env := newWatchTestEnv(t)
+	env.createBucket(t, "photos", storage.StorageFiletree)
+
+	spec, _ := ParseSpec("photos")
+	rec := newRecordingReconciler()
+	w, err := New(Config{
+		Spec:       spec,
+		Dirs:       env.dirs,
+		Store:      env.store,
+		Reconciler: rec,
+		Debounce:   50 * time.Millisecond,
+		Logger:     quietLogger(),
+	})
+	if err != nil {
+		t.Fatalf("watch.New: %v", err)
+	}
+
+	var swapped atomic.Bool
+	w.onAfterAddRootWatch = func(bucket, absDir string) {
+		if bucket == "photos" && swapped.CompareAndSwap(false, true) {
+			// Detach bucketsDir and bucketRoot watches from fsnotify so no kernel
+			// IN_MOVE_SELF/RENAME event masks the mid-attach Lstat/SameFile detection.
+			_ = w.state.fsw.Remove(w.bucketsDir)
+			w.state.bucketsDirWatched = false
+			_ = w.state.fsw.Remove(absDir)
+
+			movedOut := filepath.Join(t.TempDir(), "old-mid-attach")
+			if err := os.Rename(absDir, movedOut); err != nil {
+				t.Errorf("Rename mid-attach: %v", err)
+				return
+			}
+			if err := os.MkdirAll(absDir, 0o700); err != nil {
+				t.Errorf("MkdirAll mid-attach: %v", err)
+			}
+		}
+	}
+
+	if err := w.Start(env.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	if !swapped.Load() {
+		t.Fatal("expected mid-attach root swap hook to fire")
+	}
+
+	// Mid-attach mismatch must automatically schedule bucket recovery and attach the replacement root.
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("overflow", "photos", "") >= 1
+	}, "bucket recovery after mid-attach root replacement")
+
+	if !w.isBucketRootWatchCurrent("photos") {
+		t.Fatal("isBucketRootWatchCurrent = false after mid-attach recovery")
+	}
+
+	if err := os.WriteFile(filepath.Join(env.bucketDir("photos"), "post-mid-attach.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatalf("WriteFile post-mid-attach.txt: %v", err)
+	}
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "photos", "post-mid-attach.txt") >= 1
+	}, "sync of post-mid-attach.txt on replacement root")
+}
+
+func TestWatcherRootReplacedDuringDynamicAttachTriggersRecovery(t *testing.T) {
+	t.Parallel()
+	env := newWatchTestEnv(t)
+
+	spec, _ := ParseSpec("*")
+	rec := newRecordingReconciler()
+	w, err := New(Config{
+		Spec:       spec,
+		Dirs:       env.dirs,
+		Store:      env.store,
+		Reconciler: rec,
+		Debounce:   50 * time.Millisecond,
+		Logger:     quietLogger(),
+	})
+	if err != nil {
+		t.Fatalf("watch.New: %v", err)
+	}
+	if err := w.Start(env.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	bkt := env.createBucket(t, "dyn-replace", storage.StorageFiletree)
+	bucketRoot := env.bucketDir("dyn-replace")
+
+	// Replace the bucket root while bs.attaching == true (inside onDirWatched during attachBucketTree).
+	// Detach bucketsDir watch first so kernel RENAME/CREATE events do not mask the attaching==true
+	// suppression path or race with the single recovery triggered by finishDynamicAttach.
+	w.mu.Lock()
+	_ = w.state.fsw.Remove(w.bucketsDir)
+	w.state.bucketsDirWatched = false
+	w.mu.Unlock()
+
+	var replaced atomic.Bool
+	w.onDirWatched = func(bucket, absDir string) {
+		if bucket == "dyn-replace" && absDir == bucketRoot && replaced.CompareAndSwap(false, true) {
+			// Detach the underlying fsnotify watch on bucketRoot (without clearing
+			// bs.watchedDirs/bs.rootInfo) so renaming bucketRoot does not emit a
+			// kernel IN_MOVE_SELF event that would mask finishDynamicAttach detection.
+			w.mu.Lock()
+			_ = w.state.fsw.Remove(bucketRoot)
+			w.mu.Unlock()
+
+			movedOut := filepath.Join(t.TempDir(), "old-dyn-root")
+			if err := os.Rename(bucketRoot, movedOut); err != nil {
+				t.Errorf("Rename dyn-replace during attach: %v", err)
+				return
+			}
+			if err := os.MkdirAll(bucketRoot, 0o700); err != nil {
+				t.Errorf("MkdirAll replacement dyn-replace: %v", err)
+				return
+			}
+			// Simulate CREATE arriving while bs.attaching == true (ignored by isBucketRootWatchCurrent).
+			w.handleBucketRootEvent("dyn-replace", fsnotify.Create)
+		}
+	}
+
+	if err := w.OnBucketCreated(env.ctx, bkt); err != nil {
+		t.Fatalf("OnBucketCreated: %v", err)
+	}
+	if !replaced.Load() {
+		t.Fatal("expected root replacement during dynamic attach")
+	}
+
+	// finishDynamicAttach must detect the inode change that occurred while attaching==true and trigger recovery.
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("overflow", "dyn-replace", "") >= 1
+	}, "bucket recovery after root replacement while attaching")
+
+	if !w.isBucketRootWatchCurrent("dyn-replace") {
+		t.Fatal("isBucketRootWatchCurrent = false after dynamic-attach recovery")
+	}
+
+	if err := os.WriteFile(filepath.Join(bucketRoot, "after-dyn-replace.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatalf("WriteFile after-dyn-replace.txt: %v", err)
+	}
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "dyn-replace", "after-dyn-replace.txt") >= 1
+	}, "sync of after-dyn-replace.txt on replacement dynamic bucket root")
 }

@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -42,7 +44,14 @@ import (
 	"github.com/bgalush/snowys3/workflows"
 )
 
-var defaultTrustedProxies = []string{"127.0.0.1/8", "::1/128"}
+var (
+	defaultTrustedProxies = []string{"127.0.0.1/8", "::1/128"}
+
+	// ErrUnsupportedSchemaVersion reports an existing SQLite database whose schema
+	// version or migration history is incompatible with this SnowyS3 v1 binary
+	// (such as a pre-v1 0.x database or a newer future v2+ database).
+	ErrUnsupportedSchemaVersion = errors.New("unsupported sqlite schema version")
+)
 
 // DefaultTrustedProxies returns a fresh copy of SnowyS3's loopback proxy trust list.
 func DefaultTrustedProxies() []string {
@@ -143,24 +152,8 @@ func New(cfg Config) (*laravel.App, error) {
 		return nil, errors.New("DataDir is required")
 	}
 
-	dirs, err := layout.Resolve(layout.Options{
-		DataDir:    cfg.Storage.DataDir,
-		DBDir:      cfg.Storage.DBDir,
-		CASDir:     cfg.Storage.CASDir,
-		BucketsDir: cfg.Storage.BucketsDir,
-		BackupDir:  cfg.Storage.BackupDir,
-	})
+	dirs, err := prepareStorageDirsAndDB(cfg)
 	if err != nil {
-		return nil, err
-	}
-
-	if err := dirs.Ensure(); err != nil {
-		return nil, err
-	}
-	if _, err := sqlitex.SeedDBIfEmpty(dirs.DBPath(), cfg.Storage.TemplateDB); err != nil {
-		return nil, fmt.Errorf("seed template sqlite db: %w", err)
-	}
-	if err := preparePrivateSQLiteFiles(dirs.DBPath()); err != nil {
 		return nil, err
 	}
 
@@ -280,10 +273,51 @@ func New(cfg Config) (*laravel.App, error) {
 
 	app, err := laravel.New(opts)
 	if err != nil {
-		closeAuditOnErr()
+		cleanupFailedBootstrap(cfg, svc, closeAuditOnErr, webhookClient)
 		return nil, err
 	}
 	return app, nil
+}
+
+func prepareStorageDirsAndDB(cfg Config) (layout.Dirs, error) {
+	dirs, err := layout.Resolve(layout.Options{
+		DataDir:    cfg.Storage.DataDir,
+		DBDir:      cfg.Storage.DBDir,
+		CASDir:     cfg.Storage.CASDir,
+		BucketsDir: cfg.Storage.BucketsDir,
+		BackupDir:  cfg.Storage.BackupDir,
+	})
+	if err != nil {
+		return layout.Dirs{}, err
+	}
+	if err := dirs.ValidateVersion(); err != nil {
+		return layout.Dirs{}, err
+	}
+	if err := ValidateExistingSQLiteSchema(context.Background(), dirs.DBPath()); err != nil {
+		return layout.Dirs{}, err
+	}
+	if err := dirs.Ensure(); err != nil {
+		return layout.Dirs{}, err
+	}
+	if _, err := sqlitex.SeedDBIfEmpty(dirs.DBPath(), cfg.Storage.TemplateDB); err != nil {
+		return layout.Dirs{}, fmt.Errorf("seed template sqlite db: %w", err)
+	}
+	if err := preparePrivateSQLiteFiles(dirs.DBPath()); err != nil {
+		return layout.Dirs{}, err
+	}
+	return dirs, nil
+}
+
+func cleanupFailedBootstrap(cfg Config, svc services.Services, closeAudit func(), webhookClient *webhook.Client) {
+	if svc.Notifications != nil && cfg.Telemetry.NotificationDispatcher == nil {
+		drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = svc.Notifications.Close(drainCtx)
+		cancel()
+	}
+	closeAudit()
+	if webhookClient != nil && cfg.Telemetry.WebhookClient == nil {
+		webhookClient.CloseIdleConnections()
+	}
 }
 
 func buildLaravelConfig(cfg Config, dirs layout.Dirs, secretKey, appURL string) (*config.Config, error) {
@@ -462,6 +496,146 @@ func preparePrivateSQLiteFiles(dbPath string) error {
 		return err
 	}
 	return tightenSQLiteSidecars(dbPath)
+}
+
+// ValidateExistingSQLiteSchema performs a read-only schema compatibility check on
+// an existing non-empty SQLite database BEFORE layout version markers are stamped
+// or migrations run. Fresh (missing or zero-byte/empty) databases pass cleanly,
+// while legacy pre-v1 0.x databases (missing migrations table, unknown pre-v1
+// migration names, or populated tables with PRAGMA user_version=0) and future
+// databases (PRAGMA user_version > migrations.SchemaVersion) fail fast with
+// ErrUnsupportedSchemaVersion.
+func ValidateExistingSQLiteSchema(ctx context.Context, dbPath string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanPath := filepath.Clean(dbPath)
+	info, err := os.Lstat(cleanPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat existing sqlite db %s: %w", cleanPath, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("existing sqlite db path %s is a directory", cleanPath)
+	}
+	if info.Size() == 0 {
+		return nil
+	}
+
+	conn, err := sql.Open("sqlite", sqliteSchemaCheckDSN(cleanPath))
+	if err != nil {
+		return fmt.Errorf("open existing sqlite db %s: %w", cleanPath, err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if err := validateSQLiteSchemaConn(ctx, conn, cleanPath); err != nil {
+		return err
+	}
+	if err := conn.Close(); err != nil {
+		return fmt.Errorf("close existing sqlite db %s: %w", cleanPath, err)
+	}
+	return nil
+}
+
+func validateSQLiteSchemaConn(ctx context.Context, conn *sql.DB, dbPath string) error {
+	var dbVersion int
+	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&dbVersion); err != nil {
+		return fmt.Errorf("read PRAGMA user_version from %s: %w", dbPath, err)
+	}
+	if dbVersion > migrations.SchemaVersion {
+		return fmt.Errorf(
+			"existing sqlite db %s: %w: PRAGMA user_version=%d is newer than supported version %d (refusing to downgrade)",
+			dbPath, ErrUnsupportedSchemaVersion, dbVersion, migrations.SchemaVersion,
+		)
+	}
+
+	var tableCount int
+	if err := conn.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM sqlite_master
+		WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+	`).Scan(&tableCount); err != nil {
+		return fmt.Errorf("inspect sqlite tables in %s: %w", dbPath, err)
+	}
+	if tableCount == 0 {
+		return nil
+	}
+
+	var hasMigrations int
+	if err := conn.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM sqlite_master
+		WHERE type = 'table' AND name = 'migrations'
+	`).Scan(&hasMigrations); err != nil {
+		return fmt.Errorf("inspect migrations table in %s: %w", dbPath, err)
+	}
+	if hasMigrations == 0 {
+		return fmt.Errorf(
+			"existing sqlite db %s: %w: database contains %d table(s) without a migrations table (pre-v1 or foreign SQLite schema is not supported)",
+			dbPath, ErrUnsupportedSchemaVersion, tableCount,
+		)
+	}
+
+	return validateSQLiteMigrationsTable(ctx, conn, dbPath, dbVersion, tableCount)
+}
+
+func validateSQLiteMigrationsTable(ctx context.Context, conn *sql.DB, dbPath string, dbVersion, tableCount int) error {
+	rows, err := conn.QueryContext(ctx, "SELECT migration FROM migrations ORDER BY id ASC")
+	if err != nil {
+		return fmt.Errorf("query migrations table in %s: %w", dbPath, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	known := make(map[string]struct{}, len(migrations.All))
+	for _, m := range migrations.All {
+		known[m.Name] = struct{}{}
+	}
+
+	var (
+		appliedCount int
+		unknown      []string
+	)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return fmt.Errorf("scan migration name in %s: %w", dbPath, err)
+		}
+		appliedCount++
+		if _, ok := known[name]; !ok {
+			unknown = append(unknown, name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate migrations table in %s: %w", dbPath, err)
+	}
+	if len(unknown) > 0 {
+		return fmt.Errorf(
+			"existing sqlite db %s: %w: database contains unsupported migration(s): %s (pre-v1 0.x databases cannot be upgraded in place to v1)",
+			dbPath, ErrUnsupportedSchemaVersion, strings.Join(unknown, ", "),
+		)
+	}
+	if dbVersion == 0 && (appliedCount > 0 || tableCount > 1) {
+		return fmt.Errorf(
+			"existing sqlite db %s: %w: PRAGMA user_version=0 on populated database (pre-v1 or inconsistent schema is not supported)",
+			dbPath, ErrUnsupportedSchemaVersion,
+		)
+	}
+	return nil
+}
+
+func sqliteSchemaCheckDSN(dbPath string) string {
+	u := url.URL{
+		Scheme: "file",
+		Path:   filepath.ToSlash(dbPath),
+	}
+	q := url.Values{}
+	q.Set("mode", "ro")
+	q.Add("_pragma", "query_only(1)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 func tightenSQLiteSidecars(dbPath string) error {

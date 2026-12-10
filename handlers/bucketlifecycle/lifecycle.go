@@ -54,6 +54,9 @@ func Store(r *web.Request) *web.Response {
 	if err := actions.AuthorizeBucketLifecycleManage(r, bucketName); err != nil {
 		return web.Fail(err)
 	}
+	if err := actions.EnforceBucketLifecycleRunRateLimit(r); err != nil {
+		return web.Fail(err)
+	}
 
 	req, err := apireq.DecodeStrictJSON[runLifecycleRequest](r, apireq.DefaultMaxJSONBytes, true)
 	if err != nil {

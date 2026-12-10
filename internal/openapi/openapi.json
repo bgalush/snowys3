@@ -4140,6 +4140,16 @@
               }
             }
           },
+          "429": {
+            "description": "Too many bucket lifecycle run requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "503": {
             "description": "Audit logging unavailable in strict mode",
             "content": {

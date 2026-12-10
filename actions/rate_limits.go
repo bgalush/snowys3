@@ -13,14 +13,16 @@ import (
 var (
 	bootstrapIPLimit = rate.PerMinute(10)
 
-	adminRotateActorLimit   = rate.PerMinute(10)
-	adminRotateGlobalLimit  = rate.PerMinute(20)
-	adminBackupActorLimit   = rate.PerMinute(10)
-	adminBackupGlobalLimit  = rate.PerMinute(20)
-	adminWebhookActorLimit  = rate.PerMinute(20)
-	adminWebhookGlobalLimit = rate.PerMinute(40)
-	adminScanActorLimit     = rate.PerMinute(15)
-	adminScanGlobalLimit    = rate.PerMinute(30)
+	adminRotateActorLimit     = rate.PerMinute(10)
+	adminRotateGlobalLimit    = rate.PerMinute(20)
+	adminBackupActorLimit     = rate.PerMinute(10)
+	adminBackupGlobalLimit    = rate.PerMinute(20)
+	adminWebhookActorLimit    = rate.PerMinute(20)
+	adminWebhookGlobalLimit   = rate.PerMinute(40)
+	adminScanActorLimit       = rate.PerMinute(15)
+	adminScanGlobalLimit      = rate.PerMinute(30)
+	adminLifecycleActorLimit  = rate.PerMinute(15)
+	adminLifecycleGlobalLimit = rate.PerMinute(30)
 )
 
 // EnforceBootstrapRateLimit caps POST /snowy/api/v1/bootstrap attempts per client IP
@@ -41,6 +43,12 @@ func EnforceBootstrapRateLimit(ctx context.Context, clientIP string) error {
 // POST /snowy/api/v1/buckets/{bucket}/scan (both dry_run and durable workflow runs).
 func EnforceBucketScanRateLimit(ctx context.Context) error {
 	return enforceExpensiveActionRateLimit(ctx, "bucket_scan", adminScanActorLimit, adminScanGlobalLimit)
+}
+
+// EnforceBucketLifecycleRunRateLimit enforces per-actor and global rate limits on
+// POST /snowy/api/v1/buckets/{bucket}/lifecycle/run (both dry_run and live runs).
+func EnforceBucketLifecycleRunRateLimit(ctx context.Context) error {
+	return enforceExpensiveActionRateLimit(ctx, "bucket_lifecycle_run", adminLifecycleActorLimit, adminLifecycleGlobalLimit)
 }
 
 func enforceExpensiveActionRateLimit(ctx context.Context, actionName string, actorLimit, globalLimit rate.Limit) error {
