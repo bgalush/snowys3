@@ -60,7 +60,12 @@ func (f *clientFlagValues) bind(fs *pflag.FlagSet) {
 }
 
 // ProfilesPath resolves the path to profiles.yaml using XDG_CONFIG_HOME or HOME.
+// Passing lookup == nil selects the host process environment (os.LookupEnv) and
+// permits fallback to os.UserConfigDir(). Passing any non-nil lookup selects an
+// isolated environment that fails cleanly instead of falling back to the host
+// user's config directory when neither XDG_CONFIG_HOME nor HOME is set.
 func ProfilesPath(lookup envLookup) (string, error) {
+	allowHostFallback := lookup == nil
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
@@ -69,6 +74,9 @@ func ProfilesPath(lookup envLookup) (string, error) {
 	}
 	if home, ok := lookup("HOME"); ok && strings.TrimSpace(home) != "" {
 		return filepath.Join(strings.TrimSpace(home), ".config", "snowy", "profiles.yaml"), nil
+	}
+	if !allowHostFallback {
+		return "", errors.New("resolve config directory: neither XDG_CONFIG_HOME nor HOME is set in isolated environment")
 	}
 	cfgDir, err := os.UserConfigDir()
 	if err != nil {
@@ -184,13 +192,12 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 // ResolveClientConfig resolves remote client settings in strict precedence:
 // (1) CLI flags, (2) SNOWY_* env vars, (3) active profile in profiles.yaml.
 func ResolveClientConfig(fs *pflag.FlagSet, flags *clientFlagValues, lookup envLookup, allowMissingProfile bool) (ClientConfig, error) {
-	if lookup == nil {
-		lookup = os.LookupEnv
-	}
-
 	pf, err := LoadProfiles(lookup)
 	if err != nil {
 		return ClientConfig{}, err
+	}
+	if lookup == nil {
+		lookup = os.LookupEnv
 	}
 
 	profileName, profileExplicit := pickFlagOrEnv(fs, lookup, "profile", "SNOWY_PROFILE", flags.profile)
@@ -237,13 +244,12 @@ func ResolveClientConfig(fs *pflag.FlagSet, flags *clientFlagValues, lookup envL
 // ResolveProfileForS3 resolves endpoint, S3 credentials, and TLS settings for `snowy s3`
 // in precedence: (1) CLI flags, (2) SNOWY_* / AWS_* env vars, (3) active profile in profiles.yaml.
 func ResolveProfileForS3(flags *pflag.FlagSet, lookupEnv func(string) (string, bool)) (addr, accessKeyID, secretAccessKey, sessionToken, caCert string, insecure bool, err error) {
-	if lookupEnv == nil {
-		lookupEnv = os.LookupEnv
-	}
-
 	pf, err := LoadProfiles(lookupEnv)
 	if err != nil {
 		return "", "", "", "", "", false, err
+	}
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
 	}
 
 	profileFlag := flagStringValue(flags, "profile")
@@ -325,6 +331,9 @@ func pickFlagOrEnv(fs *pflag.FlagSet, lookup envLookup, flagName, envName, flagV
 	if fs != nil && fs.Changed(flagName) {
 		return strings.TrimSpace(flagVal), true
 	}
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
 	if v, ok := lookup(envName); ok && strings.TrimSpace(v) != "" {
 		return strings.TrimSpace(v), true
 	}
@@ -342,6 +351,9 @@ func pickClientBool(fs *pflag.FlagSet, lookup envLookup, flagName, envName strin
 	if fs != nil && fs.Changed(flagName) {
 		return flagVal, nil
 	}
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
 	if v, ok := lookup(envName); ok && strings.TrimSpace(v) != "" {
 		return parseBoolValue(envName, v)
 	}
@@ -349,6 +361,9 @@ func pickClientBool(fs *pflag.FlagSet, lookup envLookup, flagName, envName strin
 }
 
 func pickEnvPair(lookup envLookup, primary, secondary, fallback string) string {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
 	if v, ok := lookup(primary); ok && strings.TrimSpace(v) != "" {
 		return strings.TrimSpace(v)
 	}

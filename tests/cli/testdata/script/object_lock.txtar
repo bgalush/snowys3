@@ -7,11 +7,11 @@
 # - snowy s3 rm --bypass-governance (--version-id & --all-versions)
 # - snowy bucket delete --force --bypass-governance (including guard requiring --force)
 
-# 1. Start an ephemeral SnowyS3 server on dedicated port 19890 and authenticate.
-exec snowy-bin serve --dev --listen=127.0.0.1:19890 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
-waitready http://127.0.0.1:19890
+# 1. Start an ephemeral SnowyS3 server on dynamic $PORT and authenticate.
+exec snowy-bin serve --dev --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+waitready http://127.0.0.1:$PORT
 
-snowy login --addr=http://127.0.0.1:19890 --username=admin --password=supersecretpass
+snowy login --addr=http://127.0.0.1:$PORT --username=admin --password=supersecretpass
 snowy key create ol-key --grants=inherit --save
 
 # 2. Create an Object Lock-enabled CAS bucket; verify filetree rejection and `bucket get` / `bucket list` output.

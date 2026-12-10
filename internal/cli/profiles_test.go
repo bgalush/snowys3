@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -498,5 +499,87 @@ func TestControlPlaneClientTLSAndCommandsEndToEnd(t *testing.T) {
 	}
 	if _, _, err := runClient("profile", "delete", "staging", "-y"); err != nil {
 		t.Fatalf("profile delete: %v", err)
+	}
+}
+
+func TestProfilesPathIsolatedEnvNeverFallsBackToHost(t *testing.T) {
+	t.Parallel()
+
+	// 1. Unset HOME and XDG_CONFIG_HOME in an isolated env lookup must fail
+	// cleanly rather than falling back to host os.UserConfigDir().
+	unsetLookup := func(string) (string, bool) { return "", false }
+	if got, err := ProfilesPath(unsetLookup); err == nil {
+		t.Fatalf("ProfilesPath(unset isolated) = %q, want error to prevent host ~/.config fallback", got)
+	}
+	if _, err := LoadProfiles(unsetLookup); err == nil {
+		t.Fatal("LoadProfiles(unset isolated) succeeded, want error")
+	}
+	if err := SaveProfiles(unsetLookup, ProfilesFile{}); err == nil {
+		t.Fatal("SaveProfiles(unset isolated) succeeded, want error")
+	}
+
+	// 2. Set-but-empty HOME and XDG_CONFIG_HOME in an isolated lookup must also fail.
+	emptyLookup := func(k string) (string, bool) {
+		if k == "HOME" || k == "XDG_CONFIG_HOME" {
+			return "", true
+		}
+		return "", false
+	}
+	if got, err := ProfilesPath(emptyLookup); err == nil {
+		t.Fatalf("ProfilesPath(empty isolated) = %q, want error", got)
+	}
+
+	// 3. Normal host lookup (nil) remains allowed and matches ambient host config resolution.
+	hostPath, hostErr := ProfilesPath(nil)
+	_, xdgSet := os.LookupEnv("XDG_CONFIG_HOME")
+	_, homeSet := os.LookupEnv("HOME")
+	_, cfgDirErr := os.UserConfigDir()
+	if !xdgSet && !homeSet && cfgDirErr != nil {
+		if hostErr == nil {
+			t.Fatalf("ProfilesPath(nil) = %q with empty ambient env, want error", hostPath)
+		}
+	} else {
+		if hostErr != nil || hostPath == "" {
+			t.Fatalf("ProfilesPath(nil) = (%q, %v), want non-empty host path", hostPath, hostErr)
+		}
+	}
+}
+
+func TestServeServerConfigProductionDefaultsUntouched(t *testing.T) {
+	// Mutates package-level testServerDefaultsFn briefly; intentionally not parallel.
+	var flags serveFlagValues
+	fs := pflag.NewFlagSet("serve", pflag.ContinueOnError)
+	flags.bind(fs)
+	serveCfg, err := ResolveServeConfig(fs, &flags, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("ResolveServeConfig: %v", err)
+	}
+
+	srvCfg := buildServeServerConfig(serveCfg, "/var/lib/snowy", io.Discard, io.Discard)
+
+	testServerDefaultsMu.Lock()
+	prev := testServerDefaultsFn
+	testServerDefaultsFn = nil
+	testServerDefaultsMu.Unlock()
+	t.Cleanup(func() {
+		SetTestServerDefaults(prev)
+	})
+
+	applyTestServerDefaults(&srvCfg)
+
+	if srvCfg.HashingRounds != 0 {
+		t.Fatalf("HashingRounds = %d, want 0 (production default bcrypt cost 12)", srvCfg.HashingRounds)
+	}
+	if len(srvCfg.TemplateDB) != 0 {
+		t.Fatalf("TemplateDB len = %d, want 0", len(srvCfg.TemplateDB))
+	}
+	if srvCfg.SQLiteSyncOff {
+		t.Fatal("SQLiteSyncOff = true, want false in production")
+	}
+	if srvCfg.DisableShutdownBackup {
+		t.Fatal("DisableShutdownBackup = true, want false in production")
+	}
+	if srvCfg.DisableBackgroundWorkers {
+		t.Fatal("DisableBackgroundWorkers = true, want false in production")
 	}
 }

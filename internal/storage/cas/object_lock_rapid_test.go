@@ -43,6 +43,7 @@ type casObjectLockMachine struct {
 	defaultRet *storage.ObjectLockDefaultRetention
 	history    map[string][]modelLockEntry // key -> newest-first
 	pool       [][]byte
+	checkSteps int
 }
 
 func (m *casObjectLockMachine) ctx() context.Context {
@@ -341,6 +342,14 @@ func (m *casObjectLockMachine) DeleteByVersion(t *rapid.T) {
 }
 
 func (m *casObjectLockMachine) Check(t *rapid.T) {
+	m.checkFast(t)
+	m.checkSteps++
+	if m.checkSteps%rapidFullCheckInterval == 0 {
+		m.checkFullBody(t)
+	}
+}
+
+func (m *casObjectLockMachine) checkFast(t *rapid.T) {
 	var wantCount, wantBytes int64
 	for _, key := range objectLockPropKeys {
 		for _, v := range m.history[key] {
@@ -362,7 +371,11 @@ func (m *casObjectLockMachine) Check(t *rapid.T) {
 }
 
 func (m *casObjectLockMachine) checkFull(t *rapid.T) {
-	m.Check(t)
+	m.checkFast(t)
+	m.checkFullBody(t)
+}
+
+func (m *casObjectLockMachine) checkFullBody(t *rapid.T) {
 
 	cfg, err := m.backend.GetObjectLockConfiguration(m.ctx(), m.bucket)
 	if err != nil {
@@ -434,22 +447,22 @@ func TestCASObjectLockRapidProperties(t *testing.T) {
 		Migrations: migrations.All,
 	})
 
-	be, err := cas.New(cas.Config{
-		Dirs:    dirs,
-		Gate:    sqlitex.NewWriterGate(),
-		Quota:   quota.NewManager(quota.Config{DBDir: dirs.DBDir, CASDir: dirs.CASDir, BucketsDir: dirs.BucketsDir}),
-		DevMode: true,
-	})
-	if err != nil {
-		t.Fatalf("cas.New: %v", err)
-	}
-
+	gate := sqlitex.NewWriterGate()
 	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	runSeq := 0
 
 	rapid.Check(t, func(rt *rapid.T) {
 		runSeq++
 		client.TravelTo(t0)
+		be, err := cas.New(cas.Config{
+			Dirs:    dirs,
+			Gate:    gate,
+			Quota:   quota.NewManager(quota.Config{DBDir: dirs.DBDir, CASDir: dirs.CASDir, BucketsDir: dirs.BucketsDir}),
+			DevMode: true,
+		})
+		if err != nil {
+			rt.Fatalf("cas.New: %v", err)
+		}
 		bucket := fmt.Sprintf("cas-lock-prop-%d", runSeq)
 		if _, err := be.CreateBucket(client.Context(), storage.CreateBucketInput{
 			Name:              bucket,

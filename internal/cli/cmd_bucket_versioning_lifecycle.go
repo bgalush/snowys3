@@ -413,7 +413,7 @@ func resolveBucketS3OutputFormat(cmd *cobra.Command, flags *s3FlagValues) (Outpu
 
 func resolveLifecycleGetOutputFormat(cmd *cobra.Command, flags *s3FlagValues) (string, error) {
 	raw := "table"
-	if v, ok := lookupEnv(cmd)("SNOWY_OUTPUT"); ok && strings.TrimSpace(v) != "" {
+	if v, ok := lookupEnvKey(cmd, "SNOWY_OUTPUT"); ok && strings.TrimSpace(v) != "" {
 		raw = strings.TrimSpace(v)
 	}
 	if cmd.Flags().Changed("output") && flags != nil {

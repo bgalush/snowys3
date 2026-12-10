@@ -220,6 +220,8 @@ type pendingTimer struct {
 type bucketState struct {
 	bucket      storage.Bucket
 	rootDir     string
+	rootInfo    os.FileInfo
+	attaching   bool
 	watchedDirs map[string]struct{}
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -559,6 +561,7 @@ func (w *Watcher) OnBucketCreated(ctx context.Context, bucket storage.Bucket) er
 		w.OnBucketDeleted(bucket.Name)
 		return err
 	}
+	w.finishDynamicAttach(bs)
 
 	baseCtx := ctx
 	if baseCtx == nil {
@@ -594,6 +597,7 @@ func (w *Watcher) acquireDynamicAttach(bucket storage.Bucket) (*bucketState, boo
 	}
 
 	bs := w.newBucketStateLocked(bucket)
+	bs.attaching = true
 	w.buckets[bucket.Name] = bs
 	w.wg.Add(1)
 	w.mu.Unlock()
@@ -602,6 +606,14 @@ func (w *Watcher) acquireDynamicAttach(bucket storage.Bucket) (*bucketState, boo
 		oldCancel()
 	}
 	return bs, true
+}
+
+func (w *Watcher) finishDynamicAttach(bs *bucketState) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if cur, ok := w.buckets[bs.bucket.Name]; ok && cur == bs {
+		bs.attaching = false
+	}
 }
 
 // OnBucketDeleted removes all filesystem watches and cancels pending debounce
@@ -806,6 +818,11 @@ func (w *Watcher) addDirWatch(bucketName, absDir string) error {
 		return err
 	}
 	bs.watchedDirs[absDir] = struct{}{}
+	if absDir == bs.rootDir {
+		if info, err := os.Lstat(absDir); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+			bs.rootInfo = info
+		}
+	}
 	return nil
 }
 
@@ -817,6 +834,7 @@ func (w *Watcher) clearBucketWatches(bucketName string) {
 	if !ok {
 		return
 	}
+	bs.rootInfo = nil
 	for dir := range bs.watchedDirs {
 		if w.fsw != nil {
 			_ = w.fsw.Remove(dir)
@@ -840,6 +858,9 @@ func (w *Watcher) removeDirWatchesUnder(bucketName, absPath string) {
 				_ = w.fsw.Remove(dir)
 			}
 			delete(bs.watchedDirs, dir)
+			if dir == bs.rootDir {
+				bs.rootInfo = nil
+			}
 		}
 	}
 }
@@ -928,8 +949,41 @@ func (w *Watcher) handleBucketRootEvent(bucketName string, op fsnotify.Op) {
 		return
 	}
 	if op.Has(fsnotify.Create) {
+		// Ignore a delayed CREATE event from initial bucket creation when the
+		// bucket root is actively being attached or already watched on the same
+		// directory inode; otherwise runBucketRecovery would tear down and
+		// re-add the watch, opening a blind window for immediate file writes.
+		if w.isBucketRootWatchCurrent(bucketName) {
+			return
+		}
 		w.scheduleBucketRecovery(bucketName)
 	}
+}
+
+func (w *Watcher) isBucketRootWatchCurrent(bucketName string) bool {
+	w.mu.Lock()
+	if w.stopping {
+		w.mu.Unlock()
+		return true
+	}
+	bs, ok := w.buckets[bucketName]
+	if !ok || bs.attaching {
+		w.mu.Unlock()
+		return true
+	}
+	_, watched := bs.watchedDirs[bs.rootDir]
+	watchedInfo := bs.rootInfo
+	rootDir := bs.rootDir
+	w.mu.Unlock()
+
+	if !watched || watchedInfo == nil {
+		return false
+	}
+	curInfo, err := os.Lstat(rootDir)
+	if err != nil || curInfo.Mode()&os.ModeSymlink != 0 || !curInfo.IsDir() {
+		return false
+	}
+	return os.SameFile(watchedInfo, curInfo)
 }
 
 func (w *Watcher) handleWatchError(err error) {

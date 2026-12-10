@@ -68,6 +68,7 @@ func (f *s3FlagValues) bind(fs *pflag.FlagSet) {
 // CLI flags > environment variables > active/selected profile.
 // It never reads ~/.aws/* files or EC2 IMDS.
 func ResolveS3ClientConfig(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(string) (string, bool)) (S3ClientConfig, error) {
+	profileLookup := lookup
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
@@ -79,7 +80,7 @@ func ResolveS3ClientConfig(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(s
 
 	var cfg S3ClientConfig
 	if s3ProfileLoader != nil {
-		loaded, err := s3ProfileLoader(profileName, lookup)
+		loaded, err := s3ProfileLoader(profileName, profileLookup)
 		if err != nil {
 			return S3ClientConfig{}, err
 		}

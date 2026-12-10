@@ -857,13 +857,16 @@ func TestWatcherDynamicBucketLifecycle(t *testing.T) {
 		t.Fatalf("catchup count for dynamic = %d, want 1", got)
 	}
 
-	// New file in dynamic bucket is synced.
+	// New file in dynamic bucket is synced without spurious bucket-root recovery.
 	if err := os.WriteFile(filepath.Join(env.bucketDir("dynamic"), "hello.txt"), []byte("hi"), 0o600); err != nil {
 		t.Fatalf("WriteFile dynamic/hello.txt: %v", err)
 	}
 	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "dynamic", "hello.txt") >= 1
 	}, "sync of dynamic/hello.txt")
+	if got := rec.count("overflow", "dynamic", ""); got != 0 {
+		t.Fatalf("unexpected overflow recovery count for dynamic = %d, want 0", got)
+	}
 
 	// Write a pending file then immediately delete bucket before debounce expires.
 	if err := os.WriteFile(filepath.Join(env.bucketDir("dynamic"), "canceled.txt"), []byte("bye"), 0o600); err != nil {
@@ -1128,4 +1131,115 @@ func TestWatcherDisabledNoOp(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatalf("Close disabled: %v", err)
 	}
+}
+
+func TestWatcherDynamicBucketIgnoresStaleCreateEvent(t *testing.T) {
+	env := newWatchTestEnv(t)
+
+	spec, _ := ParseSpec("*")
+	rec := newRecordingReconciler()
+	w, err := New(Config{
+		Spec:       spec,
+		Dirs:       env.dirs,
+		Store:      env.store,
+		Reconciler: rec,
+		Debounce:   50 * time.Millisecond,
+		Logger:     quietLogger(),
+	})
+	if err != nil {
+		t.Fatalf("watch.New: %v", err)
+	}
+	if err := w.Start(env.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	dynBkt := env.createBucket(t, "dynamic", storage.StorageFiletree)
+	if err := w.OnBucketCreated(env.ctx, dynBkt); err != nil {
+		t.Fatalf("OnBucketCreated(dynamic): %v", err)
+	}
+
+	// Simulate a delayed CREATE event on buckets/dynamic arriving after
+	// OnBucketCreated already attached the bucket root watch.
+	w.handleEvent(fsnotify.Event{
+		Name: env.bucketDir("dynamic"),
+		Op:   fsnotify.Create,
+	})
+
+	// Immediate write must still be observed live without any spurious recovery teardown.
+	if err := os.WriteFile(filepath.Join(env.bucketDir("dynamic"), "immediate.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatalf("WriteFile immediate.txt: %v", err)
+	}
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "dynamic", "immediate.txt") >= 1
+	}, "sync of dynamic/immediate.txt after stale CREATE")
+
+	if got := rec.count("overflow", "dynamic", ""); got != 0 {
+		t.Fatalf("stale CREATE triggered %d overflow recoveries, want 0", got)
+	}
+}
+
+func TestWatcherBucketRootInodeReplacementTriggersRecovery(t *testing.T) {
+	env := newWatchTestEnv(t)
+	env.createBucket(t, "photos", storage.StorageFiletree)
+
+	spec, _ := ParseSpec("photos")
+	rec := newRecordingReconciler()
+	w, err := New(Config{
+		Spec:       spec,
+		Dirs:       env.dirs,
+		Store:      env.store,
+		Reconciler: rec,
+		Debounce:   50 * time.Millisecond,
+		Logger:     quietLogger(),
+	})
+	if err != nil {
+		t.Fatalf("watch.New: %v", err)
+	}
+	if err := w.Start(env.ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	// Detach the parent bucketsDir watch so the kernel does not deliver a
+	// preceding RENAME/REMOVE event when we swap the directory inode; this
+	// guarantees bs.rootInfo still holds the old inode and forces
+	// isBucketRootWatchCurrent to detect the os.SameFile mismatch on CREATE.
+	w.mu.Lock()
+	_ = w.fsw.Remove(w.bucketsDir)
+	w.bucketsDirWatched = false
+	w.mu.Unlock()
+
+	bucketRoot := env.bucketDir("photos")
+	oldRoot := filepath.Join(t.TempDir(), "old-photos")
+	if err := os.Rename(bucketRoot, oldRoot); err != nil {
+		t.Fatalf("Rename old bucketRoot: %v", err)
+	}
+	if err := os.MkdirAll(bucketRoot, 0o700); err != nil {
+		t.Fatalf("MkdirAll replacement bucketRoot: %v", err)
+	}
+
+	if w.isBucketRootWatchCurrent("photos") {
+		t.Fatal("isBucketRootWatchCurrent = true after inode replacement, want false")
+	}
+
+	// Directly invoke handleBucketRootEvent with CREATE only (no REMOVE/RENAME);
+	// isBucketRootWatchCurrent must detect the os.SameFile inode mismatch and
+	// schedule bucket recovery + reattach the watch to the new inode.
+	before := rec.count("overflow", "photos", "")
+	w.handleBucketRootEvent("photos", fsnotify.Create)
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("overflow", "photos", "") > before
+	}, "bucket recovery after inode replacement CREATE")
+
+	if !w.isBucketRootWatchCurrent("photos") {
+		t.Fatal("isBucketRootWatchCurrent = false after recovery reattach, want true")
+	}
+
+	if err := os.WriteFile(filepath.Join(bucketRoot, "after-replace.txt"), []byte("synced"), 0o600); err != nil {
+		t.Fatalf("WriteFile after-replace.txt: %v", err)
+	}
+	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
+		return rec.count("sync", "photos", "after-replace.txt") >= 1
+	}, "live sync of after-replace.txt on replacement inode")
 }

@@ -5,12 +5,12 @@
 # - online snowy encryption rotate (rewrapping blobs + credentials from previous key)
 # - offline snowy rotate-key (lock guard while running, rewrap while stopped, boot with new key only)
 
-# 1. Boot server on dedicated port 19900 with persistent key1 (--dev permits plaintext HTTP SSE-C while persisting in --data-dir).
+# 1. Boot server on dynamic $PORT with persistent key1 (--dev permits plaintext HTTP SSE-C while persisting in --data-dir).
 env SNOWY_SERVER_SECRET_KEY_FILE=$WORK/key1.txt
-exec snowy-bin serve --dev --data-dir=$WORK/encdata --listen=127.0.0.1:19900 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
-waitready http://127.0.0.1:19900
+exec snowy-bin serve --dev --data-dir=$WORK/encdata --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+waitready http://127.0.0.1:$PORT
 
-snowy login --addr=http://127.0.0.1:19900 --username=admin --password=supersecretpass
+snowy login --addr=http://127.0.0.1:$PORT --username=admin --password=supersecretpass
 snowy key create enc-key --grants=inherit --save
 
 # 2. Bucket encryption CRUD & filetree rejection.
@@ -79,8 +79,8 @@ wait
 
 env SNOWY_SERVER_SECRET_KEY_FILE=$WORK/key2.txt
 env SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE=$WORK/key1.txt
-exec snowy-bin serve --dev --data-dir=$WORK/encdata --listen=127.0.0.1:19900 &
-waitready http://127.0.0.1:19900
+exec snowy-bin serve --dev --data-dir=$WORK/encdata --listen=127.0.0.1:$PORT &
+waitready http://127.0.0.1:$PORT
 
 snowy encryption rotate -o json
 stdout '"rewrapped_blobs": 2'
@@ -105,8 +105,8 @@ stdout '"skipped_current": 0'
 
 # 8. Boot server with ONLY key3 (no previous keys!) and verify SSE-S3 object and S3 key still work cleanly!
 env SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE=
-exec snowy-bin serve --dev --data-dir=$WORK/encdata --listen=127.0.0.1:19900 &
-waitready http://127.0.0.1:19900
+exec snowy-bin serve --dev --data-dir=$WORK/encdata --listen=127.0.0.1:$PORT &
+waitready http://127.0.0.1:$PORT
 
 snowy s3 cp s3://vault/explicit-sse.txt $WORK/rotated-dl.txt
 cmp $WORK/rotated-dl.txt payload.txt
