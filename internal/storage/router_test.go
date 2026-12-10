@@ -825,7 +825,7 @@ func TestStoreRenameAndOpenRange(t *testing.T) {
 		SHA256:     br.SHA256,
 		Size:       br.Size,
 		StoredSize: br.StoredSize,
-		Encoding:   br.Encoding,
+		Encoding:   storage.BlobEncoding(br.Encoding),
 		StorageKey: br.StorageKey,
 	}, 5, 10)
 	if err != nil {

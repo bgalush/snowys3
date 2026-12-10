@@ -102,7 +102,7 @@ func (rc *requestContext) handleCreateMultipartUpload() error {
 		ChecksumType:            checksumType,
 		Retention:               retention,
 		LegalHold:               legalHold,
-		SSEAlgorithm:            sseReq.Algorithm,
+		SSEAlgorithm:            storage.SSEAlgorithm(sseReq.Algorithm),
 		SSECustomerAlgorithm:    custAlg,
 		SSECustomerKey:          custKey,
 		SSECustomerKeyMD5:       custMD5,

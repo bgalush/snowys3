@@ -36,7 +36,7 @@ func (rc *requestContext) handleGetObjectLockConfiguration() error {
 	var mode string
 	var days, years int
 	if cfg.DefaultRetention != nil {
-		mode = cfg.DefaultRetention.Mode
+		mode = string(cfg.DefaultRetention.Mode)
 		days = cfg.DefaultRetention.Days
 		years = cfg.DefaultRetention.Years
 	}
@@ -74,7 +74,7 @@ func (rc *requestContext) handlePutObjectLockConfiguration() error {
 	}
 	if xmlCfg.Rule != nil {
 		cfg.DefaultRetention = &storage.ObjectLockDefaultRetention{
-			Mode:  xmlCfg.Rule.DefaultRetention.Mode,
+			Mode:  storage.LockMode(xmlCfg.Rule.DefaultRetention.Mode),
 			Days:  xmlCfg.Rule.DefaultRetention.Days,
 			Years: xmlCfg.Rule.DefaultRetention.Years,
 		}
@@ -112,7 +112,7 @@ func (rc *requestContext) handleGetObjectRetention() error {
 		return err
 	}
 
-	body, err := MarshalObjectRetentionXML(ret.Mode, ret.RetainUntilDate)
+	body, err := MarshalObjectRetentionXML(string(ret.Mode), ret.RetainUntilDate)
 	if err != nil {
 		return err
 	}
@@ -159,7 +159,7 @@ func (rc *requestContext) handlePutObjectRetention() error {
 	var ret *storage.ObjectRetention
 	if !isEmpty && retainUntil != nil {
 		ret = &storage.ObjectRetention{
-			Mode:            mode,
+			Mode:            storage.LockMode(mode),
 			RetainUntilDate: *retainUntil,
 		}
 	}
@@ -202,7 +202,7 @@ func (rc *requestContext) handleGetObjectLegalHold() error {
 		return err
 	}
 
-	body, err := MarshalObjectLegalHoldXML(lh.Status)
+	body, err := MarshalObjectLegalHoldXML(string(lh.Status))
 	if err != nil {
 		return err
 	}
@@ -235,7 +235,7 @@ func (rc *requestContext) handlePutObjectLegalHold() error {
 		Bucket:    bkt.Name,
 		Key:       rc.target.Key,
 		VersionID: rc.target.Query.Get("versionId"),
-		Status:    status,
+		Status:    storage.LegalHoldStatus(status),
 	}); err != nil {
 		return err
 	}
@@ -270,7 +270,7 @@ func (rc *requestContext) parseBypassGovernanceHeader() (bool, error) {
 	return true, nil
 }
 
-func parseObjectLockWriteInput(h http.Header) (*storage.ObjectRetention, string, error) {
+func parseObjectLockWriteInput(h http.Header) (*storage.ObjectRetention, storage.LegalHoldStatus, error) {
 	mode, retainUntil, legalHold, err := ParseObjectLockWriteHeaders(h)
 	if err != nil {
 		return nil, "", err
@@ -278,19 +278,19 @@ func parseObjectLockWriteInput(h http.Header) (*storage.ObjectRetention, string,
 	var ret *storage.ObjectRetention
 	if mode != "" && retainUntil != nil {
 		ret = &storage.ObjectRetention{
-			Mode:            mode,
+			Mode:            storage.LockMode(mode),
 			RetainUntilDate: *retainUntil,
 		}
 	}
-	return ret, legalHold, nil
+	return ret, storage.LegalHoldStatus(legalHold), nil
 }
 
 func writeObjectLockHeaders(h http.Header, obj storage.Object) {
 	if obj.Retention != nil {
-		h.Set(HeaderObjectLockMode, obj.Retention.Mode)
+		h.Set(HeaderObjectLockMode, string(obj.Retention.Mode))
 		h.Set(HeaderObjectLockRetainUntilDate, FormatObjectLockTimestamp(obj.Retention.RetainUntilDate))
 	}
 	if obj.LegalHold != "" {
-		h.Set(HeaderObjectLockLegalHold, obj.LegalHold)
+		h.Set(HeaderObjectLockLegalHold, string(obj.LegalHold))
 	}
 }

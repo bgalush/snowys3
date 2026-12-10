@@ -11,13 +11,14 @@ import (
 	"time"
 
 	"github.com/bgalush/snowys3/internal/lifecycle"
+	"github.com/bgalush/snowys3/internal/storage"
 )
 
 // MaxLifecycleXMLBytes caps PutBucketLifecycleConfiguration XML request bodies at 256 KiB.
 const MaxLifecycleXMLBytes int64 = 256 << 10
 
 // ErrNoSuchLifecycleConfiguration indicates that a bucket has no lifecycle configuration.
-var ErrNoSuchLifecycleConfiguration = errors.New("the lifecycle configuration does not exist")
+var ErrNoSuchLifecycleConfiguration = storage.ErrNoSuchLifecycleConfiguration
 
 // NoSuchLifecycleConfigurationError returns a canonical S3 404 NoSuchLifecycleConfiguration APIError.
 func NoSuchLifecycleConfigurationError() *APIError {

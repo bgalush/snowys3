@@ -697,7 +697,7 @@ func bucketToView(b storage.Bucket, ownerName *string) Bucket {
 		Owner:             ownerName,
 		AnonymousAccess:   b.AnonymousAccess,
 		CORSRules:         corsPtr,
-		VersioningStatus:  versioningStatus,
+		VersioningStatus:  string(versioningStatus),
 		ObjectLockEnabled: b.ObjectLockEnabled,
 		MaxBytes:          b.MaxBytes,
 		MaxObjects:        b.MaxObjects,

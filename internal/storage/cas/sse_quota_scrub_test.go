@@ -341,7 +341,7 @@ func TestCASOpenRangeRejectsConflictingSSEMetadataAndAllowsZeroByteWithoutKeyRin
 		SHA256:            encCand.SHA256,
 		Size:              encCand.Size,
 		StoredSize:        encCand.StoredSize,
-		Encoding:          encCand.Encoding,
+		Encoding:          storage.BlobEncoding(encCand.Encoding),
 		StorageKey:        encCand.StorageKey,
 		WrappedDEK:        encCand.WrappedDEK,
 		ChunkSize:         encCand.ChunkSize,

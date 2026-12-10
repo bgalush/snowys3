@@ -1480,7 +1480,7 @@ func TestMemoryEncryptedRoundTripNoDedupSSECAndZeroByteWithoutKeyRing(t *testing
 
 	// 3. Conflicting metadata on encrypted memory blob rejected by openMemSegmentRange (Finding #8).
 	badBlob := &memBlob{
-		encoding:          sse.EncodingAES256GCMv1,
+		encoding:          storage.BlobEncodingAES256GCMV1,
 		wrappedDEK:        blobA.wrappedDEK,
 		sseCustomerKeyMD5: md5A,
 		noncePrefix:       blobA.noncePrefix,
@@ -1519,7 +1519,7 @@ func TestMemoryEncryptedRoundTripNoDedupSSECAndZeroByteWithoutKeyRing(t *testing
 	// Non-empty SSE-S3 object with corrupt metadata pointing at a raw blob (no wrappedDEK)
 	// must still fail closed when the keyring is disabled.
 	b.mu.Lock()
-	blobA.encoding = sse.EncodingRaw
+	blobA.encoding = storage.BlobEncodingRaw
 	blobA.wrappedDEK = ""
 	blobA.noncePrefix = nil
 	b.mu.Unlock()
