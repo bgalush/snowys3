@@ -16,7 +16,6 @@ concurrency:
 env:
   TMPDIR: /tmp
   GOTMPDIR: /tmp
-  GOCACHE: /tmp/go-build
 
 jobs:
   pr-title:

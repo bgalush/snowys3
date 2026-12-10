@@ -59,9 +59,9 @@ SnowyS3 adopts six lasting test-harness and CI performance boundaries:
    - `mise.toml` retains `mise run test` (`go test -race ./...`) as the canonical verification task and adds `mise run test:fast` (`go test ./...`) for rapid local inner-loop iteration (~12.8s uncached).
 
 6. **Consolidated CI Race Job, Pre-Baked Runner Image, and gVisor In-Memory `/tmp`:**
-   - `.github/workflows/ci.yml` consolidates the four Go test jobs into one `test` (`Test (Go Race)`) job running `go test -race ./...`, sets `TMPDIR=/tmp`, `GOTMPDIR=/tmp`, and `GOCACHE=/tmp/go-build`, and uses job-scoped `GOCACHE` keys.
+   - `.github/workflows/ci.yml` consolidates the four Go test jobs into one `test` (`Test (Go Race)`) job running `go test -race ./...`, sets `TMPDIR=/tmp` and `GOTMPDIR=/tmp` (keeping Go's default disk-backed `GOCACHE` off the 3 GiB `/tmp` tmpfs so parallel test temp dirs never breach SnowyS3's 1 GiB disk floor), and uses job-scoped `GOCACHE` keys.
    - `docker/actions-runner/Dockerfile` (rebuilt by `.github/workflows/runner-image.yml` when runner files, `mise.toml`, `go.mod`/`go.sum`, or `run_tigris.sh` change) pre-downloads `GOMODCACHE` and pre-builds the pinned `tigris-s3-compat` conformance binary alongside a ref stamp file so `tests/conformance/run_tigris.sh` skips `git fetch` + `go run` when the pinned SHA matches (falling back cleanly otherwise).
-   - The `alvo-gvisor` ARC runner manifest (`homelab/kube`: `alvo/configs/arc-runners/values.yaml`) mounts a `3Gi` `emptyDir: { medium: Memory }` at `/tmp` (raising pod memory limit to `8Gi`), sets `minRunners: 1`, and uses `imagePullPolicy: Always` so gVisor serves all Go build cache and `t.TempDir()` SQLite/blob I/O purely in RAM.
+   - The `alvo-gvisor` ARC runner manifest (`homelab/kube`: `alvo/configs/arc-runners/values.yaml`) mounts a `3Gi` `emptyDir: { medium: Memory }` at `/tmp` (raising pod memory limit to `8Gi`), sets `minRunners: 1`, and uses `imagePullPolicy: Always` so gVisor serves all `t.TempDir()` SQLite/blob I/O purely in RAM without colliding with the `-race` build cache.
 
 ## Consequences
 
