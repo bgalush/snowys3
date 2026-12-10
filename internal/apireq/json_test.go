@@ -35,6 +35,7 @@ func assertWebStatus(t *testing.T, err error, wantStatus int) {
 }
 
 func TestDecodeStrictJSONSuccessAndAllowEmpty(t *testing.T) {
+	t.Parallel()
 	got, err := DecodeStrictJSON[samplePayload](makeRequest(`{"enabled":true,"name":"ok"}`), 1024, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -53,6 +54,7 @@ func TestDecodeStrictJSONSuccessAndAllowEmpty(t *testing.T) {
 }
 
 func TestDecodeStrictJSONRejectsMalformedUnknownTrailingEmptyAndOversized(t *testing.T) {
+	t.Parallel()
 	// Empty body rejected when allowEmpty=false -> 400.
 	_, err := DecodeStrictJSON[samplePayload](makeRequest("  "), 1024, false)
 	assertWebStatus(t, err, http.StatusBadRequest)

@@ -372,7 +372,35 @@ func (e *Engine) evaluateNoncurrent(
 	opts RunOptions,
 	res *BucketRunResult,
 ) (map[string]struct{}, error) {
-	bucketName := bkt.Name
+	toDelete := collectExpiredNoncurrent(noncurrent, rules, now)
+	if len(toDelete) == 0 {
+		return nil, nil
+	}
+
+	deleted := make(map[string]struct{}, len(toDelete))
+	for _, v := range noncurrent {
+		if _, ok := toDelete[v.VersionID]; !ok {
+			continue
+		}
+		if e.reachedActionCap(*res) {
+			break
+		}
+		expired, err := e.expireNoncurrentVersion(ctx, bkt, key, v, now, opts, res)
+		if err != nil {
+			return deleted, err
+		}
+		if expired {
+			deleted[v.VersionID] = struct{}{}
+		}
+	}
+	return deleted, nil
+}
+
+func collectExpiredNoncurrent(
+	noncurrent []storage.LifecycleObjectVersion,
+	rules []Rule,
+	now time.Time,
+) map[string]struct{} {
 	// Deduplicate across all matching rules so each version ID is deleted at most once.
 	toDelete := make(map[string]struct{})
 	for _, rule := range rules {
@@ -391,70 +419,95 @@ func (e *Engine) evaluateNoncurrent(
 			toDelete[exp.VersionID] = struct{}{}
 		}
 	}
-	if len(toDelete) == 0 {
-		return nil, nil
-	}
+	return toDelete
+}
 
-	deleted := make(map[string]struct{}, len(toDelete))
-	for _, v := range noncurrent {
-		if _, ok := toDelete[v.VersionID]; !ok {
-			continue
-		}
-		if e.reachedActionCap(*res) {
-			break
-		}
-		if storage.IsObjectLockedAt(v.IsDeleteMarker, v.RetainUntilDate, v.LegalHoldStatus, now) {
-			res.SkippedLockedVersions++
-			if !opts.DryRun {
-				e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.SkipLockedVersion", bucketName, key, v.VersionID, "ObjectLocked")
-			}
-			continue
-		}
+func (e *Engine) expireNoncurrentVersion(
+	ctx context.Context,
+	bkt storage.Bucket,
+	key string,
+	v storage.LifecycleObjectVersion,
+	now time.Time,
+	opts RunOptions,
+	res *BucketRunResult,
+) (bool, error) {
+	bucketName := bkt.Name
+	if storage.IsObjectLockedAt(v.IsDeleteMarker, v.RetainUntilDate, v.LegalHoldStatus, now) {
+		res.SkippedLockedVersions++
 		if !opts.DryRun {
-			if err := e.emitLifecycleIntent(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID); err != nil {
-				return deleted, err
-			}
-			delOut, err := e.Store.DeleteObject(ctx, storage.DeleteObjectInput{
-				Bucket:    bucketName,
-				Key:       key,
-				VersionID: v.VersionID,
-			})
-			if err != nil {
-				if errors.Is(err, storage.ErrNoSuchKey) || errors.Is(err, storage.ErrNoSuchVersion) {
-					if e.Audit != nil && e.Audit.IsStrict() {
-						e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "NoSuchVersion")
-					}
-					continue
-				}
-				if errors.Is(err, storage.ErrObjectLocked) {
-					res.SkippedLockedVersions++
-					e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "ObjectLocked")
-					continue
-				}
-				e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "DeleteError")
-				return deleted, err
-			}
-			if !delOut.Deleted {
-				if e.Audit != nil && e.Audit.IsStrict() {
-					e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "NotDeleted")
-				}
-				continue
-			}
-			e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "")
-			var sizePtr *int64
-			if !v.IsDeleteMarker {
-				sz := v.Size
-				sizePtr = &sz
-			}
-			e.emitLifecycleNotification(bkt, storage.EmittedLifecycleExpirationDelete, key, v.VersionID, v.ETag, sizePtr, now, opts.RunID)
+			e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.SkipLockedVersion", bucketName, key, v.VersionID, "ObjectLocked")
 		}
-		deleted[v.VersionID] = struct{}{}
-		res.ExpiredNoncurrentVersions++
-		if !v.IsDeleteMarker {
-			res.BytesReclaimed += v.Size
+		return false, nil
+	}
+	if !opts.DryRun {
+		deleted, err := e.deleteNoncurrentVersion(ctx, bkt, key, v, now, opts, res)
+		if err != nil || !deleted {
+			return false, err
 		}
 	}
-	return deleted, nil
+	res.ExpiredNoncurrentVersions++
+	if !v.IsDeleteMarker {
+		res.BytesReclaimed += v.Size
+	}
+	return true, nil
+}
+
+func (e *Engine) deleteNoncurrentVersion(
+	ctx context.Context,
+	bkt storage.Bucket,
+	key string,
+	v storage.LifecycleObjectVersion,
+	now time.Time,
+	opts RunOptions,
+	res *BucketRunResult,
+) (bool, error) {
+	bucketName := bkt.Name
+	if err := e.emitLifecycleIntent(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID); err != nil {
+		return false, err
+	}
+	delOut, err := e.Store.DeleteObject(ctx, storage.DeleteObjectInput{
+		Bucket:    bucketName,
+		Key:       key,
+		VersionID: v.VersionID,
+	})
+	if err != nil {
+		return false, e.handleNoncurrentDeleteError(ctx, bucketName, key, v.VersionID, opts.RunID, err, res)
+	}
+	if !delOut.Deleted {
+		if e.Audit != nil && e.Audit.IsStrict() {
+			e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "NotDeleted")
+		}
+		return false, nil
+	}
+	e.emitLifecycleOutcome(ctx, opts.RunID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, v.VersionID, "")
+	var sizePtr *int64
+	if !v.IsDeleteMarker {
+		sz := v.Size
+		sizePtr = &sz
+	}
+	e.emitLifecycleNotification(bkt, storage.EmittedLifecycleExpirationDelete, key, v.VersionID, v.ETag, sizePtr, now, opts.RunID)
+	return true, nil
+}
+
+func (e *Engine) handleNoncurrentDeleteError(
+	ctx context.Context,
+	bucketName, key, versionID, runID string,
+	err error,
+	res *BucketRunResult,
+) error {
+	if errors.Is(err, storage.ErrNoSuchKey) || errors.Is(err, storage.ErrNoSuchVersion) {
+		if e.Audit != nil && e.Audit.IsStrict() {
+			e.emitLifecycleOutcome(ctx, runID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, versionID, "NoSuchVersion")
+		}
+		return nil
+	}
+	if errors.Is(err, storage.ErrObjectLocked) {
+		res.SkippedLockedVersions++
+		e.emitLifecycleOutcome(ctx, runID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, versionID, "ObjectLocked")
+		return nil
+	}
+	e.emitLifecycleOutcome(ctx, runID, "Lifecycle.ExpireNoncurrentVersion", bucketName, key, versionID, "DeleteError")
+	return err
 }
 
 func (e *Engine) evaluateDeleteMarker(

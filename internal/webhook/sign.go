@@ -80,7 +80,8 @@ func DecodeSecret(secret []byte) ([]byte, error) {
 // ComputeSignature computes the Standard Webhooks v1 HMAC-SHA256 signature value
 // ("v1,<base64(HMAC-SHA256(key, '<id>.<timestamp>.<body>'))>").
 func ComputeSignature(deliveryID string, ts time.Time, secret, body []byte) (string, error) {
-	if strings.TrimSpace(deliveryID) == "" {
+	deliveryID = strings.TrimSpace(deliveryID)
+	if deliveryID == "" {
 		return "", fmt.Errorf("%w: delivery ID must not be empty", ErrInvalidSignature)
 	}
 	key, err := DecodeSecret(secret)
@@ -100,6 +101,7 @@ func SignHeaders(headers http.Header, deliveryID string, ts time.Time, secret, b
 	if headers == nil {
 		return errors.New("webhook: headers must not be nil")
 	}
+	deliveryID = strings.TrimSpace(deliveryID)
 	sig, err := ComputeSignature(deliveryID, ts, secret, body)
 	if err != nil {
 		return err

@@ -11,6 +11,7 @@ import (
 )
 
 func TestSyncDirAndSyncRootDir(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	sub := filepath.Join(base, "nested", "dir")
 	if err := os.MkdirAll(sub, 0o700); err != nil {
@@ -52,6 +53,7 @@ func TestSyncDirAndSyncRootDir(t *testing.T) {
 }
 
 func TestRemoveReadOnly(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	roFile := filepath.Join(base, "readonly.blob")
 	if err := os.WriteFile(roFile, []byte("immutable"), 0o444); err != nil {
@@ -77,6 +79,7 @@ func TestRemoveReadOnly(t *testing.T) {
 }
 
 func TestFreeSpace(t *testing.T) {
+	t.Parallel()
 	avail, err := layout.FreeSpace(t.TempDir())
 	if err != nil {
 		t.Fatalf("FreeSpace(TempDir): %v", err)

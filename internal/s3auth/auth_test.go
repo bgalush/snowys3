@@ -39,6 +39,7 @@ func randomKeyBytes(t *testing.T) []byte {
 }
 
 func TestSecretCodecLifecycleAndRotation(t *testing.T) {
+	t.Parallel()
 	plainCodec, err := s3auth.NewSecretCodec(false, "")
 	if err != nil {
 		t.Fatalf("NewSecretCodec(false, \"\"): %v", err)
@@ -287,6 +288,7 @@ func TestSecretCodecLifecycleAndRotation(t *testing.T) {
 }
 
 func TestLookupCredentialAndSessionToken(t *testing.T) {
+	t.Parallel()
 	client, ctx := openAuthTestDB(t)
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	client.TravelTo(now)
@@ -410,6 +412,7 @@ func TestLookupCredentialAndSessionToken(t *testing.T) {
 }
 
 func TestAuthorizeCapabilityMatrixAndFilterListBuckets(t *testing.T) {
+	t.Parallel()
 	_, ctx := openAuthTestDB(t)
 	now := time.Now().UTC()
 
@@ -687,6 +690,7 @@ func TestAuthorizeCapabilityMatrixAndFilterListBuckets(t *testing.T) {
 }
 
 func TestCredentialGrantsAndPolicies(t *testing.T) {
+	t.Parallel()
 	// ParseCredentialGrants & DB Value/Scan/JSON round-trip.
 	inherit, err := models.ParseCredentialGrants("inherit")
 	if err != nil || !inherit.Inherit {

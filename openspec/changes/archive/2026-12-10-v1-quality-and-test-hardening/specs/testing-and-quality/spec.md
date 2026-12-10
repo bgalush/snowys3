@@ -1,0 +1,60 @@
+# Spec Delta
+
+## MODIFIED Requirements
+
+### Requirement: Stateful Property-Based Storage Model Tests
+Storage backends (`cas`, `filetree`, and `memory`) MUST be verified by `pgregory.net/rapid` state-machine tests executing randomized interleaved `PutObject`, multi-part `Multipart`, `CopyObject`, `RenameObject`, `DeleteObject`, `Range GET`, delimiter-paginated `ListObjectsV2`, and conditional `If-Match`/`If-None-Match` operations against an in-memory model, asserting byte parity, zero leaked blobs or staging files, and exact quota counters.
+
+#### Scenario: Randomized operation sequence preserves storage invariants
+- **WHEN** `rapid` executes interleaved uploads, overwrites, multipart aborts, and deletes against `CasBackend`
+- **THEN** final object listings and byte ranges match the reference map, unreferenced blobs equal zero, and bucket `logical_bytes` equals the sum of live objects and active parts
+
+#### Scenario: Filetree rapid state machine achieves multipart and copy/rename parity
+- **WHEN** `rapid` executes interleaved single-part puts, multi-part completions with compact test part thresholds, `UploadPartCopy`, cross-bucket and replace-metadata `CopyObject`, `RenameObject`, `DeleteObject`, and delimiter-paginated listings against `FiletreeBackend`
+- **THEN** on-disk files, SQLite rows, `.snowy-staging` active parts, and bucket counters match the reference model with zero leaked temp files
+
+### Requirement: Mandatory Fuzz Targets and Scheduled Fuzzing
+Security-critical parsers and recovery entrypoints—naming, `SafePath`, SigV4/`aws-chunked`, `Range`, copy/rename sources, `X-Forwarded-*`, S3 XML/POST policies, `internal/restore` snapshot validation, `internal/filetreescan` paths, and `internal/webhook` SSRF/HMAC verification—MUST have native Go `FuzzXxx(f *testing.F)` targets whose seeds run on `go test ./...` and execute under scheduled CI fuzzing (`set -o pipefail` and crasher artifact upload).
+
+#### Scenario: Seed corpus runs on every PR while nightly CI explores new inputs
+- **WHEN** `go test ./...` runs on a pull request versus the scheduled fuzz workflow
+- **THEN** the PR replays deterministic `testdata/fuzz/` seeds in milliseconds and the scheduled workflow fuzzes each target without masking package compile errors
+
+#### Scenario: Restore, filetreescan, and webhook fuzz targets never panic or bypass safety invariants
+- **WHEN** native Go fuzzers feed arbitrary bytes, crafted paths, malformed URLs, or malformed HMAC signatures into `internal/restore`, `internal/filetreescan`, and `internal/webhook`
+- **THEN** no target panics, `internal/filetreescan` never escapes the bucket root, and `internal/webhook` never bypasses SSRF IP blocking or accepts invalid signatures
+
+### Requirement: Static Analysis and Vulnerability Scanning
+Pull request and scheduled CI workflows SHALL enforce `golangci-lint` v2 (including `gosec`, `exhaustive`, `errorlint`, `bodyclose`, `sqlclosecheck`, and a blocking `gocognit` ceiling of `35` on production functions alongside an advisory `.golangci-complexity.yml` threshold of `25`), `govulncheck ./...` call-graph CVE checks, and GitHub CodeQL + Secret Scanning.
+
+#### Scenario: Vulnerable dependency call path or gosec violation blocks merge
+- **WHEN** code introduces a reachable vulnerability flagged by `govulncheck` or an unchecked security lint in `golangci-lint`
+- **THEN** the pull request check fails before merge
+
+#### Scenario: Production function exceeding cognitive complexity 35 fails lint
+- **WHEN** a non-test Go function has cognitive complexity greater than `35`
+- **THEN** `golangci-lint run` fails the check and blocks merge while `.golangci-complexity.yml` reports advisory warnings above `25`
+
+## ADDED Requirements
+
+### Requirement: Subprocess SIGKILL Crash-Durability Verification
+Storage staging, SQLite backup, and offline restore MUST be verified by real subprocess `SIGKILL` crash-recovery tests (`TestHelperProcess` pattern, compiling cleanly on all supported OS targets) covering mid-write CAS staging, mid-write filetree staging, and mid-backup/mid-restore atomic staging.
+
+#### Scenario: SIGKILL during CAS or filetree staging leaves committed data intact and cleans orphans
+- **WHEN** a child helper process is terminated with `SIGKILL` mid-write while staging CAS or filetree object payloads
+- **THEN** previously committed objects remain intact, no partial filetree object is visible at the target path, and subsequent startup/cleanup removes orphaned staging files while keeping bucket quota counters consistent
+
+#### Scenario: SIGKILL during backup or restore never corrupts live SQLite or existing backups
+- **WHEN** a child helper process is terminated with `SIGKILL` mid-backup or mid-restore before atomic rename
+- **THEN** `snowy.sqlite` and prior backup snapshots remain intact and pass integrity checks, and a subsequent startup or restore completes cleanly
+
+### Requirement: Deterministic Watcher Synchronization and Unified Test Harness
+`internal/watch` tests MUST synchronize with watcher state transitions deterministically without hardcoded `time.Sleep` waits (while remaining serial to avoid Linux inotify queue overflows), and shared Control-Plane/server test harnesses in `tests/tests.go` SHALL provide reusable functional configuration options and admin login/bootstrap helpers alongside safe `t.Parallel()` usage across isolated unit packages.
+
+#### Scenario: Watcher tests pass deterministically under repeated race runs without time.Sleep
+- **WHEN** `go test -race -count=5 ./internal/watch/...` executes
+- **THEN** all watcher tests pass using deterministic synchronization hooks/channels with zero `time.Sleep` calls in `internal/watch/watcher_test.go`
+
+#### Scenario: Shared test harness options eliminate duplicated server boot boilerplate
+- **WHEN** feature tests require customized master keys, audit, backups, webhooks, public URL, or admin authentication
+- **THEN** they construct servers and obtain admin tokens via shared helpers in `tests/tests.go` rather than duplicating `server.Config` defaults and login helpers

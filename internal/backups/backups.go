@@ -72,7 +72,8 @@ type Manager struct {
 	logger           *slog.Logger
 	freeSpace        func(dir string) (int64, error)
 
-	mu sync.Mutex
+	mu                sync.Mutex
+	beforePromoteHook func(tmpPath string) // unexported test hook; nil in production
 }
 
 type managerContextKey struct{}
@@ -229,6 +230,9 @@ func (m *Manager) Create(ctx context.Context) (BackupInfo, error) {
 		m.logger.ErrorContext(ctx, "sqlite backup failed", "run_id", runID, "name", finalName, "error", err)
 		m.emitBackupAudit(ctx, runID, "Backup.Create", finalName, 0, time.Since(start).Milliseconds(), "BackupError")
 		return BackupInfo{}, fmt.Errorf("create backup %s: %w", finalName, err)
+	}
+	if m.beforePromoteHook != nil {
+		m.beforePromoteHook(absTmpPath)
 	}
 
 	if err := m.promoteSnapshot(absTmpPath, absFinalPath); err != nil {

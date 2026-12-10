@@ -13,6 +13,7 @@ import (
 )
 
 func TestStandaloneRAMBucketConfigCRUD(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	kr, err := sse.NewEphemeralKeyRing()
 	if err != nil {
@@ -162,6 +163,7 @@ func TestStandaloneRAMBucketConfigCRUD(t *testing.T) {
 }
 
 func TestSQLiteAttachedBucketConfigObserverSync(t *testing.T) {
+	t.Parallel()
 	b, ctx, gate, _ := setupSQLiteMemoryBackend(t, quota.Config{})
 	store := storage.NewStore(nil, nil, b)
 

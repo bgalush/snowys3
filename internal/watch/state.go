@@ -181,12 +181,12 @@ func (s *watcherState) cancelBucketWork(bucketName string) {
 	}
 }
 
-func (s *watcherState) scheduleDebounce(dk debounceKey, delay time.Duration, onFire func(debounceKey, uint64)) {
+func (s *watcherState) scheduleDebounce(dk debounceKey, delay time.Duration, onFire func(debounceKey, uint64)) bool {
 	if !s.isRunning() {
-		return
+		return false
 	}
 	if _, ok := s.buckets[dk.bucket]; !ok {
-		return
+		return false
 	}
 	if existing, ok := s.timers[dk]; ok {
 		existing.timer.Stop()
@@ -199,6 +199,7 @@ func (s *watcherState) scheduleDebounce(dk debounceKey, delay time.Duration, onF
 		onFire(dk, gen)
 	})
 	s.timers[dk] = pt
+	return true
 }
 
 func (s *watcherState) fireTimer(dk debounceKey, gen uint64) {

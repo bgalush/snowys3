@@ -57,6 +57,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool) {
 }
 
 func TestDispatcherHappyPathHMACCloudEventsAndReadOnlySQLite(t *testing.T) {
+	t.Parallel()
 	// Set up an independent SQLite database, populate webhooks table, then reopen
 	// strictly READ-ONLY (?mode=ro) to prove hot-path dispatch performs ZERO SQLite writes.
 	dbPath := filepath.Join(t.TempDir(), "readonly_dispatch.sqlite")
@@ -272,6 +273,7 @@ func TestDispatcherHappyPathHMACCloudEventsAndReadOnlySQLite(t *testing.T) {
 }
 
 func TestDispatcherZeroSQLiteWritesIndependentDataVersion(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "dataversion.sqlite")
 	rwDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath)+"?_pragma=journal_mode(WAL)")
 	if err != nil {
@@ -373,6 +375,7 @@ func TestDispatcherZeroSQLiteWritesIndependentDataVersion(t *testing.T) {
 }
 
 func TestDispatcherRetriesFastFailRedirectBlockTimeoutAndDrain(t *testing.T) {
+	t.Parallel()
 	t.Run("500 retry then succeed", func(t *testing.T) {
 		var attempts atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -775,6 +778,7 @@ func (w *syncBufWriter) String() string {
 }
 
 func TestDispatcherFailureLogsAndHistoryNeverDiscloseDestinationURL(t *testing.T) {
+	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.Listen: %v", err)

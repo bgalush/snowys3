@@ -13,15 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"go.laravel.com/hash"
-
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/database/factories"
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/backups"
 	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/notifications"
-	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/webhook"
 	"github.com/bgalush/snowys3/models"
@@ -268,20 +265,10 @@ func TestBucketVersioningLifecycleLockAndEncryptionEndpoints(t *testing.T) {
 	client.ActingAs(&owner).GetJSON("/snowy/api/v1/buckets/cfg-cas/encryption").AssertNotFound()
 
 	// Unkeyed production server (no SSE master key) returns 422 Unprocessable Entity when enabling SSE-S3.
-	unkeyedSrv, err := tests.NewServer(t, t.Context(), server.Config{
-		Dev:     false,
-		Storage: snowycfg.StorageConfig{DataDir: t.TempDir()},
-		Security: snowycfg.SecurityConfig{
-			HashingRounds:          hash.MinRounds,
-			BootstrapAdminUsername: "admin",
-			BootstrapAdminPassword: "unkeyed-admin-password-123",
-		},
-	})
-	if err != nil {
-		t.Fatalf("tests.NewServer(unkeyed): %v", err)
-	}
-	defer func() { _ = unkeyedSrv.Close() }()
-	unkeyedTok := loginServerAdmin(t, unkeyedSrv, "admin", "unkeyed-admin-password-123")
+	unkeyedSrv := tests.StartServer(t,
+		tests.WithBootstrapAdmin("admin", "unkeyed-admin-password-123"),
+	)
+	unkeyedTok := tests.LoginAdmin(t, unkeyedSrv, "admin", "unkeyed-admin-password-123")
 	doControlJSON(t, unkeyedSrv, http.MethodPost, "/snowy/api/v1/buckets", unkeyedTok, map[string]any{
 		"name":         "unkeyed-cas",
 		"storage_type": "cas",
@@ -310,22 +297,13 @@ func TestBucketConfigEndpointsEncryptionKeyedAndStrictAudit(t *testing.T) {
 	defer func() { _ = disp.Close() }()
 
 	// Dev: true auto-generates an ephemeral SSE master key so encryption PUT succeeds.
-	srv, err := tests.NewServer(t, t.Context(), server.Config{
-		Dev:     true,
-		Storage: snowycfg.StorageConfig{DataDir: t.TempDir()},
-		Security: snowycfg.SecurityConfig{
-			HashingRounds:          hash.MinRounds,
-			BootstrapAdminUsername: "admin",
-			BootstrapAdminPassword: "audit-admin-password-123",
-		},
-		Audit: snowycfg.AuditConfig{Dispatcher: disp},
-	})
-	if err != nil {
-		t.Fatalf("tests.NewServer: %v", err)
-	}
-	defer func() { _ = srv.Close() }()
+	srv := tests.StartServer(t,
+		tests.WithDev(true),
+		tests.WithBootstrapAdmin("admin", "audit-admin-password-123"),
+		tests.WithAudit(snowycfg.AuditConfig{Dispatcher: disp}),
+	)
 
-	token := loginServerAdmin(t, srv, "admin", "audit-admin-password-123")
+	token := tests.LoginAdmin(t, srv, "admin", "audit-admin-password-123")
 
 	// Create a token and inspect it via GET /auth/tokens/{token}.
 	tokRes := doControlJSON(t, srv, http.MethodPost, "/snowy/api/v1/auth/tokens", token, map[string]any{

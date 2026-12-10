@@ -11,11 +11,9 @@ import (
 	"testing"
 
 	"go.laravel.com/db"
-	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/database/factories"
 	statushandler "github.com/bgalush/snowys3/handlers/status"
-	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/sse"
@@ -83,10 +81,11 @@ func TestEncryptionRotateAPIZeroDowntimeAndRewrapLifecycle(t *testing.T) {
 	key2 := randomMasterKeyB64(t)
 
 	// Phase 1: Boot with key1, create admin token, encrypted S3 credential, and SSE-S3 object.
-	srv1, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: key1, BootstrapAdminUsername: "rotadmin", BootstrapAdminPassword: "rotadmin-password-123"}})
-	if err != nil {
-		t.Fatalf("server.New(key1): %v", err)
-	}
+	srv1 := tests.StartServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithMasterKey(key1),
+		tests.WithBootstrapAdmin("rotadmin", "rotadmin-password-123"),
+	)
 
 	ctx1 := srv1.App.Context(t.Context())
 	svc1 := services.From(ctx1)
@@ -143,10 +142,11 @@ func TestEncryptionRotateAPIZeroDowntimeAndRewrapLifecycle(t *testing.T) {
 	}
 
 	// Phase 2: Restart with key2 + previous=[key1]; verify zero-downtime read + rotate re-wrap.
-	srv2, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: key2, PreviousSecretKeys: []string{key1}}})
-	if err != nil {
-		t.Fatalf("server.New(key2+key1): %v", err)
-	}
+	srv2 := tests.StartServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithMasterKey(key2),
+		tests.WithPreviousMasterKeys(key1),
+	)
 
 	ctx2 := srv2.App.Context(t.Context())
 	svc2 := services.From(ctx2)
@@ -210,11 +210,10 @@ func TestEncryptionRotateAPIZeroDowntimeAndRewrapLifecycle(t *testing.T) {
 	}
 
 	// Phase 3: Restart with ONLY key2 (key1 removed!) — BOTH objects & cred1 remain readable!
-	srv3, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: key2}})
-	if err != nil {
-		t.Fatalf("server.New(key2 only): %v", err)
-	}
-	defer func() { _ = srv3.Close() }()
+	srv3 := tests.StartServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithMasterKey(key2),
+	)
 
 	ctx3 := srv3.App.Context(t.Context())
 	svc3 := services.From(ctx3)
@@ -264,21 +263,13 @@ func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
 	key2 := randomMasterKeyB64(t)
 
 	// 1. Seed a valid SSE-S3 object and S3 credential under key1.
-	srv1, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: key1, BootstrapAdminUsername: "rot-bad-admin", BootstrapAdminPassword: "very-strong-password-123"}})
-	if err != nil {
-		t.Fatalf("server.New(1): %v", err)
-	}
-	loginRec := doEncServerJSON(t, srv1, http.MethodPost, "/snowy/api/v1/login", "", `{"username":"rot-bad-admin","password":"very-strong-password-123"}`)
-	if loginRec.Code != http.StatusOK {
-		t.Fatalf("login status = %d: %s", loginRec.Code, loginRec.Body.String())
-	}
-	var loginResp struct {
-		Token string `json:"token"`
-	}
-	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil {
-		t.Fatalf("decode login: %v", err)
-	}
-	keyRec := doEncServerJSON(t, srv1, http.MethodPost, "/snowy/api/v1/keys", loginResp.Token, `{"name":"partial-k1","grants":"inherit"}`)
+	srv1 := tests.StartServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithMasterKey(key1),
+		tests.WithBootstrapAdmin("rot-bad-admin", "very-strong-password-123"),
+	)
+	rotToken := tests.LoginAdmin(t, srv1, "rot-bad-admin", "very-strong-password-123")
+	keyRec := doEncServerJSON(t, srv1, http.MethodPost, "/snowy/api/v1/keys", rotToken, `{"name":"partial-k1","grants":"inherit"}`)
 	if keyRec.Code != http.StatusCreated {
 		t.Fatalf("create key status = %d: %s", keyRec.Code, keyRec.Body.String())
 	}
@@ -304,11 +295,11 @@ func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
 	_ = srv1.Close()
 
 	// 2. Restart with key2 + previous key1 and insert a malformed blob row (id before/after valid row).
-	srv, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: key2, PreviousSecretKeys: []string{key1}}})
-	if err != nil {
-		t.Fatalf("server.New(2): %v", err)
-	}
-	defer func() { _ = srv.Close() }()
+	srv := tests.StartServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithMasterKey(key2),
+		tests.WithPreviousMasterKeys(key1),
+	)
 
 	appCtx := srv.App.Context(t.Context())
 	svc := services.From(appCtx)
@@ -325,7 +316,7 @@ func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
 
 	// Finding #3: POST /encryption/rotate MUST return 422 WITH progress counts & failed_blob_ids,
 	// AND MUST still rotate the valid previous-key blob + credential!
-	rec1 := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/encryption/rotate", loginResp.Token, "")
+	rec1 := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/encryption/rotate", rotToken, "")
 	if rec1.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("rotate with invalid wrapped_dek status = %d, want 422: %s", rec1.Code, rec1.Body.String())
 	}
@@ -352,7 +343,7 @@ func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
 		t.Fatalf("update invalid nonce_prefix blob: %v", err)
 	}
 
-	rec2 := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/encryption/rotate", loginResp.Token, "")
+	rec2 := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/encryption/rotate", rotToken, "")
 	if rec2.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("rotate with invalid nonce_prefix status = %d, want 422: %s", rec2.Code, rec2.Body.String())
 	}
@@ -376,10 +367,11 @@ func TestScrubberWrongMasterKeySurfacesUnverifiableNotCorrupted(t *testing.T) {
 	keyWrong := randomMasterKeyB64(t)
 
 	// 1. Boot with key1 and write an SSE-S3 object.
-	srv1, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: key1, BootstrapAdminUsername: "scrub-enc-admin", BootstrapAdminPassword: "very-strong-password-123"}})
-	if err != nil {
-		t.Fatalf("server.New(1): %v", err)
-	}
+	srv1 := tests.StartServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithMasterKey(key1),
+		tests.WithBootstrapAdmin("scrub-enc-admin", "very-strong-password-123"),
+	)
 	ctx1 := srv1.App.Context(t.Context())
 	svc1 := services.From(ctx1)
 	if _, err := svc1.Store.CreateBucket(ctx1, storage.CreateBucketInput{Name: "vault-scrub", StorageType: storage.StorageCAS}); err != nil {
@@ -397,11 +389,11 @@ func TestScrubberWrongMasterKeySurfacesUnverifiableNotCorrupted(t *testing.T) {
 	_ = srv1.Close()
 
 	// 2. Boot with wrong key (simulating fat-fingered --previous-secret-keys) and run scrubber job.
-	srv2, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: keyWrong}, Telemetry: snowycfg.TelemetryConfig{MetricsPublic: true}})
-	if err != nil {
-		t.Fatalf("server.New(2): %v", err)
-	}
-	defer func() { _ = srv2.Close() }()
+	srv2 := tests.StartServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithMasterKey(keyWrong),
+		tests.WithMetricsPublic(true),
+	)
 
 	if err := (jobs.ScrubStorageIntegrity{}).Handle(srv2.App.Context(t.Context())); err != nil {
 		t.Fatalf("ScrubStorageIntegrity.Handle: %v", err)
@@ -434,21 +426,6 @@ func TestScrubberWrongMasterKeySurfacesUnverifiableNotCorrupted(t *testing.T) {
 	}
 }
 
-func loginEncAdmin(t *testing.T, srv *server.Server, username, password string) string {
-	t.Helper()
-	rec := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/login", "", `{"username":"`+username+`","password":"`+password+`"}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /login = %d %s", rec.Code, rec.Body.String())
-	}
-	var resp struct {
-		Token string `json:"token"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Token == "" {
-		t.Fatalf("decode login resp: err=%v body=%s", err, rec.Body.String())
-	}
-	return resp.Token
-}
-
 func TestEncryptionRotateAPIUpgradesLegacyPlainCredentialsAndSessionTokens(t *testing.T) {
 	t.Parallel()
 
@@ -457,18 +434,11 @@ func TestEncryptionRotateAPIUpgradesLegacyPlainCredentialsAndSessionTokens(t *te
 
 	// Phase 1: Boot WITHOUT --secret-key (unkeyed homelab mode), create an S3 credential
 	// (plain:) and attach a legacy plain: session_token directly in SQLite.
-	srvUnkeyed, err := tests.NewServer(t, t.Context(), server.Config{
-		Storage: snowycfg.StorageConfig{DataDir: dataDir},
-		Security: snowycfg.SecurityConfig{
-			HashingRounds:          hash.MinRounds,
-			BootstrapAdminUsername: "plainadmin",
-			BootstrapAdminPassword: "plainadmin-password-123",
-		},
-	})
-	if err != nil {
-		t.Fatalf("server.New(unkeyed): %v", err)
-	}
-	tok1 := loginEncAdmin(t, srvUnkeyed, "plainadmin", "plainadmin-password-123")
+	srvUnkeyed := tests.StartServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithBootstrapAdmin("plainadmin", "plainadmin-password-123"),
+	)
+	tok1 := tests.LoginAdmin(t, srvUnkeyed, "plainadmin", "plainadmin-password-123")
 	keyRec := doEncServerJSON(t, srvUnkeyed, http.MethodPost, "/snowy/api/v1/keys", tok1, `{"name":"legacy-plain-key","grants":"inherit"}`)
 	if keyRec.Code != http.StatusCreated {
 		t.Fatalf("create key unkeyed = %d %s", keyRec.Code, keyRec.Body.String())
@@ -492,19 +462,12 @@ func TestEncryptionRotateAPIUpgradesLegacyPlainCredentialsAndSessionTokens(t *te
 	}
 
 	// Phase 2: Reboot WITH a persistent --secret-key (no --previous-secret-keys!) and call POST /encryption/rotate.
-	srvKeyed, err := tests.NewServer(t, t.Context(), server.Config{
-		Storage: snowycfg.StorageConfig{DataDir: dataDir},
-		Security: snowycfg.SecurityConfig{
-			HashingRounds: hash.MinRounds,
-			SecretKey:     key,
-		},
-	})
-	if err != nil {
-		t.Fatalf("server.New(keyed): %v", err)
-	}
-	t.Cleanup(func() { _ = srvKeyed.Close() })
+	srvKeyed := tests.StartServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithMasterKey(key),
+	)
 
-	tok2 := loginEncAdmin(t, srvKeyed, "plainadmin", "plainadmin-password-123")
+	tok2 := tests.LoginAdmin(t, srvKeyed, "plainadmin", "plainadmin-password-123")
 	rotRec := doEncServerJSON(t, srvKeyed, http.MethodPost, "/snowy/api/v1/encryption/rotate", tok2, "")
 	if rotRec.Code != http.StatusOK {
 		t.Fatalf("POST /encryption/rotate = %d %s, want 200", rotRec.Code, rotRec.Body.String())

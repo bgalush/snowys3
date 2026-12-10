@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"go.laravel.com/db"
-	"go.laravel.com/hash"
 	"go.laravel.com/workflowtest"
 
 	"github.com/bgalush/snowys3/internal/audit"
@@ -29,7 +28,6 @@ import (
 	"github.com/bgalush/snowys3/internal/maintenance"
 	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/restore"
-	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/internal/webhook"
@@ -47,23 +45,14 @@ func TestControlPlaneAuditResourceIdentityAndBackupCrossLink(t *testing.T) {
 	secretKey, _ := newTestMasterKey(t)
 	allowHTTP := true
 
-	srv, err := tests.NewServer(t, t.Context(), server.Config{
-		Storage:  snowycfg.StorageConfig{DataDir: t.TempDir()},
-		Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: secretKey},
-		Audit:    snowycfg.AuditConfig{Level: "mutations", Mode: "strict", Sinks: []audit.Sink{sink}},
-		Telemetry: snowycfg.TelemetryConfig{
-			WebhookAllowedCIDRs: []string{"127.0.0.0/8", "::1/128"},
-			WebhookAllowHTTP:    &allowHTTP,
-			Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
-		},
-		BootstrapStderr: &bootBuf,
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	t.Cleanup(func() { _ = srv.Close() })
+	srv := tests.StartServer(t,
+		tests.WithMasterKey(secretKey),
+		tests.WithAudit(snowycfg.AuditConfig{Level: "mutations", Mode: "strict", Sinks: []audit.Sink{sink}}),
+		tests.WithWebhooks([]string{"127.0.0.0/8", "::1/128"}, allowHTTP),
+		tests.WithBootstrapStderr(&bootBuf),
+	)
 
-	adminToken, _ := bootstrapTestServerAdmin(t, srv, &bootBuf)
+	adminToken, _ := tests.BootstrapServerAdmin(t, srv, &bootBuf)
 
 	// 1) Create user -> resource_type="user", resource_id=<username or id>.
 	createUser := doAuditServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/users", adminToken, nil, map[string]any{
@@ -219,29 +208,12 @@ func TestDeclarativeBootstrapBackgroundMutatorsAndStrictIntents(t *testing.T) {
 	var logBuf syncBuffer
 	dataDir := t.TempDir()
 
-	srv, err := tests.NewServer(t, t.Context(), server.Config{
-		Storage: snowycfg.StorageConfig{DataDir: dataDir},
-		Security: snowycfg.SecurityConfig{
-			HashingRounds:          hash.MinRounds,
-			BootstrapAdminUsername: "decl-admin",
-			BootstrapAdminPassword: "DeclPassword123!",
-		},
-		Audit: snowycfg.AuditConfig{
-			Level: "mutations",
-			Mode:  "strict",
-			Sinks: []audit.Sink{sink},
-		},
-		Telemetry: snowycfg.TelemetryConfig{
-			LogLevel:  "info",
-			LogFormat: "json",
-			LogWriter: &logBuf,
-		},
-		BootstrapStderr: io.Discard,
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	t.Cleanup(func() { _ = srv.Close() })
+	srv := tests.StartServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithBootstrapAdmin("decl-admin", "DeclPassword123!"),
+		tests.WithAudit(snowycfg.AuditConfig{Level: "mutations", Mode: "strict", Sinks: []audit.Sink{sink}}),
+		tests.WithLogOutput("info", "json", &logBuf),
+	)
 
 	// 1) Declarative bootstrap emitted Bootstrap.DeclarativeAdmin system_mutation audit.
 	var sawDeclarativeAudit bool
@@ -262,25 +234,12 @@ func TestDeclarativeBootstrapBackgroundMutatorsAndStrictIntents(t *testing.T) {
 	}
 	restartSink := &toggleSink{name: "memory"}
 	restartSink.fail.Store(true)
-	restartedSrv, err := tests.NewServer(t, t.Context(), server.Config{
-		Storage: snowycfg.StorageConfig{DataDir: dataDir},
-		Security: snowycfg.SecurityConfig{
-			HashingRounds:          hash.MinRounds,
-			BootstrapAdminUsername: "decl-admin",
-			BootstrapAdminPassword: "DeclPassword123!",
-		},
-		Audit: snowycfg.AuditConfig{
-			Level: "mutations",
-			Mode:  "strict",
-			Sinks: []audit.Sink{restartSink},
-		},
-		Telemetry: snowycfg.TelemetryConfig{
-			LogLevel:  "info",
-			LogFormat: "json",
-			LogWriter: &logBuf,
-		},
-		BootstrapStderr: io.Discard,
-	})
+	restartedSrv, err := tests.TryNewServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithBootstrapAdmin("decl-admin", "DeclPassword123!"),
+		tests.WithAudit(snowycfg.AuditConfig{Level: "mutations", Mode: "strict", Sinks: []audit.Sink{restartSink}}),
+		tests.WithLogOutput("info", "json", &logBuf),
+	)
 	if err != nil {
 		t.Fatalf("restarted server.New with declarative bootstrap under failing strict sink: %v", err)
 	}
@@ -431,21 +390,13 @@ func TestS3PostObjectOptionsAndMalformedRequestAuditing(t *testing.T) {
 	var bootBuf bytes.Buffer
 	secretKey, _ := newTestMasterKey(t)
 
-	srv, err := tests.NewServer(t, t.Context(), server.Config{
-		Storage:  snowycfg.StorageConfig{DataDir: t.TempDir()},
-		Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: secretKey},
-		Audit:    snowycfg.AuditConfig{Level: "all", Mode: "strict", Sinks: []audit.Sink{sink}},
-		Telemetry: snowycfg.TelemetryConfig{
-			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		},
-		BootstrapStderr: &bootBuf,
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	t.Cleanup(func() { _ = srv.Close() })
+	srv := tests.StartServer(t,
+		tests.WithMasterKey(secretKey),
+		tests.WithAudit(snowycfg.AuditConfig{Level: "all", Mode: "strict", Sinks: []audit.Sink{sink}}),
+		tests.WithBootstrapStderr(&bootBuf),
+	)
 
-	adminToken, _ := bootstrapTestServerAdmin(t, srv, &bootBuf)
+	adminToken, _ := tests.BootstrapServerAdmin(t, srv, &bootBuf)
 
 	// Create bucket & S3 credential for admin.
 	if rec := doAuditServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/buckets", adminToken, nil, map[string]any{

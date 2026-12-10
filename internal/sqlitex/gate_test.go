@@ -16,6 +16,7 @@ import (
 )
 
 func TestWriterGateSerializesAndAllowsNestedSavepoints(t *testing.T) {
+	t.Parallel()
 	app, err := bootstrap.New(bootstrap.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Dev: true})
 	if err != nil {
 		t.Fatalf("bootstrap.New: %v", err)
@@ -89,6 +90,7 @@ func TestWriterGateSerializesAndAllowsNestedSavepoints(t *testing.T) {
 }
 
 func TestWriterGateHonorsContextCancellation(t *testing.T) {
+	t.Parallel()
 	app, err := bootstrap.New(bootstrap.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Dev: true})
 	if err != nil {
 		t.Fatalf("bootstrap.New: %v", err)

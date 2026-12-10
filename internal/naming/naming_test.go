@@ -8,6 +8,7 @@ import (
 )
 
 func TestValidBucketName(t *testing.T) {
+	t.Parallel()
 	valid := []string{
 		"abc",
 		"metrics",
@@ -54,6 +55,7 @@ func TestValidBucketName(t *testing.T) {
 }
 
 func TestValidResourceSlug(t *testing.T) {
+	t.Parallel()
 	valid := []string{"ro", "alice", "ci-runner-01", strings.Repeat("z", 63)}
 	for _, s := range valid {
 		if !naming.ValidResourceSlug(s) {

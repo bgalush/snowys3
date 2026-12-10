@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"go.laravel.com/hash"
-
 	"github.com/bgalush/snowys3/database/factories"
 	"github.com/bgalush/snowys3/internal/audit"
 	snowycfg "github.com/bgalush/snowys3/internal/config"
@@ -138,16 +136,13 @@ func TestBucketNotificationsControlAuditAndStrictMode503(t *testing.T) {
 	}
 	defer func() { _ = disp.Close() }()
 
-	srv, err := tests.NewServer(t, t.Context(), server.Config{
+	srv := tests.StartServer(t,
+		tests.WithDev(true),
+		tests.WithBootstrapAdmin("admin", "audit-admin-password-123"),
+		tests.WithAudit(snowycfg.AuditConfig{Dispatcher: disp}),
+	)
 
-		Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "admin", BootstrapAdminPassword: "audit-admin-password-123"}, Audit: snowycfg.AuditConfig{Dispatcher: disp},
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	defer func() { _ = srv.Close() }()
-
-	token := loginServerAdmin(t, srv, "admin", "audit-admin-password-123")
+	token := tests.LoginAdmin(t, srv, "admin", "audit-admin-password-123")
 
 	// Create bucket + webhook target while sink is healthy.
 	doControlJSON(t, srv, http.MethodPost, "/snowy/api/v1/buckets", token, map[string]any{

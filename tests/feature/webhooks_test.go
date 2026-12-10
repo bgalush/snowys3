@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"go.laravel.com/db"
-	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/database/factories"
 	"github.com/bgalush/snowys3/internal/audit"
@@ -265,16 +264,11 @@ func TestWebhookTargetsCRUDRBACAndValidation(t *testing.T) {
 func TestWebhookProductionUnkeyedRejectsSecretsAndHTTP(t *testing.T) {
 	t.Parallel()
 
-	srv, err := tests.NewServer(t, t.Context(), server.Config{
+	srv := tests.StartServer(t,
+		tests.WithBootstrapAdmin("prodadmin", "prodadmin-password-123"),
+	)
 
-		Dev: false, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "prodadmin", BootstrapAdminPassword: "prodadmin-password-123"},
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	defer func() { _ = srv.Close() }()
-
-	token := loginServerAdmin(t, srv, "prodadmin", "prodadmin-password-123")
+	token := tests.LoginAdmin(t, srv, "prodadmin", "prodadmin-password-123")
 
 	// Production without --webhook-allow-http rejects http:// URLs.
 	rec := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/webhooks", token, `{"name":"plain-http","url":"http://hooks.example.com/events"}`)
@@ -319,16 +313,13 @@ func TestWebhookControlAuditAndStrictFailClosed(t *testing.T) {
 	t.Parallel()
 
 	sink := &memoryAuditSink{}
-	srv, err := tests.NewServer(t, t.Context(), server.Config{
+	srv := tests.StartServer(t,
+		tests.WithDev(true),
+		tests.WithBootstrapAdmin("auditadmin", "auditadmin-password-123"),
+		tests.WithAudit(snowycfg.AuditConfig{Level: string(audit.LevelMutations), Mode: string(audit.ModeStrict), Sinks: []audit.Sink{sink}}),
+	)
 
-		Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "auditadmin", BootstrapAdminPassword: "auditadmin-password-123"}, Audit: snowycfg.AuditConfig{Level: string(audit.LevelMutations), Mode: string(audit.ModeStrict), Sinks: []audit.Sink{sink}},
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	defer func() { _ = srv.Close() }()
-
-	token := loginServerAdmin(t, srv, "auditadmin", "auditadmin-password-123")
+	token := tests.LoginAdmin(t, srv, "auditadmin", "auditadmin-password-123")
 
 	// 1. Healthy strict audit: CRUD + Test emit ControlPlane.*Webhook events.
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -426,16 +417,16 @@ func TestWebhookDeliveriesAndFailureLogsNeverDiscloseTargetURL(t *testing.T) {
 	var logBuf syncLogBuffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 
-	srv, err := tests.NewServer(t, t.Context(), server.Config{
+	srv := tests.StartServer(t,
+		tests.WithDev(true),
+		tests.WithBootstrapAdmin("delivadmin", "delivadmin-password-123"),
+		tests.WithLogger(logger),
+		tests.WithConfig(func(cfg *server.Config) {
+			cfg.Telemetry.WebhookBackoffs = []time.Duration{0}
+		}),
+	)
 
-		Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "delivadmin", BootstrapAdminPassword: "delivadmin-password-123"}, Telemetry: snowycfg.TelemetryConfig{WebhookBackoffs: []time.Duration{0}, Logger: logger},
-	})
-	if err != nil {
-		t.Fatalf("server.New: %v", err)
-	}
-	defer func() { _ = srv.Close() }()
-
-	adminToken := loginServerAdmin(t, srv, "delivadmin", "delivadmin-password-123")
+	adminToken := tests.LoginAdmin(t, srv, "delivadmin", "delivadmin-password-123")
 
 	// Create an auditor service user & token to verify non-admin delivery inspection.
 	rec := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/users", adminToken, `{"username":"deliv-auditor","kind":"service","role":"auditor"}`)
@@ -525,19 +516,4 @@ func TestWebhookDeliveriesAndFailureLogsNeverDiscloseTargetURL(t *testing.T) {
 			t.Fatalf("server failure logs disclosed %q: %s", forbidden, logs)
 		}
 	}
-}
-
-func loginServerAdmin(t *testing.T, srv *server.Server, username, password string) string {
-	t.Helper()
-	rec := doEncServerJSON(t, srv, http.MethodPost, "/snowy/api/v1/login", "", `{"username":"`+username+`","password":"`+password+`"}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /login = %d %s", rec.Code, rec.Body.String())
-	}
-	var resp struct {
-		Token string `json:"token"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Token == "" {
-		t.Fatalf("decode login response: err=%v body=%s", err, rec.Body.String())
-	}
-	return resp.Token
 }

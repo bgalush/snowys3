@@ -22,7 +22,7 @@ Defines SnowyS3's public GitHub pull request workflow, Conventional Commit and `
 - **THEN** the `test` job runs `go test -race ./...` so every unit, property, feature, integration, and CLI package is compiled and tested under the race detector without manual package lists
 
 ### Requirement: Dual-Model OpenCode PR Review and Pre-Release Audits
-Pull request review automation (`.github/workflows/opencode-review.yml`) SHALL enforce headless `external_directory: deny` permissions and route reviews by PR type, label, and maintainer comment triggers using `opencode-go/muse-ember-1.1-free` for standard feature PRs and `opencode-go/glm-5.3` for `deep-review`-labeled PRs, `/oc-deep` comments, and `release-please--branches--main` pre-release audits.
+Pull request review automation (`.github/workflows/opencode-review.yml`) SHALL enforce headless read-only permissions (`external_directory: deny` and file edits denied), isolate job-level concurrency per event type, configure a bot git identity on clean runners, and route reviews using `opencode-go/muse-ember-1.1-free` for standard PRs and `opencode-go/glm-5.3` for `deep-review`, `/oc-deep`, and `release-please--branches--main` audits.
 
 #### Scenario: Feature PR auto-reviews with fast model unless escalated
 - **WHEN** a contributor opens or marks ready a non-draft feature PR without the `deep-review` label
@@ -34,7 +34,11 @@ Pull request review automation (`.github/workflows/opencode-review.yml`) SHALL e
 
 #### Scenario: Maintainer comment triggers select the matching review model
 - **WHEN** an `OWNER`, `MEMBER`, or `COLLABORATOR` comments `/oc`, `/opencode`, or `/oc-deep` on a pull request
-- **THEN** `/oc-deep` (and `/oc` or `/opencode` on release or `deep-review`-labeled PRs) runs `opencode-go/glm-5.3`, while `/oc` or `/opencode` on standard PRs runs `opencode-go/muse-ember-1.1-free`
+- **THEN** `/oc-deep` (and `/oc` or `/opencode` on release or `deep-review`-labeled PRs) runs `opencode-go/glm-5.3`, while `/oc` or `/opencode` on standard PRs runs `opencode-go/muse-ember-1.1-free`, executing in read-only mode without failing on missing git author identity under `contents: read`
+
+#### Scenario: Pushing to a feature PR does not cancel an in-flight review
+- **WHEN** a contributor pushes new commits (`pull_request: synchronize`) to a regular feature PR while an `issue_comment` (`/oc`) or `pull_request` review is already running
+- **THEN** the skipped `synchronize` run does not cancel the in-flight review job
 
 ### Requirement: Mise-Managed Custom ARC Runner Image
 The custom ARC runner image (`docker/actions-runner/Dockerfile`, rebuilt by `.github/workflows/runner-image.yml` on `main` changes to runner files, manifests, `go.mod`/`go.sum`, or `run_tigris.sh`) SHALL install `mise`, pre-bake repo-pinned tools plus CI tools (`govulncheck`, `node`, `openspec`, `python`), pre-download `GOMODCACHE`, and pre-build the pinned `tigris-s3-compat` binary while keeping root `mise.toml` Go-only.

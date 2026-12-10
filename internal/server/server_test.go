@@ -38,24 +38,16 @@ import (
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
-	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/internal/webhook"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
+	"github.com/bgalush/snowys3/tests"
 )
 
 func newTestServer(t *testing.T, ctx context.Context, cfg server.Config) (*server.Server, error) {
 	t.Helper()
-	if cfg.Security.HashingRounds == 0 {
-		cfg.Security.HashingRounds = hash.MinRounds
-	}
-	if len(cfg.Storage.TemplateDB) == 0 {
-		cfg.Storage.TemplateDB = testutil.MustTemplateDBBytes(t)
-	}
-	cfg.Storage.SQLiteSyncOff = true
-	cfg.Maintenance.DisableShutdownBackup = true
-	return server.New(ctx, cfg)
+	return tests.NewServer(t, ctx, cfg)
 }
 
 func TestServerSinglePortRoutingAndEnvIsolation(t *testing.T) {
@@ -1033,7 +1025,7 @@ func TestServerMetricsEndpointRBACTrustHostsBypassAndBucketPruning(t *testing.T)
 		t.Fatalf("SigV4 GET /snowy/metrics = %d %q, want 400 InvalidBucketName", sigRec.Code, sigRec.Body.String())
 	}
 
-	adminToken := loginServerAdmin(t, srv, "ops-admin", "super-secret-password")
+	adminToken := tests.LoginAdmin(t, srv, "ops-admin", "super-secret-password")
 	auditorToken := createServerUserAndToken(t, srv, adminToken, "sec-auditor", "auditor")
 	memberToken := createServerUserAndToken(t, srv, adminToken, "dev-member", "member")
 
@@ -1465,7 +1457,7 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 	})
 
 	// Create a new filetree bucket at runtime via Control Plane; verify --watch * attaches dynamically.
-	adminToken := loginServerAdmin(t, srv, "watchadmin", "watch-secret-pass")
+	adminToken := tests.LoginAdmin(t, srv, "watchadmin", "watch-secret-pass")
 	createRec := doServerReq(srv, http.MethodPost, "http://127.0.0.1:9000/snowy/api/v1/buckets", adminToken, map[string]any{
 		"name":         "media",
 		"storage_type": "filetree",
@@ -1675,24 +1667,6 @@ func doServerReq(srv *server.Server, method, target, bearerToken string, body an
 	rec := httptest.NewRecorder()
 	srv.Handler.ServeHTTP(rec, req)
 	return rec
-}
-
-func loginServerAdmin(t *testing.T, srv *server.Server, username, password string) string {
-	t.Helper()
-	rec := doServerReq(srv, http.MethodPost, "http://127.0.0.1:9000/snowy/api/v1/login", "", map[string]any{
-		"username": username,
-		"password": password,
-	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /snowy/api/v1/login = %d %s, want 200", rec.Code, rec.Body.String())
-	}
-	var out struct {
-		Token string `json:"token"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Token == "" {
-		t.Fatalf("decode login token: %v (body=%s)", err, rec.Body.String())
-	}
-	return out.Token
 }
 
 func createServerUserAndToken(t *testing.T, srv *server.Server, adminToken, username, role string) string {

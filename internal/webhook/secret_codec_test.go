@@ -19,6 +19,7 @@ func randomTestMasterKey(t *testing.T) string {
 }
 
 func TestTargetNameAndARN(t *testing.T) {
+	t.Parallel()
 	valid := []string{"a", "1", "ci", "ops-alerts", "prod-siem-1", strings.Repeat("a", 63)}
 	for _, name := range valid {
 		if !ValidTargetName(name) {
@@ -49,6 +50,7 @@ func TestTargetNameAndARN(t *testing.T) {
 }
 
 func TestSecretCodecRoundTripAADAndRotation(t *testing.T) {
+	t.Parallel()
 	k1 := randomTestMasterKey(t)
 	k2 := randomTestMasterKey(t)
 	k3 := randomTestMasterKey(t)
@@ -140,6 +142,7 @@ func TestSecretCodecRoundTripAADAndRotation(t *testing.T) {
 }
 
 func TestSecretCodecDisabledAndEphemeralModes(t *testing.T) {
+	t.Parallel()
 	disabled, err := NewSecretCodec(false, "")
 	if err != nil {
 		t.Fatalf("NewSecretCodec(disabled): %v", err)
