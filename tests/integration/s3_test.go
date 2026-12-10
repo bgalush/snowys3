@@ -1281,6 +1281,190 @@ func TestS3RenameObjectAndRBAC(t *testing.T) {
 				DestinationIfNoneMatch: aws.String("*"),
 			})
 			assertS3Error(t, err, http.StatusPreconditionFailed, "")
+
+			// Leading slash in x-amz-rename-source is treated as a literal key in the same bucket
+			// (404 NoSuchKey on cas/memory, 400 InvalidKey on POSIX filetree).
+			_, err = renameClient.RenameObject(ctx, &s3.RenameObjectInput{
+				Bucket:       aws.String(bucket),
+				Key:          aws.String("final/literal-dst"),
+				RenameSource: aws.String("/missing-literal-src"),
+			})
+			if kind == storage.StorageFiletree {
+				assertS3Error(t, err, http.StatusBadRequest, "InvalidKey")
+			} else {
+				assertS3Error(t, err, http.StatusNotFound, "NoSuchKey")
+			}
+		})
+	}
+}
+
+func TestBucketOwnershipControlsLifecycleAndRBAC(t *testing.T) {
+	t.Parallel()
+	env := startTestServer(t, withDefaultBucketType(storage.StorageCAS))
+	ctx := context.Background()
+	adminClient := env.s3Client(env.adminKey)
+
+	env.createUser("collab-own", "human", "member", "collab-pass-12345")
+	collabToken := env.login("collab-own", "collab-pass-12345")
+	collabKey := env.createKey(collabToken, map[string]any{
+		"name":   "collab-own-key",
+		"grants": "inherit",
+	})
+	collabClient := env.s3Client(collabKey)
+
+	for _, kind := range allStorageTypes {
+		t.Run(string(kind), func(t *testing.T) {
+			bucket := fmt.Sprintf("own-life-%s", kind)
+			env.createBucketCP(env.adminToken, bucket, kind)
+			env.upsertBucketGrant(env.adminToken, bucket, "collab-own", []string{"read", "write", "delete", "list"})
+
+			// Default new bucket returns BucketOwnerEnforced.
+			got, err := adminClient.GetBucketOwnershipControls(ctx, &s3.GetBucketOwnershipControlsInput{
+				Bucket: aws.String(bucket),
+			})
+			if err != nil {
+				t.Fatalf("GetBucketOwnershipControls(default): %v", err)
+			}
+			if got.OwnershipControls == nil || len(got.OwnershipControls.Rules) != 1 ||
+				got.OwnershipControls.Rules[0].ObjectOwnership != types.ObjectOwnershipBucketOwnerEnforced {
+				t.Fatalf("default OwnershipControls = %+v, want BucketOwnerEnforced", got.OwnershipControls)
+			}
+
+			// Unsupported ACL-enabling modes fail with 501 NotImplemented (both on CreateBucket and PutBucketOwnershipControls).
+			for _, mode := range []types.ObjectOwnership{types.ObjectOwnershipBucketOwnerPreferred, types.ObjectOwnershipObjectWriter} {
+				_, err := adminClient.CreateBucket(ctx, &s3.CreateBucketInput{
+					Bucket:          aws.String(fmt.Sprintf("own-bad-%s-%s", kind, strings.ToLower(string(mode)))),
+					ObjectOwnership: mode,
+				})
+				assertS3Error(t, err, http.StatusNotImplemented, "NotImplemented")
+
+				_, err = adminClient.PutBucketOwnershipControls(ctx, &s3.PutBucketOwnershipControlsInput{
+					Bucket: aws.String(bucket),
+					OwnershipControls: &types.OwnershipControls{
+						Rules: []types.OwnershipControlsRule{{ObjectOwnership: mode}},
+					},
+				})
+				assertS3Error(t, err, http.StatusNotImplemented, "NotImplemented")
+			}
+
+			// Non-owner collaborator cannot Put or Delete OwnershipControls.
+			_, err = collabClient.PutBucketOwnershipControls(ctx, &s3.PutBucketOwnershipControlsInput{
+				Bucket: aws.String(bucket),
+				OwnershipControls: &types.OwnershipControls{
+					Rules: []types.OwnershipControlsRule{{ObjectOwnership: types.ObjectOwnershipBucketOwnerEnforced}},
+				},
+			})
+			assertS3Error(t, err, http.StatusForbidden, "AccessDenied")
+
+			_, err = collabClient.DeleteBucketOwnershipControls(ctx, &s3.DeleteBucketOwnershipControlsInput{
+				Bucket: aws.String(bucket),
+			})
+			assertS3Error(t, err, http.StatusForbidden, "AccessDenied")
+
+			// Owner/admin deletes OwnershipControls idempotently -> subsequent Get returns 404 OwnershipControlsNotFoundError.
+			if _, err := adminClient.DeleteBucketOwnershipControls(ctx, &s3.DeleteBucketOwnershipControlsInput{
+				Bucket: aws.String(bucket),
+			}); err != nil {
+				t.Fatalf("DeleteBucketOwnershipControls(1): %v", err)
+			}
+			if _, err := adminClient.DeleteBucketOwnershipControls(ctx, &s3.DeleteBucketOwnershipControlsInput{
+				Bucket: aws.String(bucket),
+			}); err != nil {
+				t.Fatalf("DeleteBucketOwnershipControls(2): %v", err)
+			}
+			_, err = adminClient.GetBucketOwnershipControls(ctx, &s3.GetBucketOwnershipControlsInput{
+				Bucket: aws.String(bucket),
+			})
+			assertS3Error(t, err, http.StatusNotFound, "OwnershipControlsNotFoundError")
+
+			// Non-private ACLs remain rejected even after DeleteBucketOwnershipControls.
+			_, err = adminClient.PutBucketAcl(ctx, &s3.PutBucketAclInput{
+				Bucket: aws.String(bucket),
+				ACL:    types.BucketCannedACLPublicRead,
+			})
+			assertS3Error(t, err, http.StatusBadRequest, "AccessControlListNotSupported")
+
+			// PutBucketOwnershipControls(BucketOwnerEnforced) restores Get -> 200 OK.
+			if _, err := adminClient.PutBucketOwnershipControls(ctx, &s3.PutBucketOwnershipControlsInput{
+				Bucket: aws.String(bucket),
+				OwnershipControls: &types.OwnershipControls{
+					Rules: []types.OwnershipControlsRule{{ObjectOwnership: types.ObjectOwnershipBucketOwnerEnforced}},
+				},
+			}); err != nil {
+				t.Fatalf("PutBucketOwnershipControls(restore): %v", err)
+			}
+			got, err = adminClient.GetBucketOwnershipControls(ctx, &s3.GetBucketOwnershipControlsInput{
+				Bucket: aws.String(bucket),
+			})
+			if err != nil {
+				t.Fatalf("GetBucketOwnershipControls(restored): %v", err)
+			}
+			if got.OwnershipControls == nil || len(got.OwnershipControls.Rules) != 1 ||
+				got.OwnershipControls.Rules[0].ObjectOwnership != types.ObjectOwnershipBucketOwnerEnforced {
+				t.Fatalf("restored OwnershipControls = %+v, want BucketOwnerEnforced", got.OwnershipControls)
+			}
+		})
+	}
+}
+
+func TestCompleteMultipartUploadIdempotentRetry(t *testing.T) {
+	t.Parallel()
+	env := startTestServer(t, withDefaultBucketType(storage.StorageCAS))
+	ctx := context.Background()
+	client := env.s3Client(env.adminKey)
+
+	for _, kind := range allStorageTypes {
+		t.Run(string(kind), func(t *testing.T) {
+			bucket := fmt.Sprintf("mp-retry-%s", kind)
+			env.createBucketCP(env.adminToken, bucket, kind)
+
+			createOut, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+				Bucket:            aws.String(bucket),
+				Key:               aws.String("retry-obj.bin"),
+				ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
+			})
+			if err != nil {
+				t.Fatalf("CreateMultipartUpload: %v", err)
+			}
+			payload := []byte("idempotent-complete-multipart-payload")
+			upOut, err := client.UploadPart(ctx, &s3.UploadPartInput{
+				Bucket:            aws.String(bucket),
+				Key:               aws.String("retry-obj.bin"),
+				UploadId:          createOut.UploadId,
+				PartNumber:        aws.Int32(1),
+				Body:              bytes.NewReader(payload),
+				ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
+			})
+			if err != nil {
+				t.Fatalf("UploadPart: %v", err)
+			}
+
+			completeIn := &s3.CompleteMultipartUploadInput{
+				Bucket:   aws.String(bucket),
+				Key:      aws.String("retry-obj.bin"),
+				UploadId: createOut.UploadId,
+				MultipartUpload: &types.CompletedMultipartUpload{
+					Parts: []types.CompletedPart{{
+						PartNumber:     aws.Int32(1),
+						ETag:           upOut.ETag,
+						ChecksumSHA256: upOut.ChecksumSHA256,
+					}},
+				},
+			}
+			res1, err := client.CompleteMultipartUpload(ctx, completeIn)
+			if err != nil {
+				t.Fatalf("first CompleteMultipartUpload: %v", err)
+			}
+			res2, err := client.CompleteMultipartUpload(ctx, completeIn)
+			if err != nil {
+				t.Fatalf("retry CompleteMultipartUpload: %v", err)
+			}
+			if aws.ToString(res1.ETag) != aws.ToString(res2.ETag) ||
+				aws.ToString(res1.ChecksumSHA256) != aws.ToString(res2.ChecksumSHA256) {
+				t.Fatalf("retry mismatch: res1=(etag=%q, sha256=%q) res2=(etag=%q, sha256=%q)",
+					aws.ToString(res1.ETag), aws.ToString(res1.ChecksumSHA256),
+					aws.ToString(res2.ETag), aws.ToString(res2.ChecksumSHA256))
+			}
 		})
 	}
 }

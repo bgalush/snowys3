@@ -126,6 +126,10 @@ type BucketConfigBackend interface {
 	GetBucketNotification(ctx context.Context, bucket string) (NotificationConfig, error)
 	PutBucketNotification(ctx context.Context, bucket string, cfg NotificationConfig) error
 	DeleteBucketNotification(ctx context.Context, bucket string) error
+
+	GetBucketOwnershipControls(ctx context.Context, bucket string) (string, error)
+	PutBucketOwnershipControls(ctx context.Context, bucket string, ownership string) error
+	DeleteBucketOwnershipControls(ctx context.Context, bucket string) error
 }
 
 // Backend is the full storage surface composed of CoreBackend, BucketConfigBackend,

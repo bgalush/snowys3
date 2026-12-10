@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -298,6 +299,34 @@ func (c *sqliteBucketConfigStore) putBucketNotification(ctx context.Context, buc
 func (c *sqliteBucketConfigStore) deleteBucketNotification(ctx context.Context, bucket string, target CoreBackend) error {
 	return c.writeAndReload(ctx, bucket, target, func(txCtx context.Context, row SQLiteBucketRow, now time.Time) error {
 		_, err := db.Exec(txCtx, "UPDATE buckets SET notification_config = '', updated_at = ? WHERE id = ?", now, row.ID)
+		return err
+	}, nil, false)
+}
+
+func (c *sqliteBucketConfigStore) getBucketOwnershipControls(ctx context.Context, bucket string) (string, error) {
+	row, err := SelectSQLiteBucketRowByName(ctx, bucket)
+	if err != nil {
+		return "", err
+	}
+	if row.OwnershipControls == nil || *row.OwnershipControls == "" {
+		return "", ErrOwnershipControlsNotFound
+	}
+	return *row.OwnershipControls, nil
+}
+
+func (c *sqliteBucketConfigStore) putBucketOwnershipControls(ctx context.Context, bucket string, target CoreBackend, ownership string) error {
+	if ownership != ObjectOwnershipBucketOwnerEnforced {
+		return fmt.Errorf("%w: unsupported object ownership %q", ErrInvalidArgument, ownership)
+	}
+	return c.writeAndReload(ctx, bucket, target, func(txCtx context.Context, row SQLiteBucketRow, now time.Time) error {
+		_, err := db.Exec(txCtx, "UPDATE buckets SET ownership_controls = ?, updated_at = ? WHERE id = ?", ownership, now, row.ID)
+		return err
+	}, nil, false)
+}
+
+func (c *sqliteBucketConfigStore) deleteBucketOwnershipControls(ctx context.Context, bucket string, target CoreBackend) error {
+	return c.writeAndReload(ctx, bucket, target, func(txCtx context.Context, row SQLiteBucketRow, now time.Time) error {
+		_, err := db.Exec(txCtx, "UPDATE buckets SET ownership_controls = NULL, updated_at = ? WHERE id = ?", now, row.ID)
 		return err
 	}, nil, false)
 }

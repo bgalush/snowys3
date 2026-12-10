@@ -101,7 +101,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 			"versioning_status", "tags_json", "lifecycle_json",
 			"object_lock_enabled", "object_lock_default_mode",
 			"object_lock_default_days", "object_lock_default_years",
-			"default_sse_algorithm", "public_access_block_config", "website_config", "notification_config",
+			"default_sse_algorithm", "public_access_block_config", "website_config", "notification_config", "ownership_controls",
 		},
 		"blobs": {
 			"id", "sha256", "size", "stored_size", "encoding", "storage_key",

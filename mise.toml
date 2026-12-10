@@ -3,9 +3,11 @@ go = "1.27"
 golangci-lint = "2.15.0"
 "go:golang.org/x/vuln/cmd/govulncheck" = "v1.10.0"
 hugo-extended = "0.166.0"
+jq = "1.8.2"
 lefthook = "2.3.1"
 node = "24"
 "npm:@fission-ai/openspec" = "2.3.0"
+python = "3.12"
 
 [tasks.build]
 description = "Build static snowy binary into target/snowy"
@@ -62,6 +64,27 @@ run = "hugo --gc --minify"
 description = "Serve Hugo documentation site locally with live reload"
 dir = "site"
 run = "hugo server --buildDrafts"
+
+[tasks.vuln]
+description = "Run govulncheck vulnerability scan"
+run = "govulncheck ./..."
+
+[tasks."conformance:tigris"]
+description = "Run Tigris S3 API compatibility ratchet suite (cas)"
+depends = ["build"]
+run = "./tests/conformance/run_tigris.sh"
+
+[tasks."conformance:ceph:cas"]
+description = "Run Ceph s3-tests conformance suite against cas backend"
+depends = ["build"]
+env = { STORAGE_BACKEND = "cas" }
+run = "./tests/conformance/run_ceph_s3tests.sh"
+
+[tasks."conformance:ceph:filetree"]
+description = "Run Ceph s3-tests conformance suite against filetree backend"
+depends = ["build"]
+env = { STORAGE_BACKEND = "filetree" }
+run = "./tests/conformance/run_ceph_s3tests.sh"
 
 [tasks.check]
 description = "Run all formatting, static analysis, lint, spec, test, and build checks"

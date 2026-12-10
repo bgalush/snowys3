@@ -16,7 +16,7 @@ const bucketSelectColumns = `
 	id, name, storage_type, owner_id, anonymous_access, cors_rules,
 	versioning_status, object_lock_enabled, object_lock_default_mode,
 	object_lock_default_days, object_lock_default_years, default_sse_algorithm,
-	public_access_block_config, website_config, notification_config, tags_json,
+	public_access_block_config, website_config, notification_config, ownership_controls, tags_json,
 	lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 	created_at, updated_at
 `

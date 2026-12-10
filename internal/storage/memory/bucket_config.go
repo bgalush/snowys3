@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ func (b *Backend) OnBucketConfigChanged(bkt storage.Bucket, tags map[string]stri
 	mb.bucket.PublicAccessBlock = bkt.PublicAccessBlock.Clone()
 	mb.bucket.WebsiteConfig = bkt.WebsiteConfig.Clone()
 	mb.bucket.NotificationConfig = bkt.NotificationConfig
+	mb.bucket.OwnershipControls = bkt.OwnershipControls
 	mb.bucket.LifecycleJSON = bkt.LifecycleJSON
 	mb.bucket.UpdatedAt = bkt.UpdatedAt
 	if tagsChanged {
@@ -388,6 +390,48 @@ func (b *Backend) DeleteBucketNotification(ctx context.Context, bucket string) e
 	}
 	return b.mutateRAMBucketConfig(ctx, bucket, func(mb *memBucket, _ time.Time) error {
 		mb.bucket.NotificationConfig = ""
+		return nil
+	})
+}
+
+// GetBucketOwnershipControls returns the bucket's Object Ownership controls
+// or storage.ErrOwnershipControlsNotFound when deleted/unset.
+func (b *Backend) GetBucketOwnershipControls(ctx context.Context, bucket string) (string, error) {
+	if store := b.sqliteConfigStore(); store != nil {
+		return store.GetBucketOwnershipControls(ctx, bucket)
+	}
+	var out string
+	err := b.withRAMBucket(ctx, bucket, func(mb *memBucket) error {
+		if mb.bucket.OwnershipControls == "" {
+			return storage.ErrOwnershipControlsNotFound
+		}
+		out = mb.bucket.OwnershipControls
+		return nil
+	})
+	return out, err
+}
+
+// PutBucketOwnershipControls stores the bucket's Object Ownership controls.
+func (b *Backend) PutBucketOwnershipControls(ctx context.Context, bucket string, ownership string) error {
+	if store := b.sqliteConfigStore(); store != nil {
+		return store.PutBucketOwnershipControls(ctx, bucket, ownership)
+	}
+	if ownership != storage.ObjectOwnershipBucketOwnerEnforced {
+		return fmt.Errorf("%w: unsupported object ownership %q", storage.ErrInvalidArgument, ownership)
+	}
+	return b.mutateRAMBucketConfig(ctx, bucket, func(mb *memBucket, _ time.Time) error {
+		mb.bucket.OwnershipControls = ownership
+		return nil
+	})
+}
+
+// DeleteBucketOwnershipControls clears the bucket's Object Ownership controls idempotently.
+func (b *Backend) DeleteBucketOwnershipControls(ctx context.Context, bucket string) error {
+	if store := b.sqliteConfigStore(); store != nil {
+		return store.DeleteBucketOwnershipControls(ctx, bucket)
+	}
+	return b.mutateRAMBucketConfig(ctx, bucket, func(mb *memBucket, _ time.Time) error {
+		mb.bucket.OwnershipControls = ""
 		return nil
 	})
 }

@@ -127,8 +127,8 @@ func buildRouteTable() map[routeKey]routeEntry {
 		{targetBucket, http.MethodPut, subCORS}:                 {metrics.S3OpPutBucketCORS, (*requestContext).handlePutBucketCORS},
 		{targetBucket, http.MethodDelete, subCORS}:              {metrics.S3OpDeleteBucketCORS, (*requestContext).handleDeleteBucketCORS},
 		{targetBucket, http.MethodGet, subOwnershipControls}:    {metrics.S3OpGetBucketOwnershipControls, (*requestContext).handleGetBucketOwnershipControls},
-		{targetBucket, http.MethodPut, subOwnershipControls}:    {metrics.S3OpUnknown, handleNotImplemented},
-		{targetBucket, http.MethodDelete, subOwnershipControls}: {metrics.S3OpUnknown, handleNotImplemented},
+		{targetBucket, http.MethodPut, subOwnershipControls}:    {metrics.S3OpPutBucketOwnershipControls, (*requestContext).handlePutBucketOwnershipControls},
+		{targetBucket, http.MethodDelete, subOwnershipControls}: {metrics.S3OpDeleteBucketOwnershipControls, (*requestContext).handleDeleteBucketOwnershipControls},
 		{targetBucket, http.MethodGet, subACL}:                  {metrics.S3OpUnknown, (*requestContext).handleGetBucketACL},
 		{targetBucket, http.MethodPut, subACL}:                  {metrics.S3OpUnknown, (*requestContext).handlePutBucketACL},
 		{targetBucket, http.MethodGet, subUploads}:              {metrics.S3OpListMultipartUploads, (*requestContext).handleListMultipartUploads},
@@ -341,10 +341,6 @@ func validateVersionIDParam(target requestTarget, method string) error {
 	default:
 		return invalidArgError("versionId query parameter is not valid for this subresource.")
 	}
-}
-
-func handleNotImplemented(_ *requestContext) error {
-	return ErrNotImplemented
 }
 
 type requestContext struct {

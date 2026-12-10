@@ -900,8 +900,8 @@ func BuildLocationConstraint(region string) LocationConstraint {
 	}
 }
 
-// ObjectOwnershipBucketOwnerEnforced is SnowyS3's fixed object ownership mode.
-const ObjectOwnershipBucketOwnerEnforced = "BucketOwnerEnforced"
+// ObjectOwnershipBucketOwnerEnforced is SnowyS3's supported object ownership mode.
+const ObjectOwnershipBucketOwnerEnforced = storage.ObjectOwnershipBucketOwnerEnforced
 
 // OwnershipControlsRule represents a <Rule> in OwnershipControls.
 type OwnershipControlsRule struct {
@@ -913,6 +913,48 @@ type OwnershipControls struct {
 	XMLName xml.Name                `xml:"OwnershipControls"`
 	XMLNS   string                  `xml:"xmlns,attr"`
 	Rules   []OwnershipControlsRule `xml:"Rule"`
+}
+
+type ownershipControlsRuleDecodeXML struct {
+	ObjectOwnership []string          `xml:"ObjectOwnership"`
+	Extra           []extraXMLElement `xml:",any"`
+	CharData        string            `xml:",chardata"`
+}
+
+type ownershipControlsDecodeXML struct {
+	XMLName  xml.Name                         `xml:"OwnershipControls"`
+	Rules    []ownershipControlsRuleDecodeXML `xml:"Rule"`
+	Extra    []extraXMLElement                `xml:",any"`
+	CharData string                           `xml:",chardata"`
+}
+
+// ParseOwnershipControlsXML reads and strictly validates an S3 PutBucketOwnershipControls
+// <OwnershipControls> XML document bounded to MaxConfigXMLBytes (64 KiB).
+// Only BucketOwnerEnforced is accepted; BucketOwnerPreferred and ObjectWriter return
+// 501 NotImplemented, and malformed or unknown XML returns 400 MalformedXML.
+func ParseOwnershipControlsXML(r io.Reader) (string, error) {
+	var doc ownershipControlsDecodeXML
+	if err := DecodeXML(r, MaxConfigXMLBytes, "OwnershipControls", &doc); err != nil {
+		return "", err
+	}
+	if len(doc.Extra) > 0 || strings.TrimSpace(doc.CharData) != "" {
+		return "", malformedXMLError("OwnershipControls contains unsupported XML content.")
+	}
+	if len(doc.Rules) != 1 {
+		return "", malformedXMLError("OwnershipControls must contain exactly one Rule element.")
+	}
+	rule := doc.Rules[0]
+	if len(rule.Extra) > 0 || strings.TrimSpace(rule.CharData) != "" || len(rule.ObjectOwnership) != 1 {
+		return "", malformedXMLError("OwnershipControls Rule must contain exactly one ObjectOwnership element.")
+	}
+	switch rule.ObjectOwnership[0] {
+	case ObjectOwnershipBucketOwnerEnforced:
+		return ObjectOwnershipBucketOwnerEnforced, nil
+	case "BucketOwnerPreferred", "ObjectWriter":
+		return "", WrapError(http.StatusNotImplemented, "NotImplemented", "Only BucketOwnerEnforced object ownership is supported.", ErrNotImplemented)
+	default:
+		return "", malformedXMLError("OwnershipControls ObjectOwnership must be BucketOwnerEnforced, BucketOwnerPreferred, or ObjectWriter.")
+	}
 }
 
 // BuildBucketOwnerEnforcedControls constructs the BucketOwnerEnforced OwnershipControls XML.

@@ -49,6 +49,7 @@ var (
 	ErrNoSuchPublicAccessBlockConfiguration      = errors.New("the public access block configuration was not found")
 	ErrPublicPolicyBlocked                       = errors.New("access denied: public bucket policy is blocked by bucket public access block configuration")
 	ErrNoSuchWebsiteConfiguration                = errors.New("the specified bucket does not have a website configuration")
+	ErrOwnershipControlsNotFound                 = errors.New("the bucket ownership controls were not found")
 )
 
 // ErrorDescriptor is the single-source-of-truth HTTP status, S3 XML code, and
@@ -109,6 +110,7 @@ var errorMappings = []errorMapping{
 	{sentinel: ErrNoSuchPublicAccessBlockConfiguration, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "NoSuchPublicAccessBlockConfiguration", Message: "The public access block configuration was not found"}},
 	{sentinel: ErrPublicPolicyBlocked, desc: ErrorDescriptor{HTTPStatus: http.StatusForbidden, Code: "AccessDenied", Message: "Access Denied"}},
 	{sentinel: ErrNoSuchWebsiteConfiguration, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "NoSuchWebsiteConfiguration", Message: "The specified bucket does not have a website configuration"}},
+	{sentinel: ErrOwnershipControlsNotFound, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "OwnershipControlsNotFoundError", Message: "The bucket ownership controls were not found."}},
 }
 
 // S3Error carries an S3 protocol HTTP status, error code, message, and optional underlying sentinel.

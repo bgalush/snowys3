@@ -23,11 +23,39 @@ TIGRIS_BIN_REF_FILE="${TIGRIS_BIN_REF_FILE:-}"
 SNOWY_LISTEN_ADDR="${SNOWY_LISTEN_ADDR:-127.0.0.1:19000}"
 RESULTS_OUT="${RESULTS_OUT:-}"
 
+resolve_tool() {
+	local name="$1"
+	if [[ "$name" == */* ]]; then
+		if [[ -x "$name" ]]; then
+			printf '%s\n' "$name"
+			return 0
+		fi
+		return 1
+	fi
+	if command -v mise >/dev/null 2>&1; then
+		local resolved
+		if resolved="$(mise -C "$REPO_ROOT" which "$name" 2>/dev/null)" && [[ -x "$resolved" ]]; then
+			printf '%s\n' "$resolved"
+			return 0
+		fi
+	fi
+	command -v "$name" 2>/dev/null
+}
+
+PYTHON_BIN="$(resolve_tool "${PYTHON_BIN:-python3}" || true)"
+JQ_BIN="$(resolve_tool "${JQ_BIN:-jq}" || true)"
+GO_BIN="$(resolve_tool "${GO_BIN:-go}" || true)"
+
 check_ratchet() {
 	local results_json="$1"
 	local passlist_path="$2"
 
-	python3 - "$results_json" "$passlist_path" <<'PY'
+	if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
+		echo "ERROR: required command not found in PATH: python3" >&2
+		exit 1
+	fi
+
+	"$PYTHON_BIN" - "$results_json" "$passlist_path" <<'PY'
 import json
 import sys
 
@@ -128,16 +156,28 @@ if [[ -n "$TIGRIS_BIN" && -x "$TIGRIS_BIN" ]]; then
 	fi
 fi
 
-req_cmds=(curl jq python3)
-if [[ "$USE_PREBAKED_TIGRIS" -ne 1 ]]; then
-	req_cmds+=(git go)
+if ! command -v curl >/dev/null 2>&1; then
+	echo "ERROR: required command not found in PATH: curl" >&2
+	exit 1
 fi
-for cmd in "${req_cmds[@]}"; do
-	if ! command -v "$cmd" >/dev/null 2>&1; then
-		echo "ERROR: required command not found in PATH: $cmd" >&2
+if [[ -z "$JQ_BIN" || ! -x "$JQ_BIN" ]]; then
+	echo "ERROR: required command not found in PATH: jq" >&2
+	exit 1
+fi
+if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
+	echo "ERROR: required command not found in PATH: python3" >&2
+	exit 1
+fi
+if [[ "$USE_PREBAKED_TIGRIS" -ne 1 ]]; then
+	if ! command -v git >/dev/null 2>&1; then
+		echo "ERROR: required command not found in PATH: git" >&2
 		exit 1
 	fi
-done
+	if [[ -z "$GO_BIN" || ! -x "$GO_BIN" ]]; then
+		echo "ERROR: required command not found in PATH: go" >&2
+		exit 1
+	fi
+fi
 
 if [[ ! -x "$SNOWY_BIN" ]]; then
 	echo "ERROR: snowy binary not executable at $SNOWY_BIN (build with: CGO_ENABLED=0 go build -o target/snowy ./cmd/snowy)" >&2
@@ -207,7 +247,7 @@ echo "Authenticating with SnowyS3 Control Plane and minting S3 key..."
 LOGIN_RESP="$(curl -fsS -X POST "${BASE_URL}/snowy/api/v1/login" \
 	-H "Content-Type: application/json" \
 	-d "{\"username\":\"${ADMIN_USER}\",\"password\":\"${ADMIN_PASS}\"}")"
-ADMIN_TOKEN="$(printf '%s' "$LOGIN_RESP" | jq -er '.token')"
+ADMIN_TOKEN="$(printf '%s' "$LOGIN_RESP" | "$JQ_BIN" -er '.token')"
 
 # Verify SNOWY_SERVER_DEFAULT_BUCKET_TYPE=cas genuinely overrode --dev's memory default.
 PROBE_BUCKET="cas-default-probe"
@@ -215,7 +255,7 @@ PROBE_RESP="$(curl -fsS -X POST "${BASE_URL}/snowy/api/v1/buckets" \
 	-H "Authorization: Bearer ${ADMIN_TOKEN}" \
 	-H "Content-Type: application/json" \
 	-d "{\"name\":\"${PROBE_BUCKET}\"}")"
-PROBE_TYPE="$(printf '%s' "$PROBE_RESP" | jq -er '.storage_type')"
+PROBE_TYPE="$(printf '%s' "$PROBE_RESP" | "$JQ_BIN" -er '.storage_type')"
 if [[ "$PROBE_TYPE" != "cas" ]]; then
 	echo "ERROR: default bucket type resolved to ${PROBE_TYPE:?}, expected cas" >&2
 	exit 1
@@ -227,8 +267,8 @@ KEY_RESP="$(curl -fsS -X POST "${BASE_URL}/snowy/api/v1/keys" \
 	-H "Authorization: Bearer ${ADMIN_TOKEN}" \
 	-H "Content-Type: application/json" \
 	-d '{"name":"tigris-conformance","grants":"inherit","default_bucket_type":"cas"}')"
-ACCESS_KEY_ID="$(printf '%s' "$KEY_RESP" | jq -er '.credential.access_key_id')"
-SECRET_ACCESS_KEY="$(printf '%s' "$KEY_RESP" | jq -er '.secret_access_key')"
+ACCESS_KEY_ID="$(printf '%s' "$KEY_RESP" | "$JQ_BIN" -er '.credential.access_key_id')"
+SECRET_ACCESS_KEY="$(printf '%s' "$KEY_RESP" | "$JQ_BIN" -er '.secret_access_key')"
 
 suite_rc=0
 if [[ "$USE_PREBAKED_TIGRIS" -eq 1 ]]; then
@@ -291,7 +331,7 @@ else
 			NEON_STORAGE_REGION="us-east-1" \
 			NEON_STORAGE_ACCESS_KEY_ID="$ACCESS_KEY_ID" \
 			NEON_STORAGE_SECRET_ACCESS_KEY="$SECRET_ACCESS_KEY" \
-			go run . --output="$RESULTS_FILE"
+			"$GO_BIN" run . --output="$RESULTS_FILE"
 	) || suite_rc=$?
 fi
 

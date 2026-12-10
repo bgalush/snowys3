@@ -29,7 +29,30 @@ CEPH_S3TESTS_DIR="${CEPH_S3TESTS_DIR:-}"
 SNOWY_LISTEN_ADDR="${SNOWY_LISTEN_ADDR:-127.0.0.1:19001}"
 JUNIT_OUT="${JUNIT_OUT:-}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
+JQ_BIN="${JQ_BIN:-jq}"
 PYTEST_VERSION="${PYTEST_VERSION:-8.3.5}"
+
+resolve_tool() {
+	local name="$1"
+	if [[ "$name" == */* ]]; then
+		if [[ -x "$name" ]]; then
+			printf '%s\n' "$name"
+			return 0
+		fi
+		return 1
+	fi
+	if command -v mise >/dev/null 2>&1; then
+		local resolved
+		if resolved="$(mise -C "$REPO_ROOT" which "$name" 2>/dev/null)" && [[ -x "$resolved" ]]; then
+			printf '%s\n' "$resolved"
+			return 0
+		fi
+	fi
+	command -v "$name" 2>/dev/null
+}
+
+PYTHON_BIN="$(resolve_tool "$PYTHON_BIN" || true)"
+JQ_BIN="$(resolve_tool "$JQ_BIN" || true)"
 
 build_exclusion_expr() {
 	local exclusions_path="$1"
@@ -99,6 +122,10 @@ base_sentinels = (
     "s3tests/functional/test_s3.py::test_block_public_policy",
     "s3tests/functional/test_s3.py::test_block_public_restrict_public_buckets",
     "s3tests/functional/test_s3.py::test_put_get_delete_public_block",
+    "s3tests/functional/test_s3.py::test_bucket_create_delete_bucket_ownership",
+    "s3tests/functional/test_s3.py::test_multipart_upload",
+    "s3tests/functional/test_s3.py::test_multipart_upload_small",
+    "s3tests/functional/test_s3.py::test_multipart_reupload_checksum_and_etag",
 )
 versioning_sentinels = (
     "s3tests/functional/test_s3.py::test_versioning_bucket_create_suspend",
@@ -257,8 +284,8 @@ verify_junit_xml() {
 	local backend="$2"
 	local min_executed
 	case "$backend" in
-	cas) min_executed=358 ;;
-	filetree) min_executed=236 ;;
+	cas) min_executed=362 ;;
+	filetree) min_executed=240 ;;
 	*) min_executed=1 ;;
 	esac
 
@@ -329,6 +356,10 @@ esac
 BOOTSTRAP_ONLY=0
 case "${1:-}" in
 	--print-exclusions)
+		if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
+			echo "ERROR: required command not found in PATH: python3" >&2
+			exit 1
+		fi
 		build_exclusion_expr "${2:-${EXCLUSIONS_FILE}}" "$STORAGE_BACKEND"
 		exit 0
 		;;
@@ -343,7 +374,7 @@ case "${1:-}" in
 		;;
 esac
 
-required_cmds=(curl jq "$PYTHON_BIN")
+required_cmds=(curl)
 if [[ "$BOOTSTRAP_ONLY" -eq 0 && -z "$CEPH_S3TESTS_DIR" ]]; then
 	required_cmds+=(git)
 fi
@@ -353,6 +384,14 @@ for cmd in "${required_cmds[@]}"; do
 		exit 1
 	fi
 done
+if [[ -z "$JQ_BIN" || ! -x "$JQ_BIN" ]]; then
+	echo "ERROR: required command not found in PATH: jq" >&2
+	exit 1
+fi
+if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
+	echo "ERROR: required command not found in PATH: python3" >&2
+	exit 1
+fi
 
 if [[ ! -x "$SNOWY_BIN" ]]; then
 	echo "ERROR: snowy binary not executable at $SNOWY_BIN (build with: CGO_ENABLED=0 go build -o target/snowy ./cmd/snowy)" >&2
@@ -458,8 +497,8 @@ LOGIN_JSON="$(snowy_cli login \
 	--password "$ADMIN_PASS" \
 	--no-save \
 	-o json)"
-ADMIN_TOKEN="$(printf '%s' "$LOGIN_JSON" | jq -er '.token')"
-MAIN_USER_ID="$(printf '%s' "$LOGIN_JSON" | jq -er '.user.id | tostring')"
+ADMIN_TOKEN="$(printf '%s' "$LOGIN_JSON" | "$JQ_BIN" -er '.token')"
+MAIN_USER_ID="$(printf '%s' "$LOGIN_JSON" | "$JQ_BIN" -er '.user.id | tostring')"
 
 # Verify SNOWY_SERVER_DEFAULT_BUCKET_TYPE genuinely overrode --dev's memory default.
 PROBE_BUCKET="ceph-${STORAGE_BACKEND}-probe"
@@ -467,7 +506,7 @@ PROBE_JSON="$(snowy_cli bucket create "$PROBE_BUCKET" \
 	--addr "$BASE_URL" \
 	--token "$ADMIN_TOKEN" \
 	-o json)"
-PROBE_TYPE="$(printf '%s' "$PROBE_JSON" | jq -er '.storage_type')"
+PROBE_TYPE="$(printf '%s' "$PROBE_JSON" | "$JQ_BIN" -er '.storage_type')"
 if [[ "$PROBE_TYPE" != "$STORAGE_BACKEND" ]]; then
 	echo "ERROR: default bucket type resolved to ${PROBE_TYPE:?}, expected ${STORAGE_BACKEND}" >&2
 	exit 1
@@ -484,7 +523,7 @@ ALT_USER_JSON="$(snowy_cli user create "$ALT_USER" \
 	--role member \
 	--password "$ALT_PASS" \
 	-o json)"
-ALT_USER_ID="$(printf '%s' "$ALT_USER_JSON" | jq -er '.id | tostring')"
+ALT_USER_ID="$(printf '%s' "$ALT_USER_JSON" | "$JQ_BIN" -er '.id | tostring')"
 
 TENANT_USER_JSON="$(snowy_cli user create "$TENANT_USER" \
 	--addr "$BASE_URL" \
@@ -493,7 +532,7 @@ TENANT_USER_JSON="$(snowy_cli user create "$TENANT_USER" \
 	--role member \
 	--password "$TENANT_PASS" \
 	-o json)"
-TENANT_USER_ID="$(printf '%s' "$TENANT_USER_JSON" | jq -er '.id | tostring')"
+TENANT_USER_ID="$(printf '%s' "$TENANT_USER_JSON" | "$JQ_BIN" -er '.id | tostring')"
 
 MAIN_KEY_JSON="$(snowy_cli key create "ceph-s3tests-main" \
 	--addr "$BASE_URL" \
@@ -501,8 +540,8 @@ MAIN_KEY_JSON="$(snowy_cli key create "ceph-s3tests-main" \
 	--grants inherit \
 	--default-bucket-type "$STORAGE_BACKEND" \
 	-o json)"
-MAIN_ACCESS_KEY="$(printf '%s' "$MAIN_KEY_JSON" | jq -er '.credential.access_key_id')"
-MAIN_SECRET_KEY="$(printf '%s' "$MAIN_KEY_JSON" | jq -er '.secret_access_key')"
+MAIN_ACCESS_KEY="$(printf '%s' "$MAIN_KEY_JSON" | "$JQ_BIN" -er '.credential.access_key_id')"
+MAIN_SECRET_KEY="$(printf '%s' "$MAIN_KEY_JSON" | "$JQ_BIN" -er '.secret_access_key')"
 
 ALT_KEY_JSON="$(snowy_cli key create "ceph-s3tests-alt" \
 	--addr "$BASE_URL" \
@@ -511,8 +550,8 @@ ALT_KEY_JSON="$(snowy_cli key create "ceph-s3tests-alt" \
 	--grants inherit \
 	--default-bucket-type "$STORAGE_BACKEND" \
 	-o json)"
-ALT_ACCESS_KEY="$(printf '%s' "$ALT_KEY_JSON" | jq -er '.credential.access_key_id')"
-ALT_SECRET_KEY="$(printf '%s' "$ALT_KEY_JSON" | jq -er '.secret_access_key')"
+ALT_ACCESS_KEY="$(printf '%s' "$ALT_KEY_JSON" | "$JQ_BIN" -er '.credential.access_key_id')"
+ALT_SECRET_KEY="$(printf '%s' "$ALT_KEY_JSON" | "$JQ_BIN" -er '.secret_access_key')"
 
 TENANT_KEY_JSON="$(snowy_cli key create "ceph-s3tests-tenant" \
 	--addr "$BASE_URL" \
@@ -521,8 +560,8 @@ TENANT_KEY_JSON="$(snowy_cli key create "ceph-s3tests-tenant" \
 	--grants inherit \
 	--default-bucket-type "$STORAGE_BACKEND" \
 	-o json)"
-TENANT_ACCESS_KEY="$(printf '%s' "$TENANT_KEY_JSON" | jq -er '.credential.access_key_id')"
-TENANT_SECRET_KEY="$(printf '%s' "$TENANT_KEY_JSON" | jq -er '.secret_access_key')"
+TENANT_ACCESS_KEY="$(printf '%s' "$TENANT_KEY_JSON" | "$JQ_BIN" -er '.credential.access_key_id')"
+TENANT_SECRET_KEY="$(printf '%s' "$TENANT_KEY_JSON" | "$JQ_BIN" -er '.secret_access_key')"
 
 (
 	umask 077

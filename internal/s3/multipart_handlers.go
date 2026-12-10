@@ -329,7 +329,7 @@ func (rc *requestContext) handleCompleteMultipartUpload() error {
 	}
 
 	custAlg, custKey, custMD5 := sseCustomerParams(ssec)
-	obj, err := rc.svc.Store.CompleteMultipartUpload(rc.ctx(), storage.CompleteMultipartUploadInput{
+	obj, replayed, err := rc.svc.Store.CompleteMultipartUploadWithStatus(rc.ctx(), storage.CompleteMultipartUploadInput{
 		Bucket:                    bkt.Name,
 		Key:                       rc.target.Key,
 		UploadID:                  uploadID,
@@ -348,7 +348,9 @@ func (rc *requestContext) handleCompleteMultipartUpload() error {
 
 	rc.audit.bytesIn = obj.Size
 	rc.recordAuditObject(obj)
-	rc.emitObjectCreatedNotification(bkt, storage.EmittedObjectCreatedCompleteMultipartUpload, obj)
+	if !replayed {
+		rc.emitObjectCreatedNotification(bkt, storage.EmittedObjectCreatedCompleteMultipartUpload, obj)
+	}
 	rc.w.Header().Set("ETag", QuoteETag(obj.ETag))
 	setWriteVersionHeader(rc.w, bkt, obj.VersionID)
 	if obj.SSECustomerAlgorithm != "" {

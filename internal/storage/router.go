@@ -7,6 +7,7 @@ import (
 	"io"
 	"reflect"
 
+	"go.laravel.com/date"
 	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/internal/naming"
@@ -22,6 +23,7 @@ type Store struct {
 	filetree     CoreBackend
 	memory       CoreBackend
 	bucketConfig *sqliteBucketConfigStore
+	completedMP  *completedMultipartCache
 }
 
 var (
@@ -52,6 +54,7 @@ func NewStore(casBackend, filetreeBackend, memoryBackend CoreBackend) *Store {
 		filetree:     filetreeBackend,
 		memory:       memoryBackend,
 		bucketConfig: newSQLiteBucketConfigStore(gate),
+		completedMP:  newCompletedMultipartCache(),
 	}
 }
 
@@ -257,7 +260,11 @@ func (s *Store) TryAtomicPurgeBucket(ctx context.Context, name string, bypassGov
 	if !ok {
 		return false, nil
 	}
-	return true, purger.PurgeBucket(ctx, name, bypassGovernance)
+	if err := purger.PurgeBucket(ctx, name, bypassGovernance); err != nil {
+		return true, err
+	}
+	s.completedMP.invalidateBucket(name)
+	return true, nil
 }
 
 // DeleteBucket resolves the bucket's storage backend and deletes the empty bucket.
@@ -266,7 +273,11 @@ func (s *Store) DeleteBucket(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	return b.DeleteBucket(ctx, name)
+	if err := b.DeleteBucket(ctx, name); err != nil {
+		return err
+	}
+	s.completedMP.invalidateBucket(name)
+	return nil
 }
 
 // SetBucketVersioning validates status and updates bucket versioning state for backends
@@ -298,7 +309,14 @@ func (s *Store) PutObject(ctx context.Context, in PutObjectInput) (Object, error
 	if err != nil {
 		return Object{}, err
 	}
-	return b.PutObject(ctx, in)
+	obj, err := b.PutObject(ctx, in)
+	if err != nil {
+		return Object{}, err
+	}
+	if obj.VersionID == "" || obj.VersionID == NullVersionID {
+		s.completedMP.invalidateKey(in.Bucket, in.Key, "")
+	}
+	return obj, nil
 }
 
 // GetObject routes object reads to the bucket's backend.
@@ -334,7 +352,12 @@ func (s *Store) DeleteObject(ctx context.Context, in DeleteObjectInput) (DeleteO
 	if err != nil {
 		return DeleteObjectOutput{}, err
 	}
-	return b.DeleteObject(ctx, in)
+	out, err := b.DeleteObject(ctx, in)
+	if err != nil {
+		return DeleteObjectOutput{}, err
+	}
+	s.completedMP.invalidateKey(in.Bucket, in.Key, in.VersionID)
+	return out, nil
 }
 
 // ListObjectsV2 routes object listing to the bucket's backend.
@@ -358,6 +381,14 @@ func (s *Store) ListObjectVersions(ctx context.Context, in ListObjectVersionsInp
 // CopyObject dispatches intra-cas and intra-memory copies zero-copy, and streams cross-kind
 // and filetree->filetree copies from source GetObject into destination PutObject.
 func (s *Store) CopyObject(ctx context.Context, in CopyObjectInput) (Object, error) {
+	obj, err := s.copyObject(ctx, in)
+	if err == nil && (obj.VersionID == "" || obj.VersionID == NullVersionID) {
+		s.completedMP.invalidateKey(in.DestBucket, in.DestKey, "")
+	}
+	return obj, err
+}
+
+func (s *Store) copyObject(ctx context.Context, in CopyObjectInput) (Object, error) {
 	replaceTags, err := ParseTaggingDirective(in.TaggingDirective)
 	if err != nil {
 		return Object{}, err
@@ -518,7 +549,13 @@ func (s *Store) RenameObject(ctx context.Context, in RenameObjectInput) (Object,
 	}
 	in.Bucket = bucketName
 	in.SourceBucket = bucketName
-	return b.RenameObject(ctx, in)
+	obj, err := b.RenameObject(ctx, in)
+	if err != nil {
+		return Object{}, err
+	}
+	s.completedMP.invalidateKey(bucketName, in.SourceKey, "")
+	s.completedMP.invalidateKey(bucketName, in.DestKey, "")
+	return obj, nil
 }
 
 // CreateMultipartUpload routes multipart upload creation to the bucket's backend.
@@ -617,13 +654,36 @@ func (s *Store) UploadPartCopy(ctx context.Context, in UploadPartCopyInput) (Mul
 	return part, nil
 }
 
-// CompleteMultipartUpload routes multipart completion to the bucket's backend.
+// CompleteMultipartUpload routes multipart completion to the bucket's backend
+// with bounded idempotent retry support for identical retries.
 func (s *Store) CompleteMultipartUpload(ctx context.Context, in CompleteMultipartUploadInput) (Object, error) {
+	obj, _, err := s.CompleteMultipartUploadWithStatus(ctx, in)
+	return obj, err
+}
+
+// CompleteMultipartUploadWithStatus completes a multipart upload and reports via replayed
+// whether the response was served idempotently from a recent identical completion.
+func (s *Store) CompleteMultipartUploadWithStatus(ctx context.Context, in CompleteMultipartUploadInput) (Object, bool, error) {
 	b, err := s.resolveBucketBackend(ctx, in.Bucket)
 	if err != nil {
-		return Object{}, err
+		return Object{}, false, err
 	}
-	return b.CompleteMultipartUpload(ctx, in)
+	obj, err := b.CompleteMultipartUpload(ctx, in)
+	if err == nil {
+		if obj.VersionID == "" || obj.VersionID == NullVersionID {
+			s.completedMP.invalidateKey(in.Bucket, in.Key, "")
+		}
+		s.completedMP.record(date.Now(ctx).UTC(), in.Bucket, in, obj)
+		return obj, false, nil
+	}
+	if errors.Is(err, ErrNoSuchUpload) {
+		if bkt, bErr := b.GetBucket(ctx, in.Bucket); bErr == nil {
+			if replayedObj, replayErr, hit := s.completedMP.lookup(date.Now(ctx).UTC(), bkt.ID, in); hit {
+				return replayedObj, true, replayErr
+			}
+		}
+	}
+	return Object{}, false, err
 }
 
 // AbortMultipartUpload routes multipart abort to the bucket's backend.
@@ -1095,6 +1155,54 @@ func (s *Store) DeleteBucketNotification(ctx context.Context, bucket string) err
 	}
 	if cfgB, ok := b.(BucketConfigBackend); ok {
 		return cfgB.DeleteBucketNotification(ctx, bucket)
+	}
+	return ErrNoSuchBucket
+}
+
+// GetBucketOwnershipControls returns bucket Object Ownership controls or ErrOwnershipControlsNotFound.
+func (s *Store) GetBucketOwnershipControls(ctx context.Context, bucket string) (string, error) {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return "", err
+	}
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.getBucketOwnershipControls(ctx, bucket)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.GetBucketOwnershipControls(ctx, bucket)
+	}
+	return "", ErrOwnershipControlsNotFound
+}
+
+// PutBucketOwnershipControls validates and persists bucket Object Ownership controls.
+func (s *Store) PutBucketOwnershipControls(ctx context.Context, bucket string, ownership string) error {
+	if ownership != ObjectOwnershipBucketOwnerEnforced {
+		return fmt.Errorf("%w: unsupported object ownership %q", ErrInvalidArgument, ownership)
+	}
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.putBucketOwnershipControls(ctx, bucket, b, ownership)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.PutBucketOwnershipControls(ctx, bucket, ownership)
+	}
+	return ErrNoSuchBucket
+}
+
+// DeleteBucketOwnershipControls clears bucket Object Ownership controls idempotently.
+func (s *Store) DeleteBucketOwnershipControls(ctx context.Context, bucket string) error {
+	b, err := s.resolveBucketBackend(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	if s.useSQLiteBucketConfig(b) {
+		return s.bucketConfig.deleteBucketOwnershipControls(ctx, bucket, b)
+	}
+	if cfgB, ok := b.(BucketConfigBackend); ok {
+		return cfgB.DeleteBucketOwnershipControls(ctx, bucket)
 	}
 	return ErrNoSuchBucket
 }

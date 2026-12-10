@@ -26,6 +26,7 @@ type SQLiteBucketRow struct {
 	PublicAccessBlockConfig string    `db:"public_access_block_config"`
 	WebsiteConfig           string    `db:"website_config"`
 	NotificationConfig      string    `db:"notification_config"`
+	OwnershipControls       *string   `db:"ownership_controls"`
 	TagsJSON                string    `db:"tags_json"`
 	LifecycleJSON           *string   `db:"lifecycle_json"`
 	MaxBytes                int64     `db:"max_bytes"`
@@ -41,7 +42,7 @@ const sqliteBucketSelectColumns = `
 	id, name, storage_type, owner_id, anonymous_access, cors_rules,
 	versioning_status, object_lock_enabled, object_lock_default_mode,
 	object_lock_default_days, object_lock_default_years, default_sse_algorithm,
-	public_access_block_config, website_config, notification_config, tags_json,
+	public_access_block_config, website_config, notification_config, ownership_controls, tags_json,
 	lifecycle_json, max_bytes, max_objects, logical_bytes, object_count, dirty_scan,
 	created_at, updated_at
 `
@@ -68,6 +69,10 @@ func (r SQLiteBucketRow) ToBucket() (Bucket, error) {
 	if err != nil {
 		return Bucket{}, err
 	}
+	var ownershipControls string
+	if r.OwnershipControls != nil {
+		ownershipControls = *r.OwnershipControls
+	}
 	return Bucket{
 		ID:                  r.ID,
 		Name:                r.Name,
@@ -82,6 +87,7 @@ func (r SQLiteBucketRow) ToBucket() (Bucket, error) {
 		PublicAccessBlock:   pab,
 		WebsiteConfig:       websiteCfg,
 		NotificationConfig:  r.NotificationConfig,
+		OwnershipControls:   ownershipControls,
 		LifecycleJSON:       lifecycle,
 		MaxBytes:            r.MaxBytes,
 		MaxObjects:          r.MaxObjects,

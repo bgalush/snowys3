@@ -23,69 +23,71 @@ const (
 
 // Bounded S3 operation label values.
 const (
-	S3OpListBuckets                = "ListBuckets"
-	S3OpCreateBucket               = "CreateBucket"
-	S3OpDeleteBucket               = "DeleteBucket"
-	S3OpHeadBucket                 = "HeadBucket"
-	S3OpGetBucketLocation          = "GetBucketLocation"
-	S3OpGetBucketVersioning        = "GetBucketVersioning"
-	S3OpPutBucketVersioning        = "PutBucketVersioning"
-	S3OpListObjectVersions         = "ListObjectVersions"
-	S3OpGetBucketPolicy            = "GetBucketPolicy"
-	S3OpPutBucketPolicy            = "PutBucketPolicy"
-	S3OpDeleteBucketPolicy         = "DeleteBucketPolicy"
-	S3OpGetBucketCORS              = "GetBucketCors"
-	S3OpPutBucketCORS              = "PutBucketCors"
-	S3OpDeleteBucketCORS           = "DeleteBucketCors"
-	S3OpGetBucketOwnershipControls = "GetBucketOwnershipControls"
-	S3OpGetBucketLifecycle         = "GetBucketLifecycleConfiguration"
-	S3OpPutBucketLifecycle         = "PutBucketLifecycleConfiguration"
-	S3OpDeleteBucketLifecycle      = "DeleteBucketLifecycle"
-	S3OpGetBucketTagging           = "GetBucketTagging"
-	S3OpPutBucketTagging           = "PutBucketTagging"
-	S3OpDeleteBucketTagging        = "DeleteBucketTagging"
-	S3OpGetObjectLockConfiguration = "GetObjectLockConfiguration"
-	S3OpPutObjectLockConfiguration = "PutObjectLockConfiguration"
-	S3OpGetBucketEncryption        = "GetBucketEncryption"
-	S3OpPutBucketEncryption        = "PutBucketEncryption"
-	S3OpDeleteBucketEncryption     = "DeleteBucketEncryption"
-	S3OpGetPublicAccessBlock       = "GetPublicAccessBlock"
-	S3OpPutPublicAccessBlock       = "PutPublicAccessBlock"
-	S3OpDeletePublicAccessBlock    = "DeletePublicAccessBlock"
-	S3OpGetBucketPolicyStatus      = "GetBucketPolicyStatus"
-	S3OpGetBucketWebsite           = "GetBucketWebsite"
-	S3OpPutBucketWebsite           = "PutBucketWebsite"
-	S3OpDeleteBucketWebsite        = "DeleteBucketWebsite"
-	S3OpWebsiteServe               = "WebsiteServe"
-	S3OpGetBucketNotification      = "GetBucketNotificationConfiguration"
-	S3OpPutBucketNotification      = "PutBucketNotificationConfiguration"
-	S3OpListObjects                = "ListObjects"
-	S3OpListObjectsV2              = "ListObjectsV2"
-	S3OpPutObject                  = "PutObject"
-	S3OpPostObject                 = "PostObject"
-	S3OpGetObject                  = "GetObject"
-	S3OpHeadObject                 = "HeadObject"
-	S3OpGetObjectAttributes        = "GetObjectAttributes"
-	S3OpDeleteObject               = "DeleteObject"
-	S3OpDeleteObjects              = "DeleteObjects"
-	S3OpCopyObject                 = "CopyObject"
-	S3OpRenameObject               = "RenameObject"
-	S3OpGetObjectTagging           = "GetObjectTagging"
-	S3OpPutObjectTagging           = "PutObjectTagging"
-	S3OpDeleteObjectTagging        = "DeleteObjectTagging"
-	S3OpGetObjectRetention         = "GetObjectRetention"
-	S3OpPutObjectRetention         = "PutObjectRetention"
-	S3OpGetObjectLegalHold         = "GetObjectLegalHold"
-	S3OpPutObjectLegalHold         = "PutObjectLegalHold"
-	S3OpCreateMultipartUpload      = "CreateMultipartUpload"
-	S3OpUploadPart                 = "UploadPart"
-	S3OpUploadPartCopy             = "UploadPartCopy"
-	S3OpCompleteMultipartUpload    = "CompleteMultipartUpload"
-	S3OpAbortMultipartUpload       = "AbortMultipartUpload"
-	S3OpListMultipartUploads       = "ListMultipartUploads"
-	S3OpListParts                  = "ListParts"
-	S3OpOptions                    = "Options"
-	S3OpUnknown                    = "Unknown"
+	S3OpListBuckets                   = "ListBuckets"
+	S3OpCreateBucket                  = "CreateBucket"
+	S3OpDeleteBucket                  = "DeleteBucket"
+	S3OpHeadBucket                    = "HeadBucket"
+	S3OpGetBucketLocation             = "GetBucketLocation"
+	S3OpGetBucketVersioning           = "GetBucketVersioning"
+	S3OpPutBucketVersioning           = "PutBucketVersioning"
+	S3OpListObjectVersions            = "ListObjectVersions"
+	S3OpGetBucketPolicy               = "GetBucketPolicy"
+	S3OpPutBucketPolicy               = "PutBucketPolicy"
+	S3OpDeleteBucketPolicy            = "DeleteBucketPolicy"
+	S3OpGetBucketCORS                 = "GetBucketCors"
+	S3OpPutBucketCORS                 = "PutBucketCors"
+	S3OpDeleteBucketCORS              = "DeleteBucketCors"
+	S3OpGetBucketOwnershipControls    = "GetBucketOwnershipControls"
+	S3OpPutBucketOwnershipControls    = "PutBucketOwnershipControls"
+	S3OpDeleteBucketOwnershipControls = "DeleteBucketOwnershipControls"
+	S3OpGetBucketLifecycle            = "GetBucketLifecycleConfiguration"
+	S3OpPutBucketLifecycle            = "PutBucketLifecycleConfiguration"
+	S3OpDeleteBucketLifecycle         = "DeleteBucketLifecycle"
+	S3OpGetBucketTagging              = "GetBucketTagging"
+	S3OpPutBucketTagging              = "PutBucketTagging"
+	S3OpDeleteBucketTagging           = "DeleteBucketTagging"
+	S3OpGetObjectLockConfiguration    = "GetObjectLockConfiguration"
+	S3OpPutObjectLockConfiguration    = "PutObjectLockConfiguration"
+	S3OpGetBucketEncryption           = "GetBucketEncryption"
+	S3OpPutBucketEncryption           = "PutBucketEncryption"
+	S3OpDeleteBucketEncryption        = "DeleteBucketEncryption"
+	S3OpGetPublicAccessBlock          = "GetPublicAccessBlock"
+	S3OpPutPublicAccessBlock          = "PutPublicAccessBlock"
+	S3OpDeletePublicAccessBlock       = "DeletePublicAccessBlock"
+	S3OpGetBucketPolicyStatus         = "GetBucketPolicyStatus"
+	S3OpGetBucketWebsite              = "GetBucketWebsite"
+	S3OpPutBucketWebsite              = "PutBucketWebsite"
+	S3OpDeleteBucketWebsite           = "DeleteBucketWebsite"
+	S3OpWebsiteServe                  = "WebsiteServe"
+	S3OpGetBucketNotification         = "GetBucketNotificationConfiguration"
+	S3OpPutBucketNotification         = "PutBucketNotificationConfiguration"
+	S3OpListObjects                   = "ListObjects"
+	S3OpListObjectsV2                 = "ListObjectsV2"
+	S3OpPutObject                     = "PutObject"
+	S3OpPostObject                    = "PostObject"
+	S3OpGetObject                     = "GetObject"
+	S3OpHeadObject                    = "HeadObject"
+	S3OpGetObjectAttributes           = "GetObjectAttributes"
+	S3OpDeleteObject                  = "DeleteObject"
+	S3OpDeleteObjects                 = "DeleteObjects"
+	S3OpCopyObject                    = "CopyObject"
+	S3OpRenameObject                  = "RenameObject"
+	S3OpGetObjectTagging              = "GetObjectTagging"
+	S3OpPutObjectTagging              = "PutObjectTagging"
+	S3OpDeleteObjectTagging           = "DeleteObjectTagging"
+	S3OpGetObjectRetention            = "GetObjectRetention"
+	S3OpPutObjectRetention            = "PutObjectRetention"
+	S3OpGetObjectLegalHold            = "GetObjectLegalHold"
+	S3OpPutObjectLegalHold            = "PutObjectLegalHold"
+	S3OpCreateMultipartUpload         = "CreateMultipartUpload"
+	S3OpUploadPart                    = "UploadPart"
+	S3OpUploadPartCopy                = "UploadPartCopy"
+	S3OpCompleteMultipartUpload       = "CompleteMultipartUpload"
+	S3OpAbortMultipartUpload          = "AbortMultipartUpload"
+	S3OpListMultipartUploads          = "ListMultipartUploads"
+	S3OpListParts                     = "ListParts"
+	S3OpOptions                       = "Options"
+	S3OpUnknown                       = "Unknown"
 )
 
 // Bounded S3 operation status label values.
@@ -178,69 +180,71 @@ var allowedHTTPMethods = map[string]struct{}{
 }
 
 var allowedS3Operations = map[string]struct{}{
-	S3OpListBuckets:                {},
-	S3OpCreateBucket:               {},
-	S3OpDeleteBucket:               {},
-	S3OpHeadBucket:                 {},
-	S3OpGetBucketLocation:          {},
-	S3OpGetBucketVersioning:        {},
-	S3OpPutBucketVersioning:        {},
-	S3OpListObjectVersions:         {},
-	S3OpGetBucketPolicy:            {},
-	S3OpPutBucketPolicy:            {},
-	S3OpDeleteBucketPolicy:         {},
-	S3OpGetBucketCORS:              {},
-	S3OpPutBucketCORS:              {},
-	S3OpDeleteBucketCORS:           {},
-	S3OpGetBucketOwnershipControls: {},
-	S3OpGetBucketLifecycle:         {},
-	S3OpPutBucketLifecycle:         {},
-	S3OpDeleteBucketLifecycle:      {},
-	S3OpGetBucketTagging:           {},
-	S3OpPutBucketTagging:           {},
-	S3OpDeleteBucketTagging:        {},
-	S3OpGetObjectLockConfiguration: {},
-	S3OpPutObjectLockConfiguration: {},
-	S3OpGetBucketEncryption:        {},
-	S3OpPutBucketEncryption:        {},
-	S3OpDeleteBucketEncryption:     {},
-	S3OpGetPublicAccessBlock:       {},
-	S3OpPutPublicAccessBlock:       {},
-	S3OpDeletePublicAccessBlock:    {},
-	S3OpGetBucketPolicyStatus:      {},
-	S3OpGetBucketWebsite:           {},
-	S3OpPutBucketWebsite:           {},
-	S3OpDeleteBucketWebsite:        {},
-	S3OpWebsiteServe:               {},
-	S3OpGetBucketNotification:      {},
-	S3OpPutBucketNotification:      {},
-	S3OpListObjects:                {},
-	S3OpListObjectsV2:              {},
-	S3OpPutObject:                  {},
-	S3OpPostObject:                 {},
-	S3OpGetObject:                  {},
-	S3OpHeadObject:                 {},
-	S3OpGetObjectAttributes:        {},
-	S3OpDeleteObject:               {},
-	S3OpDeleteObjects:              {},
-	S3OpCopyObject:                 {},
-	S3OpRenameObject:               {},
-	S3OpGetObjectTagging:           {},
-	S3OpPutObjectTagging:           {},
-	S3OpDeleteObjectTagging:        {},
-	S3OpGetObjectRetention:         {},
-	S3OpPutObjectRetention:         {},
-	S3OpGetObjectLegalHold:         {},
-	S3OpPutObjectLegalHold:         {},
-	S3OpCreateMultipartUpload:      {},
-	S3OpUploadPart:                 {},
-	S3OpUploadPartCopy:             {},
-	S3OpCompleteMultipartUpload:    {},
-	S3OpAbortMultipartUpload:       {},
-	S3OpListMultipartUploads:       {},
-	S3OpListParts:                  {},
-	S3OpOptions:                    {},
-	S3OpUnknown:                    {},
+	S3OpListBuckets:                   {},
+	S3OpCreateBucket:                  {},
+	S3OpDeleteBucket:                  {},
+	S3OpHeadBucket:                    {},
+	S3OpGetBucketLocation:             {},
+	S3OpGetBucketVersioning:           {},
+	S3OpPutBucketVersioning:           {},
+	S3OpListObjectVersions:            {},
+	S3OpGetBucketPolicy:               {},
+	S3OpPutBucketPolicy:               {},
+	S3OpDeleteBucketPolicy:            {},
+	S3OpGetBucketCORS:                 {},
+	S3OpPutBucketCORS:                 {},
+	S3OpDeleteBucketCORS:              {},
+	S3OpGetBucketOwnershipControls:    {},
+	S3OpPutBucketOwnershipControls:    {},
+	S3OpDeleteBucketOwnershipControls: {},
+	S3OpGetBucketLifecycle:            {},
+	S3OpPutBucketLifecycle:            {},
+	S3OpDeleteBucketLifecycle:         {},
+	S3OpGetBucketTagging:              {},
+	S3OpPutBucketTagging:              {},
+	S3OpDeleteBucketTagging:           {},
+	S3OpGetObjectLockConfiguration:    {},
+	S3OpPutObjectLockConfiguration:    {},
+	S3OpGetBucketEncryption:           {},
+	S3OpPutBucketEncryption:           {},
+	S3OpDeleteBucketEncryption:        {},
+	S3OpGetPublicAccessBlock:          {},
+	S3OpPutPublicAccessBlock:          {},
+	S3OpDeletePublicAccessBlock:       {},
+	S3OpGetBucketPolicyStatus:         {},
+	S3OpGetBucketWebsite:              {},
+	S3OpPutBucketWebsite:              {},
+	S3OpDeleteBucketWebsite:           {},
+	S3OpWebsiteServe:                  {},
+	S3OpGetBucketNotification:         {},
+	S3OpPutBucketNotification:         {},
+	S3OpListObjects:                   {},
+	S3OpListObjectsV2:                 {},
+	S3OpPutObject:                     {},
+	S3OpPostObject:                    {},
+	S3OpGetObject:                     {},
+	S3OpHeadObject:                    {},
+	S3OpGetObjectAttributes:           {},
+	S3OpDeleteObject:                  {},
+	S3OpDeleteObjects:                 {},
+	S3OpCopyObject:                    {},
+	S3OpRenameObject:                  {},
+	S3OpGetObjectTagging:              {},
+	S3OpPutObjectTagging:              {},
+	S3OpDeleteObjectTagging:           {},
+	S3OpGetObjectRetention:            {},
+	S3OpPutObjectRetention:            {},
+	S3OpGetObjectLegalHold:            {},
+	S3OpPutObjectLegalHold:            {},
+	S3OpCreateMultipartUpload:         {},
+	S3OpUploadPart:                    {},
+	S3OpUploadPartCopy:                {},
+	S3OpCompleteMultipartUpload:       {},
+	S3OpAbortMultipartUpload:          {},
+	S3OpListMultipartUploads:          {},
+	S3OpListParts:                     {},
+	S3OpOptions:                       {},
+	S3OpUnknown:                       {},
 }
 
 var allowedS3Statuses = map[string]struct{}{

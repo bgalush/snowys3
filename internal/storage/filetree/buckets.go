@@ -59,6 +59,7 @@ func (fb *FiletreeBackend) CreateBucket(ctx context.Context, in storage.CreateBu
 			"anonymous_access":           string(access),
 			"cors_rules":                 sqlitecommon.OptionalStringPtr(in.CORSRules),
 			"public_access_block_config": pabJSON,
+			"ownership_controls":         storage.ObjectOwnershipBucketOwnerEnforced,
 			"max_bytes":                  in.MaxBytes,
 			"max_objects":                in.MaxObjects,
 			"logical_bytes":              0,

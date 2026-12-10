@@ -43,7 +43,7 @@ RUN mise trust /tmp/mise-root/mise.toml \
     && mapfile -t repo_tools < <( \
         mise -C /tmp/mise-root ls --local --json | jq -r 'to_entries[] | "\(.key)@\(.value[0].requested_version)"' \
     ) \
-    && mise use -g "${repo_tools[@]}" python@3.12 \
+    && mise use -g "${repo_tools[@]}" \
     && mise reshim \
     && (cd /tmp/gomod && go mod download) \
     && mkdir -p /home/runner/.local/bin /home/runner/.local/share \
