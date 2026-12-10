@@ -15,7 +15,7 @@ Defines SnowyS3's public GitHub pull request workflow, Conventional Commit and `
 
 #### Scenario: CI executes pinned linter and vulnerability scanner versions
 - **WHEN** pull request CI runs `.github/workflows/ci.yml`
-- **THEN** `golangci-lint` (matching root `mise.toml`) and `govulncheck` run at explicitly pinned versions, using pre-baked runner binaries when present and falling back cleanly when absent
+- **THEN** `golangci-lint` and `govulncheck` (matching root `mise.toml`) run at explicitly pinned versions, using pre-baked runner binaries when present and falling back cleanly when absent
 
 #### Scenario: CI race-test job covers every Go package without blind spots
 - **WHEN** a pull request adds a new Go package and triggers `.github/workflows/ci.yml`
@@ -37,10 +37,10 @@ Pull request review automation (`.github/workflows/opencode-review.yml`) SHALL e
 - **THEN** `/oc-deep` (and `/oc` or `/opencode` on release or `deep-review`-labeled PRs) runs `opencode-go/glm-5.3`, while `/oc` or `/opencode` on standard PRs runs `opencode-go/muse-ember-1.1-free`
 
 ### Requirement: Mise-Managed Custom ARC Runner Image
-The custom ARC runner image (`docker/actions-runner/Dockerfile`, rebuilt by `.github/workflows/runner-image.yml` on `main` changes to runner files, manifests, `go.mod`/`go.sum`, or `run_tigris.sh`) SHALL install `mise`, pre-bake repo-pinned tools plus CI tools (`govulncheck`, `node`, `openspec`, `python`), pre-download `GOMODCACHE`, and pre-build the pinned `tigris-s3-compat` binary while keeping root `mise.toml` Go-only.
+The custom ARC runner image (`docker/actions-runner/Dockerfile`, rebuilt by `.github/workflows/runner-image.yml` on `main` changes to runner files, `mise.toml`, `go.mod`/`go.sum`, or `run_tigris.sh`) SHALL install `mise`, pre-bake all repo-pinned tools from root `mise.toml` plus CI-only `python`, pre-download `GOMODCACHE`, and pre-build the pinned `tigris-s3-compat` binary.
 
 #### Scenario: Runner image stays synchronized with repository mise manifests and dependencies
-- **WHEN** `mise.toml`, `site/mise.toml`, `go.mod`, `go.sum`, or `tests/conformance/run_tigris.sh` is updated on `main`
+- **WHEN** `mise.toml`, `go.mod`, `go.sum`, or `tests/conformance/run_tigris.sh` is updated on `main`
 - **THEN** `.github/workflows/runner-image.yml` rebuilds and pushes `ghcr.io/bgalush/snowys3-runner` with the updated repo-pinned tool versions, pre-baked `GOMODCACHE`, and pinned `tigris-s3-compat` binary verified before push
 
 ### Requirement: Automated Release PRs and Changelogs via Release Please
@@ -69,8 +69,8 @@ On every release created by `release-please`, the release workflow SHALL publish
 - **THEN** default startup uses `/data` via `CMD`, and `docker run ... serve --dev` starts cleanly without passing `-e SNOWY_SERVER_DATA_DIR=`
 
 ### Requirement: Node-Free Hugo and Hextra Documentation on GitHub Pages
-Public project documentation (`site/`, built with Hugo + Hextra and zero Node.js dependencies) SHALL deploy automatically via GitHub Actions to GitHub Pages and MUST NOT be `//go:embed`ded into `snowy`. Hugo tooling (`hugo-extended`) MUST live in `site/mise.toml` (keeping root `mise.toml` Go-only) so `go build ./cmd/snowy` and root `mise run check` require only the Go toolchain.
+Public project documentation (`site/`, built with Hugo + Hextra and zero Node.js dependencies) SHALL deploy automatically via GitHub Actions to GitHub Pages and MUST NOT be `//go:embed`ded into `snowy`. Hugo tooling (`hugo-extended`) SHALL be pinned in root `mise.toml` alongside the repo's other developer tools while `go build ./cmd/snowy` remains independent of Hugo and Node.js.
 
-#### Scenario: Building snowy binary does not require Hugo installed
-- **WHEN** a contributor runs `CGO_ENABLED=0 go build ./cmd/snowy` or `mise run check` on a machine without Hugo installed
-- **THEN** compilation and repository checks succeed using only Go tools while `site/mise.toml` and GitHub Actions independently build `site/` and publish it to GitHub Pages
+#### Scenario: Building snowy binary does not require Hugo or Node.js installed
+- **WHEN** a contributor runs `CGO_ENABLED=0 go build ./cmd/snowy` on a machine with only the Go toolchain installed
+- **THEN** compilation succeeds without Hugo or Node.js while root `mise.toml` and GitHub Actions independently build `site/` and publish it to GitHub Pages
