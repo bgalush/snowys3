@@ -1712,3 +1712,108 @@ func createServerUserAndToken(t *testing.T, srv *server.Server, adminToken, user
 	}
 	return out.Token
 }
+
+func TestCleanShutdownCheckpointsWALForOfflineCopy(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	srv, err := newTestServer(t, context.Background(), server.Config{
+		Storage: snowycfg.StorageConfig{DataDir: dataDir},
+		Maintenance: snowycfg.MaintenanceConfig{
+			DisableBackgroundWorkers: true,
+			DisableShutdownBackup:    true,
+		},
+		Telemetry: snowycfg.TelemetryConfig{
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+
+	ctx := srv.App.Context(context.Background())
+	// Disable auto-checkpoint so writes accumulate strictly in the WAL until clean shutdown!
+	if _, err := db.Exec(ctx, "PRAGMA wal_autocheckpoint = 0"); err != nil {
+		_ = srv.Close()
+		t.Fatalf("disable wal_autocheckpoint: %v", err)
+	}
+	svc := services.From(ctx)
+	if _, err := svc.Store.CreateBucket(ctx, storage.CreateBucketInput{
+		Name:        "wal-hygiene-bucket",
+		StorageType: storage.StorageCAS,
+	}); err != nil {
+		_ = srv.Close()
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	// Confirm uncommitted WAL frames currently exist on disk before clean stop.
+	walBefore, err := os.ReadFile(srv.Dirs.DBPath() + "-wal")
+	if err != nil || len(walBefore) == 0 {
+		_ = srv.Close()
+		t.Fatalf("expected non-empty -wal before shutdown, err=%v len=%d", err, len(walBefore))
+	}
+
+	// Run full ServeListener clean shutdown sequence (cancel context -> drain -> checkpoint -> close -> unlock).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = srv.Close()
+		t.Fatalf("net.Listen: %v", err)
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ServeListener(runCtx, ln)
+	}()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("ServeListener clean shutdown: %v", err)
+	}
+
+	// After clean shutdown, -wal must be absent or 0 bytes.
+	if info, statErr := os.Stat(srv.Dirs.DBPath() + "-wal"); statErr == nil && info.Size() != 0 {
+		t.Fatalf("expected -wal truncated or removed after clean shutdown, got size %d", info.Size())
+	}
+
+	// Copy ONLY snowy.sqlite (no -wal/-shm) to an isolated temp directory and verify the bucket survived!
+	offlineCopy := filepath.Join(t.TempDir(), "offline-copy.sqlite")
+	rawDB, err := os.ReadFile(srv.Dirs.DBPath())
+	if err != nil {
+		t.Fatalf("read snowy.sqlite: %v", err)
+	}
+	if err := os.WriteFile(offlineCopy, rawDB, 0o600); err != nil {
+		t.Fatalf("write offline copy: %v", err)
+	}
+
+	checkDB, err := sql.Open("sqlite", offlineCopy)
+	if err != nil {
+		t.Fatalf("open offline copy: %v", err)
+	}
+	defer func() { _ = checkDB.Close() }()
+
+	var count int
+	if err := checkDB.QueryRow("SELECT COUNT(*) FROM buckets WHERE name = 'wal-hygiene-bucket'").Scan(&count); err != nil {
+		t.Fatalf("query offline copy: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("offline copy bucket count = %d, want 1 (WAL frames lost on shutdown)", count)
+	}
+}
+
+func TestServerRejectsUnsupportedLayoutVersion(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dataDir, layout.VersionMarkerFile), []byte("{\"version\":2}\n"), 0o600); err != nil {
+		t.Fatalf("write v2 marker: %v", err)
+	}
+
+	_, err := newTestServer(t, context.Background(), server.Config{
+		Storage: snowycfg.StorageConfig{DataDir: dataDir},
+		Telemetry: snowycfg.TelemetryConfig{
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+	})
+	if !errors.Is(err, layout.ErrUnsupportedLayoutVersion) {
+		t.Fatalf("server.New with v2 layout marker err = %v, want ErrUnsupportedLayoutVersion", err)
+	}
+}

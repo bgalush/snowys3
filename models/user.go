@@ -43,16 +43,15 @@ func (r Role) Valid() bool {
 }
 
 type User struct {
-	ID            int64         `json:"id"`
-	Username      string        `json:"username"`
-	Kind          PrincipalKind `json:"kind"`
-	Role          Role          `json:"role"`
-	Password      *string       `json:"-"`
-	RememberToken *string       `json:"-"`
-	DisabledAt    *time.Time    `json:"disabled_at"`
-	CreatedByID   *int64        `json:"created_by_id"`
-	CreatedAt     time.Time     `json:"created_at"`
-	UpdatedAt     time.Time     `json:"updated_at"`
+	ID          int64         `json:"id"`
+	Username    string        `json:"username"`
+	Kind        PrincipalKind `json:"kind"`
+	Role        Role          `json:"role"`
+	Password    *string       `json:"-"`
+	DisabledAt  *time.Time    `json:"disabled_at"`
+	CreatedByID *int64        `json:"created_by_id"`
+	CreatedAt   time.Time     `json:"created_at"`
+	UpdatedAt   time.Time     `json:"updated_at"`
 }
 
 func (User) RouteKeyName() string {

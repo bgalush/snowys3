@@ -21,37 +21,6 @@ import (
 	"github.com/bgalush/snowys3/tests"
 )
 
-// testCredRewrapper adapts s3auth.SecretCodec to sse.CredentialRewrapper for testing
-// until integrator-7 adds ReencodeSecret directly to s3auth.SecretCodec.
-type testCredRewrapper struct {
-	current *s3auth.SecretCodec
-	all     *s3auth.SecretCodec
-}
-
-func (r *testCredRewrapper) HasPersistentKey() bool {
-	return r.all != nil && r.all.HasPersistentKey()
-}
-
-func (r *testCredRewrapper) ReencodeSecret(accessKeyID string, userID int64, stored string) (string, bool, error) {
-	if r.current != nil {
-		if plain, err := r.current.DecodeSecret(accessKeyID, userID, stored); err == nil {
-			clear(plain)
-			return stored, false, nil
-		}
-	}
-	plain, err := r.all.DecodeSecret(accessKeyID, userID, stored)
-	if err != nil {
-		return "", false, err
-	}
-	defer clear(plain)
-
-	newStored, err := r.all.EncodeSecret(accessKeyID, userID, string(plain))
-	if err != nil {
-		return "", false, err
-	}
-	return newStored, true, nil
-}
-
 func ensureBlobEncryptionColumns(t *testing.T, ctx context.Context) {
 	t.Helper()
 	// Migration 0007 lands from migration-7a; add the additive columns if absent
@@ -95,8 +64,8 @@ func TestRotateDatabaseKeysGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSecretCodec persist: %v", err)
 	}
-	goodRewrapper := &testCredRewrapper{current: persistCodec, all: persistCodec}
-	nonPersistRewrapper := &testCredRewrapper{current: plainCodec, all: plainCodec}
+	goodRewrapper := persistCodec
+	nonPersistRewrapper := plainCodec
 
 	for _, tc := range []struct {
 		name string
@@ -148,7 +117,7 @@ func TestRotateDatabaseKeysMultiBatchAndIdempotent(t *testing.T) {
 	credCurrent, _ := s3auth.NewSecretCodec(true, kCurrent)
 	credRotateAll, _ := s3auth.NewSecretCodec(true, kCurrent, kOld2, kOld1)
 	credPlain, _ := s3auth.NewSecretCodec(false, "")
-	credRewrapper := &testCredRewrapper{current: credCurrent, all: credRotateAll}
+	credRewrapper := credRotateAll
 
 	now := time.Now().UTC()
 
@@ -209,50 +178,60 @@ func TestRotateDatabaseKeysMultiBatchAndIdempotent(t *testing.T) {
 	insertBlob(6, ringOld1, false)
 	insertBlob(7, ringOld2, false)
 
-	// Seed 5 credentials: 2 old1, 1 old2, 1 current, 1 plain:.
+	// Seed 5 credentials: 2 old1, 1 old2, 1 current, 1 plain: (plus session tokens on several rows).
 	type credExpect struct {
 		accessKey string
 		rawSecret string
+		rawToken  string
 	}
 	var expectedCreds []credExpect
-	insertCred := func(id int64, codec *s3auth.SecretCodec) {
+	insertCred := func(id int64, codec *s3auth.SecretCodec, rawToken string) {
 		ak := fmt.Sprintf("SNOWYKEY%04d", id)
 		rawSec := fmt.Sprintf("secret-material-%04d", id)
 		stored, err := codec.EncodeSecret(ak, 1, rawSec)
 		if err != nil {
 			t.Fatalf("EncodeSecret %d: %v", id, err)
 		}
+		var storedTok *string
+		if rawToken != "" {
+			tok, tokErr := codec.EncodeSessionToken(ak, 1, rawToken)
+			if tokErr != nil {
+				t.Fatalf("EncodeSessionToken %d: %v", id, tokErr)
+			}
+			storedTok = &tok
+		}
 		if _, err := db.Exec(ctx, `
-			INSERT INTO s3_credentials (id, user_id, name, access_key_id, secret_access_key, grants, created_at, updated_at)
-			VALUES (?, 1, ?, ?, ?, '[]', ?, ?)
-		`, id, fmt.Sprintf("cred-%d", id), ak, stored, now, now); err != nil {
+			INSERT INTO s3_credentials (id, user_id, name, access_key_id, secret_access_key, session_token, grants, created_at, updated_at)
+			VALUES (?, 1, ?, ?, ?, ?, '[]', ?, ?)
+		`, id, fmt.Sprintf("cred-%d", id), ak, stored, storedTok, now, now); err != nil {
 			t.Fatalf("insert cred %d: %v", id, err)
 		}
-		expectedCreds = append(expectedCreds, credExpect{accessKey: ak, rawSecret: rawSec})
+		expectedCreds = append(expectedCreds, credExpect{accessKey: ak, rawSecret: rawSec, rawToken: rawToken})
 	}
 
-	insertCred(1, credOld1)
-	insertCred(2, credOld2)
-	insertCred(3, credCurrent)
-	insertCred(4, credPlain)
-	insertCred(5, credOld1)
+	insertCred(1, credOld1, "old1-session-token")
+	insertCred(2, credOld2, "")
+	insertCred(3, credCurrent, "current-session-token")
+	insertCred(4, credPlain, "legacy-plain-session-token")
+	insertCred(5, credOld1, "")
 
 	// Rotate with small batchSize=2 to exercise multi-batch pagination & WriterGate release.
+	// Cred 4 (legacy plain: secret + plain: session_token) MUST be upgraded to encv1: alongside old1/old2!
 	res, err := sse.RotateDatabaseKeys(ctx, gate, ringRotate, credRewrapper, 2)
 	if err != nil {
 		t.Fatalf("RotateDatabaseKeys: %v", err)
 	}
-	if res.RewrappedBlobs != 4 || res.RewrappedCredentials != 3 || res.SkippedCurrent != 2 {
-		t.Fatalf("RotateResult = %+v, want {RewrappedBlobs:4 RewrappedCredentials:3 SkippedCurrent:2}", res)
+	if res.RewrappedBlobs != 4 || res.RewrappedCredentials != 4 || res.SkippedCurrent != 2 {
+		t.Fatalf("RotateResult = %+v, want {RewrappedBlobs:4 RewrappedCredentials:4 SkippedCurrent:2}", res)
 	}
 
-	// Second pass is completely idempotent: 0 rewrapped, all 9 encv1 rows skipped.
+	// Second pass is completely idempotent: 0 rewrapped, all 10 encrypted rows (5 blobs + 5 creds) skipped.
 	res2, err := sse.RotateDatabaseKeys(ctx, gate, ringRotate, credRewrapper, 2)
 	if err != nil {
 		t.Fatalf("RotateDatabaseKeys pass 2: %v", err)
 	}
-	if res2.RewrappedBlobs != 0 || res2.RewrappedCredentials != 0 || res2.SkippedCurrent != 9 {
-		t.Fatalf("RotateResult pass 2 = %+v, want {RewrappedBlobs:0 RewrappedCredentials:0 SkippedCurrent:9}", res2)
+	if res2.RewrappedBlobs != 0 || res2.RewrappedCredentials != 0 || res2.SkippedCurrent != 10 {
+		t.Fatalf("RotateResult pass 2 = %+v, want {RewrappedBlobs:0 RewrappedCredentials:0 SkippedCurrent:10}", res2)
 	}
 
 	// Verify EVERY blob DEK decrypts using ringCurrent ALONE (previous keys removed!).
@@ -271,19 +250,34 @@ func TestRotateDatabaseKeysMultiBatchAndIdempotent(t *testing.T) {
 		clear(exp.dek)
 	}
 
-	// Verify EVERY credential decrypts using credCurrent ALONE (previous keys removed!).
+	// Verify EVERY credential (and session_token) is encv1: and decrypts using credCurrent ALONE!
 	for _, exp := range expectedCreds {
 		row, err := db.SelectOne[struct {
-			Secret string `db:"secret_access_key"`
-		}](ctx, `SELECT secret_access_key FROM s3_credentials WHERE access_key_id = ?`, exp.accessKey)
+			Secret       string  `db:"secret_access_key"`
+			SessionToken *string `db:"session_token"`
+		}](ctx, `SELECT secret_access_key, session_token FROM s3_credentials WHERE access_key_id = ?`, exp.accessKey)
 		if err != nil {
 			t.Fatalf("select cred %s: %v", exp.accessKey, err)
+		}
+		if !bytes.HasPrefix([]byte(row.Secret), []byte("encv1:")) {
+			t.Fatalf("cred %s secret_access_key = %q, want encv1: prefix", exp.accessKey, row.Secret)
 		}
 		gotSec, err := credCurrent.DecodeSecret(exp.accessKey, 1, row.Secret)
 		if err != nil || string(gotSec) != exp.rawSecret {
 			t.Fatalf("cred %s decode under current-only key failed: got=%q err=%v", exp.accessKey, string(gotSec), err)
 		}
 		clear(gotSec)
+
+		if exp.rawToken != "" {
+			if row.SessionToken == nil || !bytes.HasPrefix([]byte(*row.SessionToken), []byte("encv1:")) {
+				t.Fatalf("cred %s session_token = %v, want encv1: prefix", exp.accessKey, row.SessionToken)
+			}
+			gotTok, err := credCurrent.DecodeSessionToken(exp.accessKey, 1, *row.SessionToken)
+			if err != nil || string(gotTok) != exp.rawToken {
+				t.Fatalf("cred %s session_token decode failed: got=%q err=%v", exp.accessKey, string(gotTok), err)
+			}
+			clear(gotTok)
+		}
 	}
 }
 

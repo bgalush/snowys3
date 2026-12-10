@@ -3,7 +3,6 @@ package cli_test
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -17,11 +16,10 @@ import (
 	"testing"
 	"time"
 
-	_ "modernc.org/sqlite"
-
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/cli"
 	"github.com/bgalush/snowys3/internal/sse"
+	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/internal/webhook"
 )
 
@@ -453,54 +451,7 @@ func TestRestoreDefaultAuditStdout(t *testing.T) {
 
 func createMinimalRestoreSnapshot(t *testing.T, path string) {
 	t.Helper()
-	conn, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	defer func() { _ = conn.Close() }()
-
-	ddl := `
-		CREATE TABLE users (id INTEGER PRIMARY KEY);
-		CREATE TABLE buckets (
-			id INTEGER PRIMARY KEY,
-			name TEXT NOT NULL,
-			storage_type TEXT NOT NULL,
-			size_bytes INTEGER NOT NULL DEFAULT 0,
-			object_count INTEGER NOT NULL DEFAULT 0,
-			version_count INTEGER NOT NULL DEFAULT 0
-		);
-		CREATE TABLE blobs (
-			id INTEGER PRIMARY KEY,
-			storage_key TEXT NOT NULL,
-			ref_count INTEGER NOT NULL DEFAULT 0
-		);
-		CREATE TABLE objects (
-			id INTEGER PRIMARY KEY,
-			bucket_id INTEGER NOT NULL,
-			key TEXT NOT NULL,
-			size INTEGER NOT NULL DEFAULT 0,
-			blob_id INTEGER,
-			is_latest INTEGER NOT NULL DEFAULT 1,
-			is_delete_marker INTEGER NOT NULL DEFAULT 0,
-			file_mtime_ns INTEGER
-		);
-		CREATE TABLE multipart_uploads (
-			id INTEGER PRIMARY KEY,
-			bucket_id INTEGER NOT NULL,
-			upload_id TEXT NOT NULL,
-			staged_bytes INTEGER NOT NULL DEFAULT 0
-		);
-		CREATE TABLE multipart_parts (
-			id INTEGER PRIMARY KEY,
-			multipart_upload_id INTEGER NOT NULL,
-			part_number INTEGER NOT NULL,
-			size INTEGER NOT NULL DEFAULT 0,
-			blob_id INTEGER
-		);
-	`
-	if _, err := conn.Exec(ddl); err != nil {
-		t.Fatalf("create minimal snapshot schema: %v", err)
-	}
+	testutil.SeedSQLiteDB(t, path)
 }
 
 func TestServeWebhookAndAuditWebhookConfigParsingAndValidation(t *testing.T) {

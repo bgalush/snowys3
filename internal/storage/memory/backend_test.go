@@ -89,7 +89,7 @@ func mustCountDirFiles(t *testing.T, root string) int {
 		if walkErr != nil {
 			return walkErr
 		}
-		if !d.IsDir() {
+		if !d.IsDir() && d.Name() != layout.VersionMarkerFile {
 			count++
 		}
 		return nil

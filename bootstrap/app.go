@@ -478,6 +478,68 @@ func Migrate(ctx context.Context, app *laravel.App) error {
 	return nil
 }
 
+// MigrateSQLiteFile opens a lightweight *laravel.App against dbPath, runs all
+// pending canonical SnowyS3 migrations via Migrate, checkpoints the WAL, and
+// closes the app cleanly. Used by offline restore when upgrading older snapshots.
+func MigrateSQLiteFile(ctx context.Context, dbPath string) error {
+	cleanPath := filepath.Clean(dbPath)
+	lcfg := config.Default()
+	lcfg.App.Name = "SnowyS3"
+	lcfg.App.Env = config.Production
+	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
+	lcfg.App.BasePath = filepath.Dir(cleanPath)
+	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(cleanPath)
+	lcfg.Database.MaxConnections = 1
+	lcfg.Queue.Default = "database"
+	lcfg.Workflow.Store = "database"
+	lcfg.Cache.Store = "memory"
+	lcfg.Session.Driver = "memory"
+
+	app, err := laravel.New(laravel.Options{
+		Env:        config.NewEnv(nil),
+		Config:     lcfg,
+		Drivers:    []db.Driver{sqlite.Driver},
+		Migrations: migrations.All,
+	})
+	if err != nil {
+		return fmt.Errorf("init migration app: %w", err)
+	}
+
+	migrateErr := app.Call(ctx, silentConsole(), "migrate", "--force")
+	var checkpointErr error
+	if migrateErr == nil {
+		checkpointErr = CheckpointWAL(ctx, app)
+	}
+	closeErr := app.Close()
+	if err := errors.Join(migrateErr, checkpointErr, closeErr); err != nil {
+		return err
+	}
+	return tightenSQLiteSidecars(cleanPath)
+}
+
+type walCheckpointResult struct {
+	Busy         int `db:"busy"`
+	Log          int `db:"log"`
+	Checkpointed int `db:"checkpointed"`
+}
+
+// CheckpointWAL executes PRAGMA wal_checkpoint(TRUNCATE) on app's SQLite database
+// so offline copies of snowy.sqlite taken after clean shutdown do not depend on
+// uncheckpointed -wal/-shm sidecars.
+func CheckpointWAL(ctx context.Context, app *laravel.App) error {
+	if app == nil {
+		return nil
+	}
+	res, err := db.SelectOne[walCheckpointResult](app.Context(ctx), "PRAGMA wal_checkpoint(TRUNCATE)")
+	if err != nil {
+		return err
+	}
+	if res.Busy != 0 {
+		return fmt.Errorf("wal_checkpoint(TRUNCATE) busy (%d/%d frames checkpointed)", res.Checkpointed, res.Log)
+	}
+	return nil
+}
+
 func RunWorker(ctx context.Context, app *laravel.App, concurrency int) error {
 	if concurrency < 1 {
 		concurrency = 1

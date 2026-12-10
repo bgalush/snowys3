@@ -125,6 +125,9 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 
+	if err := dirs.ValidateVersion(); err != nil {
+		return nil, err
+	}
 	if err := dirs.EnsureDBDir(); err != nil {
 		return nil, err
 	}
@@ -463,6 +466,7 @@ func (s *Server) Close() error {
 			cancel()
 		}
 		if s.App != nil {
+			s.checkpointWALOnShutdown()
 			appErr = s.App.Close()
 		}
 		if s.Audit != nil && s.cfg.Audit.Dispatcher == nil {
@@ -996,6 +1000,22 @@ func (s *Server) logger() *slog.Logger {
 		}
 	}
 	return slog.Default()
+}
+
+func (s *Server) checkpointWALOnShutdown() {
+	if s.App == nil {
+		return
+	}
+	timeout := s.cfg.HTTP.ShutdownTimeout
+	if timeout <= 0 {
+		timeout = defaultShutdownTimeout
+	}
+	cpCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	if err := bootstrap.CheckpointWAL(cpCtx, s.App); err != nil && !strings.Contains(err.Error(), "database is closed") {
+		s.logger().WarnContext(cpCtx, "shutdown sqlite wal_checkpoint(TRUNCATE) failed", "error", err)
+	}
 }
 
 func (s *Server) runShutdownBackup() {

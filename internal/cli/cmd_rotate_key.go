@@ -182,6 +182,9 @@ func newRotateKeyCmd() *cobra.Command {
 }
 
 func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRotateResult, error) {
+	if err := cfg.Dirs.ValidateVersion(); err != nil {
+		return encryptionRotateResult{}, err
+	}
 	dbPath := cfg.Dirs.DBPath()
 	// Pre-flight check BEFORE opening SQLite or mutating any rows:
 	// use Lstat so symlinks are refused cleanly without touching the target DB.
