@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -15,7 +14,12 @@ func newUserCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "user",
 		Short: "Manage SnowyS3 human and service principals",
+		Long:  "Create, inspect, update, and delete SnowyS3 human and service principals via the Control-Plane API.",
+		Example: "  snowy user list\n" +
+			"  snowy user create deploy-bot --kind service --role member\n" +
+			"  snowy user update alice --role admin",
 	}
+	bindClientFlags(cmd, true)
 	cmd.AddCommand(
 		newUserListCmd(),
 		newUserGetCmd(),
@@ -27,14 +31,16 @@ func newUserCmd() *cobra.Command {
 }
 
 func newUserListCmd() *cobra.Command {
-	var cFlags clientFlagValues
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "list",
 		Short: "List all principals",
-		Args:  cobra.NoArgs,
+		Long:  "List all human and service principals configured on the SnowyS3 server.",
+		Example: "  snowy user list\n" +
+			"  snowy user list -q\n" +
+			"  snowy user list -o json",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -47,6 +53,13 @@ func newUserListCmd() *cobra.Command {
 			}
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, users)
+			}
+			if cfg.Quiet {
+				ids := make([]string, len(users))
+				for i, u := range users {
+					ids[i] = u.Username
+				}
+				return WriteQuietList(cmd.OutOrStdout(), ids)
 			}
 			rows := make([][]string, len(users))
 			for i, u := range users {
@@ -61,20 +74,19 @@ func newUserListCmd() *cobra.Command {
 			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "KIND", "ROLE", "STATUS", "CREATED"}, rows)
 		},
 	}
-
-	cFlags.bind(cmd.Flags())
-	return cmd
 }
 
 func newUserGetCmd() *cobra.Command {
-	var cFlags clientFlagValues
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "get <user>",
 		Short: "Get details for a principal",
-		Args:  cobra.ExactArgs(1),
+		Long:  "Fetch and display details for a single human or service principal.",
+		Example: "  snowy user get alice\n" +
+			"  snowy user get deploy-bot -o yaml",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeUsers),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -86,21 +98,21 @@ func newUserGetCmd() *cobra.Command {
 			return renderUserDetail(cmd, cfg.Output, user)
 		},
 	}
-
-	cFlags.bind(cmd.Flags())
-	return cmd
 }
 
 func newUserCreateCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var kind, role, password string
 
 	cmd := &cobra.Command{
 		Use:   "create <user>",
 		Short: "Create a human or service principal",
-		Args:  cobra.ExactArgs(1),
+		Long: "Create a new human or service principal (admin only).\n" +
+			"Human principals require --password (>= 8 characters); service principals cannot have passwords.",
+		Example: "  snowy user create alice --kind human --role member --password secretpass\n" +
+			"  snowy user create ci-uploader --kind service --role member",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -116,28 +128,40 @@ func newUserCreateCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/users", payload, &user); err != nil {
 				return err
 			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), user.Username)
+				return err
+			}
 			return renderUserDetail(cmd, cfg.Output, user)
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().StringVar(&kind, "kind", "human", "Principal kind: human or service")
 	cmd.Flags().StringVar(&role, "role", "member", "Principal role: admin, member, or auditor")
 	cmd.Flags().StringVar(&password, "password", "", "Password for human principals")
+	_ = cmd.RegisterFlagCompletionFunc("kind", completeUserKinds)
+	_ = cmd.RegisterFlagCompletionFunc("role", completeUserRoles)
 	return cmd
 }
 
 func newUserUpdateCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var role, password string
-	var disabled bool
+	var enabled, disabled bool
 
 	cmd := &cobra.Command{
 		Use:   "update <user>",
-		Short: "Update a principal's role, password, or disabled status",
-		Args:  cobra.ExactArgs(1),
+		Short: "Update a principal's role, password, or enabled status",
+		Long:  "Update an existing principal's role, password, or active/disabled state.",
+		Example: "  snowy user update alice --role admin\n" +
+			"  snowy user update alice --disabled\n" +
+			"  snowy user update alice --enabled",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeUsers),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			if cmd.Flags().Changed("enabled") && cmd.Flags().Changed("disabled") {
+				return usageError("--enabled and --disabled cannot be set together")
+			}
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -150,9 +174,11 @@ func newUserUpdateCmd() *cobra.Command {
 			}
 			if cmd.Flags().Changed("disabled") {
 				payload["disabled"] = disabled
+			} else if cmd.Flags().Changed("enabled") {
+				payload["disabled"] = !enabled
 			}
 			if len(payload) == 0 {
-				return errors.New("at least one of --role, --password, or --disabled must be specified")
+				return usageError("at least one of --role, --password, --enabled, or --disabled must be specified")
 			}
 
 			var user apiUser
@@ -160,27 +186,36 @@ func newUserUpdateCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPatch, path, payload, &user); err != nil {
 				return err
 			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), user.Username)
+				return err
+			}
 			return renderUserDetail(cmd, cfg.Output, user)
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().StringVar(&role, "role", "", "New role: admin, member, or auditor")
 	cmd.Flags().StringVar(&password, "password", "", "New password for human principals")
+	cmd.Flags().BoolVar(&enabled, "enabled", false, "Enable (true) or disable (false) the principal")
 	cmd.Flags().BoolVar(&disabled, "disabled", false, "Disable (true) or re-enable (false) the principal")
+	_ = cmd.RegisterFlagCompletionFunc("role", completeUserRoles)
 	return cmd
 }
 
 func newUserDeleteCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var yes bool
 
 	cmd := &cobra.Command{
-		Use:   "delete <user>",
-		Short: "Delete a principal",
-		Args:  cobra.ExactArgs(1),
+		Use:     "delete <user>",
+		Aliases: []string{"rm"},
+		Short:   "Delete a principal",
+		Long:    "Permanently delete a principal and revoke its Control-Plane tokens and S3 access keys.",
+		Example: "  snowy user delete alice -y\n" +
+			"  snowy user rm deploy-bot -y -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeUsers),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -194,18 +229,20 @@ func newUserDeleteCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": args[0]})
 			}
+			if cfg.Quiet {
+				return nil
+			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted user %s.\n", args[0])
 			return err
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	return cmd
 }
 
-func authenticatedClient(cmd *cobra.Command, cFlags *clientFlagValues) (ClientConfig, *ControlPlaneClient, error) {
-	cfg, err := ResolveClientConfig(cmd.Flags(), cFlags, lookupEnv(cmd), false)
+func authenticatedClient(cmd *cobra.Command) (ClientConfig, *ControlPlaneClient, error) {
+	cfg, err := resolveClientConfigFromCmd(cmd, false)
 	if err != nil {
 		return ClientConfig{}, nil, err
 	}
@@ -229,6 +266,9 @@ func userStatusString(u apiUser) string {
 func renderUserDetail(cmd *cobra.Command, format OutputFormat, u apiUser) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, u)
+	}
+	if isQuiet(cmd) {
+		return nil
 	}
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"NAME", u.Username},

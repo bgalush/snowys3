@@ -67,11 +67,11 @@ waitready http://127.0.0.1:$PORT
 snowy encryption rotate
 stdout 'REWRAPPED_WEBHOOKS\s+1'
 
-# 6. Stop server gracefully and run offline `snowy rotate-key` from KEY2 -> KEY3.
+# 6. Stop server gracefully and run offline `snowy encryption rotate --offline` from KEY2 -> KEY3.
 kill -INT
 wait
 
-snowy rotate-key --data-dir=$WORK/whdata --master-key=$KEY3 --previous-master-keys=$KEY2 -o json
+snowy encryption rotate --offline --data-dir=$WORK/whdata --master-key=$KEY3 --previous-master-keys=$KEY2 -o json
 stdout '"rewrapped_webhooks": 1'
 
 # 7. Restart with KEY3 only, clear secrets, and delete target.

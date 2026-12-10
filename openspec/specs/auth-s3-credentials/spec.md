@@ -33,7 +33,7 @@ When `--master-key` is persistent, both `secret_access_key` and non-null `sessio
 - **THEN** `secret_access_key` (and any non-null `session_token`) uses the `plain:<value>` format prefix and remains readable by the SigV4 decoder
 
 #### Scenario: Key rotation upgrades legacy plain S3 credentials and session tokens to encv1
-- **WHEN** an operator adds a persistent `--master-key` to a database containing legacy `plain:` `secret_access_key` rows and `plain:` or bare unprefixed `session_token` rows and runs key rotation (`POST /snowy/api/v1/encryption/rotate` or `snowy rotate-key`)
+- **WHEN** an operator adds a persistent `--master-key` to a database containing legacy `plain:` `secret_access_key` rows and `plain:` or bare unprefixed `session_token` rows and runs key rotation (`POST /snowy/api/v1/encryption/rotate` or `snowy encryption rotate --offline`)
 - **THEN** all legacy `plain:` `secret_access_key` rows and `plain:`/bare `session_token` rows are upgraded in-place to `encv1:` under the current persistent key and remain valid for SigV4 authentication without `--previous-master-keys`
 
 ### Requirement: Structured Capability Grants Bounded by Owner Access

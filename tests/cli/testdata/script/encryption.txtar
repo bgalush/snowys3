@@ -1,9 +1,9 @@
-# End-to-end testscript for Phase 7B Encryption & Key Rotation CLI commands:
-# - snowy bucket encryption get|enable|delete (including 404, filetree 400 InvalidBucketState, and -y guard)
+# End-to-end testscript for Encryption & Key Rotation CLI commands:
+# - snowy bucket encryption get|enable|disable (Control Plane Bearer auth, 404, filetree 409, -y guard, delete/rm alias)
 # - snowy s3 cp --sse AES256, --sse-c-key-file, --sse-c-copy-source-key-file
 # - snowy s3 stat (--sse-c-key-file + SSE fields in table/json/yaml)
 # - online snowy encryption rotate (rewrapping blobs + credentials from previous key)
-# - offline snowy rotate-key (lock guard while running, rewrap while stopped, boot with new key only)
+# - offline snowy encryption rotate --offline (lock guard while running, rewrap while stopped, boot with new key only)
 
 # 1. Boot server on dynamic $PORT with persistent key1 (--dev permits plaintext HTTP SSE-C while persisting in --data-dir).
 env SNOWY_SERVER_MASTER_KEY_FILE=$WORK/key1.txt
@@ -18,10 +18,10 @@ snowy bucket create vault --type=cas
 snowy bucket create ft-vault --type=filetree
 
 ! snowy bucket encryption get vault
-stderr 'ServerSideEncryptionConfigurationNotFoundError'
+stderr 'encryption|404|not found'
 
 ! snowy bucket encryption enable ft-vault
-stderr 'InvalidBucketState'
+stderr 'filetree|encryption|409|conflict'
 
 snowy bucket encryption enable vault
 stdout 'SSE_ALGORITHM\s+AES256'
@@ -33,13 +33,13 @@ stdout '"sse_algorithm": "AES256"'
 # 3. SSE-S3 upload (bucket default + explicit --sse AES256) and `s3 stat`.
 snowy s3 cp payload.txt s3://vault/default-sse.txt
 snowy s3 stat s3://vault/default-sse.txt
-stdout 'SSEAlgorithm:\s+AES256'
+stdout 'SSE_ALGORITHM\s+AES256'
 
-! snowy bucket encryption delete vault
+! snowy bucket encryption disable vault
 stderr '-y'
 
-snowy bucket encryption delete vault -y
-stdout 'Deleted encryption configuration for bucket vault\.'
+snowy bucket encryption disable vault -y
+stdout 'Disabled encryption configuration for bucket vault\.'
 
 snowy s3 cp --sse AES256 payload.txt s3://vault/explicit-sse.txt
 snowy s3 stat s3://vault/explicit-sse.txt -o json
@@ -55,8 +55,8 @@ snowy s3 cp --sse-c-key-file ckey1.b64 payload.txt s3://vault/ssec.txt
 stderr 'BadRequest|InvalidRequest|AccessDenied'
 
 snowy s3 stat --sse-c-key-file ckey1.b64 s3://vault/ssec.txt
-stdout 'SSECustomerAlgorithm:\s+AES256'
-stdout 'SSECustomerKeyMD5:'
+stdout 'SSE_CUSTOMER_ALGORITHM\s+AES256'
+stdout 'SSE_CUSTOMER_KEY_MD5'
 
 snowy s3 stat --sse-c-key-file ckey1.b64 s3://vault/ssec.txt -o json
 stdout '"sse_customer_algorithm": "AES256"'
@@ -69,8 +69,8 @@ snowy s3 cp --sse-c-copy-source-key-file ckey1.b64 --sse-c-key-file ckey2.b64 s3
 snowy s3 cp --sse-c-key-file ckey2.b64 s3://vault/ssec-v2.txt $WORK/ssec-v2-dl.txt
 cmp $WORK/ssec-v2-dl.txt payload.txt
 
-# 5. Offline `snowy rotate-key` fails fast while server holds snowy.lock.
-! snowy rotate-key --data-dir=$WORK/encdata --master-key=2222222222222222222222222222222222222222222222222222222222222222 --previous-master-keys=1111111111111111111111111111111111111111111111111111111111111111
+# 5. Offline `snowy encryption rotate --offline` fails fast while server holds snowy.lock.
+! snowy encryption rotate --offline --data-dir=$WORK/encdata --master-key=2222222222222222222222222222222222222222222222222222222222222222 --previous-master-keys=1111111111111111111111111111111111111111111111111111111111111111
 stderr 'locked'
 
 # 6. Stop server gracefully, restart with key2 + previous key1, and run online `snowy encryption rotate`.
@@ -92,13 +92,13 @@ stdout 'REWRAPPED_BLOBS\s+0'
 stdout 'REWRAPPED_CREDENTIALS\s+0'
 stdout 'SKIPPED_CURRENT\s+3'
 
-# 7. Stop server gracefully and run offline `snowy rotate-key` from key2 -> key3.
+# 7. Stop server gracefully and run offline `snowy encryption rotate --offline` from key2 -> key3.
 kill -INT
 wait
 
 env SNOWY_SERVER_MASTER_KEY_FILE=$WORK/key3.txt
 env SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE=$WORK/key2.txt
-snowy rotate-key --data-dir=$WORK/encdata -o json
+snowy encryption rotate --offline --data-dir=$WORK/encdata -o json
 stdout '"rewrapped_blobs": 2'
 stdout '"rewrapped_credentials": 1'
 stdout '"skipped_current": 0'

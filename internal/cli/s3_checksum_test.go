@@ -163,7 +163,9 @@ func TestS3StatChecksumExtractionAndTableSanitization(t *testing.T) {
 
 	// Control characters in checksum fields are escaped in table output.
 	var tblBuf bytes.Buffer
-	if err := writeS3StatTable(&tblBuf, s3StatResult{
+	tblCmd := &cobra.Command{}
+	tblCmd.SetOut(&tblBuf)
+	if err := writeS3StatTable(tblCmd, s3StatResult{
 		Bucket:            "bkt",
 		Key:               "obj.bin",
 		Size:              12,
@@ -182,13 +184,13 @@ func TestS3StatChecksumExtractionAndTableSanitization(t *testing.T) {
 		t.Fatalf("table output leaked raw ESC byte: %q", tbl)
 	}
 	for _, want := range []string{
-		`ChecksumAlgorithm:`,
+		`CHECKSUM_ALGORITHM`,
 		`SHA256\x1b[31m`,
-		`ChecksumType:`,
+		`CHECKSUM_TYPE`,
 		`COMPOSITE\n`,
-		`ChecksumValue:`,
+		`CHECKSUM_VALUE`,
 		`val\t\x1b[0m`,
-		`PartsCount:`,
+		`PARTS_COUNT`,
 		"2",
 	} {
 		if !strings.Contains(tbl, want) {
@@ -206,10 +208,10 @@ func TestS3StatChecksumExtractionAndTableSanitization(t *testing.T) {
 		LastModified: "2026-12-07T00:00:00Z",
 	}
 	tblBuf.Reset()
-	if err := writeS3StatTable(&tblBuf, plain); err != nil {
+	if err := writeS3StatTable(tblCmd, plain); err != nil {
 		t.Fatalf("writeS3StatTable plain: %v", err)
 	}
-	for _, forbidden := range []string{"ChecksumAlgorithm", "ChecksumType", "ChecksumValue", "PartsCount"} {
+	for _, forbidden := range []string{"CHECKSUM_ALGORITHM", "CHECKSUM_TYPE", "CHECKSUM_VALUE", "PARTS_COUNT"} {
 		if strings.Contains(tblBuf.String(), forbidden) {
 			t.Fatalf("plain stat table unexpectedly contained %q:\n%s", forbidden, tblBuf.String())
 		}
@@ -405,7 +407,7 @@ func assertStatPlainAllFormats(t *testing.T, uri string) {
 	if err != nil {
 		t.Fatalf("stat table %s: %v", uri, err)
 	}
-	for _, forbidden := range []string{"ChecksumAlgorithm", "ChecksumType", "ChecksumValue", "PartsCount"} {
+	for _, forbidden := range []string{"CHECKSUM_ALGORITHM", "CHECKSUM_TYPE", "CHECKSUM_VALUE", "PARTS_COUNT"} {
 		if strings.Contains(tbl, forbidden) {
 			t.Fatalf("stat table %s unexpectedly contained %q:\n%s", uri, forbidden, tbl)
 		}
@@ -443,13 +445,13 @@ func assertStatPlainMultipart(t *testing.T, uri string, wantParts int32) {
 	if err != nil {
 		t.Fatalf("stat table %s: %v", uri, err)
 	}
-	for _, forbidden := range []string{"ChecksumAlgorithm", "ChecksumType", "ChecksumValue"} {
+	for _, forbidden := range []string{"CHECKSUM_ALGORITHM", "CHECKSUM_TYPE", "CHECKSUM_VALUE"} {
 		if strings.Contains(tbl, forbidden) {
 			t.Fatalf("plain multipart stat table %s unexpectedly contained %q:\n%s", uri, forbidden, tbl)
 		}
 	}
-	if !strings.Contains(tbl, "PartsCount:") {
-		t.Fatalf("plain multipart stat table %s missing PartsCount:\n%s", uri, tbl)
+	if !strings.Contains(tbl, "PARTS_COUNT") {
+		t.Fatalf("plain multipart stat table %s missing PARTS_COUNT:\n%s", uri, tbl)
 	}
 
 	rawJSON, _, err := execS3Cmd(nil, "stat", uri, "-o", "json")
@@ -477,16 +479,16 @@ func assertStatChecksumAllFormats(t *testing.T, uri, wantAlg, wantType, wantVal 
 	if err != nil {
 		t.Fatalf("stat table %s: %v", uri, err)
 	}
-	for _, want := range []string{"ChecksumAlgorithm:", wantAlg, "ChecksumType:", wantType, "ChecksumValue:", wantVal} {
+	for _, want := range []string{"CHECKSUM_ALGORITHM", wantAlg, "CHECKSUM_TYPE", wantType, "CHECKSUM_VALUE", wantVal} {
 		if !strings.Contains(tbl, want) {
 			t.Fatalf("stat table %s missing %q:\n%s", uri, want, tbl)
 		}
 	}
-	if wantParts > 0 && !strings.Contains(tbl, "PartsCount:") {
-		t.Fatalf("stat table %s missing PartsCount:\n%s", uri, tbl)
+	if wantParts > 0 && !strings.Contains(tbl, "PARTS_COUNT") {
+		t.Fatalf("stat table %s missing PARTS_COUNT:\n%s", uri, tbl)
 	}
-	if wantParts == 0 && strings.Contains(tbl, "PartsCount:") {
-		t.Fatalf("stat table %s unexpectedly showed PartsCount for single-part object:\n%s", uri, tbl)
+	if wantParts == 0 && strings.Contains(tbl, "PARTS_COUNT") {
+		t.Fatalf("stat table %s unexpectedly showed PARTS_COUNT for single-part object:\n%s", uri, tbl)
 	}
 
 	rawJSON, _, err := execS3Cmd(nil, "stat", uri, "-o", "json")

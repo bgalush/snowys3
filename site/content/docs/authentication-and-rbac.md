@@ -65,7 +65,7 @@ snowy token create ci-deploy --user ci-bot --expires 30d
 
 Every S3 access key belongs to a principal (`user_id`):
 
-- **Secret encryption at rest & rotation:** When `--master-key` (`SNOWY_SERVER_MASTER_KEY` / `*_FILE`) is set, S3 `secret_access_key` values are encrypted with AES-256-GCM (`encv1:`) using a domain-separated HKDF-SHA256 subkey (`"snowy-s3-credential-v1"`, strictly separate from `"snowy-sse-s3-kek-v1"` used for `SSE-S3` blob DEKs) and row-bound AAD `(user_id, access_key_id)`. Pass `--previous-master-keys` (`SNOWY_SERVER_PREVIOUS_MASTER_KEYS` / `*_FILE`) for zero-downtime decryption during master key rotation, and re-wrap rows onto the current key via `POST /snowy/api/v1/encryption/rotate` (`admin` only) or offline `snowy rotate-key`. Without a persistent `--master-key` (or in `--dev` mode), credential secrets are stored with a `plain:` prefix; decoding `encv1:` without the matching persistent key fails closed.
+- **Secret encryption at rest & rotation:** When `--master-key` (`SNOWY_SERVER_MASTER_KEY` / `*_FILE`) is set, S3 `secret_access_key` values are encrypted with AES-256-GCM (`encv1:`) using a domain-separated HKDF-SHA256 subkey (`"snowy-s3-credential-v1"`, strictly separate from `"snowy-sse-s3-kek-v1"` used for `SSE-S3` blob DEKs) and row-bound AAD `(user_id, access_key_id)`. Pass `--previous-master-keys` (`SNOWY_SERVER_PREVIOUS_MASTER_KEYS` / `*_FILE`) for zero-downtime decryption during master key rotation, and re-wrap rows onto the current key via `POST /snowy/api/v1/encryption/rotate` (`admin` only) or offline `snowy encryption rotate --offline`. Without a persistent `--master-key` (or in `--dev` mode), credential secrets are stored with a `plain:` prefix; decoding `encv1:` without the matching persistent key fails closed.
 - **Expiration:** Keys support optional `expires_at`; expired keys return `403 ExpiredToken` and are reaped in the background.
 - **Session tokens:** Temporary credentials with `session_token` verify `X-Amz-Security-Token` in constant time; long-term keys reject unexpected `X-Amz-Security-Token` headers.
 - **Default bucket type:** Keys can optionally override `default_bucket_type` (`cas`, `filetree`, or `memory`) for S3 `CreateBucket`.
@@ -80,7 +80,7 @@ Bucket owners (`owner_id`) and `admin` principals can grant other `human` or `se
 
 ```sh
 # Allow service account ci-runner to read, write, and list objects in artifacts
-snowy bucket grant artifacts ci-runner --permissions read,write,list
+snowy bucket grant set artifacts ci-runner --permissions read,write,list
 ```
 
 - Only `admin` and `owner_id` may add, update, or revoke `bucket_grants` or delete the bucket.

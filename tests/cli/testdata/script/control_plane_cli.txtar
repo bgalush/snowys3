@@ -64,13 +64,16 @@ stdout 'docs\s+cas\s+private\s+0\s+0 B'
 snowy bucket update docs --access=download
 stdout 'ACCESS\s+download'
 
-snowy bucket grant docs alice --permissions=read,list
+snowy bucket grant set docs alice --permissions=read,list
 stdout 'PERMISSIONS\s+read,list'
 
-snowy bucket grants docs
+snowy bucket grant list docs
 stdout 'alice\s+read,list'
 
-snowy bucket ungrant docs alice
+! snowy bucket grant delete docs alice
+stderr '-y'
+
+snowy bucket grant delete docs alice -y
 stdout 'Revoked grant for alice on docs\.'
 
 # 8. S3 key creation with --save persists access_key_id into active profile.
@@ -93,6 +96,16 @@ stdout 'TOKEN\s+snowy_tok_'
 snowy token list
 stdout 'TOKEN_ID\s+NAME\s+EXPIRES\s+LAST_USED\s+CREATED'
 stdout 'deploy-token'
+
+snowy token get deploy-token
+stdout 'NAME\s+deploy-token'
+
+# 9b. Profile create / update / clear CRUD.
+snowy profile create scratch --addr=http://127.0.0.1:$PORT --access-key=AK_TEST --secret-key=SK_TEST
+! snowy profile create scratch --addr=http://127.0.0.1:$PORT
+stderr 'already exists'
+snowy profile update scratch --clear-access-key --clear-secret-key
+snowy profile delete scratch -y
 
 # 10. Online backup create and list.
 snowy backup create

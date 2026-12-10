@@ -2,7 +2,6 @@ package cli
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -43,7 +42,12 @@ func newKeyCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "key",
 		Short: "Manage S3 access keys",
+		Long:  "Create, inspect, update, and revoke S3 SigV4 access keys for `snowy s3` and external S3 clients.",
+		Example: "  snowy key list\n" +
+			"  snowy key create cli --grants inherit --save\n" +
+			"  snowy key create restic --grants 'backups/restic/:read,write,list;backups/restic/locks/:delete'",
 	}
+	bindClientFlags(cmd, true)
 	cmd.AddCommand(
 		newKeyListCmd(),
 		newKeyGetCmd(),
@@ -55,15 +59,17 @@ func newKeyCmd() *cobra.Command {
 }
 
 func newKeyListCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var user string
 
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List S3 access keys",
-		Args:  cobra.NoArgs,
+		Long:  "List S3 access keys belonging to the current principal (or another user when called by an admin).",
+		Example: "  snowy key list\n" +
+			"  snowy key list --user deploy-bot -o json",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -81,6 +87,13 @@ func newKeyListCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, keys)
 			}
+			if cfg.Quiet {
+				ids := make([]string, len(keys))
+				for i, k := range keys {
+					ids[i] = k.AccessKeyID
+				}
+				return WriteQuietList(cmd.OutOrStdout(), ids)
+			}
 			rows := make([][]string, len(keys))
 			for i, k := range keys {
 				rows[i] = []string{
@@ -95,20 +108,22 @@ func newKeyListCmd() *cobra.Command {
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().StringVar(&user, "user", "", "Filter keys by owning username (admin only for other users)")
+	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
 	return cmd
 }
 
 func newKeyGetCmd() *cobra.Command {
-	var cFlags clientFlagValues
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "get <key>",
 		Short: "Get metadata for an S3 access key",
-		Args:  cobra.ExactArgs(1),
+		Long:  "Display grants, default bucket type, and timestamps for an S3 access key ID.",
+		Example: "  snowy key get SNOWYABC123\n" +
+			"  snowy key get SNOWYABC123 -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeKeys),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -120,22 +135,24 @@ func newKeyGetCmd() *cobra.Command {
 			return renderKeyDetail(cmd, cfg.Output, cred)
 		},
 	}
-
-	cFlags.bind(cmd.Flags())
-	return cmd
 }
 
 func newKeyCreateCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var user, grantsRaw, expires, defaultBucketType string
 	var save bool
 
 	cmd := &cobra.Command{
 		Use:   "create <name>",
 		Short: "Create an S3 access key pair",
-		Args:  cobra.ExactArgs(1),
+		Long: "Mint a new S3 access key pair and print the secret access key once.\n" +
+			"Pass --save to store the new access key and secret key into the active profile for `snowy s3`.",
+		Example: "  # Mint an inherited key and save it into the active profile\n" +
+			"  snowy key create cli --save\n\n" +
+			"  # Mint a prefix-scoped key expiring in 30 days\n" +
+			"  snowy key create backup-bot --user deploy-bot --grants 'backups/:read,write,list' --expires 30d",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -145,7 +162,7 @@ func newKeyCreateCmd() *cobra.Command {
 			}
 			expAt, err := parseExpiresFlag(expires)
 			if err != nil {
-				return err
+				return usageError(err.Error())
 			}
 
 			payload := map[string]any{
@@ -172,13 +189,17 @@ func newKeyCreateCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				if cfg.Output == OutputTable {
+				if cfg.Output == OutputTable && !cfg.Quiet {
 					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Saved S3 credentials to profile %q.\n", profileName)
 				}
 			}
 
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, resp)
+			}
+			if cfg.Quiet {
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\n", resp.Credential.AccessKeyID, resp.SecretAccessKey)
+				return err
 			}
 			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 				{"ACCESS_KEY", resp.Credential.AccessKeyID},
@@ -192,25 +213,29 @@ func newKeyCreateCmd() *cobra.Command {
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().StringVar(&user, "user", "", "Target principal username (admin only for other users)")
 	cmd.Flags().StringVar(&grantsRaw, "grants", "inherit", "Key grants: 'inherit', JSON array, or 'bucket[/prefix]:action1,action2'")
 	cmd.Flags().StringVar(&expires, "expires", "", "Optional expiration (RFC3339 or duration like 30d)")
 	cmd.Flags().StringVar(&defaultBucketType, "default-bucket-type", "", "Default bucket type for S3 CreateBucket: cas, filetree, or memory")
 	cmd.Flags().BoolVar(&save, "save", false, "Save the new access_key_id and secret_access_key into the active profile")
+	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
+	_ = cmd.RegisterFlagCompletionFunc("default-bucket-type", completeBucketTypes)
 	return cmd
 }
 
 func newKeyUpdateCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var name, grantsRaw, expires, defaultBucketType string
 
 	cmd := &cobra.Command{
 		Use:   "update <key>",
 		Short: "Update an S3 access key's metadata, grants, or expiration",
-		Args:  cobra.ExactArgs(1),
+		Long:  "Update an S3 access key's label, capability grants, expiration, or default bucket type.",
+		Example: "  snowy key update SNOWYABC123 --grants 'docs/:read,list'\n" +
+			"  snowy key update SNOWYABC123 --expires 90d --default-bucket-type filetree",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeKeys),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -228,7 +253,7 @@ func newKeyUpdateCmd() *cobra.Command {
 			if cmd.Flags().Changed("expires") {
 				expAt, err := parseExpiresFlag(expires)
 				if err != nil {
-					return err
+					return usageError(err.Error())
 				}
 				if expAt == nil {
 					payload["expires_at"] = nil
@@ -244,7 +269,7 @@ func newKeyUpdateCmd() *cobra.Command {
 				}
 			}
 			if len(payload) == 0 {
-				return errors.New("at least one of --name, --grants, --expires, or --default-bucket-type must be specified")
+				return usageError("at least one of --name, --grants, --expires, or --default-bucket-type must be specified")
 			}
 
 			var cred apiS3Credential
@@ -256,24 +281,28 @@ func newKeyUpdateCmd() *cobra.Command {
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().StringVar(&name, "name", "", "New key name")
 	cmd.Flags().StringVar(&grantsRaw, "grants", "", "New grants: 'inherit', JSON array, or 'bucket[/prefix]:action1,action2'")
 	cmd.Flags().StringVar(&expires, "expires", "", "New expiration (RFC3339, duration, or empty string to clear)")
 	cmd.Flags().StringVar(&defaultBucketType, "default-bucket-type", "", "Default bucket type (cas, filetree, memory, or empty to clear)")
+	_ = cmd.RegisterFlagCompletionFunc("default-bucket-type", completeBucketTypes)
 	return cmd
 }
 
 func newKeyDeleteCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var yes bool
 
 	cmd := &cobra.Command{
-		Use:   "delete <key>",
-		Short: "Revoke and delete an S3 access key",
-		Args:  cobra.ExactArgs(1),
+		Use:     "delete <key>",
+		Aliases: []string{"rm"},
+		Short:   "Revoke and delete an S3 access key",
+		Long:    "Permanently revoke and delete an S3 access key pair.",
+		Example: "  snowy key delete SNOWYABC123 -y\n" +
+			"  snowy key rm SNOWYABC123 -y -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeKeys),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -287,12 +316,14 @@ func newKeyDeleteCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": args[0]})
 			}
+			if cfg.Quiet {
+				return nil
+			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted key %s.\n", args[0])
 			return err
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	return cmd
 }
@@ -301,9 +332,15 @@ func newTokenCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "token",
 		Short: "Manage Control-Plane Bearer API tokens",
+		Long:  "List, inspect, mint, update, and revoke Control-Plane Bearer API tokens.",
+		Example: "  snowy token list\n" +
+			"  snowy token create automation --expires 30d\n" +
+			"  snowy token get tok_abc123",
 	}
+	bindClientFlags(cmd, true)
 	cmd.AddCommand(
 		newTokenListCmd(),
+		newTokenGetCmd(),
 		newTokenCreateCmd(),
 		newTokenUpdateCmd(),
 		newTokenDeleteCmd(),
@@ -312,15 +349,17 @@ func newTokenCmd() *cobra.Command {
 }
 
 func newTokenListCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var user string
 
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List Control-Plane API tokens",
-		Args:  cobra.NoArgs,
+		Long:  "List Control-Plane Bearer API tokens belonging to the current principal (or another user for admins).",
+		Example: "  snowy token list\n" +
+			"  snowy token list --user deploy-bot -o json",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -338,6 +377,13 @@ func newTokenListCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, tokens)
 			}
+			if cfg.Quiet {
+				ids := make([]string, len(tokens))
+				for i, t := range tokens {
+					ids[i] = t.TokenID
+				}
+				return WriteQuietList(cmd.OutOrStdout(), ids)
+			}
 			rows := make([][]string, len(tokens))
 			for i, t := range tokens {
 				rows[i] = []string{
@@ -352,27 +398,62 @@ func newTokenListCmd() *cobra.Command {
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().StringVar(&user, "user", "", "Target principal username (admin only for other users)")
+	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
+	return cmd
+}
+
+func newTokenGetCmd() *cobra.Command {
+	var user string
+
+	cmd := &cobra.Command{
+		Use:   "get <token>",
+		Short: "Get metadata for a Control-Plane API token",
+		Long:  "Inspect a Control-Plane Bearer API token's label, expiration, and last-used timestamps.",
+		Example: "  snowy token get tok_abc123\n" +
+			"  snowy token get tok_abc123 --user deploy-bot -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeTokens),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, client, err := authenticatedClient(cmd)
+			if err != nil {
+				return err
+			}
+			path := "/snowy/api/v1/auth/tokens/" + url.PathEscape(args[0])
+			if strings.TrimSpace(user) != "" {
+				path += "?" + url.Values{"user": {strings.TrimSpace(user)}}.Encode()
+			}
+			var tok apiToken
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &tok); err != nil {
+				return err
+			}
+			return renderTokenDetail(cmd, cfg.Output, tok)
+		},
+	}
+
+	cmd.Flags().StringVar(&user, "user", "", "Target principal username (admin only for other users)")
+	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
 	return cmd
 }
 
 func newTokenCreateCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var user, expires string
 
 	cmd := &cobra.Command{
 		Use:   "create <name>",
 		Short: "Create a Control-Plane Bearer API token",
-		Args:  cobra.ExactArgs(1),
+		Long:  "Mint a new Control-Plane Bearer API token and print the raw token secret once.",
+		Example: "  snowy token create deploy-ci --expires 30d\n" +
+			"  snowy token create svc-token --user deploy-bot -q",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
 			expAt, err := parseExpiresFlag(expires)
 			if err != nil {
-				return err
+				return usageError(err.Error())
 			}
 			payload := map[string]any{"name": args[0]}
 			if strings.TrimSpace(user) != "" {
@@ -388,6 +469,10 @@ func newTokenCreateCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, resp)
 			}
+			if cfg.Quiet {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), resp.Token)
+				return err
+			}
 			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 				{"TOKEN_ID", resp.TokenInfo.TokenID},
 				{"NAME", resp.TokenInfo.Name},
@@ -398,22 +483,25 @@ func newTokenCreateCmd() *cobra.Command {
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().StringVar(&user, "user", "", "Target principal username (admin only for other users)")
 	cmd.Flags().StringVar(&expires, "expires", "", "Optional expiration (RFC3339 or duration like 30d)")
+	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
 	return cmd
 }
 
 func newTokenUpdateCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var user, name, expires string
 
 	cmd := &cobra.Command{
 		Use:   "update <token>",
 		Short: "Update a Control-Plane API token's name or expiration",
-		Args:  cobra.ExactArgs(1),
+		Long:  "Rename a Control-Plane API token or update/clear its expiration timestamp.",
+		Example: "  snowy token update tok_abc123 --name nightly-backup\n" +
+			"  snowy token update tok_abc123 --expires 90d",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeTokens),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -424,7 +512,7 @@ func newTokenUpdateCmd() *cobra.Command {
 			if cmd.Flags().Changed("expires") {
 				expAt, err := parseExpiresFlag(expires)
 				if err != nil {
-					return err
+					return usageError(err.Error())
 				}
 				if expAt == nil {
 					payload["expires_at"] = nil
@@ -433,7 +521,7 @@ func newTokenUpdateCmd() *cobra.Command {
 				}
 			}
 			if len(payload) == 0 {
-				return errors.New("at least one of --name or --expires must be specified")
+				return usageError("at least one of --name or --expires must be specified")
 			}
 
 			path := "/snowy/api/v1/auth/tokens/" + url.PathEscape(args[0])
@@ -444,37 +532,32 @@ func newTokenUpdateCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPatch, path, payload, &tok); err != nil {
 				return err
 			}
-			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, tok)
-			}
-			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
-				{"TOKEN_ID", tok.TokenID},
-				{"NAME", tok.Name},
-				{"EXPIRES", FormatOptionalTimestamp(tok.ExpiresAt)},
-				{"LAST_USED", FormatOptionalTimestamp(tok.LastUsedAt)},
-				{"CREATED", FormatTimestamp(tok.CreatedAt)},
-			})
+			return renderTokenDetail(cmd, cfg.Output, tok)
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().StringVar(&user, "user", "", "Target principal username (admin only for other users)")
 	cmd.Flags().StringVar(&name, "name", "", "New token name")
 	cmd.Flags().StringVar(&expires, "expires", "", "New expiration (RFC3339, duration, or empty string to clear)")
+	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
 	return cmd
 }
 
 func newTokenDeleteCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var user string
 	var yes bool
 
 	cmd := &cobra.Command{
-		Use:   "delete <token>",
-		Short: "Revoke and delete a Control-Plane API token",
-		Args:  cobra.ExactArgs(1),
+		Use:     "delete <token>",
+		Aliases: []string{"rm"},
+		Short:   "Revoke and delete a Control-Plane API token",
+		Long:    "Permanently revoke a Control-Plane Bearer API token.",
+		Example: "  snowy token delete tok_abc123 -y\n" +
+			"  snowy token rm tok_abc123 --user deploy-bot -y",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeTokens),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -491,15 +574,35 @@ func newTokenDeleteCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": args[0]})
 			}
+			if cfg.Quiet {
+				return nil
+			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted token %s.\n", args[0])
 			return err
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().StringVar(&user, "user", "", "Target principal username (admin only for other users)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
+	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
 	return cmd
+}
+
+func renderTokenDetail(cmd *cobra.Command, format OutputFormat, tok apiToken) error {
+	if format != OutputTable {
+		return WriteStructured(cmd.OutOrStdout(), format, tok)
+	}
+	if isQuiet(cmd) {
+		return nil
+	}
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
+		{"TOKEN_ID", tok.TokenID},
+		{"NAME", tok.Name},
+		{"EXPIRES", FormatOptionalTimestamp(tok.ExpiresAt)},
+		{"LAST_USED", FormatOptionalTimestamp(tok.LastUsedAt)},
+		{"CREATED", FormatTimestamp(tok.CreatedAt)},
+		{"UPDATED", FormatTimestamp(tok.UpdatedAt)},
+	})
 }
 
 func parseGrantsFlag(raw string) (any, error) {
@@ -510,10 +613,10 @@ func parseGrantsFlag(raw string) (any, error) {
 	if strings.HasPrefix(s, "[") {
 		var grants []apiCredentialGrant
 		if err := json.Unmarshal([]byte(s), &grants); err != nil {
-			return nil, fmt.Errorf("invalid --grants JSON: %w", err)
+			return nil, usageErrorf("invalid --grants JSON: %v", err)
 		}
 		if len(grants) == 0 {
-			return nil, errors.New("invalid --grants: grant list must not be empty")
+			return nil, usageError("invalid --grants: grant list must not be empty")
 		}
 		return grants, nil
 	}
@@ -527,12 +630,12 @@ func parseGrantsFlag(raw string) (any, error) {
 		}
 		target, actionsRaw, ok := strings.Cut(entry, ":")
 		if !ok {
-			return nil, fmt.Errorf("invalid --grants entry %q: expected 'inherit', JSON array, or 'bucket[/prefix]:actions'", entry)
+			return nil, usageErrorf("invalid --grants entry %q: expected 'inherit', JSON array, or 'bucket[/prefix]:actions'", entry)
 		}
 		bucket, prefix, _ := strings.Cut(strings.TrimSpace(target), "/")
 		actions := parseCSV(actionsRaw)
 		if bucket == "" || len(actions) == 0 {
-			return nil, fmt.Errorf("invalid --grants entry %q: bucket and actions are required", entry)
+			return nil, usageErrorf("invalid --grants entry %q: bucket and actions are required", entry)
 		}
 		grants = append(grants, apiCredentialGrant{
 			Bucket:    bucket,
@@ -541,7 +644,7 @@ func parseGrantsFlag(raw string) (any, error) {
 		})
 	}
 	if len(grants) == 0 {
-		return nil, errors.New("invalid --grants: expected 'inherit', JSON array, or 'bucket[/prefix]:actions'")
+		return nil, usageError("invalid --grants: expected 'inherit', JSON array, or 'bucket[/prefix]:actions'")
 	}
 	return grants, nil
 }
@@ -600,6 +703,9 @@ func saveKeyToActiveProfile(lookup envLookup, cfg ClientConfig, accessKeyID, sec
 func renderKeyDetail(cmd *cobra.Command, format OutputFormat, cred apiS3Credential) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, cred)
+	}
+	if isQuiet(cmd) {
+		return nil
 	}
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"ACCESS_KEY", cred.AccessKeyID},

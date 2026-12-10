@@ -90,8 +90,15 @@ func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:               "cp <src> <dst>",
-		Short:             "Copy files or streams between local filesystem and S3 or between S3 URIs",
+		Use:   "cp <src> <dst>",
+		Short: "Copy files or streams between local filesystem and S3 or between S3 URIs",
+		Long: "Copy local files, directories (--recursive), stdin/stdout streams ('-'), or S3\n" +
+			"objects between local paths and s3:// URIs, with optional tags, checksums,\n" +
+			"Object Lock retention/legal holds, SSE-S3/SSE-C encryption, and website redirects.",
+		Example: "  snowy s3 cp ./guide.pdf s3://docs/guide.pdf\n" +
+			"  snowy s3 cp s3://docs/guide.pdf ./guide.pdf\n" +
+			"  snowy s3 cp - s3://logs/stdin.txt < ./data.txt\n" +
+			"  snowy s3 cp --checksum-algorithm CRC32C --sse AES256 ./a.bin s3://vault/a.bin -o json",
 		Args:              cobra.ExactArgs(2),
 		ValidArgsFunction: rt.completeS3OrLocal(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -149,8 +156,13 @@ func newS3MvCmd(rt *s3Runtime) *cobra.Command {
 	var recursive bool
 
 	cmd := &cobra.Command{
-		Use:               "mv <src> <dst>",
-		Short:             "Move files between local filesystem and S3 or between S3 URIs (uses atomic RenameObject within a bucket, falling back to Copy+Delete on versioned buckets)",
+		Use:   "mv <src> <dst>",
+		Short: "Move files between local filesystem and S3 or between S3 URIs",
+		Long: "Move files or prefixes (--recursive) between local paths and s3:// URIs.\n" +
+			"Within a single unversioned bucket, uses atomic RenameObject and falls back\n" +
+			"automatically to CopyObject + DeleteObject on versioned buckets.",
+		Example: "  snowy s3 mv s3://docs/draft.md s3://docs/published.md\n" +
+			"  snowy s3 mv ./staging/ s3://uploads/staging/ --recursive -o json",
 		Args:              cobra.ExactArgs(2),
 		ValidArgsFunction: rt.completeS3OrLocal(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -162,6 +174,13 @@ func newS3MvCmd(rt *s3Runtime) *cobra.Command {
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "Recursively move directories or S3 prefixes")
 	return cmd
+}
+
+type s3TransferRecord struct {
+	Action      string `json:"action" yaml:"action"`
+	Source      string `json:"source" yaml:"source"`
+	Destination string `json:"destination" yaml:"destination"`
+	Bytes       int64  `json:"bytes,omitempty" yaml:"bytes,omitempty"`
 }
 
 type s3TransferContext struct {
@@ -185,6 +204,20 @@ type s3TransferContext struct {
 	websiteRedirect    string
 	requirePutChecksum bool
 	renameUnsupported  bool
+	records            []s3TransferRecord
+}
+
+func (tc *s3TransferContext) recordTransfer(src, dst string, size int64) {
+	action := "cp"
+	if tc.deleteSrc {
+		action = "mv"
+	}
+	tc.records = append(tc.records, s3TransferRecord{
+		Action:      action,
+		Source:      src,
+		Destination: dst,
+		Bytes:       size,
+	})
 }
 
 type parsedTransferLock struct {
@@ -198,10 +231,10 @@ func validateS3TransferLockOptions(opts s3TransferOptions, dstIsS3 bool) (parsed
 		return parsedTransferLock{}, nil
 	}
 	if !dstIsS3 {
-		return parsedTransferLock{}, errors.New("--lock-* flags require an s3:// destination URI")
+		return parsedTransferLock{}, usageError("--lock-* flags require an s3:// destination URI")
 	}
 	if opts.hasLockMode != opts.hasLockRetainUntil {
-		return parsedTransferLock{}, errors.New("--lock-mode and --lock-retain-until must be specified together")
+		return parsedTransferLock{}, usageError("--lock-mode and --lock-retain-until must be specified together")
 	}
 	var out parsedTransferLock
 	if opts.hasLockMode {
@@ -295,77 +328,114 @@ func parseS3ChecksumAlgorithm(raw string) (types.ChecksumAlgorithm, error) {
 	case "CRC64NVME":
 		return types.ChecksumAlgorithmCrc64nvme, nil
 	default:
-		return "", fmt.Errorf("invalid --checksum-algorithm %q: expected CRC32, CRC32C, SHA1, SHA256, or CRC64NVME", raw)
+		return "", usageErrorf("invalid --checksum-algorithm %q: expected CRC32, CRC32C, SHA1, SHA256, or CRC64NVME", raw)
 	}
 }
 
-func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3TransferOptions) error {
+type validatedTransferParams struct {
+	srcIsS3       bool
+	dstIsS3       bool
+	taggingHeader string
+	checksumAlg   types.ChecksumAlgorithm
+	lockOpts      parsedTransferLock
+	sseOpts       parsedTransferSSE
+}
+
+func validateS3TransferEndpoints(src, dst string, opts s3TransferOptions, format OutputFormat) (bool, bool, error) {
 	srcIsS3 := IsS3URI(src)
 	dstIsS3 := IsS3URI(dst)
 	if !srcIsS3 && !dstIsS3 {
-		return errors.New("at least one of source or destination must be an s3:// URI")
+		return false, false, usageError("at least one of source or destination must be an s3:// URI")
 	}
 	if opts.move && (src == "-" || dst == "-") {
-		return errors.New("mv does not support stdin or stdout ('-')")
+		return false, false, usageError("mv does not support stdin or stdout ('-')")
 	}
 	if opts.recursive && (src == "-" || dst == "-") {
-		return errors.New("--recursive cannot be used with stdin or stdout ('-')")
+		return false, false, usageError("--recursive cannot be used with stdin or stdout ('-')")
+	}
+	if dst == "-" && format != OutputTable {
+		return false, false, usageError("structured output (-o json/yaml) cannot be combined with stdout destination ('-')")
 	}
 	if opts.versionID != "" {
 		if opts.recursive {
-			return errors.New("--version-id cannot be combined with --recursive")
+			return false, false, usageError("--version-id cannot be combined with --recursive")
 		}
 		if !srcIsS3 {
-			return errors.New("--version-id requires an s3:// source URI")
+			return false, false, usageError("--version-id requires an s3:// source URI")
 		}
 	}
+	return srcIsS3, dstIsS3, nil
+}
 
-	var taggingHeader string
+func validateS3TransferParams(src, dst string, opts s3TransferOptions, format OutputFormat) (validatedTransferParams, error) {
+	srcIsS3, dstIsS3, err := validateS3TransferEndpoints(src, dst, opts, format)
+	if err != nil {
+		return validatedTransferParams{}, err
+	}
+
+	var params validatedTransferParams
+	params.srcIsS3 = srcIsS3
+	params.dstIsS3 = dstIsS3
+
 	if opts.hasTags {
 		if !dstIsS3 {
-			return errors.New("--tags requires an s3:// destination URI")
+			return validatedTransferParams{}, usageError("--tags requires an s3:// destination URI")
 		}
 		parsedTags, err := parseTagPairs(opts.tags)
 		if err != nil {
-			return err
+			return validatedTransferParams{}, err
 		}
-		taggingHeader = encodeTaggingHeader(parsedTags)
+		params.taggingHeader = encodeTaggingHeader(parsedTags)
 	}
-
-	var checksumAlg types.ChecksumAlgorithm
 	if opts.hasChecksumAlg {
 		if !dstIsS3 {
-			return errors.New("--checksum-algorithm requires an s3:// destination URI")
+			return validatedTransferParams{}, usageError("--checksum-algorithm requires an s3:// destination URI")
 		}
 		parsedAlg, err := parseS3ChecksumAlgorithm(opts.checksumAlg)
 		if err != nil {
-			return err
+			return validatedTransferParams{}, err
 		}
-		checksumAlg = parsedAlg
+		params.checksumAlg = parsedAlg
 	}
+	if params.lockOpts, err = validateS3TransferLockOptions(opts, dstIsS3); err != nil {
+		return validatedTransferParams{}, err
+	}
+	if params.sseOpts, err = validateS3TransferSSEOptions(opts, srcIsS3, dstIsS3); err != nil {
+		return validatedTransferParams{}, err
+	}
+	if err := validateS3TransferWebsiteRedirect(opts, dstIsS3); err != nil {
+		params.sseOpts.Clear()
+		return validatedTransferParams{}, err
+	}
+	return params, nil
+}
 
-	lockOpts, err := validateS3TransferLockOptions(opts, dstIsS3)
+func validateS3TransferWebsiteRedirect(opts s3TransferOptions, dstIsS3 bool) error {
+	if !opts.hasWebsiteRedirect {
+		return nil
+	}
+	if !dstIsS3 {
+		return usageError("--website-redirect requires an s3:// destination URI")
+	}
+	if opts.websiteRedirect == "" {
+		return usageError("--website-redirect must not be empty")
+	}
+	if err := storage.ValidateWebsiteRedirectLocation(opts.websiteRedirect); err != nil {
+		return usageErrorf("invalid --website-redirect: %v", err)
+	}
+	return nil
+}
+
+func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3TransferOptions) error {
+	format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
 	if err != nil {
 		return err
 	}
-
-	sseOpts, err := validateS3TransferSSEOptions(opts, srcIsS3, dstIsS3)
+	params, err := validateS3TransferParams(src, dst, opts, format)
 	if err != nil {
 		return err
 	}
-	defer sseOpts.Clear()
-
-	if opts.hasWebsiteRedirect {
-		if !dstIsS3 {
-			return errors.New("--website-redirect requires an s3:// destination URI")
-		}
-		if opts.websiteRedirect == "" {
-			return errors.New("--website-redirect must not be empty")
-		}
-		if err := storage.ValidateWebsiteRedirectLocation(opts.websiteRedirect); err != nil {
-			return fmt.Errorf("invalid --website-redirect: %w", err)
-		}
-	}
+	defer params.sseOpts.Clear()
 
 	cfg, client, hc, err := rt.connectWithHTTP(cmd)
 	if err != nil {
@@ -382,26 +452,40 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 		out:               cmd.OutOrStdout(),
 		deleteSrc:         opts.move,
 		versionID:         opts.versionID,
-		tagging:           taggingHeader,
+		tagging:           params.taggingHeader,
 		hasTags:           opts.hasTags,
-		checksumAlgorithm: checksumAlg,
-		lockMode:          lockOpts.mode,
-		lockRetainUntil:   lockOpts.retainUntil,
-		lockLegalHold:     lockOpts.legalHold,
-		sseAlgorithm:      sseOpts.algorithm,
-		sseCustomerKey:    sseOpts.customerKey,
-		sseCopySourceKey:  sseOpts.copySourceKey,
+		checksumAlgorithm: params.checksumAlg,
+		lockMode:          params.lockOpts.mode,
+		lockRetainUntil:   params.lockOpts.retainUntil,
+		lockLegalHold:     params.lockOpts.legalHold,
+		sseAlgorithm:      params.sseOpts.algorithm,
+		sseCustomerKey:    params.sseOpts.customerKey,
+		sseCopySourceKey:  params.sseOpts.copySourceKey,
 		websiteRedirect:   opts.websiteRedirect,
 	}
 
 	switch {
-	case srcIsS3 && dstIsS3:
-		return tc.transferS3ToS3(src, dst, opts.recursive)
-	case !srcIsS3 && dstIsS3:
-		return tc.transferLocalToS3(src, dst, opts.recursive)
+	case params.srcIsS3 && params.dstIsS3:
+		err = tc.transferS3ToS3(src, dst, opts.recursive)
+	case !params.srcIsS3 && params.dstIsS3:
+		err = tc.transferLocalToS3(src, dst, opts.recursive)
 	default:
-		return tc.transferS3ToLocal(src, dst, opts.recursive)
+		err = tc.transferS3ToLocal(src, dst, opts.recursive)
 	}
+	if err != nil {
+		return err
+	}
+	if format != OutputTable {
+		if !opts.recursive && len(tc.records) == 1 {
+			return WriteStructured(cmd.OutOrStdout(), format, tc.records[0])
+		}
+		records := tc.records
+		if records == nil {
+			records = []s3TransferRecord{}
+		}
+		return WriteStructured(cmd.OutOrStdout(), format, records)
+	}
+	return nil
 }
 
 func (tc *s3TransferContext) transferLocalToS3(src, dst string, recursive bool) error {
@@ -531,11 +615,13 @@ func (tc *s3TransferContext) uploadOpenedFile(f *os.File, displayPath string, ds
 				if _, retryErr := tc.client.PutObject(tc.ctx, input); retryErr != nil {
 					return formatS3ErrorValue(retryErr)
 				}
+				tc.recordTransfer(displayPath, dst.String(), size)
 				return nil
 			}
 		}
 		return formatS3ErrorValue(err)
 	}
+	tc.recordTransfer(displayPath, dst.String(), size)
 	return nil
 }
 
@@ -585,10 +671,12 @@ func (tc *s3TransferContext) putBytes(dst S3URI, data []byte) error {
 			if _, retryErr := tc.client.PutObject(tc.ctx, input); retryErr != nil {
 				return formatS3ErrorValue(retryErr)
 			}
+			tc.recordTransfer("-", dst.String(), int64(len(data)))
 			return nil
 		}
 		return formatS3ErrorValue(err)
 	}
+	tc.recordTransfer("-", dst.String(), int64(len(data)))
 	return nil
 }
 
@@ -642,8 +730,10 @@ func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk
 		})
 	}
 
+	totalBytes := int64(0)
 	var completed []types.CompletedPart
 	uploadPart := func(partNum int32, payload []byte) error {
+		totalBytes += int64(len(payload))
 		partInput := &s3.UploadPartInput{
 			Bucket:        aws.String(dst.Bucket),
 			Key:           aws.String(dst.Key),
@@ -721,6 +811,7 @@ func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk
 		abort()
 		return formatS3ErrorValue(err)
 	}
+	tc.recordTransfer("-", dst.String(), totalBytes)
 	return nil
 }
 
@@ -849,7 +940,8 @@ func (tc *s3TransferContext) downloadToRootFile(root *os.Root, src S3URI, relPat
 		}
 	}()
 
-	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
+	n, err := io.Copy(tmpFile, resp.Body)
+	if err != nil {
 		_ = tmpFile.Close()
 		return fmt.Errorf("write %s: %w", displayPath, err)
 	}
@@ -860,6 +952,7 @@ func (tc *s3TransferContext) downloadToRootFile(root *os.Root, src S3URI, relPat
 		return fmt.Errorf("move downloaded file to %s: %w", displayPath, err)
 	}
 	cleanupTmp = false
+	tc.recordTransfer(src.String(), displayPath, n)
 	return nil
 }
 
@@ -939,7 +1032,8 @@ func (tc *s3TransferContext) downloadToLocalFile(src S3URI, dstPath string) erro
 		}
 	}()
 
-	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
+	n, err := io.Copy(tmpFile, resp.Body)
+	if err != nil {
 		_ = tmpFile.Close()
 		return fmt.Errorf("write %s: %w", dstPath, err)
 	}
@@ -950,6 +1044,7 @@ func (tc *s3TransferContext) downloadToLocalFile(src S3URI, dstPath string) erro
 		return fmt.Errorf("move downloaded file to %s: %w", dstPath, err)
 	}
 	cleanupTmp = false
+	tc.recordTransfer(src.String(), dstPath, n)
 	return nil
 }
 
@@ -1027,6 +1122,7 @@ func (tc *s3TransferContext) transferSingleS3Object(src, dst S3URI) error {
 	if tc.deleteSrc && src.Bucket == dst.Bucket && !tc.renameUnsupported {
 		err := tc.renameS3Object(src.Bucket, src.Key, dst.Key)
 		if err == nil {
+			tc.recordTransfer(src.String(), dst.String(), 0)
 			return nil
 		}
 		if !isInvalidBucketStateError(err) {
@@ -1038,8 +1134,11 @@ func (tc *s3TransferContext) transferSingleS3Object(src, dst S3URI) error {
 		return err
 	}
 	if tc.deleteSrc {
-		return tc.deleteS3Object(src)
+		if err := tc.deleteS3Object(src); err != nil {
+			return err
+		}
 	}
+	tc.recordTransfer(src.String(), dst.String(), 0)
 	return nil
 }
 

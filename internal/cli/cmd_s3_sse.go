@@ -59,7 +59,7 @@ func parseS3SSEAlgorithm(raw string) (types.ServerSideEncryption, error) {
 	if strings.TrimSpace(raw) == string(types.ServerSideEncryptionAes256) {
 		return types.ServerSideEncryptionAes256, nil
 	}
-	return "", fmt.Errorf("invalid --sse %q: only AES256 is supported", raw)
+	return "", usageErrorf("invalid --sse %q: only AES256 is supported", raw)
 }
 
 func completeS3SSEAlgorithms(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
@@ -71,12 +71,12 @@ func parseSSECKeyInput(keyFlag, fileFlag string, hasKey bool, keyVal string, has
 		return nil, nil
 	}
 	if hasKey && hasFile {
-		return nil, fmt.Errorf("%s and %s are mutually exclusive", keyFlag, fileFlag)
+		return nil, usageErrorf("%s and %s are mutually exclusive", keyFlag, fileFlag)
 	}
 	if hasKey {
 		raw, err := decodeBase64SSECKey(keyVal)
 		if err != nil {
-			return nil, fmt.Errorf("invalid %s: must be a base64-encoded 32-byte AES-256 key", keyFlag)
+			return nil, usageErrorf("invalid %s: must be a base64-encoded 32-byte AES-256 key", keyFlag)
 		}
 		return newCLISSECustomerKey(raw), nil
 	}
@@ -145,10 +145,10 @@ func validateS3TransferSSEOptions(opts s3TransferOptions, srcIsS3, dstIsS3 bool)
 	var out parsedTransferSSE
 	if opts.hasSSE {
 		if !dstIsS3 {
-			return parsedTransferSSE{}, errors.New("--sse requires an s3:// destination URI")
+			return parsedTransferSSE{}, usageError("--sse requires an s3:// destination URI")
 		}
 		if opts.hasSSECKey || opts.hasSSECKeyFile {
-			return parsedTransferSSE{}, errors.New("--sse cannot be combined with --sse-c-key or --sse-c-key-file")
+			return parsedTransferSSE{}, usageError("--sse cannot be combined with --sse-c-key or --sse-c-key-file")
 		}
 		alg, err := parseS3SSEAlgorithm(opts.sseAlg)
 		if err != nil {
@@ -170,7 +170,7 @@ func validateS3TransferSSEOptions(opts s3TransferOptions, srcIsS3, dstIsS3 bool)
 	if opts.hasSSECCopySourceKey || opts.hasSSECCopySourceKeyFile {
 		if !srcIsS3 || !dstIsS3 {
 			out.Clear()
-			return parsedTransferSSE{}, errors.New("--sse-c-copy-source-key and --sse-c-copy-source-key-file require both source and destination to be s3:// URIs")
+			return parsedTransferSSE{}, usageError("--sse-c-copy-source-key and --sse-c-copy-source-key-file require both source and destination to be s3:// URIs")
 		}
 		srcKey, err := parseSSECKeyInput(
 			"--sse-c-copy-source-key", "--sse-c-copy-source-key-file",

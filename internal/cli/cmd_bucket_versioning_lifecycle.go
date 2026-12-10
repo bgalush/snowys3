@@ -2,11 +2,7 @@ package cli
 
 import (
 	"bytes"
-	"context"
-	"crypto/md5" //nolint:gosec // G501: AWS S3 Content-MD5 integrity header requires MD5
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,23 +10,25 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/spf13/cobra"
+
+	"github.com/bgalush/snowys3/internal/lifecycle"
+	s3proto "github.com/bgalush/snowys3/internal/s3"
+	"github.com/bgalush/snowys3/internal/storage"
 )
 
-const maxLifecycleFileBytes = 256 << 10
+type apiBucketVersioning struct {
+	Bucket string                   `json:"bucket" yaml:"bucket"`
+	Status storage.VersioningStatus `json:"status" yaml:"status"`
+}
 
-type bucketVersioningResult struct {
-	Bucket string `json:"bucket" yaml:"bucket"`
-	Status string `json:"status" yaml:"status"`
+type apiBucketLifecycle struct {
+	Bucket string           `json:"bucket" yaml:"bucket"`
+	Rules  []lifecycle.Rule `json:"rules" yaml:"rules"`
 }
 
 type apiLifecycleRunResult struct {
@@ -45,140 +43,86 @@ type apiLifecycleRunResult struct {
 	BytesReclaimed            int64  `json:"bytes_reclaimed" yaml:"bytes_reclaimed"`
 }
 
-type cliLifecycleConfig struct {
-	Bucket string             `json:"bucket" yaml:"bucket"`
-	Rules  []cliLifecycleRule `json:"rules" yaml:"rules"`
-}
-
-type cliLifecycleRule struct {
-	ID                             string                     `json:"id" yaml:"id"`
-	Status                         string                     `json:"status" yaml:"status"`
-	Filter                         *cliLifecycleFilter        `json:"filter,omitempty" yaml:"filter,omitempty"`
-	Expiration                     *cliLifecycleExpiration    `json:"expiration,omitempty" yaml:"expiration,omitempty"`
-	NoncurrentVersionExpiration    *cliLifecycleNoncurrentExp `json:"noncurrent_version_expiration,omitempty" yaml:"noncurrent_version_expiration,omitempty"`
-	AbortIncompleteMultipartUpload *cliLifecycleAbortMPU      `json:"abort_incomplete_multipart_upload,omitempty" yaml:"abort_incomplete_multipart_upload,omitempty"`
-}
-
-type cliLifecycleFilter struct {
-	Prefix                string      `json:"prefix,omitempty" yaml:"prefix,omitempty"`
-	Tags                  []s3TagItem `json:"tags,omitempty" yaml:"tags,omitempty"`
-	ObjectSizeGreaterThan *int64      `json:"object_size_greater_than,omitempty" yaml:"object_size_greater_than,omitempty"`
-	ObjectSizeLessThan    *int64      `json:"object_size_less_than,omitempty" yaml:"object_size_less_than,omitempty"`
-}
-
-type cliLifecycleExpiration struct {
-	Days                      *int32 `json:"days,omitempty" yaml:"days,omitempty"`
-	Date                      string `json:"date,omitempty" yaml:"date,omitempty"`
-	ExpiredObjectDeleteMarker *bool  `json:"expired_object_delete_marker,omitempty" yaml:"expired_object_delete_marker,omitempty"`
-}
-
-type cliLifecycleNoncurrentExp struct {
-	NoncurrentDays          *int32 `json:"noncurrent_days,omitempty" yaml:"noncurrent_days,omitempty"`
-	NewerNoncurrentVersions *int32 `json:"newer_noncurrent_versions,omitempty" yaml:"newer_noncurrent_versions,omitempty"`
-}
-
-type cliLifecycleAbortMPU struct {
-	DaysAfterInitiation *int32 `json:"days_after_initiation,omitempty" yaml:"days_after_initiation,omitempty"`
-}
-
 func newBucketVersioningCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "versioning",
 		Short: "Manage object versioning on a bucket",
+		Long:  "Inspect, enable, or suspend object versioning on a cas or memory bucket via the Control Plane.",
+		Example: "  snowy bucket versioning get artifacts\n" +
+			"  snowy bucket versioning enable artifacts\n" +
+			"  snowy bucket versioning suspend artifacts",
 	}
 	cmd.AddCommand(
 		newBucketVersioningGetCmd(),
-		newBucketVersioningSetCmd("enable", "Enable object versioning on a bucket", types.BucketVersioningStatusEnabled),
-		newBucketVersioningSetCmd("suspend", "Suspend object versioning on a bucket", types.BucketVersioningStatusSuspended),
+		newBucketVersioningSetCmd("enable", "Enable object versioning on a bucket", storage.VersioningEnabled),
+		newBucketVersioningSetCmd("suspend", "Suspend object versioning on a bucket", storage.VersioningSuspended),
 	)
 	return cmd
 }
 
 func newBucketVersioningGetCmd() *cobra.Command {
-	var sFlags s3FlagValues
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "get <bucket>",
 		Short: "Show the object versioning status for a bucket",
-		Args:  cobra.ExactArgs(1),
+		Long:  "Fetch a bucket's object versioning status (unversioned, enabled, or suspended).",
+		Example: "  snowy bucket versioning get artifacts\n" +
+			"  snowy bucket versioning get artifacts -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveBucketS3OutputFormat(cmd, &sFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
-			_, client, cleanup, err := connectBucketS3(cmd, &sFlags)
-			if err != nil {
+			var res apiBucketVersioning
+			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/versioning"
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &res); err != nil {
 				return err
 			}
-			defer cleanup()
-
-			resp, err := client.GetBucketVersioning(cmd.Context(), &s3.GetBucketVersioningInput{
-				Bucket: aws.String(args[0]),
-			})
-			if err != nil {
-				return formatS3ErrorValue(err)
+			if cfg.Output == OutputTable && cfg.Quiet {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(res.Status))
+				return err
 			}
-
-			status := "Unversioned"
-			if resp.Status != "" {
-				status = string(resp.Status)
-			}
-			return renderBucketVersioning(cmd, format, bucketVersioningResult{
-				Bucket: args[0],
-				Status: status,
-			})
+			return renderBucketVersioning(cmd, cfg.Output, res)
 		},
 	}
-
-	sFlags.bind(cmd.Flags())
-	return cmd
 }
 
-func newBucketVersioningSetCmd(verb, short string, targetStatus types.BucketVersioningStatus) *cobra.Command {
-	var sFlags s3FlagValues
-
-	cmd := &cobra.Command{
+func newBucketVersioningSetCmd(verb, short string, targetStatus storage.VersioningStatus) *cobra.Command {
+	return &cobra.Command{
 		Use:   verb + " <bucket>",
 		Short: short,
-		Args:  cobra.ExactArgs(1),
+		Long:  short + " via PUT /snowy/api/v1/buckets/{bucket}/versioning.",
+		Example: fmt.Sprintf("  snowy bucket versioning %s artifacts\n", verb) +
+			fmt.Sprintf("  snowy bucket versioning %s artifacts -o json", verb),
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveBucketS3OutputFormat(cmd, &sFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
-			_, client, cleanup, err := connectBucketS3(cmd, &sFlags)
-			if err != nil {
+			payload := map[string]storage.VersioningStatus{"status": targetStatus}
+			var res apiBucketVersioning
+			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/versioning"
+			if _, err := client.DoJSON(cmd.Context(), http.MethodPut, path, payload, &res); err != nil {
 				return err
 			}
-			defer cleanup()
-
-			if _, err := client.PutBucketVersioning(cmd.Context(), &s3.PutBucketVersioningInput{
-				Bucket: aws.String(args[0]),
-				VersioningConfiguration: &types.VersioningConfiguration{
-					Status: targetStatus,
-				},
-			}); err != nil {
-				return formatS3ErrorValue(err)
+			if cfg.Output == OutputTable && cfg.Quiet {
+				return nil
 			}
-
-			return renderBucketVersioning(cmd, format, bucketVersioningResult{
-				Bucket: args[0],
-				Status: string(targetStatus),
-			})
+			return renderBucketVersioning(cmd, cfg.Output, res)
 		},
 	}
-
-	sFlags.bind(cmd.Flags())
-	return cmd
 }
 
-func renderBucketVersioning(cmd *cobra.Command, format OutputFormat, res bucketVersioningResult) error {
+func renderBucketVersioning(cmd *cobra.Command, format OutputFormat, res apiBucketVersioning) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, res)
 	}
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"BUCKET", sanitizeDisplayText(res.Bucket)},
-		{"STATUS", res.Status},
+		{"STATUS", string(res.Status)},
 	})
 }
 
@@ -186,6 +130,10 @@ func newBucketLifecycleCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "lifecycle",
 		Short: "Manage bucket lifecycle rules and execute lifecycle evaluation runs",
+		Long:  "Inspect, upload, delete, and run bucket lifecycle expiration policies via the Control Plane.",
+		Example: "  snowy bucket lifecycle set artifacts -f lifecycle.json\n" +
+			"  snowy bucket lifecycle get artifacts\n" +
+			"  snowy bucket lifecycle run artifacts --dry-run",
 	}
 	cmd.AddCommand(
 		newBucketLifecycleGetCmd(),
@@ -197,25 +145,41 @@ func newBucketLifecycleCmd() *cobra.Command {
 }
 
 func newBucketLifecycleGetCmd() *cobra.Command {
-	var sFlags s3FlagValues
-
 	cmd := &cobra.Command{
 		Use:   "get <bucket>",
 		Short: "Display a bucket's lifecycle configuration",
-		Args:  cobra.ExactArgs(1),
+		Long: "Fetch a bucket's lifecycle rules from the Control Plane and render them as a table,\n" +
+			"JSON, YAML, or canonical S3 Lifecycle XML (-o xml).",
+		Example: "  snowy bucket lifecycle get artifacts\n" +
+			"  snowy bucket lifecycle get artifacts -o json\n" +
+			"  snowy bucket lifecycle get artifacts -o xml",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveLifecycleGetOutputFormat(cmd, &sFlags)
+			format, err := resolveLifecycleGetOutputFormat(cmd)
 			if err != nil {
 				return err
 			}
-			cfg, client, hc, err := connectBucketS3WithHTTP(cmd, &sFlags)
+			cfg, err := resolveClientConfigWithoutOutputCheck(cmd)
 			if err != nil {
 				return err
 			}
-			defer hc.Close()
+			if err := requireAuthToken(cfg); err != nil {
+				return err
+			}
+			client, err := NewControlPlaneClient(cfg)
+			if err != nil {
+				return err
+			}
+
+			var res apiBucketLifecycle
+			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/lifecycle"
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &res); err != nil {
+				return err
+			}
 
 			if format == "xml" {
-				rawXML, err := rawS3GetBucketLifecycleXML(cmd.Context(), cfg, hc.client, args[0])
+				rawXML, err := s3proto.MarshalLifecycleConfigurationXML(lifecycle.Configuration{Rules: res.Rules})
 				if err != nil {
 					return err
 				}
@@ -229,30 +193,26 @@ func newBucketLifecycleGetCmd() *cobra.Command {
 				return nil
 			}
 
-			resp, err := client.GetBucketLifecycleConfiguration(cmd.Context(), &s3.GetBucketLifecycleConfigurationInput{
-				Bucket: aws.String(args[0]),
-			})
-			if err != nil {
-				return formatS3ErrorValue(err)
-			}
-
-			rules := convertLifecycleRules(resp.Rules)
 			outFmt := OutputFormat(format)
 			if outFmt != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), outFmt, cliLifecycleConfig{
-					Bucket: args[0],
-					Rules:  rules,
-				})
+				return WriteStructured(cmd.OutOrStdout(), outFmt, res)
 			}
-			if len(rules) == 0 {
+			if len(res.Rules) == 0 {
 				return WriteEmptyList(cmd, OutputTable, "lifecycle rules")
 			}
+			if isQuiet(cmd) {
+				ids := make([]string, len(res.Rules))
+				for i, r := range res.Rules {
+					ids[i] = r.ID
+				}
+				return WriteQuietList(cmd.OutOrStdout(), ids)
+			}
 
-			rows := make([][]string, len(rules))
-			for i, r := range rules {
+			rows := make([][]string, len(res.Rules))
+			for i, r := range res.Rules {
 				rows[i] = []string{
 					sanitizeDisplayText(r.ID),
-					r.Status,
+					string(r.Status),
 					sanitizeDisplayText(formatLifecycleFilterSummary(r.Filter)),
 					sanitizeDisplayText(formatLifecycleActionsSummary(r)),
 				}
@@ -261,71 +221,74 @@ func newBucketLifecycleGetCmd() *cobra.Command {
 		},
 	}
 
-	sFlags.bind(cmd.Flags())
-	if f := cmd.Flags().Lookup("output"); f != nil {
-		f.Usage = "Output format: table, json, yaml, or xml (SNOWY_OUTPUT)"
-	}
+	cmd.Flags().StringP("output", "o", "", "Output format: table, json, yaml, or xml (overrides SNOWY_OUTPUT)")
+	_ = cmd.RegisterFlagCompletionFunc("output", completeLifecycleOutputFormats)
 	return cmd
 }
 
 func newBucketLifecycleSetCmd() *cobra.Command {
-	var sFlags s3FlagValues
 	var filePath string
 
 	cmd := &cobra.Command{
-		Use:   "set <bucket> --file <path|->",
-		Short: "Upload an S3 Lifecycle XML configuration file to a bucket",
-		Args:  cobra.ExactArgs(1),
+		Use:   "set <bucket>",
+		Short: "Upload a lifecycle configuration file (JSON or S3 XML) to a bucket",
+		Long: "Replace a bucket's lifecycle rules via PUT /snowy/api/v1/buckets/{bucket}/lifecycle.\n" +
+			"Accepts either Control-Plane JSON ({\"rules\":[...]}) or S3 Lifecycle XML from a file or stdin ('-').",
+		Example: "  snowy bucket lifecycle set artifacts -f lifecycle.json\n" +
+			"  snowy bucket lifecycle set artifacts -f lifecycle.xml\n" +
+			"  cat lifecycle.json | snowy bucket lifecycle set artifacts -f -",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveBucketS3OutputFormat(cmd, &sFlags)
-			if err != nil {
-				return err
-			}
 			if strings.TrimSpace(filePath) == "" {
-				return errors.New("--file is required (pass a path to an S3 Lifecycle XML file or '-' for stdin)")
+				return usageError("--file is required (pass a path to a JSON or S3 XML lifecycle file, or '-' for stdin)")
 			}
 
-			xmlBody, err := readLifecycleXMLInput(cmd, filePath)
+			lifecycleCfg, err := readLifecycleConfigInput(cmd, filePath)
 			if err != nil {
 				return err
 			}
 
-			cfg, _, hc, err := connectBucketS3WithHTTP(cmd, &sFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
-			defer hc.Close()
 
-			if err := rawS3PutBucketLifecycleXML(cmd.Context(), cfg, hc.client, args[0], xmlBody); err != nil {
+			var res apiBucketLifecycle
+			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/lifecycle"
+			if _, err := client.DoJSON(cmd.Context(), http.MethodPut, path, lifecycleCfg, &res); err != nil {
 				return err
 			}
 
-			if format != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), format, map[string]any{
-					"bucket":     args[0],
-					"configured": true,
-				})
+			if cfg.Output != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, res)
+			}
+			if cfg.Quiet {
+				return nil
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Updated lifecycle configuration for bucket %s.\n", sanitizeDisplayText(args[0]))
 			return err
 		},
 	}
 
-	sFlags.bind(cmd.Flags())
-	cmd.Flags().StringVarP(&filePath, "file", "f", "", "Path to S3 Lifecycle XML file (or '-' for stdin)")
+	cmd.Flags().StringVarP(&filePath, "file", "f", "", "Path to lifecycle JSON or S3 XML file (or '-' for stdin)")
 	return cmd
 }
 
 func newBucketLifecycleDeleteCmd() *cobra.Command {
-	var sFlags s3FlagValues
 	var yes bool
 
 	cmd := &cobra.Command{
-		Use:   "delete <bucket>",
-		Short: "Delete a bucket's lifecycle configuration",
-		Args:  cobra.ExactArgs(1),
+		Use:     "delete <bucket>",
+		Aliases: []string{"rm"},
+		Short:   "Delete a bucket's lifecycle configuration",
+		Long:    "Remove all lifecycle rules configured on a bucket via DELETE /snowy/api/v1/buckets/{bucket}/lifecycle.",
+		Example: "  snowy bucket lifecycle delete artifacts -y\n" +
+			"  snowy bucket lifecycle rm artifacts -y -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveBucketS3OutputFormat(cmd, &sFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -333,44 +296,42 @@ func newBucketLifecycleDeleteCmd() *cobra.Command {
 				return err
 			}
 
-			_, client, cleanup, err := connectBucketS3(cmd, &sFlags)
-			if err != nil {
+			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/lifecycle"
+			if _, err := client.DoJSON(cmd.Context(), http.MethodDelete, path, nil, nil); err != nil {
 				return err
 			}
-			defer cleanup()
 
-			if _, err := client.DeleteBucketLifecycle(cmd.Context(), &s3.DeleteBucketLifecycleInput{
-				Bucket: aws.String(args[0]),
-			}); err != nil {
-				return formatS3ErrorValue(err)
-			}
-
-			if format != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), format, map[string]any{
+			if cfg.Output != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{
 					"bucket":  args[0],
 					"deleted": true,
 				})
+			}
+			if cfg.Quiet {
+				return nil
 			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted lifecycle configuration for bucket %s.\n", sanitizeDisplayText(args[0]))
 			return err
 		},
 	}
 
-	sFlags.bind(cmd.Flags())
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	return cmd
 }
 
 func newBucketLifecycleRunCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var dryRun bool
 
 	cmd := &cobra.Command{
 		Use:   "run <bucket>",
-		Short: "Evaluate a bucket's lifecycle rules immediately via the Control Plane",
-		Args:  cobra.ExactArgs(1),
+		Short: "Evaluate a bucket's lifecycle rules immediately",
+		Long:  "Trigger an immediate lifecycle evaluation pass on a bucket (pass --dry-run to preview without mutating data).",
+		Example: "  snowy bucket lifecycle run artifacts --dry-run\n" +
+			"  snowy bucket lifecycle run artifacts -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -384,6 +345,9 @@ func newBucketLifecycleRunCmd() *cobra.Command {
 
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, res)
+			}
+			if cfg.Quiet {
+				return nil
 			}
 			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 				{"BUCKET", sanitizeDisplayText(res.Bucket)},
@@ -399,238 +363,109 @@ func newBucketLifecycleRunCmd() *cobra.Command {
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview lifecycle expirations without mutating objects or multipart uploads")
 	return cmd
 }
 
-func resolveBucketS3OutputFormat(cmd *cobra.Command, flags *s3FlagValues) (OutputFormat, error) {
-	raw, err := resolveS3OutputFormat(cmd.Flags(), flags, lookupEnv(cmd))
-	if err != nil {
-		return "", err
-	}
-	return OutputFormat(raw), nil
-}
-
-func resolveLifecycleGetOutputFormat(cmd *cobra.Command, flags *s3FlagValues) (string, error) {
+func resolveLifecycleGetOutputFormat(cmd *cobra.Command) (string, error) {
 	raw := "table"
 	if v, ok := lookupEnvKey(cmd, "SNOWY_OUTPUT"); ok && strings.TrimSpace(v) != "" {
 		raw = strings.TrimSpace(v)
 	}
-	if cmd.Flags().Changed("output") && flags != nil {
-		raw = strings.TrimSpace(flags.output)
+	if f := lookupCmdFlagAny(cmd, "output"); f != nil && f.Changed {
+		raw = strings.TrimSpace(f.Value.String())
 	}
 	format := strings.ToLower(raw)
 	switch format {
 	case "table", "json", "yaml", "xml":
 		return format, nil
 	default:
-		return "", fmt.Errorf("invalid output format %q: expected table, json, yaml, or xml", raw)
+		return "", usageErrorf("invalid output format %q: expected table, json, yaml, or xml", raw)
 	}
 }
 
-func connectBucketS3(cmd *cobra.Command, flags *s3FlagValues) (S3ClientConfig, *s3.Client, func(), error) {
-	cfg, err := ResolveS3ClientConfig(cmd.Flags(), flags, lookupEnv(cmd))
-	if err != nil {
-		return S3ClientConfig{}, nil, nil, err
+func resolveClientConfigWithoutOutputCheck(cmd *cobra.Command) (ClientConfig, error) {
+	baseLookup := lookupEnv(cmd)
+	if baseLookup == nil {
+		baseLookup = os.LookupEnv
 	}
-	client, hc, err := newS3Client(cmd.Context(), cfg)
-	if err != nil {
-		return S3ClientConfig{}, nil, nil, err
+	overrideLookup := func(k string) (string, bool) {
+		if k == "SNOWY_OUTPUT" {
+			return "", false
+		}
+		if flagName, ok := clientEnvToFlagName[k]; ok {
+			if f := lookupCmdFlagAny(cmd, flagName); f != nil && f.Changed {
+				return f.Value.String(), true
+			}
+		}
+		return baseLookup(k)
 	}
-	return cfg, client, hc.CloseIdleConnections, nil
+	flags := clientFlagValues{
+		output: string(OutputTable),
+		quiet:  isQuiet(cmd),
+	}
+	return ResolveClientConfig(nil, &flags, overrideLookup, false)
 }
 
-func connectBucketS3WithHTTP(cmd *cobra.Command, flags *s3FlagValues) (S3ClientConfig, *s3.Client, *httpClientCloser, error) {
-	cfg, err := ResolveS3ClientConfig(cmd.Flags(), flags, lookupEnv(cmd))
-	if err != nil {
-		return S3ClientConfig{}, nil, nil, err
-	}
-	client, hc, err := newS3Client(cmd.Context(), cfg)
-	if err != nil {
-		return S3ClientConfig{}, nil, nil, err
-	}
-	return cfg, client, &httpClientCloser{client: hc}, nil
+var clientEnvToFlagName = map[string]string{
+	"SNOWY_ADDR":     "addr",
+	"SNOWY_TOKEN":    "token",
+	"SNOWY_PROFILE":  "profile",
+	"SNOWY_CA_CERT":  "ca-cert",
+	"SNOWY_INSECURE": "insecure",
 }
 
-func readLifecycleXMLInput(cmd *cobra.Command, filePath string) ([]byte, error) {
+func readLifecycleConfigInput(cmd *cobra.Command, filePath string) (lifecycle.Configuration, error) {
 	var r io.Reader
-	if filePath == "-" {
+	if strings.TrimSpace(filePath) == "-" {
 		r = cmd.InOrStdin()
 	} else {
-		f, err := os.Open(filepath.Clean(filePath)) //nolint:gosec // G304: user-specified lifecycle XML file path
+		f, err := os.Open(filepath.Clean(strings.TrimSpace(filePath))) //nolint:gosec // G304: user-specified lifecycle file path
 		if err != nil {
-			return nil, fmt.Errorf("open lifecycle file %s: %w", filePath, err)
+			return lifecycle.Configuration{}, fmt.Errorf("open lifecycle file %s: %w", filePath, err)
 		}
 		defer func() { _ = f.Close() }()
 		r = f
 	}
 
-	data, err := io.ReadAll(io.LimitReader(r, maxLifecycleFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(r, lifecycle.MaxLifecycleJSONBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read lifecycle XML: %w", err)
+		return lifecycle.Configuration{}, fmt.Errorf("read lifecycle file: %w", err)
 	}
-	if len(bytes.TrimSpace(data)) == 0 {
-		return nil, errors.New("lifecycle XML input is empty")
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return lifecycle.Configuration{}, usageError("lifecycle configuration input is empty")
 	}
-	if len(data) > maxLifecycleFileBytes {
-		return nil, fmt.Errorf("lifecycle XML input exceeds maximum size of %d bytes", maxLifecycleFileBytes)
+	if len(data) > lifecycle.MaxLifecycleJSONBytes {
+		return lifecycle.Configuration{}, usageErrorf("lifecycle configuration input exceeds maximum size of %d bytes", lifecycle.MaxLifecycleJSONBytes)
 	}
-	return data, nil
+
+	if trimmed[0] == '<' {
+		cfg, parseErr := s3proto.ParseLifecycleConfigurationXML(bytes.NewReader(trimmed))
+		if parseErr != nil {
+			return lifecycle.Configuration{}, usageErrorf("parse lifecycle XML: %v", parseErr)
+		}
+		return cfg, nil
+	}
+
+	var cfg lifecycle.Configuration
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return lifecycle.Configuration{}, usageErrorf("parse lifecycle JSON: %v", err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return lifecycle.Configuration{}, usageError("unexpected trailing JSON content in lifecycle configuration")
+	}
+	norm, err := cfg.NormalizeAndValidate()
+	if err != nil {
+		return lifecycle.Configuration{}, usageErrorf("invalid lifecycle configuration: %v", err)
+	}
+	return norm, nil
 }
 
-func rawS3GetBucketLifecycleXML(ctx context.Context, cfg S3ClientConfig, hc *http.Client, bucket string) ([]byte, error) {
-	encodedPath := "/" + encodeS3Segment(bucket)
-	rawURL := cfg.Addr + encodedPath + "?lifecycle"
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
-	if err != nil {
-		return nil, fmt.Errorf("build lifecycle get request: %w", err)
-	}
-	req.URL.RawPath = encodedPath
-	req.Header.Set("x-amz-content-sha256", emptyPayloadSHA256)
-
-	if err := signS3HTTPRequest(ctx, cfg, req, emptyPayloadSHA256); err != nil {
-		return nil, fmt.Errorf("sign lifecycle get request: %w", err)
-	}
-
-	resp, err := hc.Do(req) //nolint:gosec // G704: user-configured SnowyS3 endpoint
-	if err != nil {
-		return nil, formatS3ErrorValue(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLifecycleFileBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read lifecycle response: %w", err)
-	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return body, nil
-	}
-	return nil, formatRawS3HTTPError(resp.StatusCode, body)
-}
-
-func rawS3PutBucketLifecycleXML(ctx context.Context, cfg S3ClientConfig, hc *http.Client, bucket string, xmlBody []byte) error {
-	encodedPath := "/" + encodeS3Segment(bucket)
-	rawURL := cfg.Addr + encodedPath + "?lifecycle"
-
-	shaSum := sha256.Sum256(xmlBody)
-	payloadHash := hex.EncodeToString(shaSum[:])
-	md5Sum := md5.Sum(xmlBody) //nolint:gosec // G401: AWS S3 Content-MD5 header requires MD5
-	contentMD5 := base64.StdEncoding.EncodeToString(md5Sum[:])
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, rawURL, bytes.NewReader(xmlBody))
-	if err != nil {
-		return fmt.Errorf("build lifecycle put request: %w", err)
-	}
-	req.URL.RawPath = encodedPath
-	req.ContentLength = int64(len(xmlBody))
-	req.Header.Set("Content-Type", "application/xml")
-	req.Header.Set("Content-MD5", contentMD5)
-	req.Header.Set("x-amz-content-sha256", payloadHash)
-
-	if err := signS3HTTPRequest(ctx, cfg, req, payloadHash); err != nil {
-		return fmt.Errorf("sign lifecycle put request: %w", err)
-	}
-
-	resp, err := hc.Do(req) //nolint:gosec // G704: user-configured SnowyS3 endpoint
-	if err != nil {
-		return formatS3ErrorValue(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return nil
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	return formatRawS3HTTPError(resp.StatusCode, body)
-}
-
-func signS3HTTPRequest(ctx context.Context, cfg S3ClientConfig, req *http.Request, payloadHash string) error {
-	signer := v4.NewSigner()
-	creds := aws.Credentials{
-		AccessKeyID:     cfg.AccessKeyID,
-		SecretAccessKey: cfg.SecretAccessKey,
-		SessionToken:    cfg.SessionToken,
-	}
-	return signer.SignHTTP(
-		ctx,
-		creds,
-		req,
-		payloadHash,
-		"s3",
-		defaultS3Region,
-		time.Now().UTC(),
-		func(o *v4.SignerOptions) {
-			o.DisableURIPathEscaping = true
-		},
-	)
-}
-
-func convertLifecycleRules(src []types.LifecycleRule) []cliLifecycleRule {
-	rules := make([]cliLifecycleRule, 0, len(src))
-	for _, r := range src {
-		rule := cliLifecycleRule{
-			ID:     aws.ToString(r.ID),
-			Status: string(r.Status),
-			Filter: convertLifecycleFilter(r.Filter),
-		}
-		if r.Expiration != nil {
-			exp := &cliLifecycleExpiration{
-				Days:                      r.Expiration.Days,
-				ExpiredObjectDeleteMarker: r.Expiration.ExpiredObjectDeleteMarker,
-			}
-			if r.Expiration.Date != nil {
-				exp.Date = r.Expiration.Date.UTC().Format(time.RFC3339)
-			}
-			rule.Expiration = exp
-		}
-		if r.NoncurrentVersionExpiration != nil {
-			rule.NoncurrentVersionExpiration = &cliLifecycleNoncurrentExp{
-				NoncurrentDays:          r.NoncurrentVersionExpiration.NoncurrentDays,
-				NewerNoncurrentVersions: r.NoncurrentVersionExpiration.NewerNoncurrentVersions,
-			}
-		}
-		if r.AbortIncompleteMultipartUpload != nil {
-			rule.AbortIncompleteMultipartUpload = &cliLifecycleAbortMPU{
-				DaysAfterInitiation: r.AbortIncompleteMultipartUpload.DaysAfterInitiation,
-			}
-		}
-		rules = append(rules, rule)
-	}
-	return rules
-}
-
-func convertLifecycleFilter(f *types.LifecycleRuleFilter) *cliLifecycleFilter {
-	if f == nil {
-		return nil
-	}
-	out := &cliLifecycleFilter{}
-	if f.And != nil {
-		out.Prefix = aws.ToString(f.And.Prefix)
-		out.ObjectSizeGreaterThan = f.And.ObjectSizeGreaterThan
-		out.ObjectSizeLessThan = f.And.ObjectSizeLessThan
-		for _, t := range f.And.Tags {
-			out.Tags = append(out.Tags, s3TagItem{Key: aws.ToString(t.Key), Value: aws.ToString(t.Value)})
-		}
-	} else {
-		out.Prefix = aws.ToString(f.Prefix)
-		out.ObjectSizeGreaterThan = f.ObjectSizeGreaterThan
-		out.ObjectSizeLessThan = f.ObjectSizeLessThan
-		if f.Tag != nil {
-			out.Tags = []s3TagItem{{Key: aws.ToString(f.Tag.Key), Value: aws.ToString(f.Tag.Value)}}
-		}
-	}
-	sort.Slice(out.Tags, func(i, j int) bool { return out.Tags[i].Key < out.Tags[j].Key })
-	if out.Prefix == "" && len(out.Tags) == 0 && out.ObjectSizeGreaterThan == nil && out.ObjectSizeLessThan == nil {
-		return nil
-	}
-	return out
-}
-
-func formatLifecycleFilterSummary(f *cliLifecycleFilter) string {
-	if f == nil {
+func formatLifecycleFilterSummary(f lifecycle.Filter) string {
+	if f.IsEmpty() {
 		return "(all)"
 	}
 	var parts []string
@@ -652,28 +487,28 @@ func formatLifecycleFilterSummary(f *cliLifecycleFilter) string {
 	return strings.Join(parts, ", ")
 }
 
-func formatLifecycleActionsSummary(r cliLifecycleRule) string {
+func formatLifecycleActionsSummary(r lifecycle.Rule) string {
 	var parts []string
 	if r.Expiration != nil {
 		if r.Expiration.Days != nil {
 			parts = append(parts, fmt.Sprintf("expire=%dd", *r.Expiration.Days))
 		}
-		if r.Expiration.Date != "" {
-			parts = append(parts, "expire="+r.Expiration.Date)
+		if r.Expiration.Date != nil {
+			parts = append(parts, "expire="+r.Expiration.Date.UTC().Format(time.RFC3339))
 		}
 		if r.Expiration.ExpiredObjectDeleteMarker != nil && *r.Expiration.ExpiredObjectDeleteMarker {
 			parts = append(parts, "expired-delete-marker")
 		}
 	}
-	if r.NoncurrentVersionExpiration != nil && r.NoncurrentVersionExpiration.NoncurrentDays != nil {
-		s := fmt.Sprintf("noncurrent=%dd", *r.NoncurrentVersionExpiration.NoncurrentDays)
+	if r.NoncurrentVersionExpiration != nil {
+		s := fmt.Sprintf("noncurrent=%dd", r.NoncurrentVersionExpiration.NoncurrentDays)
 		if r.NoncurrentVersionExpiration.NewerNoncurrentVersions != nil {
 			s += fmt.Sprintf(" (keep %d)", *r.NoncurrentVersionExpiration.NewerNoncurrentVersions)
 		}
 		parts = append(parts, s)
 	}
-	if r.AbortIncompleteMultipartUpload != nil && r.AbortIncompleteMultipartUpload.DaysAfterInitiation != nil {
-		parts = append(parts, fmt.Sprintf("abort-mpu=%dd", *r.AbortIncompleteMultipartUpload.DaysAfterInitiation))
+	if r.AbortIncompleteMultipartUpload != nil {
+		parts = append(parts, fmt.Sprintf("abort-mpu=%dd", r.AbortIncompleteMultipartUpload.DaysAfterInitiation))
 	}
 	if len(parts) == 0 {
 		return "-"

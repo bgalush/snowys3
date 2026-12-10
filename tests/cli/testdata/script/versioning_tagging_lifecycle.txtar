@@ -17,20 +17,20 @@ snowy bucket create vbucket --type=cas
 snowy bucket create ftbucket --type=filetree
 
 snowy bucket versioning get vbucket
-stdout 'STATUS\s+Unversioned'
+stdout 'STATUS\s+unversioned'
 
 snowy bucket versioning enable vbucket
-stdout 'STATUS\s+Enabled'
+stdout 'STATUS\s+enabled'
 
 snowy bucket versioning get vbucket -o json
-stdout '"status": "Enabled"'
+stdout '"status": "enabled"'
 
 ! snowy bucket versioning enable ftbucket
-stderr 'InvalidBucketState'
+stderr 'filetree|versioning'
 
 # 3. Test `snowy bucket lifecycle get|set|run|delete`.
 ! snowy bucket lifecycle get vbucket
-stderr 'NoSuchLifecycleConfiguration'
+stderr 'lifecycle|404|not found'
 
 snowy bucket lifecycle set vbucket --file lifecycle.xml
 stdout 'Updated lifecycle configuration for bucket vbucket\.'
@@ -55,7 +55,7 @@ stdout '"rules_evaluated": 1'
 # Verify `snowy s3 stat` surfaces dynamic `x-amz-expiration` for matching objects across table/json/yaml.
 snowy s3 cp v1.txt s3://vbucket/tmp/ephemeral.txt
 snowy s3 stat s3://vbucket/tmp/ephemeral.txt
-stdout 'Expiration:\s+expiry-date=".* GMT", rule-id="expire-tmp"'
+stdout 'EXPIRATION\s+expiry-date=".* GMT", rule-id="expire-tmp"'
 
 snowy s3 stat s3://vbucket/tmp/ephemeral.txt -o json
 stdout '"expiration": "expiry-date=\\".* GMT\\", rule-id=\\"expire-tmp\\""'
@@ -70,13 +70,13 @@ snowy bucket lifecycle delete vbucket -y
 stdout 'Deleted lifecycle configuration for bucket vbucket\.'
 
 ! snowy bucket lifecycle get vbucket
-stderr 'NoSuchLifecycleConfiguration'
+stderr 'lifecycle|404|not found'
 
 # 4. Upload two versions with `--tags` and verify `stat`, `ls --versions`, `tag`, `cp --version-id`, `mv` fallback, and `rm --all-versions`.
 snowy s3 cp --tags env=dev,tier=hot v1.txt s3://vbucket/notes.txt
 snowy s3 stat s3://vbucket/notes.txt
-stdout 'VersionId:'
-stdout 'TagCount:\s+2'
+stdout 'VERSION_ID'
+stdout 'TAG_COUNT\s+2'
 
 snowy s3 cp --tags env=prod v2.txt s3://vbucket/notes.txt
 snowy s3 ls --versions s3://vbucket/
@@ -118,7 +118,7 @@ stdout '^\[\]$'
 
 # 7. Suspend versioning cleanly.
 snowy bucket versioning suspend vbucket
-stdout 'STATUS\s+Suspended'
+stdout 'STATUS\s+suspended'
 
 kill
 

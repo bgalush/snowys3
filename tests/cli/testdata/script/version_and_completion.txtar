@@ -32,6 +32,20 @@ stdout '--db-dir'
 stdout '--trusted-proxies'
 stdout '--lifecycle-interval'
 
+snowy --help
+stdout 'Server & Maintenance:'
+stdout 'Auth & Profiles:'
+stdout 'Control Plane:'
+stdout 'S3 Data Plane:'
+stdout 'Utilities:'
+! stdout 'rotate-key'
+
+snowy version -o json
+stdout '"version":'
+
+snowy version -q
+! stdout '^snowy '
+
 snowy restore --help
 ! stdout '--addr'
 ! stdout '--token'
@@ -40,3 +54,5 @@ snowy restore --help
 ! stdout '--version'
 stdout '--db-dir'
 stdout '--yes'
+stdout '--output'
+stdout '--quiet'

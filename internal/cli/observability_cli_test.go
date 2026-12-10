@@ -282,7 +282,7 @@ func TestOfflineRotateKeyAuditAndStructuredLogging(t *testing.T) {
 	auditFile := filepath.Join(t.TempDir(), "rotate-audit.jsonl")
 	var stdout, stderr bytes.Buffer
 	code := cli.Execute([]string{
-		"rotate-key",
+		"encryption", "rotate", "--offline",
 		"--data-dir=" + dataDir,
 		"--master-key=" + newKey,
 		"--previous-master-keys=" + oldKey,
@@ -348,12 +348,12 @@ func TestOfflineRotateKeyAuditAndStructuredLogging(t *testing.T) {
 
 	// Verify flag parser default audit-level=off when neither audit-log-path nor audit-stdout is set.
 	root := cli.NewRootCmd(strings.NewReader(""), io.Discard, io.Discard)
-	rotCmd, _, err := root.Find([]string{"rotate-key"})
+	rotCmd, _, err := root.Find([]string{"encryption", "rotate"})
 	if err != nil {
-		t.Fatalf("find rotate-key: %v", err)
+		t.Fatalf("find encryption rotate: %v", err)
 	}
-	if err := rotCmd.Flags().Parse([]string{"--master-key=" + newKey, "--previous-master-keys=" + oldKey}); err != nil {
-		t.Fatalf("parse rotate-key flags: %v", err)
+	if err := rotCmd.Flags().Parse([]string{"--offline", "--master-key=" + newKey, "--previous-master-keys=" + oldKey}); err != nil {
+		t.Fatalf("parse encryption rotate --offline flags: %v", err)
 	}
 	rcfg, err := cli.ResolveRotateKeyConfigFromFlags(rotCmd.Flags(), func(string) (string, bool) { return "", false })
 	if err != nil {

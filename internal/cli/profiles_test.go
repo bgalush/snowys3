@@ -197,22 +197,28 @@ func TestClientConfigAndS3ProfilePrecedence(t *testing.T) {
 		t.Fatalf("unexpected precedence config: %+v", cfg2)
 	}
 
-	// 3. ResolveProfileForS3 precedence: flag > SNOWY_* > AWS_* > profile.
-	addr, ak, sk, st, ca, insec, err := ResolveProfileForS3(fs2, lookup2)
-	if err != nil {
-		t.Fatalf("ResolveProfileForS3: %v", err)
+	// 3. ResolveS3ClientConfig precedence: flag > SNOWY_* > AWS_* > profile.
+	var sFlags s3FlagValues
+	sfs := pflag.NewFlagSet("s3test", pflag.ContinueOnError)
+	sFlags.bind(sfs)
+	if err := sfs.Parse([]string{"--addr=https://flag.local:9443/", "--insecure=true"}); err != nil {
+		t.Fatalf("parse s3 flags: %v", err)
 	}
-	if addr != "https://flag.local:9443" || ak != "SNOWY_AK" || sk != "AWS_SK" || st != "SNOWY_ST" || ca != "/env/ca.pem" || !insec {
-		t.Fatalf("unexpected S3 profile resolution: addr=%q ak=%q sk=%q st=%q ca=%q insec=%v", addr, ak, sk, st, ca, insec)
+	s3Cfg, err := ResolveS3ClientConfig(sfs, &sFlags, lookup2)
+	if err != nil {
+		t.Fatalf("ResolveS3ClientConfig: %v", err)
+	}
+	if s3Cfg.Addr != "https://flag.local:9443" || s3Cfg.AccessKeyID != "SNOWY_AK" || s3Cfg.SecretAccessKey != "AWS_SK" || s3Cfg.SessionToken != "SNOWY_ST" || s3Cfg.CACert != "/env/ca.pem" || !s3Cfg.Insecure {
+		t.Fatalf("unexpected S3 profile resolution: %+v", s3Cfg)
 	}
 
-	// 4. ResolveProfileForS3 with nil FlagSet falls back to active profile.
-	addr, ak, sk, st, ca, insec, err = ResolveProfileForS3(nil, lookupBase)
+	// 4. ResolveS3ClientConfig with nil FlagSet falls back to active profile.
+	s3CfgBase, err := ResolveS3ClientConfig(nil, nil, lookupBase)
 	if err != nil {
-		t.Fatalf("ResolveProfileForS3(nil): %v", err)
+		t.Fatalf("ResolveS3ClientConfig(nil): %v", err)
 	}
-	if addr != "http://default.local:9000" || ak != "PROF_AK" || sk != "PROF_SK" || st != "PROF_ST" || ca != "/prof/ca.pem" || insec {
-		t.Fatalf("unexpected S3 profile fallback: addr=%q ak=%q sk=%q st=%q ca=%q insec=%v", addr, ak, sk, st, ca, insec)
+	if s3CfgBase.Addr != "http://default.local:9000" || s3CfgBase.AccessKeyID != "PROF_AK" || s3CfgBase.SecretAccessKey != "PROF_SK" || s3CfgBase.SessionToken != "PROF_ST" || s3CfgBase.CACert != "/prof/ca.pem" || s3CfgBase.Insecure {
+		t.Fatalf("unexpected S3 profile fallback: %+v", s3CfgBase)
 	}
 
 	// 5. Explicit missing profile fails unless allowMissingProfile is true.
@@ -398,11 +404,7 @@ func TestControlPlaneClientTLSAndCommandsEndToEnd(t *testing.T) {
 
 	runClient := func(args ...string) (string, string, error) {
 		var out, errOut bytes.Buffer
-		root := &cobra.Command{Use: "snowy", SilenceUsage: true, SilenceErrors: true}
-		root.SetIn(strings.NewReader(""))
-		root.SetOut(&out)
-		root.SetErr(&errOut)
-		root.AddCommand(newClientCommands()...)
+		root := NewRootCmd(strings.NewReader(""), &out, &errOut)
 		root.SetArgs(args)
 		err := root.Execute()
 		return out.String(), errOut.String(), err
@@ -418,9 +420,21 @@ func TestControlPlaneClientTLSAndCommandsEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected status yaml: %q (err=%v)", out, err)
 	}
 
-	// 2. login saves profile with addr, token, and ca_cert.
+	// 2a. login with one-off --ca-cert WITHOUT --save-tls must NOT persist ca_cert/insecure into profiles.yaml.
 	if _, _, err := runClient("login", "--addr", srv.URL, "--ca-cert", caPath, "--username", "admin", "--password", "secret"); err != nil {
-		t.Fatalf("login: %v", err)
+		t.Fatalf("login without --save-tls: %v", err)
+	}
+	pfBefore, err := LoadProfiles(os.LookupEnv)
+	if err != nil {
+		t.Fatalf("LoadProfiles after one-off login: %v", err)
+	}
+	if pfBefore.Profiles["default"].CACert != "" || pfBefore.Profiles["default"].Insecure {
+		t.Fatalf("login without --save-tls must not persist TLS flags, got %+v", pfBefore.Profiles["default"])
+	}
+
+	// 2b. login with --save-tls explicitly saves addr, token, and ca_cert.
+	if _, _, err := runClient("login", "--addr", srv.URL, "--ca-cert", caPath, "--save-tls", "--username", "admin", "--password", "secret"); err != nil {
+		t.Fatalf("login --save-tls: %v", err)
 	}
 
 	// 3. whoami works using only the saved active profile (no flags!).
@@ -486,9 +500,18 @@ func TestControlPlaneClientTLSAndCommandsEndToEnd(t *testing.T) {
 		t.Fatalf("expected token cleared after logout, got %q", pf.Profiles["default"].Token)
 	}
 
-	// 10. profile update / list / get / use / delete.
-	if _, _, err := runClient("profile", "update", "staging", "--addr", srv.URL, "--insecure=true"); err != nil {
-		t.Fatalf("profile update: %v", err)
+	// 10. profile create / update (with --clear-*) / list / get / use / delete.
+	if _, _, err := runClient("profile", "update", "staging", "--addr", srv.URL); err == nil {
+		t.Fatal("expected profile update on missing profile to fail")
+	}
+	if _, _, err := runClient("profile", "create", "staging", "--addr", srv.URL, "--access-key", "AK1", "--secret-key", "SK1", "--session-token", "ST1", "--insecure=true"); err != nil {
+		t.Fatalf("profile create: %v", err)
+	}
+	if _, _, err := runClient("profile", "create", "staging", "--addr", srv.URL); err == nil {
+		t.Fatal("expected duplicate profile create to fail")
+	}
+	if _, _, err := runClient("profile", "update", "staging", "--clear-session-token", "--insecure=false"); err != nil {
+		t.Fatalf("profile update --clear-session-token: %v", err)
 	}
 	if _, _, err := runClient("profile", "use", "staging"); err != nil {
 		t.Fatalf("profile use: %v", err)

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -36,7 +35,12 @@ func newBackupCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "backup",
 		Short: "Manage online SQLite metadata backups (admin only)",
+		Long:  "List, trigger, stream-download, and delete online SQLite VACUUM INTO metadata snapshots (admin only).",
+		Example: "  snowy backup list\n" +
+			"  snowy backup create\n" +
+			"  snowy backup download snowy-20261205T140000Z.sqlite ./offbox.sqlite",
 	}
+	bindClientFlags(cmd, true)
 	cmd.AddCommand(
 		newBackupListCmd(),
 		newBackupCreateCmd(),
@@ -47,14 +51,15 @@ func newBackupCmd() *cobra.Command {
 }
 
 func newBackupListCmd() *cobra.Command {
-	var cFlags clientFlagValues
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "list",
 		Short: "List online SQLite backup snapshots",
-		Args:  cobra.NoArgs,
+		Long:  "List SQLite backup snapshots stored in the server's backup directory.",
+		Example: "  snowy backup list\n" +
+			"  snowy backup list -o json",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -68,6 +73,13 @@ func newBackupListCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, backups)
 			}
+			if cfg.Quiet {
+				ids := make([]string, len(backups))
+				for i, b := range backups {
+					ids[i] = b.Name
+				}
+				return WriteQuietList(cmd.OutOrStdout(), ids)
+			}
 			rows := make([][]string, len(backups))
 			for i, b := range backups {
 				rows[i] = []string{
@@ -79,20 +91,18 @@ func newBackupListCmd() *cobra.Command {
 			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "SIZE", "CREATED"}, rows)
 		},
 	}
-
-	cFlags.bind(cmd.Flags())
-	return cmd
 }
 
 func newBackupCreateCmd() *cobra.Command {
-	var cFlags clientFlagValues
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "create",
 		Short: "Create a new online SQLite backup snapshot",
-		Args:  cobra.NoArgs,
+		Long:  "Trigger an immediate online SQLite VACUUM INTO snapshot on the server.",
+		Example: "  snowy backup create\n" +
+			"  snowy backup create -o json",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -103,6 +113,10 @@ func newBackupCreateCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, backup)
 			}
+			if cfg.Quiet {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), backup.Name)
+				return err
+			}
 			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 				{"NAME", backup.Name},
 				{"SIZE", FormatIECBytes(backup.Size)},
@@ -110,20 +124,19 @@ func newBackupCreateCmd() *cobra.Command {
 			})
 		},
 	}
-
-	cFlags.bind(cmd.Flags())
-	return cmd
 }
 
 func newBackupDownloadCmd() *cobra.Command {
-	var cFlags clientFlagValues
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "download <backup> <dest-file>",
 		Short: "Stream-download a SQLite backup snapshot to a local file",
-		Args:  cobra.ExactArgs(2),
+		Long:  "Stream a SQLite backup snapshot from the server and write it atomically to a local file (mode 0600).",
+		Example: "  snowy backup download snowy-20261205T140000Z.sqlite ./snap.sqlite\n" +
+			"  snowy backup download snowy-20261205T140000Z.sqlite ./snap.sqlite -o json",
+		Args:              cobra.ExactArgs(2),
+		ValidArgsFunction: completeBackupThenLocalFile,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -139,25 +152,29 @@ func newBackupDownloadCmd() *cobra.Command {
 					"bytes": n,
 				})
 			}
+			if cfg.Quiet {
+				return nil
+			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Downloaded %s (%s) to %s.\n", args[0], FormatIECBytes(n), args[1])
 			return err
 		},
 	}
-
-	cFlags.bind(cmd.Flags())
-	return cmd
 }
 
 func newBackupDeleteCmd() *cobra.Command {
-	var cFlags clientFlagValues
 	var yes bool
 
 	cmd := &cobra.Command{
-		Use:   "delete <backup>",
-		Short: "Delete an online SQLite backup snapshot",
-		Args:  cobra.ExactArgs(1),
+		Use:     "delete <backup>",
+		Aliases: []string{"rm"},
+		Short:   "Delete an online SQLite backup snapshot",
+		Long:    "Remove a stored SQLite backup snapshot from the server.",
+		Example: "  snowy backup delete snowy-20261205T140000Z.sqlite -y\n" +
+			"  snowy backup rm snowy-20261205T140000Z.sqlite -y -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBackups),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd, &cFlags)
+			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -171,12 +188,14 @@ func newBackupDeleteCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": args[0]})
 			}
+			if cfg.Quiet {
+				return nil
+			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted backup %s.\n", args[0])
 			return err
 		},
 	}
 
-	cFlags.bind(cmd.Flags())
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	return cmd
 }
@@ -185,10 +204,17 @@ func newProfileCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "profile",
 		Short: "Manage local CLI connection profiles in profiles.yaml",
+		Long: "Create, inspect, switch, update, and delete named SnowyS3 server profiles in\n" +
+			"$XDG_CONFIG_HOME/snowy/profiles.yaml (0700 dir, 0600 file).",
+		Example: "  snowy profile list\n" +
+			"  snowy profile create prod --addr https://s3.example --ca-cert ./ca.pem --use\n" +
+			"  snowy profile update prod --access-key SNOWY... --secret-key SECRET...",
 	}
+	bindOutputAndQuietFlags(cmd, true)
 	cmd.AddCommand(
 		newProfileListCmd(),
 		newProfileGetCmd(),
+		newProfileCreateCmd(),
 		newProfileUseCmd(),
 		newProfileUpdateCmd(),
 		newProfileDeleteCmd(),
@@ -196,20 +222,17 @@ func newProfileCmd() *cobra.Command {
 	return cmd
 }
 
-func resolveProfileOutput(cmd *cobra.Command, raw string) (OutputFormat, error) {
-	chosen := pickClientString(cmd.Flags(), lookupEnv(cmd), "output", "SNOWY_OUTPUT", raw, string(OutputTable))
-	return ParseOutputFormat(chosen)
-}
-
 func newProfileListCmd() *cobra.Command {
-	var outputRaw string
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "list",
 		Short: "List configured CLI profiles",
-		Args:  cobra.NoArgs,
+		Long:  "List all named connection profiles stored in profiles.yaml.",
+		Example: "  snowy profile list\n" +
+			"  snowy profile list -q\n" +
+			"  snowy profile list -o json",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			outFmt, err := resolveProfileOutput(cmd, outputRaw)
+			outFmt, err := resolveCmdOutputFormat(cmd)
 			if err != nil {
 				return err
 			}
@@ -234,6 +257,9 @@ func newProfileListCmd() *cobra.Command {
 			if outFmt != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), outFmt, items)
 			}
+			if isQuiet(cmd) {
+				return WriteQuietList(cmd.OutOrStdout(), names)
+			}
 
 			rows := make([][]string, len(items))
 			for i, item := range items {
@@ -246,26 +272,25 @@ func newProfileListCmd() *cobra.Command {
 			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "ACTIVE", "AUTH", "ADDR"}, rows)
 		},
 	}
-
-	cmd.Flags().StringVarP(&outputRaw, "output", "o", "", "Output format: table, json, or yaml (SNOWY_OUTPUT)")
-	return cmd
 }
 
 func newProfileGetCmd() *cobra.Command {
-	var outputRaw string
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "get <name>",
 		Short: "Show details for a named CLI profile",
-		Args:  cobra.ExactArgs(1),
+		Long:  "Show connection, TLS, and redacted credential status for a profile in profiles.yaml.",
+		Example: "  snowy profile get prod\n" +
+			"  snowy profile get prod -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeProfileArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			outFmt, err := resolveProfileOutput(cmd, outputRaw)
+			outFmt, err := resolveCmdOutputFormat(cmd)
 			if err != nil {
 				return err
 			}
 			name := args[0]
 			if !naming.ValidResourceSlug(name) {
-				return fmt.Errorf("invalid profile name %q", name)
+				return usageErrorf("invalid profile name %q", name)
 			}
 			pf, err := LoadProfiles(lookupEnv(cmd))
 			if err != nil {
@@ -273,39 +298,116 @@ func newProfileGetCmd() *cobra.Command {
 			}
 			prof, ok := pf.Profiles[name]
 			if !ok {
-				return fmt.Errorf("profile %q not found", name)
+				return notFoundErrorf("profile %q not found", name)
 			}
 			row := buildProfileRow(name, pf.ActiveProfile == name, prof)
 			return renderProfileDetail(cmd, outFmt, row)
 		},
 	}
-
-	cmd.Flags().StringVarP(&outputRaw, "output", "o", "", "Output format: table, json, or yaml (SNOWY_OUTPUT)")
-	return cmd
 }
 
-func newProfileUseCmd() *cobra.Command {
-	var outputRaw string
+type profileFieldFlags struct {
+	addr         string
+	token        string
+	accessKey    string
+	secretKey    string
+	sessionToken string
+	caCert       string
+	insecure     bool
+}
+
+func (f *profileFieldFlags) bind(cmd *cobra.Command) {
+	fs := cmd.Flags()
+	fs.StringVar(&f.addr, "addr", "", "Server base URL")
+	fs.StringVar(&f.token, "token", "", "Control-Plane Bearer API token")
+	fs.StringVar(&f.accessKey, "access-key", "", "S3 access key ID")
+	fs.StringVar(&f.secretKey, "secret-key", "", "S3 secret access key")
+	fs.StringVar(&f.sessionToken, "session-token", "", "Optional S3 session token")
+	fs.StringVar(&f.caCert, "ca-cert", "", "Path to custom CA certificate PEM file")
+	fs.BoolVar(&f.insecure, "insecure", false, "Skip TLS certificate verification")
+}
+
+func newProfileCreateCmd() *cobra.Command {
+	var fields profileFieldFlags
+	var makeActive bool
 
 	cmd := &cobra.Command{
-		Use:   "use <name>",
-		Short: "Set the active CLI profile",
-		Args:  cobra.ExactArgs(1),
+		Use:   "create <name>",
+		Short: "Create a new CLI profile in profiles.yaml",
+		Long: "Create a new named connection profile in profiles.yaml. Fails with exit code 5\n" +
+			"if the profile already exists (use `snowy profile update` to modify an existing profile).",
+		Example: "  snowy profile create staging --addr https://staging.s3.internal --ca-cert ./ca.pem\n" +
+			"  snowy profile create local --addr http://127.0.0.1:9000 --access-key SNOWY... --secret-key SECRET... --use",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			outFmt, err := resolveProfileOutput(cmd, outputRaw)
+			outFmt, err := resolveCmdOutputFormat(cmd)
 			if err != nil {
 				return err
 			}
 			name := args[0]
 			if !naming.ValidResourceSlug(name) {
-				return fmt.Errorf("invalid profile name %q", name)
+				return usageErrorf("invalid profile name %q", name)
+			}
+			pf, err := LoadProfiles(lookupEnv(cmd))
+			if err != nil {
+				return err
+			}
+			if _, exists := pf.Profiles[name]; exists {
+				return conflictErrorf("profile %q already exists (use 'snowy profile update %s' to modify it)", name, name)
+			}
+
+			var prof Profile
+			changed := applyProfileFieldFlags(cmd, &prof, &fields)
+			if !changed {
+				return usageError("at least one profile field flag must be specified")
+			}
+
+			pf.Profiles[name] = prof
+			if makeActive || pf.ActiveProfile == "" {
+				pf.ActiveProfile = name
+			}
+			if err := SaveProfiles(lookupEnv(cmd), pf); err != nil {
+				return err
+			}
+
+			row := buildProfileRow(name, pf.ActiveProfile == name, prof)
+			if outFmt == OutputTable && isQuiet(cmd) {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), name)
+				return err
+			}
+			return renderProfileDetail(cmd, outFmt, row)
+		},
+	}
+
+	fields.bind(cmd)
+	cmd.Flags().BoolVar(&makeActive, "use", false, "Set the newly created profile as the active profile")
+	return cmd
+}
+
+func newProfileUseCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "use <name>",
+		Short: "Set the active CLI profile",
+		Long:  "Switch the active profile in profiles.yaml used by default for Control-Plane and S3 commands.",
+		Example: "  snowy profile use prod\n" +
+			"  snowy profile use staging -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeProfileArg,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			outFmt, err := resolveCmdOutputFormat(cmd)
+			if err != nil {
+				return err
+			}
+			name := args[0]
+			if !naming.ValidResourceSlug(name) {
+				return usageErrorf("invalid profile name %q", name)
 			}
 			pf, err := LoadProfiles(lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
 			if _, ok := pf.Profiles[name]; !ok {
-				return fmt.Errorf("profile %q not found", name)
+				return notFoundErrorf("profile %q not found", name)
 			}
 			pf.ActiveProfile = name
 			if err := SaveProfiles(lookupEnv(cmd), pf); err != nil {
@@ -314,49 +416,57 @@ func newProfileUseCmd() *cobra.Command {
 			if outFmt != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), outFmt, map[string]any{"active_profile": name})
 			}
+			if isQuiet(cmd) {
+				return nil
+			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Switched active profile to %s.\n", name)
 			return err
 		},
 	}
-
-	cmd.Flags().StringVarP(&outputRaw, "output", "o", "", "Output format: table, json, or yaml (SNOWY_OUTPUT)")
-	return cmd
 }
 
 func newProfileUpdateCmd() *cobra.Command {
-	var outputRaw string
-	var addr, token, accessKeyID, secretAccessKey, sessionToken, caCert string
-	var insecure bool
+	var fields profileFieldFlags
+	var clearAddr, clearToken, clearAccessKey, clearSecretKey, clearSessionToken, clearCACert bool
 
 	cmd := &cobra.Command{
 		Use:   "update <name>",
-		Short: "Create or update fields of a CLI profile in profiles.yaml",
-		Args:  cobra.ExactArgs(1),
+		Short: "Update or clear fields on an existing CLI profile in profiles.yaml",
+		Long: "Modify fields of an existing profile in profiles.yaml. Fails with exit code 4\n" +
+			"if the profile does not exist (use `snowy profile create` to create one).",
+		Example: "  snowy profile update prod --ca-cert /etc/ssl/snowy-ca.pem\n" +
+			"  snowy profile update prod --clear-session-token --insecure=false",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeProfileArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			outFmt, err := resolveProfileOutput(cmd, outputRaw)
+			outFmt, err := resolveCmdOutputFormat(cmd)
 			if err != nil {
 				return err
 			}
 			name := args[0]
 			if !naming.ValidResourceSlug(name) {
-				return fmt.Errorf("invalid profile name %q", name)
+				return usageErrorf("invalid profile name %q", name)
+			}
+			if err := validateProfileClearConflicts(cmd, clearAddr, clearToken, clearAccessKey, clearSecretKey, clearSessionToken, clearCACert); err != nil {
+				return err
 			}
 
 			pf, err := LoadProfiles(lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
-			prof := pf.Profiles[name]
+			prof, ok := pf.Profiles[name]
+			if !ok {
+				return notFoundErrorf("profile %q not found (use 'snowy profile create %s' to create it)", name, name)
+			}
 
-			changed := applyProfileFlagUpdates(cmd, &prof, addr, token, accessKeyID, secretAccessKey, sessionToken, caCert, insecure)
+			changed := applyProfileFieldFlags(cmd, &prof, &fields)
+			changed = applyProfileClearFlags(&prof, clearAddr, clearToken, clearAccessKey, clearSecretKey, clearSessionToken, clearCACert) || changed
 			if !changed {
-				return errors.New("at least one profile field flag must be specified")
+				return usageError("at least one profile field or --clear-* flag must be specified")
 			}
 
 			pf.Profiles[name] = prof
-			if pf.ActiveProfile == "" {
-				pf.ActiveProfile = name
-			}
 			if err := SaveProfiles(lookupEnv(cmd), pf); err != nil {
 				return err
 			}
@@ -366,74 +476,128 @@ func newProfileUpdateCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVarP(&outputRaw, "output", "o", "", "Output format: table, json, or yaml (SNOWY_OUTPUT)")
-	cmd.Flags().StringVar(&addr, "addr", "", "Server base URL")
-	cmd.Flags().StringVar(&token, "token", "", "Control-Plane Bearer API token")
-	cmd.Flags().StringVar(&accessKeyID, "access-key-id", "", "S3 access key ID")
-	cmd.Flags().StringVar(&secretAccessKey, "secret-access-key", "", "S3 secret access key")
-	cmd.Flags().StringVar(&sessionToken, "session-token", "", "Optional S3 session token")
-	cmd.Flags().StringVar(&caCert, "ca-cert", "", "Path to custom CA certificate PEM file")
-	cmd.Flags().BoolVar(&insecure, "insecure", false, "Skip TLS certificate verification")
+	fields.bind(cmd)
+	cmd.Flags().BoolVar(&clearAddr, "clear-addr", false, "Clear the stored server base URL")
+	cmd.Flags().BoolVar(&clearToken, "clear-token", false, "Clear the stored Control-Plane Bearer token")
+	cmd.Flags().BoolVar(&clearAccessKey, "clear-access-key", false, "Clear the stored S3 access key ID")
+	cmd.Flags().BoolVar(&clearSecretKey, "clear-secret-key", false, "Clear the stored S3 secret access key")
+	cmd.Flags().BoolVar(&clearSessionToken, "clear-session-token", false, "Clear the stored S3 session token")
+	cmd.Flags().BoolVar(&clearCACert, "clear-ca-cert", false, "Clear the stored custom CA certificate path")
 	return cmd
 }
 
-func applyProfileFlagUpdates(cmd *cobra.Command, prof *Profile, addr, token, accessKeyID, secretAccessKey, sessionToken, caCert string, insecure bool) bool {
+func validateProfileClearConflicts(cmd *cobra.Command, clearAddr, clearToken, clearAccessKey, clearSecretKey, clearSessionToken, clearCACert bool) error {
+	fs := cmd.Flags()
+	checks := []struct {
+		clearFlag string
+		setFlag   string
+		clearSet  bool
+	}{
+		{"clear-addr", "addr", clearAddr},
+		{"clear-token", "token", clearToken},
+		{"clear-access-key", "access-key", clearAccessKey},
+		{"clear-secret-key", "secret-key", clearSecretKey},
+		{"clear-session-token", "session-token", clearSessionToken},
+		{"clear-ca-cert", "ca-cert", clearCACert},
+	}
+	for _, c := range checks {
+		if c.clearSet && fs.Changed(c.setFlag) {
+			return usageErrorf("--%s cannot be combined with --%s", c.clearFlag, c.setFlag)
+		}
+	}
+	return nil
+}
+
+func applyProfileFieldFlags(cmd *cobra.Command, prof *Profile, fields *profileFieldFlags) bool {
 	changed := false
 	fs := cmd.Flags()
 	if fs.Changed("addr") {
-		prof.Addr = strings.TrimRight(strings.TrimSpace(addr), "/")
+		prof.Addr = strings.TrimRight(strings.TrimSpace(fields.addr), "/")
 		changed = true
 	}
 	if fs.Changed("token") {
-		prof.Token = strings.TrimSpace(token)
+		prof.Token = strings.TrimSpace(fields.token)
 		changed = true
 	}
-	if fs.Changed("access-key-id") {
-		prof.AccessKeyID = strings.TrimSpace(accessKeyID)
+	if fs.Changed("access-key") {
+		prof.AccessKeyID = strings.TrimSpace(fields.accessKey)
 		changed = true
 	}
-	if fs.Changed("secret-access-key") {
-		prof.SecretAccessKey = strings.TrimSpace(secretAccessKey)
+	if fs.Changed("secret-key") {
+		prof.SecretAccessKey = strings.TrimSpace(fields.secretKey)
 		changed = true
 	}
 	if fs.Changed("session-token") {
-		prof.SessionToken = strings.TrimSpace(sessionToken)
+		prof.SessionToken = strings.TrimSpace(fields.sessionToken)
 		changed = true
 	}
 	if fs.Changed("ca-cert") {
-		prof.CACert = strings.TrimSpace(caCert)
+		prof.CACert = strings.TrimSpace(fields.caCert)
 		changed = true
 	}
 	if fs.Changed("insecure") {
-		prof.Insecure = insecure
+		prof.Insecure = fields.insecure
+		changed = true
+	}
+	return changed
+}
+
+func applyProfileClearFlags(prof *Profile, clearAddr, clearToken, clearAccessKey, clearSecretKey, clearSessionToken, clearCACert bool) bool {
+	changed := false
+	if clearAddr {
+		prof.Addr = ""
+		changed = true
+	}
+	if clearToken {
+		prof.Token = ""
+		changed = true
+	}
+	if clearAccessKey {
+		prof.AccessKeyID = ""
+		changed = true
+	}
+	if clearSecretKey {
+		prof.SecretAccessKey = ""
+		changed = true
+	}
+	if clearSessionToken {
+		prof.SessionToken = ""
+		changed = true
+	}
+	if clearCACert {
+		prof.CACert = ""
 		changed = true
 	}
 	return changed
 }
 
 func newProfileDeleteCmd() *cobra.Command {
-	var outputRaw string
 	var yes bool
 
 	cmd := &cobra.Command{
-		Use:   "delete <name>",
-		Short: "Delete a CLI profile from profiles.yaml",
-		Args:  cobra.ExactArgs(1),
+		Use:     "delete <name>",
+		Aliases: []string{"rm"},
+		Short:   "Delete a CLI profile from profiles.yaml",
+		Long:    "Remove a named connection profile from profiles.yaml (and clear active_profile if it was active).",
+		Example: "  snowy profile delete staging -y\n" +
+			"  snowy profile rm staging -y -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeProfileArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			outFmt, err := resolveProfileOutput(cmd, outputRaw)
+			outFmt, err := resolveCmdOutputFormat(cmd)
 			if err != nil {
 				return err
 			}
 			name := args[0]
 			if !naming.ValidResourceSlug(name) {
-				return fmt.Errorf("invalid profile name %q", name)
+				return usageErrorf("invalid profile name %q", name)
 			}
 			pf, err := LoadProfiles(lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
 			if _, ok := pf.Profiles[name]; !ok {
-				return fmt.Errorf("profile %q not found", name)
+				return notFoundErrorf("profile %q not found", name)
 			}
 			if err := ConfirmDestructive(cmd, yes, fmt.Sprintf("Delete profile %q?", name)); err != nil {
 				return err
@@ -448,12 +612,14 @@ func newProfileDeleteCmd() *cobra.Command {
 			if outFmt != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), outFmt, map[string]any{"deleted": name})
 			}
+			if isQuiet(cmd) {
+				return nil
+			}
 			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted profile %s.\n", name)
 			return err
 		},
 	}
 
-	cmd.Flags().StringVarP(&outputRaw, "output", "o", "", "Output format: table, json, or yaml (SNOWY_OUTPUT)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	return cmd
 }
@@ -489,6 +655,9 @@ func profileAuthSummary(r profileListRow) string {
 func renderProfileDetail(cmd *cobra.Command, format OutputFormat, r profileListRow) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, r)
+	}
+	if isQuiet(cmd) {
+		return nil
 	}
 	masked := func(set bool) string {
 		if set {

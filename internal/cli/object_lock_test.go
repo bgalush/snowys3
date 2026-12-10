@@ -139,6 +139,8 @@ func TestS3StatLockTableSanitizationAndOmission(t *testing.T) {
 
 	// Empty lock fields are omitted from both table and JSON.
 	var plainBuf bytes.Buffer
+	plainCmd := &cobra.Command{}
+	plainCmd.SetOut(&plainBuf)
 	plain := s3StatResult{
 		Bucket:       "docs",
 		Key:          "plain.txt",
@@ -147,10 +149,10 @@ func TestS3StatLockTableSanitizationAndOmission(t *testing.T) {
 		ContentType:  "text/plain",
 		LastModified: "2026-01-01T00:00:00Z",
 	}
-	if err := writeS3StatTable(&plainBuf, plain); err != nil {
+	if err := writeS3StatTable(plainCmd, plain); err != nil {
 		t.Fatalf("writeS3StatTable plain: %v", err)
 	}
-	for _, forbidden := range []string{"ObjectLockMode", "ObjectLockRetainUntilDate", "ObjectLockLegalHoldStatus"} {
+	for _, forbidden := range []string{"OBJECT_LOCK_MODE", "OBJECT_LOCK_RETAIN_UNTIL", "OBJECT_LOCK_LEGAL_HOLD"} {
 		if strings.Contains(plainBuf.String(), forbidden) {
 			t.Fatalf("plain stat table unexpectedly contained %q:\n%s", forbidden, plainBuf.String())
 		}
@@ -165,6 +167,8 @@ func TestS3StatLockTableSanitizationAndOmission(t *testing.T) {
 
 	// Populated lock fields render cleanly with control characters escaped.
 	var lockedBuf bytes.Buffer
+	lockedCmd := &cobra.Command{}
+	lockedCmd.SetOut(&lockedBuf)
 	locked := s3StatResult{
 		Bucket:                    "vault",
 		Key:                       "snap.tar",
@@ -176,7 +180,7 @@ func TestS3StatLockTableSanitizationAndOmission(t *testing.T) {
 		ObjectLockRetainUntilDate: "2030-01-01T00:00:00Z\n",
 		ObjectLockLegalHoldStatus: "ON\t",
 	}
-	if err := writeS3StatTable(&lockedBuf, locked); err != nil {
+	if err := writeS3StatTable(lockedCmd, locked); err != nil {
 		t.Fatalf("writeS3StatTable locked: %v", err)
 	}
 	out := lockedBuf.String()
@@ -184,11 +188,11 @@ func TestS3StatLockTableSanitizationAndOmission(t *testing.T) {
 		t.Fatalf("stat table leaked raw ESC control char: %q", out)
 	}
 	for _, want := range []string{
-		`ObjectLockMode:`,
+		`OBJECT_LOCK_MODE`,
 		`GOVERNANCE\x1b[31m`,
-		`ObjectLockRetainUntilDate:`,
+		`OBJECT_LOCK_RETAIN_UNTIL`,
 		`2030-01-01T00:00:00Z\n`,
-		`ObjectLockLegalHoldStatus:`,
+		`OBJECT_LOCK_LEGAL_HOLD`,
 		`ON\t`,
 	} {
 		if !strings.Contains(out, want) {
@@ -313,16 +317,20 @@ func TestBucketAndS3ObjectLockCommandsLiveServer(t *testing.T) {
 	// 2. `bucket lock get|enable|set-default` on existing buckets.
 	env.createBucketWithType("exist-bkt", "cas")
 
-	// Before enabling: 404 ObjectLockConfigurationNotFoundError.
-	_, errOut, code = execRootCmd(nil, "bucket", "lock", "get", "exist-bkt")
-	if code == 0 || !strings.Contains(errOut, "ObjectLockConfigurationNotFoundError") {
+	// Before enabling: Control-Plane returns 200 OK with enabled=false.
+	out, errOut, code = execRootCmd(nil, "bucket", "lock", "get", "exist-bkt", "-o", "json")
+	if code != 0 {
 		t.Fatalf("bucket lock get on non-locked bucket = (%d, %q)", code, errOut)
 	}
+	var unlockedCfg apiBucketLock
+	if err := json.Unmarshal([]byte(out), &unlockedCfg); err != nil || unlockedCfg.Enabled {
+		t.Fatalf("bucket lock get on non-locked bucket = %q (err=%v), want enabled=false", out, err)
+	}
 
-	// Enabling on unversioned bucket fails with InvalidBucketState.
+	// Enabling on unversioned bucket fails with 409 Conflict (versioning required).
 	_, errOut, code = execRootCmd(nil, "bucket", "lock", "enable", "exist-bkt")
-	if code == 0 || !strings.Contains(errOut, "InvalidBucketState") {
-		t.Fatalf("bucket lock enable on unversioned bucket = (%d, %q)", code, errOut)
+	if code != ExitConflict || !strings.Contains(strings.ToLower(errOut), "versioning") {
+		t.Fatalf("bucket lock enable on unversioned bucket = (%d, %q), want ExitConflict + versioning", code, errOut)
 	}
 
 	// Enable versioning, then enable Object Lock.
@@ -333,7 +341,7 @@ func TestBucketAndS3ObjectLockCommandsLiveServer(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("bucket lock enable exited %d: %s", code, errOut)
 	}
-	if !strings.Contains(out, "OBJECT_LOCK") || !strings.Contains(out, "Enabled") || !strings.Contains(out, "DEFAULT_RETENTION") {
+	if !strings.Contains(out, "OBJECT_LOCK") || !strings.Contains(out, "enabled") || !strings.Contains(out, "DEFAULT_RETENTION") {
 		t.Fatalf("unexpected bucket lock enable output:\n%s", out)
 	}
 
@@ -342,11 +350,11 @@ func TestBucketAndS3ObjectLockCommandsLiveServer(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("bucket lock set-default days exited %d: %s", code, errOut)
 	}
-	var lockCfg bucketLockConfigResult
+	var lockCfg apiBucketLock
 	if err := json.Unmarshal([]byte(out), &lockCfg); err != nil {
 		t.Fatalf("unmarshal set-default json: %v", err)
 	}
-	if lockCfg.ObjectLockEnabled != "Enabled" || lockCfg.DefaultMode != "GOVERNANCE" || lockCfg.DefaultDays != 15 || lockCfg.DefaultYears != 0 {
+	if !lockCfg.Enabled || lockCfg.DefaultRetention == nil || lockCfg.DefaultRetention.Mode != "GOVERNANCE" || lockCfg.DefaultRetention.Days != 15 || lockCfg.DefaultRetention.Years != 0 {
 		t.Fatalf("unexpected set-default json: %+v", lockCfg)
 	}
 
@@ -354,7 +362,7 @@ func TestBucketAndS3ObjectLockCommandsLiveServer(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("bucket lock get table exited %d: %s", code, errOut)
 	}
-	for _, want := range []string{"BUCKET", "exist-bkt", "OBJECT_LOCK", "Enabled", "DEFAULT_MODE", "GOVERNANCE", "DEFAULT_DAYS", "15"} {
+	for _, want := range []string{"BUCKET", "exist-bkt", "OBJECT_LOCK", "enabled", "DEFAULT_MODE", "GOVERNANCE", "DEFAULT_DAYS", "15"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("bucket lock get table missing %q:\n%s", want, out)
 		}
@@ -388,11 +396,11 @@ func TestBucketAndS3ObjectLockCommandsLiveServer(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("bucket lock get yaml exited %d: %s", code, errOut)
 	}
-	var lockYAML bucketLockConfigResult
+	var lockYAML apiBucketLock
 	if err := yaml.Unmarshal([]byte(out), &lockYAML); err != nil {
 		t.Fatalf("unmarshal lock yaml: %v", err)
 	}
-	if lockYAML.DefaultMode != "COMPLIANCE" || lockYAML.DefaultYears != 1 || lockYAML.DefaultDays != 0 {
+	if !lockYAML.Enabled || lockYAML.DefaultRetention == nil || lockYAML.DefaultRetention.Mode != "COMPLIANCE" || lockYAML.DefaultRetention.Years != 1 || lockYAML.DefaultRetention.Days != 0 {
 		t.Fatalf("unexpected lock yaml: %+v", lockYAML)
 	}
 
@@ -453,7 +461,7 @@ func TestBucketAndS3ObjectLockCommandsLiveServer(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("s3 stat table exited %d: %s", code, errOut)
 	}
-	for _, want := range []string{"ObjectLockMode:", "GOVERNANCE", "ObjectLockRetainUntilDate:", future2h, "ObjectLockLegalHoldStatus:", "ON"} {
+	for _, want := range []string{"OBJECT_LOCK_MODE", "GOVERNANCE", "OBJECT_LOCK_RETAIN_UNTIL", future2h, "OBJECT_LOCK_LEGAL_HOLD", "ON"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("s3 stat table missing %q:\n%s", want, out)
 		}

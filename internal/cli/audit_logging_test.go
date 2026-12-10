@@ -227,12 +227,12 @@ func TestAuditHashCommand(t *testing.T) {
 		t.Fatalf("unexpected stdin hashes: %v (want [%s, %s])", lines, wantKeyHash, wantIPHash)
 	}
 
-	// 3. --json output for positional arg.
+	// 3. -o json output for positional arg.
 	out.Reset()
 	errOut.Reset()
-	code = cli.Execute([]string{"audit", "hash", "hr/alice-passport.pdf", "--json"}, strings.NewReader(""), &out, &errOut)
+	code = cli.Execute([]string{"audit", "hash", "hr/alice-passport.pdf", "-o", "json"}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
-		t.Fatalf("audit hash --json failed (%d): %s", code, errOut.String())
+		t.Fatalf("audit hash -o json failed (%d): %s", code, errOut.String())
 	}
 	var jsonResp struct {
 		Value string `json:"value"`

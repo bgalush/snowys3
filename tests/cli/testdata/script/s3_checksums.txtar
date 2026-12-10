@@ -28,7 +28,7 @@ snowy bucket create cstest
 snowy s3 cp sample.txt s3://cstest/plain.txt
 
 snowy s3 stat s3://cstest/plain.txt
-! stdout 'ChecksumAlgorithm|ChecksumType|ChecksumValue|PartsCount'
+! stdout 'CHECKSUM_ALGORITHM|CHECKSUM_TYPE|CHECKSUM_VALUE|PARTS_COUNT'
 
 snowy s3 stat s3://cstest/plain.txt -o json
 ! stdout 'checksum_algorithm|checksum_type|checksum_value|parts_count'
@@ -40,10 +40,10 @@ snowy s3 stat s3://cstest/plain.txt -o yaml
 snowy s3 cp --checksum-algorithm crc32c sample.txt s3://cstest/guide.txt
 
 snowy s3 stat s3://cstest/guide.txt
-stdout 'ChecksumAlgorithm:\s+CRC32C'
-stdout 'ChecksumType:\s+FULL_OBJECT'
-stdout 'ChecksumValue:\s+\S+'
-! stdout 'PartsCount'
+stdout 'CHECKSUM_ALGORITHM\s+CRC32C'
+stdout 'CHECKSUM_TYPE\s+FULL_OBJECT'
+stdout 'CHECKSUM_VALUE\s+\S+'
+! stdout 'PARTS_COUNT'
 
 snowy s3 stat s3://cstest/guide.txt -o json
 stdout '"checksum_algorithm": "CRC32C"'
@@ -69,10 +69,10 @@ stdout '"checksum_value": "[^"]+"'
 exec sh -c 'dd if=/dev/zero bs=1048576 count=6 2>/dev/null | snowy-bin s3 cp --checksum-algorithm CRC64NVME - s3://cstest/mp-crc64.bin'
 
 snowy s3 stat s3://cstest/mp-crc64.bin
-stdout 'ChecksumAlgorithm:\s+CRC64NVME'
-stdout 'ChecksumType:\s+FULL_OBJECT'
-stdout 'ChecksumValue:\s+\S+'
-stdout 'PartsCount:\s+2'
+stdout 'CHECKSUM_ALGORITHM\s+CRC64NVME'
+stdout 'CHECKSUM_TYPE\s+FULL_OBJECT'
+stdout 'CHECKSUM_VALUE\s+\S+'
+stdout 'PARTS_COUNT\s+2'
 
 snowy s3 stat s3://cstest/mp-crc64.bin -o json
 stdout '"checksum_algorithm": "CRC64NVME"'
