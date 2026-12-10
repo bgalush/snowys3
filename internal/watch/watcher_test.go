@@ -1201,16 +1201,19 @@ func TestWatcherBucketRootInodeReplacementTriggersRecovery(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = w.Close() })
 
-	// Detach the parent bucketsDir watch so the kernel does not deliver a
-	// preceding RENAME/REMOVE event when we swap the directory inode; this
-	// guarantees bs.rootInfo still holds the old inode and forces
-	// isBucketRootWatchCurrent to detect the os.SameFile mismatch on CREATE.
+	// Detach the underlying fsnotify watches for bucketsDir and bucketRoot
+	// (without clearing bs.watchedDirs / bs.rootInfo) so renaming bucketRoot does
+	// not queue a kernel IN_MOVE_SELF / RENAME event into fsw.Events that would
+	// race with the synthetic CREATE event below. This guarantees bs.rootInfo
+	// still holds the old inode and forces isBucketRootWatchCurrent to detect the
+	// os.SameFile mismatch on CREATE alone.
+	bucketRoot := env.bucketDir("photos")
 	w.mu.Lock()
 	_ = w.fsw.Remove(w.bucketsDir)
 	w.bucketsDirWatched = false
+	_ = w.fsw.Remove(bucketRoot)
 	w.mu.Unlock()
 
-	bucketRoot := env.bucketDir("photos")
 	oldRoot := filepath.Join(t.TempDir(), "old-photos")
 	if err := os.Rename(bucketRoot, oldRoot); err != nil {
 		t.Fatalf("Rename old bucketRoot: %v", err)
@@ -1242,4 +1245,7 @@ func TestWatcherBucketRootInodeReplacementTriggersRecovery(t *testing.T) {
 	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("sync", "photos", "after-replace.txt") >= 1
 	}, "live sync of after-replace.txt on replacement inode")
+	if got := rec.count("overflow", "photos", ""); got != before+1 {
+		t.Fatalf("overflow recovery count = %d, want %d", got, before+1)
+	}
 }

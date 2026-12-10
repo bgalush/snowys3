@@ -249,6 +249,13 @@ func verifyActiveBootstrapToken(ctx context.Context, setupHash string) (models.S
 		First(ctx)
 	if err != nil {
 		if db.IsNotFound(err) {
+			count, countErr := db.Table("users").Count(ctx)
+			if countErr != nil {
+				return models.ServerBootstrap{}, fmt.Errorf("bootstrap: count users: %w", countErr)
+			}
+			if count > 0 {
+				return models.ServerBootstrap{}, conflictErr("Server is already initialized.")
+			}
 			return models.ServerBootstrap{}, unauthorizedErr("Invalid setup token.")
 		}
 		return models.ServerBootstrap{}, err
