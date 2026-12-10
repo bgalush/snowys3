@@ -688,9 +688,10 @@ func TestWatcherIgnoresStagingAndSymlinks(t *testing.T) {
 		if ev.key == "sentinel.txt" || ev.key == "sentinel2.txt" {
 			continue
 		}
-		// Symlink creations may trigger a safe no-follow PrunePath (so replacing an indexed path with
-		// a symlink prunes stale metadata), but MUST never trigger SyncFile or expose outside files.
-		if ev.op == "prune" && (ev.key == "link.txt" || ev.key == "link-dir") {
+		// Symlinks may trigger a safe no-follow PrunePath (for runtime symlink creation, or on
+		// kqueue/macOS when writes to a pre-existing symlink's target dir surface as a parent-entry
+		// event), but MUST never trigger SyncFile or expose outside files.
+		if ev.op == "prune" && (ev.key == "link.txt" || ev.key == "link-dir" || ev.key == "prelink-dir") {
 			continue
 		}
 		t.Fatalf("unexpected watcher event for ignored path: %+v", ev)

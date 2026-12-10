@@ -36,19 +36,14 @@ ENV MISE_YES=1 \
     PATH="/home/runner/.local/share/mise/shims:/home/runner/.local/bin:${PATH}"
 
 COPY --chown=runner:runner mise.toml /tmp/mise-root/mise.toml
-COPY --chown=runner:runner site/mise.toml /tmp/mise-site/mise.toml
 COPY --chown=runner:runner go.mod go.sum /tmp/gomod/
 
-RUN mise trust /tmp/mise-root/mise.toml && mise trust /tmp/mise-site/mise.toml \
+RUN mise trust /tmp/mise-root/mise.toml \
     && mise -C /tmp/mise-root install \
-    && mise -C /tmp/mise-site install \
     && mapfile -t repo_tools < <( \
-        mise -C /tmp/mise-root ls --local --json | jq -r 'to_entries[] | "\(.key)@\(.value[0].requested_version)"'; \
-        mise -C /tmp/mise-site ls --local --json | jq -r 'to_entries[] | "\(.key)@\(.value[0].requested_version)"' \
+        mise -C /tmp/mise-root ls --local --json | jq -r 'to_entries[] | "\(.key)@\(.value[0].requested_version)"' \
     ) \
-    && mise use -g "${repo_tools[@]}" node@24 python@3.12 \
-    && mise reshim \
-    && mise use -g go:golang.org/x/vuln/cmd/govulncheck@v1.10.0 npm:@fission-ai/openspec@2.3.0 \
+    && mise use -g "${repo_tools[@]}" python@3.12 \
     && mise reshim \
     && (cd /tmp/gomod && go mod download) \
     && mkdir -p /home/runner/.local/bin /home/runner/.local/share \
@@ -58,7 +53,7 @@ RUN mise trust /tmp/mise-root/mise.toml && mise trust /tmp/mise-site/mise.toml \
     && git -C /tmp/tigris checkout -q FETCH_HEAD \
     && (cd /tmp/tigris && CGO_ENABLED=0 go build -ldflags="-s -w" -o /home/runner/.local/bin/tigris-s3-compat .) \
     && printf '%s\n' "${TIGRIS_SUITE_REF}" > /home/runner/.local/share/tigris-s3-compat.ref \
-    && rm -rf /tmp/mise-root /tmp/mise-site /tmp/gomod /tmp/tigris /home/runner/.cache/mise /home/runner/.npm /home/runner/.cache/go-build
+    && rm -rf /tmp/mise-root /tmp/gomod /tmp/tigris /home/runner/.cache/mise /home/runner/.npm /home/runner/.cache/go-build
 
 # Verify every pre-baked shim works outside /tmp/mise-* before pushing the image.
 RUN cd /tmp \

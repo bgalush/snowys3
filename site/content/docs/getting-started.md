@@ -52,7 +52,7 @@ docker run --rm -p 9000:9000 ghcr.io/bgalush/snowys3:latest serve --dev
 
 ### Build from Source
 
-Requires Go 1.27+ (root `mise.toml` is Go-only; Hugo documentation tooling lives separately in `site/mise.toml` so building `snowy` or running `mise run check` never requires Hugo):
+Requires Go 1.27+ (all local dev, lint, OpenSpec, and Hugo docs tools are pinned in root `mise.toml`, while compiling `snowy` itself only needs Go):
 
 ```sh
 CGO_ENABLED=0 go build -o target/snowy ./cmd/snowy

@@ -1,5 +1,4 @@
 *
 !mise.toml
-!site
-site/*
-!site/mise.toml
+!go.mod
+!go.sum
