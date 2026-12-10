@@ -72,6 +72,14 @@ func RotateEncryptionKeys(ctx context.Context) (sse.RotateResult, error) {
 			errors.Is(err, s3auth.ErrInvalidSecretFormat),
 			errors.Is(err, webhook.ErrSecretDecrypt),
 			errors.Is(err, webhook.ErrInvalidSecretFormat):
+			actionLogger(ctx).WarnContext(ctx, "online encryption key rotation encountered undecryptable rows",
+				"rewrapped_blobs", res.RewrappedBlobs,
+				"rewrapped_credentials", res.RewrappedCredentials,
+				"rewrapped_webhooks", res.RewrappedWebhooks,
+				"failed_blobs", res.FailedBlobs,
+				"failed_credentials", res.FailedCredentials,
+				"failed_webhooks", res.FailedWebhooks,
+			)
 			msg := "Unable to decrypt one or more stored keys with the configured current and previous secret keys."
 			if res.HasProgressOrFailures() {
 				return res, &EncryptionRotatePartialError{
@@ -81,8 +89,15 @@ func RotateEncryptionKeys(ctx context.Context) (sse.RotateResult, error) {
 			}
 			return res, web.Errorf(http.StatusUnprocessableEntity, "%s", msg)
 		default:
+			actionLogger(ctx).ErrorContext(ctx, "online encryption key rotation failed", "error", err)
 			return res, err
 		}
 	}
+	actionLogger(ctx).InfoContext(ctx, "online encryption key rotation completed",
+		"rewrapped_blobs", res.RewrappedBlobs,
+		"rewrapped_credentials", res.RewrappedCredentials,
+		"rewrapped_webhooks", res.RewrappedWebhooks,
+		"skipped_current", res.SkippedCurrent,
+	)
 	return res, nil
 }

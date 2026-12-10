@@ -284,7 +284,7 @@ func (d *Dispatcher) enqueue(job deliveryJob) {
 	d.enqMu.RLock()
 	if d.closed {
 		d.enqMu.RUnlock()
-		d.recordDrop(job.targetName, job.event.Bucket, "dispatcher_closed")
+		d.recordDrop(job.targetName, job.event.Bucket, job.event.RequestID, "dispatcher_closed")
 		return
 	}
 	select {
@@ -294,11 +294,11 @@ func (d *Dispatcher) enqueue(job deliveryJob) {
 		d.metrics.SetWebhookQueueDepth(depth)
 	default:
 		d.enqMu.RUnlock()
-		d.recordDrop(job.targetName, job.event.Bucket, "queue_full")
+		d.recordDrop(job.targetName, job.event.Bucket, job.event.RequestID, "queue_full")
 	}
 }
 
-func (d *Dispatcher) recordDrop(targetName, bucket, reason string) {
+func (d *Dispatcher) recordDrop(targetName, bucket, requestID, reason string) {
 	d.metrics.RecordWebhookDropped()
 	nowNs := time.Now().UnixNano()
 	lastNs := d.lastDropLog.Load()
@@ -306,6 +306,7 @@ func (d *Dispatcher) recordDrop(targetName, bucket, reason string) {
 		d.logger.Warn("dropped bucket event notification",
 			"webhook", targetName,
 			"bucket", bucket,
+			"request_id", requestID,
 			"reason", reason,
 		)
 	}
@@ -337,6 +338,7 @@ func (d *Dispatcher) processJob(job deliveryJob) {
 		d.metrics.RecordWebhookDelivery(metrics.WebhookDeliveryFailed)
 		d.logger.Error("bucket event notification delivery failed: missing webhook client or target resolver",
 			"delivery_id", job.deliveryID,
+			"request_id", job.event.RequestID,
 			"webhook", job.targetName,
 			"bucket", job.event.Bucket,
 		)
@@ -352,6 +354,7 @@ func (d *Dispatcher) processJob(job deliveryJob) {
 		d.metrics.RecordWebhookDelivery(metrics.WebhookDeliveryFailed)
 		d.logger.Error("failed to marshal S3 event notification payload",
 			"delivery_id", job.deliveryID,
+			"request_id", job.event.RequestID,
 			"webhook", job.targetName,
 			"bucket", job.event.Bucket,
 			"error", err,
@@ -392,12 +395,21 @@ func (d *Dispatcher) processJob(job deliveryJob) {
 			rec.Status = StatusFailed
 			d.history.upsert(rec)
 			d.metrics.RecordWebhookDelivery(metrics.WebhookDeliveryFailed)
+			d.logger.Warn("bucket event notification target resolution exhausted",
+				"delivery_id", job.deliveryID,
+				"request_id", job.event.RequestID,
+				"webhook", job.targetName,
+				"bucket", job.event.Bucket,
+				"attempts", attempt,
+				"error", resolveErr,
+			)
 			return
 		}
 		if !found || !target.Enabled {
 			d.metrics.RecordWebhookDelivery(metrics.WebhookDeliverySkipped)
 			d.logger.Debug("skipping bucket event notification for missing or disabled webhook target",
 				"delivery_id", job.deliveryID,
+				"request_id", job.event.RequestID,
 				"webhook", job.targetName,
 				"bucket", job.event.Bucket,
 				"found", found,
@@ -426,6 +438,7 @@ func (d *Dispatcher) processJob(job deliveryJob) {
 			d.metrics.RecordWebhookDelivery(metrics.WebhookDeliveryFailed)
 			d.logger.Warn("bucket event notification delivery failed",
 				"delivery_id", job.deliveryID,
+				"request_id", job.event.RequestID,
 				"webhook", job.targetName,
 				"bucket", job.event.Bucket,
 				"event", job.event.EventName,

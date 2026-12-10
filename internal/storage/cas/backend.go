@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ type Config struct {
 	Gate         *sqlitex.WriterGate
 	Quota        *quota.Manager
 	KeyRing      *sse.KeyRing
+	Logger       *slog.Logger
 	DevMode      bool
 	MultipartTTL time.Duration
 	// MinMultipartPartSize overrides storage.MinMultipartPartSize when > 0 (test-only; never expose via CLI flags or env vars).
@@ -45,6 +47,7 @@ type Backend struct {
 	gate                 *sqlitex.WriterGate
 	quota                *quota.Manager
 	keyRing              *sse.KeyRing
+	logger               *slog.Logger
 	devMode              bool
 	multipartTTL         time.Duration
 	minMultipartPartSize int64
@@ -117,6 +120,7 @@ func New(cfg Config) (*Backend, error) {
 		gate:                 gate,
 		quota:                qm,
 		keyRing:              keyRing,
+		logger:               cfg.Logger,
 		devMode:              cfg.DevMode,
 		multipartTTL:         ttl,
 		minMultipartPartSize: minPartSize,

@@ -11,18 +11,18 @@ stderr 'validate snapshot'
 exists $WORK/seed/db/snowy.sqlite
 cp $WORK/seed/db/snowy.sqlite $WORK/snap.sqlite
 
-# 3. Restore snapshot into a fresh data directory.
+# 3. Restore snapshot into a fresh data directory (default audit targets stdout -> pure JSONL on stdout, JSON slog on stderr).
 snowy restore $WORK/snap.sqlite --data-dir=$WORK/target -y
-stdout 'Restore completed successfully\.'
-stdout 'Reconciled buckets:'
+stdout '"stream":"audit"'
+! stdout 'Restore completed successfully\.'
+stderr '"msg":"offline restore completed"'
 exists $WORK/target/db/snowy.sqlite
 ! exists $WORK/target/db/snowy.sqlite.restore.tmp
 
-# 4. Restore over an existing database with stale -wal/-shm sidecars; verify pre-restore backup
-#    is recorded and stale sidecars are removed.
+# 4. Restore over an existing database with stale -wal/-shm sidecars (--audit-level=off -> human summary on stdout).
 cp stale.bin $WORK/target/db/snowy.sqlite-wal
 cp stale.bin $WORK/target/db/snowy.sqlite-shm
-snowy restore $WORK/snap.sqlite --data-dir=$WORK/target -y
+snowy restore $WORK/snap.sqlite --data-dir=$WORK/target --audit-level=off -y
 stdout 'Restore completed successfully\.'
 stdout 'Pre-restore backup:.*\.pre-restore\.'
 exists $WORK/target/db/snowy.sqlite
@@ -30,7 +30,7 @@ exists $WORK/target/db/snowy.sqlite
 ! exists $WORK/target/db/snowy.sqlite-shm
 
 # 5. Restore honors split-volume overrides (--db-dir, --cas-dir, --buckets-dir, --backup-dir).
-snowy restore $WORK/snap.sqlite --db-dir=$WORK/split-db --cas-dir=$WORK/split-cas --buckets-dir=$WORK/split-buckets --backup-dir=$WORK/split-backups -y
+snowy restore $WORK/snap.sqlite --db-dir=$WORK/split-db --cas-dir=$WORK/split-cas --buckets-dir=$WORK/split-buckets --backup-dir=$WORK/split-backups --audit-level=off -y
 stdout 'Restore completed successfully\.'
 exists $WORK/split-db/snowy.sqlite
 

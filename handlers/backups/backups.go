@@ -9,6 +9,7 @@ import (
 	"go.laravel.com/web"
 
 	"github.com/bgalush/snowys3/actions"
+	"github.com/bgalush/snowys3/middleware"
 )
 
 const sqliteMediaType = "application/vnd.sqlite3"
@@ -29,6 +30,8 @@ func Store(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
+	middleware.SetAuditResource(r, "backup", info.Name)
+	middleware.SetAuditRunID(r, info.RunID)
 
 	return web.Created(info)
 }

@@ -1,18 +1,24 @@
 package cli
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"go.laravel.com/db"
 	"go.laravel.com/db/sqlite"
 
+	"github.com/bgalush/snowys3/bootstrap"
+	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/sse"
@@ -27,6 +33,11 @@ type RotateKeyConfig struct {
 	PreviousSecretKeys []string
 	DryRun             bool
 	Output             OutputFormat
+	LogLevel           string
+	LogFormat          string
+	AuditLevel         string
+	AuditLogPath       string
+	AuditStdout        bool
 }
 
 type rotateKeyFlagValues struct {
@@ -39,6 +50,11 @@ type rotateKeyFlagValues struct {
 	previousSecretKeys string
 	dryRun             bool
 	output             string
+	logLevel           string
+	logFormat          string
+	auditLevel         string
+	auditLogPath       string
+	auditStdout        bool
 }
 
 func (f *rotateKeyFlagValues) bind(fs *pflag.FlagSet) {
@@ -51,6 +67,11 @@ func (f *rotateKeyFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.previousSecretKeys, "previous-secret-keys", "", "Comma-separated previous master secret keys to re-wrap from (prefer SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE over argv)")
 	fs.BoolVar(&f.dryRun, "dry-run", false, "Inspect and count rows that would be rotated without modifying SQLite")
 	fs.StringVarP(&f.output, "output", "o", string(OutputTable), "Output format: table, json, or yaml (SNOWY_OUTPUT)")
+	fs.StringVar(&f.logLevel, "log-level", DefaultLogLevel, "Diagnostic stderr log level: debug, info, warn, or error (SNOWY_SERVER_LOG_LEVEL)")
+	fs.StringVar(&f.logFormat, "log-format", bootstrap.LogFormatJSON, "Diagnostic stderr log format: json or text (SNOWY_SERVER_LOG_FORMAT)")
+	fs.StringVar(&f.auditLevel, "audit-level", "", "Audit log scope: off, control, mutations, or all (SNOWY_SERVER_AUDIT_LEVEL)")
+	fs.StringVar(&f.auditLogPath, "audit-log-path", "", "Dedicated JSONL audit log file path for recording the key rotation event (SNOWY_SERVER_AUDIT_LOG_PATH)")
+	fs.BoolVar(&f.auditStdout, "audit-stdout", false, "Emit key rotation system_mutation audit JSONL event to stdout (SNOWY_SERVER_AUDIT_STDOUT)")
 }
 
 // ResolveRotateKeyConfigFromFlags reads parsed flag values from fs and resolves
@@ -61,6 +82,7 @@ func ResolveRotateKeyConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (str
 		return v
 	}
 	dryRun, _ := fs.GetBool("dry-run")
+	auditStdout, _ := fs.GetBool("audit-stdout")
 	flags := rotateKeyFlagValues{
 		dataDir:            str("data-dir"),
 		dbDir:              str("db-dir"),
@@ -71,6 +93,11 @@ func ResolveRotateKeyConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (str
 		previousSecretKeys: str("previous-secret-keys"),
 		dryRun:             dryRun,
 		output:             str("output"),
+		logLevel:           str("log-level"),
+		logFormat:          str("log-format"),
+		auditLevel:         str("audit-level"),
+		auditLogPath:       str("audit-log-path"),
+		auditStdout:        auditStdout,
 	}
 	return ResolveRotateKeyConfig(fs, &flags, lookup)
 }
@@ -145,12 +172,55 @@ func ResolveRotateKeyConfig(fs *pflag.FlagSet, flags *rotateKeyFlagValues, looku
 		}
 	}
 
+	rawLogLevel, _, err := resolveStringFlag(fs, lookup, "log-level", "SNOWY_SERVER_LOG_LEVEL", flags.logLevel, DefaultLogLevel, false)
+	if err != nil {
+		return RotateKeyConfig{}, err
+	}
+	_, logLevel, err := bootstrap.ParseLogLevel(rawLogLevel)
+	if err != nil {
+		return RotateKeyConfig{}, err
+	}
+	rawLogFormat, _, err := resolveStringFlag(fs, lookup, "log-format", "SNOWY_SERVER_LOG_FORMAT", flags.logFormat, bootstrap.LogFormatJSON, false)
+	if err != nil {
+		return RotateKeyConfig{}, err
+	}
+	logFormat, err := bootstrap.ParseLogFormat(rawLogFormat, false)
+	if err != nil {
+		return RotateKeyConfig{}, err
+	}
+	rawAuditLogPath, _, err := resolveStringFlag(fs, lookup, "audit-log-path", "SNOWY_SERVER_AUDIT_LOG_PATH", flags.auditLogPath, "", false)
+	if err != nil {
+		return RotateKeyConfig{}, err
+	}
+	auditLogPath := strings.TrimSpace(rawAuditLogPath)
+	auditStdout, _, err := resolveBoolFlag(fs, lookup, "audit-stdout", "SNOWY_SERVER_AUDIT_STDOUT", flags.auditStdout, false)
+	if err != nil {
+		return RotateKeyConfig{}, err
+	}
+	defaultAuditLevel := string(audit.LevelOff)
+	if auditLogPath != "" || auditStdout {
+		defaultAuditLevel = string(audit.LevelMutations)
+	}
+	rawAuditLevel, _, err := resolveStringFlag(fs, lookup, "audit-level", "SNOWY_SERVER_AUDIT_LEVEL", flags.auditLevel, defaultAuditLevel, false)
+	if err != nil {
+		return RotateKeyConfig{}, err
+	}
+	auditLevel, err := audit.ParseLevel(rawAuditLevel)
+	if err != nil {
+		return RotateKeyConfig{}, err
+	}
+
 	return RotateKeyConfig{
 		Dirs:               dirs,
 		SecretKey:          secretKey,
 		PreviousSecretKeys: prevKeys,
 		DryRun:             flags.dryRun,
 		Output:             outputFmt,
+		LogLevel:           logLevel,
+		LogFormat:          logFormat,
+		AuditLevel:         string(auditLevel),
+		AuditLogPath:       auditLogPath,
+		AuditStdout:        auditStdout,
 	}, nil
 }
 
@@ -166,12 +236,19 @@ func newRotateKeyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			auditToStdout := cfg.AuditLevel != string(audit.LevelOff) && (cfg.AuditLogPath == "" || cfg.AuditStdout)
 			res, err := runOfflineRotateKey(cmd, cfg)
 			if err != nil {
 				if res.hasProgressOrFailures() {
 					_ = renderEncryptionRotateResultTo(cmd.ErrOrStderr(), lookupEnv(cmd), cfg.Output, res)
 				}
 				return err
+			}
+			if auditToStdout {
+				if cfg.LogFormat != bootstrap.LogFormatJSON {
+					return renderEncryptionRotateResultTo(cmd.ErrOrStderr(), lookupEnv(cmd), cfg.Output, res)
+				}
+				return nil
 			}
 			return renderEncryptionRotateResult(cmd, cfg.Output, res)
 		},
@@ -181,7 +258,112 @@ func newRotateKeyCmd() *cobra.Command {
 	return cmd
 }
 
-func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRotateResult, error) {
+func newRotateRunID() string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("rotate-%d", time.Now().UTC().UnixNano())
+	}
+	return "rotate-" + hex.EncodeToString(raw[:])
+}
+
+func buildOfflineRotateLoggerAndAudit(cmd *cobra.Command, cfg RotateKeyConfig) (*slog.Logger, *audit.Dispatcher, error) {
+	logger, _, _, err := bootstrap.ResolveLogger(bootstrap.LogConfig{
+		Level:  cfg.LogLevel,
+		Format: cfg.LogFormat,
+		Writer: cmd.ErrOrStderr(),
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if cfg.AuditLevel == string(audit.LevelOff) {
+		return logger, nil, nil
+	}
+
+	var sinks []audit.Sink
+	if cfg.AuditLogPath != "" {
+		fileSink, sinkErr := audit.NewRotatingFileSink(audit.DefaultFileSinkOptions(cfg.AuditLogPath))
+		if sinkErr != nil {
+			return nil, nil, fmt.Errorf("init audit file sink: %w", sinkErr)
+		}
+		sinks = append(sinks, fileSink)
+		if cfg.AuditStdout {
+			sinks = append(sinks, audit.NewStdoutSink(cmd.OutOrStdout()))
+		}
+	} else {
+		sinks = append(sinks, audit.NewStdoutSink(cmd.OutOrStdout()))
+	}
+
+	disp, err := audit.NewDispatcher(audit.Config{
+		Level:  audit.Level(cfg.AuditLevel),
+		Mode:   audit.ModeBestEffort,
+		Sinks:  sinks,
+		Logger: logger,
+	})
+	if err != nil {
+		for _, s := range sinks {
+			_ = s.Close()
+		}
+		return nil, nil, err
+	}
+	return logger, disp, nil
+}
+
+func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (out encryptionRotateResult, retErr error) {
+	start := time.Now()
+	runID := newRotateRunID()
+	logger, auditDisp, err := buildOfflineRotateLoggerAndAudit(cmd, cfg)
+	if err != nil {
+		return encryptionRotateResult{}, err
+	}
+	if auditDisp != nil {
+		defer func() { _ = auditDisp.Close() }()
+	}
+	ctx := cmd.Context()
+	defer func() {
+		if cfg.DryRun {
+			return
+		}
+		durationMS := time.Since(start).Milliseconds()
+		var errCode string
+		if retErr != nil {
+			errCode = "RotateKeyFailed"
+			logger.ErrorContext(ctx, "offline key rotation failed",
+				"run_id", runID,
+				"rewrapped_blobs", out.RewrappedBlobs,
+				"rewrapped_credentials", out.RewrappedCredentials,
+				"rewrapped_webhooks", out.RewrappedWebhooks,
+				"failed_blobs", out.FailedBlobs,
+				"failed_credentials", out.FailedCredentials,
+				"failed_webhooks", out.FailedWebhooks,
+				"duration_ms", durationMS,
+				"error", retErr,
+			)
+		} else {
+			logger.InfoContext(ctx, "offline key rotation completed",
+				"run_id", runID,
+				"rewrapped_blobs", out.RewrappedBlobs,
+				"rewrapped_credentials", out.RewrappedCredentials,
+				"rewrapped_webhooks", out.RewrappedWebhooks,
+				"skipped_current", out.SkippedCurrent,
+				"duration_ms", durationMS,
+			)
+		}
+		if auditDisp != nil && auditDisp.ShouldAudit(audit.CategorySystemMutation) {
+			if outErr := auditDisp.EmitOutcome(ctx, audit.Event{
+				RunID:        runID,
+				Category:     audit.CategorySystemMutation,
+				Action:       "Encryption.RotateKey",
+				Actor:        audit.Actor{AuthType: audit.AuthTypeSystem},
+				ResourceType: "encryption",
+				ResourceID:   "master-key",
+				DurationMS:   durationMS,
+				ErrorCode:    errCode,
+			}); outErr != nil {
+				logger.WarnContext(ctx, "offline key rotation audit outcome failed", "run_id", runID, "error", outErr)
+			}
+		}
+	}()
+
 	if err := cfg.Dirs.ValidateVersion(); err != nil {
 		return encryptionRotateResult{}, err
 	}
@@ -260,7 +442,7 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (encryptionRot
 		DryRun:       cfg.DryRun,
 		WebhookCodec: webhookCodec,
 	})
-	out := encryptionRotateResult{
+	out = encryptionRotateResult{
 		RewrappedBlobs:       rawRes.RewrappedBlobs,
 		RewrappedCredentials: rawRes.RewrappedCredentials,
 		RewrappedWebhooks:    rawRes.RewrappedWebhooks,

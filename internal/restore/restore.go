@@ -110,8 +110,11 @@ func Run(ctx context.Context, opts Options) (summary Summary, runErr error) {
 		"snapshot_file", opts.SnapshotFile,
 		"db_dir", opts.Dirs.DBDir,
 	)
+	intentFailed := false
 	defer func() {
-		recordRestoreOutcome(ctx, logger, opts.Audit, runID, start, summary, runErr)
+		if !intentFailed {
+			recordRestoreOutcome(ctx, logger, opts.Audit, runID, start, summary, runErr)
+		}
 	}()
 
 	if err := ctx.Err(); err != nil {
@@ -132,6 +135,19 @@ func Run(ctx context.Context, opts Options) (summary Summary, runErr error) {
 			return summary, err
 		}
 		defer func() { _ = lock.Release() }()
+	}
+
+	if opts.Audit != nil && opts.Audit.ShouldAudit(audit.CategorySystemMutation) {
+		if err := opts.Audit.EmitIntent(ctx, audit.Event{
+			RunID:    runID,
+			Category: audit.CategorySystemMutation,
+			Action:   "Restore.Run",
+			Actor:    audit.Actor{AuthType: audit.AuthTypeSystem},
+		}); err != nil {
+			intentFailed = true
+			logger.ErrorContext(ctx, "offline restore aborted: strict audit intent failed", "run_id", runID, "error", err)
+			return summary, fmt.Errorf("restore: audit intent failed: %w", err)
+		}
 	}
 
 	return executeLockedRestore(ctx, opts, &summary)
@@ -211,7 +227,7 @@ func recordRestoreOutcome(
 			"error", runErr,
 			"duration_ms", durationMS,
 		)
-		emitRestoreAudit(ctx, aud, runID, "RestoreFailed", durationMS)
+		emitRestoreAudit(ctx, logger, aud, runID, "RestoreFailed", durationMS)
 		return
 	}
 	logger.InfoContext(ctx, "offline restore completed",
@@ -228,21 +244,23 @@ func recordRestoreOutcome(
 		"cleared_workflow_runs", summary.ClearedWorkflowRuns,
 		"duration_ms", durationMS,
 	)
-	emitRestoreAudit(ctx, aud, runID, "", durationMS)
+	emitRestoreAudit(ctx, logger, aud, runID, "", durationMS)
 }
 
-func emitRestoreAudit(ctx context.Context, aud *audit.Dispatcher, runID, errCode string, durationMS int64) {
+func emitRestoreAudit(ctx context.Context, logger *slog.Logger, aud *audit.Dispatcher, runID, errCode string, durationMS int64) {
 	if aud == nil || !aud.ShouldAudit(audit.CategorySystemMutation) {
 		return
 	}
-	_ = aud.EmitOutcome(ctx, audit.Event{
+	if err := aud.EmitOutcome(ctx, audit.Event{
 		RunID:      runID,
 		Category:   audit.CategorySystemMutation,
 		Action:     "Restore.Run",
 		Actor:      audit.Actor{AuthType: audit.AuthTypeSystem},
 		ErrorCode:  errCode,
 		DurationMS: durationMS,
-	})
+	}); err != nil && logger != nil {
+		logger.WarnContext(ctx, "restore audit outcome emission failed", "run_id", runID, "error", err)
+	}
 }
 
 func newRestoreRunID() string {

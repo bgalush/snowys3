@@ -8,6 +8,7 @@ import (
 
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/internal/apireq"
+	"github.com/bgalush/snowys3/middleware"
 )
 
 // ScanBucket validates POST /snowy/api/v1/buckets/{bucket}/scan input.
@@ -47,6 +48,8 @@ func Store(r *web.Request) *web.Response {
 		}
 		return web.Fail(err)
 	}
+	middleware.SetAuditResource(r, "bucket_scan", res.RunID)
+	middleware.SetAuditRunID(r, res.RunID)
 
 	return web.JSON(res).WithStatus(http.StatusAccepted)
 }

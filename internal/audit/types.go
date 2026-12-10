@@ -216,6 +216,8 @@ type Event struct {
 	Actor            Actor    `json:"actor"`
 	SourceIP         string   `json:"source_ip,omitempty"`
 	UserAgent        string   `json:"user_agent,omitempty"`
+	ResourceType     string   `json:"resource_type,omitempty"`
+	ResourceID       string   `json:"resource_id,omitempty"`
 	Bucket           string   `json:"bucket,omitempty"`
 	Key              string   `json:"key,omitempty"`
 	VersionID        string   `json:"version_id,omitempty"`

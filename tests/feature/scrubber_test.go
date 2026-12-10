@@ -160,7 +160,7 @@ func TestScrubberJobCASBitRotDegradesStatusMetricsLandingAndS3Get(t *testing.T) 
 	for _, want := range []string{
 		"snowy_integrity_corrupted_blobs 1",
 		"snowy_integrity_corrupted_objects 1",
-		"snowy_scrubber_last_run_timestamp_seconds " + strconv.FormatInt(client.Now().UTC().Unix(), 10),
+		"snowy_scrubber_last_run_timestamp_seconds " + strconv.FormatFloat(float64(client.Now().UTC().Unix()), 'g', -1, 64),
 	} {
 		if !strings.Contains(metricsBody, want) {
 			t.Errorf("/snowy/metrics missing %q:\n%s", want, metricsBody)

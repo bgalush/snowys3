@@ -299,6 +299,8 @@ func (d *Dispatcher) prepareEventLocked(ctx context.Context, ev Event, stage Sta
 	ev.Actor.UserID = SanitizeValue(ev.Actor.UserID, 128)
 	ev.Actor.AccessKeyID = SanitizeValue(ev.Actor.AccessKeyID, 128)
 	ev.UserAgent = SanitizeUserAgent(ev.UserAgent)
+	ev.ResourceType = SanitizeValue(ev.ResourceType, 64)
+	ev.ResourceID = SanitizeValue(ev.ResourceID, 256)
 	ev.Bucket = SanitizeValue(ev.Bucket, 256)
 	ev.VersionID = SanitizeValue(ev.VersionID, 128)
 	ev.BlobHash = SanitizeValue(ev.BlobHash, 128)
@@ -383,6 +385,23 @@ func (d *Dispatcher) Status() StatusSnapshot {
 		DroppedTotal:    d.droppedTotal.Load(),
 		SinkErrorsTotal: d.sinkErrorsTotal.Load(),
 	}
+}
+
+// QuorumHealthy reports whether the dispatcher can currently satisfy strict-mode
+// write quorum (at least one configured sink is healthy, or auditing is disabled).
+// Unlike Status().Healthy (which turns false as soon as any sink degrades),
+// QuorumHealthy stays true during partial multi-sink degradation so readiness
+// probes only fail closed when all configured sinks have failed.
+func (d *Dispatcher) QuorumHealthy() bool {
+	if d == nil || d.level == LevelOff || len(d.sinkHealthy) == 0 {
+		return true
+	}
+	for i := range d.sinkHealthy {
+		if d.sinkHealthy[i].Load() {
+			return true
+		}
+	}
+	return false
 }
 
 // Reopen calls Reopen() on every configured sink (for SIGHUP / external logrotate).

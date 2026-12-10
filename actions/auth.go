@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -96,6 +97,13 @@ func AuthenticateBearerToken(ctx context.Context, raw string) (*models.User, err
 	return user, nil
 }
 
+func actionLogger(ctx context.Context) *slog.Logger {
+	if svc := services.From(ctx); svc != nil && svc.Logger != nil {
+		return svc.Logger
+	}
+	return slog.Default()
+}
+
 func verifyBearerToken(ctx context.Context, raw string) (*models.User, models.APIToken, error) {
 	tokenID, _, ok := ParseBearerToken(raw)
 	if !ok {
@@ -109,6 +117,7 @@ func verifyBearerToken(ctx context.Context, raw string) (*models.User, models.AP
 		if db.IsNotFound(err) {
 			return nil, models.APIToken{}, nil
 		}
+		actionLogger(ctx).ErrorContext(ctx, "bearer token database lookup failed", "error", err)
 		return nil, models.APIToken{}, fmt.Errorf("authenticate bearer token: lookup token: %w", err)
 	}
 
@@ -127,9 +136,11 @@ func verifyBearerToken(ctx context.Context, raw string) (*models.User, models.AP
 		if db.IsNotFound(err) {
 			return nil, models.APIToken{}, nil
 		}
+		actionLogger(ctx).ErrorContext(ctx, "bearer token user lookup failed", "user_id", tok.UserID, "error", err)
 		return nil, models.APIToken{}, fmt.Errorf("authenticate bearer token: lookup user: %w", err)
 	}
 	if !user.IsEnabled() {
+		actionLogger(ctx).WarnContext(ctx, "bearer authentication rejected: user disabled", "user_id", user.ID)
 		return nil, models.APIToken{}, nil
 	}
 
@@ -154,11 +165,13 @@ func AttemptLogin(ctx context.Context, clientIP string, in LoginInput) (LoginRes
 
 	keys := newLoginThrottleKeys(in.Username, clientIP)
 	if err := checkLoginRateLimits(ctx, keys); err != nil {
+		actionLogger(ctx).WarnContext(ctx, "login rate limit exceeded", "username", in.Username, "client_ip", clientIP)
 		return LoginResult{}, err
 	}
 
 	foundUser, err := findUserByUsernameOptional(ctx, in.Username)
 	if err != nil {
+		actionLogger(ctx).ErrorContext(ctx, "login user lookup failed", "username", in.Username, "error", err)
 		return LoginResult{}, fmt.Errorf("login: lookup user: %w", err)
 	}
 
@@ -166,6 +179,7 @@ func AttemptLogin(ctx context.Context, clientIP string, in LoginInput) (LoginRes
 	hashed, eligible := loginPasswordHash(foundUser)
 	passwordOK := checkLoginPassword(hasher, in.Password, hashed)
 	if !passwordOK || !eligible {
+		actionLogger(ctx).WarnContext(ctx, "login authentication failed", "username", in.Username, "client_ip", clientIP, "eligible", eligible)
 		if hitErr := hitLoginRateLimits(ctx, keys); hitErr != nil {
 			return LoginResult{}, hitErr
 		}

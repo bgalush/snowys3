@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -40,6 +41,7 @@ type Config struct {
 	Dirs         layout.Dirs
 	Gate         *sqlitex.WriterGate
 	Quota        *quota.Manager
+	Logger       *slog.Logger
 	DevMode      bool
 	MultipartTTL time.Duration
 	// MinMultipartPartSize overrides storage.MinMultipartPartSize when > 0 (test-only; never expose via CLI flags or env vars).
@@ -52,6 +54,7 @@ type FiletreeBackend struct {
 	dirs                 layout.Dirs
 	gate                 *sqlitex.WriterGate
 	quota                *quota.Manager
+	logger               *slog.Logger
 	devMode              bool
 	multipartTTL         time.Duration
 	minMultipartPartSize int64
@@ -155,6 +158,7 @@ func New(cfg Config) (*FiletreeBackend, error) {
 		dirs:                 cfg.Dirs,
 		gate:                 gate,
 		quota:                qm,
+		logger:               cfg.Logger,
 		devMode:              cfg.DevMode,
 		multipartTTL:         ttl,
 		minMultipartPartSize: minPartSize,
@@ -373,10 +377,15 @@ func (fb *FiletreeBackend) rollbackMovedObject(ctx context.Context, root *os.Roo
 
 func (fb *FiletreeBackend) markDirtyScan(ctx context.Context, bucketID int64) {
 	noCancel := context.WithoutCancel(ctx)
-	_ = fb.gate.Write(noCancel, func(txCtx context.Context) error {
+	if fb.logger != nil {
+		fb.logger.WarnContext(ctx, "marking filetree bucket dirty_scan=1 after filesystem rollback failure", "bucket_id", bucketID)
+	}
+	if err := fb.gate.Write(noCancel, func(txCtx context.Context) error {
 		_, err := db.Exec(txCtx, "UPDATE buckets SET dirty_scan = 1, updated_at = ? WHERE id = ?", nowUTC(txCtx), bucketID)
 		return err
-	})
+	}); err != nil && fb.logger != nil {
+		fb.logger.ErrorContext(ctx, "failed to set dirty_scan=1 on filetree bucket", "bucket_id", bucketID, "error", err)
+	}
 }
 
 func (fb *FiletreeBackend) ensureParentDirs(root *os.Root, key string) error {

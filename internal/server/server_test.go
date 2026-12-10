@@ -950,11 +950,19 @@ func TestServerStartupBootstrapProductionSetupToken(t *testing.T) {
 		t.Fatalf("server.New: %v", err)
 	}
 
-	out := stderr.String()
-	const prefix = "First-boot setup token (single-use): snowy_setup_"
-	if !strings.Contains(out, prefix) {
+	out := strings.TrimSpace(stderr.String())
+	var notice struct {
+		Level      string `json:"level"`
+		Msg        string `json:"msg"`
+		SetupToken string `json:"setup_token"`
+	}
+	if err := json.Unmarshal([]byte(out), &notice); err != nil {
 		_ = srv.Close()
-		t.Fatalf("expected setup token printed to BootstrapStderr, got %q", out)
+		t.Fatalf("expected structured JSON setup token notice in production default json mode, got %q (err=%v)", out, err)
+	}
+	if !strings.HasPrefix(notice.SetupToken, "snowy_setup_") {
+		_ = srv.Close()
+		t.Fatalf("expected snowy_setup_ token in BootstrapStderr JSON, got %q", out)
 	}
 
 	ctx := srv.App.Context(context.Background())

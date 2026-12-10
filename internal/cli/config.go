@@ -134,6 +134,11 @@ type serveFlagValues struct {
 	tlsKey                    string
 	logLevel                  string
 	logFormat                 string
+	accessLog                 bool
+	otelEndpoint              string
+	otelServiceName           string
+	otelSampleRatio           string
+	otelHeaders               string
 	auditLevel                string
 	auditMode                 string
 	auditLogPath              string
@@ -196,6 +201,11 @@ func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.tlsKey, "tls-key", "", "Path to TLS private key PEM file (SNOWY_SERVER_TLS_KEY)")
 	fs.StringVar(&f.logLevel, "log-level", DefaultLogLevel, "Diagnostic stderr log level: debug, info, warn, or error (SNOWY_SERVER_LOG_LEVEL)")
 	fs.StringVar(&f.logFormat, "log-format", "", "Diagnostic stderr log format: json or text; defaults to json in prod, text in --dev (SNOWY_SERVER_LOG_FORMAT)")
+	fs.BoolVar(&f.accessLog, "access-log", false, "Emit structured HTTP access logs to stderr (SNOWY_SERVER_ACCESS_LOG)")
+	fs.StringVar(&f.otelEndpoint, "otel-endpoint", "", "Opt-in OpenTelemetry OTLP/HTTP trace endpoint URL (SNOWY_SERVER_OTEL_ENDPOINT)")
+	fs.StringVar(&f.otelServiceName, "otel-service-name", "", "OpenTelemetry service.name attribute when tracing is enabled (SNOWY_SERVER_OTEL_SERVICE_NAME)")
+	fs.StringVar(&f.otelSampleRatio, "otel-sample-ratio", "", "OpenTelemetry trace sampling ratio in [0.0, 1.0] (SNOWY_SERVER_OTEL_SAMPLE_RATIO)")
+	fs.StringVar(&f.otelHeaders, "otel-headers", "", "Comma-separated OTLP trace export headers key=value (SNOWY_SERVER_OTEL_HEADERS / *_FILE)")
 	fs.StringVar(&f.auditLevel, "audit-level", "", "Audit log scope: off, control, mutations, or all; defaults to mutations in prod, off in --dev (SNOWY_SERVER_AUDIT_LEVEL)")
 	fs.StringVar(&f.auditMode, "audit-mode", DefaultAuditMode, "Audit delivery mode: best-effort or strict (SNOWY_SERVER_AUDIT_MODE)")
 	fs.StringVar(&f.auditLogPath, "audit-log-path", "", "Dedicated JSONL audit log file path; switches away from stdout unless --audit-stdout=true (SNOWY_SERVER_AUDIT_LOG_PATH)")
@@ -280,6 +290,11 @@ func ResolveServeConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (string,
 		tlsKey:                    str("tls-key"),
 		logLevel:                  str("log-level"),
 		logFormat:                 str("log-format"),
+		accessLog:                 boolean("access-log"),
+		otelEndpoint:              str("otel-endpoint"),
+		otelServiceName:           str("otel-service-name"),
+		otelSampleRatio:           str("otel-sample-ratio"),
+		otelHeaders:               str("otel-headers"),
 		auditLevel:                str("audit-level"),
 		auditMode:                 str("audit-mode"),
 		auditLogPath:              str("audit-log-path"),
@@ -680,6 +695,11 @@ func (r *serveFlagResolver) resolveLoggingAndAuditFlags(flags *serveFlagValues) 
 		return
 	}
 	cfg.Telemetry.LogFormat = logFormat
+	cfg.Telemetry.AccessLog = r.boolVal("access-log", "SNOWY_SERVER_ACCESS_LOG", flags.accessLog, false)
+	r.resolveOTELFlags(flags)
+	if r.err != nil {
+		return
+	}
 
 	defaultAuditLevel := string(audit.LevelMutations)
 	if cfg.Dev {
@@ -748,6 +768,58 @@ func (r *serveFlagResolver) resolveLoggingAndAuditFlags(flags *serveFlagValues) 
 			r.err = fmt.Errorf("invalid --secret-key for --audit-redact-pii=hmac: %w", err)
 			return
 		}
+	}
+}
+
+func (r *serveFlagResolver) resolveOTELFlags(flags *serveFlagValues) {
+	if r.err != nil {
+		return
+	}
+	cfg := r.cfg
+
+	rawEndpoint, _ := r.stringVal("otel-endpoint", "SNOWY_SERVER_OTEL_ENDPOINT", flags.otelEndpoint, "", false)
+	if r.err != nil {
+		return
+	}
+	if strings.TrimSpace(rawEndpoint) != "" {
+		endpoint, err := bootstrap.ParseOTELEndpoint(rawEndpoint)
+		if err != nil {
+			r.err = err
+			return
+		}
+		cfg.Telemetry.OTELEndpoint = endpoint
+	}
+
+	rawSvcName, _ := r.stringVal("otel-service-name", "SNOWY_SERVER_OTEL_SERVICE_NAME", flags.otelServiceName, "", false)
+	if r.err != nil {
+		return
+	}
+	cfg.Telemetry.OTELServiceName = strings.TrimSpace(rawSvcName)
+
+	rawRatio, ratioExplicit := r.stringVal("otel-sample-ratio", "SNOWY_SERVER_OTEL_SAMPLE_RATIO", flags.otelSampleRatio, "", false)
+	if r.err != nil {
+		return
+	}
+	if ratioExplicit && strings.TrimSpace(rawRatio) != "" {
+		ratio, err := bootstrap.ParseOTELSampleRatio(rawRatio)
+		if err != nil {
+			r.err = err
+			return
+		}
+		cfg.Telemetry.OTELSampleRatio = &ratio
+	}
+
+	rawHeaders, _ := r.stringVal("otel-headers", "SNOWY_SERVER_OTEL_HEADERS", flags.otelHeaders, "", true)
+	if r.err != nil {
+		return
+	}
+	if strings.TrimSpace(rawHeaders) != "" {
+		headers, err := bootstrap.ParseOTELHeaders(rawHeaders)
+		if err != nil {
+			r.err = err
+			return
+		}
+		cfg.Telemetry.OTELHeaders = headers
 	}
 }
 

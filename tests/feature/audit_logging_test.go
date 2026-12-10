@@ -149,9 +149,19 @@ func bootstrapTestServerAdmin(t *testing.T, srv *server.Server, bootstrapStderr 
 	t.Helper()
 	const prefix = "First-boot setup token (single-use): "
 	for line := range strings.SplitSeq(bootstrapStderr.String(), "\n") {
-		if tok, ok := strings.CutPrefix(strings.TrimSpace(line), prefix); ok && tok != "" {
+		trimmed := strings.TrimSpace(line)
+		if tok, ok := strings.CutPrefix(trimmed, prefix); ok && tok != "" {
 			setupToken = strings.TrimSpace(tok)
 			break
+		}
+		if strings.HasPrefix(trimmed, "{") {
+			var notice struct {
+				SetupToken string `json:"setup_token"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &notice); err == nil && notice.SetupToken != "" {
+				setupToken = notice.SetupToken
+				break
+			}
 		}
 	}
 	if setupToken == "" {
@@ -426,12 +436,18 @@ func TestControlPlaneStrictModePreMutation503ProbeExemptionAndMultiSinkQuorum(t 
 		t.Fatalf("strict fail-closed bucket create = %d, want 503 (body=%s)", rec503.Code, rec503.Body.String())
 	}
 
-	// Probes MUST remain 200 OK while all audit sinks are failing.
-	for _, probe := range []string{"/snowy/healthz", "/snowy/readyz", "/snowy/api/v1/status"} {
+	// Liveness (/healthz) and status (/api/v1/status) MUST remain 200 OK while all audit sinks are failing,
+	// whereas readiness (/readyz) MUST fail with 503 Service Unavailable in strict mode so load balancers
+	// stop routing traffic while mutations cannot be audited.
+	for _, probe := range []string{"/snowy/healthz", "/snowy/api/v1/status"} {
 		pr := doAuditServerJSON(t, srv.Handler, http.MethodGet, probe, "", nil, nil)
 		if pr.Code != http.StatusOK {
 			t.Fatalf("probe %s = %d under strict audit outage, want 200", probe, pr.Code)
 		}
+	}
+	readyRec := doAuditServerJSON(t, srv.Handler, http.MethodGet, "/snowy/readyz", "", nil, nil)
+	if readyRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("probe /snowy/readyz = %d under strict audit outage, want 503 (body=%s)", readyRec.Code, readyRec.Body.String())
 	}
 
 	// Verify degraded audit status and bounded metrics while sinks failed.

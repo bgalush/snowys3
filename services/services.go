@@ -135,9 +135,14 @@ func Build(opts Options) (Services, error) {
 	if err != nil {
 		return Services{}, err
 	}
+	logger := opts.Telemetry.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	gate := opts.WriterGate
 	if gate == nil {
 		gate = sqlitex.NewWriterGate()
+		gate.SetLogger(logger)
 	}
 
 	ttl := opts.Storage.MultipartTTL
@@ -145,12 +150,12 @@ func Build(opts Options) (Services, error) {
 		ttl = defaultMultipartTTL
 	}
 
-	qm := initQuotaManager(opts, dirs)
+	qm := initQuotaManager(opts, dirs, logger)
 	keyRing, err := initSSEKeyRing(opts)
 	if err != nil {
 		return Services{}, err
 	}
-	casB, ftB, memB, store, err := initStorage(opts, dirs, gate, qm, keyRing, ttl)
+	casB, ftB, memB, store, err := initStorage(opts, dirs, gate, qm, keyRing, logger, ttl)
 	if err != nil {
 		return Services{}, err
 	}
@@ -165,10 +170,6 @@ func Build(opts Options) (Services, error) {
 	reg := opts.Telemetry.Metrics
 	if reg == nil {
 		reg = metrics.NewRegistry()
-	}
-	logger := opts.Telemetry.Logger
-	if logger == nil {
-		logger = slog.Default()
 	}
 	auditDisp := opts.Audit
 	if auditDisp == nil {
@@ -283,7 +284,7 @@ func resolveDefaultBucketType(opts Options) storage.StorageType {
 	return storage.StorageCAS
 }
 
-func initQuotaManager(opts Options, dirs layout.Dirs) *quota.Manager {
+func initQuotaManager(opts Options, dirs layout.Dirs, logger *slog.Logger) *quota.Manager {
 	if opts.Quota != nil {
 		return opts.Quota
 	}
@@ -294,6 +295,7 @@ func initQuotaManager(opts Options, dirs layout.Dirs) *quota.Manager {
 		DBDir:            dirs.DBDir,
 		CASDir:           dirs.CASDir,
 		BucketsDir:       dirs.BucketsDir,
+		Logger:           logger,
 	})
 }
 
@@ -303,6 +305,7 @@ func initStorage(
 	gate *sqlitex.WriterGate,
 	qm *quota.Manager,
 	keyRing *sse.KeyRing,
+	logger *slog.Logger,
 	ttl time.Duration,
 ) (*cas.Backend, *filetree.FiletreeBackend, *memory.Backend, *storage.Store, error) {
 	casB := opts.CAS
@@ -312,6 +315,7 @@ func initStorage(
 			Gate:         gate,
 			Quota:        qm,
 			KeyRing:      keyRing,
+			Logger:       logger,
 			DevMode:      opts.Dev,
 			MultipartTTL: ttl,
 		})
@@ -327,6 +331,7 @@ func initStorage(
 			Dirs:         dirs,
 			Gate:         gate,
 			Quota:        qm,
+			Logger:       logger,
 			DevMode:      opts.Dev,
 			MultipartTTL: ttl,
 		})

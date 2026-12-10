@@ -274,6 +274,9 @@ func New(cfg Config) (*laravel.App, error) {
 	})
 	opts.Config = lcfg
 	opts.Logger = logger
+	if cfg.Telemetry.TracerProvider != nil {
+		opts.TracerProvider = cfg.Telemetry.TracerProvider
+	}
 
 	app, err := laravel.New(opts)
 	if err != nil {
@@ -310,6 +313,9 @@ func buildLaravelConfig(cfg Config, dirs layout.Dirs, secretKey, appURL string) 
 			return nil, fmt.Errorf("invalid hashing rounds %d: must be between %d and %d", cfg.Security.HashingRounds, hash.MinRounds, hash.MaxRounds)
 		}
 		lcfg.Hashing.Rounds = cfg.Security.HashingRounds
+	}
+	if err := ConfigureTracing(lcfg, cfg.Telemetry); err != nil {
+		return nil, err
 	}
 	return lcfg, nil
 }
