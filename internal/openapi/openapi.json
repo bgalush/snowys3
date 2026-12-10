@@ -231,6 +231,16 @@
               }
             }
           },
+          "429": {
+            "description": "Too many bootstrap attempts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "503": {
             "description": "Audit logging unavailable in strict mode",
             "content": {
@@ -3208,7 +3218,7 @@
             }
           },
           "422": {
-            "description": "Validation error or server lacks persistent --secret-key",
+            "description": "Validation error or server lacks persistent --master-key",
             "content": {
               "application/json": {
                 "schema": {
@@ -4274,6 +4284,16 @@
               }
             }
           },
+          "429": {
+            "description": "Too many bucket scan requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "503": {
             "description": "Audit logging unavailable in strict mode",
             "content": {
@@ -4496,6 +4516,16 @@
           },
           "403": {
             "description": "Forbidden (admin role required)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many backup creation requests",
             "content": {
               "application/json": {
                 "schema": {
@@ -5152,7 +5182,17 @@
             }
           },
           "422": {
-            "description": "Stored webhook credentials could not be decrypted with the configured secret key",
+            "description": "Stored webhook credentials could not be decrypted with the configured master key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many webhook test requests",
             "content": {
               "application/json": {
                 "schema": {
@@ -5329,11 +5369,21 @@
             }
           },
           "422": {
-            "description": "Persistent secret key missing or one or more stored envelopes could not be decrypted (includes partial progress counts and failed IDs when any rows were processed)",
+            "description": "Persistent master key missing or one or more stored envelopes could not be decrypted (includes partial progress counts and failed IDs when any rows were processed)",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/EncryptionRotateErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many encryption key rotation requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }

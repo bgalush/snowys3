@@ -40,23 +40,23 @@ SnowyS3 separates operational diagnostics from the security and data-plane audit
 
 ### Always-On Secret Denylist & PII Redaction (`hmac` / `omit`)
 
-SnowyS3 enforces an **always-on, non-disableable secret denylist** across both diagnostic and audit logs: `Authorization`, SigV4 signatures, `X-Amz-Signature`, `X-Amz-Security-Token`, `x-amz-server-side-encryption-customer-key` (`SSE-C`), Bearer tokens, session cookies, passwords, `--secret-key`, `--previous-secret-keys`, and request/response bodies are never logged.
+SnowyS3 enforces an **always-on, non-disableable secret denylist** across both diagnostic and audit logs: `Authorization`, SigV4 signatures, `X-Amz-Signature`, `X-Amz-Security-Token`, `x-amz-server-side-encryption-customer-key` (`SSE-C`), Bearer tokens, session cookies, passwords, `--master-key`, `--previous-master-keys`, and request/response bodies are never logged.
 
 For privacy/compliance environments where object keys or client IPs are considered PII, configure `--audit-redact-pii`:
 
 - `none` *(default)*: Emits `key` and `source_ip` verbatim (after control-character sanitization).
-- `hmac`: Replaces non-empty `key` and `source_ip` with deterministic `hmac-sha256:<hex>` digests derived from `--secret-key` via domain-separated `HKDF-SHA256` (`info = "snowys3-audit-pii-hmac-v1"`). Requires a persistent `--secret-key` at startup (fails fast otherwise, even in `--dev`).
+- `hmac`: Replaces non-empty `key` and `source_ip` with deterministic `hmac-sha256:<hex>` digests derived from `--master-key` via domain-separated `HKDF-SHA256` (`info = "snowys3-audit-pii-hmac-v1"`). Requires a persistent `--master-key` at startup (fails fast otherwise, even in `--dev`).
 - `omit`: Removes `key` and `source_ip` completely from emitted JSONL records.
 
 Use the offline `snowy audit hash` host command to compute identical lookup tokens when investigating `hmac`-redacted audit logs (no network or SQLite access):
 
 ```sh
 # Hash a single object key or IP address
-snowy audit hash hr/alice-passport.pdf --secret-key-file /etc/snowy/master-key
+snowy audit hash hr/alice-passport.pdf --master-key-file /etc/snowy/master-key
 
 # Batch-hash newline-delimited values from stdin
 printf "hr/alice-passport.pdf\n203.0.113.42\n" | \
-  SNOWY_SERVER_SECRET_KEY_FILE=/etc/snowy/master-key snowy audit hash --stdin
+  SNOWY_SERVER_MASTER_KEY_FILE=/etc/snowy/master-key snowy audit hash --stdin
 
 # Search rotated audit logs for the resulting token
 zgrep "hmac-sha256:<digest>" /var/log/snowy/audit.jsonl*
@@ -89,7 +89,7 @@ snowy serve --data-dir /var/lib/snowy --audit-level mutations
 Administrators can pre-register named outbound webhook destinations (`arn:snowy:webhook::<name>`) via `POST /snowy/api/v1/webhooks` or `snowy webhook create` so outbound URLs and credentials stay strictly under admin control while authenticated `member` and `auditor` principals can discover available target ARNs via a safe catalog view:
 
 - **SSRF & URL Policy:** Every create/update validates the target URL against the server's `--webhook-allow-http` and `--webhook-allowed-cidrs` policy (`--dev` auto-allows `http://` and loopback `127.0.0.0/8,::1/128`), and every delivery re-enforces dial-time DNS/IP blocking and disabled redirects (`3xx` fails closed).
-- **Encrypted Credentials at Rest:** Optional Standard Webhooks HMAC signing secrets (`secret`, raw or `whsec_<base64>`) and Bearer tokens (`auth_token`) are encrypted in SQLite (`webhooks.{encrypted_secret,encrypted_auth_token}`) using AES-256-GCM with a domain-separated HKDF-SHA256 subkey (`"snowy-webhook-secret-v1"`) derived from `--secret-key`. In production (`!Dev`), storing a secret or auth token without a persistent `--secret-key` fails cleanly with HTTP `422` (ephemeral in-process encryption is allowed in `--dev`). Decrypted plaintext bytes are zeroed immediately after signing/dispatch, and raw secrets are never returned by any API endpoint or logged to audit trails.
+- **Encrypted Credentials at Rest:** Optional Standard Webhooks HMAC signing secrets (`secret`, raw or `whsec_<base64>`) and Bearer tokens (`auth_token`) are encrypted in SQLite (`webhooks.{encrypted_secret,encrypted_auth_token}`) using AES-256-GCM with a domain-separated HKDF-SHA256 subkey (`"snowy-webhook-secret-v1"`) derived from `--master-key`. In production (`!Dev`), storing a secret or auth token without a persistent `--master-key` fails cleanly with HTTP `422` (ephemeral in-process encryption is allowed in `--dev`). Decrypted plaintext bytes are zeroed immediately after signing/dispatch, and raw secrets are never returned by any API endpoint or logged to audit trails.
 - **Live Verification Ping:** `POST /snowy/api/v1/webhooks/{name}/test` (`snowy webhook test <name>`, `admin` only) sends a synchronous AWS S3 `s3:TestEvent` JSON payload with CloudEvents v1.0 Binary headers (`ce-specversion: 1.0`, `ce-id`, `ce-source: arn:snowy:webhook::<name>`, `ce-type: s3.TestEvent`, `ce-time`), optional Standard Webhooks `webhook-*` HMAC headers, and optional `Authorization: Bearer ...` header, returning `{delivered, status_code, latency_ms, error}` with sanitized transport/SSRF errors that never leak secrets or URL query parameters.
 
 ```sh
@@ -149,27 +149,27 @@ To delegate rotation to system `logrotate` instead, disable built-in size rotati
 
 ## Master Key Rotation Runbook
 
-When `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `SNOWY_SERVER_SECRET_KEY_FILE`) is configured, SnowyS3 derives three domain-separated HKDF-SHA256 subkeys: one for encrypting S3 `secret_access_key` rows (`"snowy-s3-credential-v1"`), one KEK for wrapping per-blob `SSE-S3` DEKs (`"snowy-sse-s3-kek-v1"`), and one for encrypting webhook signing secrets and Bearer tokens (`"snowy-webhook-secret-v1"`). Because DEK and secret wrapping is pure envelope encryption in SQLite, rotating the master key **never rewrites a single blob file on disk**.
+When `--master-key` (`SNOWY_SERVER_MASTER_KEY` / `SNOWY_SERVER_MASTER_KEY_FILE`) is configured, SnowyS3 derives three domain-separated HKDF-SHA256 subkeys: one for encrypting S3 `secret_access_key` rows (`"snowy-s3-credential-v1"`), one KEK for wrapping per-blob `SSE-S3` DEKs (`"snowy-sse-s3-kek-v1"`), and one for encrypting webhook signing secrets and Bearer tokens (`"snowy-webhook-secret-v1"`). Because DEK and secret wrapping is pure envelope encryption in SQLite, rotating the master key **never rewrites a single blob file on disk**.
 
-### Option A: Zero-Downtime Online Rotation (`--previous-secret-keys` + `snowy encryption rotate`)
+### Option A: Zero-Downtime Online Rotation (`--previous-master-keys` + `snowy encryption rotate`)
 
 1. **Create a safety snapshot first:**
    ```sh
    snowy backup create
    ```
-2. **Generate a new master secret key and keep the old key in `--previous-secret-keys`:**
-   Update your secret files (recommended via `*_FILE` env vars, or flags) so `--secret-key` holds the **new** key and `--previous-secret-keys` holds the **old** key (comma-separated if retiring multiple keys):
+2. **Generate a new master secret key and keep the old key in `--previous-master-keys`:**
+   Update your secret files (recommended via `*_FILE` env vars, or flags) so `--master-key` holds the **new** key and `--previous-master-keys` holds the **old** key (comma-separated if retiring multiple keys):
    ```sh
    # Example /etc/snowy/snowy.env (mode 0640)
-   SNOWY_SERVER_SECRET_KEY_FILE=/etc/snowy/master-key-v2
-   SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE=/etc/snowy/master-key-v1
+   SNOWY_SERVER_MASTER_KEY_FILE=/etc/snowy/master-key-v2
+   SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE=/etc/snowy/master-key-v1
    ```
    Restart `snowy serve`. All existing S3 credentials and `SSE-S3` objects remain readable immediately with zero downtime, while every newly created credential and `SSE-S3` blob is wrapped under the new key.
 3. **Re-wrap existing envelopes online (`admin` only):**
    ```sh
    snowy encryption rotate -o json
    ```
-   This calls `POST /snowy/api/v1/encryption/rotate`, re-wrapping every `blobs.wrapped_dek` (including active multipart upload part blobs), `encv1:` `s3_credentials.secret_access_key`, and `webhooks.{encrypted_secret,encrypted_auth_token}` encrypted under any previous key onto the current `--secret-key` in bounded batches (releasing SQLite write locks between batches so live S3 traffic is never starved):
+   This calls `POST /snowy/api/v1/encryption/rotate`, re-wrapping every `blobs.wrapped_dek` (including active multipart upload part blobs), `encv1:` `s3_credentials.secret_access_key`, and `webhooks.{encrypted_secret,encrypted_auth_token}` encrypted under any previous key onto the current `--master-key` in bounded batches (releasing SQLite write locks between batches so live S3 traffic is never starved):
    ```json
    {
      "rewrapped_blobs": 1420,
@@ -179,7 +179,7 @@ When `--secret-key` (`SNOWY_SERVER_SECRET_KEY` / `SNOWY_SERVER_SECRET_KEY_FILE`)
    }
    ```
 4. **Verify idempotency and retire the old key:**
-   Run `snowy encryption rotate -o json` once more and confirm `"rewrapped_blobs": 0`, `"rewrapped_credentials": 0`, and `"rewrapped_webhooks": 0`. Then remove `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE` (`--previous-secret-keys`), restart `snowy serve`, and securely destroy the retired key material.
+   Run `snowy encryption rotate -o json` once more and confirm `"rewrapped_blobs": 0`, `"rewrapped_credentials": 0`, and `"rewrapped_webhooks": 0`. Then remove `SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE` (`--previous-master-keys`), restart `snowy serve`, and securely destroy the retired key material.
 
 ### Option B: Offline / Incident Rotation (`snowy rotate-key`)
 
@@ -190,18 +190,18 @@ For planned maintenance windows or incident recovery where `snowy serve` is stop
 sudo systemctl stop snowy.service
 
 # 2. Re-wrap all DEKs and S3 credential envelopes offline (supports split-dir flags too)
-SNOWY_SERVER_SECRET_KEY_FILE=/etc/snowy/master-key-v2 \
-SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE=/etc/snowy/master-key-v1 \
+SNOWY_SERVER_MASTER_KEY_FILE=/etc/snowy/master-key-v2 \
+SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE=/etc/snowy/master-key-v1 \
 snowy rotate-key --data-dir /var/lib/snowy -o json
 
 # 3. Point /etc/snowy/snowy.env solely at master-key-v2 and start snowy serve
 sudo systemctl start snowy.service
 ```
 
-- `snowy rotate-key` acquires the exclusive `<DBDir>/snowy.lock` (failing fast if `snowy serve` is still running), runs pre-flight regular-file/symlink/permission checks before opening SQLite, requires distinct persistent `--secret-key` and `--previous-secret-keys` (prefer `SNOWY_SERVER_SECRET_KEY_FILE` and `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE` over argv flags to avoid exposing keys in process listings or shell history), supports `--dry-run` (opening SQLite in `query_only` mode with no row updates or file-mode changes), continues past undecryptable rows while reporting committed progress and up to 100 failed row IDs/names per category on stderr, and outputs `{rewrapped_blobs, rewrapped_credentials, rewrapped_webhooks, skipped_current}`.
+- `snowy rotate-key` acquires the exclusive `<DBDir>/snowy.lock` (failing fast if `snowy serve` is still running), runs pre-flight regular-file/symlink/permission checks before opening SQLite, requires distinct persistent `--master-key` and `--previous-master-keys` (prefer `SNOWY_SERVER_MASTER_KEY_FILE` and `SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE` over argv flags to avoid exposing keys in process listings or shell history), supports `--dry-run` (opening SQLite in `query_only` mode with no row updates or file-mode changes), continues past undecryptable rows while reporting committed progress and up to 100 failed row IDs/names per category on stderr, and outputs `{rewrapped_blobs, rewrapped_credentials, rewrapped_webhooks, skipped_current}`.
 
 {{< callout type="info" >}}
-**What about `SSE-C` objects and `--audit-redact-pii=hmac`?** Because SnowyS3 never persists customer-provided keys (`wrapped_dek IS NULL`), `SSE-C` objects are unaffected by server master key rotation—rotate a customer's `SSE-C` key via S3 `CopyObject` with `--sse-c-copy-source-key-file` and `--sse-c-key-file`. Note that `--audit-redact-pii=hmac` derives its HMAC key from the active `--secret-key`, so after rotating `--secret-key` new audit records will hash under the new key; pass either the current or archived key to `snowy audit hash` when searching historical logs.
+**What about `SSE-C` objects and `--audit-redact-pii=hmac`?** Because SnowyS3 never persists customer-provided keys (`wrapped_dek IS NULL`), `SSE-C` objects are unaffected by server master key rotation—rotate a customer's `SSE-C` key via S3 `CopyObject` with `--sse-c-copy-source-key-file` and `--sse-c-key-file`. Note that `--audit-redact-pii=hmac` derives its HMAC key from the active `--master-key`, so after rotating `--master-key` new audit records will hash under the new key; pass either the current or archived key to `snowy audit hash` when searching historical logs.
 {{< /callout >}}
 
 ---
@@ -317,7 +317,7 @@ Verifies stored data in the background ordered by oldest `last_verified_at`:
 - Controlled by `--scrubber-interval` (default `24h`; `0` disables) and `--scrubber-budget` (default `100MiB/min`; `0` = unlimited).
 - **`cas` blobs:** Checks every blob file (including blobs referenced only by noncurrent object versions) based on its encoding; delete markers carry no blob segments and are skipped without error:
   - **Unencrypted (`encoding = 'raw'`):** Verifies plaintext `SHA-256` against `blobs.sha256` and flags `corrupted_at` if missing or mismatched.
-  - **`SSE-S3` (`encoding = 'aes256gcm-v1'`, `wrapped_dek IS NOT NULL`):** Verifies ciphertext `SHA-256` against `blobs.sha256`, unwraps `blobs.wrapped_dek` via the active/previous `KeyRing`, **and** authenticates every 64 KiB `AES-256-GCM` chunk tag against its nonce and per-chunk AAD (`corrupted_at` flagged if digest, structural metadata, or any chunk tag fails; transient non-EOF I/O errors do not set `corrupted_at`). If `--secret-key` is unconfigured or configured keys cannot unwrap a blob's `wrapped_dek` while its ciphertext SHA-256 is intact, the scrubber leaves `blobs.corrupted_at` unset and reports the blob via `snowy_integrity_unverifiable_blobs` and `scrubber.unverifiable_blobs` on `/snowy/api/v1/status` so reads recover immediately once key configuration is fixed. Note that an authenticated `wrapped_dek` GCM unwrap failure is indistinguishable from a mismatched master key (so corrupted `wrapped_dek` bytes with intact ciphertext also classify as unverifiable rather than setting `corrupted_at`), and unverifiable blobs intentionally do not advance `last_verified_at` so they re-verify first after key repair (which can consume the per-run scrub item budget while keys remain misconfigured).
+  - **`SSE-S3` (`encoding = 'aes256gcm-v1'`, `wrapped_dek IS NOT NULL`):** Verifies ciphertext `SHA-256` against `blobs.sha256`, unwraps `blobs.wrapped_dek` via the active/previous `KeyRing`, **and** authenticates every 64 KiB `AES-256-GCM` chunk tag against its nonce and per-chunk AAD (`corrupted_at` flagged if digest, structural metadata, or any chunk tag fails; transient non-EOF I/O errors do not set `corrupted_at`). If `--master-key` is unconfigured or configured keys cannot unwrap a blob's `wrapped_dek` while its ciphertext SHA-256 is intact, the scrubber leaves `blobs.corrupted_at` unset and reports the blob via `snowy_integrity_unverifiable_blobs` and `scrubber.unverifiable_blobs` on `/snowy/api/v1/status` so reads recover immediately once key configuration is fixed. Note that an authenticated `wrapped_dek` GCM unwrap failure is indistinguishable from a mismatched master key (so corrupted `wrapped_dek` bytes with intact ciphertext also classify as unverifiable rather than setting `corrupted_at`), and unverifiable blobs intentionally do not advance `last_verified_at` so they re-verify first after key repair (which can consume the per-run scrub item budget while keys remain misconfigured).
   - **`SSE-C` (`encoding = 'aes256gcm-v1'`, `wrapped_dek IS NULL`, `sse_customer_key_md5 IS NOT NULL`):** Verifies ciphertext `SHA-256` against `blobs.sha256`, detecting physical disk bit-rot on customer-encrypted blobs without needing the customer key (encrypted blobs missing both or carrying conflicting key metadata are immediately flagged corrupted).
 - **`filetree` objects:** Flags `corrupted_at` if `size` and `mtime` still match SQLite while SHA-256 mismatches (indicating silent media corruption rather than an intentional out-of-band edit).
 - **Fail-Closed Reads:** Corrupted objects return `500 InternalError` instead of silently serving corrupt bytes as `200 OK`.
@@ -400,7 +400,9 @@ docker run --rm -p 9000:9000 \
 
 ### systemd (Linux)
 
-The `.deb`, `.rpm`, `.apk`, and `archlinux` packages install `/etc/systemd/system/snowy.service` and `/etc/snowy/snowy.env` (mode `0640` to protect secrets such as `SNOWY_SERVER_SECRET_KEY`) with strict systemd hardening (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `ReadWritePaths=/var/lib/snowy`).
+The `.deb`, `.rpm`, `.apk`, and `archlinux` packages install `/etc/systemd/system/snowy.service` and `/etc/snowy/snowy.env` (mode `0640` to protect secrets such as `SNOWY_SERVER_MASTER_KEY`) with strict systemd hardening (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `ReadWritePaths=/var/lib/snowy`), `ExecReload=/bin/kill -HUP $MAINPID` (for zero-downtime audit log reopen and TLS certificate hot-reload via `systemctl reload snowy.service`), `LimitNOFILE=65536`, and `TimeoutStopSec=45s`.
+
+The official GHCR container image declares `VOLUME /data` and ships a built-in distroless `HEALTHCHECK` running `snowy healthcheck` against `/snowy/readyz` (no `curl` or shell required).
 
 ```sh
 # Edit environment configuration
@@ -424,7 +426,7 @@ ReadWritePaths=/mnt/nvme/snowy-db /mnt/nas/snowy-cas /mnt/nas/snowy-buckets /mnt
 
 ### Reverse Proxy & TLS
 
-- **Direct TLS:** Pass `--tls-cert /path/to/cert.pem --tls-key /path/to/key.pem` to serve HTTPS directly with TLS 1.2+.
+- **Direct TLS:** Pass `--tls-cert /path/to/cert.pem --tls-key /path/to/key.pem` to serve HTTPS directly with TLS 1.2+. Send `SIGHUP` (or `systemctl reload snowy.service`) after renewing certificates on disk to hot-reload atomically without dropping active listeners (if the new files fail to load, SnowyS3 logs an error and keeps serving the previous valid certificate). Native TLS emits `Strict-Transport-Security: max-age=31536000` by default (override or disable with `--hsts-max-age=0`; never emitted over plain HTTP).
 - **Behind Caddy / Nginx / Traefik:**
   - Set `--public-url https://s3.example.com` (and optionally `--s3-domain s3.example.com` for virtual-hosted-style S3 buckets, plus `--website-domain sites.example.com` and/or `--website-custom-domains www.example.com` for single-port Static Website Hosting).
   - Set `--trusted-proxies` to your reverse proxy CIDR/IP (defaults to `127.0.0.1/8,::1/128`) so `X-Forwarded-For` and `X-Forwarded-Proto` are trusted only from your proxy.

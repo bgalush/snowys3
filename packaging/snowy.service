@@ -6,8 +6,11 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/snowy serve
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
+LimitNOFILE=65536
+TimeoutStopSec=45s
 User=snowy
 Group=snowy
 

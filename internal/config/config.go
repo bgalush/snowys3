@@ -46,6 +46,7 @@ type HTTPConfig struct {
 	TrustedProxies        []string
 	TLSCert               string
 	TLSKey                string
+	HSTSMaxAge            *int64
 	ShutdownTimeout       time.Duration
 	ShutdownBackupTimeout time.Duration
 }

@@ -53,6 +53,9 @@ const (
 	DefaultWebhookConcurrency              = notifications.DefaultConcurrency
 	DefaultAuditWebhookBatchSize           = audit.DefaultWebhookBatchSize
 	DefaultAuditWebhookFlushInterval       = "2s"
+	DefaultHSTSMaxAge                int64 = 31536000
+	DefaultShutdownTimeout                 = "10s"
+	DefaultShutdownBackupTimeout           = "10s"
 )
 
 // ServeConfig holds the fully resolved and validated configuration for `snowy serve`.
@@ -67,10 +70,6 @@ type ServeConfig struct {
 	Telemetry       snowycfg.TelemetryConfig
 
 	ScrubberBudget ByteRate
-
-	// UnimplementedOverrides lists explicitly configured flags/env vars whose runtime
-	// consumers are scheduled for Phases 1-3 so `snowy serve` fails fast rather than ignoring them.
-	UnimplementedOverrides []string
 }
 
 // ToServerConfig builds a server.Config from the resolved CLI configuration.
@@ -96,70 +95,76 @@ func (c ServeConfig) ToServerConfig(dataDir string, stdout, stderr io.Writer) se
 }
 
 type serveFlagValues struct {
-	listen                    string
-	dev                       bool
-	dataDir                   string
-	dbDir                     string
-	casDir                    string
-	bucketsDir                string
-	backupDir                 string
-	defaultBucketType         string
-	workerConcurrency         int
-	watch                     string
-	secretKey                 string
-	previousSecretKeys        string
-	bootstrapAdminUsername    string
-	bootstrapAdminPassword    string
-	allowMemberBucketCreate   bool
-	defaultBlockPublicAccess  bool
-	memoryMaxBytes            string
-	diskMaxBytes              string
-	diskMinFreeBytes          string
-	defaultBucketMaxBytes     string
-	defaultBucketMaxObjects   int64
-	multipartTTL              string
-	scrubberInterval          string
-	scrubberBudget            string
-	backupInterval            string
-	backupRetention           int
-	lifecycleInterval         string
-	s3Domain                  string
-	websiteDomain             string
-	websiteCustomDomains      string
-	publicURL                 string
-	allowedHosts              string
-	trustedProxies            string
-	metricsPublic             bool
-	tlsCert                   string
-	tlsKey                    string
-	logLevel                  string
-	logFormat                 string
-	accessLog                 bool
-	otelEndpoint              string
-	otelServiceName           string
-	otelSampleRatio           string
-	otelHeaders               string
-	auditLevel                string
-	auditMode                 string
-	auditLogPath              string
-	auditStdout               bool
-	auditLogMaxSize           string
-	auditLogMaxBackups        int
-	auditLogMaxAge            string
-	auditLogCompress          bool
-	auditRedactPII            string
-	webhookAllowedCIDRs       string
-	webhookAllowHTTP          bool
-	webhookTimeout            string
-	webhookQueueSize          int
-	webhookConcurrency        int
-	auditWebhookURL           string
-	auditWebhookSecret        string
-	auditWebhookSecretFile    string
-	auditWebhookToken         string
-	auditWebhookTokenFile     string
-	auditWebhookBatchSize     int
-	auditWebhookFlushInterval string
+	listen                     string
+	dev                        bool
+	dataDir                    string
+	dbDir                      string
+	casDir                     string
+	bucketsDir                 string
+	backupDir                  string
+	defaultBucketType          string
+	workerConcurrency          int
+	watch                      string
+	masterKey                  string
+	masterKeyFile              string
+	previousMasterKeys         string
+	previousMasterKeysFile     string
+	bootstrapAdminUsername     string
+	bootstrapAdminPassword     string
+	bootstrapAdminPasswordFile string
+	allowMemberBucketCreate    bool
+	defaultBlockPublicAccess   bool
+	memoryMaxBytes             string
+	diskMaxBytes               string
+	diskMinFreeBytes           string
+	defaultBucketMaxBytes      string
+	defaultBucketMaxObjects    int64
+	multipartTTL               string
+	scrubberInterval           string
+	scrubberBudget             string
+	backupInterval             string
+	backupRetention            int
+	lifecycleInterval          string
+	s3Domain                   string
+	websiteDomain              string
+	websiteCustomDomains       string
+	publicURL                  string
+	allowedHosts               string
+	trustedProxies             string
+	metricsPublic              bool
+	tlsCert                    string
+	tlsKey                     string
+	hstsMaxAge                 int64
+	shutdownTimeout            string
+	shutdownBackupTimeout      string
+	logLevel                   string
+	logFormat                  string
+	accessLog                  bool
+	otelEndpoint               string
+	otelServiceName            string
+	otelSampleRatio            string
+	otelHeaders                string
+	auditLevel                 string
+	auditMode                  string
+	auditLogPath               string
+	auditStdout                bool
+	auditLogMaxSize            string
+	auditLogMaxBackups         int
+	auditLogMaxAge             string
+	auditLogCompress           bool
+	auditRedactPII             string
+	webhookAllowedCIDRs        string
+	webhookAllowHTTP           bool
+	webhookTimeout             string
+	webhookQueueSize           int
+	webhookConcurrency         int
+	auditWebhookURL            string
+	auditWebhookSecret         string
+	auditWebhookSecretFile     string
+	auditWebhookToken          string
+	auditWebhookTokenFile      string
+	auditWebhookBatchSize      int
+	auditWebhookFlushInterval  string
 }
 
 func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
@@ -173,12 +178,15 @@ func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.defaultBucketType, "default-bucket-type", "", "Default bucket type: cas, filetree, or memory (SNOWY_SERVER_DEFAULT_BUCKET_TYPE)")
 	fs.IntVar(&f.workerConcurrency, "worker-concurrency", DefaultWorkerConcurrency, "Background queue worker concurrency (SNOWY_SERVER_WORKER_CONCURRENCY)")
 	fs.StringVar(&f.watch, "watch", "", "Live-watch filetree buckets: '*', bucket name, or comma-separated names (SNOWY_SERVER_WATCH)")
-	fs.StringVar(&f.secretKey, "secret-key", "", "Server encryption secret key (prefer SNOWY_SERVER_SECRET_KEY_FILE over argv to avoid process-list exposure)")
-	fs.StringVar(&f.previousSecretKeys, "previous-secret-keys", "", "Comma-separated previous server secret keys for zero-downtime key rotation (prefer SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE over argv)")
+	fs.StringVar(&f.masterKey, "master-key", "", "Server encryption master key (prefer --master-key-file or SNOWY_SERVER_MASTER_KEY_FILE over argv to avoid process-list exposure)")
+	fs.StringVar(&f.masterKeyFile, "master-key-file", "", "Path to file containing server encryption master key (SNOWY_SERVER_MASTER_KEY_FILE)")
+	fs.StringVar(&f.previousMasterKeys, "previous-master-keys", "", "Comma-separated previous server master keys for zero-downtime key rotation (prefer --previous-master-keys-file or SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE over argv)")
+	fs.StringVar(&f.previousMasterKeysFile, "previous-master-keys-file", "", "Path to file containing comma-separated previous server master keys (SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE)")
 	fs.StringVar(&f.bootstrapAdminUsername, "bootstrap-admin-username", "", "Declarative first-boot admin username (SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME)")
-	fs.StringVar(&f.bootstrapAdminPassword, "bootstrap-admin-password", "", "Declarative first-boot admin password (SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD / *_FILE)")
+	fs.StringVar(&f.bootstrapAdminPassword, "bootstrap-admin-password", "", "Declarative first-boot admin password (prefer --bootstrap-admin-password-file or SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE)")
+	fs.StringVar(&f.bootstrapAdminPasswordFile, "bootstrap-admin-password-file", "", "Path to file containing declarative first-boot admin password (SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE)")
 	fs.BoolVar(&f.allowMemberBucketCreate, "allow-member-bucket-create", true, "Allow member principals to create buckets (SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE)")
-	fs.BoolVar(&f.defaultBlockPublicAccess, "default-block-public-access", false, "Auto-enable all 4 Public Access Block flags on newly created buckets (SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS)")
+	fs.BoolVar(&f.defaultBlockPublicAccess, "default-block-public-access", true, "Auto-enable all 4 Public Access Block flags on newly created buckets (SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS)")
 	fs.StringVar(&f.memoryMaxBytes, "memory-max-bytes", DefaultMemoryMaxBytes, "Global RAM cap for memory buckets (SNOWY_SERVER_MEMORY_MAX_BYTES)")
 	fs.StringVar(&f.diskMaxBytes, "disk-max-bytes", DefaultDiskMaxBytes, "Global persistent disk cap, 0 for unlimited (SNOWY_SERVER_DISK_MAX_BYTES)")
 	fs.StringVar(&f.diskMinFreeBytes, "disk-min-free-bytes", DefaultDiskMinFreeBytes, "Minimum free filesystem space floor (SNOWY_SERVER_DISK_MIN_FREE_BYTES)")
@@ -199,6 +207,9 @@ func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
 	fs.BoolVar(&f.metricsPublic, "metrics-public", false, "Expose /snowy/metrics without Bearer authentication (SNOWY_SERVER_METRICS_PUBLIC)")
 	fs.StringVar(&f.tlsCert, "tls-cert", "", "Path to TLS certificate PEM file (SNOWY_SERVER_TLS_CERT)")
 	fs.StringVar(&f.tlsKey, "tls-key", "", "Path to TLS private key PEM file (SNOWY_SERVER_TLS_KEY)")
+	fs.Int64Var(&f.hstsMaxAge, "hsts-max-age", DefaultHSTSMaxAge, "Strict-Transport-Security max-age in seconds when serving native TLS, 0 to disable (SNOWY_SERVER_HSTS_MAX_AGE)")
+	fs.StringVar(&f.shutdownTimeout, "shutdown-timeout", DefaultShutdownTimeout, "Graceful shutdown timeout budget for HTTP, workers, and WAL checkpoint (SNOWY_SERVER_SHUTDOWN_TIMEOUT)")
+	fs.StringVar(&f.shutdownBackupTimeout, "shutdown-backup-timeout", DefaultShutdownBackupTimeout, "Graceful shutdown timeout budget for final SQLite snapshot backup (SNOWY_SERVER_SHUTDOWN_BACKUP_TIMEOUT)")
 	fs.StringVar(&f.logLevel, "log-level", DefaultLogLevel, "Diagnostic stderr log level: debug, info, warn, or error (SNOWY_SERVER_LOG_LEVEL)")
 	fs.StringVar(&f.logFormat, "log-format", "", "Diagnostic stderr log format: json or text; defaults to json in prod, text in --dev (SNOWY_SERVER_LOG_FORMAT)")
 	fs.BoolVar(&f.accessLog, "access-log", false, "Emit structured HTTP access logs to stderr (SNOWY_SERVER_ACCESS_LOG)")
@@ -252,70 +263,76 @@ func ResolveServeConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (string,
 	}
 
 	flags := serveFlagValues{
-		listen:                    str("listen"),
-		dev:                       boolean("dev"),
-		dataDir:                   str("data-dir"),
-		dbDir:                     str("db-dir"),
-		casDir:                    str("cas-dir"),
-		bucketsDir:                str("buckets-dir"),
-		backupDir:                 str("backup-dir"),
-		defaultBucketType:         str("default-bucket-type"),
-		workerConcurrency:         intVal("worker-concurrency"),
-		watch:                     str("watch"),
-		secretKey:                 str("secret-key"),
-		previousSecretKeys:        str("previous-secret-keys"),
-		bootstrapAdminUsername:    str("bootstrap-admin-username"),
-		bootstrapAdminPassword:    str("bootstrap-admin-password"),
-		allowMemberBucketCreate:   boolean("allow-member-bucket-create"),
-		defaultBlockPublicAccess:  boolean("default-block-public-access"),
-		memoryMaxBytes:            str("memory-max-bytes"),
-		diskMaxBytes:              str("disk-max-bytes"),
-		diskMinFreeBytes:          str("disk-min-free-bytes"),
-		defaultBucketMaxBytes:     str("default-bucket-max-bytes"),
-		defaultBucketMaxObjects:   int64Val("default-bucket-max-objects"),
-		multipartTTL:              str("multipart-ttl"),
-		scrubberInterval:          str("scrubber-interval"),
-		scrubberBudget:            str("scrubber-budget"),
-		backupInterval:            str("backup-interval"),
-		backupRetention:           intVal("backup-retention"),
-		lifecycleInterval:         str("lifecycle-interval"),
-		s3Domain:                  str("s3-domain"),
-		websiteDomain:             str("website-domain"),
-		websiteCustomDomains:      str("website-custom-domains"),
-		publicURL:                 str("public-url"),
-		allowedHosts:              str("allowed-hosts"),
-		trustedProxies:            str("trusted-proxies"),
-		metricsPublic:             boolean("metrics-public"),
-		tlsCert:                   str("tls-cert"),
-		tlsKey:                    str("tls-key"),
-		logLevel:                  str("log-level"),
-		logFormat:                 str("log-format"),
-		accessLog:                 boolean("access-log"),
-		otelEndpoint:              str("otel-endpoint"),
-		otelServiceName:           str("otel-service-name"),
-		otelSampleRatio:           str("otel-sample-ratio"),
-		otelHeaders:               str("otel-headers"),
-		auditLevel:                str("audit-level"),
-		auditMode:                 str("audit-mode"),
-		auditLogPath:              str("audit-log-path"),
-		auditStdout:               boolean("audit-stdout"),
-		auditLogMaxSize:           str("audit-log-max-size"),
-		auditLogMaxBackups:        intVal("audit-log-max-backups"),
-		auditLogMaxAge:            str("audit-log-max-age"),
-		auditLogCompress:          boolean("audit-log-compress"),
-		auditRedactPII:            str("audit-redact-pii"),
-		webhookAllowedCIDRs:       str("webhook-allowed-cidrs"),
-		webhookAllowHTTP:          boolean("webhook-allow-http"),
-		webhookTimeout:            str("webhook-timeout"),
-		webhookQueueSize:          intVal("webhook-queue-size"),
-		webhookConcurrency:        intVal("webhook-concurrency"),
-		auditWebhookURL:           str("audit-webhook-url"),
-		auditWebhookSecret:        str("audit-webhook-secret"),
-		auditWebhookSecretFile:    str("audit-webhook-secret-file"),
-		auditWebhookToken:         str("audit-webhook-token"),
-		auditWebhookTokenFile:     str("audit-webhook-token-file"),
-		auditWebhookBatchSize:     intVal("audit-webhook-batch-size"),
-		auditWebhookFlushInterval: str("audit-webhook-flush-interval"),
+		listen:                     str("listen"),
+		dev:                        boolean("dev"),
+		dataDir:                    str("data-dir"),
+		dbDir:                      str("db-dir"),
+		casDir:                     str("cas-dir"),
+		bucketsDir:                 str("buckets-dir"),
+		backupDir:                  str("backup-dir"),
+		defaultBucketType:          str("default-bucket-type"),
+		workerConcurrency:          intVal("worker-concurrency"),
+		watch:                      str("watch"),
+		masterKey:                  str("master-key"),
+		masterKeyFile:              str("master-key-file"),
+		previousMasterKeys:         str("previous-master-keys"),
+		previousMasterKeysFile:     str("previous-master-keys-file"),
+		bootstrapAdminUsername:     str("bootstrap-admin-username"),
+		bootstrapAdminPassword:     str("bootstrap-admin-password"),
+		bootstrapAdminPasswordFile: str("bootstrap-admin-password-file"),
+		allowMemberBucketCreate:    boolean("allow-member-bucket-create"),
+		defaultBlockPublicAccess:   boolean("default-block-public-access"),
+		memoryMaxBytes:             str("memory-max-bytes"),
+		diskMaxBytes:               str("disk-max-bytes"),
+		diskMinFreeBytes:           str("disk-min-free-bytes"),
+		defaultBucketMaxBytes:      str("default-bucket-max-bytes"),
+		defaultBucketMaxObjects:    int64Val("default-bucket-max-objects"),
+		multipartTTL:               str("multipart-ttl"),
+		scrubberInterval:           str("scrubber-interval"),
+		scrubberBudget:             str("scrubber-budget"),
+		backupInterval:             str("backup-interval"),
+		backupRetention:            intVal("backup-retention"),
+		lifecycleInterval:          str("lifecycle-interval"),
+		s3Domain:                   str("s3-domain"),
+		websiteDomain:              str("website-domain"),
+		websiteCustomDomains:       str("website-custom-domains"),
+		publicURL:                  str("public-url"),
+		allowedHosts:               str("allowed-hosts"),
+		trustedProxies:             str("trusted-proxies"),
+		metricsPublic:              boolean("metrics-public"),
+		tlsCert:                    str("tls-cert"),
+		tlsKey:                     str("tls-key"),
+		hstsMaxAge:                 int64Val("hsts-max-age"),
+		shutdownTimeout:            str("shutdown-timeout"),
+		shutdownBackupTimeout:      str("shutdown-backup-timeout"),
+		logLevel:                   str("log-level"),
+		logFormat:                  str("log-format"),
+		accessLog:                  boolean("access-log"),
+		otelEndpoint:               str("otel-endpoint"),
+		otelServiceName:            str("otel-service-name"),
+		otelSampleRatio:            str("otel-sample-ratio"),
+		otelHeaders:                str("otel-headers"),
+		auditLevel:                 str("audit-level"),
+		auditMode:                  str("audit-mode"),
+		auditLogPath:               str("audit-log-path"),
+		auditStdout:                boolean("audit-stdout"),
+		auditLogMaxSize:            str("audit-log-max-size"),
+		auditLogMaxBackups:         intVal("audit-log-max-backups"),
+		auditLogMaxAge:             str("audit-log-max-age"),
+		auditLogCompress:           boolean("audit-log-compress"),
+		auditRedactPII:             str("audit-redact-pii"),
+		webhookAllowedCIDRs:        str("webhook-allowed-cidrs"),
+		webhookAllowHTTP:           boolean("webhook-allow-http"),
+		webhookTimeout:             str("webhook-timeout"),
+		webhookQueueSize:           intVal("webhook-queue-size"),
+		webhookConcurrency:         intVal("webhook-concurrency"),
+		auditWebhookURL:            str("audit-webhook-url"),
+		auditWebhookSecret:         str("audit-webhook-secret"),
+		auditWebhookSecretFile:     str("audit-webhook-secret-file"),
+		auditWebhookToken:          str("audit-webhook-token"),
+		auditWebhookTokenFile:      str("audit-webhook-token-file"),
+		auditWebhookBatchSize:      intVal("audit-webhook-batch-size"),
+		auditWebhookFlushInterval:  str("audit-webhook-flush-interval"),
 	}
 	return ResolveServeConfig(fs, &flags, lookup)
 }
@@ -536,23 +553,51 @@ func (r *serveFlagResolver) resolveCoreFlags(flags *serveFlagValues) {
 		cfg.Maintenance.WatchSpec = spec
 	}
 
-	cfg.Security.SecretKey, _ = r.stringVal("secret-key", "SNOWY_SERVER_SECRET_KEY", flags.secretKey, "", true)
-	rawPrevKeys, _ := r.stringVal("previous-secret-keys", "SNOWY_SERVER_PREVIOUS_SECRET_KEYS", flags.previousSecretKeys, "", true)
-	if r.err == nil && strings.TrimSpace(rawPrevKeys) != "" {
-		prevKeys, err := sse.ParseSecretKeyList(rawPrevKeys)
-		if err != nil {
-			r.err = fmt.Errorf("invalid previous-secret-keys: %w", err)
+	var err error
+	cfg.Security.SecretKey, err = resolveOptionalSecretFlag(
+		r.fs, r.lookup,
+		"master-key", "master-key-file",
+		"SNOWY_SERVER_MASTER_KEY",
+		flags.masterKey, flags.masterKeyFile,
+	)
+	if err != nil {
+		r.err = err
+		return
+	}
+	rawPrevKeys, err := resolveOptionalSecretFlag(
+		r.fs, r.lookup,
+		"previous-master-keys", "previous-master-keys-file",
+		"SNOWY_SERVER_PREVIOUS_MASTER_KEYS",
+		flags.previousMasterKeys, flags.previousMasterKeysFile,
+	)
+	if err != nil {
+		r.err = err
+		return
+	}
+	if strings.TrimSpace(rawPrevKeys) != "" {
+		prevKeys, parseErr := sse.ParseSecretKeyList(rawPrevKeys)
+		if parseErr != nil {
+			r.err = fmt.Errorf("invalid previous-master-keys: %w", parseErr)
 			return
 		}
 		if strings.TrimSpace(cfg.Security.SecretKey) == "" {
-			r.err = errors.New("previous-secret-keys requires secret-key to be set")
+			r.err = errors.New("previous-master-keys requires master-key to be set")
 			return
 		}
 		cfg.Security.PreviousSecretKeys = prevKeys
 	}
 	cfg.Security.BootstrapAdminUsername, _ = r.stringVal("bootstrap-admin-username", "SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME", flags.bootstrapAdminUsername, "", false)
-	cfg.Security.BootstrapAdminPassword, _ = r.stringVal("bootstrap-admin-password", "SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD", flags.bootstrapAdminPassword, "", true)
 	if r.err != nil {
+		return
+	}
+	cfg.Security.BootstrapAdminPassword, err = resolveOptionalSecretFlag(
+		r.fs, r.lookup,
+		"bootstrap-admin-password", "bootstrap-admin-password-file",
+		"SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD",
+		flags.bootstrapAdminPassword, flags.bootstrapAdminPasswordFile,
+	)
+	if err != nil {
+		r.err = err
 		return
 	}
 	if (cfg.Security.BootstrapAdminUsername != "") != (cfg.Security.BootstrapAdminPassword != "") {
@@ -568,7 +613,7 @@ func (r *serveFlagResolver) resolveCoreFlags(flags *serveFlagValues) {
 		return
 	}
 	cfg.Security.AllowMemberBucketCreate = r.boolVal("allow-member-bucket-create", "SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE", flags.allowMemberBucketCreate, true)
-	cfg.Security.DefaultBlockPublicAccess = r.boolVal("default-block-public-access", "SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS", flags.defaultBlockPublicAccess, false)
+	cfg.Security.DefaultBlockPublicAccess = r.boolVal("default-block-public-access", "SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS", flags.defaultBlockPublicAccess, true)
 }
 
 func (r *serveFlagResolver) resolveStorageAndMaintenanceFlags(flags *serveFlagValues) {
@@ -661,7 +706,16 @@ func (r *serveFlagResolver) resolveNetworkAndTLSFlags(flags *serveFlagValues) {
 	cfg.HTTP.TLSKey, _ = r.stringVal("tls-key", "SNOWY_SERVER_TLS_KEY", flags.tlsKey, "", false)
 	if r.err == nil && (cfg.HTTP.TLSCert != "") != (cfg.HTTP.TLSKey != "") {
 		r.err = errors.New("both --tls-cert and --tls-key must be set together")
+		return
 	}
+	hstsMaxAge := r.int64Val("hsts-max-age", "SNOWY_SERVER_HSTS_MAX_AGE", flags.hstsMaxAge, DefaultHSTSMaxAge)
+	if r.err == nil && hstsMaxAge < 0 {
+		r.err = fmt.Errorf("hsts-max-age must be >= 0, got %d", hstsMaxAge)
+		return
+	}
+	cfg.HTTP.HSTSMaxAge = &hstsMaxAge
+	cfg.HTTP.ShutdownTimeout = r.durationVal("shutdown-timeout", "SNOWY_SERVER_SHUTDOWN_TIMEOUT", flags.shutdownTimeout, DefaultShutdownTimeout, true)
+	cfg.HTTP.ShutdownBackupTimeout = r.durationVal("shutdown-backup-timeout", "SNOWY_SERVER_SHUTDOWN_BACKUP_TIMEOUT", flags.shutdownBackupTimeout, DefaultShutdownBackupTimeout, true)
 }
 
 func (r *serveFlagResolver) resolveLoggingAndAuditFlags(flags *serveFlagValues) {
@@ -759,13 +813,13 @@ func (r *serveFlagResolver) resolveLoggingAndAuditFlags(flags *serveFlagValues) 
 
 	if redactPII == audit.RedactHMAC {
 		if strings.TrimSpace(cfg.Security.SecretKey) == "" {
-			r.err = fmt.Errorf("--audit-redact-pii=hmac requires a persistent --secret-key (or SNOWY_SERVER_SECRET_KEY / *_FILE): %w", audit.ErrMissingMasterKey)
+			r.err = fmt.Errorf("--audit-redact-pii=hmac requires a persistent --master-key (or --master-key-file / SNOWY_SERVER_MASTER_KEY / *_FILE): %w", audit.ErrMissingMasterKey)
 			return
 		}
 		decodedSecret, err := sse.ParseSecretKey(cfg.Security.SecretKey)
 		clear(decodedSecret)
 		if err != nil {
-			r.err = fmt.Errorf("invalid --secret-key for --audit-redact-pii=hmac: %w", err)
+			r.err = fmt.Errorf("invalid --master-key for --audit-redact-pii=hmac: %w", err)
 			return
 		}
 	}

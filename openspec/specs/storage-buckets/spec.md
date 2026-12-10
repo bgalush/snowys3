@@ -115,7 +115,7 @@ SQLite storage tables (`buckets`, `objects`, `object_segments`, `object_parts`, 
 - **THEN** `buckets` gains `notification_config TEXT NOT NULL DEFAULT ''`, existing bucket rows default to `''` without data loss, and `NULL` writes are rejected by `NOT NULL` enforcement
 
 ### Requirement: Uniform Public Access Block Persistence and Atomic Policy Guard
-Across `cas`, `filetree`, and `memory` buckets, `buckets.public_access_block_config` SHALL default to `''` (unset) unless `DefaultBlockPublicAccess` is enabled (in which case newly created buckets atomically persist all four flags as `true`). Storage `CreateBucket` and `UpdateBucket` write transactions MUST atomically reject setting `anonymous_access` to `download` or `public` when `BlockPublicPolicy=true`.
+Across `cas`, `filetree`, and `memory` buckets, `buckets.public_access_block_config` SHALL persist all four flags as `true` on new buckets when `DefaultBlockPublicAccess` is enabled (`snowy serve` default, overridable via `--default-block-public-access=false`), and `''` when disabled. Storage `CreateBucket`/`UpdateBucket` MUST atomically reject `anonymous_access` `download`/`public` when `BlockPublicPolicy=true`.
 
 #### Scenario: Storage layer enforces BlockPublicPolicy across cas, filetree, and memory
 - **WHEN** a bucket on `cas`, `filetree`, or `memory` has `BlockPublicPolicy=true` and an update attempts to set `anonymous_access` to `download` or `public`

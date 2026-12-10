@@ -356,7 +356,7 @@ func resolveSecretKey(raw string) (string, bool, error) {
 
 func initEncryptionServices(cfg Config, secretKey string, persistentKey bool) (string, *sse.KeyRing, *s3auth.SecretCodec, *webhook.SecretCodec, error) {
 	if len(cfg.Security.PreviousSecretKeys) > 0 && !persistentKey {
-		return "", nil, nil, nil, errors.New("previous-secret-keys requires a persistent secret-key")
+		return "", nil, nil, nil, errors.New("previous-master-keys requires a persistent master-key")
 	}
 
 	var (

@@ -60,7 +60,7 @@ Control-Plane API routes (`/snowy/api/v1/*`) SHALL authenticate via `Authorizati
 - **THEN** only the public `<id>` prefix and SHA-256 hash are stored in SQLite, and expired tokens are rejected automatically
 
 ### Requirement: Safe First-Boot Admin Bootstrap
-`snowy serve --dev` SHALL auto-seed ephemeral dev admin credentials printed to stderr, whereas production `snowy serve` on an empty `users` table MUST NEVER create silent defaults—supporting declarative bootstrap (`SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME` and `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD`/`*_FILE`, enforcing an 8-char minimum) and a hashed single-use setup token validated in constant time before bcrypt.
+`snowy serve --dev` SHALL auto-seed ephemeral dev admin credentials, whereas production on an empty `users` table MUST NEVER create silent defaults—supporting declarative bootstrap (`--bootstrap-admin-username`, `--bootstrap-admin-password` / `-file`, `>= 8` chars) and a single-use setup token validated in constant time before bcrypt, with per-IP `429` (`Retry-After`) rate limiting on `POST /snowy/api/v1/bootstrap`.
 
 #### Scenario: First production boot without env vars requires one-time setup token
 - **WHEN** `snowy serve` starts on an empty database without `--dev` and without `SNOWY_SERVER_BOOTSTRAP_ADMIN_*`
@@ -69,6 +69,10 @@ Control-Plane API routes (`/snowy/api/v1/*`) SHALL authenticate via `Authorizati
 #### Scenario: Invalid setup token rejected before password hashing
 - **WHEN** an unauthenticated caller sends `POST /snowy/api/v1/bootstrap` with an invalid `setup_token`
 - **THEN** the server validates the setup token in constant time and rejects the request with `401 Unauthorized` before invoking bcrypt password hashing
+
+#### Scenario: Repeated bootstrap attempts from one IP are rate-limited
+- **WHEN** a client IP exceeds the per-minute attempt budget on `POST /snowy/api/v1/bootstrap`
+- **THEN** subsequent requests from that IP fail with `429 Too Many Requests` carrying a `Retry-After` header without invoking setup-token redemption or bcrypt, while another IP remains unaffected
 
 #### Scenario: Declarative bootstrap rejects passwords shorter than 8 characters
 - **WHEN** `snowy serve` or startup declarative bootstrap is configured with a `bootstrap-admin-password` shorter than 8 characters

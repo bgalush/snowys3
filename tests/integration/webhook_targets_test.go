@@ -363,8 +363,8 @@ func TestWebhookTargetSSRFFailureReportingAndMasterKeyRotation(t *testing.T) {
 	code := cli.Execute([]string{
 		"rotate-key",
 		"--data-dir=" + dataDir,
-		"--secret-key=" + key3,
-		"--previous-secret-keys=" + key2,
+		"--master-key=" + key3,
+		"--previous-master-keys=" + key2,
 		"-o", "json",
 	}, strings.NewReader(""), &outBuf, &errBuf)
 	if code != 0 {

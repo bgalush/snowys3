@@ -23,6 +23,9 @@ func Store(r *web.Request) *web.Response {
 	if err := actions.AuthorizeBucketScan(r, bucketName); err != nil {
 		return web.Fail(err)
 	}
+	if err := actions.EnforceBucketScanRateLimit(r); err != nil {
+		return web.Fail(err)
+	}
 
 	form, err := apireq.DecodeStrictJSON[ScanBucket](r, apireq.DefaultMaxJSONBytes, true)
 	if err != nil {

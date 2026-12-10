@@ -45,7 +45,7 @@ var (
 	ErrServerSideEncryptionConfigurationNotFound = errors.New("the server side encryption configuration was not found")
 	ErrSSECustomerKeyMissing                     = errors.New("the object was stored using a form of Server Side Encryption: the correct parameters must be provided to retrieve the object")
 	ErrSSECustomerKeyMismatch                    = errors.New("access denied: invalid SSE-C customer encryption key")
-	ErrSSENotConfigured                          = errors.New("server-side encryption requires a configured --secret-key in production")
+	ErrSSENotConfigured                          = errors.New("server-side encryption requires a configured --master-key in production")
 	ErrNoSuchPublicAccessBlockConfiguration      = errors.New("the public access block configuration was not found")
 	ErrPublicPolicyBlocked                       = errors.New("access denied: public bucket policy is blocked by bucket public access block configuration")
 	ErrNoSuchWebsiteConfiguration                = errors.New("the specified bucket does not have a website configuration")
@@ -105,7 +105,7 @@ var errorMappings = []errorMapping{
 	{sentinel: ErrServerSideEncryptionConfigurationNotFound, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "ServerSideEncryptionConfigurationNotFoundError", Message: "The server side encryption configuration was not found"}},
 	{sentinel: ErrSSECustomerKeyMissing, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "BadRequest", Message: "The object was stored using a form of Server Side Encryption. The correct parameters must be provided to retrieve the object."}},
 	{sentinel: ErrSSECustomerKeyMismatch, desc: ErrorDescriptor{HTTPStatus: http.StatusForbidden, Code: "AccessDenied", Message: "Access Denied"}},
-	{sentinel: ErrSSENotConfigured, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "InvalidRequest", Message: "Server-side encryption requires a configured --secret-key in production."}},
+	{sentinel: ErrSSENotConfigured, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "InvalidRequest", Message: "Server-side encryption requires a configured --master-key in production."}},
 	{sentinel: ErrNoSuchPublicAccessBlockConfiguration, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "NoSuchPublicAccessBlockConfiguration", Message: "The public access block configuration was not found"}},
 	{sentinel: ErrPublicPolicyBlocked, desc: ErrorDescriptor{HTTPStatus: http.StatusForbidden, Code: "AccessDenied", Message: "Access Denied"}},
 	{sentinel: ErrNoSuchWebsiteConfiguration, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "NoSuchWebsiteConfiguration", Message: "The specified bucket does not have a website configuration"}},

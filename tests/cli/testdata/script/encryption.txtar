@@ -6,7 +6,7 @@
 # - offline snowy rotate-key (lock guard while running, rewrap while stopped, boot with new key only)
 
 # 1. Boot server on dynamic $PORT with persistent key1 (--dev permits plaintext HTTP SSE-C while persisting in --data-dir).
-env SNOWY_SERVER_SECRET_KEY_FILE=$WORK/key1.txt
+env SNOWY_SERVER_MASTER_KEY_FILE=$WORK/key1.txt
 exec snowy-bin serve --dev --data-dir=$WORK/encdata --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
 waitready http://127.0.0.1:$PORT
 
@@ -70,15 +70,15 @@ snowy s3 cp --sse-c-key-file ckey2.b64 s3://vault/ssec-v2.txt $WORK/ssec-v2-dl.t
 cmp $WORK/ssec-v2-dl.txt payload.txt
 
 # 5. Offline `snowy rotate-key` fails fast while server holds snowy.lock.
-! snowy rotate-key --data-dir=$WORK/encdata --secret-key=2222222222222222222222222222222222222222222222222222222222222222 --previous-secret-keys=1111111111111111111111111111111111111111111111111111111111111111
+! snowy rotate-key --data-dir=$WORK/encdata --master-key=2222222222222222222222222222222222222222222222222222222222222222 --previous-master-keys=1111111111111111111111111111111111111111111111111111111111111111
 stderr 'locked'
 
 # 6. Stop server gracefully, restart with key2 + previous key1, and run online `snowy encryption rotate`.
 kill -INT
 wait
 
-env SNOWY_SERVER_SECRET_KEY_FILE=$WORK/key2.txt
-env SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE=$WORK/key1.txt
+env SNOWY_SERVER_MASTER_KEY_FILE=$WORK/key2.txt
+env SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE=$WORK/key1.txt
 exec snowy-bin serve --dev --data-dir=$WORK/encdata --listen=127.0.0.1:$PORT &
 waitready http://127.0.0.1:$PORT
 
@@ -96,15 +96,15 @@ stdout 'SKIPPED_CURRENT\s+3'
 kill -INT
 wait
 
-env SNOWY_SERVER_SECRET_KEY_FILE=$WORK/key3.txt
-env SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE=$WORK/key2.txt
+env SNOWY_SERVER_MASTER_KEY_FILE=$WORK/key3.txt
+env SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE=$WORK/key2.txt
 snowy rotate-key --data-dir=$WORK/encdata -o json
 stdout '"rewrapped_blobs": 2'
 stdout '"rewrapped_credentials": 1'
 stdout '"skipped_current": 0'
 
 # 8. Boot server with ONLY key3 (no previous keys!) and verify SSE-S3 object and S3 key still work cleanly!
-env SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE=
+env SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE=
 exec snowy-bin serve --dev --data-dir=$WORK/encdata --listen=127.0.0.1:$PORT &
 waitready http://127.0.0.1:$PORT
 

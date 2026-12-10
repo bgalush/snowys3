@@ -112,7 +112,7 @@ func TestSIGHUPReopenLogsError(t *testing.T) {
 	stop()
 
 	got := logBuf.String()
-	if !strings.Contains(got, "failed to reopen audit sinks on SIGHUP") || !strings.Contains(got, "permission denied") {
-		t.Fatalf("expected SIGHUP reopen error log, got: %s", got)
+	if !strings.Contains(got, "SIGHUP reload failed") || !strings.Contains(got, "permission denied") {
+		t.Fatalf("expected SIGHUP reload error log, got: %s", got)
 	}
 }

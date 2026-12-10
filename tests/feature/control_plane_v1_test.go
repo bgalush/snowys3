@@ -290,8 +290,8 @@ func TestBucketVersioningLifecycleLockAndEncryptionEndpoints(t *testing.T) {
 		"sse_algorithm": "AES256",
 	})
 	unkeyedPut.assertStatus(t, http.StatusUnprocessableEntity)
-	if !unkeyedPut.contains(`"sse_algorithm"`) || !unkeyedPut.contains("secret-key") {
-		t.Fatalf("expected uniform errors.sse_algorithm with secret-key message on unkeyed PUT /encryption, got: %s", unkeyedPut.body)
+	if !unkeyedPut.contains(`"sse_algorithm"`) || !unkeyedPut.contains("master-key") {
+		t.Fatalf("expected uniform errors.sse_algorithm with master-key message on unkeyed PUT /encryption, got: %s", unkeyedPut.body)
 	}
 }
 

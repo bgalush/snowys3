@@ -1,0 +1,25 @@
+# End-to-end testscript for `snowy healthcheck` zero-flag and explicit modes.
+
+# 1. Start server on dynamic $PORT.
+exec snowy-bin serve --dev --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+waitready http://127.0.0.1:$PORT
+
+# 2. Zero-flag `snowy healthcheck` resolves target from SNOWY_SERVER_LISTEN.
+env SNOWY_SERVER_LISTEN=127.0.0.1:$PORT
+snowy healthcheck
+snowy healthcheck --probe=healthz
+env SNOWY_SERVER_LISTEN=
+
+# 3. Explicit --url and --timeout flags work against /snowy/readyz and /snowy/healthz.
+snowy healthcheck --url=http://127.0.0.1:$PORT --timeout=2s
+snowy healthcheck --url=http://127.0.0.1:$PORT/snowy/healthz
+
+# 4. Invalid --probe fails fast.
+! snowy healthcheck --probe=invalid
+stderr 'invalid --probe'
+
+# 5. Stop server and verify `snowy healthcheck` exits non-zero when server is unreachable.
+kill -INT
+wait
+! snowy healthcheck --url=http://127.0.0.1:$PORT --timeout=1s
+stderr 'healthcheck'

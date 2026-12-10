@@ -11,10 +11,11 @@ import (
 	"syscall"
 )
 
-// startSIGHUPReopen registers a SIGHUP handler that invokes reopen (for external
-// logrotate compatibility) until ctx is canceled or the returned stop function is called.
-func startSIGHUPReopen(ctx context.Context, reopen func() error, logger *slog.Logger) func() {
-	if reopen == nil {
+// startSIGHUPReopen registers a SIGHUP handler that invokes reload (reopening audit
+// sinks and reloading TLS certificates) until ctx is canceled or the returned stop
+// function is called.
+func startSIGHUPReopen(ctx context.Context, reload func() error, logger *slog.Logger) func() {
+	if reload == nil {
 		return func() {}
 	}
 
@@ -33,10 +34,10 @@ func startSIGHUPReopen(ctx context.Context, reopen func() error, logger *slog.Lo
 				return
 			case <-ch:
 				if logger != nil {
-					logger.Debug("received SIGHUP; reopening audit sinks")
+					logger.Debug("received SIGHUP; reloading audit sinks and TLS certificate")
 				}
-				if err := reopen(); err != nil && logger != nil {
-					logger.Error("failed to reopen audit sinks on SIGHUP", "error", err)
+				if err := reload(); err != nil && logger != nil {
+					logger.Error("SIGHUP reload failed", "error", err)
 				}
 			}
 		}

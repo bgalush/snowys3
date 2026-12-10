@@ -49,10 +49,11 @@ Host commands operate locally on the host and **never** inherit client flags (`-
 
 | Command | Description |
 | :--- | :--- |
-| `snowy serve [flags]` | Start the single-port S3 Data-Plane and `/snowy` Control-Plane server (handles `SIGHUP` to reopen `--audit-log-path`). See [Configuration Reference](../configuration/). |
+| `snowy serve [flags]` | Start the single-port S3 Data-Plane and `/snowy` Control-Plane server (handles `SIGHUP` to reopen `--audit-log-path` and hot-reload `--tls-cert`/`--tls-key`). See [Configuration Reference](../configuration/). |
 | `snowy restore <snapshot-file> [--data-dir ...] [--log-level ...] [--log-format ...] [--audit-level ...] [--audit-log-path ...] [--audit-stdout] [-y]` | Offline SQLite snapshot restore and storage drift reconciliation while `snowy serve` is stopped; emits `run_id`-correlated `slog` diagnostics on `stderr` and `system_mutation` (`Restore.Run`) audit records. |
-| `snowy rotate-key [--data-dir ...] --secret-key <new> --previous-secret-keys <old,...> [-o table\|json\|yaml]` | Offline master key rotation (acquires exclusive `db/snowy.lock`, requires persistent `--secret-key` and `--previous-secret-keys` via flags or `SNOWY_SERVER_*` / `*_FILE`, re-wraps `blobs.wrapped_dek` and `s3_credentials.secret_access_key` in bounded batches without touching blob files, never prints key material, and outputs `{rewrapped_blobs, rewrapped_credentials, skipped_current}`). |
-| `snowy audit hash [value] [--stdin] [--secret-key <key> \| --secret-key-file <path>] [--json \| -o text\|json\|yaml]` | Offline host utility that computes deterministic `hmac-sha256:<hex>` digests matching `--audit-redact-pii=hmac` (`HKDF-SHA256`, `info="snowys3-audit-pii-hmac-v1"`). Resolves keys from `--secret-key`, `--secret-key-file`, `SNOWY_SERVER_SECRET_KEY`, or `SNOWY_SERVER_SECRET_KEY_FILE` without network or SQLite access. |
+| `snowy rotate-key [--data-dir ...] --master-key <new> --previous-master-keys <old,...> [-o table\|json\|yaml]` | Offline master key rotation (acquires exclusive `db/snowy.lock`, requires persistent `--master-key`/`--master-key-file` and `--previous-master-keys`/`--previous-master-keys-file` via flags or `SNOWY_SERVER_*` / `*_FILE`, re-wraps `blobs.wrapped_dek`, `s3_credentials`, and webhook secrets in bounded batches without touching blob files, never prints key material, and outputs `{rewrapped_blobs, rewrapped_credentials, rewrapped_webhooks, skipped_current}`). |
+| `snowy healthcheck [--url <url>] [--probe readyz\|healthz] [--timeout 5s] [--ca-cert <path>] [--insecure]` | Zero-dependency HTTP(S) probe helper for distroless container `HEALTHCHECK` and orchestrators. Defaults from `SNOWY_SERVER_LISTEN` and `SNOWY_SERVER_TLS_CERT`, exiting `0` on HTTP `200` and non-zero otherwise. |
+| `snowy audit hash [value] [--stdin] [--master-key <key> \| --master-key-file <path>] [--json \| -o text\|json\|yaml]` | Offline host utility that computes deterministic `hmac-sha256:<hex>` digests matching `--audit-redact-pii=hmac` (`HKDF-SHA256`, `info="snowys3-audit-pii-hmac-v1"`). Resolves keys from `--master-key`, `--master-key-file`, `SNOWY_SERVER_MASTER_KEY`, or `SNOWY_SERVER_MASTER_KEY_FILE` without network or SQLite access. |
 
 ---
 
@@ -119,7 +120,7 @@ Host commands operate locally on the host and **never** inherit client flags (`-
 
 | Command | Description |
 | :--- | :--- |
-| `snowy encryption rotate [-o table\|json\|yaml]` | Trigger online master key rotation (`POST /snowy/api/v1/encryption/rotate`, `admin` only). Re-wraps all decryptable `blobs.wrapped_dek`, `s3_credentials.secret_access_key`, and `webhooks.{encrypted_secret,encrypted_auth_token}` rows encrypted under `--previous-secret-keys` onto the active persistent `--secret-key` in bounded batches without modifying blob files on disk, printing `{rewrapped_blobs, rewrapped_credentials, rewrapped_webhooks, skipped_current}` (and reporting partial progress plus failed counts/IDs/names on stderr if any row cannot be decrypted). |
+| `snowy encryption rotate [-o table\|json\|yaml]` | Trigger online master key rotation (`POST /snowy/api/v1/encryption/rotate`, `admin` only). Re-wraps all decryptable `blobs.wrapped_dek`, `s3_credentials`, and `webhooks.{encrypted_secret,encrypted_auth_token}` rows encrypted under `--previous-master-keys` onto the active persistent `--master-key` in bounded batches without modifying blob files on disk, printing `{rewrapped_blobs, rewrapped_credentials, rewrapped_webhooks, skipped_current}` (and reporting partial progress plus failed counts/IDs/names on stderr if any row cannot be decrypted). |
 
 ### Webhook Targets (`snowy webhook`)
 
@@ -276,12 +277,12 @@ snowy s3 cp ./moved.html s3://docs/old-page.html --website-redirect /new-page.ht
 snowy s3 stat s3://docs/old-page.html
 snowy bucket website delete docs -y
 
-# Trigger online master key rotation (admin, after booting with --previous-secret-keys)
+# Trigger online master key rotation (admin, after booting with --previous-master-keys)
 snowy encryption rotate -o json
 
 # Compute deterministic PII HMAC tokens offline for searching --audit-redact-pii=hmac logs
-snowy audit hash hr/alice-passport.pdf --secret-key-file /etc/snowy/master-key
-printf "hr/alice-passport.pdf\n203.0.113.42\n" | SNOWY_SERVER_SECRET_KEY_FILE=/etc/snowy/master-key snowy audit hash --stdin
+snowy audit hash hr/alice-passport.pdf --master-key-file /etc/snowy/master-key
+printf "hr/alice-passport.pdf\n203.0.113.42\n" | SNOWY_SERVER_MASTER_KEY_FILE=/etc/snowy/master-key snowy audit hash --stdin
 ```
 
 ---

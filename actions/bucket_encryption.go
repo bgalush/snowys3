@@ -83,7 +83,7 @@ func PutBucketEncryption(ctx context.Context, bucketName string, alg storage.SSE
 	}
 	if err := svc.Store.PutBucketEncryption(ctx, bkt.Name, alg); err != nil {
 		if errors.Is(err, storage.ErrSSENotConfigured) {
-			return BucketEncryption{}, invalidField("sse_algorithm", "Server-side encryption requires a configured --secret-key in production.")
+			return BucketEncryption{}, invalidField("sse_algorithm", "Server-side encryption requires a configured --master-key in production.")
 		}
 		return BucketEncryption{}, fmt.Errorf("put bucket encryption for %q: %w", bkt.Name, mapBucketStorageError(err))
 	}

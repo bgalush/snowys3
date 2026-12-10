@@ -6,7 +6,7 @@ env KEY2=201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a090807060504030201
 env KEY3=a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0
 
 # 1. Start server with persistent KEY1 on dynamic $PORT.
-exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:$PORT --secret-key=$KEY1 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:$PORT --master-key=$KEY1 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
 waitready http://127.0.0.1:$PORT
 
 snowy login --addr=http://127.0.0.1:$PORT --username=admin --password=supersecretpass
@@ -57,11 +57,11 @@ snowy webhook update ops-alerts --disabled --url=https://hooks.example.com/v2 -o
 stdout '"enabled": false'
 stdout '"url": "https://hooks\.example\.com/v2"'
 
-# 5. Stop server gracefully, restart with KEY2 + --previous-secret-keys=KEY1, and test online `snowy encryption rotate`.
+# 5. Stop server gracefully, restart with KEY2 + --previous-master-keys=KEY1, and test online `snowy encryption rotate`.
 kill -INT
 wait
 
-exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:$PORT --secret-key=$KEY2 --previous-secret-keys=$KEY1 &
+exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:$PORT --master-key=$KEY2 --previous-master-keys=$KEY1 &
 waitready http://127.0.0.1:$PORT
 
 snowy encryption rotate
@@ -71,11 +71,11 @@ stdout 'REWRAPPED_WEBHOOKS\s+1'
 kill -INT
 wait
 
-snowy rotate-key --data-dir=$WORK/whdata --secret-key=$KEY3 --previous-secret-keys=$KEY2 -o json
+snowy rotate-key --data-dir=$WORK/whdata --master-key=$KEY3 --previous-master-keys=$KEY2 -o json
 stdout '"rewrapped_webhooks": 1'
 
 # 7. Restart with KEY3 only, clear secrets, and delete target.
-exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:$PORT --secret-key=$KEY3 &
+exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:$PORT --master-key=$KEY3 &
 waitready http://127.0.0.1:$PORT
 
 snowy webhook update ops-alerts --clear-secret --clear-auth-token --enabled -o json

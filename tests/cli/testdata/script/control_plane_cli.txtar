@@ -1,8 +1,8 @@
 # End-to-end Control-Plane CLI workflow against a live SnowyS3 server
 # with isolated HOME and XDG_CONFIG_HOME (configured by tests/cli/cli_test.go).
 
-# 1. Start a real SnowyS3 server in the background with declarative admin bootstrap.
-exec snowy-bin serve --data-dir=$WORK/server --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+# 1. Start a real SnowyS3 server in the background with declarative admin bootstrap (opt out of default PAB to test --access=download).
+exec snowy-bin serve --data-dir=$WORK/server --default-block-public-access=false --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
 
 # Wait for /snowy/api/v1/status to respond.
 waitready http://127.0.0.1:$PORT

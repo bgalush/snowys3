@@ -19,16 +19,16 @@ import (
 const maxAuditHashStdinLineBytes = 1 << 20 // 1 MiB
 
 type auditHashFlagValues struct {
-	secretKey     string
-	secretKeyFile string
+	masterKey     string
+	masterKeyFile string
 	fromStdin     bool
 	asJSON        bool
 	output        string
 }
 
 func (f *auditHashFlagValues) bind(fs *pflag.FlagSet) {
-	fs.StringVar(&f.secretKey, "secret-key", "", "Persistent master secret key (SNOWY_SERVER_SECRET_KEY / *_FILE)")
-	fs.StringVar(&f.secretKeyFile, "secret-key-file", "", "Path to file containing persistent master secret key (SNOWY_SERVER_SECRET_KEY_FILE)")
+	fs.StringVar(&f.masterKey, "master-key", "", "Persistent server master encryption key (SNOWY_SERVER_MASTER_KEY / *_FILE)")
+	fs.StringVar(&f.masterKeyFile, "master-key-file", "", "Path to file containing persistent server master encryption key (SNOWY_SERVER_MASTER_KEY_FILE)")
 	fs.BoolVar(&f.fromStdin, "stdin", false, "Read newline-delimited values from standard input")
 	fs.BoolVar(&f.asJSON, "json", false, "Format output as JSON (shorthand for --output=json)")
 	fs.StringVarP(&f.output, "output", "o", "", "Output format: text, json, or yaml")
@@ -84,7 +84,7 @@ func runAuditHash(cmd *cobra.Command, flags *auditHashFlagValues, args []string,
 	}
 	masterKey, err := sse.ParseSecretKey(rawKey)
 	if err != nil {
-		return fmt.Errorf("invalid secret key: %w", err)
+		return fmt.Errorf("invalid master key: %w", err)
 	}
 	defer clear(masterKey)
 
@@ -149,29 +149,29 @@ func resolveAuditHashSecretKey(fs *pflag.FlagSet, flags *auditHashFlagValues, lo
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
-	keyChanged := fs.Changed("secret-key")
-	fileChanged := fs.Changed("secret-key-file")
+	keyChanged := fs.Changed("master-key")
+	fileChanged := fs.Changed("master-key-file")
 	if keyChanged && fileChanged {
-		return "", errors.New("--secret-key and --secret-key-file cannot be set together")
+		return "", errors.New("--master-key and --master-key-file cannot be set together")
 	}
 
 	if keyChanged {
-		if strings.TrimSpace(flags.secretKey) == "" {
-			return "", errors.New("--secret-key must not be empty")
+		if strings.TrimSpace(flags.masterKey) == "" {
+			return "", errors.New("--master-key must not be empty")
 		}
-		return strings.TrimSpace(flags.secretKey), nil
+		return strings.TrimSpace(flags.masterKey), nil
 	}
 	if fileChanged {
-		return readSecretKeyFile("--secret-key-file", flags.secretKeyFile)
+		return readSecretKeyFile("--master-key-file", flags.masterKeyFile)
 	}
 
-	if v, ok := lookup("SNOWY_SERVER_SECRET_KEY"); ok && strings.TrimSpace(v) != "" {
+	if v, ok := lookup("SNOWY_SERVER_MASTER_KEY"); ok && strings.TrimSpace(v) != "" {
 		return strings.TrimSpace(v), nil
 	}
-	if path, ok := lookup("SNOWY_SERVER_SECRET_KEY_FILE"); ok && strings.TrimSpace(path) != "" {
-		return readSecretKeyFile("SNOWY_SERVER_SECRET_KEY_FILE", path)
+	if path, ok := lookup("SNOWY_SERVER_MASTER_KEY_FILE"); ok && strings.TrimSpace(path) != "" {
+		return readSecretKeyFile("SNOWY_SERVER_MASTER_KEY_FILE", path)
 	}
-	return "", errors.New("--secret-key, --secret-key-file, SNOWY_SERVER_SECRET_KEY, or SNOWY_SERVER_SECRET_KEY_FILE is required")
+	return "", errors.New("--master-key, --master-key-file, SNOWY_SERVER_MASTER_KEY, or SNOWY_SERVER_MASTER_KEY_FILE is required")
 }
 
 func readSecretKeyFile(source, path string) (string, error) {

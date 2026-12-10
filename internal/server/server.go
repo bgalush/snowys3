@@ -38,8 +38,9 @@ import (
 )
 
 const (
-	defaultShutdownTimeout       = 10 * time.Second
-	defaultShutdownBackupTimeout = 10 * time.Second
+	defaultShutdownTimeout             = 10 * time.Second
+	defaultShutdownBackupTimeout       = 10 * time.Second
+	defaultHSTSMaxAge            int64 = 31536000
 )
 
 type Config struct {
@@ -73,7 +74,9 @@ type Server struct {
 	s3Handler            http.Handler
 	websiteHandler       *s3.WebsiteHandler
 	metricsHandler       http.Handler
+	tlsHolder            *tlsCertHolder
 	tlsConfig            *tls.Config
+	hstsHeader           string
 	webhookClient        *webhook.Client
 	lock                 *layout.FileLock
 
@@ -87,7 +90,11 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, errors.New("DataDir is required")
 	}
 
-	tlsCfg, err := loadTLSConfig(cfg.HTTP.TLSCert, cfg.HTTP.TLSKey)
+	tlsHolder, tlsCfg, err := loadTLSConfig(cfg.HTTP.TLSCert, cfg.HTTP.TLSKey)
+	if err != nil {
+		return nil, err
+	}
+	hstsHeader, err := resolveHSTSHeader(tlsCfg != nil, cfg.HTTP.HSTSMaxAge)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +201,9 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		allowedHosts:         makeHostSet(cfg.HTTP.AllowedHosts),
 		primaryControlHosts:  buildPrimaryControlHostSet(cfg.HTTP.ListenAddr, cfg.HTTP.PublicURL, s3Domain),
 		metricsHandler:       metricshandler.HandlerWithClientIP(cfg.Telemetry.MetricsPublic, rt.metrics, proxyResolver.ClientIP),
+		tlsHolder:            tlsHolder,
 		tlsConfig:            tlsCfg,
+		hstsHeader:           hstsHeader,
 		webhookClient:        rt.webhookClient,
 		lock:                 lock,
 	}
@@ -447,6 +456,30 @@ func (s *Server) TLSEnabled() bool {
 	return s.tlsConfig != nil
 }
 
+// ReloadTLS reloads the configured TLS certificate and key pair atomically.
+// If loading fails, the previously active certificate remains in use.
+func (s *Server) ReloadTLS() error {
+	if s == nil || s.tlsHolder == nil {
+		return nil
+	}
+	if err := s.tlsHolder.reload(); err != nil {
+		s.logger().Error("reload TLS certificate failed; retaining previous certificate", "error", err)
+		return err
+	}
+	s.logger().Info("reloaded TLS certificate")
+	return nil
+}
+
+// Reload reopens audit sinks and reloads the TLS certificate (if configured)
+// in response to SIGHUP, running both steps independently so an error in one
+// does not prevent the other from completing.
+func (s *Server) Reload() error {
+	if s == nil {
+		return nil
+	}
+	return errors.Join(s.ReopenAudit(), s.ReloadTLS())
+}
+
 // ReopenAudit reopens all configured audit sinks (for SIGHUP / external logrotate).
 func (s *Server) ReopenAudit() error {
 	if s == nil || s.Audit == nil {
@@ -476,10 +509,7 @@ func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		var notifErr, appErr, auditErr, lockErr error
 		if s.Notifications != nil && s.cfg.Telemetry.NotificationDispatcher == nil {
-			timeout := s.cfg.HTTP.ShutdownTimeout
-			if timeout <= 0 {
-				timeout = defaultShutdownTimeout
-			}
+			timeout := s.shutdownTimeout()
 			drainCtx, cancel := context.WithTimeout(context.Background(), timeout)
 			notifErr = s.Notifications.Close(drainCtx)
 			cancel()
@@ -516,6 +546,10 @@ func (s *Server) Close() error {
 //     where bucket named <host> exists AND has ?website configured -> Website Handler for <host>
 //     (NEVER serves /snowy* Control Plane).
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
+	if s.tlsConfig != nil && r.TLS != nil && s.hstsHeader != "" {
+		w.Header().Set("Strict-Transport-Security", s.hstsHeader)
+	}
+
 	// 1. Virtual-hosted S3 REST API takes highest precedence.
 	if _, isVirtualHost := extractVirtualHostedBucket(r.Host, s.s3Domain); isVirtualHost {
 		s.serveS3(w, r)
@@ -849,25 +883,48 @@ func extractVirtualHostedBucket(host, s3Domain string) (string, bool) {
 	return bucket, true
 }
 
-func loadTLSConfig(certPath, keyPath string) (*tls.Config, error) {
-	certPath = strings.TrimSpace(certPath)
-	keyPath = strings.TrimSpace(keyPath)
-	if certPath == "" && keyPath == "" {
-		return nil, nil
+func resolveHSTSHeader(tlsEnabled bool, maxAge *int64) (string, error) {
+	effective := defaultHSTSMaxAge
+	if maxAge != nil {
+		if *maxAge < 0 {
+			return "", fmt.Errorf("hsts-max-age must be >= 0, got %d", *maxAge)
+		}
+		effective = *maxAge
 	}
-	if certPath == "" || keyPath == "" {
-		return nil, errors.New("both --tls-cert and --tls-key must be set together")
+	if !tlsEnabled || effective == 0 {
+		return "", nil
 	}
+	return fmt.Sprintf("max-age=%d", effective), nil
+}
 
-	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
-	if err != nil {
-		return nil, fmt.Errorf("load TLS key pair: %w", err)
+func (s *Server) shutdownTimeout() time.Duration {
+	if s != nil && s.cfg.HTTP.ShutdownTimeout > 0 {
+		return s.cfg.HTTP.ShutdownTimeout
 	}
+	return defaultShutdownTimeout
+}
 
-	return &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{cert},
-	}, nil
+func (s *Server) shutdownBackupTimeout() time.Duration {
+	if s != nil && s.cfg.HTTP.ShutdownBackupTimeout > 0 {
+		return s.cfg.HTTP.ShutdownBackupTimeout
+	}
+	return defaultShutdownBackupTimeout
+}
+
+func waitGroupWithTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 func (s *Server) Serve(ctx context.Context) error {
@@ -957,10 +1014,7 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	case <-ctx.Done():
 		s.draining.Store(true)
 		s.logger().Info("snowys3 server shutting down")
-		timeout := s.cfg.HTTP.ShutdownTimeout
-		if timeout <= 0 {
-			timeout = defaultShutdownTimeout
-		}
+		timeout := s.shutdownTimeout()
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), timeout)
 		runErr = httpServer.Shutdown(shutdownCtx)
 		cancelShutdown()
@@ -982,7 +1036,10 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	if watcher != nil {
 		_ = watcher.Close()
 	}
-	bgWG.Wait()
+	bgTimeout := s.shutdownTimeout()
+	if !waitGroupWithTimeout(&bgWG, bgTimeout) {
+		s.logger().Warn("background workers did not exit within shutdown timeout", "timeout", bgTimeout.String())
+	}
 
 	s.runShutdownBackup()
 
@@ -1044,10 +1101,7 @@ func (s *Server) checkpointWALOnShutdown() {
 	if s.App == nil {
 		return
 	}
-	timeout := s.cfg.HTTP.ShutdownTimeout
-	if timeout <= 0 {
-		timeout = defaultShutdownTimeout
-	}
+	timeout := s.shutdownTimeout()
 	cpCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
@@ -1065,10 +1119,7 @@ func (s *Server) runShutdownBackup() {
 		return
 	}
 
-	timeout := s.cfg.HTTP.ShutdownBackupTimeout
-	if timeout <= 0 {
-		timeout = defaultShutdownBackupTimeout
-	}
+	timeout := s.shutdownBackupTimeout()
 	backupCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
