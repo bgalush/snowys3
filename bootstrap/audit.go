@@ -13,13 +13,13 @@ import (
 )
 
 func initWebhookClient(cfg Config) (*webhook.Client, error) {
-	if cfg.WebhookClient != nil {
-		return cfg.WebhookClient, nil
+	if cfg.Telemetry.WebhookClient != nil {
+		return cfg.Telemetry.WebhookClient, nil
 	}
-	if cfg.WebhookTimeout < 0 {
-		return nil, fmt.Errorf("invalid webhook timeout %v: must be positive", cfg.WebhookTimeout)
+	if cfg.Telemetry.WebhookTimeout < 0 {
+		return nil, fmt.Errorf("invalid webhook timeout %v: must be positive", cfg.Telemetry.WebhookTimeout)
 	}
-	allowed, err := webhook.ParseAllowedCIDRs(cfg.WebhookAllowedCIDRs)
+	allowed, err := webhook.ParseAllowedCIDRs(cfg.Telemetry.WebhookAllowedCIDRs)
 	if err != nil {
 		return nil, err
 	}
@@ -27,13 +27,13 @@ func initWebhookClient(cfg Config) (*webhook.Client, error) {
 		allowed = webhook.MergeAllowedCIDRs(allowed, webhook.DevLoopbackCIDRs())
 	}
 	allowHTTP := cfg.Dev
-	if cfg.WebhookAllowHTTP != nil {
-		allowHTTP = *cfg.WebhookAllowHTTP
+	if cfg.Telemetry.WebhookAllowHTTP != nil {
+		allowHTTP = *cfg.Telemetry.WebhookAllowHTTP
 	}
 	return webhook.NewClient(webhook.ClientConfig{
 		AllowHTTP:    allowHTTP,
 		AllowedCIDRs: allowed,
-		Timeout:      cfg.WebhookTimeout,
+		Timeout:      cfg.Telemetry.WebhookTimeout,
 	}), nil
 }
 
@@ -45,19 +45,19 @@ func initAuditDispatcher(
 	metricsReg *metrics.Registry,
 	webhookClient *webhook.Client,
 ) (*audit.Dispatcher, error) {
-	if cfg.AuditDispatcher != nil {
-		return cfg.AuditDispatcher, nil
+	if cfg.Audit.Dispatcher != nil {
+		return cfg.Audit.Dispatcher, nil
 	}
 
-	level, err := resolveAuditLevel(cfg.AuditLevel, cfg.Dev)
+	level, err := resolveAuditLevel(cfg.Audit.Level, cfg.Dev)
 	if err != nil {
 		return nil, err
 	}
-	mode, err := resolveAuditMode(cfg.AuditMode)
+	mode, err := resolveAuditMode(cfg.Audit.Mode)
 	if err != nil {
 		return nil, err
 	}
-	redactPII, err := resolveAuditRedactPII(cfg.AuditRedactPII)
+	redactPII, err := resolveAuditRedactPII(cfg.Audit.RedactPII)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +146,7 @@ func resolveAuditRedactPII(raw string) (audit.RedactPII, error) {
 }
 
 func validateAuditWebhookConfig(cfg Config, webhookClient *webhook.Client) error {
-	webhookURL := strings.TrimSpace(cfg.AuditWebhookURL)
+	webhookURL := strings.TrimSpace(cfg.Audit.WebhookURL)
 	if webhookURL != "" {
 		if webhookClient == nil {
 			var allowed []netip.Prefix
@@ -162,49 +162,49 @@ func validateAuditWebhookConfig(cfg Config, webhookClient *webhook.Client) error
 			return fmt.Errorf("invalid audit webhook URL: %w", err)
 		}
 	}
-	if strings.TrimSpace(cfg.AuditWebhookSecret) != "" {
-		decoded, err := webhook.DecodeSecret([]byte(cfg.AuditWebhookSecret))
+	if strings.TrimSpace(cfg.Audit.WebhookSecret) != "" {
+		decoded, err := webhook.DecodeSecret([]byte(cfg.Audit.WebhookSecret))
 		clear(decoded)
 		if err != nil {
 			return fmt.Errorf("invalid audit webhook secret: %w", err)
 		}
 	}
-	if cfg.AuditWebhookBatchSize < 0 {
-		return fmt.Errorf("audit-webhook-batch-size must be >= 0 (0 uses default), got %d", cfg.AuditWebhookBatchSize)
+	if cfg.Audit.WebhookBatchSize < 0 {
+		return fmt.Errorf("audit-webhook-batch-size must be >= 0 (0 uses default), got %d", cfg.Audit.WebhookBatchSize)
 	}
-	if cfg.AuditWebhookFlushInterval < 0 {
-		return fmt.Errorf("audit-webhook-flush-interval must be >= 0 (0 uses default), got %v", cfg.AuditWebhookFlushInterval)
+	if cfg.Audit.WebhookFlushInterval < 0 {
+		return fmt.Errorf("audit-webhook-flush-interval must be >= 0 (0 uses default), got %v", cfg.Audit.WebhookFlushInterval)
 	}
 	return nil
 }
 
 func buildAuditSinks(cfg Config, webhookClient *webhook.Client) ([]audit.Sink, error) {
-	if len(cfg.AuditSinks) > 0 {
-		sinks := make([]audit.Sink, len(cfg.AuditSinks))
-		copy(sinks, cfg.AuditSinks)
+	if len(cfg.Audit.Sinks) > 0 {
+		sinks := make([]audit.Sink, len(cfg.Audit.Sinks))
+		copy(sinks, cfg.Audit.Sinks)
 		return sinks, nil
 	}
 
-	logPath := strings.TrimSpace(cfg.AuditLogPath)
-	webhookURL := strings.TrimSpace(cfg.AuditWebhookURL)
+	logPath := strings.TrimSpace(cfg.Audit.LogPath)
+	webhookURL := strings.TrimSpace(cfg.Audit.WebhookURL)
 	if logPath == "" && webhookURL == "" {
-		return []audit.Sink{audit.NewStdoutSink(cfg.AuditStdoutWriter)}, nil
+		return []audit.Sink{audit.NewStdoutSink(cfg.Audit.StdoutWriter)}, nil
 	}
 
 	var sinks []audit.Sink
 	if logPath != "" {
 		opts := audit.DefaultFileSinkOptions(logPath)
-		if cfg.AuditLogMaxSize != nil {
-			opts.MaxSizeBytes = *cfg.AuditLogMaxSize
+		if cfg.Audit.LogMaxSize != nil {
+			opts.MaxSizeBytes = *cfg.Audit.LogMaxSize
 		}
-		if cfg.AuditLogMaxBackups != nil {
-			opts.MaxBackups = *cfg.AuditLogMaxBackups
+		if cfg.Audit.LogMaxBackups != nil {
+			opts.MaxBackups = *cfg.Audit.LogMaxBackups
 		}
-		if cfg.AuditLogMaxAge != nil {
-			opts.MaxAge = *cfg.AuditLogMaxAge
+		if cfg.Audit.LogMaxAge != nil {
+			opts.MaxAge = *cfg.Audit.LogMaxAge
 		}
-		if cfg.AuditLogCompress != nil {
-			opts.Compress = *cfg.AuditLogCompress
+		if cfg.Audit.LogCompress != nil {
+			opts.Compress = *cfg.Audit.LogCompress
 		}
 
 		fileSink, err := audit.NewRotatingFileSink(opts)
@@ -218,10 +218,10 @@ func buildAuditSinks(cfg Config, webhookClient *webhook.Client) ([]audit.Sink, e
 		webhookSink, err := audit.NewWebhookSink(audit.WebhookSinkOptions{
 			URL:           webhookURL,
 			Client:        webhookClient,
-			Secret:        []byte(cfg.AuditWebhookSecret),
-			AuthToken:     []byte(cfg.AuditWebhookToken),
-			BatchSize:     cfg.AuditWebhookBatchSize,
-			FlushInterval: cfg.AuditWebhookFlushInterval,
+			Secret:        []byte(cfg.Audit.WebhookSecret),
+			AuthToken:     []byte(cfg.Audit.WebhookToken),
+			BatchSize:     cfg.Audit.WebhookBatchSize,
+			FlushInterval: cfg.Audit.WebhookFlushInterval,
 		})
 		if err != nil {
 			closeAuditSinks(sinks)
@@ -230,8 +230,8 @@ func buildAuditSinks(cfg Config, webhookClient *webhook.Client) ([]audit.Sink, e
 		sinks = append(sinks, webhookSink)
 	}
 
-	if cfg.AuditStdout {
-		sinks = append(sinks, audit.NewStdoutSink(cfg.AuditStdoutWriter))
+	if cfg.Audit.Stdout {
+		sinks = append(sinks, audit.NewStdoutSink(cfg.Audit.StdoutWriter))
 	}
 	return sinks, nil
 }

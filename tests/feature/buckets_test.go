@@ -305,10 +305,10 @@ func TestBucketsMemberCreationFlagAndQuotaCeilings(t *testing.T) {
 	alice := client.Create(factories.User, func(u *models.User) { u.Username = "alice" })
 
 	svc := services.From(client.Context())
-	svc.AllowMemberBucketCreate = false
-	svc.DefaultBucketType = storage.StorageFiletree
-	svc.DefaultBucketMaxBytes = 1000
-	svc.DefaultBucketMaxObjects = 10
+	svc.Security.AllowMemberBucketCreate = false
+	svc.Storage.DefaultBucketType = storage.StorageFiletree
+	svc.Storage.DefaultBucketMaxBytes = 1000
+	svc.Storage.DefaultBucketMaxObjects = 10
 
 	// When allow_member_bucket_create == false, member receives 403 while admin succeeds.
 	client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets", map[string]any{
@@ -324,7 +324,7 @@ func TestBucketsMemberCreationFlagAndQuotaCeilings(t *testing.T) {
 		AssertJSONPath("max_objects", 10)
 
 	// Re-enable member creation and test default inheritance + quota ceiling enforcement.
-	svc.AllowMemberBucketCreate = true
+	svc.Security.AllowMemberBucketCreate = true
 
 	client.ActingAs(&alice).PostJSON("/snowy/api/v1/buckets", map[string]any{
 		"name": "alice-defaults",
@@ -710,13 +710,13 @@ func TestBucketsObjectLockCreateFieldsAndForceDeleteGuardrails(t *testing.T) {
 	}).AssertUnprocessable().AssertInvalid("object_lock_enabled")
 
 	// Also rejected when storage_type is omitted and server default is filetree.
-	origDefault := svc.DefaultBucketType
-	svc.DefaultBucketType = storage.StorageFiletree
+	origDefault := svc.Storage.DefaultBucketType
+	svc.Storage.DefaultBucketType = storage.StorageFiletree
 	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{
 		"name":                "ol-ft-default-nope",
 		"object_lock_enabled": true,
 	}).AssertUnprocessable().AssertInvalid("object_lock_enabled")
-	svc.DefaultBucketType = origDefault
+	svc.Storage.DefaultBucketType = origDefault
 
 	// 2. cas & memory create with object_lock_enabled=true -> auto-enables versioning_status="enabled".
 	for _, kind := range []string{"cas", "memory"} {

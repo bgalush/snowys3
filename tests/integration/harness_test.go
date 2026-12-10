@@ -68,67 +68,29 @@ type s3Cred struct {
 }
 
 type serverOptions struct {
-	s3Domain                 string
-	websiteDomain            string
-	websiteCustomDomains     []string
-	allowedHosts             []string
-	useTLS                   bool
-	devMode                  bool
-	disableBackgroundWorkers bool
-	defaultBucketType        storage.StorageType
-	allowMemberBucketCreate  bool
-	defaultBlockPublicAccess bool
-	persistentSecretKey      bool
-	secretKey                string
-	previousSecretKeys       []string
-	dataDir                  string
-	trustedProxies           []string
-	publicURL                string
-	skipBootstrap            bool
-	logLevel                 string
-	logFormat                string
-	logWriter                io.Writer
-	useDefaultLogger         bool
-	auditLevel               string
-	auditMode                string
-	auditLogPath             string
-	auditStdout              bool
-	auditLogMaxSize          *int64
-	auditLogMaxBackups       *int
-	auditLogMaxAge           *time.Duration
-	auditLogCompress         *bool
-	auditRedactPII           string
-	auditStdoutWriter        io.Writer
-	auditSinks               []audit.Sink
-	webhookAllowedCIDRs      []string
-	webhookAllowHTTP         *bool
-	webhookTimeout           time.Duration
-	webhookQueueSize         int
-	webhookConcurrency       int
-	webhookBackoffs          []time.Duration
-	auditWebhookURL          string
-	auditWebhookSecret       string
-	auditWebhookToken        string
-	auditWebhookBatchSize    int
-	auditWebhookFlush        time.Duration
+	cfg                 server.Config
+	useTLS              bool
+	persistentSecretKey bool
+	skipBootstrap       bool
+	useDefaultLogger    bool
 }
 
 type serverOpt func(*serverOptions)
 
 func withS3Domain(domain string) serverOpt {
-	return func(o *serverOptions) { o.s3Domain = domain }
+	return func(o *serverOptions) { o.cfg.HTTP.S3Domain = domain }
 }
 
 func withWebsiteDomain(domain string) serverOpt {
-	return func(o *serverOptions) { o.websiteDomain = domain }
+	return func(o *serverOptions) { o.cfg.HTTP.WebsiteDomain = domain }
 }
 
 func withWebsiteCustomDomains(domains ...string) serverOpt {
-	return func(o *serverOptions) { o.websiteCustomDomains = domains }
+	return func(o *serverOptions) { o.cfg.HTTP.WebsiteCustomDomains = domains }
 }
 
 func withAllowedHosts(hosts ...string) serverOpt {
-	return func(o *serverOptions) { o.allowedHosts = hosts }
+	return func(o *serverOptions) { o.cfg.HTTP.AllowedHosts = hosts }
 }
 
 func withTLS() serverOpt {
@@ -136,23 +98,23 @@ func withTLS() serverOpt {
 }
 
 func withDevMode() serverOpt {
-	return func(o *serverOptions) { o.devMode = true }
+	return func(o *serverOptions) { o.cfg.Dev = true }
 }
 
 func withDisableBackgroundWorkers() serverOpt {
-	return func(o *serverOptions) { o.disableBackgroundWorkers = true }
+	return func(o *serverOptions) { o.cfg.Maintenance.DisableBackgroundWorkers = true }
 }
 
 func withDefaultBucketType(st storage.StorageType) serverOpt {
-	return func(o *serverOptions) { o.defaultBucketType = st }
+	return func(o *serverOptions) { o.cfg.Storage.DefaultBucketType = st }
 }
 
 func withAllowMemberBucketCreate(allow bool) serverOpt {
-	return func(o *serverOptions) { o.allowMemberBucketCreate = allow }
+	return func(o *serverOptions) { o.cfg.Security.AllowMemberBucketCreate = allow }
 }
 
 func withDefaultBlockPublicAccess(enabled bool) serverOpt {
-	return func(o *serverOptions) { o.defaultBlockPublicAccess = enabled }
+	return func(o *serverOptions) { o.cfg.Security.DefaultBlockPublicAccess = enabled }
 }
 
 func withPersistentSecretKey() serverOpt {
@@ -161,21 +123,21 @@ func withPersistentSecretKey() serverOpt {
 
 func withExplicitSecretKeys(secretKey string, previous ...string) serverOpt {
 	return func(o *serverOptions) {
-		o.secretKey = secretKey
-		o.previousSecretKeys = previous
+		o.cfg.Security.SecretKey = secretKey
+		o.cfg.Security.PreviousSecretKeys = previous
 	}
 }
 
 func withDataDir(dir string) serverOpt {
-	return func(o *serverOptions) { o.dataDir = dir }
+	return func(o *serverOptions) { o.cfg.Storage.DataDir = dir }
 }
 
 func withTrustedProxies(proxies []string) serverOpt {
-	return func(o *serverOptions) { o.trustedProxies = proxies }
+	return func(o *serverOptions) { o.cfg.HTTP.TrustedProxies = proxies }
 }
 
 func withPublicURL(publicURL string) serverOpt {
-	return func(o *serverOptions) { o.publicURL = publicURL }
+	return func(o *serverOptions) { o.cfg.HTTP.PublicURL = publicURL }
 }
 
 func withSkipBootstrap() serverOpt {
@@ -183,65 +145,65 @@ func withSkipBootstrap() serverOpt {
 }
 
 func withAuditLevel(level string) serverOpt {
-	return func(o *serverOptions) { o.auditLevel = level }
+	return func(o *serverOptions) { o.cfg.Audit.Level = level }
 }
 
 func withAuditMode(mode string) serverOpt {
-	return func(o *serverOptions) { o.auditMode = mode }
+	return func(o *serverOptions) { o.cfg.Audit.Mode = mode }
 }
 
 func withAuditRedactPII(mode string) serverOpt {
-	return func(o *serverOptions) { o.auditRedactPII = mode }
+	return func(o *serverOptions) { o.cfg.Audit.RedactPII = mode }
 }
 
 func withAuditStdoutWriter(w io.Writer) serverOpt {
-	return func(o *serverOptions) { o.auditStdoutWriter = w }
+	return func(o *serverOptions) { o.cfg.Audit.StdoutWriter = w }
 }
 
 func withAuditSinks(sinks ...audit.Sink) serverOpt {
-	return func(o *serverOptions) { o.auditSinks = sinks }
+	return func(o *serverOptions) { o.cfg.Audit.Sinks = sinks }
 }
 
 func withAuditLogPath(path string) serverOpt {
-	return func(o *serverOptions) { o.auditLogPath = path }
+	return func(o *serverOptions) { o.cfg.Audit.LogPath = path }
 }
 
 func withAuditWebhook(url, secret, token string, batchSize int, flushInterval time.Duration) serverOpt {
 	return func(o *serverOptions) {
-		o.auditWebhookURL = url
-		o.auditWebhookSecret = secret
-		o.auditWebhookToken = token
-		o.auditWebhookBatchSize = batchSize
-		o.auditWebhookFlush = flushInterval
+		o.cfg.Audit.WebhookURL = url
+		o.cfg.Audit.WebhookSecret = secret
+		o.cfg.Audit.WebhookToken = token
+		o.cfg.Audit.WebhookBatchSize = batchSize
+		o.cfg.Audit.WebhookFlushInterval = flushInterval
 	}
 }
 
 func withWebhookPolicy(allowHTTP bool, allowedCIDRs ...string) serverOpt {
 	return func(o *serverOptions) {
 		v := allowHTTP
-		o.webhookAllowHTTP = &v
-		o.webhookAllowedCIDRs = allowedCIDRs
+		o.cfg.Telemetry.WebhookAllowHTTP = &v
+		o.cfg.Telemetry.WebhookAllowedCIDRs = allowedCIDRs
 	}
 }
 
 func withWebhookBackoffs(backoffs ...time.Duration) serverOpt {
 	return func(o *serverOptions) {
-		o.webhookBackoffs = backoffs
+		o.cfg.Telemetry.WebhookBackoffs = backoffs
 	}
 }
 
 func withWebhookQueueConfig(queueSize, concurrency int) serverOpt {
 	return func(o *serverOptions) {
-		o.webhookQueueSize = queueSize
-		o.webhookConcurrency = concurrency
+		o.cfg.Telemetry.WebhookQueueSize = queueSize
+		o.cfg.Telemetry.WebhookConcurrency = concurrency
 	}
 }
 
 func withDiagnosticLog(level, format string, w io.Writer) serverOpt {
 	return func(o *serverOptions) {
-		o.logLevel = level
-		o.logFormat = format
-		o.logWriter = w
+		o.cfg.Telemetry.LogLevel = level
+		o.cfg.Telemetry.LogFormat = format
+		o.cfg.Telemetry.LogWriter = w
 		o.useDefaultLogger = true
 	}
 }
@@ -286,35 +248,37 @@ func (e *testEnv) openDataVersionObserver(t *testing.T) func(context.Context) in
 func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 	t.Helper()
 
-	cfgOpts := serverOptions{
-		defaultBucketType:        storage.StorageCAS,
-		disableBackgroundWorkers: true,
-	}
+	cfgOpts := serverOptions{}
+	cfgOpts.cfg.Storage.DefaultBucketType = storage.StorageCAS
+	cfgOpts.cfg.Storage.SQLiteSyncOff = true
+	cfgOpts.cfg.Storage.TemplateDB = testutil.MustTemplateDBBytes(t)
+	cfgOpts.cfg.HTTP.ShutdownTimeout = 5 * time.Second
+	cfgOpts.cfg.Security.HashingRounds = hash.MinRounds
+	cfgOpts.cfg.Maintenance.WorkerConcurrency = 2
+	cfgOpts.cfg.Maintenance.DisableBackgroundWorkers = true
+	cfgOpts.cfg.Maintenance.DisableShutdownBackup = true
 	for _, fn := range opts {
 		fn(&cfgOpts)
 	}
 
 	tmpDir := t.TempDir()
-	var certPath, keyPath string
 	var clientTLS *tls.Config
 	scheme := "http"
 	if cfgOpts.useTLS {
-		certPath, keyPath, clientTLS = generateSelfSignedCert(t, tmpDir, cfgOpts.s3Domain)
+		cfgOpts.cfg.HTTP.TLSCert, cfgOpts.cfg.HTTP.TLSKey, clientTLS = generateSelfSignedCert(t, tmpDir, cfgOpts.cfg.HTTP.S3Domain)
 		scheme = "https"
 	}
 
-	secretKey := cfgOpts.secretKey
-	if secretKey == "" && cfgOpts.persistentSecretKey {
+	if cfgOpts.cfg.Security.SecretKey == "" && cfgOpts.persistentSecretKey {
 		raw := make([]byte, 32)
 		if _, err := rand.Read(raw); err != nil {
 			t.Fatalf("generate secret key: %v", err)
 		}
-		secretKey = "base64:" + base64.StdEncoding.EncodeToString(raw)
+		cfgOpts.cfg.Security.SecretKey = "base64:" + base64.StdEncoding.EncodeToString(raw)
 	}
 
-	dataDir := cfgOpts.dataDir
-	if dataDir == "" {
-		dataDir = filepath.Join(tmpDir, "data")
+	if cfgOpts.cfg.Storage.DataDir == "" {
+		cfgOpts.cfg.Storage.DataDir = filepath.Join(tmpDir, "data")
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -327,71 +291,20 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 		_ = ln.Close()
 		t.Fatalf("SplitHostPort(%q): %v", addr, err)
 	}
+	cfgOpts.cfg.HTTP.ListenAddr = addr
 
 	var bootstrapBuf bytes.Buffer
+	cfgOpts.cfg.BootstrapStderr = &bootstrapBuf
 	srvCtx, cancel := context.WithCancel(context.Background())
 
-	auditStdoutWriter := cfgOpts.auditStdoutWriter
-	if auditStdoutWriter == nil {
-		auditStdoutWriter = io.Discard
+	if cfgOpts.cfg.Audit.StdoutWriter == nil {
+		cfgOpts.cfg.Audit.StdoutWriter = io.Discard
 	}
-	var logger *slog.Logger
 	if !cfgOpts.useDefaultLogger {
-		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+		cfgOpts.cfg.Telemetry.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 
-	srv, err := server.New(srvCtx, server.Config{
-		DataDir:                   dataDir,
-		ListenAddr:                addr,
-		PublicURL:                 cfgOpts.publicURL,
-		S3Domain:                  cfgOpts.s3Domain,
-		WebsiteDomain:             cfgOpts.websiteDomain,
-		WebsiteCustomDomains:      cfgOpts.websiteCustomDomains,
-		AllowedHosts:              cfgOpts.allowedHosts,
-		SecretKey:                 secretKey,
-		PreviousSecretKeys:        cfgOpts.previousSecretKeys,
-		TrustedProxies:            cfgOpts.trustedProxies,
-		BootstrapStderr:           &bootstrapBuf,
-		TLSCert:                   certPath,
-		TLSKey:                    keyPath,
-		Dev:                       cfgOpts.devMode,
-		WorkerConcurrency:         2,
-		HashingRounds:             hash.MinRounds,
-		DisableBackgroundWorkers:  cfgOpts.disableBackgroundWorkers,
-		DisableShutdownBackup:     true,
-		SQLiteSyncOff:             true,
-		TemplateDB:                testutil.MustTemplateDBBytes(t),
-		DefaultBucketType:         cfgOpts.defaultBucketType,
-		AllowMemberBucketCreate:   cfgOpts.allowMemberBucketCreate,
-		DefaultBlockPublicAccess:  cfgOpts.defaultBlockPublicAccess,
-		ShutdownTimeout:           5 * time.Second,
-		LogLevel:                  cfgOpts.logLevel,
-		LogFormat:                 cfgOpts.logFormat,
-		LogWriter:                 cfgOpts.logWriter,
-		Logger:                    logger,
-		AuditLevel:                cfgOpts.auditLevel,
-		AuditMode:                 cfgOpts.auditMode,
-		AuditLogPath:              cfgOpts.auditLogPath,
-		AuditStdout:               cfgOpts.auditStdout,
-		AuditLogMaxSize:           cfgOpts.auditLogMaxSize,
-		AuditLogMaxBackups:        cfgOpts.auditLogMaxBackups,
-		AuditLogMaxAge:            cfgOpts.auditLogMaxAge,
-		AuditLogCompress:          cfgOpts.auditLogCompress,
-		AuditRedactPII:            cfgOpts.auditRedactPII,
-		AuditStdoutWriter:         auditStdoutWriter,
-		AuditSinks:                cfgOpts.auditSinks,
-		WebhookAllowedCIDRs:       cfgOpts.webhookAllowedCIDRs,
-		WebhookAllowHTTP:          cfgOpts.webhookAllowHTTP,
-		WebhookTimeout:            cfgOpts.webhookTimeout,
-		WebhookQueueSize:          cfgOpts.webhookQueueSize,
-		WebhookConcurrency:        cfgOpts.webhookConcurrency,
-		WebhookBackoffs:           cfgOpts.webhookBackoffs,
-		AuditWebhookURL:           cfgOpts.auditWebhookURL,
-		AuditWebhookSecret:        cfgOpts.auditWebhookSecret,
-		AuditWebhookToken:         cfgOpts.auditWebhookToken,
-		AuditWebhookBatchSize:     cfgOpts.auditWebhookBatchSize,
-		AuditWebhookFlushInterval: cfgOpts.auditWebhookFlush,
-	})
+	srv, err := server.New(srvCtx, cfgOpts.cfg)
 	if err != nil {
 		cancel()
 		_ = ln.Close()
@@ -433,7 +346,7 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 		port:       port,
 		scheme:     scheme,
 		baseURL:    scheme + "://" + addr,
-		s3Domain:   cfgOpts.s3Domain,
+		s3Domain:   cfgOpts.cfg.HTTP.S3Domain,
 		tlsConfig:  clientTLS,
 		httpClient: httpClient,
 		shutdown:   shutdownFn,
@@ -442,7 +355,7 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 	env.waitReady()
 
 	if !cfgOpts.skipBootstrap {
-		if cfgOpts.devMode {
+		if cfgOpts.cfg.Dev {
 			devPass := extractDevAdminPassword(t, bootstrapBuf.String())
 			env.adminToken = env.login("admin", devPass)
 		} else {

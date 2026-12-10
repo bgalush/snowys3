@@ -25,6 +25,7 @@ import (
 
 	statushandler "github.com/bgalush/snowys3/handlers/status"
 	"github.com/bgalush/snowys3/internal/audit"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/lifecycle"
 	"github.com/bgalush/snowys3/internal/maintenance"
 	"github.com/bgalush/snowys3/internal/server"
@@ -181,12 +182,8 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 	var prodLog syncBuffer
 	var prodAudit syncBuffer
 	prodSrv, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           t.TempDir(),
-		Dev:               false,
-		BootstrapStderr:   io.Discard,
-		LogWriter:         &prodLog,
-		AuditStdoutWriter: &prodAudit,
+
+		Dev: false, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Audit: snowycfg.AuditConfig{StdoutWriter: &prodAudit}, Telemetry: snowycfg.TelemetryConfig{LogWriter: &prodLog}, BootstrapStderr: io.Discard,
 	})
 	if err != nil {
 		t.Fatalf("server.New(prod): %v", err)
@@ -210,11 +207,8 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 
 	// Dev defaults: AuditLevel=off, LogFormat=text.
 	devSrv, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:   hash.MinRounds,
-		DataDir:         t.TempDir(),
-		Dev:             true,
-		BootstrapStderr: io.Discard,
-		LogWriter:       io.Discard,
+
+		Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Telemetry: snowycfg.TelemetryConfig{LogWriter: io.Discard}, BootstrapStderr: io.Discard,
 	})
 	if err != nil {
 		t.Fatalf("server.New(dev): %v", err)
@@ -233,14 +227,8 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 	// hmac PII redaction MUST fail startup without a persistent --secret-key (both prod and dev).
 	for _, dev := range []bool{false, true} {
 		_, err := tests.NewServer(t, t.Context(), server.Config{
-			HashingRounds:     hash.MinRounds,
-			DataDir:           t.TempDir(),
-			Dev:               dev,
-			BootstrapStderr:   io.Discard,
-			AuditLevel:        "mutations",
-			AuditRedactPII:    "hmac",
-			AuditStdoutWriter: io.Discard,
-			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+			Dev: dev, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Audit: snowycfg.AuditConfig{Level: "mutations", RedactPII: "hmac", StdoutWriter: io.Discard}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: io.Discard,
 		})
 		if !errors.Is(err, audit.ErrMissingMasterKey) {
 			t.Fatalf("server.New(dev=%v, hmac without secret key) err = %v, want ErrMissingMasterKey", dev, err)
@@ -249,20 +237,14 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 
 	// Invalid log level/format rejected eagerly.
 	if _, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:   hash.MinRounds,
-		DataDir:         t.TempDir(),
-		Dev:             true,
-		BootstrapStderr: io.Discard,
-		LogLevel:        "verbose",
+
+		Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Telemetry: snowycfg.TelemetryConfig{LogLevel: "verbose"}, BootstrapStderr: io.Discard,
 	}); err == nil {
 		t.Fatal("expected error for invalid LogLevel")
 	}
 	if _, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:   hash.MinRounds,
-		DataDir:         t.TempDir(),
-		Dev:             true,
-		BootstrapStderr: io.Discard,
-		LogFormat:       "xml",
+
+		Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Telemetry: snowycfg.TelemetryConfig{LogFormat: "xml"}, BootstrapStderr: io.Discard,
 	}); err == nil {
 		t.Fatal("expected error for invalid LogFormat")
 	}
@@ -276,19 +258,7 @@ func TestControlPlaneAuditTraceparentTrustedIPAndZeroSecretLeakage(t *testing.T)
 	var bootBuf bytes.Buffer
 
 	secretKey, _ := newTestMasterKey(t)
-	srv, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           t.TempDir(),
-		SecretKey:         secretKey,
-		TrustedProxies:    []string{"127.0.0.1/8"},
-		BootstrapStderr:   &bootBuf,
-		LogLevel:          "debug",
-		LogFormat:         "json",
-		LogWriter:         &logBuf,
-		AuditLevel:        "control",
-		AuditMode:         "best-effort",
-		AuditStdoutWriter: &auditBuf,
-	})
+	srv, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, HTTP: snowycfg.HTTPConfig{TrustedProxies: []string{"127.0.0.1/8"}}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: secretKey}, Audit: snowycfg.AuditConfig{Level: "control", Mode: "best-effort", StdoutWriter: &auditBuf}, Telemetry: snowycfg.TelemetryConfig{LogLevel: "debug", LogFormat: "json", LogWriter: &logBuf}, BootstrapStderr: &bootBuf})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -411,15 +381,7 @@ func TestControlPlaneStrictModePreMutation503ProbeExemptionAndMultiSinkQuorum(t 
 	sinkB := &toggleSink{name: "stdout"}
 	var bootBuf bytes.Buffer
 
-	srv, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:   hash.MinRounds,
-		DataDir:         t.TempDir(),
-		BootstrapStderr: &bootBuf,
-		AuditLevel:      "control",
-		AuditMode:       "strict",
-		AuditSinks:      []audit.Sink{sinkA, sinkB},
-		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Audit: snowycfg.AuditConfig{Level: "control", Mode: "strict", Sinks: []audit.Sink{sinkA, sinkB}}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: &bootBuf})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -515,15 +477,7 @@ func TestBestEffortFailOpenAndFileSinkReopen(t *testing.T) {
 	auditPath := filepath.Join(dir, "audit-logs", "audit.jsonl")
 	var bootBuf bytes.Buffer
 
-	srv, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:   hash.MinRounds,
-		DataDir:         filepath.Join(dir, "data"),
-		BootstrapStderr: &bootBuf,
-		AuditLevel:      "control",
-		AuditMode:       "best-effort",
-		AuditLogPath:    auditPath,
-		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: filepath.Join(dir, "data")}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Audit: snowycfg.AuditConfig{Level: "control", Mode: "best-effort", LogPath: auditPath}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: &bootBuf})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -592,17 +546,7 @@ func TestBestEffortFailOpenAndFileSinkReopen(t *testing.T) {
 	failSink := &toggleSink{name: "file"}
 	var failBoot bytes.Buffer
 	var failLog syncBuffer
-	beSrv, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:   hash.MinRounds,
-		DataDir:         filepath.Join(dir, "data-be"),
-		BootstrapStderr: &failBoot,
-		AuditLevel:      "control",
-		AuditMode:       "best-effort",
-		AuditSinks:      []audit.Sink{failSink},
-		LogLevel:        "error",
-		LogFormat:       "json",
-		LogWriter:       &failLog,
-	})
+	beSrv, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: filepath.Join(dir, "data-be")}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Audit: snowycfg.AuditConfig{Level: "control", Mode: "best-effort", Sinks: []audit.Sink{failSink}}, Telemetry: snowycfg.TelemetryConfig{LogLevel: "error", LogFormat: "json", LogWriter: &failLog}, BootstrapStderr: &failBoot})
 	if err != nil {
 		t.Fatalf("server.New(best-effort): %v", err)
 	}
@@ -638,17 +582,7 @@ func TestBackgroundMutatorsAuditAndStrictPauseGuard(t *testing.T) {
 	var logBuf syncBuffer
 	var bootBuf bytes.Buffer
 
-	srv, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:   hash.MinRounds,
-		DataDir:         t.TempDir(),
-		BootstrapStderr: &bootBuf,
-		AuditLevel:      "mutations",
-		AuditMode:       "strict",
-		AuditSinks:      []audit.Sink{sink},
-		LogLevel:        "info",
-		LogFormat:       "json",
-		LogWriter:       &logBuf,
-	})
+	srv, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Audit: snowycfg.AuditConfig{Level: "mutations", Mode: "strict", Sinks: []audit.Sink{sink}}, Telemetry: snowycfg.TelemetryConfig{LogLevel: "info", LogFormat: "json", LogWriter: &logBuf}, BootstrapStderr: &bootBuf})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -821,22 +755,7 @@ func TestAuditWebhookSinkRoutingAndStatusRedaction(t *testing.T) {
 			if tc.logPath != "" {
 				logPath = filepath.Join(dir, tc.logPath)
 			}
-			srv, err := tests.NewServer(t, t.Context(), server.Config{
-				HashingRounds:       hash.MinRounds,
-				DataDir:             filepath.Join(dir, "data"),
-				BootstrapStderr:     &bootBuf,
-				AuditLevel:          "control",
-				AuditMode:           "best-effort",
-				AuditLogPath:        logPath,
-				AuditStdout:         tc.stdout,
-				AuditStdoutWriter:   &stdoutBuf,
-				WebhookAllowedCIDRs: []string{"127.0.0.0/8", "::1/128"},
-				WebhookAllowHTTP:    &allowHTTP,
-				AuditWebhookURL:     ts.URL + "/secret-ingest-path",
-				AuditWebhookSecret:  "super-secret-signing-key",
-				AuditWebhookToken:   "super-secret-bearer-token",
-				Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
-			})
+			srv, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: filepath.Join(dir, "data")}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Audit: snowycfg.AuditConfig{Level: "control", Mode: "best-effort", LogPath: logPath, Stdout: tc.stdout, StdoutWriter: &stdoutBuf, WebhookURL: ts.URL + "/secret-ingest-path", WebhookSecret: "super-secret-signing-key", WebhookToken: "super-secret-bearer-token"}, Telemetry: snowycfg.TelemetryConfig{WebhookAllowedCIDRs: []string{"127.0.0.0/8", "::1/128"}, WebhookAllowHTTP: &allowHTTP, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: &bootBuf})
 			if err != nil {
 				t.Fatalf("server.New: %v", err)
 			}
@@ -862,13 +781,7 @@ func TestAuditWebhookSinkRoutingAndStatusRedaction(t *testing.T) {
 	}
 
 	// Production server rejects http:// audit webhook URL without AllowHTTP.
-	if _, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:   hash.MinRounds,
-		DataDir:         t.TempDir(),
-		AuditLevel:      "mutations",
-		AuditWebhookURL: "http://hooks.example.com/audit",
-		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}); err == nil {
+	if _, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Audit: snowycfg.AuditConfig{Level: "mutations", WebhookURL: "http://hooks.example.com/audit"}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}}); err == nil {
 		t.Fatal("expected server.New to reject http:// audit webhook URL in prod")
 	}
 }

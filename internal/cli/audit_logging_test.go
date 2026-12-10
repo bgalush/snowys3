@@ -46,17 +46,17 @@ func TestServeLoggingAndAuditConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prod defaults: %v", err)
 	}
-	if cfg.LogLevel != "info" ||
-		cfg.LogFormat != "json" ||
-		cfg.AuditLevel != "mutations" ||
-		cfg.AuditMode != "best-effort" ||
-		cfg.AuditLogPath != "" ||
-		cfg.AuditStdout ||
-		cfg.AuditLogMaxSize != 100<<20 ||
-		cfg.AuditLogMaxBackups != 10 ||
-		cfg.AuditLogMaxAge != 30*24*time.Hour ||
-		!cfg.AuditLogCompress ||
-		cfg.AuditRedactPII != "none" {
+	if cfg.Telemetry.LogLevel != "info" ||
+		cfg.Telemetry.LogFormat != "json" ||
+		cfg.Audit.Level != "mutations" ||
+		cfg.Audit.Mode != "best-effort" ||
+		cfg.Audit.LogPath != "" ||
+		cfg.Audit.Stdout ||
+		cfg.Audit.LogMaxSize == nil || *cfg.Audit.LogMaxSize != 100<<20 ||
+		cfg.Audit.LogMaxBackups == nil || *cfg.Audit.LogMaxBackups != 10 ||
+		cfg.Audit.LogMaxAge == nil || *cfg.Audit.LogMaxAge != 30*24*time.Hour ||
+		cfg.Audit.LogCompress == nil || !*cfg.Audit.LogCompress ||
+		cfg.Audit.RedactPII != "none" {
 		t.Fatalf("unexpected prod logging/audit defaults: %+v", cfg)
 	}
 
@@ -65,8 +65,8 @@ func TestServeLoggingAndAuditConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dev defaults: %v", err)
 	}
-	if cfg.LogFormat != "text" || cfg.AuditLevel != "off" {
-		t.Fatalf("unexpected dev defaults: log_format=%q audit_level=%q", cfg.LogFormat, cfg.AuditLevel)
+	if cfg.Telemetry.LogFormat != "text" || cfg.Audit.Level != "off" {
+		t.Fatalf("unexpected dev defaults: log_format=%q audit_level=%q", cfg.Telemetry.LogFormat, cfg.Audit.Level)
 	}
 
 	// 3. SNOWY_SERVER_* env vars override defaults.
@@ -87,17 +87,17 @@ func TestServeLoggingAndAuditConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("env overrides: %v", err)
 	}
-	if cfg.LogLevel != "debug" ||
-		cfg.LogFormat != "text" ||
-		cfg.AuditLevel != "all" ||
-		cfg.AuditMode != "strict" ||
-		cfg.AuditLogPath != "/var/log/snowy/audit.jsonl" ||
-		!cfg.AuditStdout ||
-		cfg.AuditLogMaxSize != 256<<20 ||
-		cfg.AuditLogMaxBackups != 25 ||
-		cfg.AuditLogMaxAge != 90*24*time.Hour ||
-		cfg.AuditLogCompress ||
-		cfg.AuditRedactPII != "hmac" {
+	if cfg.Telemetry.LogLevel != "debug" ||
+		cfg.Telemetry.LogFormat != "text" ||
+		cfg.Audit.Level != "all" ||
+		cfg.Audit.Mode != "strict" ||
+		cfg.Audit.LogPath != "/var/log/snowy/audit.jsonl" ||
+		!cfg.Audit.Stdout ||
+		cfg.Audit.LogMaxSize == nil || *cfg.Audit.LogMaxSize != 256<<20 ||
+		cfg.Audit.LogMaxBackups == nil || *cfg.Audit.LogMaxBackups != 25 ||
+		cfg.Audit.LogMaxAge == nil || *cfg.Audit.LogMaxAge != 90*24*time.Hour ||
+		cfg.Audit.LogCompress == nil || *cfg.Audit.LogCompress ||
+		cfg.Audit.RedactPII != "hmac" {
 		t.Fatalf("unexpected env overrides: %+v", cfg)
 	}
 
@@ -128,16 +128,16 @@ func TestServeLoggingAndAuditConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("flag overrides: %v", err)
 	}
-	if cfg.LogLevel != "warn" ||
-		cfg.LogFormat != "json" ||
-		cfg.AuditLevel != "control" ||
-		cfg.AuditMode != "best-effort" ||
-		cfg.AuditStdout ||
-		cfg.AuditLogMaxSize != 0 ||
-		cfg.AuditLogMaxBackups != 0 ||
-		cfg.AuditLogMaxAge != 0 ||
-		!cfg.AuditLogCompress ||
-		cfg.AuditRedactPII != "omit" {
+	if cfg.Telemetry.LogLevel != "warn" ||
+		cfg.Telemetry.LogFormat != "json" ||
+		cfg.Audit.Level != "control" ||
+		cfg.Audit.Mode != "best-effort" ||
+		cfg.Audit.Stdout ||
+		cfg.Audit.LogMaxSize == nil || *cfg.Audit.LogMaxSize != 0 ||
+		cfg.Audit.LogMaxBackups == nil || *cfg.Audit.LogMaxBackups != 0 ||
+		cfg.Audit.LogMaxAge == nil || *cfg.Audit.LogMaxAge != 0 ||
+		cfg.Audit.LogCompress == nil || !*cfg.Audit.LogCompress ||
+		cfg.Audit.RedactPII != "omit" {
 		t.Fatalf("unexpected flag overrides: %+v", cfg)
 	}
 
@@ -527,14 +527,14 @@ func TestServeWebhookAndAuditWebhookConfigParsingAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prod defaults: %v", err)
 	}
-	if cfg.WebhookAllowHTTP ||
-		len(cfg.WebhookAllowedCIDRs) != 0 ||
-		cfg.WebhookTimeout != 10*time.Second ||
-		cfg.AuditWebhookURL != "" ||
-		cfg.AuditWebhookSecret != "" ||
-		cfg.AuditWebhookToken != "" ||
-		cfg.AuditWebhookBatchSize != 100 ||
-		cfg.AuditWebhookFlushInterval != 2*time.Second {
+	if cfg.Telemetry.WebhookAllowHTTP == nil || *cfg.Telemetry.WebhookAllowHTTP ||
+		len(cfg.Telemetry.WebhookAllowedCIDRs) != 0 ||
+		cfg.Telemetry.WebhookTimeout != 10*time.Second ||
+		cfg.Audit.WebhookURL != "" ||
+		cfg.Audit.WebhookSecret != "" ||
+		cfg.Audit.WebhookToken != "" ||
+		cfg.Audit.WebhookBatchSize != 100 ||
+		cfg.Audit.WebhookFlushInterval != 2*time.Second {
 		t.Fatalf("unexpected prod webhook defaults: %+v", cfg)
 	}
 
@@ -543,7 +543,7 @@ func TestServeWebhookAndAuditWebhookConfigParsingAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dev http loopback webhook should succeed: %v", err)
 	}
-	if !cfg.WebhookAllowHTTP || cfg.AuditWebhookURL != "http://127.0.0.1:8080/ingest" {
+	if cfg.Telemetry.WebhookAllowHTTP == nil || !*cfg.Telemetry.WebhookAllowHTTP || cfg.Audit.WebhookURL != "http://127.0.0.1:8080/ingest" {
 		t.Fatalf("unexpected dev webhook config: %+v", cfg)
 	}
 
@@ -561,14 +561,14 @@ func TestServeWebhookAndAuditWebhookConfigParsingAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("env overrides: %v", err)
 	}
-	if !cfg.WebhookAllowHTTP ||
-		!slices.Equal(cfg.WebhookAllowedCIDRs, []string{"10.0.0.0/8", "127.0.0.0/8"}) ||
-		cfg.WebhookTimeout != 15*time.Second ||
-		cfg.AuditWebhookURL != "http://10.1.2.3:8080/audit" ||
-		cfg.AuditWebhookSecret != secretVal ||
-		cfg.AuditWebhookToken != tokenVal ||
-		cfg.AuditWebhookBatchSize != 50 ||
-		cfg.AuditWebhookFlushInterval != 5*time.Second {
+	if cfg.Telemetry.WebhookAllowHTTP == nil || !*cfg.Telemetry.WebhookAllowHTTP ||
+		!slices.Equal(cfg.Telemetry.WebhookAllowedCIDRs, []string{"10.0.0.0/8", "127.0.0.0/8"}) ||
+		cfg.Telemetry.WebhookTimeout != 15*time.Second ||
+		cfg.Audit.WebhookURL != "http://10.1.2.3:8080/audit" ||
+		cfg.Audit.WebhookSecret != secretVal ||
+		cfg.Audit.WebhookToken != tokenVal ||
+		cfg.Audit.WebhookBatchSize != 50 ||
+		cfg.Audit.WebhookFlushInterval != 5*time.Second {
 		t.Fatalf("unexpected env webhook overrides: %+v", cfg)
 	}
 
@@ -593,14 +593,14 @@ func TestServeWebhookAndAuditWebhookConfigParsingAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("flag overrides: %v", err)
 	}
-	if cfg.WebhookAllowHTTP ||
-		!slices.Equal(cfg.WebhookAllowedCIDRs, []string{"192.168.0.0/16"}) ||
-		cfg.WebhookTimeout != 4*time.Second ||
-		cfg.AuditWebhookURL != "https://192.168.1.10/audit" ||
-		cfg.AuditWebhookSecret != secretVal ||
-		cfg.AuditWebhookToken != tokenVal ||
-		cfg.AuditWebhookBatchSize != 25 ||
-		cfg.AuditWebhookFlushInterval != 500*time.Millisecond {
+	if cfg.Telemetry.WebhookAllowHTTP == nil || *cfg.Telemetry.WebhookAllowHTTP ||
+		!slices.Equal(cfg.Telemetry.WebhookAllowedCIDRs, []string{"192.168.0.0/16"}) ||
+		cfg.Telemetry.WebhookTimeout != 4*time.Second ||
+		cfg.Audit.WebhookURL != "https://192.168.1.10/audit" ||
+		cfg.Audit.WebhookSecret != secretVal ||
+		cfg.Audit.WebhookToken != tokenVal ||
+		cfg.Audit.WebhookBatchSize != 25 ||
+		cfg.Audit.WebhookFlushInterval != 500*time.Millisecond {
 		t.Fatalf("unexpected flag webhook overrides: %+v", cfg)
 	}
 

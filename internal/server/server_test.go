@@ -34,6 +34,7 @@ import (
 	"go.laravel.com/model"
 
 	"github.com/bgalush/snowys3/internal/backups"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
@@ -46,14 +47,14 @@ import (
 
 func newTestServer(t *testing.T, ctx context.Context, cfg server.Config) (*server.Server, error) {
 	t.Helper()
-	if cfg.HashingRounds == 0 {
-		cfg.HashingRounds = hash.MinRounds
+	if cfg.Security.HashingRounds == 0 {
+		cfg.Security.HashingRounds = hash.MinRounds
 	}
-	if len(cfg.TemplateDB) == 0 {
-		cfg.TemplateDB = testutil.MustTemplateDBBytes(t)
+	if len(cfg.Storage.TemplateDB) == 0 {
+		cfg.Storage.TemplateDB = testutil.MustTemplateDBBytes(t)
 	}
-	cfg.SQLiteSyncOff = true
-	cfg.DisableShutdownBackup = true
+	cfg.Storage.SQLiteSyncOff = true
+	cfg.Maintenance.DisableShutdownBackup = true
 	return server.New(ctx, cfg)
 }
 
@@ -65,12 +66,7 @@ func TestServerSinglePortRoutingAndEnvIsolation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	srv, err := newTestServer(t, ctx, server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           t.TempDir(),
-		WorkerConcurrency: 2,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv, err := newTestServer(t, ctx, server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 2}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -124,12 +120,7 @@ func TestServerSinglePortRoutingAndEnvIsolation(t *testing.T) {
 func TestReadyzFailsWhenDatabaseClosed(t *testing.T) {
 	t.Parallel()
 
-	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           t.TempDir(),
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -157,13 +148,7 @@ func TestRawPathPreservationNoServeMuxRedirects(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           t.TempDir(),
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-		S3Handler:         captureS3,
-	})
+	srv, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, S3Handler: captureS3})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -200,12 +185,7 @@ func TestRawPathPreservationNoServeMuxRedirects(t *testing.T) {
 func TestReservedSnowyS3ErrorsAndControlPlanePassThrough(t *testing.T) {
 	t.Parallel()
 
-	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           t.TempDir(),
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -261,12 +241,7 @@ func TestReservedSnowyS3ErrorsAndControlPlanePassThrough(t *testing.T) {
 func TestRootRedirectOnlyForHTMLBrowsers(t *testing.T) {
 	t.Parallel()
 
-	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           t.TempDir(),
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -323,16 +298,10 @@ func TestVirtualHostedRoutingBypassesControlPlane(t *testing.T) {
 	t.Parallel()
 
 	var seen []string
-	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           t.TempDir(),
-		S3Domain:          "s3.example.test",
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-		S3Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			seen = append(seen, r.Host+r.URL.Path)
-			w.WriteHeader(http.StatusAccepted)
-		}),
+	srv, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, HTTP: snowycfg.HTTPConfig{S3Domain: "s3.example.test"}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, S3Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Host+r.URL.Path)
+		w.WriteHeader(http.StatusAccepted)
+	}),
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -425,12 +394,8 @@ func TestAmbiguousForwardedHostSanitizedForControlPlane(t *testing.T) {
 	t.Parallel()
 
 	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           t.TempDir(),
-		PublicURL:         "https://storage.example.test",
-		WorkerConcurrency: 1,
-		Dev:               false,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+		Dev: false, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, HTTP: snowycfg.HTTPConfig{PublicURL: "https://storage.example.test"}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -452,12 +417,7 @@ func TestAmbiguousForwardedHostSanitizedForControlPlane(t *testing.T) {
 func TestRejectsOverlappingPublicURLSubdomainOfS3Domain(t *testing.T) {
 	t.Parallel()
 
-	if _, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds: hash.MinRounds,
-		DataDir:       t.TempDir(),
-		PublicURL:     "https://console.s3.example.test",
-		S3Domain:      "s3.example.test",
-	}); err == nil {
+	if _, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, HTTP: snowycfg.HTTPConfig{PublicURL: "https://console.s3.example.test", S3Domain: "s3.example.test"}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}}); err == nil {
 		t.Fatal("expected error when PublicURL is a subdomain of S3Domain")
 	}
 }
@@ -487,14 +447,7 @@ func TestShutdownTimeoutJoinsActiveRequestsBeforeReleasingLock(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	srv, err := newTestServer(t, ctx, server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           dataDir,
-		WorkerConcurrency: 1,
-		ShutdownTimeout:   40 * time.Millisecond,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-		S3Handler:         slowS3,
-	})
+	srv, err := newTestServer(t, ctx, server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, HTTP: snowycfg.HTTPConfig{ShutdownTimeout: 40 * time.Millisecond}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, S3Handler: slowS3})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -547,12 +500,8 @@ func TestProductionHostRejectionAndProbeBypass(t *testing.T) {
 	t.Parallel()
 
 	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           t.TempDir(),
-		PublicURL:         "https://storage.example.test",
-		WorkerConcurrency: 1,
-		Dev:               false,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+		Dev: false, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, HTTP: snowycfg.HTTPConfig{PublicURL: "https://storage.example.test"}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -582,22 +531,12 @@ func TestAdvisoryLockBlocksConcurrentServerOnSameDBDir(t *testing.T) {
 
 	dataDir := t.TempDir()
 
-	srv1, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           dataDir,
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv1, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}})
 	if err != nil {
 		t.Fatalf("first server.New: %v", err)
 	}
 
-	if _, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           dataDir,
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}); !errors.Is(err, layout.ErrLocked) {
+	if _, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}}); !errors.Is(err, layout.ErrLocked) {
 		_ = srv1.Close()
 		t.Fatalf("second server.New err = %v, want layout.ErrLocked", err)
 	}
@@ -606,12 +545,7 @@ func TestAdvisoryLockBlocksConcurrentServerOnSameDBDir(t *testing.T) {
 		t.Fatalf("srv1.Close: %v", err)
 	}
 
-	srv2, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           dataDir,
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv2, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}})
 	if err != nil {
 		t.Fatalf("server.New after Close: %v", err)
 	}
@@ -622,18 +556,10 @@ func TestTLSValidationAndHTTPSServing(t *testing.T) {
 	t.Parallel()
 
 	// Mismatched flags fail startup before binding.
-	if _, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds: hash.MinRounds,
-		DataDir:       t.TempDir(),
-		TLSCert:       "/nonexistent/cert.pem",
-	}); err == nil {
+	if _, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, HTTP: snowycfg.HTTPConfig{TLSCert: "/nonexistent/cert.pem"}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}}); err == nil {
 		t.Fatal("expected error when --tls-cert is set without --tls-key")
 	}
-	if _, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds: hash.MinRounds,
-		DataDir:       t.TempDir(),
-		TLSKey:        "/nonexistent/key.pem",
-	}); err == nil {
+	if _, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, HTTP: snowycfg.HTTPConfig{TLSKey: "/nonexistent/key.pem"}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}}); err == nil {
 		t.Fatal("expected error when --tls-key is set without --tls-cert")
 	}
 
@@ -642,14 +568,7 @@ func TestTLSValidationAndHTTPSServing(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	srv, err := newTestServer(t, ctx, server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           t.TempDir(),
-		TLSCert:           certPath,
-		TLSKey:            keyPath,
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv, err := newTestServer(t, ctx, server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, HTTP: snowycfg.HTTPConfig{TLSCert: certPath, TLSKey: keyPath}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}})
 	if err != nil {
 		t.Fatalf("server.New with TLS: %v", err)
 	}
@@ -748,26 +667,20 @@ func TestServerS3HandlerReceivesAppContextAndServices(t *testing.T) {
 	t.Parallel()
 
 	var seen []string
-	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           t.TempDir(),
-		S3Domain:          "s3.example.test",
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-		S3Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			svc := services.From(r.Context())
-			if svc == nil || svc.Store == nil {
-				http.Error(w, "missing services.Store in S3 request context", http.StatusInternalServerError)
-				return
-			}
-			n, dbErr := db.SelectOne[int](r.Context(), "SELECT 1")
-			if dbErr != nil || n != 1 {
-				http.Error(w, "db query failed in S3 request context", http.StatusInternalServerError)
-				return
-			}
-			seen = append(seen, r.Host+r.URL.Path)
-			w.WriteHeader(http.StatusOK)
-		}),
+	srv, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, HTTP: snowycfg.HTTPConfig{S3Domain: "s3.example.test"}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, S3Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		svc := services.From(r.Context())
+		if svc == nil || svc.Store == nil {
+			http.Error(w, "missing services.Store in S3 request context", http.StatusInternalServerError)
+			return
+		}
+		n, dbErr := db.SelectOne[int](r.Context(), "SELECT 1")
+		if dbErr != nil || n != 1 {
+			http.Error(w, "db query failed in S3 request context", http.StatusInternalServerError)
+			return
+		}
+		seen = append(seen, r.Host+r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+	}),
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -798,20 +711,7 @@ func TestServerS3HandlerReceivesAppContextAndServices(t *testing.T) {
 func TestServerForwardsStorageAndQuotaConfig(t *testing.T) {
 	t.Parallel()
 
-	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:           hash.MinRounds,
-		DataDir:                 t.TempDir(),
-		WorkerConcurrency:       1,
-		DefaultBucketType:       storage.StorageFiletree,
-		AllowMemberBucketCreate: true,
-		MemoryMaxBytes:          64 << 20,
-		DiskMaxBytes:            512 << 20,
-		DiskMinFreeBytes:        16 << 20,
-		DefaultBucketMaxBytes:   10 << 20,
-		DefaultBucketMaxObjects: 250,
-		MultipartTTL:            48 * time.Hour,
-		Logger:                  slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir(), DefaultBucketType: storage.StorageFiletree, MemoryMaxBytes: 64 << 20, DiskMaxBytes: 512 << 20, DiskMinFreeBytes: 16 << 20, DefaultBucketMaxBytes: 10 << 20, DefaultBucketMaxObjects: 250, MultipartTTL: 48 * time.Hour}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, AllowMemberBucketCreate: true}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -822,11 +722,11 @@ func TestServerForwardsStorageAndQuotaConfig(t *testing.T) {
 	if svc == nil || svc.Store == nil || svc.Quota == nil || svc.WriterGate == nil {
 		t.Fatalf("expected wired services/store/quota/gate, got %+v", svc)
 	}
-	if svc.DefaultBucketType != storage.StorageFiletree ||
-		!svc.AllowMemberBucketCreate ||
-		svc.DefaultBucketMaxBytes != 10<<20 ||
-		svc.DefaultBucketMaxObjects != 250 ||
-		svc.MultipartTTL != 48*time.Hour {
+	if svc.Storage.DefaultBucketType != storage.StorageFiletree ||
+		!svc.Security.AllowMemberBucketCreate ||
+		svc.Storage.DefaultBucketMaxBytes != 10<<20 ||
+		svc.Storage.DefaultBucketMaxObjects != 250 ||
+		svc.Storage.MultipartTTL != 48*time.Hour {
 		t.Fatalf("unexpected forwarded service config: %+v", svc)
 	}
 
@@ -851,12 +751,7 @@ func TestServerForwardsStorageAndQuotaConfig(t *testing.T) {
 func TestServerS3ErrorXMLAndExpandedSubresources(t *testing.T) {
 	t.Parallel()
 
-	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           t.TempDir(),
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -903,12 +798,8 @@ func TestServerStartupBootstrapDevEphemeralAdmin(t *testing.T) {
 	var stderr bytes.Buffer
 
 	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           dataDir,
-		Dev:               true,
-		WorkerConcurrency: 1,
-		BootstrapStderr:   &stderr,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+		Dev: true, Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: &stderr,
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -960,12 +851,8 @@ func TestServerStartupBootstrapDevEphemeralAdmin(t *testing.T) {
 	// Restarting against the same DataDir must be a clean no-op without printing or rotating credentials.
 	var stderr2 bytes.Buffer
 	srv2, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           dataDir,
-		Dev:               true,
-		WorkerConcurrency: 1,
-		BootstrapStderr:   &stderr2,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+		Dev: true, Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: &stderr2,
 	})
 	if err != nil {
 		t.Fatalf("restart server.New: %v", err)
@@ -990,16 +877,7 @@ func TestServerStartupBootstrapDeclarativeAdminAndIdempotentRestart(t *testing.T
 	dataDir := t.TempDir()
 	var stderr bytes.Buffer
 
-	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                dataDir,
-		SecretKey:              "hex:" + strings.Repeat("ab", 32),
-		BootstrapAdminUsername: "ops-admin",
-		BootstrapAdminPassword: "super-secret-password",
-		BootstrapStderr:        &stderr,
-		WorkerConcurrency:      1,
-		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: "hex:" + strings.Repeat("ab", 32), BootstrapAdminUsername: "ops-admin", BootstrapAdminPassword: "super-secret-password"}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: &stderr})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -1035,16 +913,7 @@ func TestServerStartupBootstrapDeclarativeAdminAndIdempotentRestart(t *testing.T
 	}
 
 	// Restarting with different declarative bootstrap credentials must NOT overwrite or add users.
-	srv2, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                dataDir,
-		SecretKey:              "hex:" + strings.Repeat("ab", 32),
-		BootstrapAdminUsername: "other-admin",
-		BootstrapAdminPassword: "different-password",
-		BootstrapStderr:        &stderr,
-		WorkerConcurrency:      1,
-		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv2, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: "hex:" + strings.Repeat("ab", 32), BootstrapAdminUsername: "other-admin", BootstrapAdminPassword: "different-password"}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: &stderr})
 	if err != nil {
 		t.Fatalf("restart server.New: %v", err)
 	}
@@ -1074,12 +943,8 @@ func TestServerStartupBootstrapProductionSetupToken(t *testing.T) {
 	var stderr bytes.Buffer
 
 	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           dataDir,
-		Dev:               false,
-		WorkerConcurrency: 1,
-		BootstrapStderr:   &stderr,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+		Dev: false, Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: &stderr,
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -1118,13 +983,7 @@ func TestServerStartupBootstrapProductionSetupToken(t *testing.T) {
 	}
 
 	// Partial declarative config fails startup and releases snowy.lock cleanly.
-	if _, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                dataDir,
-		BootstrapAdminUsername: "ops-admin",
-		WorkerConcurrency:      1,
-		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}); err == nil {
+	if _, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "ops-admin"}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}}); err == nil {
 		t.Fatal("expected error for partial declarative bootstrap config")
 	}
 
@@ -1139,15 +998,8 @@ func TestServerMetricsEndpointRBACTrustHostsBypassAndBucketPruning(t *testing.T)
 	t.Parallel()
 
 	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                t.TempDir(),
-		PublicURL:              "https://storage.example.test",
-		Dev:                    false,
-		MetricsPublic:          false,
-		BootstrapAdminUsername: "ops-admin",
-		BootstrapAdminPassword: "super-secret-password",
-		WorkerConcurrency:      1,
-		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+		Dev: false, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, HTTP: snowycfg.HTTPConfig{PublicURL: "https://storage.example.test"}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "ops-admin", BootstrapAdminPassword: "super-secret-password"}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{MetricsPublic: false, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -1230,13 +1082,8 @@ func TestServerMetricsEndpointRBACTrustHostsBypassAndBucketPruning(t *testing.T)
 
 	// Verify MetricsPublic: true serves unauthenticated pod-IP scrapes with 200 OK.
 	pubSrv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           t.TempDir(),
-		PublicURL:         "https://storage.example.test",
-		Dev:               false,
-		MetricsPublic:     true,
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+		Dev: false, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, HTTP: snowycfg.HTTPConfig{PublicURL: "https://storage.example.test"}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{MetricsPublic: true, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 	})
 	if err != nil {
 		t.Fatalf("newTestServer(t, MetricsPublic): %v", err)
@@ -1252,16 +1099,7 @@ func TestServerMetricsEndpointRBACTrustHostsBypassAndBucketPruning(t *testing.T)
 func TestServerForwardsMaintenanceAndBackupConfig(t *testing.T) {
 	t.Parallel()
 
-	srv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:             hash.MinRounds,
-		DataDir:                   t.TempDir(),
-		WorkerConcurrency:         1,
-		ScrubberInterval:          12 * time.Hour,
-		ScrubberBudgetBytesPerSec: 1024 * 1024,
-		BackupInterval:            6 * time.Hour,
-		BackupRetention:           5,
-		Logger:                    slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1, ScrubberInterval: 12 * time.Hour, ScrubberBudgetBytesPerSec: 1024 * 1024, BackupInterval: 6 * time.Hour, BackupRetention: 5}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
@@ -1271,10 +1109,10 @@ func TestServerForwardsMaintenanceAndBackupConfig(t *testing.T) {
 	if svc == nil || svc.Sweeper == nil || svc.Scrubber == nil || svc.Backups == nil {
 		t.Fatalf("expected wired maintenance and backup services, got %+v", svc)
 	}
-	if svc.ScrubberInterval != 12*time.Hour ||
-		svc.ScrubberBudgetBytesPerSec != 1024*1024 ||
-		svc.BackupInterval != 6*time.Hour ||
-		svc.BackupRetention != 5 ||
+	if svc.Maintenance.ScrubberInterval != 12*time.Hour ||
+		svc.Maintenance.ScrubberBudgetBytesPerSec != 1024*1024 ||
+		svc.Maintenance.BackupInterval != 6*time.Hour ||
+		svc.Maintenance.BackupRetention != 5 ||
 		svc.Backups.Retention() != 5 ||
 		!svc.ScheduledBackupsEnabled() {
 		t.Fatalf("unexpected maintenance/backup service config: %+v", svc)
@@ -1287,12 +1125,7 @@ func TestServerStartupSweepsPreBootOrphans(t *testing.T) {
 	dataDir := t.TempDir()
 
 	// Seed an initial server with a persisted filetree bucket, then close it to simulate a prior run.
-	srv1, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           dataDir,
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv1, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}})
 	if err != nil {
 		t.Fatalf("initial server.New: %v", err)
 	}
@@ -1338,12 +1171,7 @@ func TestServerStartupSweepsPreBootOrphans(t *testing.T) {
 		}
 	}
 
-	srv2, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           dataDir,
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv2, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}})
 	if err != nil {
 		t.Fatalf("restart server.New: %v", err)
 	}
@@ -1365,13 +1193,8 @@ func TestServerGracefulShutdownBackupProductionVsDev(t *testing.T) {
 		defer cancel()
 
 		srv, err := server.New(ctx, server.Config{
-			HashingRounds:         hash.MinRounds,
-			DataDir:               dataDir,
-			Dev:                   false,
-			WorkerConcurrency:     1,
-			BackupRetention:       3,
-			ShutdownBackupTimeout: 5 * time.Second,
-			Logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+			Dev: false, Storage: snowycfg.StorageConfig{DataDir: dataDir}, HTTP: snowycfg.HTTPConfig{ShutdownBackupTimeout: 5 * time.Second}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1, BackupRetention: 3}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 		})
 		if err != nil {
 			t.Fatalf("server.New(prod): %v", err)
@@ -1449,12 +1272,8 @@ func TestServerGracefulShutdownBackupProductionVsDev(t *testing.T) {
 		defer cancel()
 
 		srv, err := server.New(ctx, server.Config{
-			HashingRounds:     hash.MinRounds,
-			DataDir:           dataDir,
-			Dev:               true,
-			WorkerConcurrency: 1,
-			BackupRetention:   3,
-			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+			Dev: true, Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1, BackupRetention: 3}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 		})
 		if err != nil {
 			t.Fatalf("server.New(dev): %v", err)
@@ -1504,12 +1323,7 @@ func TestServerWatchFailFastValidation(t *testing.T) {
 	dataDir := t.TempDir()
 
 	// Seed a CAS bucket so we can verify explicit --watch rejects non-filetree buckets.
-	seedSrv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           dataDir,
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	seedSrv, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}})
 	if err != nil {
 		t.Fatalf("seed server.New: %v", err)
 	}
@@ -1537,13 +1351,7 @@ func TestServerWatchFailFastValidation(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv, err := newTestServer(t, context.Background(), server.Config{
-				HashingRounds:     hash.MinRounds,
-				DataDir:           dataDir,
-				Watch:             tc.watchSpec,
-				WorkerConcurrency: 1,
-				Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-			})
+			srv, err := newTestServer(t, context.Background(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{Watch: tc.watchSpec, WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}})
 			if err == nil {
 				_ = srv.Close()
 				t.Fatalf("newTestServer(t, Watch=%q) unexpectedly succeeded", tc.watchSpec)
@@ -1570,13 +1378,8 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 
 	// Seed an initial server with a persisted filetree bucket and drop an out-of-band file while stopped.
 	seedSrv, err := newTestServer(t, context.Background(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                dataDir,
-		Dev:                    true,
-		BootstrapAdminUsername: "watchadmin",
-		BootstrapAdminPassword: "watch-secret-pass",
-		WorkerConcurrency:      1,
-		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+		Dev: true, Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "watchadmin", BootstrapAdminPassword: "watch-secret-pass"}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 	})
 	if err != nil {
 		t.Fatalf("seed server.New: %v", err)
@@ -1602,13 +1405,8 @@ func TestServerLiveWatchIndexesDroppedAndDynamicBucketFiles(t *testing.T) {
 	defer cancel()
 
 	srv, err := newTestServer(t, ctx, server.Config{
-		HashingRounds:     hash.MinRounds,
-		DataDir:           dataDir,
-		Dev:               true,
-		Watch:             "*",
-		WatchDebounce:     40 * time.Millisecond,
-		WorkerConcurrency: 1,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+		Dev: true, Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{Watch: "*", WatchDebounce: 40 * time.Millisecond, WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 	})
 	if err != nil {
 		t.Fatalf("watch server.New: %v", err)
@@ -1699,11 +1497,8 @@ func TestServerServeListenerClosesListenerWhenWatcherStartFailsOrCanceled(t *tes
 		dataDir := t.TempDir()
 
 		seedSrv, err := newTestServer(t, context.Background(), server.Config{
-			HashingRounds:     hash.MinRounds,
-			DataDir:           dataDir,
-			Dev:               true,
-			WorkerConcurrency: 1,
-			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+			Dev: true, Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 		})
 		if err != nil {
 			t.Fatalf("seed server.New: %v", err)
@@ -1730,12 +1525,8 @@ func TestServerServeListenerClosesListenerWhenWatcherStartFailsOrCanceled(t *tes
 		}
 
 		srv, err := newTestServer(t, context.Background(), server.Config{
-			HashingRounds:     hash.MinRounds,
-			DataDir:           dataDir,
-			Dev:               true,
-			Watch:             "broken-ft",
-			WorkerConcurrency: 1,
-			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+			Dev: true, Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{Watch: "broken-ft", WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 		})
 		if err != nil {
 			t.Fatalf("server.New: %v", err)
@@ -1765,12 +1556,8 @@ func TestServerServeListenerClosesListenerWhenWatcherStartFailsOrCanceled(t *tes
 	t.Run("canceled context aborts watcher start cleanly and closes listener", func(t *testing.T) {
 		dataDir := t.TempDir()
 		srv, err := newTestServer(t, context.Background(), server.Config{
-			HashingRounds:     hash.MinRounds,
-			DataDir:           dataDir,
-			Dev:               true,
-			Watch:             "*",
-			WorkerConcurrency: 1,
-			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+			Dev: true, Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{Watch: "*", WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 		})
 		if err != nil {
 			t.Fatalf("server.New: %v", err)
@@ -1814,10 +1601,8 @@ func TestServerCloseClosesIdleWebhookConnections(t *testing.T) {
 	defer receiver.Close()
 
 	srv, err := newTestServer(t, t.Context(), server.Config{
-		DataDir:                  t.TempDir(),
-		Dev:                      true,
-		HashingRounds:            hash.MinRounds,
-		DisableBackgroundWorkers: true,
+
+		Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{DisableBackgroundWorkers: true},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)

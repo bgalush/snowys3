@@ -166,6 +166,9 @@ func (fb *FiletreeBackend) Kind() storage.StorageType {
 }
 
 func (fb *FiletreeBackend) WriterGate() *sqlitex.WriterGate {
+	if fb == nil {
+		return nil
+	}
 	return fb.gate
 }
 

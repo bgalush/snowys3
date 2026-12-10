@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/bgalush/snowys3/bootstrap"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/openapi"
 	"github.com/bgalush/snowys3/tests"
 )
@@ -28,7 +29,7 @@ func TestOpenAPISpecEndpointAndRouteCoverage(t *testing.T) {
 		t.Fatalf("unmarshal openapi.Spec: %v", err)
 	}
 
-	app, err := bootstrap.New(bootstrap.Config{DataDir: t.TempDir(), Dev: true})
+	app, err := bootstrap.New(bootstrap.Config{Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}})
 	if err != nil {
 		t.Fatalf("bootstrap.New: %v", err)
 	}

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/services"
@@ -40,7 +41,7 @@ func TestNewWithOptionsFailsFastOnComponentInitErrors(t *testing.T) {
 				DataDir:   root,
 				BackupDir: filepath.Join(root, "backups"),
 			},
-			BackupRetention: -1,
+			Maintenance: snowycfg.MaintenanceConfig{BackupRetention: -1},
 		})(nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "init backups manager") {
 			t.Fatalf("expected backups manager init error, got %v", err)
@@ -55,7 +56,7 @@ func TestNewWithOptionsFailsFastOnComponentInitErrors(t *testing.T) {
 				DataDir: root,
 				// BucketsDir intentionally empty so watch.New fails.
 			},
-			WatchSpec: watch.Spec{Enabled: true, All: true},
+			Maintenance: snowycfg.MaintenanceConfig{WatchSpec: watch.Spec{Enabled: true, All: true}},
 		})(nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "init filetree watcher") {
 			t.Fatalf("expected watcher init error, got %v", err)
@@ -70,7 +71,7 @@ func TestNewWithOptionsFailsFastOnComponentInitErrors(t *testing.T) {
 				DataDir: root,
 			},
 			HasPersistentSecretKey: true,
-			SecretKey:              "not-a-valid-key",
+			Security:               snowycfg.SecurityConfig{SecretKey: "not-a-valid-key"},
 		})(nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "initialize SSE key ring") {
 			t.Fatalf("expected SSE key ring init error, got %v", err)

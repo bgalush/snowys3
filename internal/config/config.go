@@ -27,6 +27,10 @@ type StorageConfig struct {
 	DefaultBucketMaxBytes   int64
 	DefaultBucketMaxObjects int64
 	MultipartTTL            time.Duration
+	// SQLiteSyncOff disables SQLite fsync via _pragma=synchronous(0) (test-only; never expose via CLI flags or env vars).
+	SQLiteSyncOff bool
+	// TemplateDB seeds an empty/missing DB file before opening SQLite (test-only; never expose via CLI flags or env vars).
+	TemplateDB []byte
 }
 
 // HTTPConfig configures HTTP/TLS listeners, routing domains, proxy trust, and shutdown timeouts.
@@ -91,6 +95,8 @@ type MaintenanceConfig struct {
 	WatchSpec                 watch.Spec
 	WatchDebounce             time.Duration
 	DisableBackgroundWorkers  bool
+	// DisableShutdownBackup skips graceful-shutdown SQLite VACUUM INTO snapshots (test-only; never expose via CLI flags or env vars).
+	DisableShutdownBackup bool
 }
 
 // TelemetryConfig configures logging, Prometheus metrics exposure, and outbound webhook transport/delivery.

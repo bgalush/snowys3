@@ -15,6 +15,7 @@ import (
 
 	"github.com/bgalush/snowys3/database/factories"
 	statushandler "github.com/bgalush/snowys3/handlers/status"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage"
@@ -81,13 +82,7 @@ func TestEncryptionRotateAPIZeroDowntimeAndRewrapLifecycle(t *testing.T) {
 	key2 := randomMasterKeyB64(t)
 
 	// Phase 1: Boot with key1, create admin token, encrypted S3 credential, and SSE-S3 object.
-	srv1, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                dataDir,
-		SecretKey:              key1,
-		BootstrapAdminUsername: "rotadmin",
-		BootstrapAdminPassword: "rotadmin-password-123",
-	})
+	srv1, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: key1, BootstrapAdminUsername: "rotadmin", BootstrapAdminPassword: "rotadmin-password-123"}})
 	if err != nil {
 		t.Fatalf("server.New(key1): %v", err)
 	}
@@ -147,12 +142,7 @@ func TestEncryptionRotateAPIZeroDowntimeAndRewrapLifecycle(t *testing.T) {
 	}
 
 	// Phase 2: Restart with key2 + previous=[key1]; verify zero-downtime read + rotate re-wrap.
-	srv2, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:      hash.MinRounds,
-		DataDir:            dataDir,
-		SecretKey:          key2,
-		PreviousSecretKeys: []string{key1},
-	})
+	srv2, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: key2, PreviousSecretKeys: []string{key1}}})
 	if err != nil {
 		t.Fatalf("server.New(key2+key1): %v", err)
 	}
@@ -219,11 +209,7 @@ func TestEncryptionRotateAPIZeroDowntimeAndRewrapLifecycle(t *testing.T) {
 	}
 
 	// Phase 3: Restart with ONLY key2 (key1 removed!) — BOTH objects & cred1 remain readable!
-	srv3, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds: hash.MinRounds,
-		DataDir:       dataDir,
-		SecretKey:     key2,
-	})
+	srv3, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: key2}})
 	if err != nil {
 		t.Fatalf("server.New(key2 only): %v", err)
 	}
@@ -277,13 +263,7 @@ func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
 	key2 := randomMasterKeyB64(t)
 
 	// 1. Seed a valid SSE-S3 object and S3 credential under key1.
-	srv1, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                dataDir,
-		SecretKey:              key1,
-		BootstrapAdminUsername: "rot-bad-admin",
-		BootstrapAdminPassword: "very-strong-password-123",
-	})
+	srv1, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: key1, BootstrapAdminUsername: "rot-bad-admin", BootstrapAdminPassword: "very-strong-password-123"}})
 	if err != nil {
 		t.Fatalf("server.New(1): %v", err)
 	}
@@ -323,12 +303,7 @@ func TestEncryptionRotateReturns422OnMalformedBlobMetadata(t *testing.T) {
 	_ = srv1.Close()
 
 	// 2. Restart with key2 + previous key1 and insert a malformed blob row (id before/after valid row).
-	srv, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:      hash.MinRounds,
-		DataDir:            dataDir,
-		SecretKey:          key2,
-		PreviousSecretKeys: []string{key1},
-	})
+	srv, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: key2, PreviousSecretKeys: []string{key1}}})
 	if err != nil {
 		t.Fatalf("server.New(2): %v", err)
 	}
@@ -400,13 +375,7 @@ func TestScrubberWrongMasterKeySurfacesUnverifiableNotCorrupted(t *testing.T) {
 	keyWrong := randomMasterKeyB64(t)
 
 	// 1. Boot with key1 and write an SSE-S3 object.
-	srv1, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                dataDir,
-		SecretKey:              key1,
-		BootstrapAdminUsername: "scrub-enc-admin",
-		BootstrapAdminPassword: "very-strong-password-123",
-	})
+	srv1, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: key1, BootstrapAdminUsername: "scrub-enc-admin", BootstrapAdminPassword: "very-strong-password-123"}})
 	if err != nil {
 		t.Fatalf("server.New(1): %v", err)
 	}
@@ -427,12 +396,7 @@ func TestScrubberWrongMasterKeySurfacesUnverifiableNotCorrupted(t *testing.T) {
 	_ = srv1.Close()
 
 	// 2. Boot with wrong key (simulating fat-fingered --previous-secret-keys) and run scrubber job.
-	srv2, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds: hash.MinRounds,
-		DataDir:       dataDir,
-		SecretKey:     keyWrong,
-		MetricsPublic: true,
-	})
+	srv2, err := tests.NewServer(t, t.Context(), server.Config{Storage: snowycfg.StorageConfig{DataDir: dataDir}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, SecretKey: keyWrong}, Telemetry: snowycfg.TelemetryConfig{MetricsPublic: true}})
 	if err != nil {
 		t.Fatalf("server.New(2): %v", err)
 	}

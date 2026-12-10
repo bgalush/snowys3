@@ -23,8 +23,8 @@
 
 ## 5. Post-Phase-0 Rebase, Nested Config Structs & Verification
 
-- [ ] 5.1 Fetch and rebase onto `origin/project_retrospective_v1` once Phase 0 merges
-- [ ] 5.2 Create `internal/config` with cohesive nested config structs (`StorageConfig`, `HTTPConfig`, `SecurityConfig`, `AuditConfig`, `MaintenanceConfig`, `TelemetryConfig`) and migrate `cli.ServeConfig`, `server.Config`, `bootstrap.Config`, `services.Options`, `services.Services`, and `tests/integration/harness_test.go`
-- [ ] 5.3 Refactor `internal/server.Server.dispatch` to `gocognit <= 35`
-- [ ] 5.4 Run `mise run check` (`fmt:check`, `vet`, `lint`, `spec:validate`, `test -race`, `build`) and verify zero `gocognit > 35` issues across all touched packages
-- [ ] 5.5 Archive `openspec/changes/v1-storage-and-core-architecture` into `openspec/changes/archive/` and open PR targeting `project_retrospective_v1`
+- [x] 5.1 Fetch and rebase onto `origin/project_retrospective_v1` once Phase 0 merges
+- [x] 5.2 Create `internal/config` with cohesive nested config structs (`StorageConfig`, `HTTPConfig`, `SecurityConfig`, `AuditConfig`, `MaintenanceConfig`, `TelemetryConfig`) and migrate `cli.ServeConfig`, `server.Config`, `bootstrap.Config`, `services.Options`, `services.Services`, and `tests/integration/harness_test.go`
+- [x] 5.3 Refactor `internal/server.Server.dispatch` to `gocognit <= 35`
+- [x] 5.4 Run `mise run check` (`fmt:check`, `vet`, `lint`, `spec:validate`, `test -race`, `build`) and verify zero `gocognit > 35` issues across all touched packages
+- [x] 5.5 Archive `openspec/changes/v1-storage-and-core-architecture` into `openspec/changes/archive/` and open PR targeting `project_retrospective_v1`

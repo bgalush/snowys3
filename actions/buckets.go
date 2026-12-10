@@ -168,7 +168,7 @@ func CreateBucket(ctx context.Context, in CreateBucketInput) (Bucket, error) {
 	if err != nil {
 		return Bucket{}, err
 	}
-	if err := auth.Authorize(ctx, models.CreateBucket(svc.AllowMemberBucketCreate)); err != nil {
+	if err := auth.Authorize(ctx, models.CreateBucket(svc.Security.AllowMemberBucketCreate)); err != nil {
 		return Bucket{}, err
 	}
 	if err := auth.Authorize(ctx, models.AssignBucketOwner(in.Owner)); err != nil {
@@ -447,7 +447,7 @@ func buildCreateBucketInput(ctx context.Context, svc *services.Services, in Crea
 		return storage.CreateBucketInput{}, invalidField("name", "The bucket name is invalid or reserved.")
 	}
 
-	storageType := svc.DefaultBucketType
+	storageType := svc.Storage.DefaultBucketType
 	if !storageType.Valid() {
 		storageType = storage.StorageCAS
 	}
@@ -471,7 +471,7 @@ func buildCreateBucketInput(ctx context.Context, svc *services.Services, in Crea
 	}
 
 	var defaultPAB *storage.PublicAccessBlock
-	if svc.DefaultBlockPublicAccess {
+	if svc.Security.DefaultBlockPublicAccess {
 		if anonAccess != storage.AccessPrivate {
 			return storage.CreateBucketInput{}, auth.Deny("Public bucket access is blocked by the server's default Public Access Block policy.")
 		}
@@ -486,11 +486,11 @@ func buildCreateBucketInput(ctx context.Context, svc *services.Services, in Crea
 		corsRules = *in.CORSRules
 	}
 
-	maxBytes, err := resolveBucketQuotaValue(ctx, "max_bytes", svc.DefaultBucketMaxBytes, in.SetMaxBytes, in.MaxBytes)
+	maxBytes, err := resolveBucketQuotaValue(ctx, "max_bytes", svc.Storage.DefaultBucketMaxBytes, in.SetMaxBytes, in.MaxBytes)
 	if err != nil {
 		return storage.CreateBucketInput{}, err
 	}
-	maxObjects, err := resolveBucketQuotaValue(ctx, "max_objects", svc.DefaultBucketMaxObjects, in.SetMaxObjects, in.MaxObjects)
+	maxObjects, err := resolveBucketQuotaValue(ctx, "max_objects", svc.Storage.DefaultBucketMaxObjects, in.SetMaxObjects, in.MaxObjects)
 	if err != nil {
 		return storage.CreateBucketInput{}, err
 	}

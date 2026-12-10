@@ -23,6 +23,7 @@ import (
 	"github.com/bgalush/snowys3/bootstrap"
 	metricshandler "github.com/bgalush/snowys3/handlers/metrics"
 	"github.com/bgalush/snowys3/internal/audit"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	imetrics "github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/notifications"
@@ -41,85 +42,15 @@ const (
 )
 
 type Config struct {
-	DataDir                string
-	DBDir                  string
-	CASDir                 string
-	BucketsDir             string
-	BackupDir              string
-	ListenAddr             string
-	PublicURL              string
-	S3Domain               string
-	WebsiteDomain          string
-	WebsiteCustomDomains   []string
-	SecretKey              string
-	PreviousSecretKeys     []string
-	BootstrapAdminUsername string
-	BootstrapAdminPassword string
-	BootstrapStderr        io.Writer
-	AllowedHosts           []string
-	TrustedProxies         []string
-	TLSCert                string
-	TLSKey                 string
-	MetricsPublic          bool
-	Dev                    bool
-	WorkerConcurrency      int
-	// HashingRounds overrides the bcrypt cost factor when > 0 (test-only; never expose via CLI flags or env vars).
-	HashingRounds            int
-	DisableBackgroundWorkers bool
-	// DisableShutdownBackup skips graceful-shutdown SQLite VACUUM INTO snapshots (test-only; never expose via CLI flags or env vars).
-	DisableShutdownBackup bool
-	// SQLiteSyncOff disables SQLite fsync via _pragma=synchronous(0) (test-only; never expose via CLI flags or env vars).
-	SQLiteSyncOff bool
-	// TemplateDB seeds an empty/missing DB file before opening SQLite (test-only; never expose via CLI flags or env vars).
-	TemplateDB                []byte
-	DefaultBucketType         storage.StorageType
-	AllowMemberBucketCreate   bool
-	DefaultBlockPublicAccess  bool
-	MemoryMaxBytes            int64
-	DiskMaxBytes              int64
-	DiskMinFreeBytes          int64
-	DefaultBucketMaxBytes     int64
-	DefaultBucketMaxObjects   int64
-	MultipartTTL              time.Duration
-	ScrubberInterval          time.Duration
-	ScrubberBudgetBytesPerSec float64
-	BackupInterval            time.Duration
-	BackupRetention           int
-	LifecycleInterval         time.Duration
-	Watch                     string
-	WatchDebounce             time.Duration
-	ShutdownTimeout           time.Duration
-	ShutdownBackupTimeout     time.Duration
-	LogLevel                  string
-	LogFormat                 string
-	LogWriter                 io.Writer
-	Logger                    *slog.Logger
-	AuditLevel                string
-	AuditMode                 string
-	AuditLogPath              string
-	AuditStdout               bool
-	AuditLogMaxSize           *int64
-	AuditLogMaxBackups        *int
-	AuditLogMaxAge            *time.Duration
-	AuditLogCompress          *bool
-	AuditRedactPII            string
-	AuditStdoutWriter         io.Writer
-	AuditSinks                []audit.Sink
-	AuditDispatcher           *audit.Dispatcher
-	WebhookAllowedCIDRs       []string
-	WebhookAllowHTTP          *bool
-	WebhookTimeout            time.Duration
-	WebhookQueueSize          int
-	WebhookConcurrency        int
-	WebhookBackoffs           []time.Duration
-	WebhookClient             *webhook.Client
-	NotificationDispatcher    *notifications.Dispatcher
-	AuditWebhookURL           string
-	AuditWebhookSecret        string
-	AuditWebhookToken         string
-	AuditWebhookBatchSize     int
-	AuditWebhookFlushInterval time.Duration
-	S3Handler                 http.Handler
+	Dev             bool
+	Storage         snowycfg.StorageConfig
+	HTTP            snowycfg.HTTPConfig
+	Security        snowycfg.SecurityConfig
+	Audit           snowycfg.AuditConfig
+	Maintenance     snowycfg.MaintenanceConfig
+	Telemetry       snowycfg.TelemetryConfig
+	BootstrapStderr io.Writer
+	S3Handler       http.Handler
 }
 
 type Server struct {
@@ -150,45 +81,45 @@ type Server struct {
 }
 
 func New(ctx context.Context, cfg Config) (*Server, error) {
-	if cfg.DataDir == "" && cfg.DBDir == "" {
+	if cfg.Storage.DataDir == "" && cfg.Storage.DBDir == "" {
 		return nil, errors.New("DataDir is required")
 	}
 
-	tlsCfg, err := loadTLSConfig(cfg.TLSCert, cfg.TLSKey)
+	tlsCfg, err := loadTLSConfig(cfg.HTTP.TLSCert, cfg.HTTP.TLSKey)
 	if err != nil {
 		return nil, err
 	}
 
-	trustedProxies := cfg.TrustedProxies
+	trustedProxies := cfg.HTTP.TrustedProxies
 	if trustedProxies == nil {
 		trustedProxies = bootstrap.DefaultTrustedProxies()
 	}
 
-	proxyResolver, err := NewProxyResolver(trustedProxies, cfg.PublicURL)
+	proxyResolver, err := NewProxyResolver(trustedProxies, cfg.HTTP.PublicURL)
 	if err != nil {
 		return nil, err
 	}
 
-	s3Domain := strings.ToLower(strings.Trim(strings.TrimSpace(cfg.S3Domain), "."))
-	if err := ValidatePublicURLAndS3Domain(cfg.PublicURL, s3Domain); err != nil {
+	s3Domain := strings.ToLower(strings.Trim(strings.TrimSpace(cfg.HTTP.S3Domain), "."))
+	if err := ValidatePublicURLAndS3Domain(cfg.HTTP.PublicURL, s3Domain); err != nil {
 		return nil, err
 	}
-	websiteDomain, websiteCustomList, err := ValidateWebsiteRoutingConfig(cfg.PublicURL, s3Domain, cfg.WebsiteDomain, cfg.WebsiteCustomDomains)
+	websiteDomain, websiteCustomList, err := ValidateWebsiteRoutingConfig(cfg.HTTP.PublicURL, s3Domain, cfg.HTTP.WebsiteDomain, cfg.HTTP.WebsiteCustomDomains)
 	if err != nil {
 		return nil, err
 	}
 
-	watchSpec, err := watch.ParseSpec(cfg.Watch)
+	watchSpec, err := watch.ParseSpec(cfg.Maintenance.Watch)
 	if err != nil {
 		return nil, err
 	}
 
 	dirs, err := layout.Resolve(layout.Options{
-		DataDir:    cfg.DataDir,
-		DBDir:      cfg.DBDir,
-		CASDir:     cfg.CASDir,
-		BucketsDir: cfg.BucketsDir,
-		BackupDir:  cfg.BackupDir,
+		DataDir:    cfg.Storage.DataDir,
+		DBDir:      cfg.Storage.DBDir,
+		CASDir:     cfg.Storage.CASDir,
+		BucketsDir: cfg.Storage.BucketsDir,
+		BackupDir:  cfg.Storage.BackupDir,
 	})
 	if err != nil {
 		return nil, err
@@ -203,147 +134,43 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 
-	seededFreshFromTemplate, err := sqlitex.SeedDBIfEmpty(dirs.DBPath(), cfg.TemplateDB)
+	seededFreshFromTemplate, err := sqlitex.SeedDBIfEmpty(dirs.DBPath(), cfg.Storage.TemplateDB)
 	if err != nil {
 		_ = lock.Release()
 		return nil, fmt.Errorf("seed template sqlite db: %w", err)
 	}
 
+	storageCfg := cfg.Storage
+	storageCfg.DataDir = dirs.DataDir
+	storageCfg.DBDir = dirs.DBDir
+	storageCfg.CASDir = dirs.CASDir
+	storageCfg.BucketsDir = dirs.BucketsDir
+	storageCfg.BackupDir = dirs.BackupDir
+
+	httpCfg := cfg.HTTP
+	httpCfg.S3Domain = s3Domain
+	httpCfg.TrustedProxies = trustedProxies
+
+	maintCfg := cfg.Maintenance
+	maintCfg.WatchSpec = watchSpec
+
 	app, err := bootstrap.New(bootstrap.Config{
-		DataDir:                   dirs.DataDir,
-		DBDir:                     dirs.DBDir,
-		CASDir:                    dirs.CASDir,
-		BucketsDir:                dirs.BucketsDir,
-		BackupDir:                 dirs.BackupDir,
-		ListenAddr:                cfg.ListenAddr,
-		PublicURL:                 cfg.PublicURL,
-		S3Domain:                  s3Domain,
-		SecretKey:                 cfg.SecretKey,
-		PreviousSecretKeys:        cfg.PreviousSecretKeys,
-		AllowedHosts:              cfg.AllowedHosts,
-		TrustedProxies:            trustedProxies,
-		Dev:                       cfg.Dev,
-		WorkerConcurrency:         cfg.WorkerConcurrency,
-		HashingRounds:             cfg.HashingRounds,
-		SQLiteSyncOff:             cfg.SQLiteSyncOff,
-		TemplateDB:                cfg.TemplateDB,
-		DefaultBucketType:         cfg.DefaultBucketType,
-		AllowMemberBucketCreate:   cfg.AllowMemberBucketCreate,
-		DefaultBlockPublicAccess:  cfg.DefaultBlockPublicAccess,
-		MemoryMaxBytes:            cfg.MemoryMaxBytes,
-		DiskMaxBytes:              cfg.DiskMaxBytes,
-		DiskMinFreeBytes:          cfg.DiskMinFreeBytes,
-		DefaultBucketMaxBytes:     cfg.DefaultBucketMaxBytes,
-		DefaultBucketMaxObjects:   cfg.DefaultBucketMaxObjects,
-		MultipartTTL:              cfg.MultipartTTL,
-		ScrubberInterval:          cfg.ScrubberInterval,
-		ScrubberBudgetBytesPerSec: cfg.ScrubberBudgetBytesPerSec,
-		BackupInterval:            cfg.BackupInterval,
-		BackupRetention:           cfg.BackupRetention,
-		LifecycleInterval:         cfg.LifecycleInterval,
-		WatchSpec:                 watchSpec,
-		WatchDebounce:             cfg.WatchDebounce,
-		MetricsPublic:             cfg.MetricsPublic,
-		LogLevel:                  cfg.LogLevel,
-		LogFormat:                 cfg.LogFormat,
-		LogWriter:                 cfg.LogWriter,
-		Logger:                    cfg.Logger,
-		AuditLevel:                cfg.AuditLevel,
-		AuditMode:                 cfg.AuditMode,
-		AuditLogPath:              cfg.AuditLogPath,
-		AuditStdout:               cfg.AuditStdout,
-		AuditLogMaxSize:           cfg.AuditLogMaxSize,
-		AuditLogMaxBackups:        cfg.AuditLogMaxBackups,
-		AuditLogMaxAge:            cfg.AuditLogMaxAge,
-		AuditLogCompress:          cfg.AuditLogCompress,
-		AuditRedactPII:            cfg.AuditRedactPII,
-		AuditStdoutWriter:         cfg.AuditStdoutWriter,
-		AuditSinks:                cfg.AuditSinks,
-		AuditDispatcher:           cfg.AuditDispatcher,
-		WebhookAllowedCIDRs:       cfg.WebhookAllowedCIDRs,
-		WebhookAllowHTTP:          cfg.WebhookAllowHTTP,
-		WebhookTimeout:            cfg.WebhookTimeout,
-		WebhookQueueSize:          cfg.WebhookQueueSize,
-		WebhookConcurrency:        cfg.WebhookConcurrency,
-		WebhookBackoffs:           cfg.WebhookBackoffs,
-		WebhookClient:             cfg.WebhookClient,
-		NotificationDispatcher:    cfg.NotificationDispatcher,
-		AuditWebhookURL:           cfg.AuditWebhookURL,
-		AuditWebhookSecret:        cfg.AuditWebhookSecret,
-		AuditWebhookToken:         cfg.AuditWebhookToken,
-		AuditWebhookBatchSize:     cfg.AuditWebhookBatchSize,
-		AuditWebhookFlushInterval: cfg.AuditWebhookFlushInterval,
+		Dev:         cfg.Dev,
+		Storage:     storageCfg,
+		HTTP:        httpCfg,
+		Security:    cfg.Security,
+		Audit:       cfg.Audit,
+		Maintenance: maintCfg,
+		Telemetry:   cfg.Telemetry,
 	})
 	if err != nil {
 		_ = lock.Release()
 		return nil, fmt.Errorf("init control plane: %w", err)
 	}
 
-	resolvedLogger := cfg.Logger
-	var metricsReg *imetrics.Registry
-	var auditDisp *audit.Dispatcher
-	var notifDisp *notifications.Dispatcher
-	var webhookClient *webhook.Client
-	if svc := services.From(app.Context(ctx)); svc != nil {
-		if svc.Logger != nil {
-			resolvedLogger = svc.Logger
-		}
-		metricsReg = svc.Metrics
-		auditDisp = svc.Audit
-		notifDisp = svc.Notifications
-		webhookClient = svc.WebhookClient
-	}
-	if resolvedLogger == nil {
-		resolvedLogger = slog.Default()
-	}
-	if metricsReg == nil {
-		metricsReg = imetrics.NewRegistry()
-	}
-	if auditDisp == nil {
-		auditDisp = audit.NewNoopDispatcher()
-	}
-
-	cleanupOnErr := func() {
-		if notifDisp != nil && cfg.NotificationDispatcher == nil {
-			drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = notifDisp.Close(drainCtx)
-			cancel()
-		}
-		_ = app.Close()
-		if cfg.AuditDispatcher == nil {
-			_ = auditDisp.Close()
-		}
-		if webhookClient != nil && cfg.WebhookClient == nil {
-			webhookClient.CloseIdleConnections()
-		}
-		_ = lock.Release()
-	}
-
-	if !seededFreshFromTemplate {
-		if err := bootstrap.Migrate(ctx, app); err != nil {
-			cleanupOnErr()
-			return nil, fmt.Errorf("run migrations: %w", err)
-		}
-	}
-
-	if err := actions.EnsureStartupBootstrap(app.Context(ctx), actions.StartupBootstrapConfig{
-		Dev:                    cfg.Dev,
-		BootstrapAdminUsername: cfg.BootstrapAdminUsername,
-		BootstrapAdminPassword: cfg.BootstrapAdminPassword,
-		Stderr:                 cfg.BootstrapStderr,
-		Logger:                 resolvedLogger,
-	}); err != nil {
-		cleanupOnErr()
-		return nil, fmt.Errorf("startup bootstrap: %w", err)
-	}
-
-	if err := runStartupOrphanSweep(ctx, app, resolvedLogger); err != nil {
-		cleanupOnErr()
-		return nil, err
-	}
-
-	if err := validateStartupWatchTargets(ctx, app, watchSpec); err != nil {
-		cleanupOnErr()
+	rt := resolveRuntimeServices(ctx, app, cfg)
+	if err := runServerStartupChecks(ctx, app, cfg, watchSpec, rt.logger, seededFreshFromTemplate); err != nil {
+		cleanupFailedServerInit(app, cfg, rt, lock)
 		return nil, err
 	}
 
@@ -351,19 +178,19 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		App:                  app,
 		Dirs:                 dirs,
 		ProxyResolver:        proxyResolver,
-		Metrics:              metricsReg,
-		Audit:                auditDisp,
-		Notifications:        notifDisp,
-		Logger:               resolvedLogger,
+		Metrics:              rt.metrics,
+		Audit:                rt.audit,
+		Notifications:        rt.notifications,
+		Logger:               rt.logger,
 		cfg:                  cfg,
 		s3Domain:             s3Domain,
 		websiteDomain:        websiteDomain,
 		websiteCustomDomains: makeHostSet(websiteCustomList),
-		allowedHosts:         makeHostSet(cfg.AllowedHosts),
-		primaryControlHosts:  buildPrimaryControlHostSet(cfg.ListenAddr, cfg.PublicURL, s3Domain),
-		metricsHandler:       metricshandler.HandlerWithClientIP(cfg.MetricsPublic, metricsReg, proxyResolver.ClientIP),
+		allowedHosts:         makeHostSet(cfg.HTTP.AllowedHosts),
+		primaryControlHosts:  buildPrimaryControlHostSet(cfg.HTTP.ListenAddr, cfg.HTTP.PublicURL, s3Domain),
+		metricsHandler:       metricshandler.HandlerWithClientIP(cfg.Telemetry.MetricsPublic, rt.metrics, proxyResolver.ClientIP),
 		tlsConfig:            tlsCfg,
-		webhookClient:        webhookClient,
+		webhookClient:        rt.webhookClient,
 		lock:                 lock,
 	}
 	s3Cfg := s3.Config{
@@ -372,8 +199,8 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		RequestScheme: proxyResolver.EffectiveScheme,
 		ClientIP:      proxyResolver.ClientIP,
 		DevMode:       cfg.Dev,
-		Audit:         auditDisp,
-		Logger:        resolvedLogger,
+		Audit:         rt.audit,
+		Logger:        rt.logger,
 	}
 	if cfg.S3Handler != nil {
 		srv.s3Handler = cfg.S3Handler
@@ -384,6 +211,81 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	srv.Handler = http.HandlerFunc(srv.dispatch)
 
 	return srv, nil
+}
+
+type runtimeServices struct {
+	logger        *slog.Logger
+	metrics       *imetrics.Registry
+	audit         *audit.Dispatcher
+	notifications *notifications.Dispatcher
+	webhookClient *webhook.Client
+}
+
+func resolveRuntimeServices(ctx context.Context, app *laravel.App, cfg Config) runtimeServices {
+	rt := runtimeServices{logger: cfg.Telemetry.Logger}
+	if svc := services.From(app.Context(ctx)); svc != nil {
+		if svc.Logger != nil {
+			rt.logger = svc.Logger
+		}
+		rt.metrics = svc.Metrics
+		rt.audit = svc.Audit
+		rt.notifications = svc.Notifications
+		rt.webhookClient = svc.WebhookClient
+	}
+	if rt.logger == nil {
+		rt.logger = slog.Default()
+	}
+	if rt.metrics == nil {
+		rt.metrics = imetrics.NewRegistry()
+	}
+	if rt.audit == nil {
+		rt.audit = audit.NewNoopDispatcher()
+	}
+	return rt
+}
+
+func cleanupFailedServerInit(app *laravel.App, cfg Config, rt runtimeServices, lock *layout.FileLock) {
+	if rt.notifications != nil && cfg.Telemetry.NotificationDispatcher == nil {
+		drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = rt.notifications.Close(drainCtx)
+		cancel()
+	}
+	_ = app.Close()
+	if cfg.Audit.Dispatcher == nil {
+		_ = rt.audit.Close()
+	}
+	if rt.webhookClient != nil && cfg.Telemetry.WebhookClient == nil {
+		rt.webhookClient.CloseIdleConnections()
+	}
+	_ = lock.Release()
+}
+
+func runServerStartupChecks(
+	ctx context.Context,
+	app *laravel.App,
+	cfg Config,
+	watchSpec watch.Spec,
+	logger *slog.Logger,
+	seededFreshFromTemplate bool,
+) error {
+	if !seededFreshFromTemplate {
+		if err := bootstrap.Migrate(ctx, app); err != nil {
+			return fmt.Errorf("run migrations: %w", err)
+		}
+	}
+	if err := actions.EnsureStartupBootstrap(app.Context(ctx), actions.StartupBootstrapConfig{
+		Dev:                    cfg.Dev,
+		BootstrapAdminUsername: cfg.Security.BootstrapAdminUsername,
+		BootstrapAdminPassword: cfg.Security.BootstrapAdminPassword,
+		Stderr:                 cfg.BootstrapStderr,
+		Logger:                 logger,
+	}); err != nil {
+		return fmt.Errorf("startup bootstrap: %w", err)
+	}
+	if err := runStartupOrphanSweep(ctx, app, logger); err != nil {
+		return err
+	}
+	return validateStartupWatchTargets(ctx, app, watchSpec)
 }
 
 // ValidatePublicURLAndS3Domain rejects configurations where publicURL is a subdomain
@@ -551,8 +453,8 @@ func (s *Server) ReopenAudit() error {
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		var notifErr, appErr, auditErr, lockErr error
-		if s.Notifications != nil && s.cfg.NotificationDispatcher == nil {
-			timeout := s.cfg.ShutdownTimeout
+		if s.Notifications != nil && s.cfg.Telemetry.NotificationDispatcher == nil {
+			timeout := s.cfg.HTTP.ShutdownTimeout
 			if timeout <= 0 {
 				timeout = defaultShutdownTimeout
 			}
@@ -563,10 +465,10 @@ func (s *Server) Close() error {
 		if s.App != nil {
 			appErr = s.App.Close()
 		}
-		if s.Audit != nil && s.cfg.AuditDispatcher == nil {
+		if s.Audit != nil && s.cfg.Audit.Dispatcher == nil {
 			auditErr = s.Audit.Close()
 		}
-		if s.webhookClient != nil && s.cfg.WebhookClient == nil {
+		if s.webhookClient != nil && s.cfg.Telemetry.WebhookClient == nil {
 			s.webhookClient.CloseIdleConnections()
 		}
 		if s.lock != nil {
@@ -596,72 +498,18 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 
 	reqHost := normalizeRequestHost(r.Host)
 
-	// 2. Primary Control Plane / bare s3-domain / loopback hosts never route to Website.
-	if !s.isPrimaryControlHost(reqHost) {
-		// 3. <bucket>.<website-domain> and bare <website-domain> -> Website Handler (never exposes /snowy*).
-		if webBucket, isWebsiteVH := extractVirtualHostedBucket(r.Host, s.websiteDomain); isWebsiteVH {
-			s.serveWebsite(w, r, webBucket, nil)
-			return
-		}
-		if s.websiteDomain != "" && reqHost == s.websiteDomain {
-			s.serveWebsite(w, r, "", nil)
-			return
-		}
-
-		// 4. Exact-FQDN custom domain authorized by --website-custom-domains or --allowed-hosts.
-		_, inCustomDomains := s.websiteCustomDomains[reqHost]
-		_, inAllowedHosts := s.allowedHosts[reqHost]
-		if reqHost != "" && (inCustomDomains || inAllowedHosts) {
-			if naming.ValidBucketName(reqHost) && s.App != nil {
-				appCtx := s.App.Context(r.Context())
-				if svc := services.From(appCtx); svc != nil && svc.Store != nil {
-					if bkt, err := svc.Store.GetBucket(appCtx, reqHost); err == nil && bkt.WebsiteConfig != nil {
-						s.serveWebsite(w, r, bkt.Name, &bkt)
-						return
-					}
-				}
-			}
-			// A host explicitly listed ONLY in --website-custom-domains must never fall through to Control Plane.
-			if inCustomDomains && !inAllowedHosts {
-				s.serveWebsite(w, r, reqHost, nil)
-				return
-			}
-		}
-	}
-
-	rawPath := r.URL.Path
-
-	if rawPath == "/snowy" || strings.HasPrefix(rawPath, "/snowy/") {
-		if isReservedSnowyS3Request(r, rawPath) {
-			s.Metrics.RecordHTTP(imetrics.PlaneS3, w, r, func(w http.ResponseWriter, r *http.Request) {
-				s3.WriteError(w, r, s3.NewError(http.StatusBadRequest, "InvalidBucketName", "The bucket name 'snowy' is reserved."), "")
-			})
-			return
-		}
-
-		if rawPath == "/snowy/healthz" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-			s.Metrics.RecordHTTP(imetrics.PlaneProbe, w, r, s.handleHealthz)
-			return
-		}
-		if rawPath == "/snowy/readyz" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-			s.Metrics.RecordHTTP(imetrics.PlaneProbe, w, r, s.handleReadyz)
-			return
-		}
-		if rawPath == "/snowy/metrics" {
-			s.serveMetrics(w, r)
-			return
-		}
-
-		s.Metrics.RecordHTTP(imetrics.PlaneControl, w, r, func(w http.ResponseWriter, r *http.Request) {
-			s.App.ServeHTTP(w, s.ProxyResolver.SanitizeForwardedRequest(r))
-		})
+	// 2-4. Non-primary hosts may route to Static Website Hosting (never exposes /snowy*).
+	if !s.isPrimaryControlHost(reqHost) && s.tryServeWebsiteHost(w, r, reqHost) {
 		return
 	}
 
-	if rawPath == "/" && r.Method == http.MethodGet &&
-		r.Header.Get("Authorization") == "" &&
-		r.URL.RawQuery == "" &&
-		prefersHTML(r.Header.Get("Accept")) {
+	rawPath := r.URL.Path
+	if rawPath == "/snowy" || strings.HasPrefix(rawPath, "/snowy/") {
+		s.dispatchSnowyPath(w, r, rawPath)
+		return
+	}
+
+	if shouldRedirectRootToSnowy(r, rawPath) {
 		s.Metrics.RecordHTTP(imetrics.PlaneControl, w, r, func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/snowy", http.StatusFound)
 		})
@@ -669,6 +517,93 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.serveS3(w, r)
+}
+
+func (s *Server) tryServeWebsiteHost(w http.ResponseWriter, r *http.Request, reqHost string) bool {
+	// 3. <bucket>.<website-domain> and bare <website-domain> -> Website Handler (never exposes /snowy*).
+	if webBucket, isWebsiteVH := extractVirtualHostedBucket(r.Host, s.websiteDomain); isWebsiteVH {
+		s.serveWebsite(w, r, webBucket, nil)
+		return true
+	}
+	if s.websiteDomain != "" && reqHost == s.websiteDomain {
+		s.serveWebsite(w, r, "", nil)
+		return true
+	}
+
+	// 4. Exact-FQDN custom domain authorized by --website-custom-domains or --allowed-hosts.
+	return s.tryServeCustomDomainWebsite(w, r, reqHost)
+}
+
+func (s *Server) tryServeCustomDomainWebsite(w http.ResponseWriter, r *http.Request, reqHost string) bool {
+	if reqHost == "" {
+		return false
+	}
+	_, inCustomDomains := s.websiteCustomDomains[reqHost]
+	_, inAllowedHosts := s.allowedHosts[reqHost]
+	if !inCustomDomains && !inAllowedHosts {
+		return false
+	}
+
+	if bkt, ok := s.lookupWebsiteBucket(r.Context(), reqHost); ok {
+		s.serveWebsite(w, r, bkt.Name, &bkt)
+		return true
+	}
+	// A host explicitly listed ONLY in --website-custom-domains must never fall through to Control Plane.
+	if inCustomDomains && !inAllowedHosts {
+		s.serveWebsite(w, r, reqHost, nil)
+		return true
+	}
+	return false
+}
+
+func (s *Server) lookupWebsiteBucket(ctx context.Context, reqHost string) (storage.Bucket, bool) {
+	if !naming.ValidBucketName(reqHost) || s.App == nil {
+		return storage.Bucket{}, false
+	}
+	appCtx := s.App.Context(ctx)
+	svc := services.From(appCtx)
+	if svc == nil || svc.Store == nil {
+		return storage.Bucket{}, false
+	}
+	bkt, err := svc.Store.GetBucket(appCtx, reqHost)
+	if err != nil || bkt.WebsiteConfig == nil {
+		return storage.Bucket{}, false
+	}
+	return bkt, true
+}
+
+func (s *Server) dispatchSnowyPath(w http.ResponseWriter, r *http.Request, rawPath string) {
+	if isReservedSnowyS3Request(r, rawPath) {
+		s.Metrics.RecordHTTP(imetrics.PlaneS3, w, r, func(w http.ResponseWriter, r *http.Request) {
+			s3.WriteError(w, r, s3.NewError(http.StatusBadRequest, "InvalidBucketName", "The bucket name 'snowy' is reserved."), "")
+		})
+		return
+	}
+
+	isProbeMethod := r.Method == http.MethodGet || r.Method == http.MethodHead
+	if rawPath == "/snowy/healthz" && isProbeMethod {
+		s.Metrics.RecordHTTP(imetrics.PlaneProbe, w, r, s.handleHealthz)
+		return
+	}
+	if rawPath == "/snowy/readyz" && isProbeMethod {
+		s.Metrics.RecordHTTP(imetrics.PlaneProbe, w, r, s.handleReadyz)
+		return
+	}
+	if rawPath == "/snowy/metrics" {
+		s.serveMetrics(w, r)
+		return
+	}
+
+	s.Metrics.RecordHTTP(imetrics.PlaneControl, w, r, func(w http.ResponseWriter, r *http.Request) {
+		s.App.ServeHTTP(w, s.ProxyResolver.SanitizeForwardedRequest(r))
+	})
+}
+
+func shouldRedirectRootToSnowy(r *http.Request, rawPath string) bool {
+	return rawPath == "/" && r.Method == http.MethodGet &&
+		r.Header.Get("Authorization") == "" &&
+		r.URL.RawQuery == "" &&
+		prefersHTML(r.Header.Get("Accept"))
 }
 
 func (s *Server) isPrimaryControlHost(reqHost string) bool {
@@ -896,7 +831,7 @@ func loadTLSConfig(certPath, keyPath string) (*tls.Config, error) {
 }
 
 func (s *Server) Serve(ctx context.Context) error {
-	ln, err := net.Listen("tcp", s.cfg.ListenAddr)
+	ln, err := net.Listen("tcp", s.cfg.HTTP.ListenAddr)
 	if err != nil {
 		return err
 	}
@@ -925,10 +860,10 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	}
 
 	var bgWG sync.WaitGroup
-	if !s.cfg.DisableBackgroundWorkers {
+	if !s.cfg.Maintenance.DisableBackgroundWorkers {
 		bgWG.Go(func() {
 			runBackgroundTask(bgCtx, s.logger(), "queue worker", func(runCtx context.Context) error {
-				return bootstrap.RunWorker(runCtx, s.App, s.cfg.WorkerConcurrency)
+				return bootstrap.RunWorker(runCtx, s.App, s.cfg.Maintenance.WorkerConcurrency)
 			})
 		})
 		bgWG.Go(func() {
@@ -981,7 +916,7 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 		cancelReqs()
 	case <-ctx.Done():
 		s.logger().Info("snowys3 server shutting down")
-		timeout := s.cfg.ShutdownTimeout
+		timeout := s.cfg.HTTP.ShutdownTimeout
 		if timeout <= 0 {
 			timeout = defaultShutdownTimeout
 		}
@@ -1031,9 +966,9 @@ func (s *Server) logStartupSummary(ctx context.Context, ln net.Listener) {
 	var defaultBucketType string
 	if s.App != nil {
 		if svc := services.From(s.App.Context(ctx)); svc != nil {
-			logLevel = svc.LogLevel
-			logFormat = svc.LogFormat
-			defaultBucketType = string(svc.DefaultBucketType)
+			logLevel = svc.Telemetry.LogLevel
+			logFormat = svc.Telemetry.LogFormat
+			defaultBucketType = string(svc.Storage.DefaultBucketType)
 		}
 	}
 	s.logger().InfoContext(ctx, "snowys3 server started",
@@ -1047,7 +982,7 @@ func (s *Server) logStartupSummary(ctx context.Context, ln net.Listener) {
 		"audit_mode", string(auditSnap.Mode),
 		"audit_redact_pii", string(auditSnap.RedactPII),
 		"audit_sinks", auditSnap.Sinks,
-		"watch_enabled", strings.TrimSpace(s.cfg.Watch) != "",
+		"watch_enabled", strings.TrimSpace(s.cfg.Maintenance.Watch) != "",
 	)
 }
 
@@ -1056,15 +991,15 @@ func (s *Server) logger() *slog.Logger {
 		if s.Logger != nil {
 			return s.Logger
 		}
-		if s.cfg.Logger != nil {
-			return s.cfg.Logger
+		if s.cfg.Telemetry.Logger != nil {
+			return s.cfg.Telemetry.Logger
 		}
 	}
 	return slog.Default()
 }
 
 func (s *Server) runShutdownBackup() {
-	if s.cfg.Dev || s.cfg.DisableShutdownBackup || s.App == nil {
+	if s.cfg.Dev || s.cfg.Maintenance.DisableShutdownBackup || s.App == nil {
 		return
 	}
 	svc := services.From(s.App.Context(context.Background()))
@@ -1072,7 +1007,7 @@ func (s *Server) runShutdownBackup() {
 		return
 	}
 
-	timeout := s.cfg.ShutdownBackupTimeout
+	timeout := s.cfg.HTTP.ShutdownBackupTimeout
 	if timeout <= 0 {
 		timeout = defaultShutdownBackupTimeout
 	}

@@ -20,6 +20,7 @@ import (
 
 	"github.com/bgalush/snowys3/bootstrap"
 	"github.com/bgalush/snowys3/internal/backups"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/restore"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
@@ -30,14 +31,16 @@ import (
 func setupMigratedStore(t *testing.T, dirs layout.Dirs) (*laravel.App, context.Context, *storage.Store) {
 	t.Helper()
 	app, err := bootstrap.New(bootstrap.Config{
-		DataDir:       dirs.DataDir,
-		DBDir:         dirs.DBDir,
-		CASDir:        dirs.CASDir,
-		BucketsDir:    dirs.BucketsDir,
-		BackupDir:     dirs.BackupDir,
-		Dev:           true,
-		SQLiteSyncOff: true,
-		TemplateDB:    testutil.MustTemplateDBBytes(t),
+		Dev: true,
+		Storage: snowycfg.StorageConfig{
+			DataDir:       dirs.DataDir,
+			DBDir:         dirs.DBDir,
+			CASDir:        dirs.CASDir,
+			BucketsDir:    dirs.BucketsDir,
+			BackupDir:     dirs.BackupDir,
+			SQLiteSyncOff: true,
+			TemplateDB:    testutil.MustTemplateDBBytes(t),
+		},
 	})
 	if err != nil {
 		t.Fatalf("bootstrap.New: %v", err)

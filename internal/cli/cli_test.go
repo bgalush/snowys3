@@ -92,25 +92,25 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("defaults ResolveServeConfig: %v", err)
 	}
-	if cfg.ListenAddr != "127.0.0.1:9000" ||
+	if cfg.HTTP.ListenAddr != "127.0.0.1:9000" ||
 		cfg.Dev ||
-		cfg.DataDir != "./data" ||
-		cfg.DefaultBucketType != "cas" ||
-		cfg.WorkerConcurrency != 4 ||
-		!cfg.AllowMemberBucketCreate ||
-		cfg.MemoryMaxBytes != 512<<20 ||
-		cfg.DiskMaxBytes != 0 ||
-		cfg.DiskMinFreeBytes != 1<<30 ||
-		cfg.DefaultBucketMaxBytes != 0 ||
-		cfg.DefaultBucketMaxObjects != 0 ||
-		cfg.MultipartTTL != 168*time.Hour ||
-		cfg.ScrubberInterval != 24*time.Hour ||
+		cfg.Storage.DataDir != "./data" ||
+		cfg.Storage.DefaultBucketType != "cas" ||
+		cfg.Maintenance.WorkerConcurrency != 4 ||
+		!cfg.Security.AllowMemberBucketCreate ||
+		cfg.Storage.MemoryMaxBytes != 512<<20 ||
+		cfg.Storage.DiskMaxBytes != 0 ||
+		cfg.Storage.DiskMinFreeBytes != 1<<30 ||
+		cfg.Storage.DefaultBucketMaxBytes != 0 ||
+		cfg.Storage.DefaultBucketMaxObjects != 0 ||
+		cfg.Storage.MultipartTTL != 168*time.Hour ||
+		cfg.Maintenance.ScrubberInterval != 24*time.Hour ||
 		cfg.ScrubberBudget.Bytes != 100<<20 ||
 		cfg.ScrubberBudget.Per != time.Minute ||
-		cfg.BackupInterval != 24*time.Hour ||
-		cfg.BackupRetention != 7 ||
-		cfg.MetricsPublic ||
-		!slices.Equal(cfg.TrustedProxies, []string{"127.0.0.1/8", "::1/128"}) {
+		cfg.Maintenance.BackupInterval != 24*time.Hour ||
+		cfg.Maintenance.BackupRetention != 7 ||
+		cfg.Telemetry.MetricsPublic ||
+		!slices.Equal(cfg.HTTP.TrustedProxies, []string{"127.0.0.1/8", "::1/128"}) {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 
@@ -127,16 +127,16 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("env ResolveServeConfig: %v", err)
 	}
-	if !cfg.Dev || cfg.DefaultBucketType != "memory" || cfg.DBDir != "/nvme/db" {
+	if !cfg.Dev || cfg.Storage.DefaultBucketType != "memory" || cfg.Storage.DBDir != "/nvme/db" {
 		t.Fatalf("unexpected dev/split env config: %+v", cfg)
 	}
-	if cfg.SecretKey != "super-secret-value-at-least-32-chars!!" {
-		t.Fatalf("SecretKey from _FILE = %q", cfg.SecretKey)
+	if cfg.Security.SecretKey != "super-secret-value-at-least-32-chars!!" {
+		t.Fatalf("SecretKey from _FILE = %q", cfg.Security.SecretKey)
 	}
-	if cfg.BootstrapAdminPassword != "hunter2-secret" {
-		t.Fatalf("BootstrapAdminPassword from _FILE = %q", cfg.BootstrapAdminPassword)
+	if cfg.Security.BootstrapAdminPassword != "hunter2-secret" {
+		t.Fatalf("BootstrapAdminPassword from _FILE = %q", cfg.Security.BootstrapAdminPassword)
 	}
-	if cfg.MultipartTTL != 7*24*time.Hour || !cfg.MetricsPublic {
+	if cfg.Storage.MultipartTTL != 7*24*time.Hour || !cfg.Telemetry.MetricsPublic {
 		t.Fatalf("unexpected ttl/metrics: %+v", cfg)
 	}
 
@@ -160,13 +160,13 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("precedence ResolveServeConfig: %v", err)
 	}
-	if cfg.ListenAddr != ":8080" ||
-		cfg.AllowMemberBucketCreate ||
-		cfg.SecretKey != "flag-secret" ||
-		cfg.DefaultBucketType != "cas" ||
-		cfg.Watch != "photos" ||
-		!slices.Equal(cfg.AllowedHosts, []string{"nas.local", "192.168.1.50"}) ||
-		cfg.TrustedProxies == nil || len(cfg.TrustedProxies) != 0 {
+	if cfg.HTTP.ListenAddr != ":8080" ||
+		cfg.Security.AllowMemberBucketCreate ||
+		cfg.Security.SecretKey != "flag-secret" ||
+		cfg.Storage.DefaultBucketType != "cas" ||
+		cfg.Maintenance.Watch != "photos" ||
+		!slices.Equal(cfg.HTTP.AllowedHosts, []string{"nas.local", "192.168.1.50"}) ||
+		cfg.HTTP.TrustedProxies == nil || len(cfg.HTTP.TrustedProxies) != 0 {
 		t.Fatalf("precedence failed: %+v", cfg)
 	}
 	if len(cfg.UnimplementedOverrides) != 0 {
@@ -178,7 +178,7 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("watch all ResolveServeConfig: %v", err)
 	}
-	if cfgWatchAll.Watch != "*" || len(cfgWatchAll.TrustedProxies) != 0 || len(cfgWatchAll.UnimplementedOverrides) != 0 {
+	if cfgWatchAll.Maintenance.Watch != "*" || len(cfgWatchAll.HTTP.TrustedProxies) != 0 || len(cfgWatchAll.UnimplementedOverrides) != 0 {
 		t.Fatalf("unexpected watch-all / empty trusted-proxies config: %+v", cfgWatchAll)
 	}
 
@@ -186,7 +186,7 @@ func TestServeConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("watch CSV ResolveServeConfig: %v", err)
 	}
-	if cfgWatchCSV.Watch != "photos,media" || len(cfgWatchCSV.UnimplementedOverrides) != 0 {
+	if cfgWatchCSV.Maintenance.Watch != "photos,media" || len(cfgWatchCSV.UnimplementedOverrides) != 0 {
 		t.Fatalf("unexpected watch CSV config: %+v", cfgWatchCSV)
 	}
 }
@@ -360,24 +360,24 @@ func TestServeAllFlagsActivated(t *testing.T) {
 	if len(cfg.UnimplementedOverrides) != 0 {
 		t.Fatalf("activated server flags unexpectedly flagged unimplemented: %v", cfg.UnimplementedOverrides)
 	}
-	if cfg.DefaultBucketType != "filetree" ||
-		cfg.Watch != "photos,media" ||
-		cfg.MemoryMaxBytes != 256<<20 ||
-		cfg.DiskMaxBytes != 2<<30 ||
-		cfg.DiskMinFreeBytes != 512<<20 ||
-		cfg.DefaultBucketMaxBytes != 100<<20 ||
-		cfg.DefaultBucketMaxObjects != 500 ||
-		cfg.MultipartTTL != 48*time.Hour ||
-		cfg.ScrubberInterval != 12*time.Hour ||
+	if cfg.Storage.DefaultBucketType != "filetree" ||
+		cfg.Maintenance.Watch != "photos,media" ||
+		cfg.Storage.MemoryMaxBytes != 256<<20 ||
+		cfg.Storage.DiskMaxBytes != 2<<30 ||
+		cfg.Storage.DiskMinFreeBytes != 512<<20 ||
+		cfg.Storage.DefaultBucketMaxBytes != 100<<20 ||
+		cfg.Storage.DefaultBucketMaxObjects != 500 ||
+		cfg.Storage.MultipartTTL != 48*time.Hour ||
+		cfg.Maintenance.ScrubberInterval != 12*time.Hour ||
 		cfg.ScrubberBudget.Bytes != 50<<20 ||
 		cfg.ScrubberBudget.Per != time.Minute ||
-		cfg.BackupInterval != 6*time.Hour ||
-		cfg.BackupRetention != 3 ||
-		cfg.LifecycleInterval != 30*time.Minute ||
-		cfg.BootstrapAdminUsername != "admin" ||
-		cfg.BootstrapAdminPassword != "secret-pass" ||
-		cfg.AllowMemberBucketCreate ||
-		!cfg.MetricsPublic {
+		cfg.Maintenance.BackupInterval != 6*time.Hour ||
+		cfg.Maintenance.BackupRetention != 3 ||
+		cfg.Maintenance.LifecycleInterval != 30*time.Minute ||
+		cfg.Security.BootstrapAdminUsername != "admin" ||
+		cfg.Security.BootstrapAdminPassword != "secret-pass" ||
+		cfg.Security.AllowMemberBucketCreate ||
+		!cfg.Telemetry.MetricsPublic {
 		t.Fatalf("unexpected parsed storage/auth/metrics/maintenance/watch config: %+v", cfg)
 	}
 
@@ -395,7 +395,7 @@ func TestServeAllFlagsActivated(t *testing.T) {
 	if len(cfgZero.UnimplementedOverrides) != 0 {
 		t.Fatalf("zero maintenance flags unexpectedly flagged unimplemented: %v", cfgZero.UnimplementedOverrides)
 	}
-	if cfgZero.ScrubberInterval != 0 || cfgZero.ScrubberBudget.Bytes != 0 || cfgZero.BackupInterval != 0 || cfgZero.BackupRetention != 0 || cfgZero.LifecycleInterval != 0 {
+	if cfgZero.Maintenance.ScrubberInterval != 0 || cfgZero.ScrubberBudget.Bytes != 0 || cfgZero.Maintenance.BackupInterval != 0 || cfgZero.Maintenance.BackupRetention != 0 || cfgZero.Maintenance.LifecycleInterval != 0 {
 		t.Fatalf("unexpected zero maintenance config: %+v", cfgZero)
 	}
 }
@@ -419,8 +419,8 @@ func TestServeConfigPreviousSecretKeysPrecedenceAndRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveServeConfigFromFlags(file): %v", err)
 	}
-	if len(cfg.PreviousSecretKeys) != 2 || cfg.PreviousSecretKeys[0] != kPrev1 || cfg.PreviousSecretKeys[1] != kPrev2 {
-		t.Fatalf("PreviousSecretKeys = %v, want [kPrev1 kPrev2]", cfg.PreviousSecretKeys)
+	if len(cfg.Security.PreviousSecretKeys) != 2 || cfg.Security.PreviousSecretKeys[0] != kPrev1 || cfg.Security.PreviousSecretKeys[1] != kPrev2 {
+		t.Fatalf("PreviousSecretKeys = %v, want [kPrev1 kPrev2]", cfg.Security.PreviousSecretKeys)
 	}
 
 	// 2. Requires --secret-key to be set.

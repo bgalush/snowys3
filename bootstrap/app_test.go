@@ -14,6 +14,7 @@ import (
 	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/bootstrap"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/services"
 )
@@ -23,7 +24,7 @@ func TestRelativeDataDirAvoidsDoubleJoinAndUsesDBSubdir(t *testing.T) {
 	t.Chdir(workDir)
 
 	app, err := bootstrap.New(bootstrap.Config{
-		DataDir: "./data",
+		Storage: snowycfg.StorageConfig{DataDir: "./data"},
 		Dev:     true,
 	})
 	if err != nil {
@@ -63,25 +64,27 @@ func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
 	dbDir := filepath.Join(base, "nvme-db")
 
 	if _, err := bootstrap.New(bootstrap.Config{
-		DataDir:   filepath.Join(base, "data"),
-		SecretKey: "too-short",
+		Storage:  snowycfg.StorageConfig{DataDir: filepath.Join(base, "data")},
+		Security: snowycfg.SecurityConfig{SecretKey: "too-short"},
 	}); err == nil {
 		t.Fatal("expected error for short raw SecretKey")
 	}
 
 	if _, err := bootstrap.New(bootstrap.Config{
-		DataDir:   filepath.Join(base, "data"),
-		SecretKey: "base64:not-valid-base64!!!",
+		Storage:  snowycfg.StorageConfig{DataDir: filepath.Join(base, "data")},
+		Security: snowycfg.SecurityConfig{SecretKey: "base64:not-valid-base64!!!"},
 	}); err == nil {
 		t.Fatal("expected error for invalid base64 SecretKey")
 	}
 
 	validKey := crypt.GenerateKey(crypt.AES256CBC)
 	app, err := bootstrap.New(bootstrap.Config{
-		DataDir:       filepath.Join(base, "data"),
-		DBDir:         dbDir,
-		SecretKey:     validKey,
-		SQLiteSyncOff: true,
+		Storage: snowycfg.StorageConfig{
+			DataDir:       filepath.Join(base, "data"),
+			DBDir:         dbDir,
+			SQLiteSyncOff: true,
+		},
+		Security: snowycfg.SecurityConfig{SecretKey: validKey},
 	})
 	if err != nil {
 		t.Fatalf("bootstrap.New split volume: %v", err)
@@ -103,8 +106,8 @@ func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
 
 	// Also accept a 64-char hex key and hex:-prefixed key cleanly, while rejecting arbitrary passphrases.
 	appHex, err := bootstrap.New(bootstrap.Config{
-		DataDir:   filepath.Join(base, "data-hex"),
-		SecretKey: strings.Repeat("a", 64),
+		Storage:  snowycfg.StorageConfig{DataDir: filepath.Join(base, "data-hex")},
+		Security: snowycfg.SecurityConfig{SecretKey: strings.Repeat("a", 64)},
 	})
 	if err != nil {
 		t.Fatalf("bootstrap.New hex key: %v", err)
@@ -112,8 +115,8 @@ func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
 	_ = appHex.Close()
 
 	appHexPrefixed, err := bootstrap.New(bootstrap.Config{
-		DataDir:   filepath.Join(base, "data-hex-prefixed"),
-		SecretKey: "hex:" + strings.Repeat("b", 64),
+		Storage:  snowycfg.StorageConfig{DataDir: filepath.Join(base, "data-hex-prefixed")},
+		Security: snowycfg.SecurityConfig{SecretKey: "hex:" + strings.Repeat("b", 64)},
 	})
 	if err != nil {
 		t.Fatalf("bootstrap.New hex: key: %v", err)
@@ -121,8 +124,8 @@ func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
 	_ = appHexPrefixed.Close()
 
 	if _, err := bootstrap.New(bootstrap.Config{
-		DataDir:   filepath.Join(base, "data-bad-passphrase"),
-		SecretKey: "this-is-a-long-non-hex-passphrase-that-should-be-rejected",
+		Storage:  snowycfg.StorageConfig{DataDir: filepath.Join(base, "data-bad-passphrase")},
+		Security: snowycfg.SecurityConfig{SecretKey: "this-is-a-long-non-hex-passphrase-that-should-be-rejected"},
 	}); err == nil {
 		t.Fatal("expected error for arbitrary non-hex passphrase SecretKey")
 	}
@@ -131,10 +134,12 @@ func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
 func TestProductionTrustHostsAndTrustedProxies(t *testing.T) {
 	t.Parallel()
 	app, err := bootstrap.New(bootstrap.Config{
-		DataDir:    t.TempDir(),
-		ListenAddr: "127.0.0.1:9000",
-		PublicURL:  "https://s3.example.test",
-		Dev:        false,
+		Storage: snowycfg.StorageConfig{DataDir: t.TempDir()},
+		HTTP: snowycfg.HTTPConfig{
+			ListenAddr: "127.0.0.1:9000",
+			PublicURL:  "https://s3.example.test",
+		},
+		Dev: false,
 	})
 	if err != nil {
 		t.Fatalf("bootstrap.New: %v", err)
@@ -195,21 +200,25 @@ func TestAllowedHostsAndPublicURLS3DomainOverlap(t *testing.T) {
 	t.Parallel()
 	// Overlapping public-url subdomain under s3-domain is rejected.
 	if _, err := bootstrap.New(bootstrap.Config{
-		DataDir:   t.TempDir(),
-		PublicURL: "https://console.s3.example.test",
-		S3Domain:  "s3.example.test",
+		Storage: snowycfg.StorageConfig{DataDir: t.TempDir()},
+		HTTP: snowycfg.HTTPConfig{
+			PublicURL: "https://console.s3.example.test",
+			S3Domain:  "s3.example.test",
+		},
 	}); err == nil {
 		t.Fatal("expected error when PublicURL is a subdomain of S3Domain")
 	}
 
 	// Explicit AllowedHosts permits LAN hostnames on wildcard :9000 listener in production.
 	app, err := bootstrap.New(bootstrap.Config{
-		DataDir:      t.TempDir(),
-		ListenAddr:   ":9000",
-		PublicURL:    "https://s3.example.test",
-		S3Domain:     "s3.example.test",
-		AllowedHosts: []string{"nas.local", "192.168.1.50"},
-		Dev:          false,
+		Storage: snowycfg.StorageConfig{DataDir: t.TempDir()},
+		HTTP: snowycfg.HTTPConfig{
+			ListenAddr:   ":9000",
+			PublicURL:    "https://s3.example.test",
+			S3Domain:     "s3.example.test",
+			AllowedHosts: []string{"nas.local", "192.168.1.50"},
+		},
+		Dev: false,
 	})
 	if err != nil {
 		t.Fatalf("bootstrap.New with AllowedHosts and apex PublicURL: %v", err)
@@ -241,7 +250,7 @@ func TestDefaultHashingRoundsPreservesProductionCost(t *testing.T) {
 	t.Parallel()
 
 	prodApp, err := bootstrap.New(bootstrap.Config{
-		DataDir: t.TempDir(),
+		Storage: snowycfg.StorageConfig{DataDir: t.TempDir()},
 		Dev:     false,
 	})
 	if err != nil {
@@ -264,9 +273,9 @@ func TestDefaultHashingRoundsPreservesProductionCost(t *testing.T) {
 	}
 
 	fastApp, err := bootstrap.New(bootstrap.Config{
-		DataDir:       t.TempDir(),
-		Dev:           false,
-		HashingRounds: hash.MinRounds,
+		Storage:  snowycfg.StorageConfig{DataDir: t.TempDir()},
+		Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds},
+		Dev:      false,
 	})
 	if err != nil {
 		t.Fatalf("bootstrap.New(MinRounds): %v", err)
@@ -289,9 +298,9 @@ func TestDefaultHashingRoundsPreservesProductionCost(t *testing.T) {
 
 	for _, badRounds := range []int{-1, hash.MinRounds - 1, hash.MaxRounds + 1} {
 		if _, err := bootstrap.New(bootstrap.Config{
-			DataDir:       t.TempDir(),
-			Dev:           false,
-			HashingRounds: badRounds,
+			Storage:  snowycfg.StorageConfig{DataDir: t.TempDir()},
+			Security: snowycfg.SecurityConfig{HashingRounds: badRounds},
+			Dev:      false,
 		}); err == nil {
 			t.Fatalf("bootstrap.New(HashingRounds=%d) succeeded, want error", badRounds)
 		}
@@ -304,9 +313,9 @@ func TestNewFailsFastOnServicesBuildError(t *testing.T) {
 	t.Run("backups manager constructor error propagates through bootstrap.New", func(t *testing.T) {
 		t.Parallel()
 		_, err := bootstrap.New(bootstrap.Config{
-			DataDir:         t.TempDir(),
-			Dev:             true,
-			BackupRetention: -1,
+			Storage:     snowycfg.StorageConfig{DataDir: t.TempDir()},
+			Maintenance: snowycfg.MaintenanceConfig{BackupRetention: -1},
+			Dev:         true,
 		})
 		if err == nil || !strings.Contains(err.Error(), "init backups manager") {
 			t.Fatalf("bootstrap.New(BackupRetention=-1) err = %v, want init backups manager error", err)
@@ -316,9 +325,9 @@ func TestNewFailsFastOnServicesBuildError(t *testing.T) {
 	t.Run("watcher constructor error propagates through bootstrap.New", func(t *testing.T) {
 		t.Parallel()
 		_, err := bootstrap.New(bootstrap.Config{
-			DataDir:   t.TempDir(),
-			Dev:       true,
-			WatchSpec: watch.Spec{Enabled: true}, // enabled without All or Buckets
+			Storage:     snowycfg.StorageConfig{DataDir: t.TempDir()},
+			Maintenance: snowycfg.MaintenanceConfig{WatchSpec: watch.Spec{Enabled: true}}, // enabled without All or Buckets
+			Dev:         true,
 		})
 		if err == nil || !strings.Contains(err.Error(), "init filetree watcher") {
 			t.Fatalf("bootstrap.New(invalid WatchSpec) err = %v, want init filetree watcher error", err)

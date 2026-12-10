@@ -16,6 +16,7 @@ import (
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/backups"
 	"github.com/bgalush/snowys3/internal/build"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/maintenance"
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/notifications"
@@ -35,95 +36,62 @@ import (
 const defaultMultipartTTL = 7 * 24 * time.Hour
 
 type Options struct {
-	Dirs                      layout.Dirs
-	HasPersistentSecretKey    bool
-	SecretKey                 string
-	PreviousSecretKeys        []string
-	S3SecretCodec             *s3auth.SecretCodec
-	WebhookSecretCodec        *webhook.SecretCodec
-	SSEKeyRing                *sse.KeyRing
-	RotateMu                  *sync.Mutex
-	Dev                       bool
-	WriterGate                *sqlitex.WriterGate
-	Quota                     *quota.Manager
-	CAS                       *cas.Backend
-	Filetree                  *filetree.FiletreeBackend
-	Memory                    *memory.Backend
-	Store                     *storage.Store
-	DefaultBucketType         storage.StorageType
-	AllowMemberBucketCreate   bool
-	DefaultBlockPublicAccess  bool
-	MemoryMaxBytes            int64
-	DiskMaxBytes              int64
-	DiskMinFreeBytes          int64
-	DefaultBucketMaxBytes     int64
-	DefaultBucketMaxObjects   int64
-	MultipartTTL              time.Duration
-	ScrubberInterval          time.Duration
-	ScrubberBudgetBytesPerSec float64
-	BackupInterval            time.Duration
-	BackupRetention           int
-	LifecycleInterval         time.Duration
-	Sweeper                   *maintenance.Sweeper
-	Scrubber                  *maintenance.Scrubber
-	Backups                   *backups.Manager
-	WatchSpec                 watch.Spec
-	WatchDebounce             time.Duration
-	Watcher                   *watch.Watcher
-	MetricsPublic             bool
-	Metrics                   *metrics.Registry
-	Audit                     *audit.Dispatcher
-	LogLevel                  string
-	LogFormat                 string
-	Logger                    *slog.Logger
-	WebhookClient             *webhook.Client
-	WebhookQueueSize          int
-	WebhookConcurrency        int
-	WebhookBackoffs           []time.Duration
-	Notifications             *notifications.Dispatcher
+	Dev                    bool
+	Dirs                   layout.Dirs
+	HasPersistentSecretKey bool
+	Storage                snowycfg.StorageConfig
+	Security               snowycfg.SecurityConfig
+	Maintenance            snowycfg.MaintenanceConfig
+	Telemetry              snowycfg.TelemetryConfig
+
+	S3SecretCodec      *s3auth.SecretCodec
+	WebhookSecretCodec *webhook.SecretCodec
+	SSEKeyRing         *sse.KeyRing
+	RotateMu           *sync.Mutex
+	WriterGate         *sqlitex.WriterGate
+	Quota              *quota.Manager
+	CAS                *cas.Backend
+	Filetree           *filetree.FiletreeBackend
+	Memory             *memory.Backend
+	Store              *storage.Store
+	Sweeper            *maintenance.Sweeper
+	Scrubber           *maintenance.Scrubber
+	Backups            *backups.Manager
+	Watcher            *watch.Watcher
+	Audit              *audit.Dispatcher
 }
 
 type Services struct {
-	DataDir                   string
-	Dirs                      layout.Dirs
-	Version                   string
-	HasPersistentSecretKey    bool
-	S3SecretCodec             *s3auth.SecretCodec
-	WebhookSecretCodec        *webhook.SecretCodec
-	SSEKeyRing                *sse.KeyRing
-	RotateMu                  *sync.Mutex
-	Dev                       bool
-	WriterGate                *sqlitex.WriterGate
-	Quota                     *quota.Manager
-	CAS                       *cas.Backend
-	Filetree                  *filetree.FiletreeBackend
-	Memory                    *memory.Backend
-	Store                     *storage.Store
-	DefaultBucketType         storage.StorageType
-	AllowMemberBucketCreate   bool
-	DefaultBlockPublicAccess  bool
-	DefaultBucketMaxBytes     int64
-	DefaultBucketMaxObjects   int64
-	MultipartTTL              time.Duration
-	ScrubberInterval          time.Duration
-	ScrubberBudgetBytesPerSec float64
-	BackupInterval            time.Duration
-	BackupRetention           int
-	LifecycleInterval         time.Duration
-	Sweeper                   *maintenance.Sweeper
-	Scrubber                  *maintenance.Scrubber
-	Backups                   *backups.Manager
-	WatchSpec                 watch.Spec
-	WatchDebounce             time.Duration
-	Watcher                   *watch.Watcher
-	MetricsPublic             bool
-	Metrics                   *metrics.Registry
-	Audit                     *audit.Dispatcher
-	LogLevel                  string
-	LogFormat                 string
-	Logger                    *slog.Logger
-	WebhookClient             *webhook.Client
-	Notifications             *notifications.Dispatcher
+	DataDir                string
+	Dirs                   layout.Dirs
+	Version                string
+	Dev                    bool
+	HasPersistentSecretKey bool
+
+	Storage     snowycfg.StorageConfig
+	Security    snowycfg.SecurityConfig
+	Maintenance snowycfg.MaintenanceConfig
+	Telemetry   snowycfg.TelemetryConfig
+
+	S3SecretCodec      *s3auth.SecretCodec
+	WebhookSecretCodec *webhook.SecretCodec
+	SSEKeyRing         *sse.KeyRing
+	RotateMu           *sync.Mutex
+	WriterGate         *sqlitex.WriterGate
+	Quota              *quota.Manager
+	CAS                *cas.Backend
+	Filetree           *filetree.FiletreeBackend
+	Memory             *memory.Backend
+	Store              *storage.Store
+	Sweeper            *maintenance.Sweeper
+	Scrubber           *maintenance.Scrubber
+	Backups            *backups.Manager
+	Watcher            *watch.Watcher
+	Metrics            *metrics.Registry
+	Audit              *audit.Dispatcher
+	Logger             *slog.Logger
+	WebhookClient      *webhook.Client
+	Notifications      *notifications.Dispatcher
 
 	app *atomic.Pointer[laravel.App]
 }
@@ -172,7 +140,7 @@ func Build(opts Options) (Services, error) {
 		gate = sqlitex.NewWriterGate()
 	}
 
-	ttl := opts.MultipartTTL
+	ttl := opts.Storage.MultipartTTL
 	if ttl <= 0 {
 		ttl = defaultMultipartTTL
 	}
@@ -194,11 +162,11 @@ func Build(opts Options) (Services, error) {
 	if err != nil {
 		return Services{}, err
 	}
-	reg := opts.Metrics
+	reg := opts.Telemetry.Metrics
 	if reg == nil {
 		reg = metrics.NewRegistry()
 	}
-	logger := opts.Logger
+	logger := opts.Telemetry.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -206,13 +174,13 @@ func Build(opts Options) (Services, error) {
 	if auditDisp == nil {
 		auditDisp = audit.NewNoopDispatcher()
 	}
-	sweeper := initSweeper(opts, casB, ftB)
-	scrubber := initScrubber(opts, casB, ftB, reg)
-	backupMgr, err := initBackups(opts, dirs, qm)
+	sweeper := initSweeper(opts, casB, ftB, logger)
+	scrubber := initScrubber(opts, casB, ftB, reg, logger)
+	backupMgr, err := initBackups(opts, dirs, qm, logger)
 	if err != nil {
 		return Services{}, err
 	}
-	watcher, err := initWatcher(opts, dirs, gate, store)
+	watcher, err := initWatcher(opts, dirs, gate, store, logger)
 	if err != nil {
 		return Services{}, err
 	}
@@ -223,58 +191,66 @@ func Build(opts Options) (Services, error) {
 	}
 	appPtr := new(atomic.Pointer[laravel.App])
 	webhookClient := initWebhookClient(opts)
-	notifDisp := opts.Notifications
+	notifDisp := opts.Telemetry.NotificationDispatcher
 	if notifDisp == nil {
 		notifDisp = initNotificationsDispatcher(opts, appPtr, webhookClient, webhookCodec, reg, logger)
 	}
 
+	storageCfg := opts.Storage
+	storageCfg.DataDir = dirs.DataDir
+	storageCfg.DBDir = dirs.DBDir
+	storageCfg.CASDir = dirs.CASDir
+	storageCfg.BucketsDir = dirs.BucketsDir
+	storageCfg.BackupDir = dirs.BackupDir
+	storageCfg.DefaultBucketType = resolveDefaultBucketType(opts)
+	storageCfg.MultipartTTL = ttl
+	storageCfg.TemplateDB = nil
+
+	telemetryCfg := opts.Telemetry
+	telemetryCfg.Logger = logger
+	telemetryCfg.Metrics = reg
+	telemetryCfg.WebhookClient = webhookClient
+	telemetryCfg.NotificationDispatcher = notifDisp
+
 	return Services{
-		DataDir:                   dirs.DataDir,
-		Dirs:                      dirs,
-		Version:                   build.Version,
-		HasPersistentSecretKey:    opts.HasPersistentSecretKey,
-		S3SecretCodec:             codec,
-		WebhookSecretCodec:        webhookCodec,
-		SSEKeyRing:                keyRing,
-		RotateMu:                  rotateMu,
-		Dev:                       opts.Dev,
-		WriterGate:                gate,
-		Quota:                     qm,
-		CAS:                       casB,
-		Filetree:                  ftB,
-		Memory:                    memB,
-		Store:                     store,
-		DefaultBucketType:         resolveDefaultBucketType(opts),
-		AllowMemberBucketCreate:   opts.AllowMemberBucketCreate,
-		DefaultBlockPublicAccess:  opts.DefaultBlockPublicAccess,
-		DefaultBucketMaxBytes:     opts.DefaultBucketMaxBytes,
-		DefaultBucketMaxObjects:   opts.DefaultBucketMaxObjects,
-		MultipartTTL:              ttl,
-		ScrubberInterval:          opts.ScrubberInterval,
-		ScrubberBudgetBytesPerSec: opts.ScrubberBudgetBytesPerSec,
-		BackupInterval:            opts.BackupInterval,
-		BackupRetention:           opts.BackupRetention,
-		LifecycleInterval:         opts.LifecycleInterval,
-		Sweeper:                   sweeper,
-		Scrubber:                  scrubber,
-		Backups:                   backupMgr,
-		WatchSpec:                 opts.WatchSpec,
-		Watcher:                   watcher,
-		MetricsPublic:             opts.MetricsPublic,
-		Metrics:                   reg,
-		Audit:                     auditDisp,
-		LogLevel:                  opts.LogLevel,
-		LogFormat:                 opts.LogFormat,
-		Logger:                    logger,
-		WebhookClient:             webhookClient,
-		Notifications:             notifDisp,
-		app:                       appPtr,
+		DataDir:                dirs.DataDir,
+		Dirs:                   dirs,
+		Version:                build.Version,
+		Dev:                    opts.Dev,
+		HasPersistentSecretKey: opts.HasPersistentSecretKey,
+		Storage:                storageCfg,
+		Security: snowycfg.SecurityConfig{
+			AllowMemberBucketCreate:  opts.Security.AllowMemberBucketCreate,
+			DefaultBlockPublicAccess: opts.Security.DefaultBlockPublicAccess,
+		},
+		Maintenance:        opts.Maintenance,
+		Telemetry:          telemetryCfg,
+		S3SecretCodec:      codec,
+		WebhookSecretCodec: webhookCodec,
+		SSEKeyRing:         keyRing,
+		RotateMu:           rotateMu,
+		WriterGate:         gate,
+		Quota:              qm,
+		CAS:                casB,
+		Filetree:           ftB,
+		Memory:             memB,
+		Store:              store,
+		Sweeper:            sweeper,
+		Scrubber:           scrubber,
+		Backups:            backupMgr,
+		Watcher:            watcher,
+		Metrics:            reg,
+		Audit:              auditDisp,
+		Logger:             logger,
+		WebhookClient:      webhookClient,
+		Notifications:      notifDisp,
+		app:                appPtr,
 	}, nil
 }
 
 func initWebhookClient(opts Options) *webhook.Client {
-	if opts.WebhookClient != nil {
-		return opts.WebhookClient
+	if opts.Telemetry.WebhookClient != nil {
+		return opts.Telemetry.WebhookClient
 	}
 	var allowed []netip.Prefix
 	if opts.Dev {
@@ -298,8 +274,8 @@ func resolveDirs(dirs layout.Dirs, basePath string) (layout.Dirs, error) {
 }
 
 func resolveDefaultBucketType(opts Options) storage.StorageType {
-	if opts.DefaultBucketType.Valid() {
-		return opts.DefaultBucketType
+	if opts.Storage.DefaultBucketType.Valid() {
+		return opts.Storage.DefaultBucketType
 	}
 	if opts.Dev {
 		return storage.StorageMemory
@@ -312,9 +288,9 @@ func initQuotaManager(opts Options, dirs layout.Dirs) *quota.Manager {
 		return opts.Quota
 	}
 	return quota.NewManager(quota.Config{
-		MemoryMaxBytes:   opts.MemoryMaxBytes,
-		DiskMaxBytes:     opts.DiskMaxBytes,
-		DiskMinFreeBytes: opts.DiskMinFreeBytes,
+		MemoryMaxBytes:   opts.Storage.MemoryMaxBytes,
+		DiskMaxBytes:     opts.Storage.DiskMaxBytes,
+		DiskMinFreeBytes: opts.Storage.DiskMinFreeBytes,
 		DBDir:            dirs.DBDir,
 		CASDir:           dirs.CASDir,
 		BucketsDir:       dirs.BucketsDir,
@@ -367,7 +343,17 @@ func initStorage(
 
 	store := opts.Store
 	if store == nil {
-		store = storage.NewStore(casB, ftB, memB)
+		var casCore, ftCore, memCore storage.CoreBackend
+		if casB != nil {
+			casCore = casB
+		}
+		if ftB != nil {
+			ftCore = ftB
+		}
+		if memB != nil {
+			memCore = memB
+		}
+		store = storage.NewStore(casCore, ftCore, memCore)
 	}
 	return casB, ftB, memB, store, nil
 }
@@ -376,8 +362,8 @@ func initSSEKeyRing(opts Options) (*sse.KeyRing, error) {
 	if opts.SSEKeyRing != nil {
 		return opts.SSEKeyRing, nil
 	}
-	if opts.HasPersistentSecretKey && opts.SecretKey != "" {
-		kr, err := sse.NewKeyRing(true, opts.SecretKey, opts.PreviousSecretKeys...)
+	if opts.HasPersistentSecretKey && opts.Security.SecretKey != "" {
+		kr, err := sse.NewKeyRing(true, opts.Security.SecretKey, opts.Security.PreviousSecretKeys...)
 		if err != nil {
 			return nil, fmt.Errorf("services: initialize SSE key ring: %w", err)
 		}
@@ -401,10 +387,10 @@ func initSecretCodec(opts Options) (*s3auth.SecretCodec, error) {
 	if opts.S3SecretCodec != nil {
 		return opts.S3SecretCodec, nil
 	}
-	if opts.HasPersistentSecretKey && opts.SecretKey == "" {
+	if opts.HasPersistentSecretKey && opts.Security.SecretKey == "" {
 		return nil, nil
 	}
-	codec, err := s3auth.NewSecretCodec(opts.HasPersistentSecretKey, opts.SecretKey, opts.PreviousSecretKeys...)
+	codec, err := s3auth.NewSecretCodec(opts.HasPersistentSecretKey, opts.Security.SecretKey, opts.Security.PreviousSecretKeys...)
 	if err != nil {
 		return nil, fmt.Errorf("services: initialize S3 secret codec: %w", err)
 	}
@@ -416,10 +402,10 @@ func initWebhookSecretCodec(opts Options) (*webhook.SecretCodec, error) {
 		return opts.WebhookSecretCodec, nil
 	}
 	if opts.HasPersistentSecretKey {
-		if opts.SecretKey == "" {
+		if opts.Security.SecretKey == "" {
 			return nil, nil
 		}
-		codec, err := webhook.NewSecretCodec(true, opts.SecretKey, opts.PreviousSecretKeys...)
+		codec, err := webhook.NewSecretCodec(true, opts.Security.SecretKey, opts.Security.PreviousSecretKeys...)
 		if err != nil {
 			return nil, fmt.Errorf("services: initialize webhook secret codec: %w", err)
 		}
@@ -439,7 +425,7 @@ func initWebhookSecretCodec(opts Options) (*webhook.SecretCodec, error) {
 	return codec, nil
 }
 
-func initSweeper(opts Options, casB *cas.Backend, ftB *filetree.FiletreeBackend) *maintenance.Sweeper {
+func initSweeper(opts Options, casB *cas.Backend, ftB *filetree.FiletreeBackend, logger *slog.Logger) *maintenance.Sweeper {
 	if opts.Sweeper != nil {
 		return opts.Sweeper
 	}
@@ -450,11 +436,11 @@ func initSweeper(opts Options, casB *cas.Backend, ftB *filetree.FiletreeBackend)
 		CAS:      casB,
 		Filetree: ftB,
 		Audit:    opts.Audit,
-		Logger:   opts.Logger,
+		Logger:   logger,
 	})
 }
 
-func initScrubber(opts Options, casB *cas.Backend, ftB *filetree.FiletreeBackend, reg *metrics.Registry) *maintenance.Scrubber {
+func initScrubber(opts Options, casB *cas.Backend, ftB *filetree.FiletreeBackend, reg *metrics.Registry, logger *slog.Logger) *maintenance.Scrubber {
 	if opts.Scrubber != nil {
 		return opts.Scrubber
 	}
@@ -466,12 +452,12 @@ func initScrubber(opts Options, casB *cas.Backend, ftB *filetree.FiletreeBackend
 		Filetree:          ftB,
 		Metrics:           reg,
 		Audit:             opts.Audit,
-		BudgetBytesPerSec: opts.ScrubberBudgetBytesPerSec,
-		Logger:            opts.Logger,
+		BudgetBytesPerSec: opts.Maintenance.ScrubberBudgetBytesPerSec,
+		Logger:            logger,
 	})
 }
 
-func initBackups(opts Options, dirs layout.Dirs, qm *quota.Manager) (*backups.Manager, error) {
+func initBackups(opts Options, dirs layout.Dirs, qm *quota.Manager, logger *slog.Logger) (*backups.Manager, error) {
 	if opts.Backups != nil {
 		return opts.Backups, nil
 	}
@@ -481,11 +467,11 @@ func initBackups(opts Options, dirs layout.Dirs, qm *quota.Manager) (*backups.Ma
 	mgr, err := backups.New(backups.Config{
 		Dirs:             dirs,
 		Quota:            qm,
-		DiskMinFreeBytes: opts.DiskMinFreeBytes,
-		Retention:        opts.BackupRetention,
+		DiskMinFreeBytes: opts.Storage.DiskMinFreeBytes,
+		Retention:        opts.Maintenance.BackupRetention,
 		DevMode:          opts.Dev,
 		Audit:            opts.Audit,
-		Logger:           opts.Logger,
+		Logger:           logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("services: init backups manager: %w", err)
@@ -493,21 +479,21 @@ func initBackups(opts Options, dirs layout.Dirs, qm *quota.Manager) (*backups.Ma
 	return mgr, nil
 }
 
-func initWatcher(opts Options, dirs layout.Dirs, gate *sqlitex.WriterGate, store *storage.Store) (*watch.Watcher, error) {
+func initWatcher(opts Options, dirs layout.Dirs, gate *sqlitex.WriterGate, store *storage.Store, logger *slog.Logger) (*watch.Watcher, error) {
 	if opts.Watcher != nil {
 		return opts.Watcher, nil
 	}
-	if !opts.WatchSpec.Enabled {
+	if !opts.Maintenance.WatchSpec.Enabled {
 		return nil, nil
 	}
 	w, err := watch.New(watch.Config{
-		Spec:       opts.WatchSpec,
+		Spec:       opts.Maintenance.WatchSpec,
 		Dirs:       dirs,
 		Store:      store,
 		Reconciler: watch.NewFiletreeReconciler(dirs, gate),
-		Debounce:   opts.WatchDebounce,
+		Debounce:   opts.Maintenance.WatchDebounce,
 		Audit:      opts.Audit,
-		Logger:     opts.Logger,
+		Logger:     logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("services: init filetree watcher: %w", err)
@@ -561,7 +547,7 @@ func (s *Services) BackupManager() *backups.Manager {
 // ScheduledBackupsEnabled reports whether periodic scheduled backups are enabled
 // (implements actions.ScheduledBackupsGuard).
 func (s *Services) ScheduledBackupsEnabled() bool {
-	return s != nil && s.BackupInterval > 0
+	return s != nil && s.Maintenance.BackupInterval > 0
 }
 
 // MetricsRegistry returns the shared Prometheus metrics registry (implements metrics.Provider).
@@ -631,9 +617,9 @@ func initNotificationsDispatcher(
 		Client:      client,
 		SecretCodec: codec,
 		Resolver:    resolver,
-		QueueSize:   opts.WebhookQueueSize,
-		Concurrency: opts.WebhookConcurrency,
-		Backoffs:    opts.WebhookBackoffs,
+		QueueSize:   opts.Telemetry.WebhookQueueSize,
+		Concurrency: opts.Telemetry.WebhookConcurrency,
+		Backoffs:    opts.Telemetry.WebhookBackoffs,
 		Metrics:     reg,
 		Logger:      logger,
 	})

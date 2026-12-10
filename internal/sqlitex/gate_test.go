@@ -11,11 +11,12 @@ import (
 	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/bootstrap"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 )
 
 func TestWriterGateSerializesAndAllowsNestedSavepoints(t *testing.T) {
-	app, err := bootstrap.New(bootstrap.Config{DataDir: t.TempDir(), Dev: true})
+	app, err := bootstrap.New(bootstrap.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Dev: true})
 	if err != nil {
 		t.Fatalf("bootstrap.New: %v", err)
 	}
@@ -88,7 +89,7 @@ func TestWriterGateSerializesAndAllowsNestedSavepoints(t *testing.T) {
 }
 
 func TestWriterGateHonorsContextCancellation(t *testing.T) {
-	app, err := bootstrap.New(bootstrap.Config{DataDir: t.TempDir(), Dev: true})
+	app, err := bootstrap.New(bootstrap.Config{Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Dev: true})
 	if err != nil {
 		t.Fatalf("bootstrap.New: %v", err)
 	}

@@ -73,7 +73,7 @@ func (rc *requestContext) handleCreateBucket() error {
 	if err := validateBucketOwnerEnforcedACL(rc.r.Header); err != nil {
 		return err
 	}
-	if err := s3auth.CanCreateBucket(rc.ctx(), cred, rc.svc.AllowMemberBucketCreate); err != nil {
+	if err := s3auth.CanCreateBucket(rc.ctx(), cred, rc.svc.Security.AllowMemberBucketCreate); err != nil {
 		return err
 	}
 	if !naming.ValidBucketName(rc.target.Bucket) {
@@ -93,7 +93,7 @@ func (rc *requestContext) handleCreateBucket() error {
 	}
 
 	var defaultPAB *storage.PublicAccessBlock
-	if rc.svc.DefaultBlockPublicAccess {
+	if rc.svc.Security.DefaultBlockPublicAccess {
 		defaultPAB = storage.BlockAllPublicAccess()
 	}
 
@@ -105,8 +105,8 @@ func (rc *requestContext) handleCreateBucket() error {
 		AnonymousAccess:   storage.AccessPrivate,
 		ObjectLockEnabled: objectLockEnabled,
 		PublicAccessBlock: defaultPAB,
-		MaxBytes:          rc.svc.DefaultBucketMaxBytes,
-		MaxObjects:        rc.svc.DefaultBucketMaxObjects,
+		MaxBytes:          rc.svc.Storage.DefaultBucketMaxBytes,
+		MaxObjects:        rc.svc.Storage.DefaultBucketMaxObjects,
 	})
 	if err != nil {
 		return err
@@ -140,8 +140,8 @@ func resolveCreateBucketType(h http.Header, cred *s3auth.Credential, svc *servic
 	if cred != nil && cred.Model.DefaultBucketType != nil && cred.Model.DefaultBucketType.Valid() {
 		return *cred.Model.DefaultBucketType, nil
 	}
-	if svc != nil && svc.DefaultBucketType.Valid() {
-		return svc.DefaultBucketType, nil
+	if svc != nil && svc.Storage.DefaultBucketType.Valid() {
+		return svc.Storage.DefaultBucketType, nil
 	}
 	return storage.StorageCAS, nil
 }

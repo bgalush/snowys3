@@ -142,6 +142,9 @@ func (b *Backend) CanEncrypt() bool {
 
 // WriterGate exposes the serialized SQLite WriterGate to storage.Store.
 func (b *Backend) WriterGate() *sqlitex.WriterGate {
+	if b == nil {
+		return nil
+	}
 	return b.gate
 }
 

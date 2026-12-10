@@ -30,6 +30,7 @@ import (
 	"go.laravel.com/model"
 
 	"github.com/bgalush/snowys3/bootstrap"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/s3"
 	"github.com/bgalush/snowys3/internal/sigv4"
 	"github.com/bgalush/snowys3/internal/storage"
@@ -63,11 +64,15 @@ type testCred struct {
 func newTestEnv(t *testing.T, cfg s3.Config) *testEnv {
 	t.Helper()
 	app, err := bootstrap.New(bootstrap.Config{
-		DataDir:       t.TempDir(),
-		Dev:           true,
-		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
-		SQLiteSyncOff: true,
-		TemplateDB:    testutil.MustTemplateDBBytes(t),
+		Dev: true,
+		Storage: snowycfg.StorageConfig{
+			DataDir:       t.TempDir(),
+			SQLiteSyncOff: true,
+			TemplateDB:    testutil.MustTemplateDBBytes(t),
+		},
+		Telemetry: snowycfg.TelemetryConfig{
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
 	})
 	if err != nil {
 		t.Fatalf("bootstrap.New: %v", err)
@@ -311,10 +316,10 @@ func crc32cBase64(data []byte) string {
 func TestBucketLifecyclePrecedenceACLVersioningAndMetricsPruning(t *testing.T) {
 	t.Parallel()
 	env := newTestEnv(t, s3.Config{})
-	env.svc.DefaultBucketType = storage.StorageCAS
-	env.svc.DefaultBucketMaxBytes = 1024 * 1024
-	env.svc.DefaultBucketMaxObjects = 50
-	env.svc.AllowMemberBucketCreate = false
+	env.svc.Storage.DefaultBucketType = storage.StorageCAS
+	env.svc.Storage.DefaultBucketMaxBytes = 1024 * 1024
+	env.svc.Storage.DefaultBucketMaxObjects = 50
+	env.svc.Security.AllowMemberBucketCreate = false
 
 	admin := env.createUser("admin-user", models.RoleAdmin)
 	member := env.createUser("member-user", models.RoleMember)
@@ -407,8 +412,8 @@ func TestBucketLifecyclePrecedenceACLVersioningAndMetricsPruning(t *testing.T) {
 		if b.OwnerID == nil || *b.OwnerID != admin.ID {
 			t.Fatalf("bucket %s owner_id = %v, want %d", name, b.OwnerID, admin.ID)
 		}
-		if b.MaxBytes != env.svc.DefaultBucketMaxBytes || b.MaxObjects != env.svc.DefaultBucketMaxObjects {
-			t.Fatalf("bucket %s quotas = (%d,%d), want (%d,%d)", name, b.MaxBytes, b.MaxObjects, env.svc.DefaultBucketMaxBytes, env.svc.DefaultBucketMaxObjects)
+		if b.MaxBytes != env.svc.Storage.DefaultBucketMaxBytes || b.MaxObjects != env.svc.Storage.DefaultBucketMaxObjects {
+			t.Fatalf("bucket %s quotas = (%d,%d), want (%d,%d)", name, b.MaxBytes, b.MaxObjects, env.svc.Storage.DefaultBucketMaxBytes, env.svc.Storage.DefaultBucketMaxObjects)
 		}
 	}
 

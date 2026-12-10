@@ -24,7 +24,7 @@ func TestResolveServeConfigDefaultBlockPublicAccess(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveServeConfig: %v", err)
 		}
-		if cfg.DefaultBlockPublicAccess {
+		if cfg.Security.DefaultBlockPublicAccess {
 			t.Fatal("DefaultBlockPublicAccess = true, want false by default")
 		}
 	})
@@ -45,7 +45,7 @@ func TestResolveServeConfigDefaultBlockPublicAccess(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveServeConfig: %v", err)
 		}
-		if !cfg.DefaultBlockPublicAccess {
+		if !cfg.Security.DefaultBlockPublicAccess {
 			t.Fatal("DefaultBlockPublicAccess = false, want true from env var")
 		}
 	})
@@ -66,7 +66,7 @@ func TestResolveServeConfigDefaultBlockPublicAccess(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveServeConfig: %v", err)
 		}
-		if cfg.DefaultBlockPublicAccess {
+		if cfg.Security.DefaultBlockPublicAccess {
 			t.Fatal("DefaultBlockPublicAccess = true, want false from explicit CLI flag override")
 		}
 	})

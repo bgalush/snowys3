@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 
 	"go.laravel.com/db"
@@ -31,6 +32,10 @@ var (
 
 // NewStore constructs a top-level storage router across the three backend kinds.
 func NewStore(casBackend, filetreeBackend, memoryBackend CoreBackend) *Store {
+	casBackend = normalizeBackend(casBackend)
+	filetreeBackend = normalizeBackend(filetreeBackend)
+	memoryBackend = normalizeBackend(memoryBackend)
+
 	var gate *sqlitex.WriterGate
 	for _, b := range []CoreBackend{casBackend, filetreeBackend, memoryBackend} {
 		if b == nil {
@@ -49,6 +54,17 @@ func NewStore(casBackend, filetreeBackend, memoryBackend CoreBackend) *Store {
 		memory:       memoryBackend,
 		bucketConfig: newSQLiteBucketConfigStore(gate),
 	}
+}
+
+func normalizeBackend(b CoreBackend) CoreBackend {
+	if b == nil {
+		return nil
+	}
+	v := reflect.ValueOf(b)
+	if v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil
+	}
+	return b
 }
 
 // Kind returns the empty StorageType because Store routes across all bucket kinds.
