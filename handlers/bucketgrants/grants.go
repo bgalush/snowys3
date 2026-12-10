@@ -47,12 +47,12 @@ func (f *UpsertGrant) Rules() validation.Rules {
 
 // Index handles GET /snowy/api/v1/buckets/{bucket}/grants.
 func Index(r *web.Request) *web.Response {
-	list, err := actions.ListBucketGrants(r, r.PathValue("bucket"))
+	page, err := actions.ListBucketGrantsPage(r, r.PathValue("bucket"), actions.ExtractPageQuery(r.URL.Query()))
 	if err != nil {
 		return web.Fail(err)
 	}
 
-	return web.JSON(list)
+	return web.JSON(page)
 }
 
 // Upsert handles PUT /snowy/api/v1/buckets/{bucket}/grants/{user}.

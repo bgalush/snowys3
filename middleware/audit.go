@@ -187,6 +187,8 @@ func controlPlaneErrorCode(statusCode int) string {
 		return "NotFound"
 	case statusCode == http.StatusConflict:
 		return "Conflict"
+	case statusCode == http.StatusRequestEntityTooLarge:
+		return "PayloadTooLarge"
 	case statusCode == http.StatusUnprocessableEntity:
 		return "ValidationError"
 	case statusCode == http.StatusTooManyRequests:
@@ -264,9 +266,40 @@ func classifyBucketControlAction(method string, parts []string) string {
 			return "ControlPlane.StartBucketScan"
 		}
 		return "ControlPlane.GetBucketScan"
+	case "versioning":
+		switch method {
+		case http.MethodGet:
+			return "ControlPlane.GetBucketVersioning"
+		case http.MethodPut:
+			return "ControlPlane.PutBucketVersioning"
+		}
 	case "lifecycle":
 		if len(parts) >= 4 && parts[3] == "run" {
 			return "ControlPlane.RunBucketLifecycle"
+		}
+		switch method {
+		case http.MethodGet:
+			return "ControlPlane.GetBucketLifecycle"
+		case http.MethodPut:
+			return "ControlPlane.PutBucketLifecycle"
+		case http.MethodDelete:
+			return "ControlPlane.DeleteBucketLifecycle"
+		}
+	case "lock":
+		switch method {
+		case http.MethodGet:
+			return "ControlPlane.GetBucketLock"
+		case http.MethodPut:
+			return "ControlPlane.PutBucketLock"
+		}
+	case "encryption":
+		switch method {
+		case http.MethodGet:
+			return "ControlPlane.GetBucketEncryption"
+		case http.MethodPut:
+			return "ControlPlane.PutBucketEncryption"
+		case http.MethodDelete:
+			return "ControlPlane.DeleteBucketEncryption"
 		}
 	case "public-access-block":
 		switch method {

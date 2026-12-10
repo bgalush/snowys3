@@ -375,9 +375,10 @@ func newBucketLifecycleRunCmd() *cobra.Command {
 				return err
 			}
 
-			path := fmt.Sprintf("/snowy/api/v1/buckets/%s/lifecycle/run?dry_run=%t", url.PathEscape(args[0]), dryRun)
+			path := fmt.Sprintf("/snowy/api/v1/buckets/%s/lifecycle/run", url.PathEscape(args[0]))
+			payload := map[string]bool{"dry_run": dryRun}
 			var res apiLifecycleRunResult
-			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, path, nil, &res); err != nil {
+			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, path, payload, &res); err != nil {
 				return err
 			}
 

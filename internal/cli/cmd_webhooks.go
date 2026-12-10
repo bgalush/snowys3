@@ -72,8 +72,8 @@ func newWebhookListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var targets []apiWebhook
-			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, "/snowy/api/v1/webhooks", nil, &targets); err != nil {
+			targets, err := listAllPages[apiWebhook](cmd.Context(), client, "/snowy/api/v1/webhooks")
+			if err != nil {
 				return err
 			}
 			if len(targets) == 0 {
@@ -388,9 +388,9 @@ func newWebhookDeliveriesCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var items []apiWebhookDelivery
 			path := "/snowy/api/v1/webhooks/" + url.PathEscape(args[0]) + "/deliveries"
-			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &items); err != nil {
+			items, err := listAllPages[apiWebhookDelivery](cmd.Context(), client, path)
+			if err != nil {
 				return err
 			}
 			if len(items) == 0 {

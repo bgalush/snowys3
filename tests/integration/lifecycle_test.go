@@ -136,7 +136,7 @@ func TestS3BucketLifecycleConfigurationAndRunAllBackends(t *testing.T) {
 				ExpiredObjects int64 `json:"expired_objects"`
 				BytesReclaimed int64 `json:"bytes_reclaimed"`
 			}
-			env.doControlJSON(http.MethodPost, "/snowy/api/v1/buckets/"+bucket+"/lifecycle/run?dry_run=true", env.adminToken, nil, http.StatusOK, &dryRes)
+			env.doControlJSON(http.MethodPost, "/snowy/api/v1/buckets/"+bucket+"/lifecycle/run", env.adminToken, map[string]any{"dry_run": true}, http.StatusOK, &dryRes)
 			if !dryRes.DryRun || dryRes.ExpiredObjects != 1 || dryRes.BytesReclaimed != 10 {
 				t.Fatalf("dry-run result = %+v, want (dry_run=true expired=1 bytes=10)", dryRes)
 			}

@@ -1,22 +1,18 @@
 package bucketwebsite
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/web"
 
 	"github.com/bgalush/snowys3/actions"
+	"github.com/bgalush/snowys3/internal/apireq"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 )
-
-const maxWebsiteJSONBytes = 64 * 1024
 
 // Show handles GET /snowy/api/v1/buckets/{bucket}/website.
 func Show(r *web.Request) *web.Response {
@@ -33,22 +29,9 @@ func Update(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxWebsiteJSONBytes+1))
+	cfg, err := apireq.DecodeStrictJSON[storage.WebsiteConfig](r, apireq.DefaultMaxJSONBytes, false)
 	if err != nil {
-		return web.Fail(web.Errorf(http.StatusBadRequest, "Failed to read request body."))
-	}
-	if len(raw) > maxWebsiteJSONBytes {
-		return web.Fail(web.Errorf(http.StatusUnprocessableEntity, "Website configuration exceeds maximum size of 64 KiB."))
-	}
-
-	var cfg storage.WebsiteConfig
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&cfg); err != nil {
-		return web.Fail(web.Errorf(http.StatusUnprocessableEntity, "Invalid website configuration JSON: %v", err))
-	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return web.Fail(web.Errorf(http.StatusUnprocessableEntity, "Unexpected trailing JSON content."))
+		return web.Fail(err)
 	}
 
 	res, err := actions.PutBucketWebsite(r, r.PathValue("bucket"), cfg)

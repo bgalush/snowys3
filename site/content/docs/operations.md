@@ -216,7 +216,7 @@ Buckets with an S3 Lifecycle configuration (`PUT /{bucket}?lifecycle` or `snowy 
   - `ExpiredObjectDeleteMarker`: permanently removes an orphaned latest delete marker when zero noncurrent versions remain for that key.
   - `NoncurrentVersionExpiration`: permanently deletes noncurrent versions older than `NoncurrentDays` (measured precisely from each version's `noncurrent_since` timestamp), optionally retaining the newest `NewerNoncurrentVersions`. On Object Lock buckets, any noncurrent version under active retention (`retain_until_date > now` UTC) or `LegalHold: ON` is skipped without failing the bucket sweep and counted in `SkippedLockedVersions` (`skipped_locked_versions`).
   - `AbortIncompleteMultipartUpload`: aborts incomplete multipart uploads older than `DaysAfterInitiation` and frees staged bytes/blobs.
-- **On-Demand Trigger & Dry-Run (`admin` or bucket owner):** Evaluate a single bucket immediately via the Control-Plane REST API or CLI (`POST /snowy/api/v1/buckets/{bucket}/lifecycle/run`, supporting `?dry_run=true` / `?dry_run=false`, documented in OpenAPI 3.1):
+- **On-Demand Trigger & Dry-Run (`admin` or bucket owner):** Evaluate a single bucket immediately via the Control-Plane REST API or CLI (`POST /snowy/api/v1/buckets/{bucket}/lifecycle/run`, accepting JSON body `{"dry_run": true|false}`, documented in OpenAPI 3.1):
 
 ```sh
 # Preview candidate expirations without mutating storage, metadata, or metrics

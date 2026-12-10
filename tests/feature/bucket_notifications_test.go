@@ -109,9 +109,9 @@ func TestBucketNotificationsControlPlaneCRUDRBACAndDeleteGuard(t *testing.T) {
 	client.ActingAs(&admin).DeleteJSON("/snowy/api/v1/webhooks/enabled-hook").
 		AssertStatus(http.StatusConflict)
 
-	// Deliveries ring endpoint RBAC: admin & auditor -> 200 [], member -> 403, missing -> 404.
-	client.ActingAs(&admin).GetJSON("/snowy/api/v1/webhooks/enabled-hook/deliveries").AssertOK().AssertExactJSON([]any{})
-	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/webhooks/enabled-hook/deliveries").AssertOK().AssertExactJSON([]any{})
+	// Deliveries ring endpoint RBAC: admin & auditor -> 200 {"items":[]}, member -> 403, missing -> 404.
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/webhooks/enabled-hook/deliveries").AssertOK().AssertExactJSON(map[string]any{"items": []any{}})
+	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/webhooks/enabled-hook/deliveries").AssertOK().AssertExactJSON(map[string]any{"items": []any{}})
 	client.ActingAs(&owner).GetJSON("/snowy/api/v1/webhooks/enabled-hook/deliveries").AssertStatus(http.StatusForbidden)
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/webhooks/no-such-target/deliveries").AssertStatus(http.StatusNotFound)
 

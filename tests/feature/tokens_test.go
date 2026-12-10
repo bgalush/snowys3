@@ -164,10 +164,10 @@ func TestTokensCRUDSelfAdminAndMemberRBAC(t *testing.T) {
 		"expires_at": futureExp,
 	}).AssertCreated().JSON[actions.CreateTokenResult]()
 
-	// Duplicate token name for same user returns 422.
+	// Duplicate token name for same user returns 409 Conflict.
 	client.ActingAs(&alice).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
 		"name": "ci-token",
-	}).AssertUnprocessable().AssertInvalid("name")
+	}).AssertStatus(409)
 
 	// Invalid slug or past expires_at returns 422.
 	client.ActingAs(&alice).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
@@ -181,20 +181,20 @@ func TestTokensCRUDSelfAdminAndMemberRBAC(t *testing.T) {
 	// Alice lists her tokens ordered by id ASC with no secrets.
 	client.ActingAs(&alice).GetJSON("/snowy/api/v1/auth/tokens").
 		AssertOK().
-		AssertJSONCount("", 2).
-		AssertJSONPath("0.token_id", t1.TokenInfo.TokenID).
-		AssertJSONPath("1.token_id", t2.TokenInfo.TokenID).
-		AssertJSONMissingPath("0.token_hash").
-		AssertJSONMissingPath("0.token")
+		AssertJSONCount("items", 2).
+		AssertJSONPath("items.0.token_id", t1.TokenInfo.TokenID).
+		AssertJSONPath("items.1.token_id", t2.TokenInfo.TokenID).
+		AssertJSONMissingPath("items.0.token_hash").
+		AssertJSONMissingPath("items.0.token")
 
-	// Idempotent same-name PATCH succeeds (200); colliding with sibling name fails (422).
+	// Idempotent same-name PATCH succeeds (200); colliding with sibling name fails (409).
 	client.ActingAs(&alice).PatchJSON("/snowy/api/v1/auth/tokens/"+t1.TokenInfo.TokenID, map[string]any{
 		"name": "ci-token",
 	}).AssertOK().AssertJSONPath("name", "ci-token")
 
 	client.ActingAs(&alice).PatchJSON("/snowy/api/v1/auth/tokens/"+t1.TokenInfo.TokenID, map[string]any{
 		"name": "temp-token",
-	}).AssertUnprocessable().AssertInvalid("name")
+	}).AssertStatus(409)
 
 	// PATCH by name clears expires_at to null and renames token.
 	client.ActingAs(&alice).PatchJSON("/snowy/api/v1/auth/tokens/temp-token", map[string]any{
@@ -234,7 +234,7 @@ func TestTokensCRUDSelfAdminAndMemberRBAC(t *testing.T) {
 
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/auth/tokens?user="+alice.Username).
 		AssertOK().
-		AssertJSONCount("", 3)
+		AssertJSONCount("items", 3)
 
 	client.ActingAs(&admin).PatchJSON("/snowy/api/v1/auth/tokens/"+adminForAlice.TokenInfo.TokenID, map[string]any{
 		"name": "admin-renamed",
@@ -277,8 +277,8 @@ func TestAuditorTokensReadOnlyAndLogout(t *testing.T) {
 	// Auditor can list its own tokens, but not another user's tokens.
 	client.WithToken(audTok.Token).GetJSON("/snowy/api/v1/auth/tokens").
 		AssertOK().
-		AssertJSONCount("", 1).
-		AssertJSONPath("0.token_id", audTok.TokenInfo.TokenID)
+		AssertJSONCount("items", 1).
+		AssertJSONPath("items.0.token_id", audTok.TokenInfo.TokenID)
 	client.WithToken(audTok.Token).GetJSON("/snowy/api/v1/auth/tokens?user=" + alice.Username).
 		AssertForbidden()
 

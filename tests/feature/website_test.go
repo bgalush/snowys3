@@ -62,16 +62,18 @@ func TestBucketWebsiteControlPlaneCRUDRBACAndValidation(t *testing.T) {
 	}).AssertNotFound()
 	client.ActingAs(&admin).DeleteJSON("/snowy/api/v1/buckets/missing-bkt/website").AssertNotFound()
 
-	// Invalid website configs -> 422.
+	// Invalid website configs -> 422; unknown JSON fields -> 400.
 	for _, badBody := range []map[string]any{
 		{},
 		{"index_document": map[string]any{"suffix": "sub/index.html"}},
 		{"index_document": map[string]any{"suffix": "index.html"}, "redirect_all_requests_to": map[string]any{"host_name": "example.com"}},
 		{"redirect_all_requests_to": map[string]any{"host_name": "example.com", "protocol": "ftp"}},
-		{"unknown_field": true},
 	} {
 		client.ActingAs(&owner).PutJSON("/snowy/api/v1/buckets/owner-web-bkt/website", badBody).AssertStatus(http.StatusUnprocessableEntity)
 	}
+	client.ActingAs(&owner).PutJSON("/snowy/api/v1/buckets/owner-web-bkt/website", map[string]any{
+		"unknown_field": true,
+	}).AssertStatus(http.StatusBadRequest)
 
 	// Owner sets website config -> 200 OK.
 	client.ActingAs(&owner).PutJSON("/snowy/api/v1/buckets/owner-web-bkt/website", map[string]any{

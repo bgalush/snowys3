@@ -94,6 +94,13 @@ func ValidFilename(name string) bool {
 	return validBackupNameRe.MatchString(name)
 }
 
+// ParseSnapshotSeq extracts the same-second numeric collision suffix from a valid backup
+// filename (0 for base snowy-<ts>.sqlite, N for snowy-<ts>-N.sqlite).
+func ParseSnapshotSeq(name string) int {
+	_, seq := parseSnapshotMetadata(name, time.Time{})
+	return seq
+}
+
 // New constructs a backup Manager rooted at cfg.Dirs.BackupDir.
 func New(cfg Config) (*Manager, error) {
 	rawDir := strings.TrimSpace(cfg.Dirs.BackupDir)

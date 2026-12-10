@@ -2,11 +2,9 @@ package actions
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	"go.laravel.com/auth"
@@ -33,7 +31,7 @@ type Bucket struct {
 	OwnerID           *int64                  `json:"owner_id"`
 	Owner             *string                 `json:"owner"`
 	AnonymousAccess   storage.AnonymousAccess `json:"anonymous_access"`
-	CORSRules         *string                 `json:"cors_rules"`
+	CORSRules         []storage.CORSRule      `json:"cors_rules"`
 	VersioningStatus  string                  `json:"versioning_status"`
 	ObjectLockEnabled bool                    `json:"object_lock_enabled"`
 	MaxBytes          int64                   `json:"max_bytes"`
@@ -50,7 +48,7 @@ type CreateBucketInput struct {
 	Name              string
 	StorageType       *storage.StorageType
 	AnonymousAccess   *storage.AnonymousAccess
-	CORSRules         *string
+	CORSRules         []storage.CORSRule
 	ObjectLockEnabled bool
 	SetMaxBytes       bool
 	MaxBytes          int64
@@ -65,7 +63,7 @@ type UpdateBucketInput struct {
 	SetAnonymousAccess bool
 	AnonymousAccess    storage.AnonymousAccess
 	SetCORSRules       bool
-	CORSRules          *string
+	CORSRules          []storage.CORSRule
 	SetMaxBytes        bool
 	MaxBytes           int64
 	SetMaxObjects      bool
@@ -74,25 +72,21 @@ type UpdateBucketInput struct {
 	Owner              *string
 }
 
-// ValidateCORSRulesJSON validates that raw is a JSON array of rule objects within 64 KiB.
+// ValidateCORSRulesJSON validates that raw is a JSON array of valid S3 CORS rule objects within 64 KiB.
 func ValidateCORSRulesJSON(raw string) error {
 	if len(raw) > maxCORSRulesBytes {
 		return errors.New("cors_rules exceeds maximum size of 64 KiB")
 	}
-	trimmed := strings.TrimSpace(raw)
-	if !json.Valid([]byte(trimmed)) {
-		return errors.New("cors_rules must be valid JSON")
-	}
-	var rules []map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &rules); err != nil || rules == nil {
-		return errors.New("cors_rules must be a JSON array of rule objects")
-	}
-	for _, r := range rules {
-		if r == nil {
-			return errors.New("cors_rules must be a JSON array of rule objects")
-		}
+	if _, err := storage.DecodeCORSRulesJSON(raw); err != nil {
+		return err
 	}
 	return nil
+}
+
+// ValidateCORSRules validates a structured slice of CORS rules (empty slice is valid; non-empty must conform to S3 rules and <= 64 KiB).
+func ValidateCORSRules(rules []storage.CORSRule) error {
+	_, err := storage.EncodeCORSRulesJSON(rules)
+	return err
 }
 
 // ListBuckets returns buckets visible to the caller ordered by name ASC.
@@ -135,9 +129,71 @@ func ListBuckets(ctx context.Context) ([]Bucket, error) {
 				ownerName = new(name)
 			}
 		}
-		out = append(out, bucketToView(b, ownerName))
+		out = append(out, bucketToView(ctx, b, ownerName))
 	}
 	return out, nil
+}
+
+// ListBucketsPage returns a cursor-paginated page of buckets visible to the caller ordered by name ASC.
+func ListBucketsPage(ctx context.Context, q PageQuery) (Page[Bucket], error) {
+	if err := auth.Authorize(ctx, models.ViewAnyBucket()); err != nil {
+		return Page[Bucket]{}, err
+	}
+
+	currentUser := models.CurrentUser(ctx)
+	if currentUser == nil {
+		return Page[Bucket]{}, auth.ErrUnauthenticated
+	}
+
+	page, err := parsePageQuery(q, "buckets")
+	if err != nil {
+		return Page[Bucket]{}, err
+	}
+	if page.HasCursor {
+		if err := validateStringKeyCursor(page.Cursor); err != nil {
+			return Page[Bucket]{}, err
+		}
+	}
+
+	svc, err := requireStorageServices(ctx)
+	if err != nil {
+		return Page[Bucket]{}, err
+	}
+
+	all, err := svc.Store.ListBuckets(ctx)
+	if err != nil {
+		return Page[Bucket]{}, fmt.Errorf("list buckets: %w", err)
+	}
+
+	visible, err := filterVisibleBuckets(ctx, currentUser, all)
+	if err != nil {
+		return Page[Bucket]{}, err
+	}
+
+	rawPage := paginateOrderedSlice(
+		visible,
+		page.Limit,
+		page.HasCursor,
+		func(b storage.Bucket) bool { return b.Name > page.Cursor.K },
+		func(b storage.Bucket) pageCursor { return pageCursor{R: "buckets", K: b.Name} },
+	)
+
+	ownerNames, err := loadBucketOwnerUsernames(ctx, rawPage.Items)
+	if err != nil {
+		return Page[Bucket]{}, err
+	}
+
+	out := make([]Bucket, 0, len(rawPage.Items))
+	for _, b := range rawPage.Items {
+		var ownerName *string
+		if b.OwnerID != nil {
+			if name, ok := ownerNames[*b.OwnerID]; ok {
+				ownerName = new(name)
+			}
+		}
+		out = append(out, bucketToView(ctx, b, ownerName))
+	}
+	return NewPage(out, rawPage.NextCursor), nil
 }
 
 // GetBucket returns a single bucket visible to the caller.
@@ -158,7 +214,7 @@ func GetBucket(ctx context.Context, name string) (Bucket, error) {
 	if err != nil {
 		return Bucket{}, err
 	}
-	return bucketToView(bkt, ownerName), nil
+	return bucketToView(ctx, bkt, ownerName), nil
 }
 
 // CreateBucket creates a new bucket honoring AllowMemberBucketCreate, server
@@ -197,7 +253,7 @@ func CreateBucket(ctx context.Context, in CreateBucketInput) (Bucket, error) {
 		}
 		logger.WarnContext(ctx, "attach live watcher to created bucket failed", "bucket", created.Name, "error", wErr)
 	}
-	return bucketToView(created, new(ownerUser.Username)), nil
+	return bucketToView(ctx, created, new(ownerUser.Username)), nil
 }
 
 // UpdateBucket applies mutable metadata and quota updates to a bucket,
@@ -237,7 +293,7 @@ func UpdateBucket(ctx context.Context, name string, in UpdateBucketInput) (Bucke
 		if oErr != nil {
 			return Bucket{}, oErr
 		}
-		return bucketToView(current, ownerName), nil
+		return bucketToView(ctx, current, ownerName), nil
 	}
 
 	updated, err := svc.Store.UpdateBucket(ctx, updateIn)
@@ -249,7 +305,7 @@ func UpdateBucket(ctx context.Context, name string, in UpdateBucketInput) (Bucke
 	if err != nil {
 		return Bucket{}, err
 	}
-	return bucketToView(updated, ownerName), nil
+	return bucketToView(ctx, updated, ownerName), nil
 }
 
 // DeleteBucketOptions configures optional destructive behavior for DeleteBucketWithOptions.
@@ -479,11 +535,12 @@ func buildCreateBucketInput(ctx context.Context, svc *services.Services, in Crea
 	}
 
 	var corsRules string
-	if in.CORSRules != nil && *in.CORSRules != "" {
-		if err := ValidateCORSRulesJSON(*in.CORSRules); err != nil {
+	if len(in.CORSRules) > 0 {
+		encoded, err := storage.EncodeCORSRulesJSON(in.CORSRules)
+		if err != nil {
 			return storage.CreateBucketInput{}, invalidField("cors_rules", err.Error())
 		}
-		corsRules = *in.CORSRules
+		corsRules = encoded
 	}
 
 	maxBytes, err := resolveBucketQuotaValue(ctx, "max_bytes", svc.Storage.DefaultBucketMaxBytes, in.SetMaxBytes, in.MaxBytes)
@@ -523,13 +580,14 @@ func buildUpdateBucketInput(ctx context.Context, current storage.Bucket, in Upda
 	}
 
 	if in.SetCORSRules {
-		if in.CORSRules == nil || *in.CORSRules == "" {
+		if len(in.CORSRules) == 0 {
 			out.CORSRules = new("")
 		} else {
-			if err := ValidateCORSRulesJSON(*in.CORSRules); err != nil {
+			encoded, err := storage.EncodeCORSRulesJSON(in.CORSRules)
+			if err != nil {
 				return storage.UpdateBucketInput{}, false, invalidField("cors_rules", err.Error())
 			}
-			out.CORSRules = new(*in.CORSRules)
+			out.CORSRules = new(encoded)
 		}
 		changed = true
 	}
@@ -681,10 +739,17 @@ func resolveOwnerUsername(ctx context.Context, ownerID *int64) (*string, error) 
 	return nil, nil
 }
 
-func bucketToView(b storage.Bucket, ownerName *string) Bucket {
-	var corsPtr *string
-	if b.CORSRules != "" {
-		corsPtr = new(b.CORSRules)
+func bucketToView(ctx context.Context, b storage.Bucket, ownerName *string) Bucket {
+	corsRules, err := storage.DecodeCORSRulesJSON(b.CORSRules)
+	if err != nil {
+		logger := slog.Default()
+		if svc := services.From(ctx); svc != nil && svc.Logger != nil {
+			logger = svc.Logger
+		}
+		logger.WarnContext(ctx, "corrupt stored bucket cors_rules JSON; returning empty rules", "bucket", b.Name, "error", err)
+		corsRules = []storage.CORSRule{}
+	} else if corsRules == nil {
+		corsRules = []storage.CORSRule{}
 	}
 	versioningStatus := b.VersioningStatus
 	if versioningStatus == "" {
@@ -696,7 +761,7 @@ func bucketToView(b storage.Bucket, ownerName *string) Bucket {
 		OwnerID:           b.OwnerID,
 		Owner:             ownerName,
 		AnonymousAccess:   b.AnonymousAccess,
-		CORSRules:         corsPtr,
+		CORSRules:         corsRules,
 		VersioningStatus:  string(versioningStatus),
 		ObjectLockEnabled: b.ObjectLockEnabled,
 		MaxBytes:          b.MaxBytes,

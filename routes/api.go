@@ -10,12 +10,15 @@ import (
 
 	"github.com/bgalush/snowys3/handlers/backups"
 	"github.com/bgalush/snowys3/handlers/bootstrap"
+	"github.com/bgalush/snowys3/handlers/bucketencryption"
 	"github.com/bgalush/snowys3/handlers/bucketgrants"
 	"github.com/bgalush/snowys3/handlers/bucketlifecycle"
+	"github.com/bgalush/snowys3/handlers/bucketlock"
 	"github.com/bgalush/snowys3/handlers/bucketnotifications"
 	"github.com/bgalush/snowys3/handlers/bucketpab"
 	"github.com/bgalush/snowys3/handlers/buckets"
 	"github.com/bgalush/snowys3/handlers/bucketscan"
+	"github.com/bgalush/snowys3/handlers/bucketversioning"
 	"github.com/bgalush/snowys3/handlers/bucketwebsite"
 	"github.com/bgalush/snowys3/handlers/encryption"
 	"github.com/bgalush/snowys3/handlers/keys"
@@ -26,8 +29,10 @@ import (
 	"github.com/bgalush/snowys3/handlers/webhookdeliveries"
 	"github.com/bgalush/snowys3/handlers/webhooks"
 	"github.com/bgalush/snowys3/handlers/webhooktests"
+	"github.com/bgalush/snowys3/internal/build"
 	"github.com/bgalush/snowys3/internal/openapi"
 	"github.com/bgalush/snowys3/middleware"
+	"github.com/bgalush/snowys3/services"
 )
 
 func API(route *routing.Router, _ *config.Config) {
@@ -43,6 +48,7 @@ func API(route *routing.Router, _ *config.Config) {
 
 		route.Get("/auth/tokens", tokens.Index)
 		route.Post("/auth/tokens", tokens.Store)
+		route.Get("/auth/tokens/{token}", tokens.Show)
 		route.Patch("/auth/tokens/{token}", tokens.Update)
 		route.Delete("/auth/tokens/{token}", tokens.Destroy)
 
@@ -67,6 +73,17 @@ func API(route *routing.Router, _ *config.Config) {
 		route.Get("/buckets/{bucket}/grants", bucketgrants.Index)
 		route.Put("/buckets/{bucket}/grants/{user}", bucketgrants.Upsert)
 		route.Delete("/buckets/{bucket}/grants/{user}", bucketgrants.Destroy)
+		route.Get("/buckets/{bucket}/versioning", bucketversioning.Show)
+		route.Put("/buckets/{bucket}/versioning", bucketversioning.Update)
+		route.Get("/buckets/{bucket}/lifecycle", bucketlifecycle.Show)
+		route.Put("/buckets/{bucket}/lifecycle", bucketlifecycle.Update)
+		route.Delete("/buckets/{bucket}/lifecycle", bucketlifecycle.Destroy)
+		route.Post("/buckets/{bucket}/lifecycle/run", bucketlifecycle.Store)
+		route.Get("/buckets/{bucket}/lock", bucketlock.Show)
+		route.Put("/buckets/{bucket}/lock", bucketlock.Update)
+		route.Get("/buckets/{bucket}/encryption", bucketencryption.Show)
+		route.Put("/buckets/{bucket}/encryption", bucketencryption.Update)
+		route.Delete("/buckets/{bucket}/encryption", bucketencryption.Destroy)
 		route.Get("/buckets/{bucket}/public-access-block", bucketpab.Show)
 		route.Put("/buckets/{bucket}/public-access-block", bucketpab.Update)
 		route.Delete("/buckets/{bucket}/public-access-block", bucketpab.Destroy)
@@ -78,7 +95,6 @@ func API(route *routing.Router, _ *config.Config) {
 		route.Delete("/buckets/{bucket}/notifications", bucketnotifications.Destroy)
 		route.Post("/buckets/{bucket}/scan", bucketscan.Store)
 		route.Get("/buckets/{bucket}/scan/{run_id}", bucketscan.Show)
-		route.Post("/buckets/{bucket}/lifecycle/run", bucketlifecycle.Store)
 
 		route.Get("/backups", backups.Index)
 		route.Post("/backups", backups.Store)
@@ -87,16 +103,20 @@ func API(route *routing.Router, _ *config.Config) {
 
 		route.Get("/webhooks", webhooks.Index)
 		route.Post("/webhooks", webhooks.Store)
-		route.Get("/webhooks/{name}", webhooks.Show)
-		route.Patch("/webhooks/{name}", webhooks.Update)
-		route.Delete("/webhooks/{name}", webhooks.Destroy)
-		route.Post("/webhooks/{name}/test", webhooktests.Store)
-		route.Get("/webhooks/{name}/deliveries", webhookdeliveries.Index)
+		route.Get("/webhooks/{webhook}", webhooks.Show)
+		route.Patch("/webhooks/{webhook}", webhooks.Update)
+		route.Delete("/webhooks/{webhook}", webhooks.Destroy)
+		route.Post("/webhooks/{webhook}/test", webhooktests.Store)
+		route.Get("/webhooks/{webhook}/deliveries", webhookdeliveries.Index)
 
 		route.Post("/encryption/rotate", encryption.Rotate)
 	})
 }
 
-func openAPISpec(*web.Request) *web.Response {
-	return web.JSON(json.RawMessage(openapi.Spec))
+func openAPISpec(r *web.Request) *web.Response {
+	version := build.Version
+	if svc := services.From(r); svc != nil && svc.Version != "" {
+		version = svc.Version
+	}
+	return web.JSON(json.RawMessage(openapi.Render(version)))
 }

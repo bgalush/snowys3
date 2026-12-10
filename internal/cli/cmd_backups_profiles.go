@@ -58,8 +58,8 @@ func newBackupListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var backups []apiBackupInfo
-			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, "/snowy/api/v1/backups", nil, &backups); err != nil {
+			backups, err := listAllPages[apiBackupInfo](cmd.Context(), client, "/snowy/api/v1/backups")
+			if err != nil {
 				return err
 			}
 			if len(backups) == 0 {

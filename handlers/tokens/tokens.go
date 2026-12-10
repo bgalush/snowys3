@@ -89,12 +89,27 @@ func Index(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	list, err := actions.ListTokens(r, targetUser)
+	page, err := actions.ListTokensPage(r, targetUser, actions.ExtractPageQuery(r.URL.Query()))
 	if err != nil {
 		return web.Fail(err)
 	}
 
-	return web.JSON(list)
+	return web.JSON(page)
+}
+
+// Show handles GET /snowy/api/v1/auth/tokens/{token}.
+func Show(r *web.Request) *web.Response {
+	targetUser, err := queryTargetUser(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	tok, err := actions.GetToken(r, r.PathValue("token"), targetUser)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return web.JSON(tok)
 }
 
 // Store handles POST /snowy/api/v1/auth/tokens.

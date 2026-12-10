@@ -7,7 +7,7 @@ Defines user-owned S3 SigV4 credentials, STS/encryption-ready secret seams, stru
 ## Requirements
 
 ### Requirement: User-Owned S3 Credentials with STS and Encryption Seams
-Every S3 credential SHALL belong to a `users` principal (`user_id`), store its secret and any non-null `session_token` using `encv1:<payload>` (AES-256-GCM when `--secret-key` is persistent) or `plain:<value>` (`--dev`/unkeyed, failing closed if `encv1:` is decoded without a persistent key), support `expires_at` and `default_bucket_type`, and decode and verify `X-Amz-Security-Token` in constant time when `session_token` is set, rejecting it on long-term keys.
+Every S3 credential SHALL belong to a `users` principal (`user_id`), enforce per-user unique key names (`409 Conflict` on duplicate create/rename), store secrets and non-null `session_token` via `encv1:` (persistent `--secret-key`) or `plain:` (`--dev`/unkeyed, failing closed if `encv1:` lacks a persistent key), support `expires_at` and `default_bucket_type`, and verify `X-Amz-Security-Token` in constant time when set.
 
 #### Scenario: Expired S3 credential rejected
 - **WHEN** an S3 request authenticates via SigV4 or presigned URL using a credential whose `expires_at` is in the past
@@ -16,6 +16,10 @@ Every S3 credential SHALL belong to a `users` principal (`user_id`), store its s
 #### Scenario: Temporary session credential verifies X-Amz-Security-Token
 - **WHEN** a credential row has a non-null `session_token` (stored as `encv1:` when keyed, or `plain:` / legacy unprefixed plaintext) and an S3 client signs a header or presigned URL request
 - **THEN** SigV4 verification decodes `session_token`, succeeds only when `X-Amz-Security-Token` matches in constant time, zeroes transient plaintext bytes, and fails closed if an `encv1:` token lacks a persistent key
+
+#### Scenario: Duplicate S3 key name rejected with 409 Conflict
+- **WHEN** an authorized caller calls `POST /snowy/api/v1/keys` or `PATCH /snowy/api/v1/keys/{key}` with a key `name` already owned by the same user
+- **THEN** the Control Plane rejects the request with `409 Conflict`
 
 ### Requirement: Fail-Closed Encrypted S3 Secret Storage
 When `--secret-key` is persistent, both `secret_access_key` and non-null `session_token` SHALL be encrypted at rest (`encv1:`) using distinct HKDF-SHA256 subkeys and row-bound AAD `(user_id, access_key_id)`; without a persistent key, new values use `plain:` and decoding `encv1:` MUST fail closed. Key rotation MUST upgrade legacy `plain:` (and legacy unprefixed `session_token`) rows to `encv1:`.
@@ -55,7 +59,7 @@ On S3 `ListBuckets` (`GET /`), an authenticated S3 credential SHALL receive `200
 - **THEN** the response succeeds with `200 OK` and lists `photos` while omitting all other buckets on the server
 
 ### Requirement: Anonymous Bucket Access and BucketOwnerEnforced ACLs
-Each bucket SHALL have an `anonymous_access` mode—`private` (default), `download` (unsigned `GetObject`/`HeadObject`), or `public` (`download` plus `ListObjects`/`HeadBucket`/`GetBucketLocation`)—with a `Get/Put/DeleteBucketPolicy` adapter, per-bucket CORS rules, and `BucketOwnerEnforced` (`GetBucketOwnershipControls` returns `BucketOwnerEnforced`; `PutBucketAcl`/`PutObjectAcl` rejects non-`private` ACLs with `400 AccessControlListNotSupported`).
+Each bucket SHALL have an `anonymous_access` mode (`private`, `download`, or `public`), a `Get/Put/DeleteBucketPolicy` adapter, per-bucket structured `storage.CORSRule` arrays (serialized as typed JSON arrays on Control-Plane responses, never `null` or JSON strings), and `BucketOwnerEnforced` (`PutBucketAcl`/`PutObjectAcl` rejects non-`private` ACLs with `400 AccessControlListNotSupported`).
 
 #### Scenario: Invalid signature never falls back to anonymous access
 - **WHEN** a client sends a malformed or wrong SigV4 `Authorization` header to a `public` bucket

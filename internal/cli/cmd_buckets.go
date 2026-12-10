@@ -12,24 +12,26 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/bgalush/snowys3/internal/storage"
 )
 
 type apiBucket struct {
-	Name              string  `json:"name" yaml:"name"`
-	StorageType       string  `json:"storage_type" yaml:"storage_type"`
-	OwnerID           *int64  `json:"owner_id" yaml:"owner_id"`
-	Owner             *string `json:"owner" yaml:"owner"`
-	AnonymousAccess   string  `json:"anonymous_access" yaml:"anonymous_access"`
-	CORSRules         *string `json:"cors_rules" yaml:"cors_rules"`
-	VersioningStatus  string  `json:"versioning_status" yaml:"versioning_status"`
-	ObjectLockEnabled bool    `json:"object_lock_enabled" yaml:"object_lock_enabled"`
-	MaxBytes          int64   `json:"max_bytes" yaml:"max_bytes"`
-	MaxObjects        int64   `json:"max_objects" yaml:"max_objects"`
-	LogicalBytes      int64   `json:"logical_bytes" yaml:"logical_bytes"`
-	ObjectCount       int64   `json:"object_count" yaml:"object_count"`
-	DirtyScan         bool    `json:"dirty_scan" yaml:"dirty_scan"`
-	CreatedAt         string  `json:"created_at" yaml:"created_at"`
-	UpdatedAt         string  `json:"updated_at" yaml:"updated_at"`
+	Name              string             `json:"name" yaml:"name"`
+	StorageType       string             `json:"storage_type" yaml:"storage_type"`
+	OwnerID           *int64             `json:"owner_id" yaml:"owner_id"`
+	Owner             *string            `json:"owner" yaml:"owner"`
+	AnonymousAccess   string             `json:"anonymous_access" yaml:"anonymous_access"`
+	CORSRules         []storage.CORSRule `json:"cors_rules" yaml:"cors_rules"`
+	VersioningStatus  string             `json:"versioning_status" yaml:"versioning_status"`
+	ObjectLockEnabled bool               `json:"object_lock_enabled" yaml:"object_lock_enabled"`
+	MaxBytes          int64              `json:"max_bytes" yaml:"max_bytes"`
+	MaxObjects        int64              `json:"max_objects" yaml:"max_objects"`
+	LogicalBytes      int64              `json:"logical_bytes" yaml:"logical_bytes"`
+	ObjectCount       int64              `json:"object_count" yaml:"object_count"`
+	DirtyScan         bool               `json:"dirty_scan" yaml:"dirty_scan"`
+	CreatedAt         string             `json:"created_at" yaml:"created_at"`
+	UpdatedAt         string             `json:"updated_at" yaml:"updated_at"`
 }
 
 type apiBucketGrant struct {
@@ -134,8 +136,8 @@ func newBucketListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var buckets []apiBucket
-			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, "/snowy/api/v1/buckets", nil, &buckets); err != nil {
+			buckets, err := listAllPages[apiBucket](cmd.Context(), client, "/snowy/api/v1/buckets")
+			if err != nil {
 				return err
 			}
 			if len(buckets) == 0 {
@@ -225,7 +227,11 @@ func newBucketCreateCmd() *cobra.Command {
 				payload["owner"] = strings.TrimSpace(owner)
 			}
 			if cmd.Flags().Changed("cors") {
-				payload["cors_rules"] = cors
+				rules, err := parseCLICORSRulesFlag(cors)
+				if err != nil {
+					return err
+				}
+				payload["cors_rules"] = rules
 			}
 			if cmd.Flags().Changed("object-lock") {
 				payload["object_lock_enabled"] = objectLock
@@ -270,9 +276,13 @@ func newBucketUpdateCmd() *cobra.Command {
 			}
 			if cmd.Flags().Changed("cors") {
 				if strings.TrimSpace(cors) == "" {
-					payload["cors_rules"] = nil
+					payload["cors_rules"] = []storage.CORSRule{}
 				} else {
-					payload["cors_rules"] = cors
+					rules, err := parseCLICORSRulesFlag(cors)
+					if err != nil {
+						return err
+					}
+					payload["cors_rules"] = rules
 				}
 			}
 			if cmd.Flags().Changed("max-bytes") {
@@ -491,9 +501,9 @@ func newBucketGrantsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var grants []apiBucketGrant
 			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/grants"
-			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &grants); err != nil {
+			grants, err := listAllPages[apiBucketGrant](cmd.Context(), client, path)
+			if err != nil {
 				return err
 			}
 			if len(grants) == 0 {
@@ -670,4 +680,16 @@ func optionalString(s *string) string {
 		return "-"
 	}
 	return *s
+}
+
+func parseCLICORSRulesFlag(raw string) ([]storage.CORSRule, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return []storage.CORSRule{}, nil
+	}
+	rules, err := storage.DecodeCORSRulesJSON(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --cors JSON array: %w", err)
+	}
+	return rules, nil
 }

@@ -51,11 +51,11 @@ func TestControlPlaneLifecycleRunRBACDryRunTimeTravelAndMetrics(t *testing.T) {
 	client.ActingAs(&collab).PostJSON("/snowy/api/v1/buckets/lc-cas/lifecycle/run", nil).AssertForbidden()
 	client.ActingAs(&auditor).PostJSON("/snowy/api/v1/buckets/lc-cas/lifecycle/run", nil).AssertForbidden()
 	client.ActingAs(&owner).PostJSON("/snowy/api/v1/buckets/no-such-bkt/lifecycle/run", nil).AssertNotFound()
-	client.ActingAs(&owner).PostJSON("/snowy/api/v1/buckets/lc-cas/lifecycle/run?dry_run=maybe", nil).
-		AssertUnprocessable().AssertInvalid("dry_run")
+	client.ActingAs(&owner).PostJSON("/snowy/api/v1/buckets/lc-cas/lifecycle/run", map[string]any{"dry_run": "maybe"}).
+		AssertStatus(http.StatusBadRequest)
 
 	// No lifecycle config -> returns 200 with zero counts.
-	client.ActingAs(&owner).PostJSON("/snowy/api/v1/buckets/lc-cas/lifecycle/run?dry_run=true", nil).
+	client.ActingAs(&owner).PostJSON("/snowy/api/v1/buckets/lc-cas/lifecycle/run", map[string]any{"dry_run": true}).
 		AssertOK().
 		AssertJSONPath("bucket", "lc-cas").
 		AssertJSONPath("dry_run", true).
@@ -139,7 +139,7 @@ func TestControlPlaneLifecycleRunRBACDryRunTimeTravelAndMetrics(t *testing.T) {
 	client.Travel(10 * 24 * time.Hour)
 
 	// Dry-run preview returns exact candidate counts without mutating storage or metrics.
-	client.ActingAs(&owner).PostJSON("/snowy/api/v1/buckets/lc-cas/lifecycle/run?dry_run=true", nil).
+	client.ActingAs(&owner).PostJSON("/snowy/api/v1/buckets/lc-cas/lifecycle/run", map[string]any{"dry_run": true}).
 		AssertOK().
 		AssertJSONPath("bucket", "lc-cas").
 		AssertJSONPath("dry_run", true).
@@ -166,7 +166,7 @@ func TestControlPlaneLifecycleRunRBACDryRunTimeTravelAndMetrics(t *testing.T) {
 	}
 
 	// Live run as admin executes all 4 actions and increments Prometheus counters.
-	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-cas/lifecycle/run?dry_run=false", nil).
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-cas/lifecycle/run", map[string]any{"dry_run": false}).
 		AssertOK().
 		AssertJSONPath("bucket", "lc-cas").
 		AssertJSONPath("dry_run", false).
@@ -260,7 +260,7 @@ func TestControlPlaneLifecycleRunRecordsPartialMetricsOnError(t *testing.T) {
 
 	client.Travel(2 * 24 * time.Hour)
 
-	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-partial/lifecycle/run?dry_run=false", nil).
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-partial/lifecycle/run", map[string]any{"dry_run": false}).
 		AssertStatus(http.StatusInternalServerError)
 
 	rec := doMetricsRequest(client, metricshandler.Handler(true, svc.Metrics), http.MethodGet, "127.0.0.1:9000", "")
@@ -358,13 +358,13 @@ func TestControlPlaneLifecycleRunSkipsLockedVersionsWithTimeTravel(t *testing.T)
 	// Travel +5 days: noncurrent age (5d) >= 3d, so v1 is eligible and v2,v3,v4 are actively locked.
 	client.Travel(5 * 24 * time.Hour)
 
-	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-worm/lifecycle/run?dry_run=true", nil).
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-worm/lifecycle/run", map[string]any{"dry_run": true}).
 		AssertOK().
 		AssertJSONPath("dry_run", true).
 		AssertJSONPath("expired_noncurrent_versions", 1).
 		AssertJSONPath("skipped_locked_versions", 3)
 
-	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-worm/lifecycle/run", nil).
+	client.ActingAs(&admin).Post("/snowy/api/v1/buckets/lc-worm/lifecycle/run", nil).
 		AssertOK().
 		AssertJSONPath("dry_run", false).
 		AssertJSONPath("expired_noncurrent_versions", 1).
@@ -383,7 +383,7 @@ func TestControlPlaneLifecycleRunSkipsLockedVersionsWithTimeTravel(t *testing.T)
 	// Travel +20 days (total +25d): v2 (10d) and v3 (15d) retention expired; v4 LegalHold ON STILL skipped!
 	client.Travel(20 * 24 * time.Hour)
 
-	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-worm/lifecycle/run", nil).
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/lc-worm/lifecycle/run", map[string]any{}).
 		AssertOK().
 		AssertJSONPath("expired_noncurrent_versions", 2).
 		AssertJSONPath("skipped_locked_versions", 1)

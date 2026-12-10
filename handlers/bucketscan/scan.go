@@ -4,10 +4,10 @@ import (
 	"errors"
 	"net/http"
 
-	"go.laravel.com/validation"
 	"go.laravel.com/web"
 
 	"github.com/bgalush/snowys3/actions"
+	"github.com/bgalush/snowys3/internal/apireq"
 )
 
 // ScanBucket validates POST /snowy/api/v1/buckets/{bucket}/scan input.
@@ -16,24 +16,18 @@ type ScanBucket struct {
 	Prune  bool `json:"prune"`
 }
 
-// Authorize ensures the caller is authenticated and authorized to scan the target bucket.
-func (ScanBucket) Authorize(r *web.Request) error {
-	return actions.AuthorizeBucketScan(r, r.PathValue("bucket"))
-}
-
-// Rules returns validation rules for ScanBucket.
-func (f *ScanBucket) Rules() validation.Rules {
-	return validation.For(f)
-}
-
 // Store handles POST /snowy/api/v1/buckets/{bucket}/scan.
 func Store(r *web.Request) *web.Response {
-	form, err := r.Validate[ScanBucket]()
+	bucketName := r.PathValue("bucket")
+	if err := actions.AuthorizeBucketScan(r, bucketName); err != nil {
+		return web.Fail(err)
+	}
+
+	form, err := apireq.DecodeStrictJSON[ScanBucket](r, apireq.DefaultMaxJSONBytes, true)
 	if err != nil {
 		return web.Fail(err)
 	}
 
-	bucketName := r.PathValue("bucket")
 	if form.DryRun {
 		res, err := actions.DryRunBucketScan(r, bucketName, form.Prune)
 		if err != nil {

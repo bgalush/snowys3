@@ -49,17 +49,18 @@ func TestUsersRBACServiceConstraintsAndSelfPasswordUpdate(t *testing.T) {
 	// GET /users: admin and auditor succeed (sorted username ASC, zero secrets); member receives 403.
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/users").
 		AssertOK().
-		AssertJSONCount("", 3).
-		AssertJSONPath("0.username", "alpha-admin").
-		AssertJSONPath("1.username", "bravo-auditor").
-		AssertJSONPath("2.username", "charlie-member").
-		AssertJSONMissingPath("0.password").
-		AssertJSONMissingPath("0.remember_token")
+		AssertJSONCount("items", 3).
+		AssertJSONPath("items.0.username", "alpha-admin").
+		AssertJSONPath("items.1.username", "bravo-auditor").
+		AssertJSONPath("items.2.username", "charlie-member").
+		AssertJSONMissingPath("items.0.password").
+		AssertJSONMissingPath("items.0.remember_token").
+		AssertJSONMissingPath("next_cursor")
 
 	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/users").
 		AssertOK().
-		AssertJSONCount("", 3).
-		AssertJSONMissingPath("0.password")
+		AssertJSONCount("items", 3).
+		AssertJSONMissingPath("items.0.password")
 
 	client.ActingAs(&member).GetJSON("/snowy/api/v1/users").AssertForbidden()
 
@@ -119,7 +120,7 @@ func TestUsersRBACServiceConstraintsAndSelfPasswordUpdate(t *testing.T) {
 		"password": "should-not-be-allowed",
 	}).AssertUnauthorized()
 
-	// Validation: invalid username slug or duplicate username returns 422.
+	// Validation: invalid username slug returns 422; duplicate username returns 409 Conflict.
 	client.ActingAs(&admin).PostJSON("/snowy/api/v1/users", map[string]any{
 		"username": "Bad_User",
 		"kind":     "human",
@@ -132,7 +133,7 @@ func TestUsersRBACServiceConstraintsAndSelfPasswordUpdate(t *testing.T) {
 		"kind":     "human",
 		"role":     "member",
 		"password": "strong-password-123",
-	}).AssertUnprocessable().AssertInvalid("username")
+	}).AssertStatus(http.StatusConflict)
 
 	// GET /users/{user}: admin, auditor, and self succeed; member querying another user gets 403; missing -> 404.
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/users/" + member.Username).AssertOK()

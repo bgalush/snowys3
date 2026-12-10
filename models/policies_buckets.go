@@ -300,6 +300,85 @@ func ManageBucketNotifications(bucket *storage.Bucket) auth.Ability[User] {
 	}
 }
 
+// ViewBucketVersioning allows admins, auditors, and the owning member to inspect
+// a bucket's versioning status; denies non-owner collaborators.
+func ViewBucketVersioning(bucket *storage.Bucket) auth.Ability[User] {
+	return viewBucketOwnerConfig(bucket)
+}
+
+// ManageBucketVersioning allows admins and the owning member to update a bucket's
+// versioning status; denies auditors and non-owner collaborators.
+func ManageBucketVersioning(bucket *storage.Bucket) auth.Ability[User] {
+	return manageBucketOwnerConfig(bucket, "Only bucket owners and administrators may manage bucket versioning.")
+}
+
+// ViewBucketLifecycle allows admins, auditors, and the owning member to inspect
+// a bucket's lifecycle rules; denies non-owner collaborators.
+func ViewBucketLifecycle(bucket *storage.Bucket) auth.Ability[User] {
+	return viewBucketOwnerConfig(bucket)
+}
+
+// ManageBucketLifecycle allows admins and the owning member to configure, remove,
+// or run a bucket's lifecycle rules; denies auditors and non-owner collaborators.
+func ManageBucketLifecycle(bucket *storage.Bucket) auth.Ability[User] {
+	return manageBucketOwnerConfig(bucket, "Only bucket owners and administrators may manage bucket lifecycle configuration.")
+}
+
+// ViewBucketLock allows admins, auditors, and the owning member to inspect
+// a bucket's Object Lock configuration; denies non-owner collaborators.
+func ViewBucketLock(bucket *storage.Bucket) auth.Ability[User] {
+	return viewBucketOwnerConfig(bucket)
+}
+
+// ManageBucketLock allows admins and the owning member to enable Object Lock
+// or update default retention; denies auditors and non-owner collaborators.
+func ManageBucketLock(bucket *storage.Bucket) auth.Ability[User] {
+	return manageBucketOwnerConfig(bucket, "Only bucket owners and administrators may manage bucket Object Lock configuration.")
+}
+
+// ViewBucketEncryption allows admins, auditors, and the owning member to inspect
+// a bucket's default encryption configuration; denies non-owner collaborators.
+func ViewBucketEncryption(bucket *storage.Bucket) auth.Ability[User] {
+	return viewBucketOwnerConfig(bucket)
+}
+
+// ManageBucketEncryption allows admins and the owning member to configure or clear
+// a bucket's default encryption configuration; denies auditors and non-owner collaborators.
+func ManageBucketEncryption(bucket *storage.Bucket) auth.Ability[User] {
+	return manageBucketOwnerConfig(bucket, "Only bucket owners and administrators may manage bucket encryption configuration.")
+}
+
+func viewBucketOwnerConfig(bucket *storage.Bucket) auth.Ability[User] {
+	return func(_ context.Context, user *User) error {
+		switch user.Role {
+		case RoleAdmin, RoleAuditor:
+			return nil
+		case RoleMember:
+			return auth.Allow(isBucketOwner(user, bucket))
+		default:
+			return auth.Allow(false)
+		}
+	}
+}
+
+func manageBucketOwnerConfig(bucket *storage.Bucket, denyMsg string) auth.Ability[User] {
+	return func(_ context.Context, user *User) error {
+		switch user.Role {
+		case RoleAdmin:
+			return nil
+		case RoleMember:
+			if !isBucketOwner(user, bucket) {
+				return auth.Deny(denyMsg)
+			}
+			return nil
+		case RoleAuditor:
+			return auth.Allow(false)
+		default:
+			return auth.Allow(false)
+		}
+	}
+}
+
 func isBucketOwner(user *User, bucket *storage.Bucket) bool {
 	return user != nil && bucket != nil && bucket.OwnerID != nil && *bucket.OwnerID == user.ID
 }
