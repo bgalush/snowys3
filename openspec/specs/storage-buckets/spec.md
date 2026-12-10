@@ -41,7 +41,7 @@ Across all surfaces, the server default bucket kind SHALL be `cas` (`memory` und
 ### Requirement: Concrete Split-Volume Data Directory Layout
 Under `SNOWY_SERVER_DATA_DIR` (or `DB_DIR`/`CAS_DIR`/`BUCKETS_DIR`/`BACKUP_DIR` via `filepath.Abs`), paths MUST follow:
 - `db/snowy.sqlite` (`-wal`, `-shm`, `db/snowy.lock`)
-- `cas/blobs/{aa}/{sha256}` (`00`..`ff`, `0444`; plaintext SHA-256 for `'raw'`, ciphertext SHA-256 for `'aes256gcm-v1'`) and `cas/staging/put-{uuid}.tmp`
+- `cas/blobs/{aa}/{sha256}` (`00`..`ff`, `0400`; plaintext SHA-256 for `'raw'`, ciphertext SHA-256 for `'aes256gcm-v1'`) and `cas/staging/put-{uuid}.tmp`
 - `buckets/{bucket}/{key...}` and `buckets/{bucket}/.snowy-staging/`
 - `backups/snowy-{YYYYMMDDTHHMMSSZ}.sqlite`
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"go.laravel.com/auth"
 	"go.laravel.com/date"
 	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/internal/naming"
+	"github.com/bgalush/snowys3/models"
 )
 
 type userFilterQuery struct {
@@ -31,7 +33,19 @@ type StoreToken struct {
 	User      string     `json:"user"`
 }
 
+func (StoreToken) Authorize(r *web.Request) error {
+	currentUser := models.CurrentUser(r)
+	if currentUser == nil {
+		return auth.ErrUnauthenticated
+	}
+	return auth.Authorize(r, models.CreateTokenForUser(currentUser.ID))
+}
+
 func (f *StoreToken) Rules(r *web.Request) (validation.Rules, error) {
+	currentUser := models.CurrentUser(r)
+	if currentUser != nil && currentUser.Role != models.RoleAdmin && f.User != "" && f.User != currentUser.Username {
+		return validation.Rules{}, auth.Authorize(r, models.CreateTokenForUser(0))
+	}
 	return validation.For(f,
 		rule.Field(&f.Name, rule.Required, validResourceSlug()),
 		rule.Field(&f.ExpiresAt, rule.After(date.Now(r))),
@@ -42,6 +56,14 @@ func (f *StoreToken) Rules(r *web.Request) (validation.Rules, error) {
 type UpdateToken struct {
 	Name      validation.Sometimes[string]     `json:"name"`
 	ExpiresAt validation.Sometimes[*time.Time] `json:"expires_at"`
+}
+
+func (UpdateToken) Authorize(r *web.Request) error {
+	targetUser, err := queryTargetUser(r)
+	if err != nil {
+		return err
+	}
+	return actions.AuthorizeTokenManage(r, r.PathValue("token"), targetUser)
 }
 
 func (f *UpdateToken) Rules(r *web.Request) (validation.Rules, error) {

@@ -228,6 +228,21 @@ func resolveTokenTargetUser(ctx context.Context, targetUsername string, ability 
 	return targetUser, nil
 }
 
+// AuthorizeTokenManage verifies that the authenticated principal is permitted to manage
+// the token identified by tokenParam (matching token_id first, then (targetUsername, name))
+// before request body validation runs.
+func AuthorizeTokenManage(ctx context.Context, tokenParam, targetUsername string) error {
+	currentUser := models.CurrentUser(ctx)
+	if currentUser == nil {
+		return auth.ErrUnauthenticated
+	}
+	if currentUser.Role != models.RoleAdmin && currentUser.Role != models.RoleMember {
+		return auth.Authorize(ctx, models.ManageToken(nil))
+	}
+	_, err := resolveTokenForManage(ctx, tokenParam, targetUsername)
+	return err
+}
+
 func resolveTokenForManage(ctx context.Context, tokenParam, targetUsername string) (models.APIToken, error) {
 	tok, err := model.Query[models.APIToken]().
 		WhereEq("token_id", tokenParam).

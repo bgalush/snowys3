@@ -39,7 +39,8 @@ type Config struct {
 	// BaseURL optionally overrides external URL generation for Location XML elements.
 	BaseURL func(*http.Request) string
 	// RequestScheme optionally resolves the effective external scheme ("http" or "https")
-	// honoring trusted reverse proxies (used for Static Website Hosting redirects).
+	// honoring trusted reverse proxies (used for SSE-C HTTPS enforcement, virtual-hosted
+	// Location URLs, and Static Website Hosting redirects).
 	RequestScheme func(*http.Request) string
 	// ClientIP optionally resolves the caller IP honoring trusted reverse proxies.
 	ClientIP func(*http.Request) string
@@ -474,16 +475,25 @@ func (rc *requestContext) objectLocationForKey(key string) string {
 	return base + "/" + EncodeS3URL(rc.target.Bucket) + "/" + encodedKey
 }
 
+func (rc *requestContext) requestScheme() string {
+	if rc.h.cfg.RequestScheme != nil {
+		if scheme := strings.ToLower(strings.TrimSpace(rc.h.cfg.RequestScheme(rc.r))); scheme == "http" || scheme == "https" {
+			return scheme
+		}
+	}
+	if rc.r != nil && rc.r.TLS != nil {
+		return "https"
+	}
+	return "http"
+}
+
 func (rc *requestContext) resolveExternalBaseURL() string {
 	if rc.h.cfg.BaseURL != nil && !rc.target.VirtualHosted {
 		if base := strings.TrimRight(strings.TrimSpace(rc.h.cfg.BaseURL(rc.r)), "/"); base != "" {
 			return base
 		}
 	}
-	scheme := "http"
-	if rc.r.TLS != nil {
-		scheme = "https"
-	}
+	scheme := rc.requestScheme()
 	host := strings.TrimSpace(rc.r.Host)
 	if host == "" {
 		host = "localhost"

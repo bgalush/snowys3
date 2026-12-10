@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/pflag"
 
@@ -567,6 +568,10 @@ func (r *serveFlagResolver) resolveCoreFlags(flags *serveFlagValues) {
 	}
 	if cfg.BootstrapAdminUsername != "" && !naming.ValidResourceSlug(cfg.BootstrapAdminUsername) {
 		r.err = fmt.Errorf("invalid bootstrap-admin-username %q: must match ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$", cfg.BootstrapAdminUsername)
+		return
+	}
+	if cfg.BootstrapAdminPassword != "" && utf8.RuneCountInString(cfg.BootstrapAdminPassword) < 8 {
+		r.err = errors.New("bootstrap-admin-password must be at least 8 characters")
 		return
 	}
 	cfg.AllowMemberBucketCreate = r.boolVal("allow-member-bucket-create", "SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE", flags.allowMemberBucketCreate, true)

@@ -14,6 +14,7 @@ import (
 	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/bootstrap"
+	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/services"
 )
 
@@ -295,4 +296,32 @@ func TestDefaultHashingRoundsPreservesProductionCost(t *testing.T) {
 			t.Fatalf("bootstrap.New(HashingRounds=%d) succeeded, want error", badRounds)
 		}
 	}
+}
+
+func TestNewFailsFastOnServicesBuildError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("backups manager constructor error propagates through bootstrap.New", func(t *testing.T) {
+		t.Parallel()
+		_, err := bootstrap.New(bootstrap.Config{
+			DataDir:         t.TempDir(),
+			Dev:             true,
+			BackupRetention: -1,
+		})
+		if err == nil || !strings.Contains(err.Error(), "init backups manager") {
+			t.Fatalf("bootstrap.New(BackupRetention=-1) err = %v, want init backups manager error", err)
+		}
+	})
+
+	t.Run("watcher constructor error propagates through bootstrap.New", func(t *testing.T) {
+		t.Parallel()
+		_, err := bootstrap.New(bootstrap.Config{
+			DataDir:   t.TempDir(),
+			Dev:       true,
+			WatchSpec: watch.Spec{Enabled: true}, // enabled without All or Buckets
+		})
+		if err == nil || !strings.Contains(err.Error(), "init filetree watcher") {
+			t.Fatalf("bootstrap.New(invalid WatchSpec) err = %v, want init filetree watcher error", err)
+		}
+	})
 }

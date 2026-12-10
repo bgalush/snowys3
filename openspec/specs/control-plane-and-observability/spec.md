@@ -7,11 +7,15 @@ Defines the `/snowy/*` single-port namespace (landing page, health probes, OpenA
 ## Requirements
 
 ### Requirement: Unified /snowy Landing Page, Probes, and REST Namespace
-All non-S3 endpoints MUST live under `/snowy` on non-virtual-hosted requests so `snowy` remains the sole reserved top-level path: `GET /snowy` serves the static HTML status page, `GET /` redirects to `/snowy` ONLY when unauthenticated (`Authorization == ""`, `RawQuery == ""`) and `Accept` prefers `text/html` (else S3 `ListBuckets`), `/snowy/healthz` and `/snowy/readyz` serve probes, and `/snowy/api/v1/*` serves the Bearer JSON API.
+All non-S3 endpoints MUST live under `/snowy` on non-virtual-hosted requests so `snowy` remains the sole reserved top-level path: `GET /snowy` serves a minimal static HTML landing page linking to `/snowy/api/v1/openapi.json` (omitting version and integrity/corruption counts), `GET /` redirects to `/snowy` ONLY when unauthenticated and `Accept` prefers `text/html`, `/snowy/healthz`/`readyz` serve probes, and `/snowy/api/v1/*` serves the REST API.
 
 #### Scenario: Kubernetes readiness probe under /snowy
 - **WHEN** an unauthenticated probe client requests `GET /snowy/healthz` and `GET /snowy/readyz`
 - **THEN** `/snowy/healthz` returns `200 OK` immediately and `/snowy/readyz` verifies database responsiveness before returning `200 OK`
+
+#### Scenario: Unauthenticated GET /snowy serves minimal landing page without version or corruption disclosure
+- **WHEN** an unauthenticated client requests `GET /snowy` (including while SQLite integrity records corrupted objects or blobs)
+- **THEN** the server responds with `200 OK` HTML containing the SnowyS3 title and a link to `/snowy/api/v1/openapi.json` without disclosing the server version or SQLite integrity/corruption counts
 
 #### Scenario: Unsigned non-browser GET / receives 403 AccessDenied instead of redirect
 - **WHEN** an S3 client without `Accept: text/html` sends an unsigned `GET /` without query parameters
@@ -121,7 +125,7 @@ Effective external base URL and client IP resolution MUST follow across `/snowy*
 - **THEN** no raw key material from `--secret-key` or `--previous-secret-keys` ever appears in logs or error messages
 
 ### Requirement: Twelve-Factor Structured Diagnostic Logging
-SnowyS3 SHALL emit all diagnostic `slog` records strictly to `stderr`, configurable via `--log-level` (`debug|info|warn|error`, default `info`) and `--log-format` (`text|json`, default `json` in prod, `text` in `--dev`). One unified logger MUST be wired into `laravel.App`, `internal/server/`, `internal/s3/`, `handlers/`, and background workers via `slog.*Context(ctx, ...)` to correlate `request_id`/`run_id`/`job_id`/`workflow_run` and optional `trace_id`/`span_id` while redacting secrets.
+SnowyS3 SHALL emit all diagnostic `slog` records strictly to `stderr` via the configured scoped logger (never bypassing level/format/redaction via unscoped default `slog` calls), configurable via `--log-level` and `--log-format` (`json` in prod, `text` in `--dev`). One unified logger MUST be wired across `laravel.App`, `server`, `s3`, `actions`, `handlers`, and workers to correlate IDs, redact secrets, and log unexpected non-canceled worker/scheduler exit errors.
 
 #### Scenario: Production defaults to JSON info logs on stderr and --dev defaults to text
 - **WHEN** `snowy serve` starts without `--log-format` in production versus under `--dev`
@@ -130,6 +134,10 @@ SnowyS3 SHALL emit all diagnostic `slog` records strictly to `stderr`, configura
 #### Scenario: S3 and Control-Plane internal errors log structured diagnostics correlated by request_id
 - **WHEN** an S3 or Control-Plane request triggers a 5xx, CAS, SSE, or SQLite error
 - **THEN** the server logs a structured `slog` error record to `stderr` carrying the matching `request_id` (and `trace_id`/`span_id` when present) without exposing raw credentials or customer keys
+
+#### Scenario: Unexpected background worker or scheduler exit logs structured error
+- **WHEN** the in-process queue worker or scheduler exits with a non-context-canceled error while the server is running
+- **THEN** the server logs a structured `slog` error record to the configured logger rather than silently discarding the error
 
 ### Requirement: Dedicated Off-SQLite Append-Only Audit Subsystem
 SnowyS3 SHALL implement a dedicated append-only JSONL audit subsystem (`internal/audit/`, `schema_version: 1`, `"stream": "audit"`) that MUST NEVER write audit rows to SQLite, preserving lock-free zero-SQLite-write `GET`/`Range` reads and surviving SQLite corruption or `--db-dir` exhaustion. Audit scope SHALL be selectable via `--audit-level` (`off|control|mutations|all`, defaulting to `mutations` in prod and `off` in `--dev`, always overridable).
@@ -191,11 +199,11 @@ Outbound webhooks SHALL use `internal/webhook.Client` enforcing HTTPS-by-default
 - **THEN** audited operations continue succeeding with both `"intent"` and `"outcome"` records written to `stdout` while `snowy_audit_sink_errors_total{sink="file"}` increments
 
 ### Requirement: Hard-Coded Audit Secret Denylist and HKDF-SHA256 PII Redaction
-Audit records MUST enforce a hard-coded, non-disableable denylist excluding `Authorization`, SigV4 signatures, `X-Amz-Signature`, `X-Amz-Security-Token`, `SSE-C` keys, Bearer tokens, cookies, passwords, master keys, and bodies. `--audit-redact-pii` (`none|hmac|omit`, default `none`) SHALL govern `key` and `source_ip`, using HKDF-SHA256 (`info="snowys3-audit-pii-hmac-v1"`) from `--secret-key` for `hmac-sha256:<hex>` digests; startup MUST fail if `hmac` lacks persistent `--secret-key`.
+Audit and diagnostic log scrubbing MUST enforce a hard-coded denylist excluding `Authorization`, SigV4 signatures, `X-Amz-Signature`, `X-Amz-Security-Token`, `SSE-C` keys, Bearer tokens, bare `snowy_tok_`/`snowy_setup_` tokens, cookies, passwords, master keys, and bodies. `--audit-redact-pii` (`none|hmac|omit`) SHALL govern `key` and `source_ip` via HKDF-SHA256 (`"snowys3-audit-pii-hmac-v1"`) from `--secret-key`, failing startup if `hmac` lacks `--secret-key`.
 
 #### Scenario: Secrets and SSE-C keys never leak into audit logs regardless of PII setting
-- **WHEN** clients send requests containing Bearer tokens, passwords, SigV4 `Authorization` headers, presigned `X-Amz-Signature` query parameters, or `x-amz-server-side-encryption-customer-key` headers
-- **THEN** none of those secret values or request/response bodies appear anywhere in emitted audit JSONL records
+- **WHEN** clients send requests or internal logs/errors contain Bearer tokens, bare `snowy_tok_` or `snowy_setup_` tokens, passwords, SigV4 `Authorization` headers, presigned `X-Amz-Signature` query parameters, or `x-amz-server-side-encryption-customer-key` headers
+- **THEN** none of those secret values or request/response bodies appear anywhere in emitted audit JSONL records or diagnostic logs
 
 #### Scenario: PII redaction modes apply verbatim, deterministic HKDF-HMAC, or omission to key and source_ip
 - **WHEN** identical uploads occur under `--audit-redact-pii=hmac` (with a persistent `--secret-key`) versus `--audit-redact-pii=omit`

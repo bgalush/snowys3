@@ -332,6 +332,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		BootstrapAdminUsername: cfg.BootstrapAdminUsername,
 		BootstrapAdminPassword: cfg.BootstrapAdminPassword,
 		Stderr:                 cfg.BootstrapStderr,
+		Logger:                 resolvedLogger,
 	}); err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("startup bootstrap: %w", err)
@@ -927,10 +928,14 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	var bgWG sync.WaitGroup
 	if !s.cfg.DisableBackgroundWorkers {
 		bgWG.Go(func() {
-			_ = bootstrap.RunWorker(bgCtx, s.App, s.cfg.WorkerConcurrency)
+			runBackgroundTask(bgCtx, s.logger(), "queue worker", func(runCtx context.Context) error {
+				return bootstrap.RunWorker(runCtx, s.App, s.cfg.WorkerConcurrency)
+			})
 		})
 		bgWG.Go(func() {
-			_ = bootstrap.RunScheduler(bgCtx, s.App)
+			runBackgroundTask(bgCtx, s.logger(), "scheduler", func(runCtx context.Context) error {
+				return bootstrap.RunScheduler(runCtx, s.App)
+			})
 		})
 	}
 
@@ -1010,6 +1015,15 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	}
 	s.logger().Info("snowys3 server stopped")
 	return runErr
+}
+
+func runBackgroundTask(ctx context.Context, logger *slog.Logger, name string, fn func(context.Context) error) {
+	if err := fn(ctx); err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.ErrorContext(ctx, "background "+name+" exited with error", "component", name, "error", err)
+	}
 }
 
 func (s *Server) logStartupSummary(ctx context.Context, ln net.Listener) {

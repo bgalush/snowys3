@@ -254,7 +254,7 @@ func TestBucketLifecycleStagingRegistryAndErrors(t *testing.T) {
 	}
 }
 
-func TestPutGetDedup0444AndEagerUnlink(t *testing.T) {
+func TestPutGetDedup0400AndEagerUnlink(t *testing.T) {
 	t.Parallel()
 
 	// Test with DevMode: false to exercise Sync + SyncDir durability paths.
@@ -285,13 +285,13 @@ func TestPutGetDedup0444AndEagerUnlink(t *testing.T) {
 		t.Fatalf("unexpected object metadata: ct=%q meta=%v", objA.ContentType, objA.UserMetadata)
 	}
 
-	// Verify 0444 blob file mode on disk and empty staging dir.
+	// Verify 0400 blob file mode on disk and empty staging dir.
 	diskBlobs := countDiskBlobs(t, env.dirs.CASBlobsDir())
 	if len(diskBlobs) != 1 || diskBlobs[wantKey] == nil {
 		t.Fatalf("disk blobs = %v, want only %s", diskBlobs, wantKey)
 	}
-	if runtime.GOOS != "windows" && diskBlobs[wantKey].Mode().Perm() != 0o444 {
-		t.Fatalf("blob mode = %o, want 0444", diskBlobs[wantKey].Mode().Perm())
+	if runtime.GOOS != "windows" && diskBlobs[wantKey].Mode().Perm() != 0o400 {
+		t.Fatalf("blob mode = %o, want 0400", diskBlobs[wantKey].Mode().Perm())
 	}
 	assertStagingEmpty(t, env.dirs.CASStagingDir())
 
@@ -1879,5 +1879,48 @@ func TestCASMultiSegmentReaderPinnedAcrossConcurrentDelete(t *testing.T) {
 	}
 	if diskFiles != 0 {
 		t.Fatalf("disk blob count after reader close = %d, want 0", diskFiles)
+	}
+}
+
+func TestScrubTightensLegacy0444BlobModeTo0400(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file mode tightening is Unix-only")
+	}
+
+	env := newTestEnv(t, true, nil)
+	mustCreateBucket(t, env, "tighten-cas", 0, 0)
+
+	payload := []byte("legacy-0444-cas-blob-payload")
+	if _, err := env.backend.PutObject(env.ctx, storage.PutObjectInput{
+		Bucket:        "tighten-cas",
+		Key:           "doc.txt",
+		ContentLength: int64(len(payload)),
+		Body:          bytes.NewReader(payload),
+	}); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+
+	sum := sha256HexBytes(payload)
+	blobPath := filepath.Join(env.dirs.CASBlobsDir(), sum[:2], sum)
+	if err := os.Chmod(blobPath, 0o444); err != nil {
+		t.Fatalf("Chmod legacy 0444: %v", err)
+	}
+
+	cands, err := env.backend.ListBlobsForScrub(env.ctx, env.backend.BootWatermark().Add(time.Hour), nil, 0, false, 10)
+	if err != nil || len(cands) != 1 {
+		t.Fatalf("ListBlobsForScrub = (%d, %v), want (1, nil)", len(cands), err)
+	}
+	res, err := env.backend.VerifyBlobForScrub(env.ctx, cands[0], nil)
+	if err != nil || res.Outcome != cas.ScrubOutcomeValid {
+		t.Fatalf("VerifyBlobForScrub = (%+v, %v), want valid", res, err)
+	}
+
+	info, err := os.Stat(blobPath)
+	if err != nil {
+		t.Fatalf("Stat blob after scrub: %v", err)
+	}
+	if info.Mode().Perm() != 0o400 {
+		t.Fatalf("blob mode after scrub = %o, want 0400", info.Mode().Perm())
 	}
 }

@@ -30,19 +30,12 @@ import (
 	"github.com/bgalush/snowys3/commands"
 	"github.com/bgalush/snowys3/database/migrations"
 	"github.com/bgalush/snowys3/internal/audit"
-	"github.com/bgalush/snowys3/internal/backups"
-	"github.com/bgalush/snowys3/internal/maintenance"
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/s3auth"
-	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage"
-	"github.com/bgalush/snowys3/internal/storage/cas"
-	"github.com/bgalush/snowys3/internal/storage/filetree"
 	"github.com/bgalush/snowys3/internal/storage/layout"
-	"github.com/bgalush/snowys3/internal/storage/memory"
-	"github.com/bgalush/snowys3/internal/storage/quota"
 	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/internal/webhook"
 	"github.com/bgalush/snowys3/jobs"
@@ -139,8 +132,13 @@ func Options() laravel.Options {
 
 // OptionsForTesting returns laravel.Options with storage directories isolated inside dataDir.
 func OptionsForTesting(dataDir string) laravel.Options {
-	dirs, _ := layout.Resolve(layout.Options{DataDir: dataDir})
-	_ = dirs.Ensure()
+	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
+	if err != nil {
+		panic(fmt.Errorf("bootstrap: resolve testing layout dirs: %w", err))
+	}
+	if err := dirs.Ensure(); err != nil {
+		panic(fmt.Errorf("bootstrap: ensure testing layout dirs: %w", err))
+	}
 	return buildOptions(
 		[]string{"localhost", "127.0.0.1", "::1"},
 		DefaultTrustedProxies(),
@@ -158,6 +156,20 @@ func OptionsForTesting(dataDir string) laravel.Options {
 }
 
 func buildOptions(allowedHosts, trustedProxies []string, svcOpts services.Options) laravel.Options {
+	buildSvc := services.NewWithOptions(svcOpts)
+	return buildOptionsWithServiceFn(allowedHosts, trustedProxies, func(env *config.Env, app *laravel.App) any {
+		svc, err := buildSvc(env, app)
+		if err != nil {
+			panic(fmt.Errorf("bootstrap: build services: %w", err))
+		}
+		return &svc
+	})
+}
+
+func buildOptionsWithServiceFn(
+	allowedHosts, trustedProxies []string,
+	servicesFn func(env *config.Env, app *laravel.App) any,
+) laravel.Options {
 	if len(allowedHosts) == 0 {
 		allowedHosts = []string{"localhost", "127.0.0.1", "::1"}
 	}
@@ -179,7 +191,7 @@ func buildOptions(allowedHosts, trustedProxies []string, svcOpts services.Option
 			Web:       routes.Web,
 			API:       routes.API,
 		},
-		Services: laravel.BuildServices(services.NewWithOptions(svcOpts)),
+		Services: servicesFn,
 	}
 }
 
@@ -249,6 +261,101 @@ func New(cfg Config) (*laravel.App, error) {
 		logger.Warn("listening on wildcard address in production without --public-url or --allowed-hosts; non-loopback Control-Plane Host headers will be rejected with 400")
 	}
 
+	lcfg, err := buildLaravelConfig(cfg, dirs, secretKey, appURL)
+	if err != nil {
+		return nil, err
+	}
+
+	metricsReg := cfg.Metrics
+	if metricsReg == nil {
+		metricsReg = metrics.NewRegistry()
+	}
+	webhookClient, err := initWebhookClient(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("init webhook client: %w", err)
+	}
+	auditDisp, err := initAuditDispatcher(cfg, persistentKey, svcSecretKey, logger, metricsReg, webhookClient)
+	if err != nil {
+		return nil, fmt.Errorf("init audit dispatcher: %w", err)
+	}
+	closeAuditOnErr := func() {
+		if cfg.AuditDispatcher == nil {
+			_ = auditDisp.Close()
+		}
+	}
+
+	defaultBucketType := cfg.DefaultBucketType
+	if defaultBucketType == "" {
+		if cfg.Dev {
+			defaultBucketType = storage.StorageMemory
+		} else {
+			defaultBucketType = storage.StorageCAS
+		}
+	} else if !defaultBucketType.Valid() {
+		closeAuditOnErr()
+		return nil, fmt.Errorf("invalid default bucket type %q", cfg.DefaultBucketType)
+	}
+
+	svcOpts := services.Options{
+		Dirs:                      dirs,
+		HasPersistentSecretKey:    persistentKey,
+		SecretKey:                 svcSecretKey,
+		PreviousSecretKeys:        cfg.PreviousSecretKeys,
+		S3SecretCodec:             secretCodec,
+		WebhookSecretCodec:        webhookCodec,
+		SSEKeyRing:                sseKeyRing,
+		Dev:                       cfg.Dev,
+		DefaultBucketType:         defaultBucketType,
+		AllowMemberBucketCreate:   cfg.AllowMemberBucketCreate,
+		DefaultBlockPublicAccess:  cfg.DefaultBlockPublicAccess,
+		MemoryMaxBytes:            cfg.MemoryMaxBytes,
+		DiskMaxBytes:              cfg.DiskMaxBytes,
+		DiskMinFreeBytes:          cfg.DiskMinFreeBytes,
+		DefaultBucketMaxBytes:     cfg.DefaultBucketMaxBytes,
+		DefaultBucketMaxObjects:   cfg.DefaultBucketMaxObjects,
+		MultipartTTL:              cfg.MultipartTTL,
+		ScrubberInterval:          cfg.ScrubberInterval,
+		ScrubberBudgetBytesPerSec: cfg.ScrubberBudgetBytesPerSec,
+		BackupInterval:            cfg.BackupInterval,
+		BackupRetention:           cfg.BackupRetention,
+		LifecycleInterval:         cfg.LifecycleInterval,
+		WatchSpec:                 cfg.WatchSpec,
+		WatchDebounce:             cfg.WatchDebounce,
+		MetricsPublic:             cfg.MetricsPublic,
+		Metrics:                   metricsReg,
+		Audit:                     auditDisp,
+		LogLevel:                  logLevel,
+		LogFormat:                 logFormat,
+		Logger:                    logger,
+		WebhookClient:             webhookClient,
+		WebhookQueueSize:          cfg.WebhookQueueSize,
+		WebhookConcurrency:        cfg.WebhookConcurrency,
+		WebhookBackoffs:           cfg.WebhookBackoffs,
+		Notifications:             cfg.NotificationDispatcher,
+	}
+
+	svc, err := services.Build(svcOpts)
+	if err != nil {
+		closeAuditOnErr()
+		return nil, err
+	}
+
+	opts := buildOptionsWithServiceFn(allowedHosts, proxies, func(_ *config.Env, app *laravel.App) any {
+		svc.AttachApp(app)
+		return &svc
+	})
+	opts.Config = lcfg
+	opts.Logger = logger
+
+	app, err := laravel.New(opts)
+	if err != nil {
+		closeAuditOnErr()
+		return nil, err
+	}
+	return app, nil
+}
+
+func buildLaravelConfig(cfg Config, dirs layout.Dirs, secretKey, appURL string) (*config.Config, error) {
 	lcfg := config.Default()
 	lcfg.App.Name = "SnowyS3"
 	if cfg.Dev {
@@ -276,166 +383,7 @@ func New(cfg Config) (*laravel.App, error) {
 		}
 		lcfg.Hashing.Rounds = cfg.HashingRounds
 	}
-
-	gate := sqlitex.NewWriterGate()
-	qm := quota.NewManager(quota.Config{
-		MemoryMaxBytes:   cfg.MemoryMaxBytes,
-		DiskMaxBytes:     cfg.DiskMaxBytes,
-		DiskMinFreeBytes: cfg.DiskMinFreeBytes,
-		DBDir:            dirs.DBDir,
-		CASDir:           dirs.CASDir,
-		BucketsDir:       dirs.BucketsDir,
-	})
-	casBackend, err := cas.New(cas.Config{
-		Dirs:         dirs,
-		Gate:         gate,
-		Quota:        qm,
-		KeyRing:      sseKeyRing,
-		DevMode:      cfg.Dev,
-		MultipartTTL: cfg.MultipartTTL,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("init cas backend: %w", err)
-	}
-	ftBackend, err := filetree.New(filetree.Config{
-		Dirs:         dirs,
-		Gate:         gate,
-		Quota:        qm,
-		DevMode:      cfg.Dev,
-		MultipartTTL: cfg.MultipartTTL,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("init filetree backend: %w", err)
-	}
-	memBackend := memory.NewWithOptions(gate, qm, cfg.MultipartTTL, sseKeyRing)
-	store := storage.NewStore(casBackend, ftBackend, memBackend)
-	metricsReg := cfg.Metrics
-	if metricsReg == nil {
-		metricsReg = metrics.NewRegistry()
-	}
-	webhookClient, err := initWebhookClient(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("init webhook client: %w", err)
-	}
-	auditDisp, err := initAuditDispatcher(cfg, persistentKey, svcSecretKey, logger, metricsReg, webhookClient)
-	if err != nil {
-		return nil, fmt.Errorf("init audit dispatcher: %w", err)
-	}
-	closeAuditOnErr := func() {
-		if cfg.AuditDispatcher == nil {
-			_ = auditDisp.Close()
-		}
-	}
-	sweeper := maintenance.NewSweeper(maintenance.SweeperConfig{
-		CAS:      casBackend,
-		Filetree: ftBackend,
-		Audit:    auditDisp,
-		Logger:   logger,
-	})
-	scrubber := maintenance.NewScrubber(maintenance.ScrubberConfig{
-		CAS:               casBackend,
-		Filetree:          ftBackend,
-		Metrics:           metricsReg,
-		Audit:             auditDisp,
-		BudgetBytesPerSec: cfg.ScrubberBudgetBytesPerSec,
-		Logger:            logger,
-	})
-	backupMgr, err := backups.New(backups.Config{
-		Dirs:             dirs,
-		Quota:            qm,
-		DiskMinFreeBytes: cfg.DiskMinFreeBytes,
-		Retention:        cfg.BackupRetention,
-		DevMode:          cfg.Dev,
-		Audit:            auditDisp,
-		Logger:           logger,
-	})
-	if err != nil {
-		closeAuditOnErr()
-		return nil, fmt.Errorf("init backups manager: %w", err)
-	}
-	watcher, err := watch.New(watch.Config{
-		Spec:       cfg.WatchSpec,
-		Dirs:       dirs,
-		Store:      store,
-		Reconciler: watch.NewFiletreeReconciler(dirs, gate),
-		Debounce:   cfg.WatchDebounce,
-		Audit:      auditDisp,
-		Logger:     logger,
-	})
-	if err != nil {
-		closeAuditOnErr()
-		return nil, fmt.Errorf("init filetree watcher: %w", err)
-	}
-
-	defaultBucketType := cfg.DefaultBucketType
-	if defaultBucketType == "" {
-		if cfg.Dev {
-			defaultBucketType = storage.StorageMemory
-		} else {
-			defaultBucketType = storage.StorageCAS
-		}
-	} else if !defaultBucketType.Valid() {
-		closeAuditOnErr()
-		return nil, fmt.Errorf("invalid default bucket type %q", cfg.DefaultBucketType)
-	}
-
-	svcOpts := services.Options{
-		Dirs:                      dirs,
-		HasPersistentSecretKey:    persistentKey,
-		SecretKey:                 svcSecretKey,
-		PreviousSecretKeys:        cfg.PreviousSecretKeys,
-		S3SecretCodec:             secretCodec,
-		WebhookSecretCodec:        webhookCodec,
-		SSEKeyRing:                sseKeyRing,
-		Dev:                       cfg.Dev,
-		WriterGate:                gate,
-		Quota:                     qm,
-		CAS:                       casBackend,
-		Filetree:                  ftBackend,
-		Memory:                    memBackend,
-		Store:                     store,
-		DefaultBucketType:         defaultBucketType,
-		AllowMemberBucketCreate:   cfg.AllowMemberBucketCreate,
-		DefaultBlockPublicAccess:  cfg.DefaultBlockPublicAccess,
-		MemoryMaxBytes:            cfg.MemoryMaxBytes,
-		DiskMaxBytes:              cfg.DiskMaxBytes,
-		DiskMinFreeBytes:          cfg.DiskMinFreeBytes,
-		DefaultBucketMaxBytes:     cfg.DefaultBucketMaxBytes,
-		DefaultBucketMaxObjects:   cfg.DefaultBucketMaxObjects,
-		MultipartTTL:              cfg.MultipartTTL,
-		ScrubberInterval:          cfg.ScrubberInterval,
-		ScrubberBudgetBytesPerSec: cfg.ScrubberBudgetBytesPerSec,
-		BackupInterval:            cfg.BackupInterval,
-		BackupRetention:           cfg.BackupRetention,
-		LifecycleInterval:         cfg.LifecycleInterval,
-		Sweeper:                   sweeper,
-		Scrubber:                  scrubber,
-		Backups:                   backupMgr,
-		WatchSpec:                 cfg.WatchSpec,
-		Watcher:                   watcher,
-		MetricsPublic:             cfg.MetricsPublic,
-		Metrics:                   metricsReg,
-		Audit:                     auditDisp,
-		LogLevel:                  logLevel,
-		LogFormat:                 logFormat,
-		Logger:                    logger,
-		WebhookClient:             webhookClient,
-		WebhookQueueSize:          cfg.WebhookQueueSize,
-		WebhookConcurrency:        cfg.WebhookConcurrency,
-		WebhookBackoffs:           cfg.WebhookBackoffs,
-		Notifications:             cfg.NotificationDispatcher,
-	}
-
-	opts := buildOptions(allowedHosts, proxies, svcOpts)
-	opts.Config = lcfg
-	opts.Logger = logger
-
-	app, err := laravel.New(opts)
-	if err != nil {
-		closeAuditOnErr()
-		return nil, err
-	}
-	return app, nil
+	return lcfg, nil
 }
 
 func resolveSecretKey(raw string) (string, bool, error) {
