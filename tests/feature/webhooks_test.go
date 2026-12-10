@@ -19,6 +19,7 @@ import (
 
 	"github.com/bgalush/snowys3/database/factories"
 	"github.com/bgalush/snowys3/internal/audit"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
@@ -262,11 +263,8 @@ func TestWebhookProductionUnkeyedRejectsSecretsAndHTTP(t *testing.T) {
 	t.Parallel()
 
 	srv, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                t.TempDir(),
-		Dev:                    false,
-		BootstrapAdminUsername: "prodadmin",
-		BootstrapAdminPassword: "prodadmin-password-123",
+
+		Dev: false, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "prodadmin", BootstrapAdminPassword: "prodadmin-password-123"},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -319,14 +317,8 @@ func TestWebhookControlAuditAndStrictFailClosed(t *testing.T) {
 
 	sink := &memoryAuditSink{}
 	srv, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                t.TempDir(),
-		Dev:                    true,
-		BootstrapAdminUsername: "auditadmin",
-		BootstrapAdminPassword: "auditadmin-password-123",
-		AuditLevel:             string(audit.LevelMutations),
-		AuditMode:              string(audit.ModeStrict),
-		AuditSinks:             []audit.Sink{sink},
+
+		Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "auditadmin", BootstrapAdminPassword: "auditadmin-password-123"}, Audit: snowycfg.AuditConfig{Level: string(audit.LevelMutations), Mode: string(audit.ModeStrict), Sinks: []audit.Sink{sink}},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -432,13 +424,8 @@ func TestWebhookDeliveriesAndFailureLogsNeverDiscloseTargetURL(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 
 	srv, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                t.TempDir(),
-		Dev:                    true,
-		BootstrapAdminUsername: "delivadmin",
-		BootstrapAdminPassword: "delivadmin-password-123",
-		WebhookBackoffs:        []time.Duration{0},
-		Logger:                 logger,
+
+		Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "delivadmin", BootstrapAdminPassword: "delivadmin-password-123"}, Telemetry: snowycfg.TelemetryConfig{WebhookBackoffs: []time.Duration{0}, Logger: logger},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)

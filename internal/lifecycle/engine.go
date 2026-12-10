@@ -584,7 +584,7 @@ func (e *Engine) evaluateCurrent(
 }
 
 func currentExpirationReclaimedBytes(
-	versioningStatus string,
+	versioningStatus storage.VersioningStatus,
 	latest storage.LifecycleObjectVersion,
 	noncurrent []storage.LifecycleObjectVersion,
 	deletedNoncurrent map[string]struct{},
@@ -609,6 +609,9 @@ func currentExpirationReclaimedBytes(
 			}
 		}
 		return 0
+	case storage.VersioningUnversioned:
+		// Unversioned (including filetree): DeleteObject permanently deletes the object.
+		return latest.Size
 	default:
 		// Unversioned (including filetree): DeleteObject permanently deletes the object.
 		return latest.Size

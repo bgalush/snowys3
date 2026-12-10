@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/url"
 	"path/filepath"
@@ -28,15 +27,13 @@ import (
 
 	"github.com/bgalush/snowys3/commands"
 	"github.com/bgalush/snowys3/database/migrations"
-	"github.com/bgalush/snowys3/internal/audit"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/metrics"
-	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
-	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/internal/webhook"
 	"github.com/bgalush/snowys3/jobs"
 	snowymw "github.com/bgalush/snowys3/middleware"
@@ -53,73 +50,13 @@ func DefaultTrustedProxies() []string {
 }
 
 type Config struct {
-	DataDir            string
-	DBDir              string
-	CASDir             string
-	BucketsDir         string
-	BackupDir          string
-	ListenAddr         string
-	PublicURL          string
-	S3Domain           string
-	SecretKey          string
-	PreviousSecretKeys []string
-	AllowedHosts       []string
-	TrustedProxies     []string
-	Dev                bool
-	WorkerConcurrency  int
-	// HashingRounds overrides the bcrypt cost factor when > 0 (test-only; never expose via CLI flags or env vars).
-	HashingRounds int
-	// SQLiteSyncOff disables SQLite fsync via _pragma=synchronous(0) (test-only; never expose via CLI flags or env vars).
-	SQLiteSyncOff bool
-	// TemplateDB seeds an empty/missing DB file before opening SQLite (test-only; never expose via CLI flags or env vars).
-	TemplateDB                []byte
-	DefaultBucketType         storage.StorageType
-	AllowMemberBucketCreate   bool
-	DefaultBlockPublicAccess  bool
-	MemoryMaxBytes            int64
-	DiskMaxBytes              int64
-	DiskMinFreeBytes          int64
-	DefaultBucketMaxBytes     int64
-	DefaultBucketMaxObjects   int64
-	MultipartTTL              time.Duration
-	ScrubberInterval          time.Duration
-	ScrubberBudgetBytesPerSec float64
-	BackupInterval            time.Duration
-	BackupRetention           int
-	LifecycleInterval         time.Duration
-	WatchSpec                 watch.Spec
-	WatchDebounce             time.Duration
-	MetricsPublic             bool
-	Metrics                   *metrics.Registry
-	LogLevel                  string
-	LogFormat                 string
-	LogWriter                 io.Writer
-	Logger                    *slog.Logger
-	AuditLevel                string
-	AuditMode                 string
-	AuditLogPath              string
-	AuditStdout               bool
-	AuditLogMaxSize           *int64
-	AuditLogMaxBackups        *int
-	AuditLogMaxAge            *time.Duration
-	AuditLogCompress          *bool
-	AuditRedactPII            string
-	AuditStdoutWriter         io.Writer
-	AuditSinks                []audit.Sink
-	AuditDispatcher           *audit.Dispatcher
-	WebhookAllowedCIDRs       []string
-	WebhookAllowHTTP          *bool
-	WebhookTimeout            time.Duration
-	WebhookQueueSize          int
-	WebhookConcurrency        int
-	WebhookBackoffs           []time.Duration
-	WebhookClient             *webhook.Client
-	NotificationDispatcher    *notifications.Dispatcher
-	AuditWebhookURL           string
-	AuditWebhookSecret        string
-	AuditWebhookToken         string
-	AuditWebhookBatchSize     int
-	AuditWebhookFlushInterval time.Duration
+	Dev         bool
+	Storage     snowycfg.StorageConfig
+	HTTP        snowycfg.HTTPConfig
+	Security    snowycfg.SecurityConfig
+	Audit       snowycfg.AuditConfig
+	Maintenance snowycfg.MaintenanceConfig
+	Telemetry   snowycfg.TelemetryConfig
 }
 
 func Options() laravel.Options {
@@ -143,14 +80,20 @@ func OptionsForTesting(dataDir string) laravel.Options {
 		[]string{"localhost", "127.0.0.1", "::1"},
 		DefaultTrustedProxies(),
 		services.Options{
-			Dirs:                    dirs,
-			Dev:                     true,
-			DefaultBucketType:       storage.StorageCAS,
-			AllowMemberBucketCreate: true,
-			ScrubberInterval:        24 * time.Hour,
-			BackupInterval:          24 * time.Hour,
-			BackupRetention:         7,
-			LifecycleInterval:       time.Hour,
+			Dirs: dirs,
+			Dev:  true,
+			Storage: snowycfg.StorageConfig{
+				DefaultBucketType: storage.StorageCAS,
+			},
+			Security: snowycfg.SecurityConfig{
+				AllowMemberBucketCreate: true,
+			},
+			Maintenance: snowycfg.MaintenanceConfig{
+				ScrubberInterval:  24 * time.Hour,
+				BackupInterval:    24 * time.Hour,
+				BackupRetention:   7,
+				LifecycleInterval: time.Hour,
+			},
 		},
 	)
 }
@@ -196,16 +139,16 @@ func buildOptionsWithServiceFn(
 }
 
 func New(cfg Config) (*laravel.App, error) {
-	if cfg.DataDir == "" && cfg.DBDir == "" {
+	if cfg.Storage.DataDir == "" && cfg.Storage.DBDir == "" {
 		return nil, errors.New("DataDir is required")
 	}
 
 	dirs, err := layout.Resolve(layout.Options{
-		DataDir:    cfg.DataDir,
-		DBDir:      cfg.DBDir,
-		CASDir:     cfg.CASDir,
-		BucketsDir: cfg.BucketsDir,
-		BackupDir:  cfg.BackupDir,
+		DataDir:    cfg.Storage.DataDir,
+		DBDir:      cfg.Storage.DBDir,
+		CASDir:     cfg.Storage.CASDir,
+		BucketsDir: cfg.Storage.BucketsDir,
+		BackupDir:  cfg.Storage.BackupDir,
 	})
 	if err != nil {
 		return nil, err
@@ -214,14 +157,14 @@ func New(cfg Config) (*laravel.App, error) {
 	if err := dirs.Ensure(); err != nil {
 		return nil, err
 	}
-	if _, err := sqlitex.SeedDBIfEmpty(dirs.DBPath(), cfg.TemplateDB); err != nil {
+	if _, err := sqlitex.SeedDBIfEmpty(dirs.DBPath(), cfg.Storage.TemplateDB); err != nil {
 		return nil, fmt.Errorf("seed template sqlite db: %w", err)
 	}
 	if err := preparePrivateSQLiteFiles(dirs.DBPath()); err != nil {
 		return nil, err
 	}
 
-	secretKey, persistentKey, err := resolveSecretKey(cfg.SecretKey)
+	secretKey, persistentKey, err := resolveSecretKey(cfg.Security.SecretKey)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +173,7 @@ func New(cfg Config) (*laravel.App, error) {
 		return nil, err
 	}
 
-	proxies := cfg.TrustedProxies
+	proxies := cfg.HTTP.TrustedProxies
 	if proxies == nil {
 		proxies = DefaultTrustedProxies()
 	}
@@ -239,11 +182,11 @@ func New(cfg Config) (*laravel.App, error) {
 	}
 
 	logger, logLevel, logFormat, err := ResolveLogger(LogConfig{
-		Level:  cfg.LogLevel,
-		Format: cfg.LogFormat,
+		Level:  cfg.Telemetry.LogLevel,
+		Format: cfg.Telemetry.LogFormat,
 		Dev:    cfg.Dev,
-		Writer: cfg.LogWriter,
-		Logger: cfg.Logger,
+		Writer: cfg.Telemetry.LogWriter,
+		Logger: cfg.Telemetry.Logger,
 	})
 	if err != nil {
 		return nil, err
@@ -262,7 +205,7 @@ func New(cfg Config) (*laravel.App, error) {
 		return nil, err
 	}
 
-	metricsReg := cfg.Metrics
+	metricsReg := cfg.Telemetry.Metrics
 	if metricsReg == nil {
 		metricsReg = metrics.NewRegistry()
 	}
@@ -275,12 +218,12 @@ func New(cfg Config) (*laravel.App, error) {
 		return nil, fmt.Errorf("init audit dispatcher: %w", err)
 	}
 	closeAuditOnErr := func() {
-		if cfg.AuditDispatcher == nil {
+		if cfg.Audit.Dispatcher == nil {
 			_ = auditDisp.Close()
 		}
 	}
 
-	defaultBucketType := cfg.DefaultBucketType
+	defaultBucketType := cfg.Storage.DefaultBucketType
 	if defaultBucketType == "" {
 		if cfg.Dev {
 			defaultBucketType = storage.StorageMemory
@@ -289,45 +232,34 @@ func New(cfg Config) (*laravel.App, error) {
 		}
 	} else if !defaultBucketType.Valid() {
 		closeAuditOnErr()
-		return nil, fmt.Errorf("invalid default bucket type %q", cfg.DefaultBucketType)
+		return nil, fmt.Errorf("invalid default bucket type %q", cfg.Storage.DefaultBucketType)
 	}
 
+	storageCfg := cfg.Storage
+	storageCfg.DefaultBucketType = defaultBucketType
+
+	secCfg := cfg.Security
+	secCfg.SecretKey = svcSecretKey
+
+	telemetryCfg := cfg.Telemetry
+	telemetryCfg.LogLevel = logLevel
+	telemetryCfg.LogFormat = logFormat
+	telemetryCfg.Logger = logger
+	telemetryCfg.Metrics = metricsReg
+	telemetryCfg.WebhookClient = webhookClient
+
 	svcOpts := services.Options{
-		Dirs:                      dirs,
-		HasPersistentSecretKey:    persistentKey,
-		SecretKey:                 svcSecretKey,
-		PreviousSecretKeys:        cfg.PreviousSecretKeys,
-		S3SecretCodec:             secretCodec,
-		WebhookSecretCodec:        webhookCodec,
-		SSEKeyRing:                sseKeyRing,
-		Dev:                       cfg.Dev,
-		DefaultBucketType:         defaultBucketType,
-		AllowMemberBucketCreate:   cfg.AllowMemberBucketCreate,
-		DefaultBlockPublicAccess:  cfg.DefaultBlockPublicAccess,
-		MemoryMaxBytes:            cfg.MemoryMaxBytes,
-		DiskMaxBytes:              cfg.DiskMaxBytes,
-		DiskMinFreeBytes:          cfg.DiskMinFreeBytes,
-		DefaultBucketMaxBytes:     cfg.DefaultBucketMaxBytes,
-		DefaultBucketMaxObjects:   cfg.DefaultBucketMaxObjects,
-		MultipartTTL:              cfg.MultipartTTL,
-		ScrubberInterval:          cfg.ScrubberInterval,
-		ScrubberBudgetBytesPerSec: cfg.ScrubberBudgetBytesPerSec,
-		BackupInterval:            cfg.BackupInterval,
-		BackupRetention:           cfg.BackupRetention,
-		LifecycleInterval:         cfg.LifecycleInterval,
-		WatchSpec:                 cfg.WatchSpec,
-		WatchDebounce:             cfg.WatchDebounce,
-		MetricsPublic:             cfg.MetricsPublic,
-		Metrics:                   metricsReg,
-		Audit:                     auditDisp,
-		LogLevel:                  logLevel,
-		LogFormat:                 logFormat,
-		Logger:                    logger,
-		WebhookClient:             webhookClient,
-		WebhookQueueSize:          cfg.WebhookQueueSize,
-		WebhookConcurrency:        cfg.WebhookConcurrency,
-		WebhookBackoffs:           cfg.WebhookBackoffs,
-		Notifications:             cfg.NotificationDispatcher,
+		Dev:                    cfg.Dev,
+		Dirs:                   dirs,
+		HasPersistentSecretKey: persistentKey,
+		Storage:                storageCfg,
+		Security:               secCfg,
+		Maintenance:            cfg.Maintenance,
+		Telemetry:              telemetryCfg,
+		S3SecretCodec:          secretCodec,
+		WebhookSecretCodec:     webhookCodec,
+		SSEKeyRing:             sseKeyRing,
+		Audit:                  auditDisp,
 	}
 
 	svc, err := services.Build(svcOpts)
@@ -364,20 +296,20 @@ func buildLaravelConfig(cfg Config, dirs layout.Dirs, secretKey, appURL string) 
 	lcfg.App.URL = appURL
 	lcfg.App.BasePath = dirs.DataDir
 	dbURL := "sqlite://" + filepath.ToSlash(dirs.DBPath())
-	if cfg.SQLiteSyncOff {
+	if cfg.Storage.SQLiteSyncOff {
 		dbURL += "?_pragma=synchronous(0)"
 	}
 	lcfg.Database.URL = dbURL
-	lcfg.Database.MaxConnections = max(16, cfg.WorkerConcurrency+12)
+	lcfg.Database.MaxConnections = max(16, cfg.Maintenance.WorkerConcurrency+12)
 	lcfg.Queue.Default = "database"
 	lcfg.Workflow.Store = "database"
 	lcfg.Cache.Store = "memory"
 	lcfg.Session.Driver = "memory"
-	if cfg.HashingRounds != 0 {
-		if cfg.HashingRounds < hash.MinRounds || cfg.HashingRounds > hash.MaxRounds {
-			return nil, fmt.Errorf("invalid hashing rounds %d: must be between %d and %d", cfg.HashingRounds, hash.MinRounds, hash.MaxRounds)
+	if cfg.Security.HashingRounds != 0 {
+		if cfg.Security.HashingRounds < hash.MinRounds || cfg.Security.HashingRounds > hash.MaxRounds {
+			return nil, fmt.Errorf("invalid hashing rounds %d: must be between %d and %d", cfg.Security.HashingRounds, hash.MinRounds, hash.MaxRounds)
 		}
-		lcfg.Hashing.Rounds = cfg.HashingRounds
+		lcfg.Hashing.Rounds = cfg.Security.HashingRounds
 	}
 	return lcfg, nil
 }
@@ -417,7 +349,7 @@ func resolveSecretKey(raw string) (string, bool, error) {
 }
 
 func initEncryptionServices(cfg Config, secretKey string, persistentKey bool) (string, *sse.KeyRing, *s3auth.SecretCodec, *webhook.SecretCodec, error) {
-	if len(cfg.PreviousSecretKeys) > 0 && !persistentKey {
+	if len(cfg.Security.PreviousSecretKeys) > 0 && !persistentKey {
 		return "", nil, nil, nil, errors.New("previous-secret-keys requires a persistent secret-key")
 	}
 
@@ -430,7 +362,7 @@ func initEncryptionServices(cfg Config, secretKey string, persistentKey bool) (s
 	switch {
 	case persistentKey:
 		svcSecretKey = secretKey
-		sseKeyRing, err = sse.NewKeyRing(true, svcSecretKey, cfg.PreviousSecretKeys...)
+		sseKeyRing, err = sse.NewKeyRing(true, svcSecretKey, cfg.Security.PreviousSecretKeys...)
 	case cfg.Dev:
 		sseKeyRing, err = sse.NewEphemeralKeyRing()
 	default:
@@ -440,14 +372,14 @@ func initEncryptionServices(cfg Config, secretKey string, persistentKey bool) (s
 		return "", nil, nil, nil, fmt.Errorf("init sse keyring: %w", err)
 	}
 
-	secretCodec, err := s3auth.NewSecretCodec(persistentKey, svcSecretKey, cfg.PreviousSecretKeys...)
+	secretCodec, err := s3auth.NewSecretCodec(persistentKey, svcSecretKey, cfg.Security.PreviousSecretKeys...)
 	if err != nil {
 		return "", nil, nil, nil, fmt.Errorf("init s3 secret codec: %w", err)
 	}
 
 	switch {
 	case persistentKey:
-		webhookCodec, err = webhook.NewSecretCodec(true, svcSecretKey, cfg.PreviousSecretKeys...)
+		webhookCodec, err = webhook.NewSecretCodec(true, svcSecretKey, cfg.Security.PreviousSecretKeys...)
 	case cfg.Dev:
 		webhookCodec, err = webhook.NewEphemeralSecretCodec()
 	default:
@@ -460,7 +392,7 @@ func initEncryptionServices(cfg Config, secretKey string, persistentKey bool) (s
 }
 
 func resolveHostsAndURL(cfg Config) ([]string, string, bool, error) {
-	hosts := make([]string, 0, 6+len(cfg.AllowedHosts))
+	hosts := make([]string, 0, 6+len(cfg.HTTP.AllowedHosts))
 	addHost := func(h string) {
 		h = strings.ToLower(strings.TrimSpace(h))
 		h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
@@ -476,8 +408,8 @@ func resolveHostsAndURL(cfg Config) ([]string, string, bool, error) {
 
 	wildcardListen := false
 	appURL := "http://127.0.0.1:9000"
-	if cfg.ListenAddr != "" {
-		if host, port, err := net.SplitHostPort(cfg.ListenAddr); err == nil {
+	if cfg.HTTP.ListenAddr != "" {
+		if host, port, err := net.SplitHostPort(cfg.HTTP.ListenAddr); err == nil {
 			normHost := strings.ToLower(strings.TrimSpace(host))
 			if normHost != "" && normHost != "0.0.0.0" && normHost != "::" && normHost != "*" {
 				addHost(normHost)
@@ -488,20 +420,20 @@ func resolveHostsAndURL(cfg Config) ([]string, string, bool, error) {
 					appURL = "http://localhost:" + port
 				}
 			}
-		} else if !strings.Contains(cfg.ListenAddr, ":") {
-			addHost(cfg.ListenAddr)
+		} else if !strings.Contains(cfg.HTTP.ListenAddr, ":") {
+			addHost(cfg.HTTP.ListenAddr)
 		}
 	}
 
-	s3Domain := strings.ToLower(strings.Trim(strings.TrimSpace(cfg.S3Domain), "."))
+	s3Domain := strings.ToLower(strings.Trim(strings.TrimSpace(cfg.HTTP.S3Domain), "."))
 	if s3Domain != "" {
 		addHost(s3Domain)
 	}
 
-	if cfg.PublicURL != "" {
-		parsed, err := url.Parse(strings.TrimSpace(cfg.PublicURL))
+	if cfg.HTTP.PublicURL != "" {
+		parsed, err := url.Parse(strings.TrimSpace(cfg.HTTP.PublicURL))
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
-			return nil, "", false, fmt.Errorf("invalid public URL %q: must be an http:// or https:// URL with a hostname", cfg.PublicURL)
+			return nil, "", false, fmt.Errorf("invalid public URL %q: must be an http:// or https:// URL with a hostname", cfg.HTTP.PublicURL)
 		}
 		pubHost := strings.ToLower(parsed.Hostname())
 		if s3Domain != "" && strings.HasSuffix(pubHost, "."+s3Domain) {
@@ -511,11 +443,11 @@ func resolveHostsAndURL(cfg Config) ([]string, string, bool, error) {
 		appURL = strings.TrimRight(parsed.String(), "/")
 	}
 
-	for _, h := range cfg.AllowedHosts {
+	for _, h := range cfg.HTTP.AllowedHosts {
 		addHost(h)
 	}
 
-	wildcardWithoutExternalHost := wildcardListen && cfg.PublicURL == "" && s3Domain == "" && len(cfg.AllowedHosts) == 0
+	wildcardWithoutExternalHost := wildcardListen && cfg.HTTP.PublicURL == "" && s3Domain == "" && len(cfg.HTTP.AllowedHosts) == 0
 	return hosts, appURL, wildcardWithoutExternalHost, nil
 }
 

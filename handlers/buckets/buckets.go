@@ -35,7 +35,7 @@ func (StoreBucket) Authorize(r *web.Request) error {
 		return err
 	}
 	svc := services.From(r)
-	allowMember := svc != nil && svc.AllowMemberBucketCreate
+	allowMember := svc != nil && svc.Security.AllowMemberBucketCreate
 	return auth.Authorize(r, models.CreateBucket(allowMember))
 }
 

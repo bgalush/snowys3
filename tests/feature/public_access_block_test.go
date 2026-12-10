@@ -125,7 +125,7 @@ func TestControlPlaneDefaultBlockPublicAccess(t *testing.T) {
 	t.Parallel()
 
 	client := newBucketsTestClient(t)
-	services.From(client.Context()).DefaultBlockPublicAccess = true
+	services.From(client.Context()).Security.DefaultBlockPublicAccess = true
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "defpab-admin" })
 

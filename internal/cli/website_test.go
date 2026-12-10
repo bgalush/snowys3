@@ -27,8 +27,8 @@ func TestResolveServeConfigWebsiteFlags(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveServeConfig: %v", err)
 		}
-		if cfg.WebsiteDomain != "" || len(cfg.WebsiteCustomDomains) != 0 {
-			t.Fatalf("unexpected defaults: domain=%q custom=%v", cfg.WebsiteDomain, cfg.WebsiteCustomDomains)
+		if cfg.HTTP.WebsiteDomain != "" || len(cfg.HTTP.WebsiteCustomDomains) != 0 {
+			t.Fatalf("unexpected defaults: domain=%q custom=%v", cfg.HTTP.WebsiteDomain, cfg.HTTP.WebsiteCustomDomains)
 		}
 	})
 
@@ -52,12 +52,12 @@ func TestResolveServeConfigWebsiteFlags(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveServeConfig: %v", err)
 		}
-		if cfg.WebsiteDomain != "sites.example.test" {
-			t.Fatalf("WebsiteDomain = %q, want sites.example.test", cfg.WebsiteDomain)
+		if cfg.HTTP.WebsiteDomain != "sites.example.test" {
+			t.Fatalf("WebsiteDomain = %q, want sites.example.test", cfg.HTTP.WebsiteDomain)
 		}
 		wantCustom := []string{"docs.example.test", "www.example.test"}
-		if !reflect.DeepEqual(cfg.WebsiteCustomDomains, wantCustom) {
-			t.Fatalf("WebsiteCustomDomains = %v, want %v", cfg.WebsiteCustomDomains, wantCustom)
+		if !reflect.DeepEqual(cfg.HTTP.WebsiteCustomDomains, wantCustom) {
+			t.Fatalf("WebsiteCustomDomains = %v, want %v", cfg.HTTP.WebsiteCustomDomains, wantCustom)
 		}
 	})
 
@@ -84,11 +84,11 @@ func TestResolveServeConfigWebsiteFlags(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveServeConfig: %v", err)
 		}
-		if cfg.WebsiteDomain != "pages.local" {
-			t.Fatalf("WebsiteDomain = %q, want pages.local", cfg.WebsiteDomain)
+		if cfg.HTTP.WebsiteDomain != "pages.local" {
+			t.Fatalf("WebsiteDomain = %q, want pages.local", cfg.HTTP.WebsiteDomain)
 		}
-		if !reflect.DeepEqual(cfg.WebsiteCustomDomains, []string{"blog.local"}) {
-			t.Fatalf("WebsiteCustomDomains = %v, want [blog.local]", cfg.WebsiteCustomDomains)
+		if !reflect.DeepEqual(cfg.HTTP.WebsiteCustomDomains, []string{"blog.local"}) {
+			t.Fatalf("WebsiteCustomDomains = %v, want [blog.local]", cfg.HTTP.WebsiteCustomDomains)
 		}
 	})
 

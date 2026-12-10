@@ -43,15 +43,15 @@ func TestMain(m *testing.M) {
 					os.Exit(2)
 				}
 				cli.SetTestServerDefaults(func(cfg *server.Config) {
-					if cfg.HashingRounds == 0 {
-						cfg.HashingRounds = hash.MinRounds
+					if cfg.Security.HashingRounds == 0 {
+						cfg.Security.HashingRounds = hash.MinRounds
 					}
-					if len(cfg.TemplateDB) == 0 {
-						cfg.TemplateDB = raw
+					if len(cfg.Storage.TemplateDB) == 0 {
+						cfg.Storage.TemplateDB = raw
 					}
-					cfg.SQLiteSyncOff = true
-					cfg.DisableShutdownBackup = true
-					cfg.DisableBackgroundWorkers = true
+					cfg.Storage.SQLiteSyncOff = true
+					cfg.Maintenance.DisableShutdownBackup = true
+					cfg.Maintenance.DisableBackgroundWorkers = true
 				})
 			}
 			os.Exit(cli.Execute(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))

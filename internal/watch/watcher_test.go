@@ -945,7 +945,7 @@ func TestWatcherOverflowRecovery(t *testing.T) {
 	t.Cleanup(func() { _ = w.Close() })
 
 	// Inject fsnotify.ErrEventOverflow into the live watcher error channel.
-	w.fsw.Errors <- fsnotify.ErrEventOverflow
+	w.state.fsw.Errors <- fsnotify.ErrEventOverflow
 
 	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("overflow", "photos", "") >= 1 &&
@@ -986,14 +986,14 @@ func TestWatcherOverflowRecovery(t *testing.T) {
 	}
 	// Force stale watchedDirs entry without live watch on new inode, then trigger overflow recovery.
 	w.mu.Lock()
-	if bs, ok := w.buckets["photos"]; ok {
-		_ = w.fsw.Remove(subDir)
+	if bs, ok := w.state.buckets["photos"]; ok {
+		_ = w.state.fsw.Remove(subDir)
 		bs.watchedDirs[subDir] = struct{}{}
 	}
 	w.mu.Unlock()
 
 	beforeOverflow := rec.count("overflow", "photos", "")
-	w.fsw.Errors <- fsnotify.ErrEventOverflow
+	w.state.fsw.Errors <- fsnotify.ErrEventOverflow
 	rec.waitFor(t, 10*time.Second, func(_ []recordedEvent) bool {
 		return rec.count("overflow", "photos", "") > beforeOverflow
 	}, "second overflow recovery rebuilding replaced-sub watch")
@@ -1209,9 +1209,9 @@ func TestWatcherBucketRootInodeReplacementTriggersRecovery(t *testing.T) {
 	// os.SameFile mismatch on CREATE alone.
 	bucketRoot := env.bucketDir("photos")
 	w.mu.Lock()
-	_ = w.fsw.Remove(w.bucketsDir)
-	w.bucketsDirWatched = false
-	_ = w.fsw.Remove(bucketRoot)
+	_ = w.state.fsw.Remove(w.bucketsDir)
+	w.state.bucketsDirWatched = false
+	_ = w.state.fsw.Remove(bucketRoot)
 	w.mu.Unlock()
 
 	oldRoot := filepath.Join(t.TempDir(), "old-photos")

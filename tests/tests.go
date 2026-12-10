@@ -54,13 +54,13 @@ func New(t testing.TB, with ...laraveltest.Option) *laraveltest.Client {
 // backups) while preserving any caller-supplied config fields.
 func NewServer(t testing.TB, ctx context.Context, cfg server.Config) (*server.Server, error) {
 	t.Helper()
-	if cfg.HashingRounds == 0 {
-		cfg.HashingRounds = hash.MinRounds
+	if cfg.Security.HashingRounds == 0 {
+		cfg.Security.HashingRounds = hash.MinRounds
 	}
-	if len(cfg.TemplateDB) == 0 {
-		cfg.TemplateDB = testutil.MustTemplateDBBytes(t)
+	if len(cfg.Storage.TemplateDB) == 0 {
+		cfg.Storage.TemplateDB = testutil.MustTemplateDBBytes(t)
 	}
-	cfg.SQLiteSyncOff = true
-	cfg.DisableShutdownBackup = true
+	cfg.Storage.SQLiteSyncOff = true
+	cfg.Maintenance.DisableShutdownBackup = true
 	return server.New(ctx, cfg)
 }

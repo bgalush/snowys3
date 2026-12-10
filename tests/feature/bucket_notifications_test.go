@@ -13,6 +13,7 @@ import (
 
 	"github.com/bgalush/snowys3/database/factories"
 	"github.com/bgalush/snowys3/internal/audit"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/tests"
@@ -138,12 +139,8 @@ func TestBucketNotificationsControlAuditAndStrictMode503(t *testing.T) {
 	defer func() { _ = disp.Close() }()
 
 	srv, err := tests.NewServer(t, t.Context(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                t.TempDir(),
-		Dev:                    true,
-		BootstrapAdminUsername: "admin",
-		BootstrapAdminPassword: "audit-admin-password-123",
-		AuditDispatcher:        disp,
+
+		Dev: true, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "admin", BootstrapAdminPassword: "audit-admin-password-123"}, Audit: snowycfg.AuditConfig{Dispatcher: disp},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)

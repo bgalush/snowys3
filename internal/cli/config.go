@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,10 +15,13 @@ import (
 
 	"github.com/bgalush/snowys3/bootstrap"
 	"github.com/bgalush/snowys3/internal/audit"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
+	"github.com/bgalush/snowys3/internal/maintenance"
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/sse"
+	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/internal/webhook"
@@ -53,68 +57,42 @@ const (
 
 // ServeConfig holds the fully resolved and validated configuration for `snowy serve`.
 type ServeConfig struct {
-	ListenAddr                string
-	Dev                       bool
-	DataDir                   string
-	DataDirExplicit           bool
-	DBDir                     string
-	CASDir                    string
-	BucketsDir                string
-	BackupDir                 string
-	DefaultBucketType         string
-	WorkerConcurrency         int
-	Watch                     string
-	SecretKey                 string
-	PreviousSecretKeys        []string
-	BootstrapAdminUsername    string
-	BootstrapAdminPassword    string
-	AllowMemberBucketCreate   bool
-	DefaultBlockPublicAccess  bool
-	MemoryMaxBytes            int64
-	DiskMaxBytes              int64
-	DiskMinFreeBytes          int64
-	DefaultBucketMaxBytes     int64
-	DefaultBucketMaxObjects   int64
-	MultipartTTL              time.Duration
-	ScrubberInterval          time.Duration
-	ScrubberBudget            ByteRate
-	BackupInterval            time.Duration
-	BackupRetention           int
-	LifecycleInterval         time.Duration
-	S3Domain                  string
-	WebsiteDomain             string
-	WebsiteCustomDomains      []string
-	PublicURL                 string
-	AllowedHosts              []string
-	TrustedProxies            []string
-	MetricsPublic             bool
-	TLSCert                   string
-	TLSKey                    string
-	LogLevel                  string
-	LogFormat                 string
-	AuditLevel                string
-	AuditMode                 string
-	AuditLogPath              string
-	AuditStdout               bool
-	AuditLogMaxSize           int64
-	AuditLogMaxBackups        int
-	AuditLogMaxAge            time.Duration
-	AuditLogCompress          bool
-	AuditRedactPII            string
-	WebhookAllowedCIDRs       []string
-	WebhookAllowHTTP          bool
-	WebhookTimeout            time.Duration
-	WebhookQueueSize          int
-	WebhookConcurrency        int
-	AuditWebhookURL           string
-	AuditWebhookSecret        string
-	AuditWebhookToken         string
-	AuditWebhookBatchSize     int
-	AuditWebhookFlushInterval time.Duration
+	Dev             bool
+	DataDirExplicit bool
+	Storage         snowycfg.StorageConfig
+	HTTP            snowycfg.HTTPConfig
+	Security        snowycfg.SecurityConfig
+	Audit           snowycfg.AuditConfig
+	Maintenance     snowycfg.MaintenanceConfig
+	Telemetry       snowycfg.TelemetryConfig
+
+	ScrubberBudget ByteRate
 
 	// UnimplementedOverrides lists explicitly configured flags/env vars whose runtime
 	// consumers are scheduled for Phases 1-3 so `snowy serve` fails fast rather than ignoring them.
 	UnimplementedOverrides []string
+}
+
+// ToServerConfig builds a server.Config from the resolved CLI configuration.
+func (c ServeConfig) ToServerConfig(dataDir string, stdout, stderr io.Writer) server.Config {
+	storageCfg := c.Storage
+	if dataDir != "" {
+		storageCfg.DataDir = dataDir
+	}
+	auditCfg := c.Audit
+	auditCfg.StdoutWriter = stdout
+	telemetryCfg := c.Telemetry
+	telemetryCfg.LogWriter = stderr
+	return server.Config{
+		Dev:             c.Dev,
+		Storage:         storageCfg,
+		HTTP:            c.HTTP,
+		Security:        c.Security,
+		Audit:           auditCfg,
+		Maintenance:     c.Maintenance,
+		Telemetry:       telemetryCfg,
+		BootstrapStderr: stderr,
+	}
 }
 
 type serveFlagValues struct {
@@ -503,47 +481,47 @@ func ResolveServeConfig(fs *pflag.FlagSet, flags *serveFlagValues, lookup envLoo
 
 func (r *serveFlagResolver) resolveCoreFlags(flags *serveFlagValues) {
 	cfg := r.cfg
-	cfg.ListenAddr, _ = r.stringVal("listen", "SNOWY_SERVER_LISTEN", flags.listen, DefaultListenAddr, false)
+	cfg.HTTP.ListenAddr, _ = r.stringVal("listen", "SNOWY_SERVER_LISTEN", flags.listen, DefaultListenAddr, false)
 	cfg.Dev = r.boolVal("dev", "SNOWY_SERVER_DEV", flags.dev, false)
-	cfg.DataDir, cfg.DataDirExplicit = r.stringVal("data-dir", "SNOWY_SERVER_DATA_DIR", flags.dataDir, layout.DefaultDataDir, false)
-	cfg.DBDir, _ = r.stringVal("db-dir", "SNOWY_SERVER_DB_DIR", flags.dbDir, "", false)
-	cfg.CASDir, _ = r.stringVal("cas-dir", "SNOWY_SERVER_CAS_DIR", flags.casDir, "", false)
-	cfg.BucketsDir, _ = r.stringVal("buckets-dir", "SNOWY_SERVER_BUCKETS_DIR", flags.bucketsDir, "", false)
-	cfg.BackupDir, _ = r.stringVal("backup-dir", "SNOWY_SERVER_BACKUP_DIR", flags.backupDir, "", false)
+	cfg.Storage.DataDir, cfg.DataDirExplicit = r.stringVal("data-dir", "SNOWY_SERVER_DATA_DIR", flags.dataDir, layout.DefaultDataDir, false)
+	cfg.Storage.DBDir, _ = r.stringVal("db-dir", "SNOWY_SERVER_DB_DIR", flags.dbDir, "", false)
+	cfg.Storage.CASDir, _ = r.stringVal("cas-dir", "SNOWY_SERVER_CAS_DIR", flags.casDir, "", false)
+	cfg.Storage.BucketsDir, _ = r.stringVal("buckets-dir", "SNOWY_SERVER_BUCKETS_DIR", flags.bucketsDir, "", false)
+	cfg.Storage.BackupDir, _ = r.stringVal("backup-dir", "SNOWY_SERVER_BACKUP_DIR", flags.backupDir, "", false)
 
 	defaultBucketFallback := "cas"
 	if cfg.Dev {
 		defaultBucketFallback = "memory"
 	}
-	cfg.DefaultBucketType, _ = r.stringVal("default-bucket-type", "SNOWY_SERVER_DEFAULT_BUCKET_TYPE", flags.defaultBucketType, defaultBucketFallback, false)
+	rawBucketType, _ := r.stringVal("default-bucket-type", "SNOWY_SERVER_DEFAULT_BUCKET_TYPE", flags.defaultBucketType, defaultBucketFallback, false)
 	if r.err != nil {
 		return
 	}
-	cfg.DefaultBucketType = strings.ToLower(strings.TrimSpace(cfg.DefaultBucketType))
-	switch cfg.DefaultBucketType {
-	case "cas", "filetree", "memory":
-	default:
-		r.err = fmt.Errorf("invalid default-bucket-type %q: must be cas, filetree, or memory", cfg.DefaultBucketType)
+	bucketType := storage.StorageType(strings.ToLower(strings.TrimSpace(rawBucketType)))
+	if !bucketType.Valid() {
+		r.err = fmt.Errorf("invalid default-bucket-type %q: must be cas, filetree, or memory", rawBucketType)
+		return
+	}
+	cfg.Storage.DefaultBucketType = bucketType
+
+	cfg.Maintenance.WorkerConcurrency = r.intVal("worker-concurrency", "SNOWY_SERVER_WORKER_CONCURRENCY", flags.workerConcurrency, DefaultWorkerConcurrency)
+	if r.err == nil && cfg.Maintenance.WorkerConcurrency < 1 {
+		r.err = fmt.Errorf("worker-concurrency must be >= 1, got %d", cfg.Maintenance.WorkerConcurrency)
 		return
 	}
 
-	cfg.WorkerConcurrency = r.intVal("worker-concurrency", "SNOWY_SERVER_WORKER_CONCURRENCY", flags.workerConcurrency, DefaultWorkerConcurrency)
-	if r.err == nil && cfg.WorkerConcurrency < 1 {
-		r.err = fmt.Errorf("worker-concurrency must be >= 1, got %d", cfg.WorkerConcurrency)
-		return
-	}
-
-	cfg.Watch, _ = r.stringVal("watch", "SNOWY_SERVER_WATCH", flags.watch, "", false)
-	if r.err == nil && cfg.Watch != "" {
-		spec, err := watch.ParseSpec(cfg.Watch)
+	cfg.Maintenance.Watch, _ = r.stringVal("watch", "SNOWY_SERVER_WATCH", flags.watch, "", false)
+	if r.err == nil && cfg.Maintenance.Watch != "" {
+		spec, err := watch.ParseSpec(cfg.Maintenance.Watch)
 		if err != nil {
-			r.err = fmt.Errorf("invalid watch %q: %w", cfg.Watch, err)
+			r.err = fmt.Errorf("invalid watch %q: %w", cfg.Maintenance.Watch, err)
 			return
 		}
-		cfg.Watch = spec.String()
+		cfg.Maintenance.Watch = spec.String()
+		cfg.Maintenance.WatchSpec = spec
 	}
 
-	cfg.SecretKey, _ = r.stringVal("secret-key", "SNOWY_SERVER_SECRET_KEY", flags.secretKey, "", true)
+	cfg.Security.SecretKey, _ = r.stringVal("secret-key", "SNOWY_SERVER_SECRET_KEY", flags.secretKey, "", true)
 	rawPrevKeys, _ := r.stringVal("previous-secret-keys", "SNOWY_SERVER_PREVIOUS_SECRET_KEYS", flags.previousSecretKeys, "", true)
 	if r.err == nil && strings.TrimSpace(rawPrevKeys) != "" {
 		prevKeys, err := sse.ParseSecretKeyList(rawPrevKeys)
@@ -551,31 +529,31 @@ func (r *serveFlagResolver) resolveCoreFlags(flags *serveFlagValues) {
 			r.err = fmt.Errorf("invalid previous-secret-keys: %w", err)
 			return
 		}
-		if strings.TrimSpace(cfg.SecretKey) == "" {
+		if strings.TrimSpace(cfg.Security.SecretKey) == "" {
 			r.err = errors.New("previous-secret-keys requires secret-key to be set")
 			return
 		}
-		cfg.PreviousSecretKeys = prevKeys
+		cfg.Security.PreviousSecretKeys = prevKeys
 	}
-	cfg.BootstrapAdminUsername, _ = r.stringVal("bootstrap-admin-username", "SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME", flags.bootstrapAdminUsername, "", false)
-	cfg.BootstrapAdminPassword, _ = r.stringVal("bootstrap-admin-password", "SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD", flags.bootstrapAdminPassword, "", true)
+	cfg.Security.BootstrapAdminUsername, _ = r.stringVal("bootstrap-admin-username", "SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME", flags.bootstrapAdminUsername, "", false)
+	cfg.Security.BootstrapAdminPassword, _ = r.stringVal("bootstrap-admin-password", "SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD", flags.bootstrapAdminPassword, "", true)
 	if r.err != nil {
 		return
 	}
-	if (cfg.BootstrapAdminUsername != "") != (cfg.BootstrapAdminPassword != "") {
+	if (cfg.Security.BootstrapAdminUsername != "") != (cfg.Security.BootstrapAdminPassword != "") {
 		r.err = errors.New("both bootstrap-admin-username and bootstrap-admin-password must be set together")
 		return
 	}
-	if cfg.BootstrapAdminUsername != "" && !naming.ValidResourceSlug(cfg.BootstrapAdminUsername) {
-		r.err = fmt.Errorf("invalid bootstrap-admin-username %q: must match ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$", cfg.BootstrapAdminUsername)
+	if cfg.Security.BootstrapAdminUsername != "" && !naming.ValidResourceSlug(cfg.Security.BootstrapAdminUsername) {
+		r.err = fmt.Errorf("invalid bootstrap-admin-username %q: must match ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$", cfg.Security.BootstrapAdminUsername)
 		return
 	}
-	if cfg.BootstrapAdminPassword != "" && utf8.RuneCountInString(cfg.BootstrapAdminPassword) < 8 {
+	if cfg.Security.BootstrapAdminPassword != "" && utf8.RuneCountInString(cfg.Security.BootstrapAdminPassword) < 8 {
 		r.err = errors.New("bootstrap-admin-password must be at least 8 characters")
 		return
 	}
-	cfg.AllowMemberBucketCreate = r.boolVal("allow-member-bucket-create", "SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE", flags.allowMemberBucketCreate, true)
-	cfg.DefaultBlockPublicAccess = r.boolVal("default-block-public-access", "SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS", flags.defaultBlockPublicAccess, false)
+	cfg.Security.AllowMemberBucketCreate = r.boolVal("allow-member-bucket-create", "SNOWY_SERVER_ALLOW_MEMBER_BUCKET_CREATE", flags.allowMemberBucketCreate, true)
+	cfg.Security.DefaultBlockPublicAccess = r.boolVal("default-block-public-access", "SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS", flags.defaultBlockPublicAccess, false)
 }
 
 func (r *serveFlagResolver) resolveStorageAndMaintenanceFlags(flags *serveFlagValues) {
@@ -583,19 +561,19 @@ func (r *serveFlagResolver) resolveStorageAndMaintenanceFlags(flags *serveFlagVa
 		return
 	}
 	cfg := r.cfg
-	cfg.MemoryMaxBytes = r.byteSizeVal("memory-max-bytes", "SNOWY_SERVER_MEMORY_MAX_BYTES", flags.memoryMaxBytes, DefaultMemoryMaxBytes, true)
-	cfg.DiskMaxBytes = r.byteSizeVal("disk-max-bytes", "SNOWY_SERVER_DISK_MAX_BYTES", flags.diskMaxBytes, DefaultDiskMaxBytes, false)
-	cfg.DiskMinFreeBytes = r.byteSizeVal("disk-min-free-bytes", "SNOWY_SERVER_DISK_MIN_FREE_BYTES", flags.diskMinFreeBytes, DefaultDiskMinFreeBytes, false)
-	cfg.DefaultBucketMaxBytes = r.byteSizeVal("default-bucket-max-bytes", "SNOWY_SERVER_DEFAULT_BUCKET_MAX_BYTES", flags.defaultBucketMaxBytes, DefaultBucketMaxBytes, false)
+	cfg.Storage.MemoryMaxBytes = r.byteSizeVal("memory-max-bytes", "SNOWY_SERVER_MEMORY_MAX_BYTES", flags.memoryMaxBytes, DefaultMemoryMaxBytes, true)
+	cfg.Storage.DiskMaxBytes = r.byteSizeVal("disk-max-bytes", "SNOWY_SERVER_DISK_MAX_BYTES", flags.diskMaxBytes, DefaultDiskMaxBytes, false)
+	cfg.Storage.DiskMinFreeBytes = r.byteSizeVal("disk-min-free-bytes", "SNOWY_SERVER_DISK_MIN_FREE_BYTES", flags.diskMinFreeBytes, DefaultDiskMinFreeBytes, false)
+	cfg.Storage.DefaultBucketMaxBytes = r.byteSizeVal("default-bucket-max-bytes", "SNOWY_SERVER_DEFAULT_BUCKET_MAX_BYTES", flags.defaultBucketMaxBytes, DefaultBucketMaxBytes, false)
 
-	cfg.DefaultBucketMaxObjects = r.int64Val("default-bucket-max-objects", "SNOWY_SERVER_DEFAULT_BUCKET_MAX_OBJECTS", flags.defaultBucketMaxObjects, DefaultBucketMaxObjects)
-	if r.err == nil && cfg.DefaultBucketMaxObjects < 0 {
-		r.err = fmt.Errorf("default-bucket-max-objects must be >= 0, got %d", cfg.DefaultBucketMaxObjects)
+	cfg.Storage.DefaultBucketMaxObjects = r.int64Val("default-bucket-max-objects", "SNOWY_SERVER_DEFAULT_BUCKET_MAX_OBJECTS", flags.defaultBucketMaxObjects, DefaultBucketMaxObjects)
+	if r.err == nil && cfg.Storage.DefaultBucketMaxObjects < 0 {
+		r.err = fmt.Errorf("default-bucket-max-objects must be >= 0, got %d", cfg.Storage.DefaultBucketMaxObjects)
 		return
 	}
 
-	cfg.MultipartTTL = r.durationVal("multipart-ttl", "SNOWY_SERVER_MULTIPART_TTL", flags.multipartTTL, DefaultMultipartTTL, true)
-	cfg.ScrubberInterval = r.durationVal("scrubber-interval", "SNOWY_SERVER_SCRUBBER_INTERVAL", flags.scrubberInterval, DefaultScrubberInterval, false)
+	cfg.Storage.MultipartTTL = r.durationVal("multipart-ttl", "SNOWY_SERVER_MULTIPART_TTL", flags.multipartTTL, DefaultMultipartTTL, true)
+	cfg.Maintenance.ScrubberInterval = r.durationVal("scrubber-interval", "SNOWY_SERVER_SCRUBBER_INTERVAL", flags.scrubberInterval, DefaultScrubberInterval, false)
 
 	rawScrubBudget, _ := r.stringVal("scrubber-budget", "SNOWY_SERVER_SCRUBBER_BUDGET", flags.scrubberBudget, DefaultScrubberBudget, false)
 	if r.err == nil {
@@ -604,15 +582,16 @@ func (r *serveFlagResolver) resolveStorageAndMaintenanceFlags(flags *serveFlagVa
 			r.err = fmt.Errorf("invalid scrubber-budget %q: %w", rawScrubBudget, err)
 			return
 		}
+		cfg.Maintenance.ScrubberBudgetBytesPerSec = maintenance.BytesPerSecond(cfg.ScrubberBudget.Bytes, cfg.ScrubberBudget.Per)
 	}
 
-	cfg.BackupInterval = r.durationVal("backup-interval", "SNOWY_SERVER_BACKUP_INTERVAL", flags.backupInterval, DefaultBackupInterval, false)
-	cfg.BackupRetention = r.intVal("backup-retention", "SNOWY_SERVER_BACKUP_RETENTION", flags.backupRetention, DefaultBackupRetention)
-	if r.err == nil && cfg.BackupRetention < 0 {
-		r.err = fmt.Errorf("backup-retention must be >= 0, got %d", cfg.BackupRetention)
+	cfg.Maintenance.BackupInterval = r.durationVal("backup-interval", "SNOWY_SERVER_BACKUP_INTERVAL", flags.backupInterval, DefaultBackupInterval, false)
+	cfg.Maintenance.BackupRetention = r.intVal("backup-retention", "SNOWY_SERVER_BACKUP_RETENTION", flags.backupRetention, DefaultBackupRetention)
+	if r.err == nil && cfg.Maintenance.BackupRetention < 0 {
+		r.err = fmt.Errorf("backup-retention must be >= 0, got %d", cfg.Maintenance.BackupRetention)
 		return
 	}
-	cfg.LifecycleInterval = r.durationVal("lifecycle-interval", "SNOWY_SERVER_LIFECYCLE_INTERVAL", flags.lifecycleInterval, DefaultLifecycleInterval, false)
+	cfg.Maintenance.LifecycleInterval = r.durationVal("lifecycle-interval", "SNOWY_SERVER_LIFECYCLE_INTERVAL", flags.lifecycleInterval, DefaultLifecycleInterval, false)
 }
 
 func (r *serveFlagResolver) resolveNetworkAndTLSFlags(flags *serveFlagValues) {
@@ -620,14 +599,14 @@ func (r *serveFlagResolver) resolveNetworkAndTLSFlags(flags *serveFlagValues) {
 		return
 	}
 	cfg := r.cfg
-	cfg.S3Domain, _ = r.stringVal("s3-domain", "SNOWY_SERVER_S3_DOMAIN", flags.s3Domain, "", false)
-	cfg.WebsiteDomain, _ = r.stringVal("website-domain", "SNOWY_SERVER_WEBSITE_DOMAIN", flags.websiteDomain, "", false)
+	cfg.HTTP.S3Domain, _ = r.stringVal("s3-domain", "SNOWY_SERVER_S3_DOMAIN", flags.s3Domain, "", false)
+	cfg.HTTP.WebsiteDomain, _ = r.stringVal("website-domain", "SNOWY_SERVER_WEBSITE_DOMAIN", flags.websiteDomain, "", false)
 	rawWebCustom, _ := r.stringVal("website-custom-domains", "SNOWY_SERVER_WEBSITE_CUSTOM_DOMAINS", flags.websiteCustomDomains, "", false)
-	cfg.PublicURL, _ = r.stringVal("public-url", "SNOWY_SERVER_PUBLIC_URL", flags.publicURL, "", false)
+	cfg.HTTP.PublicURL, _ = r.stringVal("public-url", "SNOWY_SERVER_PUBLIC_URL", flags.publicURL, "", false)
 	if r.err != nil {
 		return
 	}
-	if err := server.ValidatePublicURLAndS3Domain(cfg.PublicURL, cfg.S3Domain); err != nil {
+	if err := server.ValidatePublicURLAndS3Domain(cfg.HTTP.PublicURL, cfg.HTTP.S3Domain); err != nil {
 		r.err = err
 		return
 	}
@@ -635,37 +614,37 @@ func (r *serveFlagResolver) resolveNetworkAndTLSFlags(flags *serveFlagValues) {
 	if rawWebCustom != "" {
 		customDomains = parseCSV(rawWebCustom)
 	}
-	normWebDomain, normCustomDomains, err := server.ValidateWebsiteRoutingConfig(cfg.PublicURL, cfg.S3Domain, cfg.WebsiteDomain, customDomains)
+	normWebDomain, normCustomDomains, err := server.ValidateWebsiteRoutingConfig(cfg.HTTP.PublicURL, cfg.HTTP.S3Domain, cfg.HTTP.WebsiteDomain, customDomains)
 	if err != nil {
 		r.err = err
 		return
 	}
-	cfg.WebsiteDomain = normWebDomain
-	cfg.WebsiteCustomDomains = normCustomDomains
+	cfg.HTTP.WebsiteDomain = normWebDomain
+	cfg.HTTP.WebsiteCustomDomains = normCustomDomains
 
 	if rawAllowed, _ := r.stringVal("allowed-hosts", "SNOWY_SERVER_ALLOWED_HOSTS", flags.allowedHosts, "", false); r.err != nil {
 		return
 	} else if rawAllowed != "" {
-		cfg.AllowedHosts = parseCSV(rawAllowed)
+		cfg.HTTP.AllowedHosts = parseCSV(rawAllowed)
 	}
 
 	if r.fs.Changed("trusted-proxies") {
-		cfg.TrustedProxies = parseCSV(flags.trustedProxies)
+		cfg.HTTP.TrustedProxies = parseCSV(flags.trustedProxies)
 	} else if v, ok := r.lookup("SNOWY_SERVER_TRUSTED_PROXIES"); ok {
-		cfg.TrustedProxies = parseCSV(v)
+		cfg.HTTP.TrustedProxies = parseCSV(v)
 	} else {
-		cfg.TrustedProxies = bootstrap.DefaultTrustedProxies()
+		cfg.HTTP.TrustedProxies = bootstrap.DefaultTrustedProxies()
 	}
 
-	if _, err := server.NewProxyResolver(cfg.TrustedProxies, cfg.PublicURL); err != nil {
+	if _, err := server.NewProxyResolver(cfg.HTTP.TrustedProxies, cfg.HTTP.PublicURL); err != nil {
 		r.err = err
 		return
 	}
 
-	cfg.MetricsPublic = r.boolVal("metrics-public", "SNOWY_SERVER_METRICS_PUBLIC", flags.metricsPublic, false)
-	cfg.TLSCert, _ = r.stringVal("tls-cert", "SNOWY_SERVER_TLS_CERT", flags.tlsCert, "", false)
-	cfg.TLSKey, _ = r.stringVal("tls-key", "SNOWY_SERVER_TLS_KEY", flags.tlsKey, "", false)
-	if r.err == nil && (cfg.TLSCert != "") != (cfg.TLSKey != "") {
+	cfg.Telemetry.MetricsPublic = r.boolVal("metrics-public", "SNOWY_SERVER_METRICS_PUBLIC", flags.metricsPublic, false)
+	cfg.HTTP.TLSCert, _ = r.stringVal("tls-cert", "SNOWY_SERVER_TLS_CERT", flags.tlsCert, "", false)
+	cfg.HTTP.TLSKey, _ = r.stringVal("tls-key", "SNOWY_SERVER_TLS_KEY", flags.tlsKey, "", false)
+	if r.err == nil && (cfg.HTTP.TLSCert != "") != (cfg.HTTP.TLSKey != "") {
 		r.err = errors.New("both --tls-cert and --tls-key must be set together")
 	}
 }
@@ -685,7 +664,7 @@ func (r *serveFlagResolver) resolveLoggingAndAuditFlags(flags *serveFlagValues) 
 		r.err = err
 		return
 	}
-	cfg.LogLevel = logLevel
+	cfg.Telemetry.LogLevel = logLevel
 
 	defaultLogFormat := bootstrap.LogFormatJSON
 	if cfg.Dev {
@@ -700,7 +679,7 @@ func (r *serveFlagResolver) resolveLoggingAndAuditFlags(flags *serveFlagValues) 
 		r.err = err
 		return
 	}
-	cfg.LogFormat = logFormat
+	cfg.Telemetry.LogFormat = logFormat
 
 	defaultAuditLevel := string(audit.LevelMutations)
 	if cfg.Dev {
@@ -715,7 +694,7 @@ func (r *serveFlagResolver) resolveLoggingAndAuditFlags(flags *serveFlagValues) 
 		r.err = err
 		return
 	}
-	cfg.AuditLevel = string(auditLevel)
+	cfg.Audit.Level = string(auditLevel)
 
 	rawAuditMode, _ := r.stringVal("audit-mode", "SNOWY_SERVER_AUDIT_MODE", flags.auditMode, DefaultAuditMode, false)
 	if r.err != nil {
@@ -726,22 +705,26 @@ func (r *serveFlagResolver) resolveLoggingAndAuditFlags(flags *serveFlagValues) 
 		r.err = err
 		return
 	}
-	cfg.AuditMode = string(auditMode)
+	cfg.Audit.Mode = string(auditMode)
 
 	rawAuditLogPath, _ := r.stringVal("audit-log-path", "SNOWY_SERVER_AUDIT_LOG_PATH", flags.auditLogPath, "", false)
 	if r.err != nil {
 		return
 	}
-	cfg.AuditLogPath = strings.TrimSpace(rawAuditLogPath)
-	cfg.AuditStdout = r.boolVal("audit-stdout", "SNOWY_SERVER_AUDIT_STDOUT", flags.auditStdout, false)
-	cfg.AuditLogMaxSize = r.byteSizeVal("audit-log-max-size", "SNOWY_SERVER_AUDIT_LOG_MAX_SIZE", flags.auditLogMaxSize, DefaultAuditLogMaxSize, false)
-	cfg.AuditLogMaxBackups = r.intVal("audit-log-max-backups", "SNOWY_SERVER_AUDIT_LOG_MAX_BACKUPS", flags.auditLogMaxBackups, DefaultAuditLogMaxBackups)
-	if r.err == nil && cfg.AuditLogMaxBackups < 0 {
-		r.err = fmt.Errorf("audit-log-max-backups must be >= 0, got %d", cfg.AuditLogMaxBackups)
+	cfg.Audit.LogPath = strings.TrimSpace(rawAuditLogPath)
+	cfg.Audit.Stdout = r.boolVal("audit-stdout", "SNOWY_SERVER_AUDIT_STDOUT", flags.auditStdout, false)
+	maxSize := r.byteSizeVal("audit-log-max-size", "SNOWY_SERVER_AUDIT_LOG_MAX_SIZE", flags.auditLogMaxSize, DefaultAuditLogMaxSize, false)
+	cfg.Audit.LogMaxSize = &maxSize
+	maxBackups := r.intVal("audit-log-max-backups", "SNOWY_SERVER_AUDIT_LOG_MAX_BACKUPS", flags.auditLogMaxBackups, DefaultAuditLogMaxBackups)
+	if r.err == nil && maxBackups < 0 {
+		r.err = fmt.Errorf("audit-log-max-backups must be >= 0, got %d", maxBackups)
 		return
 	}
-	cfg.AuditLogMaxAge = r.durationVal("audit-log-max-age", "SNOWY_SERVER_AUDIT_LOG_MAX_AGE", flags.auditLogMaxAge, DefaultAuditLogMaxAge, false)
-	cfg.AuditLogCompress = r.boolVal("audit-log-compress", "SNOWY_SERVER_AUDIT_LOG_COMPRESS", flags.auditLogCompress, DefaultAuditLogCompress)
+	cfg.Audit.LogMaxBackups = &maxBackups
+	maxAge := r.durationVal("audit-log-max-age", "SNOWY_SERVER_AUDIT_LOG_MAX_AGE", flags.auditLogMaxAge, DefaultAuditLogMaxAge, false)
+	cfg.Audit.LogMaxAge = &maxAge
+	compress := r.boolVal("audit-log-compress", "SNOWY_SERVER_AUDIT_LOG_COMPRESS", flags.auditLogCompress, DefaultAuditLogCompress)
+	cfg.Audit.LogCompress = &compress
 
 	rawRedactPII, _ := r.stringVal("audit-redact-pii", "SNOWY_SERVER_AUDIT_REDACT_PII", flags.auditRedactPII, DefaultAuditRedactPII, false)
 	if r.err != nil {
@@ -752,14 +735,14 @@ func (r *serveFlagResolver) resolveLoggingAndAuditFlags(flags *serveFlagValues) 
 		r.err = err
 		return
 	}
-	cfg.AuditRedactPII = string(redactPII)
+	cfg.Audit.RedactPII = string(redactPII)
 
 	if redactPII == audit.RedactHMAC {
-		if strings.TrimSpace(cfg.SecretKey) == "" {
+		if strings.TrimSpace(cfg.Security.SecretKey) == "" {
 			r.err = fmt.Errorf("--audit-redact-pii=hmac requires a persistent --secret-key (or SNOWY_SERVER_SECRET_KEY / *_FILE): %w", audit.ErrMissingMasterKey)
 			return
 		}
-		decodedSecret, err := sse.ParseSecretKey(cfg.SecretKey)
+		decodedSecret, err := sse.ParseSecretKey(cfg.Security.SecretKey)
 		clear(decodedSecret)
 		if err != nil {
 			r.err = fmt.Errorf("invalid --secret-key for --audit-redact-pii=hmac: %w", err)
@@ -779,24 +762,25 @@ func (r *serveFlagResolver) resolveWebhookFlags(flags *serveFlagValues) {
 		return
 	}
 	if strings.TrimSpace(rawCIDRs) != "" {
-		cfg.WebhookAllowedCIDRs = parseCSV(rawCIDRs)
+		cfg.Telemetry.WebhookAllowedCIDRs = parseCSV(rawCIDRs)
 	}
-	parsedCIDRs, err := webhook.ParseAllowedCIDRs(cfg.WebhookAllowedCIDRs)
+	parsedCIDRs, err := webhook.ParseAllowedCIDRs(cfg.Telemetry.WebhookAllowedCIDRs)
 	if err != nil {
 		r.err = fmt.Errorf("invalid webhook-allowed-cidrs: %w", err)
 		return
 	}
 
-	cfg.WebhookAllowHTTP = r.boolVal("webhook-allow-http", "SNOWY_SERVER_WEBHOOK_ALLOW_HTTP", flags.webhookAllowHTTP, cfg.Dev)
-	cfg.WebhookTimeout = r.durationVal("webhook-timeout", "SNOWY_SERVER_WEBHOOK_TIMEOUT", flags.webhookTimeout, DefaultWebhookTimeout, true)
-	cfg.WebhookQueueSize = r.intVal("webhook-queue-size", "SNOWY_SERVER_WEBHOOK_QUEUE_SIZE", flags.webhookQueueSize, DefaultWebhookQueueSize)
-	if r.err == nil && cfg.WebhookQueueSize < 1 {
-		r.err = fmt.Errorf("webhook-queue-size must be >= 1, got %d", cfg.WebhookQueueSize)
+	allowHTTP := r.boolVal("webhook-allow-http", "SNOWY_SERVER_WEBHOOK_ALLOW_HTTP", flags.webhookAllowHTTP, cfg.Dev)
+	cfg.Telemetry.WebhookAllowHTTP = &allowHTTP
+	cfg.Telemetry.WebhookTimeout = r.durationVal("webhook-timeout", "SNOWY_SERVER_WEBHOOK_TIMEOUT", flags.webhookTimeout, DefaultWebhookTimeout, true)
+	cfg.Telemetry.WebhookQueueSize = r.intVal("webhook-queue-size", "SNOWY_SERVER_WEBHOOK_QUEUE_SIZE", flags.webhookQueueSize, DefaultWebhookQueueSize)
+	if r.err == nil && cfg.Telemetry.WebhookQueueSize < 1 {
+		r.err = fmt.Errorf("webhook-queue-size must be >= 1, got %d", cfg.Telemetry.WebhookQueueSize)
 		return
 	}
-	cfg.WebhookConcurrency = r.intVal("webhook-concurrency", "SNOWY_SERVER_WEBHOOK_CONCURRENCY", flags.webhookConcurrency, DefaultWebhookConcurrency)
-	if r.err == nil && cfg.WebhookConcurrency < 1 {
-		r.err = fmt.Errorf("webhook-concurrency must be >= 1, got %d", cfg.WebhookConcurrency)
+	cfg.Telemetry.WebhookConcurrency = r.intVal("webhook-concurrency", "SNOWY_SERVER_WEBHOOK_CONCURRENCY", flags.webhookConcurrency, DefaultWebhookConcurrency)
+	if r.err == nil && cfg.Telemetry.WebhookConcurrency < 1 {
+		r.err = fmt.Errorf("webhook-concurrency must be >= 1, got %d", cfg.Telemetry.WebhookConcurrency)
 		return
 	}
 	if r.err != nil {
@@ -807,14 +791,14 @@ func (r *serveFlagResolver) resolveWebhookFlags(flags *serveFlagValues) {
 	if r.err != nil {
 		return
 	}
-	cfg.AuditWebhookURL = strings.TrimSpace(rawWebhookURL)
-	if cfg.AuditWebhookURL != "" {
+	cfg.Audit.WebhookURL = strings.TrimSpace(rawWebhookURL)
+	if cfg.Audit.WebhookURL != "" {
 		effectiveCIDRs := parsedCIDRs
 		if cfg.Dev {
 			effectiveCIDRs = webhook.MergeAllowedCIDRs(parsedCIDRs, webhook.DevLoopbackCIDRs())
 		}
-		if _, err := webhook.ValidateURL(cfg.AuditWebhookURL, webhook.PolicyOptions{
-			AllowHTTP:    cfg.WebhookAllowHTTP,
+		if _, err := webhook.ValidateURL(cfg.Audit.WebhookURL, webhook.PolicyOptions{
+			AllowHTTP:    allowHTTP,
 			AllowedCIDRs: effectiveCIDRs,
 		}); err != nil {
 			r.err = fmt.Errorf("invalid audit-webhook-url: %w", err)
@@ -822,7 +806,7 @@ func (r *serveFlagResolver) resolveWebhookFlags(flags *serveFlagValues) {
 		}
 	}
 
-	cfg.AuditWebhookSecret, err = resolveOptionalSecretFlag(
+	cfg.Audit.WebhookSecret, err = resolveOptionalSecretFlag(
 		r.fs, r.lookup,
 		"audit-webhook-secret", "audit-webhook-secret-file",
 		"SNOWY_SERVER_AUDIT_WEBHOOK_SECRET",
@@ -832,8 +816,8 @@ func (r *serveFlagResolver) resolveWebhookFlags(flags *serveFlagValues) {
 		r.err = err
 		return
 	}
-	if cfg.AuditWebhookSecret != "" {
-		decoded, decErr := webhook.DecodeSecret([]byte(cfg.AuditWebhookSecret))
+	if cfg.Audit.WebhookSecret != "" {
+		decoded, decErr := webhook.DecodeSecret([]byte(cfg.Audit.WebhookSecret))
 		clear(decoded)
 		if decErr != nil {
 			r.err = fmt.Errorf("invalid audit-webhook-secret: %w", decErr)
@@ -841,7 +825,7 @@ func (r *serveFlagResolver) resolveWebhookFlags(flags *serveFlagValues) {
 		}
 	}
 
-	cfg.AuditWebhookToken, err = resolveOptionalSecretFlag(
+	cfg.Audit.WebhookToken, err = resolveOptionalSecretFlag(
 		r.fs, r.lookup,
 		"audit-webhook-token", "audit-webhook-token-file",
 		"SNOWY_SERVER_AUDIT_WEBHOOK_TOKEN",
@@ -852,12 +836,12 @@ func (r *serveFlagResolver) resolveWebhookFlags(flags *serveFlagValues) {
 		return
 	}
 
-	cfg.AuditWebhookBatchSize = r.intVal("audit-webhook-batch-size", "SNOWY_SERVER_AUDIT_WEBHOOK_BATCH_SIZE", flags.auditWebhookBatchSize, DefaultAuditWebhookBatchSize)
-	if r.err == nil && cfg.AuditWebhookBatchSize < 1 {
-		r.err = fmt.Errorf("audit-webhook-batch-size must be >= 1, got %d", cfg.AuditWebhookBatchSize)
+	cfg.Audit.WebhookBatchSize = r.intVal("audit-webhook-batch-size", "SNOWY_SERVER_AUDIT_WEBHOOK_BATCH_SIZE", flags.auditWebhookBatchSize, DefaultAuditWebhookBatchSize)
+	if r.err == nil && cfg.Audit.WebhookBatchSize < 1 {
+		r.err = fmt.Errorf("audit-webhook-batch-size must be >= 1, got %d", cfg.Audit.WebhookBatchSize)
 		return
 	}
-	cfg.AuditWebhookFlushInterval = r.durationVal("audit-webhook-flush-interval", "SNOWY_SERVER_AUDIT_WEBHOOK_FLUSH_INTERVAL", flags.auditWebhookFlushInterval, DefaultAuditWebhookFlushInterval, true)
+	cfg.Audit.WebhookFlushInterval = r.durationVal("audit-webhook-flush-interval", "SNOWY_SERVER_AUDIT_WEBHOOK_FLUSH_INTERVAL", flags.auditWebhookFlushInterval, DefaultAuditWebhookFlushInterval, true)
 }
 
 func resolveOptionalSecretFlag(

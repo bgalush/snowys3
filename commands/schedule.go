@@ -22,14 +22,14 @@ func Schedule(ctx context.Context, s *schedule.Schedule) {
 		return
 	}
 
-	if svc.ScrubberInterval > 0 {
-		scheduleInterval(s.Job(jobs.ScrubStorageIntegrity{}), svc.ScrubberInterval)
+	if svc.Maintenance.ScrubberInterval > 0 {
+		scheduleInterval(s.Job(jobs.ScrubStorageIntegrity{}), svc.Maintenance.ScrubberInterval)
 	}
-	if svc.BackupInterval > 0 {
-		scheduleInterval(s.Job(jobs.CreateSQLiteBackup{}), svc.BackupInterval)
+	if svc.Maintenance.BackupInterval > 0 {
+		scheduleInterval(s.Job(jobs.CreateSQLiteBackup{}), svc.Maintenance.BackupInterval)
 	}
-	if svc.LifecycleInterval > 0 {
-		scheduleInterval(s.Job(jobs.EvaluateBucketLifecycle{}), svc.LifecycleInterval)
+	if svc.Maintenance.LifecycleInterval > 0 {
+		scheduleInterval(s.Job(jobs.EvaluateBucketLifecycle{}), svc.Maintenance.LifecycleInterval)
 	}
 }
 

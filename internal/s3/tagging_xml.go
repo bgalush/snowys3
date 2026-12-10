@@ -2,7 +2,6 @@ package s3
 
 import (
 	"encoding/xml"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +10,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/bgalush/snowys3/internal/storage"
 )
 
 const (
@@ -29,8 +30,8 @@ const (
 
 // Tagging protocol sentinel errors.
 var (
-	ErrInvalidTag   = errors.New("the tag you provided is not valid")
-	ErrNoSuchTagSet = errors.New("the TagSet does not exist")
+	ErrInvalidTag   = storage.ErrInvalidTag
+	ErrNoSuchTagSet = storage.ErrNoSuchTagSet
 )
 
 // TagXML represents a single <Tag><Key>...</Key><Value>...</Value></Tag> element.

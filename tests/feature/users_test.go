@@ -16,6 +16,7 @@ import (
 
 	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/database/factories"
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/models"
@@ -238,13 +239,8 @@ func TestConcurrentLastHumanAdminDemotionAndDeletionRace(t *testing.T) {
 	t.Parallel()
 
 	srv, err := tests.NewServer(t, context.Background(), server.Config{
-		HashingRounds:          hash.MinRounds,
-		DataDir:                t.TempDir(),
-		WorkerConcurrency:      1,
-		Dev:                    false,
-		BootstrapAdminUsername: "admin-one",
-		BootstrapAdminPassword: "admin-password-123",
-		Logger:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+		Dev: false, Storage: snowycfg.StorageConfig{DataDir: t.TempDir()}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds, BootstrapAdminUsername: "admin-one", BootstrapAdminPassword: "admin-password-123"}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 1}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)

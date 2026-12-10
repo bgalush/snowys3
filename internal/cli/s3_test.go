@@ -27,6 +27,7 @@ import (
 	"go.laravel.com/hash"
 	"gopkg.in/yaml.v3"
 
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/testutil"
@@ -53,20 +54,7 @@ func startS3TestServer(t *testing.T) *s3TestEnv {
 	var bootBuf bytes.Buffer
 	ctx, cancel := context.WithCancel(context.Background())
 
-	srv, err := server.New(ctx, server.Config{
-		DataDir:                  filepath.Join(t.TempDir(), "data"),
-		ListenAddr:               addr,
-		BootstrapStderr:          &bootBuf,
-		WorkerConcurrency:        2,
-		HashingRounds:            hash.MinRounds,
-		DisableBackgroundWorkers: true,
-		DisableShutdownBackup:    true,
-		SQLiteSyncOff:            true,
-		TemplateDB:               testutil.MustTemplateDBBytes(t),
-		DefaultBucketType:        storage.StorageCAS,
-		ShutdownTimeout:          5 * time.Second,
-		Logger:                   slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	srv, err := server.New(ctx, server.Config{Storage: snowycfg.StorageConfig{DataDir: filepath.Join(t.TempDir(), "data"), SQLiteSyncOff: true, TemplateDB: testutil.MustTemplateDBBytes(t), DefaultBucketType: storage.StorageCAS}, HTTP: snowycfg.HTTPConfig{ListenAddr: addr, ShutdownTimeout: 5 * time.Second}, Security: snowycfg.SecurityConfig{HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 2, DisableBackgroundWorkers: true, DisableShutdownBackup: true}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: &bootBuf})
 	if err != nil {
 		cancel()
 		_ = ln.Close()

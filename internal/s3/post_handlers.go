@@ -107,7 +107,7 @@ func (rc *requestContext) handlePostObject() error {
 		Tags:                    tags,
 		Retention:               retention,
 		LegalHold:               legalHold,
-		SSEAlgorithm:            sseReq.Algorithm,
+		SSEAlgorithm:            storage.SSEAlgorithm(sseReq.Algorithm),
 		SSECustomerAlgorithm:    custAlg,
 		SSECustomerKey:          custKey,
 		SSECustomerKeyMD5:       custMD5,
@@ -175,7 +175,7 @@ func extractPostObjectTags(upload *sigv4.PostUpload) (map[string]string, error) 
 	return tags, nil
 }
 
-func extractPostObjectLock(upload *sigv4.PostUpload) (*storage.ObjectRetention, string, error) {
+func extractPostObjectLock(upload *sigv4.PostUpload) (*storage.ObjectRetention, storage.LegalHoldStatus, error) {
 	if upload == nil || len(upload.Fields) == 0 {
 		return nil, "", nil
 	}

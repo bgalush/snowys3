@@ -21,6 +21,7 @@ import (
 	"go.laravel.com/hash"
 	"gopkg.in/yaml.v3"
 
+	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/testutil"
@@ -69,25 +70,12 @@ func startManagedServer(t *testing.T, dataDir string, dev bool, secretKey string
 	ctx, cancel := context.WithCancel(context.Background())
 
 	cfg := server.Config{
-		DataDir:                  dataDir,
-		ListenAddr:               addr,
-		SecretKey:                secretKey,
-		PreviousSecretKeys:       prevKeys,
-		Dev:                      dev,
-		BootstrapStderr:          &bootBuf,
-		WorkerConcurrency:        2,
-		HashingRounds:            hash.MinRounds,
-		DisableBackgroundWorkers: true,
-		DisableShutdownBackup:    true,
-		SQLiteSyncOff:            true,
-		TemplateDB:               testutil.MustTemplateDBBytes(t),
-		DefaultBucketType:        storage.StorageCAS,
-		ShutdownTimeout:          5 * time.Second,
-		Logger:                   slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+		Dev: dev, Storage: snowycfg.StorageConfig{DataDir: dataDir, SQLiteSyncOff: true, TemplateDB: testutil.MustTemplateDBBytes(t), DefaultBucketType: storage.StorageCAS}, HTTP: snowycfg.HTTPConfig{ListenAddr: addr, ShutdownTimeout: 5 * time.Second}, Security: snowycfg.SecurityConfig{SecretKey: secretKey, PreviousSecretKeys: prevKeys, HashingRounds: hash.MinRounds}, Maintenance: snowycfg.MaintenanceConfig{WorkerConcurrency: 2, DisableBackgroundWorkers: true, DisableShutdownBackup: true}, Telemetry: snowycfg.TelemetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, BootstrapStderr: &bootBuf,
 	}
 	if bootstrapAdmin {
-		cfg.BootstrapAdminUsername = "admin"
-		cfg.BootstrapAdminPassword = "admin-pass-12345"
+		cfg.Security.BootstrapAdminUsername = "admin"
+		cfg.Security.BootstrapAdminPassword = "admin-pass-12345"
 	}
 
 	srv, err := server.New(ctx, cfg)

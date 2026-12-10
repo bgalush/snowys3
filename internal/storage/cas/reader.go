@@ -40,10 +40,10 @@ func (b *Backend) OpenRange(ctx context.Context, blob storage.Blob, offset, leng
 		return nil, storage.ErrInvalidRange
 	}
 
-	if blob.Encoding == sse.EncodingAES256GCMv1 {
+	if blob.Encoding == storage.BlobEncodingAES256GCMV1 {
 		return b.openEncryptedRange(blob, offset, length)
 	}
-	if blob.Encoding != "" && blob.Encoding != sse.EncodingRaw {
+	if blob.Encoding != "" && blob.Encoding != storage.BlobEncodingRaw {
 		return nil, fmt.Errorf("%w: unsupported blob encoding %q", storage.ErrCorruptedObject, blob.Encoding)
 	}
 

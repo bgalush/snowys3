@@ -567,19 +567,19 @@ func TestServeServerConfigProductionDefaultsUntouched(t *testing.T) {
 
 	applyTestServerDefaults(&srvCfg)
 
-	if srvCfg.HashingRounds != 0 {
-		t.Fatalf("HashingRounds = %d, want 0 (production default bcrypt cost 12)", srvCfg.HashingRounds)
+	if srvCfg.Security.HashingRounds != 0 {
+		t.Fatalf("HashingRounds = %d, want 0 (production default bcrypt cost 12)", srvCfg.Security.HashingRounds)
 	}
-	if len(srvCfg.TemplateDB) != 0 {
-		t.Fatalf("TemplateDB len = %d, want 0", len(srvCfg.TemplateDB))
+	if len(srvCfg.Storage.TemplateDB) != 0 {
+		t.Fatalf("TemplateDB len = %d, want 0", len(srvCfg.Storage.TemplateDB))
 	}
-	if srvCfg.SQLiteSyncOff {
+	if srvCfg.Storage.SQLiteSyncOff {
 		t.Fatal("SQLiteSyncOff = true, want false in production")
 	}
-	if srvCfg.DisableShutdownBackup {
+	if srvCfg.Maintenance.DisableShutdownBackup {
 		t.Fatal("DisableShutdownBackup = true, want false in production")
 	}
-	if srvCfg.DisableBackgroundWorkers {
+	if srvCfg.Maintenance.DisableBackgroundWorkers {
 		t.Fatal("DisableBackgroundWorkers = true, want false in production")
 	}
 }

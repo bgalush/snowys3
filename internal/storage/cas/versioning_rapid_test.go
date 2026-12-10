@@ -28,9 +28,10 @@ type casVersioningMachine struct {
 	ctx     context.Context
 	dirs    layout.Dirs
 	backend *cas.Backend
+	store   *storage.Store
 
 	bucket     string
-	status     string
+	status     storage.VersioningStatus
 	history    map[string][]modelVerEntry // key -> newest-first entries
 	pool       [][]byte
 	checkSteps int
@@ -51,6 +52,7 @@ func newCASVersioningMachine(t *rapid.T, env *casRapidEnv) *casVersioningMachine
 		ctx:     env.ctx,
 		dirs:    env.dirs,
 		backend: be,
+		store:   storage.NewStore(be, nil, nil),
 		bucket:  bucket,
 		status:  storage.VersioningUnversioned,
 		history: make(map[string][]modelVerEntry),
@@ -66,8 +68,8 @@ func newCASVersioningMachine(t *rapid.T, env *casRapidEnv) *casVersioningMachine
 var versionedPropKeys = []string{"a", "b", "dir/x", "dir/y", "z"}
 
 func (m *casVersioningMachine) SetVersioning(t *rapid.T) {
-	next := rapid.SampledFrom([]string{storage.VersioningEnabled, storage.VersioningSuspended}).Draw(t, "status")
-	if err := m.backend.SetBucketVersioning(m.ctx, m.bucket, next); err != nil {
+	next := rapid.SampledFrom([]storage.VersioningStatus{storage.VersioningEnabled, storage.VersioningSuspended}).Draw(t, "status")
+	if err := m.store.SetBucketVersioning(m.ctx, m.bucket, next); err != nil {
 		t.Fatalf("SetBucketVersioning(%s): %v", next, err)
 	}
 	m.status = next
@@ -150,6 +152,11 @@ func (m *casVersioningMachine) recordWrite(t *rapid.T, key, versionID string, pa
 			return e.versionID == storage.NullVersionID
 		})
 		m.history[key] = append([]modelVerEntry{entry}, cur...)
+	case storage.VersioningUnversioned:
+		if versionID != storage.NullVersionID {
+			t.Fatalf("unversioned write got VersionID %q, want null", versionID)
+		}
+		m.history[key] = []modelVerEntry{entry}
 	default:
 		if versionID != storage.NullVersionID {
 			t.Fatalf("unversioned write got VersionID %q, want null", versionID)
@@ -182,6 +189,11 @@ func (m *casVersioningMachine) DeleteUnversioned(t *rapid.T) {
 			return e.versionID == storage.NullVersionID
 		})
 		m.history[key] = append([]modelVerEntry{{versionID: storage.NullVersionID, isDeleteMarker: true}}, cur...)
+	case storage.VersioningUnversioned:
+		if out.DeleteMarker {
+			t.Fatalf("unversioned delete returned DeleteMarker=true")
+		}
+		delete(m.history, key)
 	default:
 		if out.DeleteMarker {
 			t.Fatalf("unversioned delete returned DeleteMarker=true")

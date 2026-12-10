@@ -51,54 +51,64 @@ var (
 	ErrNoSuchWebsiteConfiguration                = errors.New("the specified bucket does not have a website configuration")
 )
 
-type errorMapping struct {
-	sentinel   error
-	httpStatus int
-	code       string
+// ErrorDescriptor is the single-source-of-truth HTTP status, S3 XML code, and
+// client-safe default message for a storage sentinel or structured storage error.
+type ErrorDescriptor struct {
+	HTTPStatus int
+	Code       string
+	Message    string
 }
 
+type errorMapping struct {
+	sentinel error
+	desc     ErrorDescriptor
+}
+
+// errorMappings is the canonical mapping table shared by storage and internal/s3.
+// Specific sentinels wrapping another sentinel (e.g. ErrInvalidRetentionDate wrapping
+// ErrInvalidArgument) are ordered before their parent sentinel.
 var errorMappings = []errorMapping{
-	{sentinel: ErrNoSuchBucket, httpStatus: http.StatusNotFound, code: "NoSuchBucket"},
-	{sentinel: ErrBucketAlreadyExists, httpStatus: http.StatusConflict, code: "BucketAlreadyExists"},
-	{sentinel: ErrBucketNotEmpty, httpStatus: http.StatusConflict, code: "BucketNotEmpty"},
-	{sentinel: ErrInvalidBucketName, httpStatus: http.StatusBadRequest, code: "InvalidBucketName"},
-	{sentinel: ErrInvalidStorageType, httpStatus: http.StatusBadRequest, code: "InvalidArgument"},
-	{sentinel: ErrNoSuchKey, httpStatus: http.StatusNotFound, code: "NoSuchKey"},
-	{sentinel: ErrInvalidKey, httpStatus: http.StatusBadRequest, code: "InvalidKey"},
-	{sentinel: ErrMetadataTooLarge, httpStatus: http.StatusBadRequest, code: "MetadataTooLarge"},
-	{sentinel: ErrInvalidRange, httpStatus: http.StatusRequestedRangeNotSatisfiable, code: "InvalidRange"},
-	{sentinel: ErrPreconditionFailed, httpStatus: http.StatusPreconditionFailed, code: "PreconditionFailed"},
-	{sentinel: ErrNotModified, httpStatus: http.StatusNotModified, code: "NotModified"},
-	{sentinel: ErrNoSuchUpload, httpStatus: http.StatusNotFound, code: "NoSuchUpload"},
-	{sentinel: ErrInvalidPart, httpStatus: http.StatusBadRequest, code: "InvalidPart"},
-	{sentinel: ErrInvalidPartOrder, httpStatus: http.StatusBadRequest, code: "InvalidPartOrder"},
-	{sentinel: ErrEntityTooSmall, httpStatus: http.StatusBadRequest, code: "EntityTooSmall"},
-	{sentinel: ErrQuotaExceeded, httpStatus: http.StatusForbidden, code: "QuotaExceeded"},
-	{sentinel: ErrInsufficientStorage, httpStatus: http.StatusInsufficientStorage, code: "InsufficientStorage"},
-	{sentinel: ErrConflict, httpStatus: http.StatusConflict, code: "Conflict"},
-	{sentinel: ErrCorruptedObject, httpStatus: http.StatusInternalServerError, code: "InternalError"},
-	{sentinel: ErrBadDigest, httpStatus: http.StatusBadRequest, code: "BadDigest"},
-	{sentinel: ErrInvalidDigest, httpStatus: http.StatusBadRequest, code: "InvalidDigest"},
-	{sentinel: ErrInvalidArgument, httpStatus: http.StatusBadRequest, code: "InvalidArgument"},
-	{sentinel: ErrInvalidRequest, httpStatus: http.StatusBadRequest, code: "InvalidRequest"},
-	{sentinel: ErrInvalidTag, httpStatus: http.StatusBadRequest, code: "InvalidTag"},
-	{sentinel: ErrNoSuchTagSet, httpStatus: http.StatusNotFound, code: "NoSuchTagSet"},
-	{sentinel: ErrMethodNotAllowed, httpStatus: http.StatusMethodNotAllowed, code: "MethodNotAllowed"},
-	{sentinel: ErrNoSuchVersion, httpStatus: http.StatusNotFound, code: "NoSuchVersion"},
-	{sentinel: ErrInvalidBucketState, httpStatus: http.StatusBadRequest, code: "InvalidBucketState"},
-	{sentinel: ErrDeleteMarker, httpStatus: http.StatusMethodNotAllowed, code: "MethodNotAllowed"},
-	{sentinel: ErrNoSuchLifecycleConfiguration, httpStatus: http.StatusNotFound, code: "NoSuchLifecycleConfiguration"},
-	{sentinel: ErrObjectLockConfigurationNotFound, httpStatus: http.StatusNotFound, code: "ObjectLockConfigurationNotFoundError"},
-	{sentinel: ErrNoSuchObjectLockConfiguration, httpStatus: http.StatusNotFound, code: "NoSuchObjectLockConfiguration"},
-	{sentinel: ErrObjectLocked, httpStatus: http.StatusForbidden, code: "AccessDenied"},
-	{sentinel: ErrInvalidRetentionDate, httpStatus: http.StatusBadRequest, code: "InvalidArgument"},
-	{sentinel: ErrServerSideEncryptionConfigurationNotFound, httpStatus: http.StatusNotFound, code: "ServerSideEncryptionConfigurationNotFoundError"},
-	{sentinel: ErrSSECustomerKeyMissing, httpStatus: http.StatusBadRequest, code: "BadRequest"},
-	{sentinel: ErrSSECustomerKeyMismatch, httpStatus: http.StatusForbidden, code: "AccessDenied"},
-	{sentinel: ErrSSENotConfigured, httpStatus: http.StatusBadRequest, code: "InvalidRequest"},
-	{sentinel: ErrNoSuchPublicAccessBlockConfiguration, httpStatus: http.StatusNotFound, code: "NoSuchPublicAccessBlockConfiguration"},
-	{sentinel: ErrPublicPolicyBlocked, httpStatus: http.StatusForbidden, code: "AccessDenied"},
-	{sentinel: ErrNoSuchWebsiteConfiguration, httpStatus: http.StatusNotFound, code: "NoSuchWebsiteConfiguration"},
+	{sentinel: ErrNoSuchBucket, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "NoSuchBucket", Message: "The specified bucket does not exist."}},
+	{sentinel: ErrBucketAlreadyExists, desc: ErrorDescriptor{HTTPStatus: http.StatusConflict, Code: "BucketAlreadyExists", Message: "The requested bucket name is not available."}},
+	{sentinel: ErrBucketNotEmpty, desc: ErrorDescriptor{HTTPStatus: http.StatusConflict, Code: "BucketNotEmpty", Message: "The bucket you tried to delete is not empty."}},
+	{sentinel: ErrInvalidBucketName, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "InvalidBucketName", Message: "The specified bucket is not valid."}},
+	{sentinel: ErrInvalidStorageType, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "InvalidArgument", Message: "The specified storage type is not valid."}},
+	{sentinel: ErrNoSuchKey, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "NoSuchKey", Message: "The specified key does not exist."}},
+	{sentinel: ErrInvalidKey, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "InvalidKey", Message: "The specified key is not valid."}},
+	{sentinel: ErrMetadataTooLarge, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "MetadataTooLarge", Message: "Your metadata headers exceed the maximum allowed metadata size."}},
+	{sentinel: ErrInvalidRange, desc: ErrorDescriptor{HTTPStatus: http.StatusRequestedRangeNotSatisfiable, Code: "InvalidRange", Message: "The requested range is not satisfiable."}},
+	{sentinel: ErrPreconditionFailed, desc: ErrorDescriptor{HTTPStatus: http.StatusPreconditionFailed, Code: "PreconditionFailed", Message: "At least one of the pre-conditions you specified did not hold."}},
+	{sentinel: ErrNotModified, desc: ErrorDescriptor{HTTPStatus: http.StatusNotModified, Code: "NotModified", Message: ""}},
+	{sentinel: ErrNoSuchUpload, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "NoSuchUpload", Message: "The specified upload does not exist."}},
+	{sentinel: ErrInvalidPart, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "InvalidPart", Message: "One or more of the specified parts could not be found or did not match."}},
+	{sentinel: ErrInvalidPartOrder, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "InvalidPartOrder", Message: "The list of parts was not in ascending order."}},
+	{sentinel: ErrEntityTooSmall, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "EntityTooSmall", Message: "Your proposed upload is smaller than the minimum allowed object size."}},
+	{sentinel: ErrQuotaExceeded, desc: ErrorDescriptor{HTTPStatus: http.StatusForbidden, Code: "QuotaExceeded", Message: "Storage quota exceeded."}},
+	{sentinel: ErrInsufficientStorage, desc: ErrorDescriptor{HTTPStatus: http.StatusInsufficientStorage, Code: "InsufficientStorage", Message: "Insufficient storage space available."}},
+	{sentinel: ErrConflict, desc: ErrorDescriptor{HTTPStatus: http.StatusConflict, Code: "Conflict", Message: "Operation conflicts with current resource state."}},
+	{sentinel: ErrCorruptedObject, desc: ErrorDescriptor{HTTPStatus: http.StatusInternalServerError, Code: "InternalError", Message: "We encountered an internal error. Please try again."}},
+	{sentinel: ErrBadDigest, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "BadDigest", Message: "The Content-MD5 or checksum you specified did not match what we received."}},
+	{sentinel: ErrInvalidDigest, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "InvalidDigest", Message: "The Content-MD5 or checksum you specified is not valid."}},
+	{sentinel: ErrInvalidRetentionDate, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "InvalidArgument", Message: "The retain until date must be in the future!"}},
+	{sentinel: ErrInvalidArgument, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "InvalidArgument", Message: "Invalid Argument"}},
+	{sentinel: ErrInvalidRequest, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "InvalidRequest", Message: "Invalid Request"}},
+	{sentinel: ErrInvalidTag, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "InvalidTag", Message: "The tag provided was not a valid tag."}},
+	{sentinel: ErrNoSuchTagSet, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "NoSuchTagSet", Message: "The TagSet does not exist."}},
+	{sentinel: ErrMethodNotAllowed, desc: ErrorDescriptor{HTTPStatus: http.StatusMethodNotAllowed, Code: "MethodNotAllowed", Message: "The specified method is not allowed against this resource."}},
+	{sentinel: ErrNoSuchVersion, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "NoSuchVersion", Message: "The specified version does not exist."}},
+	{sentinel: ErrInvalidBucketState, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "InvalidBucketState", Message: "The request is not valid with the current state of the bucket."}},
+	{sentinel: ErrDeleteMarker, desc: ErrorDescriptor{HTTPStatus: http.StatusMethodNotAllowed, Code: "MethodNotAllowed", Message: "The specified method is not allowed against this resource."}},
+	{sentinel: ErrNoSuchLifecycleConfiguration, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "NoSuchLifecycleConfiguration", Message: "The lifecycle configuration does not exist."}},
+	{sentinel: ErrObjectLockConfigurationNotFound, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "ObjectLockConfigurationNotFoundError", Message: "Object Lock configuration does not exist for this bucket"}},
+	{sentinel: ErrNoSuchObjectLockConfiguration, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "NoSuchObjectLockConfiguration", Message: "The specified object does not have an Object Lock configuration."}},
+	{sentinel: ErrObjectLocked, desc: ErrorDescriptor{HTTPStatus: http.StatusForbidden, Code: "AccessDenied", Message: "Access Denied"}},
+	{sentinel: ErrServerSideEncryptionConfigurationNotFound, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "ServerSideEncryptionConfigurationNotFoundError", Message: "The server side encryption configuration was not found"}},
+	{sentinel: ErrSSECustomerKeyMissing, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "BadRequest", Message: "The object was stored using a form of Server Side Encryption. The correct parameters must be provided to retrieve the object."}},
+	{sentinel: ErrSSECustomerKeyMismatch, desc: ErrorDescriptor{HTTPStatus: http.StatusForbidden, Code: "AccessDenied", Message: "Access Denied"}},
+	{sentinel: ErrSSENotConfigured, desc: ErrorDescriptor{HTTPStatus: http.StatusBadRequest, Code: "InvalidRequest", Message: "Server-side encryption requires a configured --secret-key in production."}},
+	{sentinel: ErrNoSuchPublicAccessBlockConfiguration, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "NoSuchPublicAccessBlockConfiguration", Message: "The public access block configuration was not found"}},
+	{sentinel: ErrPublicPolicyBlocked, desc: ErrorDescriptor{HTTPStatus: http.StatusForbidden, Code: "AccessDenied", Message: "Access Denied"}},
+	{sentinel: ErrNoSuchWebsiteConfiguration, desc: ErrorDescriptor{HTTPStatus: http.StatusNotFound, Code: "NoSuchWebsiteConfiguration", Message: "The specified bucket does not have a website configuration"}},
 }
 
 // S3Error carries an S3 protocol HTTP status, error code, message, and optional underlying sentinel.
@@ -125,21 +135,23 @@ func NewConflictBucketStateError(message string) *S3Error {
 
 // NewS3Error wraps a storage sentinel error with an explicit message and canonical S3 metadata.
 func NewS3Error(sentinel error, message string) *S3Error {
-	status := http.StatusInternalServerError
-	code := "InternalError"
-	for _, m := range errorMappings {
-		if errors.Is(sentinel, m.sentinel) {
-			status = m.httpStatus
-			code = m.code
-			break
+	desc, ok := LookupError(sentinel)
+	if !ok {
+		desc = ErrorDescriptor{
+			HTTPStatus: http.StatusInternalServerError,
+			Code:       "InternalError",
 		}
 	}
-	if message == "" && sentinel != nil {
-		message = sentinel.Error()
+	if message == "" {
+		if desc.Message != "" {
+			message = desc.Message
+		} else if sentinel != nil {
+			message = sentinel.Error()
+		}
 	}
 	return &S3Error{
-		HTTPStatus: status,
-		Code:       code,
+		HTTPStatus: desc.HTTPStatus,
+		Code:       desc.Code,
 		Message:    message,
 		Err:        sentinel,
 	}
@@ -172,19 +184,63 @@ func (e *S3Error) Unwrap() error {
 	return e.Err
 }
 
+// LookupError resolves a storage error (*S3Error, *DeleteMarkerError, or storage sentinel)
+// to its canonical ErrorDescriptor without relying on slice order for multi-error unwraps.
+func LookupError(err error) (ErrorDescriptor, bool) {
+	if err == nil {
+		return ErrorDescriptor{}, false
+	}
+
+	var s3Err *S3Error
+	if errors.As(err, &s3Err) {
+		status := s3Err.HTTPStatus
+		if status == 0 {
+			status = http.StatusInternalServerError
+		}
+		code := s3Err.Code
+		if code == "" {
+			code = "InternalError"
+		}
+		return ErrorDescriptor{
+			HTTPStatus: status,
+			Code:       code,
+			Message:    s3Err.Message,
+		}, true
+	}
+
+	// Handle *DeleteMarkerError explicitly so HTTP status/code never depend on
+	// slice ordering between ErrNoSuchKey, ErrMethodNotAllowed, and ErrDeleteMarker.
+	var dmErr *DeleteMarkerError
+	if errors.As(err, &dmErr) {
+		if dmErr.MethodNotAllowed {
+			return ErrorDescriptor{
+				HTTPStatus: http.StatusMethodNotAllowed,
+				Code:       "MethodNotAllowed",
+				Message:    "The specified method is not allowed against this resource.",
+			}, true
+		}
+		return ErrorDescriptor{
+			HTTPStatus: http.StatusNotFound,
+			Code:       "NoSuchKey",
+			Message:    "The specified key does not exist.",
+		}, true
+	}
+
+	for _, m := range errorMappings {
+		if errors.Is(err, m.sentinel) {
+			return m.desc, true
+		}
+	}
+	return ErrorDescriptor{}, false
+}
+
 // StatusCode returns the HTTP status code associated with err.
 func StatusCode(err error) int {
 	if err == nil {
 		return http.StatusOK
 	}
-	var s3Err *S3Error
-	if errors.As(err, &s3Err) && s3Err.HTTPStatus != 0 {
-		return s3Err.HTTPStatus
-	}
-	for _, m := range errorMappings {
-		if errors.Is(err, m.sentinel) {
-			return m.httpStatus
-		}
+	if desc, ok := LookupError(err); ok && desc.HTTPStatus != 0 {
+		return desc.HTTPStatus
 	}
 	return http.StatusInternalServerError
 }
@@ -194,14 +250,8 @@ func ErrorCode(err error) string {
 	if err == nil {
 		return ""
 	}
-	var s3Err *S3Error
-	if errors.As(err, &s3Err) && s3Err.Code != "" {
-		return s3Err.Code
-	}
-	for _, m := range errorMappings {
-		if errors.Is(err, m.sentinel) {
-			return m.code
-		}
+	if desc, ok := LookupError(err); ok && desc.Code != "" {
+		return desc.Code
 	}
 	return "InternalError"
 }
@@ -225,10 +275,11 @@ func (e *NotModifiedError) Unwrap() error {
 // LastModified timestamp, and latest flag.
 //
 // When MethodNotAllowed is false (unversioned GetObject/HeadObject hitting a current
-// delete marker), errors.Is matches both ErrDeleteMarker and ErrNoSuchKey (404 NoSuchKey).
+// delete marker), LookupError returns 404 NoSuchKey and errors.Is matches both
+// ErrDeleteMarker and ErrNoSuchKey.
 // When MethodNotAllowed is true (explicit ?versionId= GetObject/HeadObject or any
-// Get/Put/DeleteObjectTagging targeting a delete marker), errors.Is matches both
-// ErrDeleteMarker and ErrMethodNotAllowed (405 MethodNotAllowed).
+// Get/Put/DeleteObjectTagging targeting a delete marker), LookupError returns
+// 405 MethodNotAllowed and errors.Is matches both ErrDeleteMarker and ErrMethodNotAllowed.
 type DeleteMarkerError struct {
 	VersionID        string
 	LastModified     time.Time

@@ -8,12 +8,16 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"go.laravel.com/db"
 
@@ -825,7 +829,7 @@ func TestStoreRenameAndOpenRange(t *testing.T) {
 		SHA256:     br.SHA256,
 		Size:       br.Size,
 		StoredSize: br.StoredSize,
-		Encoding:   br.Encoding,
+		Encoding:   storage.BlobEncoding(br.Encoding),
 		StorageKey: br.StorageKey,
 	}, 5, 10)
 	if err != nil {
@@ -1213,5 +1217,173 @@ func TestStoreListBucketsAndUpdateBucket(t *testing.T) {
 		AnonymousAccess: &anonRead,
 	}); !errors.Is(err, storage.ErrNoSuchBucket) {
 		t.Fatalf("UpdateBucket(missing) err = %v, want ErrNoSuchBucket", err)
+	}
+}
+
+func TestConcurrentBucketConfigMutationsPreserveMemoryMirrorConsistency(t *testing.T) {
+	t.Parallel()
+	h := newRouterHarness(t)
+
+	const bucket = "mem-concurrent-cfg"
+	if _, err := h.store.CreateBucket(h.ctx, storage.CreateBucketInput{
+		Name:        bucket,
+		StorageType: storage.StorageMemory,
+	}); err != nil {
+		t.Fatalf("CreateBucket(%s): %v", bucket, err)
+	}
+
+	memBackend, err := h.store.BackendFor(storage.StorageMemory)
+	if err != nil {
+		t.Fatalf("BackendFor(memory): %v", err)
+	}
+
+	const workers = 8
+	const iterations = 15
+	errCh := make(chan error, workers*iterations)
+	var wg sync.WaitGroup
+
+	for w := range workers {
+		wg.Go(func() {
+			for i := range iterations {
+				switch (w + i) % 4 {
+				case 0:
+					errCh <- h.store.PutPublicAccessBlock(h.ctx, bucket, storage.PublicAccessBlock{
+						BlockPublicAcls:       (w+i)%2 == 0,
+						IgnorePublicAcls:      w%2 == 0,
+						BlockPublicPolicy:     i%2 == 0,
+						RestrictPublicBuckets: (w+i)%3 == 0,
+					})
+				case 1:
+					errCh <- h.store.PutBucketTagging(h.ctx, bucket, map[string]string{
+						"worker": fmt.Sprintf("w%d", w),
+						"iter":   fmt.Sprintf("i%d", i),
+					})
+				case 2:
+					lc := fmt.Sprintf(`{"rules":[{"id":"r-%d-%d","status":"Enabled","prefix":"p%d/","expiration_days":%d}]}`, w, i, w, i+1)
+					errCh <- h.store.PutBucketLifecycle(h.ctx, bucket, lc)
+				case 3:
+					errCh <- h.store.PutBucketWebsite(h.ctx, bucket, storage.WebsiteConfig{
+						IndexDocument: &storage.WebsiteIndexDocument{
+							Suffix: fmt.Sprintf("index-%d-%d.html", w, i),
+						},
+					})
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent bucket config mutation failed: %v", err)
+		}
+	}
+
+	// Verify the RAM mirror matches the committed SQLite row on every mirrored field.
+	sqlRow, err := storage.SelectSQLiteBucketRowByName(h.ctx, bucket)
+	if err != nil {
+		t.Fatalf("SelectSQLiteBucketRowByName: %v", err)
+	}
+	wantBucket, err := sqlRow.ToBucket()
+	if err != nil {
+		t.Fatalf("sqlRow.ToBucket: %v", err)
+	}
+	gotMemBucket, err := memBackend.GetBucket(h.ctx, bucket)
+	if err != nil {
+		t.Fatalf("memBackend.GetBucket: %v", err)
+	}
+
+	if !reflect.DeepEqual(gotMemBucket.PublicAccessBlock, wantBucket.PublicAccessBlock) {
+		t.Fatalf("RAM PublicAccessBlock = %+v, want SQLite %+v", gotMemBucket.PublicAccessBlock, wantBucket.PublicAccessBlock)
+	}
+	if gotMemBucket.LifecycleJSON != wantBucket.LifecycleJSON {
+		t.Fatalf("RAM LifecycleJSON = %q, want SQLite %q", gotMemBucket.LifecycleJSON, wantBucket.LifecycleJSON)
+	}
+	if !reflect.DeepEqual(gotMemBucket.WebsiteConfig, wantBucket.WebsiteConfig) {
+		t.Fatalf("RAM WebsiteConfig = %+v, want SQLite %+v", gotMemBucket.WebsiteConfig, wantBucket.WebsiteConfig)
+	}
+	if !gotMemBucket.UpdatedAt.Equal(wantBucket.UpdatedAt) {
+		t.Fatalf("RAM UpdatedAt = %v, want SQLite %v", gotMemBucket.UpdatedAt, wantBucket.UpdatedAt)
+	}
+}
+
+func TestObjectLockAllowsWhitespaceOnlyKeys(t *testing.T) {
+	t.Parallel()
+	h := newRouterHarness(t)
+
+	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {
+		bucket := "ws-lock-" + string(kind)
+		if _, err := h.store.CreateBucket(h.ctx, storage.CreateBucketInput{
+			Name:              bucket,
+			StorageType:       kind,
+			ObjectLockEnabled: true,
+		}); err != nil {
+			t.Fatalf("CreateBucket(%s): %v", bucket, err)
+		}
+
+		const wsKey = " "
+		if _, err := h.store.PutObject(h.ctx, storage.PutObjectInput{
+			Bucket:        bucket,
+			Key:           wsKey,
+			ContentLength: 5,
+			Body:          strings.NewReader("space"),
+		}); err != nil {
+			t.Fatalf("PutObject(%s, %q): %v", bucket, wsKey, err)
+		}
+
+		retainUntil := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
+		if err := h.store.PutObjectRetention(h.ctx, storage.PutObjectRetentionInput{
+			Bucket: bucket,
+			Key:    wsKey,
+			Retention: &storage.ObjectRetention{
+				Mode:            storage.RetentionModeGovernance,
+				RetainUntilDate: retainUntil,
+			},
+		}); err != nil {
+			t.Fatalf("PutObjectRetention(%s, %q): %v", bucket, wsKey, err)
+		}
+		gotRet, err := h.store.GetObjectRetention(h.ctx, storage.GetObjectRetentionInput{
+			Bucket: bucket,
+			Key:    wsKey,
+		})
+		if err != nil {
+			t.Fatalf("GetObjectRetention(%s, %q): %v", bucket, wsKey, err)
+		}
+		if gotRet.Mode != storage.RetentionModeGovernance || !gotRet.RetainUntilDate.Equal(retainUntil) {
+			t.Fatalf("GetObjectRetention(%s, %q) = %+v, want GOVERNANCE/%v", bucket, wsKey, gotRet, retainUntil)
+		}
+
+		if err := h.store.PutObjectLegalHold(h.ctx, storage.PutObjectLegalHoldInput{
+			Bucket: bucket,
+			Key:    wsKey,
+			Status: storage.LegalHoldOn,
+		}); err != nil {
+			t.Fatalf("PutObjectLegalHold(%s, %q): %v", bucket, wsKey, err)
+		}
+		gotLH, err := h.store.GetObjectLegalHold(h.ctx, storage.GetObjectLegalHoldInput{
+			Bucket: bucket,
+			Key:    wsKey,
+		})
+		if err != nil {
+			t.Fatalf("GetObjectLegalHold(%s, %q): %v", bucket, wsKey, err)
+		}
+		if gotLH.Status != storage.LegalHoldOn {
+			t.Fatalf("GetObjectLegalHold(%s, %q) = %+v, want ON", bucket, wsKey, gotLH)
+		}
+
+		// Empty key must still be rejected with ErrInvalidKey.
+		if _, err := h.store.GetObjectRetention(h.ctx, storage.GetObjectRetentionInput{Bucket: bucket, Key: ""}); !errors.Is(err, storage.ErrInvalidKey) {
+			t.Fatalf("GetObjectRetention(empty key) err = %v, want ErrInvalidKey", err)
+		}
+		if err := h.store.PutObjectRetention(h.ctx, storage.PutObjectRetentionInput{Bucket: bucket, Key: ""}); !errors.Is(err, storage.ErrInvalidKey) {
+			t.Fatalf("PutObjectRetention(empty key) err = %v, want ErrInvalidKey", err)
+		}
+		if _, err := h.store.GetObjectLegalHold(h.ctx, storage.GetObjectLegalHoldInput{Bucket: bucket, Key: ""}); !errors.Is(err, storage.ErrInvalidKey) {
+			t.Fatalf("GetObjectLegalHold(empty key) err = %v, want ErrInvalidKey", err)
+		}
+		if err := h.store.PutObjectLegalHold(h.ctx, storage.PutObjectLegalHoldInput{Bucket: bucket, Key: "", Status: storage.LegalHoldOn}); !errors.Is(err, storage.ErrInvalidKey) {
+			t.Fatalf("PutObjectLegalHold(empty key) err = %v, want ErrInvalidKey", err)
+		}
 	}
 }
