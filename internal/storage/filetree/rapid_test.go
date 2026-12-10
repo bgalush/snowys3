@@ -48,6 +48,8 @@ type modelUpload struct {
 	parts       map[int]modelPart
 }
 
+const rapidFullCheckInterval = 12
+
 type filetreeSM struct {
 	ctx         context.Context
 	dirs        layout.Dirs
@@ -58,6 +60,7 @@ type filetreeSM struct {
 	uploads     map[string]*modelUpload
 	uploadOrder []string
 	keyPool     []string
+	checkSteps  int
 }
 
 func newFiletreeSM(t *rapid.T, h *testHarness, iter int) *filetreeSM {
@@ -600,6 +603,14 @@ func (sm *filetreeSM) removeUpload(uploadID string) {
 }
 
 func (sm *filetreeSM) Check(t *rapid.T) {
+	sm.checkFast(t)
+	sm.checkSteps++
+	if sm.checkSteps%rapidFullCheckInterval == 0 {
+		sm.checkFullBody(t)
+	}
+}
+
+func (sm *filetreeSM) checkFast(t *rapid.T) {
 	b, err := sm.fb.GetBucket(sm.ctx, sm.bucket)
 	if err != nil {
 		t.Fatalf("GetBucket: %v", err)
@@ -622,6 +633,11 @@ func (sm *filetreeSM) Check(t *rapid.T) {
 }
 
 func (sm *filetreeSM) checkFull(t *rapid.T) {
+	sm.checkFast(t)
+	sm.checkFullBody(t)
+}
+
+func (sm *filetreeSM) checkFullBody(t *rapid.T) {
 	// 1. Walk bucket root on disk (excluding .snowy-staging) -> 1:1 parity with model & SQLite.
 	diskFiles := make(map[string][]byte)
 	stagingFiles := make(map[string]int64)

@@ -5,11 +5,11 @@ env KEY1=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
 env KEY2=201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a090807060504030201
 env KEY3=a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0
 
-# 1. Start server with persistent KEY1 on dedicated port 19912.
-exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:19912 --secret-key=$KEY1 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
-waitready http://127.0.0.1:19912
+# 1. Start server with persistent KEY1 on dynamic $PORT.
+exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:$PORT --secret-key=$KEY1 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+waitready http://127.0.0.1:$PORT
 
-snowy login --addr=http://127.0.0.1:19912 --username=admin --password=supersecretpass
+snowy login --addr=http://127.0.0.1:$PORT --username=admin --password=supersecretpass
 
 # 2. Empty list, create with --secret-file and --auth-token-file, inspect, update.
 snowy webhook list -o json
@@ -37,7 +37,7 @@ stdout 'HAS_AUTH_TOKEN\s+true'
 
 # 3. Non-admin member sees safe catalog only (no url/has_secret/has_auth_token).
 snowy user create bob --kind=human --role=member --password=bob-password-123
-snowy login --profile=bob --addr=http://127.0.0.1:19912 --username=bob --password=bob-password-123
+snowy login --profile=bob --addr=http://127.0.0.1:$PORT --username=bob --password=bob-password-123
 
 snowy webhook list --profile=bob -o json
 stdout '"name": "ops-alerts"'
@@ -61,8 +61,8 @@ stdout '"url": "https://hooks\.example\.com/v2"'
 kill -INT
 wait
 
-exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:19912 --secret-key=$KEY2 --previous-secret-keys=$KEY1 &
-waitready http://127.0.0.1:19912
+exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:$PORT --secret-key=$KEY2 --previous-secret-keys=$KEY1 &
+waitready http://127.0.0.1:$PORT
 
 snowy encryption rotate
 stdout 'REWRAPPED_WEBHOOKS\s+1'
@@ -75,8 +75,8 @@ snowy rotate-key --data-dir=$WORK/whdata --secret-key=$KEY3 --previous-secret-ke
 stdout '"rewrapped_webhooks": 1'
 
 # 7. Restart with KEY3 only, clear secrets, and delete target.
-exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:19912 --secret-key=$KEY3 &
-waitready http://127.0.0.1:19912
+exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:$PORT --secret-key=$KEY3 &
+waitready http://127.0.0.1:$PORT
 
 snowy webhook update ops-alerts --clear-secret --clear-auth-token --enabled -o json
 stdout '"enabled": true'

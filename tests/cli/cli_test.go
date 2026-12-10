@@ -2,15 +2,22 @@ package cli_test
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/rogpeppe/go-internal/testscript"
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/internal/cli"
@@ -20,23 +27,32 @@ import (
 
 const testscriptTemplateDBEnv = "_SNOWY_TESTSCRIPT_TEMPLATE_DB"
 
+type initialEnvKeysKey struct{}
+
 func TestMain(m *testing.M) {
 	testscript.Main(m, map[string]func(){
 		"snowy-bin": func() {
 			if tplPath := strings.TrimSpace(os.Getenv(testscriptTemplateDBEnv)); tplPath != "" {
-				if raw, err := os.ReadFile(tplPath); err == nil && len(raw) > 0 { //nolint:gosec // G304: test-only template DB path
-					cli.SetTestServerDefaults(func(cfg *server.Config) {
-						if cfg.HashingRounds == 0 {
-							cfg.HashingRounds = hash.MinRounds
-						}
-						if len(cfg.TemplateDB) == 0 {
-							cfg.TemplateDB = raw
-						}
-						cfg.SQLiteSyncOff = true
-						cfg.DisableShutdownBackup = true
-						cfg.DisableBackgroundWorkers = true
-					})
+				raw, err := os.ReadFile(tplPath) //nolint:gosec // G304: test-only template DB path
+				if err != nil {
+					_, _ = fmt.Fprintf(os.Stderr, "snowy-bin test harness: read %s (%s): %v\n", testscriptTemplateDBEnv, tplPath, err)
+					os.Exit(2)
 				}
+				if len(raw) == 0 {
+					_, _ = fmt.Fprintf(os.Stderr, "snowy-bin test harness: %s (%s) is empty\n", testscriptTemplateDBEnv, tplPath)
+					os.Exit(2)
+				}
+				cli.SetTestServerDefaults(func(cfg *server.Config) {
+					if cfg.HashingRounds == 0 {
+						cfg.HashingRounds = hash.MinRounds
+					}
+					if len(cfg.TemplateDB) == 0 {
+						cfg.TemplateDB = raw
+					}
+					cfg.SQLiteSyncOff = true
+					cfg.DisableShutdownBackup = true
+					cfg.DisableBackgroundWorkers = true
+				})
 			}
 			os.Exit(cli.Execute(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 		},
@@ -72,43 +88,199 @@ func waitReadyCmd(ts *testscript.TestScript, neg bool, args []string) {
 	ts.Fatalf("server at %s did not become ready in time", readyURL)
 }
 
-func resolveWorkArg(workDir, arg string) string {
-	if arg == "" || arg == "-" || filepath.IsAbs(arg) || strings.Contains(arg, "://") {
-		return arg
+func isPathFlag(name string) bool {
+	if name == "file" || strings.HasSuffix(name, "-file") {
+		return true
 	}
-	if strings.HasPrefix(arg, "--") {
-		if k, v, ok := strings.Cut(arg, "="); ok && v != "" && !filepath.IsAbs(v) && !strings.Contains(v, "://") {
-			candidate := filepath.Join(workDir, v)
-			if _, err := os.Stat(candidate); err == nil {
-				return k + "=" + candidate
+	switch name {
+	case "ca-cert", "tls-cert", "tls-key",
+		"data-dir", "db-dir", "cas-dir", "buckets-dir", "backup-dir",
+		"audit-log-path":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPathPositional(cmdPath string, posIdx int) bool {
+	switch cmdPath {
+	case "restore":
+		return posIdx == 0
+	case "backup download":
+		return posIdx == 1
+	case "s3 cp", "s3 mv":
+		return posIdx == 0 || posIdx == 1
+	default:
+		return false
+	}
+}
+
+func resolveRelPath(baseDir, v string) string {
+	if baseDir == "" || v == "" || v == "-" || filepath.IsAbs(v) || strings.Contains(v, "://") {
+		return v
+	}
+	return filepath.Join(baseDir, v)
+}
+
+func lookupCmdFlag(cmd *cobra.Command, name string) *pflag.Flag {
+	if cmd == nil {
+		return nil
+	}
+	if f := cmd.Flags().Lookup(name); f != nil {
+		return f
+	}
+	return cmd.InheritedFlags().Lookup(name)
+}
+
+func lookupCmdShorthand(cmd *cobra.Command, short string) *pflag.Flag {
+	if cmd == nil {
+		return nil
+	}
+	if f := cmd.Flags().ShorthandLookup(short); f != nil {
+		return f
+	}
+	return cmd.InheritedFlags().ShorthandLookup(short)
+}
+
+func findChildCommand(cmd *cobra.Command, token string) *cobra.Command {
+	if cmd == nil {
+		return nil
+	}
+	for _, sub := range cmd.Commands() {
+		if sub.Name() == token || slices.Contains(sub.Aliases, token) {
+			return sub
+		}
+	}
+	return nil
+}
+
+// resolveWorkArgs rewrites only explicitly known path-valued flags and
+// positional arguments relative to baseDir (the testscript cwd / $WORK),
+// without probing the filesystem via os.Stat. This ensures non-existent
+// relative paths (e.g. `snowy restore missing.sqlite` or download destinations)
+// stay inside $WORK and non-path args (like bucket or user names) never collide
+// with files present in $WORK.
+func resolveWorkArgs(baseDir string, args []string) []string {
+	root := cli.NewRootCmd(strings.NewReader(""), io.Discard, io.Discard)
+	curCmd := root
+	var subPath []string
+	posIdx := 0
+	afterDoubleDash := false
+
+	out := make([]string, len(args))
+	copy(out, args)
+
+	for i := 0; i < len(out); i++ {
+		arg := out[i]
+		if afterDoubleDash {
+			if isPathPositional(strings.Join(subPath, " "), posIdx) {
+				out[i] = resolveRelPath(baseDir, arg)
+			}
+			posIdx++
+			continue
+		}
+
+		if arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
+
+		if strings.HasPrefix(arg, "--") {
+			name, val, hasEq := strings.Cut(arg[2:], "=")
+			if hasEq {
+				if isPathFlag(name) {
+					out[i] = "--" + name + "=" + resolveRelPath(baseDir, val)
+				}
+				continue
+			}
+
+			flag := lookupCmdFlag(curCmd, name)
+			takesVal := isPathFlag(name)
+			if flag != nil {
+				takesVal = flag.NoOptDefVal == ""
+			}
+			if takesVal && i+1 < len(out) {
+				i++
+				if isPathFlag(name) {
+					out[i] = resolveRelPath(baseDir, out[i])
+				}
+			}
+			continue
+		}
+
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			rest := arg[1:]
+			for j := 0; j < len(rest); j++ {
+				sh := rest[j : j+1]
+				flag := lookupCmdShorthand(curCmd, sh)
+				if flag == nil {
+					break
+				}
+				if flag.NoOptDefVal != "" {
+					// Boolean/optional-value shorthand flag; continue inspecting combined cluster (e.g. -ry).
+					continue
+				}
+				// Shorthand flag consumes either the remainder of this token or the next argv element.
+				tail := rest[j+1:]
+				if tail != "" {
+					if isPathFlag(flag.Name) {
+						if eqVal, ok := strings.CutPrefix(tail, "="); ok {
+							out[i] = "-" + rest[:j+1] + "=" + resolveRelPath(baseDir, eqVal)
+						} else {
+							out[i] = "-" + rest[:j+1] + resolveRelPath(baseDir, tail)
+						}
+					}
+				} else if i+1 < len(out) {
+					i++
+					if isPathFlag(flag.Name) {
+						out[i] = resolveRelPath(baseDir, out[i])
+					}
+				}
+				break
+			}
+			continue
+		}
+
+		if posIdx == 0 {
+			if sub := findChildCommand(curCmd, arg); sub != nil {
+				curCmd = sub
+				subPath = append(subPath, sub.Name())
+				continue
 			}
 		}
-		return arg
+
+		if isPathPositional(strings.Join(subPath, " "), posIdx) {
+			out[i] = resolveRelPath(baseDir, arg)
+		}
+		posIdx++
 	}
-	if strings.HasPrefix(arg, "-") {
-		return arg
+
+	return out
+}
+
+func buildScriptEnvLookup(ts *testscript.TestScript) func(string) (string, bool) {
+	initialKeys, _ := ts.Value(initialEnvKeysKey{}).(map[string]struct{})
+	// Note: rogpeppe/go-internal/testscript v1.14.1 only exposes ts.Getenv (not
+	// Environ/LookupEnv). initialKeys only captures variables present in Setup's
+	// env.Vars, so a variable newly introduced and then cleared mid-script via
+	// `env FOO=` returns ("", false) — matching testscript's idiom for unsetting
+	// variables. Tests that specifically need set-but-empty semantics for
+	// mid-script overrides (e.g. SNOWY_SERVER_TRUSTED_PROXIES=) should invoke
+	// `snowy-bin` or unit-test with cli.WithEnvLookup directly.
+	return func(key string) (string, bool) {
+		if v := ts.Getenv(key); v != "" {
+			return v, true
+		}
+		if _, wasSet := initialKeys[key]; wasSet {
+			return "", true
+		}
+		return "", false
 	}
-	candidate := filepath.Join(workDir, arg)
-	if _, err := os.Stat(candidate); err == nil {
-		return candidate
-	}
-	return arg
 }
 
 func snowyCmd(ts *testscript.TestScript, neg bool, args []string) {
-	workDir := ts.Getenv("WORK")
-	resolved := make([]string, len(args))
-	for i, a := range args {
-		resolved[i] = resolveWorkArg(workDir, a)
-	}
-	lookup := func(key string) (string, bool) {
-		v := ts.Getenv(key)
-		if v == "" {
-			return "", false
-		}
-		return v, true
-	}
-	ctx := cli.WithEnvLookup(context.Background(), lookup)
+	resolved := resolveWorkArgs(ts.MkAbs("."), args)
+	ctx := cli.WithEnvLookup(context.Background(), buildScriptEnvLookup(ts))
 	code := cli.ExecuteContext(ctx, resolved, strings.NewReader(""), ts.Stdout(), ts.Stderr())
 	if neg && code == 0 {
 		ts.Fatalf("unexpected success: snowy %s", strings.Join(args, " "))
@@ -118,9 +290,70 @@ func snowyCmd(ts *testscript.TestScript, neg bool, args []string) {
 	}
 }
 
+// testPortAllocator hands out distinct free loopback TCP ports to parallel
+// .txtar scripts. It probes ports below 16384 first so dynamically allocated
+// CLI test ports stay completely outside gVisor's ephemeral port range
+// (16384..65535) as well as Linux/macOS/Windows ephemeral ranges, preventing
+// collisions with concurrent 127.0.0.1:0 listeners from other test packages.
+type testPortAllocator struct {
+	mu   sync.Mutex
+	next int
+	used map[int]struct{}
+}
+
+func newTestPortAllocator() *testPortAllocator {
+	const (
+		minPort = 12000
+		span    = 3500 // 12000..15499 (< 16384)
+	)
+	offset := int(time.Now().UnixNano()%span+span) % span
+	return &testPortAllocator{
+		next: minPort + offset,
+		used: make(map[int]struct{}),
+	}
+}
+
+func (a *testPortAllocator) pickFreePort() (int, error) {
+	const (
+		minPort = 12000
+		maxPort = 15999
+	)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	for attempts := 0; attempts <= maxPort-minPort; attempts++ {
+		port := a.next
+		a.next++
+		if a.next > maxPort {
+			a.next = minPort
+		}
+		if _, taken := a.used[port]; taken {
+			continue
+		}
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			continue
+		}
+		_ = ln.Close()
+		a.used[port] = struct{}{}
+		return port, nil
+	}
+
+	// Fallback if all ports in 12000..15999 are occupied on the host.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, fmt.Errorf("allocate free test port: %w", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	a.used[port] = struct{}{}
+	return port, nil
+}
+
 func TestCLI(t *testing.T) {
 	templatePath := filepath.Join(t.TempDir(), "template.sqlite")
 	testutil.SeedSQLiteDB(t, templatePath)
+	ports := newTestPortAllocator()
 
 	testscript.Run(t, testscript.Params{
 		Dir: "testdata/script",
@@ -137,10 +370,106 @@ func TestCLI(t *testing.T) {
 			if err := os.MkdirAll(xdg, 0o700); err != nil {
 				return err
 			}
+			port, err := ports.pickFreePort()
+			if err != nil {
+				return err
+			}
 			env.Setenv("HOME", home)
 			env.Setenv("XDG_CONFIG_HOME", xdg)
+			env.Setenv("PORT", strconv.Itoa(port))
 			env.Setenv(testscriptTemplateDBEnv, templatePath)
+
+			initialKeys := make(map[string]struct{}, len(env.Vars))
+			for _, kv := range env.Vars {
+				if k, _, ok := strings.Cut(kv, "="); ok {
+					initialKeys[k] = struct{}{}
+				}
+			}
+			env.Values[initialEnvKeysKey{}] = initialKeys
 			return nil
 		},
 	})
+}
+
+func TestResolveWorkArgs(t *testing.T) {
+	t.Parallel()
+
+	work := t.TempDir()
+	// Create a file in work named "docs" to ensure non-path args like bucket names never collide.
+	if err := os.WriteFile(filepath.Join(work, "docs"), []byte("collision"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	absFile := filepath.Join(work, "already-abs.txt")
+	tests := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{
+			name: "restore non-existent relative snapshot and data-dir resolve inside work",
+			args: []string{"restore", "missing.sqlite", "--data-dir", "target", "--audit-log-path=audit.jsonl", "-y"},
+			want: []string{"restore", filepath.Join(work, "missing.sqlite"), "--data-dir", filepath.Join(work, "target"), "--audit-log-path=" + filepath.Join(work, "audit.jsonl"), "-y"},
+		},
+		{
+			name: "non-path bucket name never collides with file in work",
+			args: []string{"bucket", "create", "docs", "--type=cas"},
+			want: []string{"bucket", "create", "docs", "--type=cas"},
+		},
+		{
+			name: "lifecycle -f and --file resolve relative paths but keep stdin dash",
+			args: []string{"bucket", "lifecycle", "set", "docs", "-f", "lifecycle.xml"},
+			want: []string{"bucket", "lifecycle", "set", "docs", "-f", filepath.Join(work, "lifecycle.xml")},
+		},
+		{
+			name: "lifecycle --file dash stays stdin",
+			args: []string{"bucket", "lifecycle", "set", "docs", "--file", "-"},
+			want: []string{"bucket", "lifecycle", "set", "docs", "--file", "-"},
+		},
+		{
+			name: "backup download resolves only destination positional arg",
+			args: []string{"backup", "download", "docs", "out/backup.sqlite"},
+			want: []string{"backup", "download", "docs", filepath.Join(work, "out/backup.sqlite")},
+		},
+		{
+			name: "s3 cp resolves local src and non-existent local dst while preserving s3 URI and bool/value flags",
+			args: []string{"s3", "cp", "--recursive", "--checksum-algorithm", "CRC32C", "--sse-c-key-file", "ckey.b64", "local.txt", "s3://docs/a.txt"},
+			want: []string{"s3", "cp", "--recursive", "--checksum-algorithm", "CRC32C", "--sse-c-key-file", filepath.Join(work, "ckey.b64"), filepath.Join(work, "local.txt"), "s3://docs/a.txt"},
+		},
+		{
+			name: "s3 cp download into non-existent relative path resolves inside work",
+			args: []string{"s3", "cp", "s3://docs/a.txt", "downloaded.txt"},
+			want: []string{"s3", "cp", "s3://docs/a.txt", filepath.Join(work, "downloaded.txt")},
+		},
+		{
+			name: "s3 cp stdout dash and absolute paths preserved",
+			args: []string{"s3", "cp", "s3://docs/a.txt", "-"},
+			want: []string{"s3", "cp", "s3://docs/a.txt", "-"},
+		},
+		{
+			name: "s3 mv preserves s3 URIs and resolves local paths including after double dash",
+			args: []string{"s3", "mv", "--", "-leading.txt", "s3://docs/moved.txt"},
+			want: []string{"s3", "mv", "--", filepath.Join(work, "-leading.txt"), "s3://docs/moved.txt"},
+		},
+		{
+			name: "webhook secret-file auth-token-file and ca-cert resolve relative paths while absolute stays unchanged",
+			args: []string{"webhook", "create", "docs", "--url=https://hooks.example.com/s3", "--secret-file=secret.txt", "--auth-token-file", "token.txt", "--ca-cert", absFile},
+			want: []string{"webhook", "create", "docs", "--url=https://hooks.example.com/s3", "--secret-file=" + filepath.Join(work, "secret.txt"), "--auth-token-file", filepath.Join(work, "token.txt"), "--ca-cert", absFile},
+		},
+		{
+			name: "serve split dirs and tls files resolve relative paths",
+			args: []string{"serve", "--db-dir=db", "--cas-dir", "cas", "--buckets-dir=bkts", "--backup-dir=bak", "--tls-cert=cert.pem", "--tls-key", "key.pem"},
+			want: []string{"serve", "--db-dir=" + filepath.Join(work, "db"), "--cas-dir", filepath.Join(work, "cas"), "--buckets-dir=" + filepath.Join(work, "bkts"), "--backup-dir=" + filepath.Join(work, "bak"), "--tls-cert=" + filepath.Join(work, "cert.pem"), "--tls-key", filepath.Join(work, "key.pem")},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := resolveWorkArgs(work, tc.args)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("resolveWorkArgs(%q) =\n  %q\nwant:\n  %q", tc.args, got, tc.want)
+			}
+		})
+	}
 }

@@ -11,14 +11,14 @@
 mkdir $HOME/.aws
 cp fake_aws_creds $HOME/.aws/credentials
 env AWS_SHARED_CREDENTIALS_FILE=$HOME/.aws/credentials
-! snowy s3 ls --addr=http://127.0.0.1:19874
+! snowy s3 ls --addr=http://127.0.0.1:$PORT
 stderr 'snowy key create --save'
 
 # 2. Start an ephemeral SnowyS3 server and authenticate via Control Plane + `key create --save`.
-exec snowy-bin serve --dev --listen=127.0.0.1:19874 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
-waitready http://127.0.0.1:19874
+exec snowy-bin serve --dev --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+waitready http://127.0.0.1:$PORT
 
-snowy login --addr=http://127.0.0.1:19874 --username=admin --password=supersecretpass
+snowy login --addr=http://127.0.0.1:$PORT --username=admin --password=supersecretpass
 snowy key create s3-cli-key --grants=inherit --save
 snowy bucket create s3test
 snowy bucket create s3dest

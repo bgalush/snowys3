@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +27,7 @@ import (
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/s3"
+	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/watch"
@@ -203,11 +203,10 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 
-	seededFreshFromTemplate := false
-	if len(cfg.TemplateDB) > 0 {
-		if info, statErr := os.Stat(dirs.DBPath()); os.IsNotExist(statErr) || (statErr == nil && info.Size() == 0) {
-			seededFreshFromTemplate = true
-		}
+	seededFreshFromTemplate, err := sqlitex.SeedDBIfEmpty(dirs.DBPath(), cfg.TemplateDB)
+	if err != nil {
+		_ = lock.Release()
+		return nil, fmt.Errorf("seed template sqlite db: %w", err)
 	}
 
 	app, err := bootstrap.New(bootstrap.Config{

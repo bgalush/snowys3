@@ -169,7 +169,7 @@ func newRotateKeyCmd() *cobra.Command {
 			res, err := runOfflineRotateKey(cmd, cfg)
 			if err != nil {
 				if res.hasProgressOrFailures() {
-					_ = renderEncryptionRotateResultTo(cmd.ErrOrStderr(), cfg.Output, res)
+					_ = renderEncryptionRotateResultTo(cmd.ErrOrStderr(), lookupEnv(cmd), cfg.Output, res)
 				}
 				return err
 			}

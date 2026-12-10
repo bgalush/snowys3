@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 
@@ -65,7 +64,7 @@ func newEncryptionRotateCmd() *cobra.Command {
 				if errors.As(err, &apiErr) && len(apiErr.RawBody) > 0 {
 					var partial encryptionRotateResult
 					if json.Unmarshal(apiErr.RawBody, &partial) == nil && partial.hasProgressOrFailures() {
-						_ = renderEncryptionRotateResultTo(cmd.ErrOrStderr(), cfg.Output, partial)
+						_ = renderEncryptionRotateResultTo(cmd.ErrOrStderr(), lookupEnv(cmd), cfg.Output, partial)
 					}
 				}
 				return err
@@ -79,10 +78,10 @@ func newEncryptionRotateCmd() *cobra.Command {
 }
 
 func renderEncryptionRotateResult(cmd *cobra.Command, format OutputFormat, res encryptionRotateResult) error {
-	return renderEncryptionRotateResultTo(cmd.OutOrStdout(), format, res)
+	return renderEncryptionRotateResultTo(cmd.OutOrStdout(), lookupEnv(cmd), format, res)
 }
 
-func renderEncryptionRotateResultTo(w io.Writer, format OutputFormat, res encryptionRotateResult) error {
+func renderEncryptionRotateResultTo(w io.Writer, lookup envLookup, format OutputFormat, res encryptionRotateResult) error {
 	if format != OutputTable {
 		return WriteStructured(w, format, res)
 	}
@@ -113,7 +112,7 @@ func renderEncryptionRotateResultTo(w io.Writer, format OutputFormat, res encryp
 	if len(res.FailedWebhookNames) > 0 {
 		rows = append(rows, [2]string{"FAILED_WEBHOOK_NAMES", strings.Join(res.FailedWebhookNames, ",")})
 	}
-	return WriteKeyValueTable(w, os.LookupEnv, rows)
+	return WriteKeyValueTable(w, lookup, rows)
 }
 
 func joinInt64s(ids []int64) string {

@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -33,6 +32,7 @@ import (
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/s3auth"
+	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
@@ -214,12 +214,8 @@ func New(cfg Config) (*laravel.App, error) {
 	if err := dirs.Ensure(); err != nil {
 		return nil, err
 	}
-	if len(cfg.TemplateDB) > 0 {
-		if info, statErr := os.Stat(dirs.DBPath()); os.IsNotExist(statErr) || (statErr == nil && info.Size() == 0) {
-			if err := os.WriteFile(dirs.DBPath(), cfg.TemplateDB, 0o600); err != nil {
-				return nil, fmt.Errorf("seed template sqlite db: %w", err)
-			}
-		}
+	if _, err := sqlitex.SeedDBIfEmpty(dirs.DBPath(), cfg.TemplateDB); err != nil {
+		return nil, fmt.Errorf("seed template sqlite db: %w", err)
 	}
 	if err := preparePrivateSQLiteFiles(dirs.DBPath()); err != nil {
 		return nil, err

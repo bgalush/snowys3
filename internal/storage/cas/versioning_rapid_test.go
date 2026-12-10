@@ -29,17 +29,18 @@ type casVersioningMachine struct {
 	dirs    layout.Dirs
 	backend *cas.Backend
 
-	bucket  string
-	status  string
-	history map[string][]modelVerEntry // key -> newest-first entries
-	pool    [][]byte
+	bucket     string
+	status     string
+	history    map[string][]modelVerEntry // key -> newest-first entries
+	pool       [][]byte
+	checkSteps int
 }
 
 func newCASVersioningMachine(t *rapid.T, env *casRapidEnv) *casVersioningMachine {
-	resetCasRapidEnv(t, env)
+	_, be := resetCasRapidEnv(t, env)
 
 	const bucket = "ver-prop"
-	if _, err := env.backend.CreateBucket(env.ctx, storage.CreateBucketInput{
+	if _, err := be.CreateBucket(env.ctx, storage.CreateBucketInput{
 		Name:        bucket,
 		StorageType: storage.StorageCAS,
 	}); err != nil {
@@ -49,7 +50,7 @@ func newCASVersioningMachine(t *rapid.T, env *casRapidEnv) *casVersioningMachine
 	return &casVersioningMachine{
 		ctx:     env.ctx,
 		dirs:    env.dirs,
-		backend: env.backend,
+		backend: be,
 		bucket:  bucket,
 		status:  storage.VersioningUnversioned,
 		history: make(map[string][]modelVerEntry),
@@ -279,6 +280,14 @@ func (m *casVersioningMachine) GetAndVerify(t *rapid.T) {
 }
 
 func (m *casVersioningMachine) Check(t *rapid.T) {
+	m.checkFast(t)
+	m.checkSteps++
+	if m.checkSteps%rapidFullCheckInterval == 0 {
+		m.checkFullBody(t)
+	}
+}
+
+func (m *casVersioningMachine) checkFast(t *rapid.T) {
 	// 1. Verify bucket quota counters match model.
 	bkt, err := m.backend.GetBucket(m.ctx, m.bucket)
 	if err != nil {
@@ -299,7 +308,11 @@ func (m *casVersioningMachine) Check(t *rapid.T) {
 }
 
 func (m *casVersioningMachine) checkFull(t *rapid.T) {
-	m.Check(t)
+	m.checkFast(t)
+	m.checkFullBody(t)
+}
+
+func (m *casVersioningMachine) checkFullBody(t *rapid.T) {
 
 	bkt, err := m.backend.GetBucket(m.ctx, m.bucket)
 	if err != nil {

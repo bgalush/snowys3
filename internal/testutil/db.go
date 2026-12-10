@@ -17,6 +17,7 @@ import (
 	"go.laravel.com/db/sqlite"
 
 	"github.com/bgalush/snowys3/database/migrations"
+	"github.com/bgalush/snowys3/internal/sqlitex"
 )
 
 var (
@@ -100,36 +101,43 @@ func MustTemplateDBBytes(t testing.TB) []byte {
 	return raw
 }
 
-// SeedSQLiteDBPath copies the pre-migrated SQLite template to dbPath if the
-// file does not exist or is empty.
-func SeedSQLiteDBPath(dbPath string) error {
-	if info, err := os.Stat(dbPath); err == nil && info.Size() > 0 {
-		return nil
+// SeedSQLiteDBPath atomically copies the pre-migrated SQLite template to dbPath
+// if the file does not exist or is empty, returning (seeded, err).
+func SeedSQLiteDBPath(dbPath string) (bool, error) {
+	raw, err := TemplateDBBytes()
+	if err != nil {
+		return false, err
 	}
+	return sqlitex.SeedDBIfEmpty(dbPath, raw)
+}
+
+// WriteFreshSQLiteDB atomically writes a fresh copy of the pre-migrated SQLite
+// template to dbPath, replacing any existing database file and removing stale
+// -wal/-shm sidecars.
+func WriteFreshSQLiteDB(dbPath string) error {
 	raw, err := TemplateDBBytes()
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
-		return fmt.Errorf("mkdir db parent: %w", err)
-	}
-	if err := os.WriteFile(dbPath, raw, 0o600); err != nil {
-		return fmt.Errorf("write seeded sqlite db: %w", err)
-	}
-	return nil
+	return sqlitex.WriteDBAtomic(dbPath, raw)
 }
 
-// SeedSQLiteDB writes a fresh copy of the pre-migrated SQLite template to dbPath.
+// SeedSQLiteDB atomically writes a fresh copy of the pre-migrated SQLite
+// template to dbPath, overwriting any prior file at dbPath so reusing a path
+// across subtests never silently inherits mutated state. Callers reusing an
+// existing dbPath must close any previously opened *laravel.App / SQLite
+// connections on dbPath before reseeding.
 func SeedSQLiteDB(t testing.TB, dbPath string) {
 	t.Helper()
-	if err := SeedSQLiteDBPath(dbPath); err != nil {
+	if err := WriteFreshSQLiteDB(dbPath); err != nil {
 		t.Fatalf("testutil.SeedSQLiteDB(%s): %v", dbPath, err)
 	}
 }
 
 // OpenMigratedApp opens a *laravel.App backed by a freshly seeded copy of the
 // migrated SQLite template at dbPath with synchronous=OFF and registers
-// app.Close on t.Cleanup.
+// app.Close on t.Cleanup. If reusing an existing dbPath, close any prior app on
+// that path before calling OpenMigratedApp.
 func OpenMigratedApp(t testing.TB, basePath, dbPath string) (*laravel.App, context.Context) {
 	t.Helper()
 

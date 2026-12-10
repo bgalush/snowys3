@@ -34,13 +34,23 @@ func WithEnvLookup(ctx context.Context, lookup func(string) (string, bool)) cont
 	return context.WithValue(ctx, envLookupCtxKey{}, envLookup(lookup))
 }
 
+// lookupEnv returns the isolated envLookup bound to cmd's context via
+// WithEnvLookup, or nil when running against the default host process
+// environment (allowing ProfilesPath to fall back to os.UserConfigDir).
 func lookupEnv(cmd *cobra.Command) envLookup {
 	if cmd != nil && cmd.Context() != nil {
 		if fn, ok := cmd.Context().Value(envLookupCtxKey{}).(envLookup); ok && fn != nil {
 			return fn
 		}
 	}
-	return os.LookupEnv
+	return nil
+}
+
+func lookupEnvKey(cmd *cobra.Command, key string) (string, bool) {
+	if fn := lookupEnv(cmd); fn != nil {
+		return fn(key)
+	}
+	return os.LookupEnv(key)
 }
 
 var (
@@ -51,6 +61,10 @@ var (
 // SetTestServerDefaults registers a test-only mutator applied to server.Config
 // constructed by `snowy serve`. It must only be called from test binaries (e.g.
 // TestMain) and is never wired to CLI flags or production environment variables.
+// When SetTestServerDefaults is not called (the default in production binaries
+// such as cmd/snowy), applyTestServerDefaults is a no-op and all production
+// defaults (bcrypt cost 12, fsync enabled, graceful shutdown backups, and
+// background workers) remain intact.
 func SetTestServerDefaults(fn func(*server.Config)) {
 	testServerDefaultsMu.Lock()
 	testServerDefaultsFn = fn
@@ -154,68 +168,7 @@ func newServeCmd() *cobra.Command {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
-			srvCfg := server.Config{
-				DataDir:                   dataDir,
-				DBDir:                     cfg.DBDir,
-				CASDir:                    cfg.CASDir,
-				BucketsDir:                cfg.BucketsDir,
-				BackupDir:                 cfg.BackupDir,
-				ListenAddr:                cfg.ListenAddr,
-				PublicURL:                 cfg.PublicURL,
-				S3Domain:                  cfg.S3Domain,
-				WebsiteDomain:             cfg.WebsiteDomain,
-				WebsiteCustomDomains:      cfg.WebsiteCustomDomains,
-				SecretKey:                 cfg.SecretKey,
-				PreviousSecretKeys:        cfg.PreviousSecretKeys,
-				BootstrapAdminUsername:    cfg.BootstrapAdminUsername,
-				BootstrapAdminPassword:    cfg.BootstrapAdminPassword,
-				BootstrapStderr:           cmd.ErrOrStderr(),
-				AllowedHosts:              cfg.AllowedHosts,
-				TrustedProxies:            cfg.TrustedProxies,
-				TLSCert:                   cfg.TLSCert,
-				TLSKey:                    cfg.TLSKey,
-				MetricsPublic:             cfg.MetricsPublic,
-				Dev:                       cfg.Dev,
-				WorkerConcurrency:         cfg.WorkerConcurrency,
-				DefaultBucketType:         storage.StorageType(cfg.DefaultBucketType),
-				AllowMemberBucketCreate:   cfg.AllowMemberBucketCreate,
-				DefaultBlockPublicAccess:  cfg.DefaultBlockPublicAccess,
-				MemoryMaxBytes:            cfg.MemoryMaxBytes,
-				DiskMaxBytes:              cfg.DiskMaxBytes,
-				DiskMinFreeBytes:          cfg.DiskMinFreeBytes,
-				DefaultBucketMaxBytes:     cfg.DefaultBucketMaxBytes,
-				DefaultBucketMaxObjects:   cfg.DefaultBucketMaxObjects,
-				MultipartTTL:              cfg.MultipartTTL,
-				ScrubberInterval:          cfg.ScrubberInterval,
-				ScrubberBudgetBytesPerSec: maintenance.BytesPerSecond(cfg.ScrubberBudget.Bytes, cfg.ScrubberBudget.Per),
-				BackupInterval:            cfg.BackupInterval,
-				BackupRetention:           cfg.BackupRetention,
-				LifecycleInterval:         cfg.LifecycleInterval,
-				Watch:                     cfg.Watch,
-				LogLevel:                  cfg.LogLevel,
-				LogFormat:                 cfg.LogFormat,
-				LogWriter:                 cmd.ErrOrStderr(),
-				AuditLevel:                cfg.AuditLevel,
-				AuditMode:                 cfg.AuditMode,
-				AuditLogPath:              cfg.AuditLogPath,
-				AuditStdout:               cfg.AuditStdout,
-				AuditLogMaxSize:           &cfg.AuditLogMaxSize,
-				AuditLogMaxBackups:        &cfg.AuditLogMaxBackups,
-				AuditLogMaxAge:            &cfg.AuditLogMaxAge,
-				AuditLogCompress:          &cfg.AuditLogCompress,
-				AuditRedactPII:            cfg.AuditRedactPII,
-				AuditStdoutWriter:         cmd.OutOrStdout(),
-				WebhookAllowedCIDRs:       cfg.WebhookAllowedCIDRs,
-				WebhookAllowHTTP:          &cfg.WebhookAllowHTTP,
-				WebhookTimeout:            cfg.WebhookTimeout,
-				WebhookQueueSize:          cfg.WebhookQueueSize,
-				WebhookConcurrency:        cfg.WebhookConcurrency,
-				AuditWebhookURL:           cfg.AuditWebhookURL,
-				AuditWebhookSecret:        cfg.AuditWebhookSecret,
-				AuditWebhookToken:         cfg.AuditWebhookToken,
-				AuditWebhookBatchSize:     cfg.AuditWebhookBatchSize,
-				AuditWebhookFlushInterval: cfg.AuditWebhookFlushInterval,
-			}
+			srvCfg := buildServeServerConfig(cfg, dataDir, cmd.OutOrStdout(), cmd.ErrOrStderr())
 			applyTestServerDefaults(&srvCfg)
 			srv, err := server.New(ctx, srvCfg)
 			if err != nil {
@@ -242,6 +195,71 @@ func newServeCmd() *cobra.Command {
 
 	flags.bind(cmd.Flags())
 	return cmd
+}
+
+func buildServeServerConfig(cfg ServeConfig, dataDir string, out, errOut io.Writer) server.Config {
+	return server.Config{
+		DataDir:                   dataDir,
+		DBDir:                     cfg.DBDir,
+		CASDir:                    cfg.CASDir,
+		BucketsDir:                cfg.BucketsDir,
+		BackupDir:                 cfg.BackupDir,
+		ListenAddr:                cfg.ListenAddr,
+		PublicURL:                 cfg.PublicURL,
+		S3Domain:                  cfg.S3Domain,
+		WebsiteDomain:             cfg.WebsiteDomain,
+		WebsiteCustomDomains:      cfg.WebsiteCustomDomains,
+		SecretKey:                 cfg.SecretKey,
+		PreviousSecretKeys:        cfg.PreviousSecretKeys,
+		BootstrapAdminUsername:    cfg.BootstrapAdminUsername,
+		BootstrapAdminPassword:    cfg.BootstrapAdminPassword,
+		BootstrapStderr:           errOut,
+		AllowedHosts:              cfg.AllowedHosts,
+		TrustedProxies:            cfg.TrustedProxies,
+		TLSCert:                   cfg.TLSCert,
+		TLSKey:                    cfg.TLSKey,
+		MetricsPublic:             cfg.MetricsPublic,
+		Dev:                       cfg.Dev,
+		WorkerConcurrency:         cfg.WorkerConcurrency,
+		DefaultBucketType:         storage.StorageType(cfg.DefaultBucketType),
+		AllowMemberBucketCreate:   cfg.AllowMemberBucketCreate,
+		DefaultBlockPublicAccess:  cfg.DefaultBlockPublicAccess,
+		MemoryMaxBytes:            cfg.MemoryMaxBytes,
+		DiskMaxBytes:              cfg.DiskMaxBytes,
+		DiskMinFreeBytes:          cfg.DiskMinFreeBytes,
+		DefaultBucketMaxBytes:     cfg.DefaultBucketMaxBytes,
+		DefaultBucketMaxObjects:   cfg.DefaultBucketMaxObjects,
+		MultipartTTL:              cfg.MultipartTTL,
+		ScrubberInterval:          cfg.ScrubberInterval,
+		ScrubberBudgetBytesPerSec: maintenance.BytesPerSecond(cfg.ScrubberBudget.Bytes, cfg.ScrubberBudget.Per),
+		BackupInterval:            cfg.BackupInterval,
+		BackupRetention:           cfg.BackupRetention,
+		LifecycleInterval:         cfg.LifecycleInterval,
+		Watch:                     cfg.Watch,
+		LogLevel:                  cfg.LogLevel,
+		LogFormat:                 cfg.LogFormat,
+		LogWriter:                 errOut,
+		AuditLevel:                cfg.AuditLevel,
+		AuditMode:                 cfg.AuditMode,
+		AuditLogPath:              cfg.AuditLogPath,
+		AuditStdout:               cfg.AuditStdout,
+		AuditLogMaxSize:           &cfg.AuditLogMaxSize,
+		AuditLogMaxBackups:        &cfg.AuditLogMaxBackups,
+		AuditLogMaxAge:            &cfg.AuditLogMaxAge,
+		AuditLogCompress:          &cfg.AuditLogCompress,
+		AuditRedactPII:            cfg.AuditRedactPII,
+		AuditStdoutWriter:         out,
+		WebhookAllowedCIDRs:       cfg.WebhookAllowedCIDRs,
+		WebhookAllowHTTP:          &cfg.WebhookAllowHTTP,
+		WebhookTimeout:            cfg.WebhookTimeout,
+		WebhookQueueSize:          cfg.WebhookQueueSize,
+		WebhookConcurrency:        cfg.WebhookConcurrency,
+		AuditWebhookURL:           cfg.AuditWebhookURL,
+		AuditWebhookSecret:        cfg.AuditWebhookSecret,
+		AuditWebhookToken:         cfg.AuditWebhookToken,
+		AuditWebhookBatchSize:     cfg.AuditWebhookBatchSize,
+		AuditWebhookFlushInterval: cfg.AuditWebhookFlushInterval,
+	}
 }
 
 func newRestoreCmd() *cobra.Command {
