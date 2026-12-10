@@ -9,7 +9,7 @@ Welcome to the **SnowyS3** documentation (`v0.6.0`). SnowyS3 is a single-node, S
 
 {{< cards >}}
   {{< card link="getting-started/" title="Getting Started" subtitle="Install via mise, prebuilt binaries (including windows/arm64), Linux packages, or Docker, and upload your first object." >}}
-  {{< card link="configuration/" title="Configuration Reference" subtitle="Complete catalog of snowy serve flags, diagnostic logging and audit knobs, --secret-key / --previous-secret-keys (*_FILE), production guards, offline host flags, and client settings." >}}
+  {{< card link="configuration/" title="Configuration Reference" subtitle="Complete catalog of snowy serve flags, diagnostic logging and audit knobs, --master-key / --previous-master-keys (*_FILE), production guards, offline host flags, and client settings." >}}
   {{< card link="authentication-and-rbac/" title="Authentication, Users & RBAC" subtitle="Human and service principals, roles, Bearer tokens, SigV4 keys, prefix-scoped grants, backup-safe Object Lock and encryption RBAC, and anonymous buckets." >}}
   {{< card link="storage-backends/" title="Storage Backends" subtitle="Content-addressed storage (cas) with seekable aes256gcm-v1 encryption, versioning, and Object Lock / WORM; plain POSIX directories (filetree) with scan/--watch; memory buckets; and zero-copy CRC-combine." >}}
   {{< card link="cli-reference/" title="CLI & snowy s3 Reference" subtitle="profiles.yaml, Control-Plane and offline host commands (snowy rotate-key, snowy audit hash, snowy status, snowy restore), SSE/checksummed snowy s3 transfers, and shell completion." >}}

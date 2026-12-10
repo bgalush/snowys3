@@ -94,6 +94,9 @@ func CreateBackup(ctx context.Context) (backups.BackupInfo, error) {
 	if err := authorizeBackupsAdmin(ctx); err != nil {
 		return backups.BackupInfo{}, err
 	}
+	if err := enforceExpensiveActionRateLimit(ctx, "backup_create", adminBackupActorLimit, adminBackupGlobalLimit); err != nil {
+		return backups.BackupInfo{}, err
+	}
 	mgr, err := requireBackupManager(ctx)
 	if err != nil {
 		return backups.BackupInfo{}, err

@@ -41,20 +41,22 @@ type RotateKeyConfig struct {
 }
 
 type rotateKeyFlagValues struct {
-	dataDir            string
-	dbDir              string
-	casDir             string
-	bucketsDir         string
-	backupDir          string
-	secretKey          string
-	previousSecretKeys string
-	dryRun             bool
-	output             string
-	logLevel           string
-	logFormat          string
-	auditLevel         string
-	auditLogPath       string
-	auditStdout        bool
+	dataDir                string
+	dbDir                  string
+	casDir                 string
+	bucketsDir             string
+	backupDir              string
+	masterKey              string
+	masterKeyFile          string
+	previousMasterKeys     string
+	previousMasterKeysFile string
+	dryRun                 bool
+	output                 string
+	logLevel               string
+	logFormat              string
+	auditLevel             string
+	auditLogPath           string
+	auditStdout            bool
 }
 
 func (f *rotateKeyFlagValues) bind(fs *pflag.FlagSet) {
@@ -63,8 +65,10 @@ func (f *rotateKeyFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.casDir, "cas-dir", "", "CAS blob directory override (SNOWY_SERVER_CAS_DIR; unused by rotate-key)")
 	fs.StringVar(&f.bucketsDir, "buckets-dir", "", "Filetree buckets directory override (SNOWY_SERVER_BUCKETS_DIR; unused by rotate-key)")
 	fs.StringVar(&f.backupDir, "backup-dir", "", "SQLite backup directory override (SNOWY_SERVER_BACKUP_DIR; unused by rotate-key)")
-	fs.StringVar(&f.secretKey, "secret-key", "", "New persistent master secret key (prefer SNOWY_SERVER_SECRET_KEY_FILE over argv to avoid process-list exposure)")
-	fs.StringVar(&f.previousSecretKeys, "previous-secret-keys", "", "Comma-separated previous master secret keys to re-wrap from (prefer SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE over argv)")
+	fs.StringVar(&f.masterKey, "master-key", "", "New persistent master encryption key (prefer --master-key-file or SNOWY_SERVER_MASTER_KEY_FILE over argv to avoid process-list exposure)")
+	fs.StringVar(&f.masterKeyFile, "master-key-file", "", "Path to file containing new persistent master encryption key (SNOWY_SERVER_MASTER_KEY_FILE)")
+	fs.StringVar(&f.previousMasterKeys, "previous-master-keys", "", "Comma-separated previous master encryption keys to re-wrap from (prefer --previous-master-keys-file or SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE over argv)")
+	fs.StringVar(&f.previousMasterKeysFile, "previous-master-keys-file", "", "Path to file containing comma-separated previous master encryption keys (SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE)")
 	fs.BoolVar(&f.dryRun, "dry-run", false, "Inspect and count rows that would be rotated without modifying SQLite")
 	fs.StringVarP(&f.output, "output", "o", string(OutputTable), "Output format: table, json, or yaml (SNOWY_OUTPUT)")
 	fs.StringVar(&f.logLevel, "log-level", DefaultLogLevel, "Diagnostic stderr log level: debug, info, warn, or error (SNOWY_SERVER_LOG_LEVEL)")
@@ -84,20 +88,22 @@ func ResolveRotateKeyConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (str
 	dryRun, _ := fs.GetBool("dry-run")
 	auditStdout, _ := fs.GetBool("audit-stdout")
 	flags := rotateKeyFlagValues{
-		dataDir:            str("data-dir"),
-		dbDir:              str("db-dir"),
-		casDir:             str("cas-dir"),
-		bucketsDir:         str("buckets-dir"),
-		backupDir:          str("backup-dir"),
-		secretKey:          str("secret-key"),
-		previousSecretKeys: str("previous-secret-keys"),
-		dryRun:             dryRun,
-		output:             str("output"),
-		logLevel:           str("log-level"),
-		logFormat:          str("log-format"),
-		auditLevel:         str("audit-level"),
-		auditLogPath:       str("audit-log-path"),
-		auditStdout:        auditStdout,
+		dataDir:                str("data-dir"),
+		dbDir:                  str("db-dir"),
+		casDir:                 str("cas-dir"),
+		bucketsDir:             str("buckets-dir"),
+		backupDir:              str("backup-dir"),
+		masterKey:              str("master-key"),
+		masterKeyFile:          str("master-key-file"),
+		previousMasterKeys:     str("previous-master-keys"),
+		previousMasterKeysFile: str("previous-master-keys-file"),
+		dryRun:                 dryRun,
+		output:                 str("output"),
+		logLevel:               str("log-level"),
+		logFormat:              str("log-format"),
+		auditLevel:             str("audit-level"),
+		auditLogPath:           str("audit-log-path"),
+		auditStdout:            auditStdout,
 	}
 	return ResolveRotateKeyConfig(fs, &flags, lookup)
 }
@@ -133,42 +139,56 @@ func ResolveRotateKeyConfig(fs *pflag.FlagSet, flags *rotateKeyFlagValues, looku
 		return RotateKeyConfig{}, err
 	}
 
-	secretKey, _, err := resolveStringFlag(fs, lookup, "secret-key", "SNOWY_SERVER_SECRET_KEY", flags.secretKey, "", true)
+	if err := rejectLegacyMasterKeyEnvVars(lookup, true); err != nil {
+		return RotateKeyConfig{}, err
+	}
+
+	secretKey, err := resolveOptionalSecretFlag(
+		fs, lookup,
+		"master-key", "master-key-file",
+		"SNOWY_SERVER_MASTER_KEY",
+		flags.masterKey, flags.masterKeyFile,
+	)
 	if err != nil {
 		return RotateKeyConfig{}, err
 	}
 	if strings.TrimSpace(secretKey) == "" {
-		return RotateKeyConfig{}, errors.New("--secret-key (or SNOWY_SERVER_SECRET_KEY / *_FILE) is required")
+		return RotateKeyConfig{}, errors.New("--master-key (or --master-key-file / SNOWY_SERVER_MASTER_KEY / *_FILE) is required")
 	}
 	decodedSecret, err := sse.ParseSecretKey(secretKey)
 	if err != nil {
 		clear(decodedSecret)
-		return RotateKeyConfig{}, fmt.Errorf("invalid --secret-key: %w", err)
+		return RotateKeyConfig{}, fmt.Errorf("invalid --master-key: %w", err)
 	}
 	defer clear(decodedSecret)
 
-	rawPrev, _, err := resolveStringFlag(fs, lookup, "previous-secret-keys", "SNOWY_SERVER_PREVIOUS_SECRET_KEYS", flags.previousSecretKeys, "", true)
+	rawPrev, err := resolveOptionalSecretFlag(
+		fs, lookup,
+		"previous-master-keys", "previous-master-keys-file",
+		"SNOWY_SERVER_PREVIOUS_MASTER_KEYS",
+		flags.previousMasterKeys, flags.previousMasterKeysFile,
+	)
 	if err != nil {
 		return RotateKeyConfig{}, err
 	}
 	prevKeys, err := sse.ParseSecretKeyList(rawPrev)
 	if err != nil {
-		return RotateKeyConfig{}, fmt.Errorf("invalid --previous-secret-keys: %w", err)
+		return RotateKeyConfig{}, fmt.Errorf("invalid --previous-master-keys: %w", err)
 	}
 	if len(prevKeys) == 0 {
-		return RotateKeyConfig{}, errors.New("--previous-secret-keys (or SNOWY_SERVER_PREVIOUS_SECRET_KEYS / *_FILE) is required")
+		return RotateKeyConfig{}, errors.New("--previous-master-keys (or --previous-master-keys-file / SNOWY_SERVER_PREVIOUS_MASTER_KEYS / *_FILE) is required")
 	}
 
 	for i, prev := range prevKeys {
 		decodedPrev, parseErr := sse.ParseSecretKey(prev)
 		if parseErr != nil {
 			clear(decodedPrev)
-			return RotateKeyConfig{}, fmt.Errorf("invalid --previous-secret-keys entry %d: %w", i, parseErr)
+			return RotateKeyConfig{}, fmt.Errorf("invalid --previous-master-keys entry %d: %w", i, parseErr)
 		}
 		same := len(decodedPrev) == len(decodedSecret) && subtle.ConstantTimeCompare(decodedPrev, decodedSecret) == 1
 		clear(decodedPrev)
 		if same {
-			return RotateKeyConfig{}, errors.New("--secret-key must differ from every entry in --previous-secret-keys")
+			return RotateKeyConfig{}, errors.New("--master-key must differ from every entry in --previous-master-keys")
 		}
 	}
 
@@ -480,7 +500,7 @@ func runOfflineRotateKey(cmd *cobra.Command, cfg RotateKeyConfig) (out encryptio
 			errors.Is(rotateErr, webhook.ErrSecretDecrypt),
 			errors.Is(rotateErr, webhook.ErrInvalidSecretFormat):
 			return out, fmt.Errorf(
-				"unable to decrypt one or more stored keys with the configured --secret-key and --previous-secret-keys (%s)",
+				"unable to decrypt one or more stored keys with the configured --master-key and --previous-master-keys (%s)",
 				formatPartialRotationSummary(out),
 			)
 		default:

@@ -80,7 +80,7 @@ func TestServeLoggingAndAuditConfigDefaultsAndPrecedence(t *testing.T) {
 		"SNOWY_SERVER_AUDIT_LOG_MAX_AGE":     "90d",
 		"SNOWY_SERVER_AUDIT_LOG_COMPRESS":    "false",
 		"SNOWY_SERVER_AUDIT_REDACT_PII":      "hmac",
-		"SNOWY_SERVER_SECRET_KEY_FILE":       keyFile,
+		"SNOWY_SERVER_MASTER_KEY_FILE":       keyFile,
 	})
 	if err != nil {
 		t.Fatalf("env overrides: %v", err)
@@ -155,7 +155,7 @@ func TestServeLoggingAndAuditConfigDefaultsAndPrecedence(t *testing.T) {
 		{"invalid audit-log-max-age", []string{"--audit-log-max-age=-1d"}, nil},
 		{"hmac without secret key in prod", []string{"--audit-redact-pii=hmac"}, nil},
 		{"hmac without secret key in dev", []string{"--dev", "--audit-redact-pii=hmac"}, nil},
-		{"hmac with invalid secret key", []string{"--audit-redact-pii=hmac", "--secret-key=short"}, nil},
+		{"hmac with invalid master key", []string{"--audit-redact-pii=hmac", "--master-key=short"}, nil},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -196,25 +196,25 @@ func TestAuditHashCommand(t *testing.T) {
 		}
 	}
 
-	// 1. Positional argument + --secret-key-file.
+	// 1. Positional argument + --master-key-file.
 	keyFile := filepath.Join(t.TempDir(), "master.key")
 	if err := os.WriteFile(keyFile, []byte("  "+rawSecret+" \n"), 0o600); err != nil {
 		t.Fatalf("write key file: %v", err)
 	}
 	var out, errOut bytes.Buffer
-	code := cli.Execute([]string{"audit", "hash", "hr/alice-passport.pdf", "--secret-key-file", keyFile}, strings.NewReader(""), &out, &errOut)
+	code := cli.Execute([]string{"audit", "hash", "hr/alice-passport.pdf", "--master-key-file", keyFile}, strings.NewReader(""), &out, &errOut)
 	if code != 0 {
-		t.Fatalf("audit hash --secret-key-file failed (%d): %s", code, errOut.String())
+		t.Fatalf("audit hash --master-key-file failed (%d): %s", code, errOut.String())
 	}
 	if got := strings.TrimSpace(out.String()); got != wantKeyHash {
 		t.Fatalf("digest mismatch: got %q, want %q", got, wantKeyHash)
 	}
 	if strings.Contains(out.String()+errOut.String(), rawSecret) {
-		t.Fatalf("secret key leaked into output")
+		t.Fatalf("master key leaked into output")
 	}
 
-	// 2. --stdin + SNOWY_SERVER_SECRET_KEY + blank/CRLF lines.
-	t.Setenv("SNOWY_SERVER_SECRET_KEY", rawSecret)
+	// 2. --stdin + SNOWY_SERVER_MASTER_KEY + blank/CRLF lines.
+	t.Setenv("SNOWY_SERVER_MASTER_KEY", rawSecret)
 	out.Reset()
 	errOut.Reset()
 	stdin := strings.NewReader("hr/alice-passport.pdf\r\n\n198.51.100.42\n")
@@ -246,17 +246,31 @@ func TestAuditHashCommand(t *testing.T) {
 	}
 
 	// 4. Missing key fails non-zero without leaking secrets.
-	t.Setenv("SNOWY_SERVER_SECRET_KEY", "")
-	t.Setenv("SNOWY_SERVER_SECRET_KEY_FILE", "")
+	t.Setenv("SNOWY_SERVER_MASTER_KEY", "")
+	t.Setenv("SNOWY_SERVER_MASTER_KEY_FILE", "")
 	out.Reset()
 	errOut.Reset()
 	code = cli.Execute([]string{"audit", "hash", "hr/alice-passport.pdf"}, strings.NewReader(""), &out, &errOut)
 	if code == 0 {
 		t.Fatalf("expected non-zero exit when key is missing")
 	}
-	if !strings.Contains(errOut.String(), "SNOWY_SERVER_SECRET_KEY") {
+	if !strings.Contains(errOut.String(), "SNOWY_SERVER_MASTER_KEY") {
 		t.Fatalf("expected helpful error, got: %s", errOut.String())
 	}
+
+	// 5. Legacy SNOWY_SERVER_SECRET_KEY* env vars fail fast with rename guidance without leaking value.
+	const legacyVal = "super-secret-legacy-env-val"
+	t.Setenv("SNOWY_SERVER_SECRET_KEY", legacyVal)
+	out.Reset()
+	errOut.Reset()
+	code = cli.Execute([]string{"audit", "hash", "hr/alice-passport.pdf"}, strings.NewReader(""), &out, &errOut)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for legacy SNOWY_SERVER_SECRET_KEY")
+	}
+	if !strings.Contains(errOut.String(), "SNOWY_SERVER_MASTER_KEY") || strings.Contains(errOut.String(), legacyVal) {
+		t.Fatalf("unexpected legacy env error: %s", errOut.String())
+	}
+	t.Setenv("SNOWY_SERVER_SECRET_KEY", "")
 }
 
 func TestStatusAuditRendering(t *testing.T) {

@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"strings"
 	"sync"
 	"syscall"
 
@@ -114,6 +113,7 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 		newServeCmd(),
 		newRestoreCmd(),
 		newRotateKeyCmd(),
+		newHealthcheckCmd(),
 		newAuditCmd(),
 		newCompletionCmd(),
 		newS3Cmd(),
@@ -149,9 +149,6 @@ func newServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if len(cfg.UnimplementedOverrides) > 0 {
-				return fmt.Errorf("configured server option(s) are not implemented yet: %s", strings.Join(cfg.UnimplementedOverrides, ", "))
-			}
 
 			dataDir := cfg.Storage.DataDir
 			if cfg.Dev && !cfg.DataDirExplicit {
@@ -179,7 +176,7 @@ func newServeCmd() *cobra.Command {
 				return err
 			}
 
-			stopSIGHUP := startSIGHUPReopen(ctx, srv.ReopenAudit, srv.Logger)
+			stopSIGHUP := startSIGHUPReopen(ctx, srv.Reload, srv.Logger)
 			defer stopSIGHUP()
 
 			if cfg.Telemetry.LogFormat != bootstrap.LogFormatJSON {

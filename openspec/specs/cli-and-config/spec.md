@@ -7,26 +7,26 @@ Defines the Vault-style boundary between host commands (`snowy serve`, `snowy re
 ## Requirements
 
 ### Requirement: Strict Host versus Client Command Boundary
-`snowy serve`, `snowy restore`, and `snowy rotate-key` SHALL be the sole commands that accept `--data-dir` (or split-volume `SNOWY_SERVER_*_DIR`) or access local SQLite/storage, and MUST NOT advertise `--addr`/`--token`/`--profile`. `snowy audit hash` SHALL act strictly as an offline host hash helper (no `--data-dir`, SQLite, or client flags). All other commands SHALL act strictly as remote HTTP/S3 clients with no `--local` bypass.
+`snowy serve`, `snowy restore`, and `snowy rotate-key` SHALL be the sole commands that accept `--data-dir` (or split-volume `SNOWY_SERVER_*_DIR`) or access local SQLite/storage, and MUST NOT advertise `--addr`/`--token`/`--profile`. `snowy audit hash` SHALL act strictly as an offline host hash helper (no `--data-dir`, SQLite, or client flags). All other commands (including `snowy healthcheck`) SHALL act strictly as remote HTTP/S3 clients with no `--local` bypass.
 
 #### Scenario: Client command runs without touching local server files
 - **WHEN** a user runs `snowy bucket list` or `snowy user list` in a directory containing server data
 - **THEN** the CLI communicates exclusively over HTTP with `SNOWY_ADDR` and never opens local SQLite files
 
 #### Scenario: Offline snowy rotate-key operates locally under exclusive database lock
-- **WHEN** an operator runs `snowy rotate-key --data-dir /var/lib/snowy --secret-key <new> --previous-secret-keys <old>` while `snowy serve` is stopped versus while `snowy serve` is running
-- **THEN** when stopped, `snowy rotate-key` acquires the exclusive `db/snowy.lock`, re-wraps previous-key envelopes onto `--secret-key`, and prints the rotation summary; when `snowy serve` holds the lock, `snowy rotate-key` fails fast without corrupting SQLite
+- **WHEN** an operator runs `snowy rotate-key --data-dir /var/lib/snowy --master-key <new> --previous-master-keys <old>` while `snowy serve` is stopped versus while `snowy serve` is running
+- **THEN** when stopped, `snowy rotate-key` acquires the exclusive `db/snowy.lock`, re-wraps previous-key envelopes onto `--master-key`, and prints the rotation summary; when `snowy serve` holds the lock, `snowy rotate-key` fails fast without corrupting SQLite
 
 #### Scenario: Offline snowy audit hash runs locally without network or SQLite access
-- **WHEN** an operator runs `snowy audit hash hr/alice-passport.pdf --secret-key <key>`
+- **WHEN** an operator runs `snowy audit hash hr/alice-passport.pdf --master-key <key>`
 - **THEN** the CLI computes and prints the deterministic `hmac-sha256:<hex>` digest locally without contacting `SNOWY_ADDR` or opening any local SQLite database
 
 ### Requirement: YAML-Free 1:1 Server Flag and Environment Configuration
-`snowy serve` SHALL NOT load a `server.yaml` file; every server flag `--<flag-name>` MUST map 1:1 to `SNOWY_SERVER_<FLAG_NAME>` (flag overrides env var, which overrides defaults), and secret-bearing server variables MUST also accept a `*_FILE` path variant for mounted secrets.
+`snowy serve` SHALL NOT load a `server.yaml` file; every server flag `--<flag-name>` MUST map 1:1 to `SNOWY_SERVER_<FLAG_NAME>` (flag overrides env var, which overrides defaults), and secret-bearing server variables MUST also accept symmetric `--<flag-name>-file` flags and `*_FILE` path variants for mounted secrets.
 
 #### Scenario: Secret loaded from mounted file via _FILE variable
-- **WHEN** `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE` or `SNOWY_SERVER_SECRET_KEY_FILE` points to a readable secret file and the CLI flag is omitted
-- **THEN** `snowy serve` reads and trims the secret from that file without requiring plaintext credentials in process env vars
+- **WHEN** `--bootstrap-admin-password-file`, `--master-key-file`, `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE`, or `SNOWY_SERVER_MASTER_KEY_FILE` points to a readable secret file and the plaintext CLI flag is omitted
+- **THEN** `snowy serve` reads and trims the secret from that file without requiring plaintext credentials in process env vars or argv
 
 ### Requirement: Distinct Client Profile and Environment Variables
 Remote client commands SHALL resolve target server and credentials in order: (1) CLI flags (`--addr`, `--token`, `--profile`, `--ca-cert`, `--insecure`), (2) client env vars (`SNOWY_ADDR`, `SNOWY_TOKEN`, `SNOWY_PROFILE`, `SNOWY_CA_CERT`, `SNOWY_INSECURE`, plus `SNOWY_*` or `AWS_*` `ACCESS_KEY_ID`/`SECRET_ACCESS_KEY`/`SESSION_TOKEN` for `snowy s3`), (3) active profile in `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`0700` dir, `0600` file, `ValidResourceSlug` profile names).
@@ -36,7 +36,7 @@ Remote client commands SHALL resolve target server and credentials in order: (1)
 - **THEN** `snowy serve` reads only `SNOWY_SERVER_*` and `snowy status` reads only `SNOWY_ADDR` / `SNOWY_TOKEN` / `SNOWY_PROFILE`
 
 ### Requirement: Positional Target Grammar and Resource CRUD Surface
-Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), while flags supply attributes. Commands SHALL cover `serve`, `restore`, `rotate-key`, `audit`, `init`, `login`, `logout`, `whoami`, `status`, `version` (`-v`), `completion`, `encryption`, `user`, `bucket` (`create`, `delete`, `scan`, `grant*`, `versioning`, `lifecycle`, `lock`, `encryption`, `public-access-block`, `website`), `key`, `token`, `backup`, and `profile`.
+Positional args MUST name the target resource (`<user>`, `<bucket>`, `<key>`), while flags supply attributes. Commands SHALL cover `serve`, `restore`, `rotate-key`, `healthcheck`, `audit`, `init`, `login`, `logout`, `whoami`, `status`, `version` (`-v`), `completion`, `encryption`, `user`, `bucket` (`create`, `delete`, `scan`, `grant*`, `versioning`, `lifecycle`, `lock`, `encryption`, `public-access-block`, `website`), `key`, `token`, `backup`, and `profile`.
 
 #### Scenario: Resource updates use uniform positional subject and attribute flags
 - **WHEN** an admin changes user `alice`'s role and deletes S3 key `SNOWYABC123`
@@ -131,19 +131,23 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** `snowy serve` starts in dev mode while placing SQLite inside `/nvme/db`
 
 ### Requirement: Auth Bootstrap and Secret Configuration Flags
-`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--secret-key` (`*_FILE`), `--previous-secret-keys` (`*_FILE`, comma-separated old keys, redacted), `--bootstrap-admin-username` (unset), `--bootstrap-admin-password` (`*_FILE`, unset), `--allow-member-bucket-create` (`true`), and `--default-block-public-access` (`false`).
+`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` vars for `--master-key`/`-file` (`*_FILE`), `--previous-master-keys`/`-file` (`*_FILE`, redacted), `--bootstrap-admin-username`, `--bootstrap-admin-password`/`-file` (`*_FILE`), `--allow-member-bucket-create` (`true`), and `--default-block-public-access` (`true`), failing fast if legacy `SNOWY_SERVER_SECRET_KEY*` or `SNOWY_SERVER_PREVIOUS_SECRET_KEYS*` env vars are set.
+
+#### Scenario: Legacy secret-key environment variables fail fast with rename guidance
+- **WHEN** `snowy serve`, `snowy rotate-key`, or `snowy audit hash` runs with non-empty legacy `SNOWY_SERVER_SECRET_KEY`, `SNOWY_SERVER_SECRET_KEY_FILE`, `SNOWY_SERVER_PREVIOUS_SECRET_KEYS`, or `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE`
+- **THEN** the command fails fast before opening SQLite or binding listeners with an error directing the operator to the renamed `SNOWY_SERVER_MASTER_KEY*` / `SNOWY_SERVER_PREVIOUS_MASTER_KEYS*` variable without echoing secret values
 
 #### Scenario: Bootstrap admin password loaded via mounted secret file
-- **WHEN** `SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME=admin` and `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE` point to a secret file
+- **WHEN** `SNOWY_SERVER_BOOTSTRAP_ADMIN_USERNAME=admin` and `--bootstrap-admin-password-file` or `SNOWY_SERVER_BOOTSTRAP_ADMIN_PASSWORD_FILE` point to a secret file
 - **THEN** `snowy serve` seeds the initial admin using the trimmed secret file contents
 
 #### Scenario: Previous secret keys loaded via mounted secret file
-- **WHEN** `SNOWY_SERVER_PREVIOUS_SECRET_KEYS_FILE` points to a file containing comma-separated prior master keys
+- **WHEN** `--previous-master-keys-file` or `SNOWY_SERVER_PREVIOUS_MASTER_KEYS_FILE` points to a file containing comma-separated prior master keys
 - **THEN** `snowy serve` reads and trims the keys for zero-downtime decryption of existing credentials and `SSE-S3` DEKs without printing key material to logs
 
 #### Scenario: Default block public access flag auto-protects newly created buckets
-- **WHEN** `snowy serve` runs with `--default-block-public-access` or `SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS=true` and a client creates a new bucket via S3 `CreateBucket` or Control-Plane `POST /snowy/api/v1/buckets`
-- **THEN** the newly created bucket automatically persists all four Public Access Block flags as `true` (and explicit CLI flags override `SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS`)
+- **WHEN** `snowy serve` runs with default settings versus `--default-block-public-access=false` (or `SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS=false`) and a client creates a new bucket via S3 `CreateBucket` or Control-Plane `POST /snowy/api/v1/buckets`
+- **THEN** by default newly created buckets automatically persist all four Public Access Block flags as `true`, whereas setting `--default-block-public-access=false` (with explicit CLI flags overriding `SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS`) leaves newly created buckets' Public Access Block unset
 
 ### Requirement: Storage Capacity and Maintenance Server Knobs
 `snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--memory-max-bytes` (`512MiB`), `--disk-max-bytes` (`0`), `--disk-min-free-bytes` (`1GiB`), `--default-bucket-max-bytes` (`0`), `--default-bucket-max-objects` (`0`), `--multipart-ttl` (`168h`), `--scrubber-interval` (`24h`), `--scrubber-budget` (`100MiB/min`), `--backup-interval` (`24h`), `--backup-retention` (`7`), and `--lifecycle-interval` (`1h`, `0` disables).
@@ -153,7 +157,7 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** the server enforces `512MiB` memory cap, `1GiB` free-space floor, `168h` multipart TTL, `24h` scrubber/backup intervals, `7` backup retention, and `1h` lifecycle interval
 
 ### Requirement: Server HTTP, Proxy, Metrics, and TLS Knobs
-`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--s3-domain` (unset), `--website-domain` (unset), `--website-custom-domains` (unset, comma-separated), `--public-url` (unset), `--allowed-hosts` (unset), `--trusted-proxies` (`127.0.0.1/8,::1/128`), `--metrics-public` (`false`), `--tls-cert` (unset), and `--tls-key` (unset).
+`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--s3-domain` (unset), `--website-domain` (unset), `--website-custom-domains` (unset, comma-separated), `--public-url` (unset), `--allowed-hosts` (unset), `--trusted-proxies` (`127.0.0.1/8,::1/128`), `--metrics-public` (`false`), `--tls-cert` (unset), `--tls-key` (unset), `--hsts-max-age` (`31536000`, `0` disables), `--shutdown-timeout` (`10s`), and `--shutdown-backup-timeout` (`10s`).
 
 #### Scenario: Metrics public flag overrides default Bearer auth requirement
 - **WHEN** `SNOWY_SERVER_METRICS_PUBLIC=true` is set on `snowy serve`
@@ -163,8 +167,12 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **WHEN** `snowy serve` runs with `--website-domain` / `SNOWY_SERVER_WEBSITE_DOMAIN` and `--website-custom-domains` / `SNOWY_SERVER_WEBSITE_CUSTOM_DOMAINS`, or with `--website-domain` colliding with `--s3-domain`
 - **THEN** explicit CLI flags override env vars, and domain collisions fail fast at startup before binding the listener
 
+#### Scenario: HSTS and shutdown timeout flags validate bounds and honor env/flag precedence
+- **WHEN** `snowy serve` resolves `--hsts-max-age`, `--shutdown-timeout`, and `--shutdown-backup-timeout` from CLI flags, `SNOWY_SERVER_*` env vars, or invalid values (negative HSTS max-age or non-positive shutdown timeout)
+- **THEN** valid values resolve with CLI flag > env > default (`31536000`, `10s`, `10s`), and invalid values fail startup before binding the listener
+
 ### Requirement: Offline Restore Flag Surface and Client Output Schemas
-`snowy restore <snapshot-file>` and `snowy rotate-key` MUST accept `--data-dir`, split-dir `--*-dir`, `--log-*`, and `--audit-*` flags (`-y` on `restore`; `--secret-key`/`--previous-secret-keys` + `*_FILE` on `rotate-key`). When audit JSONL targets `stdout`, summaries MUST NOT mix into `stdout` (written to `stderr` in `text` mode; JSON `slog` only in `json` mode). `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`0700`/`0600`) MUST store profiles, and `-o json|yaml` MUST emit `snake_case`.
+`snowy restore <snapshot-file>` and `snowy rotate-key` MUST accept `--data-dir`, split-dir `--*-dir`, `--log-*`, and `--audit-*` (`-y` on `restore`; `--master-key`/`--previous-master-keys` + `--*-file`/`*_FILE` on `rotate-key`). When audit JSONL targets `stdout`, summaries MUST NOT mix into `stdout` (`stderr` in `text`; JSON `slog` only in `json`). `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`0700`/`0600`) MUST store profiles, and `-o json|yaml` MUST emit `snake_case`.
 
 #### Scenario: Profile creation writes restricted permissions and snake_case JSON
 - **WHEN** `snowy login` stores a profile and `snowy bucket list -o json` runs against an empty server
@@ -175,22 +183,22 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** when audit JSONL targets `stdout`, `stdout` contains only valid audit JSONL records, while `stderr` receives the human-readable summary in `--log-format=text` mode and structured JSON `slog` records only in `--log-format=json` mode (keeping `stderr` pure JSON); when audit writes exclusively to a file (or is `off`), the human summary is written to `stdout`
 
 #### Scenario: Offline snowy rotate-key requires persistent keys, pre-flight checks, and exclusive DB lock
-- **WHEN** an operator invokes `snowy rotate-key` without `--secret-key`, without `--previous-secret-keys`, with `--secret-key` matching a previous key, or against a symlink SQLite file/sidecar, versus with valid distinct keys and optional `--log-*`/`--audit-*` flags
-- **THEN** invalid invocations fail validation in pre-flight without modifying SQLite, whereas valid invocations support `--dry-run` (executing SQLite in `query_only` mode with no row updates or file-mode changes), re-wrap decryptable envelopes onto `--secret-key`, emit structured `slog` logs and `system_mutation` audit events when enabled, warn rather than failing on post-commit permission/close errors after a committed rotation, and print a deterministic rotation summary (including partial progress, exact failure totals, and up to 100 failed row IDs per category on stderr if any row cannot be decrypted)
+- **WHEN** an operator invokes `snowy rotate-key` without `--master-key`/`--master-key-file`, without `--previous-master-keys`/`--previous-master-keys-file`, with `--master-key` matching a previous key, or against a symlink SQLite file/sidecar, versus with valid distinct keys and optional `--log-*`/`--audit-*` flags
+- **THEN** invalid invocations fail validation in pre-flight without modifying SQLite, whereas valid invocations support `--dry-run` (executing SQLite in `query_only` mode with no row updates or file-mode changes), re-wrap decryptable envelopes onto `--master-key`, emit structured `slog` logs and `system_mutation` audit events when enabled, warn rather than failing on post-commit permission/close errors after a committed rotation, and print a deterministic rotation summary (including partial progress, exact failure totals, and up to 100 failed row IDs per category on stderr if any row cannot be decrypted)
 
 ### Requirement: Server Diagnostic Logging and Audit Configuration Knobs
-`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--log-{level,format}`, `--access-log`, `--otel-{endpoint,service-name,sample-ratio,headers}` (`*_FILE`), `--audit-{level,mode,log-path,stdout,log-max-*,log-compress,redact-pii,webhook-*}`, and `--webhook-{allowed-cidrs,allow-http,timeout}` (`SIGHUP` reopen; `--dev` auto-allows HTTP/loopback; JSON mode suppresses stderr banners).
+`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--log-{level,format}`, `--access-log`, `--otel-{endpoint,service-name,sample-ratio,headers}` (`*_FILE`), `--audit-{level,mode,log-path,stdout,log-max-*,log-compress,redact-pii,webhook-*}`, and `--webhook-{allowed-cidrs,allow-http,timeout}` (`SIGHUP` reloads audit sinks and TLS certs; `--dev` auto-allows HTTP/loopback; JSON mode suppresses stderr banners).
 
 #### Scenario: Logging and audit environment variables map 1:1 with CLI flag precedence
 - **WHEN** `SNOWY_SERVER_LOG_LEVEL=debug`, `SNOWY_SERVER_ACCESS_LOG=true`, `SNOWY_SERVER_OTEL_ENDPOINT=http://127.0.0.1:4318`, `SNOWY_SERVER_OTEL_SERVICE_NAME=snowy-prod`, `SNOWY_SERVER_OTEL_SAMPLE_RATIO=0.25`, `SNOWY_SERVER_AUDIT_LEVEL=all`, `SNOWY_SERVER_AUDIT_MODE=strict`, and `SNOWY_SERVER_AUDIT_LOG_PATH=/var/log/snowy/audit.jsonl` are set and `--audit-stdout=true` is passed as a CLI flag
 - **THEN** `snowy serve` resolves all logging, OTel, access-log, and audit settings cleanly with CLI flags overriding environment variables and environment variables overriding defaults
 
 #### Scenario: SIGHUP triggers audit file sink reopen without interrupting serving
-- **WHEN** an operator rotates the file at `--audit-log-path` externally and sends `SIGHUP` to the running `snowy serve` process
-- **THEN** `snowy serve` reopens the audit log file cleanly and continues serving HTTP/S3 traffic without dropping listeners
+- **WHEN** an operator rotates `--audit-log-path` externally and/or replaces `--tls-cert`/`--tls-key` on disk and sends `SIGHUP` to the running `snowy serve` process
+- **THEN** `snowy serve` reopens audit sinks and atomically reloads the TLS certificate without dropping listeners (retaining the previous valid certificate if TLS reload fails)
 
 #### Scenario: Invalid logging/audit options or unkeyed hmac mode fail startup
-- **WHEN** `snowy serve` receives an invalid enum/size/duration value, invalid `--otel-endpoint` URL, out-of-range `--otel-sample-ratio` (`< 0` or `> 1`), malformed `--otel-headers`, or `--audit-redact-pii=hmac` without a persistent `--secret-key`
+- **WHEN** `snowy serve` receives an invalid enum/size/duration value, invalid `--otel-endpoint` URL, out-of-range `--otel-sample-ratio` (`< 0` or `> 1`), malformed `--otel-headers`, or `--audit-redact-pii=hmac` without a persistent `--master-key`
 - **THEN** startup fails fast with a non-zero exit code before binding the listener
 
 #### Scenario: Audit webhook and outbound webhook policy flags resolve secrets from files and fail fast on unsafe URLs
@@ -198,10 +206,10 @@ Output format SHALL always default to `table` (`text/tabwriter`, no borders; ANS
 - **THEN** valid configurations trim and load mounted secrets cleanly (and `--dev` auto-allows `http://` and loopback `127.0.0.0/8,::1/128`), while invalid CIDRs, unsafe URLs, or unreadable secret files fail startup before binding the listener
 
 ### Requirement: Offline Audit PII Hash Helper Command
-`snowy audit hash [value]` SHALL compute deterministic `hmac-sha256:<hex>` digests matching `--audit-redact-pii=hmac` (`HKDF-SHA256`, `info="snowys3-audit-pii-hmac-v1"`), accepting positional input or `--stdin` and resolving keys via `--secret-key`, `--secret-key-file`, `SNOWY_SERVER_SECRET_KEY`, or `SNOWY_SERVER_SECRET_KEY_FILE`. It MUST fail non-zero without printing key material when unkeyed.
+`snowy audit hash [value]` SHALL compute deterministic `hmac-sha256:<hex>` digests matching `--audit-redact-pii=hmac` (`HKDF-SHA256`, `info="snowys3-audit-pii-hmac-v1"`), accepting positional input or `--stdin` and resolving keys via `--master-key`, `--master-key-file`, `SNOWY_SERVER_MASTER_KEY`, or `SNOWY_SERVER_MASTER_KEY_FILE`. It MUST fail non-zero without printing key material when unkeyed.
 
 #### Scenario: Operator hashes object keys and IPs via positional argument and stdin
-- **WHEN** an operator invokes `snowy audit hash hr/alice-passport.pdf --secret-key-file ./master.key` and pipes newline-delimited values to `snowy audit hash --stdin` with `SNOWY_SERVER_SECRET_KEY` set
+- **WHEN** an operator invokes `snowy audit hash hr/alice-passport.pdf --master-key-file ./master.key` and pipes newline-delimited values to `snowy audit hash --stdin` with `SNOWY_SERVER_MASTER_KEY` set
 - **THEN** `snowy audit hash` prints matching `hmac-sha256:<hex>` digests to stdout identical to those emitted by `snowy serve --audit-redact-pii=hmac`
 
 ### Requirement: Webhook Target CLI Management and Rotation Output Parity
@@ -217,3 +225,14 @@ The CLI MUST provide `snowy webhook list|get|create|update|delete|test` with `--
 #### Scenario: Operator configures bucket notifications and inspects recent deliveries via CLI
 - **WHEN** an operator sets notification rules via `snowy bucket notification set` (inline flags and `--file`), uploads a matching object, inspects `snowy webhook deliveries <name>`, and clears rules via `snowy bucket notification delete -y`
 - **THEN** inline and file configurations persist accurately, `snowy webhook deliveries` renders the in-memory delivery history in table/JSON/YAML formats, deleting a referenced webhook target fails until rules are cleared, and invalid `--webhook-queue-size`/`--webhook-concurrency` values fail startup validation
+
+### Requirement: Built-In Healthcheck Subcommand for Containers and Probes
+`snowy healthcheck` SHALL probe a running SnowyS3 server over HTTP(S) without touching local SQLite or storage, accepting `--url`, `--probe` (`readyz`|`healthz`, default `readyz`), `--timeout` (default `5s`), `--ca-cert`, and `--insecure`. When `--url` is omitted, it MUST derive the target from `SNOWY_SERVER_LISTEN` (loopback-normalized) and `SNOWY_SERVER_TLS_CERT`, exiting `0` only on HTTP `200`.
+
+#### Scenario: Zero-flag snowy healthcheck probes local server using server environment defaults
+- **WHEN** `snowy healthcheck` runs without `--url` in a container with `SNOWY_SERVER_LISTEN=:9000` (and optionally `SNOWY_SERVER_TLS_CERT`) against a healthy versus unhealthy/draining server
+- **THEN** it probes `http://127.0.0.1:9000/snowy/readyz` (or `https://` when `SNOWY_SERVER_TLS_CERT` is set), exiting `0` on HTTP `200` and non-zero on `503` or connection failure
+
+#### Scenario: Explicit flags select probe endpoint, timeout, and TLS verification
+- **WHEN** an operator invokes `snowy healthcheck --url https://127.0.0.1:9443 --probe healthz --timeout 2s --ca-cert ./ca.pem` (or with an invalid `--probe` or non-positive `--timeout`)
+- **THEN** valid flags probe `/snowy/healthz` with the configured CA and timeout returning exit `0` on HTTP `200`, while invalid flags fail fast with a non-zero exit code

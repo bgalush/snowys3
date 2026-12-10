@@ -435,6 +435,9 @@ func TestWebhook(ctx context.Context, name, requestID string) (WebhookTestResult
 	if err := auth.Authorize(ctx, models.ManageWebhooks()); err != nil {
 		return WebhookTestResult{}, err
 	}
+	if err := enforceExpensiveActionRateLimit(ctx, "webhook_test", adminWebhookActorLimit, adminWebhookGlobalLimit); err != nil {
+		return WebhookTestResult{}, err
+	}
 
 	target, err := findWebhookByName(ctx, name)
 	if err != nil {
@@ -623,14 +626,14 @@ func encryptWebhookField(svc *services.Services, name, field, plaintext string) 
 		return "", nil
 	}
 	if svc == nil || svc.WebhookSecretCodec == nil || !svc.WebhookSecretCodec.Enabled() {
-		return "", web.Errorf(http.StatusUnprocessableEntity, "Storing encrypted webhook secrets or auth tokens requires a persistent --secret-key.")
+		return "", web.Errorf(http.StatusUnprocessableEntity, "Storing encrypted webhook secrets or auth tokens requires a persistent --master-key.")
 	}
 	raw := []byte(plaintext)
 	defer clear(raw)
 	encoded, err := svc.WebhookSecretCodec.EncodeSecret(name, field, raw)
 	if err != nil {
 		if errors.Is(err, webhook.ErrMissingSecretKey) {
-			return "", web.Errorf(http.StatusUnprocessableEntity, "Storing encrypted webhook secrets or auth tokens requires a persistent --secret-key.")
+			return "", web.Errorf(http.StatusUnprocessableEntity, "Storing encrypted webhook secrets or auth tokens requires a persistent --master-key.")
 		}
 		return "", fmt.Errorf("encrypt webhook %s: %w", field, err)
 	}

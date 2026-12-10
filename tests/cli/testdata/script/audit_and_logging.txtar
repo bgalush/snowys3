@@ -17,10 +17,10 @@ stderr 'invalid audit mode'
 stderr 'invalid PII redaction mode'
 
 ! snowy serve --audit-redact-pii=hmac
-stderr 'persistent --secret-key'
+stderr 'persistent --master-key'
 
 ! snowy serve --dev --audit-redact-pii=hmac
-stderr 'persistent --secret-key'
+stderr 'persistent --master-key'
 
 ! snowy serve --webhook-allowed-cidrs=not-a-cidr
 stderr 'invalid webhook-allowed-cidrs'
@@ -34,18 +34,18 @@ stderr 'does-not-exist.secret'
 ! snowy serve --audit-webhook-token-file=$WORK/does-not-exist.token
 stderr 'does-not-exist.token'
 
-# 2. snowy audit hash requires a secret key and fails non-zero when unkeyed.
+# 2. snowy audit hash requires a master key and fails non-zero when unkeyed.
 ! snowy audit hash hr/alice-passport.pdf
-stderr 'SNOWY_SERVER_SECRET_KEY'
+stderr 'SNOWY_SERVER_MASTER_KEY'
 
-# 3. snowy audit hash computes deterministic hmac-sha256:<hex> via --secret-key-file,
-#    SNOWY_SERVER_SECRET_KEY, --stdin, and --json without leaking the secret key.
-snowy audit hash hr/alice-passport.pdf --secret-key-file=master.key
+# 3. snowy audit hash computes deterministic hmac-sha256:<hex> via --master-key-file,
+#    SNOWY_SERVER_MASTER_KEY, --stdin, and --json without leaking the master key.
+snowy audit hash hr/alice-passport.pdf --master-key-file=master.key
 stdout '^hmac-sha256:[0-9a-f]{64}$'
 ! stdout '0102030405060708'
 cp stdout $WORK/hash_file.txt
 
-env SNOWY_SERVER_SECRET_KEY=hex:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
+env SNOWY_SERVER_MASTER_KEY=hex:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
 snowy audit hash hr/alice-passport.pdf
 cmp stdout $WORK/hash_file.txt
 
@@ -56,7 +56,7 @@ stdout '^hmac-sha256:[0-9a-f]{64}\nhmac-sha256:[0-9a-f]{64}$'
 snowy audit hash hr/alice-passport.pdf --json
 stdout '"value": "hr/alice-passport.pdf"'
 stdout '"hash": "hmac-sha256:[0-9a-f]{64}"'
-env SNOWY_SERVER_SECRET_KEY=
+env SNOWY_SERVER_MASTER_KEY=
 
 # 4. snowy restore emits structured JSON diagnostics on stderr and system_mutation audit JSONL.
 ! exec snowy-bin serve --data-dir=$WORK/seed --listen=127.0.0.1:999999 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass

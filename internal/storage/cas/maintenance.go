@@ -627,9 +627,9 @@ func (b *Backend) verifyEncryptedBlobForScrub(
 					return b.recordBlobVerification(ctx, cand, res, ScrubOutcomeCorrupted, "wrapped DEK format invalid")
 				}
 				// DEK unwrap failed with the currently configured master keys (likely missing or
-				// mistyped --secret-key / --previous-secret-keys). Verify on-disk ciphertext integrity
+				// mistyped --master-key / --previous-master-keys). Verify on-disk ciphertext integrity
 				// without recording durable blobs.corrupted_at unless the ciphertext itself is missing/corrupt.
-				unverifiableReason = "wrapped DEK could not be unwrapped with configured secret keys; verify --secret-key and --previous-secret-keys"
+				unverifiableReason = "wrapped DEK could not be unwrapped with configured master keys; verify --master-key and --previous-master-keys"
 			} else {
 				defer clear(dek)
 			}

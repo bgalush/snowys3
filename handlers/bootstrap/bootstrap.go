@@ -39,6 +39,10 @@ func validResourceSlug() validation.Rule {
 
 // Store handles POST /snowy/api/v1/bootstrap.
 func Store(r *web.Request) *web.Response {
+	if err := actions.EnforceBootstrapRateLimit(r, r.IP()); err != nil {
+		return web.Fail(err)
+	}
+
 	form, err := r.Validate[StoreBootstrap]()
 	if err != nil {
 		return web.Fail(err)

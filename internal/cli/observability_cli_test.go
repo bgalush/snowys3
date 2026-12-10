@@ -284,8 +284,8 @@ func TestOfflineRotateKeyAuditAndStructuredLogging(t *testing.T) {
 	code := cli.Execute([]string{
 		"rotate-key",
 		"--data-dir=" + dataDir,
-		"--secret-key=" + newKey,
-		"--previous-secret-keys=" + oldKey,
+		"--master-key=" + newKey,
+		"--previous-master-keys=" + oldKey,
 		"--audit-log-path=" + auditFile,
 		"--log-format=json",
 		"--log-level=info",
@@ -352,7 +352,7 @@ func TestOfflineRotateKeyAuditAndStructuredLogging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("find rotate-key: %v", err)
 	}
-	if err := rotCmd.Flags().Parse([]string{"--secret-key=" + newKey, "--previous-secret-keys=" + oldKey}); err != nil {
+	if err := rotCmd.Flags().Parse([]string{"--master-key=" + newKey, "--previous-master-keys=" + oldKey}); err != nil {
 		t.Fatalf("parse rotate-key flags: %v", err)
 	}
 	rcfg, err := cli.ResolveRotateKeyConfigFromFlags(rotCmd.Flags(), func(string) (string, bool) { return "", false })

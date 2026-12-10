@@ -1,8 +1,8 @@
 # End-to-end testscript for Static Website Hosting CLI commands,
 # `snowy serve --website-domain`, and `snowy s3 cp --website-redirect` / `stat`.
 
-# 1. Start server with --website-domain enabled on dynamic $PORT.
-exec snowy-bin serve --dev --website-domain=sites.localhost --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+# 1. Start server with --website-domain enabled on dynamic $PORT (opt out of default PAB for public website bucket).
+exec snowy-bin serve --dev --default-block-public-access=false --website-domain=sites.localhost --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
 waitready http://127.0.0.1:$PORT
 
 snowy login --addr=http://127.0.0.1:$PORT --username=admin --password=supersecretpass

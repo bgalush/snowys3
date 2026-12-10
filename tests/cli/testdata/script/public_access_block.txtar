@@ -1,8 +1,8 @@
 # End-to-end testscript for Bucket Public Access Block CLI commands and
 # `snowy serve --default-block-public-access`.
 
-# 1. Start server with --default-block-public-access enabled on dynamic $PORT.
-exec snowy-bin serve --dev --default-block-public-access --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+# 1. Start server on dynamic $PORT (--default-block-public-access defaults to true).
+exec snowy-bin serve --dev --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
 waitready http://127.0.0.1:$PORT
 
 snowy login --addr=http://127.0.0.1:$PORT --username=admin --password=supersecretpass

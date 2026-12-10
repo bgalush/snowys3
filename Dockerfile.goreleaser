@@ -6,7 +6,10 @@ COPY ${TARGETPLATFORM}/snowy /usr/local/bin/snowy
 ENV SNOWY_SERVER_LISTEN=":9000"
 
 EXPOSE 9000
+VOLUME /data
 USER nonroot:nonroot
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/usr/local/bin/snowy", "healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/snowy"]
 CMD ["serve", "--data-dir", "/data"]

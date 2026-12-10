@@ -13,7 +13,7 @@ import (
 func TestResolveServeConfigDefaultBlockPublicAccess(t *testing.T) {
 	t.Parallel()
 
-	t.Run("default false", func(t *testing.T) {
+	t.Run("default true", func(t *testing.T) {
 		fs := pflag.NewFlagSet("serve", pflag.ContinueOnError)
 		var f serveFlagValues
 		f.bind(fs)
@@ -24,12 +24,12 @@ func TestResolveServeConfigDefaultBlockPublicAccess(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveServeConfig: %v", err)
 		}
-		if cfg.Security.DefaultBlockPublicAccess {
-			t.Fatal("DefaultBlockPublicAccess = true, want false by default")
+		if !cfg.Security.DefaultBlockPublicAccess {
+			t.Fatal("DefaultBlockPublicAccess = false, want true by default")
 		}
 	})
 
-	t.Run("env var enables flag", func(t *testing.T) {
+	t.Run("env var disables flag", func(t *testing.T) {
 		fs := pflag.NewFlagSet("serve", pflag.ContinueOnError)
 		var f serveFlagValues
 		f.bind(fs)
@@ -38,15 +38,15 @@ func TestResolveServeConfigDefaultBlockPublicAccess(t *testing.T) {
 		}
 		cfg, err := ResolveServeConfig(fs, &f, func(k string) (string, bool) {
 			if k == "SNOWY_SERVER_DEFAULT_BLOCK_PUBLIC_ACCESS" {
-				return "true", true
+				return "false", true
 			}
 			return "", false
 		})
 		if err != nil {
 			t.Fatalf("ResolveServeConfig: %v", err)
 		}
-		if !cfg.Security.DefaultBlockPublicAccess {
-			t.Fatal("DefaultBlockPublicAccess = false, want true from env var")
+		if cfg.Security.DefaultBlockPublicAccess {
+			t.Fatal("DefaultBlockPublicAccess = true, want false from env var")
 		}
 	})
 

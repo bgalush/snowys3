@@ -416,7 +416,7 @@ On `cas` and `memory` buckets, object, multipart, copy, browser `POST`, `GetObje
 - **THEN** conflicting or malformed headers fail with `400 InvalidArgument` and `aws:kms` fails with `501 NotImplemented`
 
 ### Requirement: Fail-Closed Production SSE Transport and KEK Guards
-In production (non-`--dev`), `SSE-C` requests MUST arrive over HTTPS (`RequestScheme(r) == "https"`, i.e. `r.TLS != nil` or trusted `X-Forwarded-Proto: https`; `--public-url=https://...` MUST NOT bypass this check), rejecting plaintext HTTP with `400 InvalidRequest`, and `SSE-S3` MUST require a persistent `--secret-key`. In `--dev`, HTTP `SSE-C` is allowed with an ephemeral KEK.
+In production (non-`--dev`), `SSE-C` requests MUST arrive over HTTPS (`RequestScheme(r) == "https"`, i.e. `r.TLS != nil` or trusted `X-Forwarded-Proto: https`; `--public-url=https://...` MUST NOT bypass this check), rejecting plaintext HTTP with `400 InvalidRequest`, and `SSE-S3` MUST require a persistent `--master-key`. In `--dev`, HTTP `SSE-C` is allowed with an ephemeral KEK.
 
 #### Scenario: Plaintext HTTP SSE-C rejected in production and permitted in dev mode
 - **WHEN** a client sends an `SSE-C` request over plaintext HTTP without TLS or a trusted `X-Forwarded-Proto: https` header to a production server (including when `--public-url=https://...` is configured) versus a `--dev` server
@@ -427,7 +427,7 @@ In production (non-`--dev`), `SSE-C` requests MUST arrive over HTTPS (`RequestSc
 - **THEN** the request from `--trusted-proxies` passes the transport guard, whereas the untrusted peer's `X-Forwarded-Proto` header is ignored and rejected with `400 InvalidRequest`
 
 #### Scenario: Production SSE-S3 fails closed without persistent secret key while dev uses ephemeral KEK
-- **WHEN** a client calls `PutBucketEncryption` or uploads an `SSE-S3` object against a production server started without `--secret-key` versus a `--dev` server
+- **WHEN** a client calls `PutBucketEncryption` or uploads an `SSE-S3` object against a production server started without `--master-key` versus a `--dev` server
 - **THEN** the production server fails closed (`400 InvalidRequest` or `500 InternalError`) without writing unencrypted data, whereas `--dev` encrypts and decrypts cleanly using its boot-time ephemeral KEK
 
 ### Requirement: Bucket Public Access Block and Policy Status Protocol Semantics
