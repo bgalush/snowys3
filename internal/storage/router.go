@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"reflect"
-	"strings"
 
 	"go.laravel.com/db"
 
@@ -827,7 +826,7 @@ func (s *Store) PutObjectLockConfiguration(ctx context.Context, bucket string, c
 
 // GetObjectRetention routes object retention lookup to lockable backends, rejecting non-lockable backends cleanly.
 func (s *Store) GetObjectRetention(ctx context.Context, in GetObjectRetentionInput) (ObjectRetention, error) {
-	if strings.TrimSpace(in.Key) == "" {
+	if in.Key == "" {
 		return ObjectRetention{}, ErrInvalidKey
 	}
 	b, err := s.resolveBucketBackend(ctx, in.Bucket)
@@ -843,7 +842,7 @@ func (s *Store) GetObjectRetention(ctx context.Context, in GetObjectRetentionInp
 
 // PutObjectRetention validates syntax and routes object retention updates to lockable backends.
 func (s *Store) PutObjectRetention(ctx context.Context, in PutObjectRetentionInput) error {
-	if strings.TrimSpace(in.Key) == "" {
+	if in.Key == "" {
 		return ErrInvalidKey
 	}
 	if in.Retention != nil {
@@ -864,7 +863,7 @@ func (s *Store) PutObjectRetention(ctx context.Context, in PutObjectRetentionInp
 
 // GetObjectLegalHold routes object legal hold lookup to lockable backends.
 func (s *Store) GetObjectLegalHold(ctx context.Context, in GetObjectLegalHoldInput) (ObjectLegalHold, error) {
-	if strings.TrimSpace(in.Key) == "" {
+	if in.Key == "" {
 		return ObjectLegalHold{}, ErrInvalidKey
 	}
 	b, err := s.resolveBucketBackend(ctx, in.Bucket)
@@ -880,7 +879,7 @@ func (s *Store) GetObjectLegalHold(ctx context.Context, in GetObjectLegalHoldInp
 
 // PutObjectLegalHold validates status and routes object legal hold updates to lockable backends.
 func (s *Store) PutObjectLegalHold(ctx context.Context, in PutObjectLegalHoldInput) error {
-	if strings.TrimSpace(in.Key) == "" {
+	if in.Key == "" {
 		return ErrInvalidKey
 	}
 	if err := ValidateLegalHoldStatus(in.Status); err != nil {

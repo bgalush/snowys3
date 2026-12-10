@@ -44,7 +44,7 @@ func (c *sqliteBucketConfigStore) writeAndReload(
 	tagsChanged bool,
 ) error {
 	var updated Bucket
-	err := c.gate.Write(ctx, func(txCtx context.Context) error {
+	return c.gate.WriteWithPostCommit(ctx, func(txCtx context.Context) error {
 		row, err := SelectSQLiteBucketRowByName(txCtx, bucket)
 		if err != nil {
 			return err
@@ -63,12 +63,9 @@ func (c *sqliteBucketConfigStore) writeAndReload(
 			}
 		}
 		return nil
+	}, func() {
+		notifyBucketConfigObserver(target, updated, tags, tagsChanged)
 	})
-	if err != nil {
-		return err
-	}
-	notifyBucketConfigObserver(target, updated, tags, tagsChanged)
-	return nil
 }
 
 func (c *sqliteBucketConfigStore) setBucketVersioning(ctx context.Context, bucket string, target CoreBackend, status VersioningStatus) error {

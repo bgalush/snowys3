@@ -38,13 +38,27 @@ func (g *WriterGate) acquire(ctx context.Context) (context.Context, func(), erro
 
 // Write runs fn inside a serialized BEGIN IMMEDIATE transaction with lock-timeout retries.
 func (g *WriterGate) Write(ctx context.Context, fn func(ctx context.Context) error) error {
+	return g.WriteWithPostCommit(ctx, fn, nil)
+}
+
+// WriteWithPostCommit runs fn inside a serialized BEGIN IMMEDIATE transaction with
+// lock-timeout retries and, if the transaction commits cleanly, invokes afterCommit
+// while still holding the WriterGate semaphore so in-memory mirrors observe committed
+// mutations in strict commit order.
+func (g *WriterGate) WriteWithPostCommit(ctx context.Context, fn func(ctx context.Context) error, afterCommit func()) error {
 	heldCtx, release, err := g.acquire(ctx)
 	if err != nil {
 		return err
 	}
 	defer release()
 
-	return db.TransactionWithAttempts(heldCtx, DefaultWriteAttempts, fn)
+	if err := db.TransactionWithAttempts(heldCtx, DefaultWriteAttempts, fn); err != nil {
+		return err
+	}
+	if afterCommit != nil {
+		afterCommit()
+	}
+	return nil
 }
 
 // WriteValue runs fn inside a serialized BEGIN IMMEDIATE transaction and returns its result.
