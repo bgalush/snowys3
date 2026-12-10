@@ -16,6 +16,7 @@ import (
 )
 
 func TestParseTaggingXMLHappyAndEmpty(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		raw  string
@@ -79,6 +80,7 @@ func TestParseTaggingXMLHappyAndEmpty(t *testing.T) {
 }
 
 func TestParseTaggingXMLErrors(t *testing.T) {
+	t.Parallel()
 	oversized := `<Tagging><TagSet><Tag><Key>k</Key><Value>` + strings.Repeat("a", int(s3.MaxConfigXMLBytes)+16) + `</Value></Tag></TagSet></Tagging>`
 	deep := strings.Repeat("<a>", s3.MaxXMLDepth+3) + strings.Repeat("</a>", s3.MaxXMLDepth+3)
 
@@ -249,6 +251,7 @@ func TestParseTaggingXMLErrors(t *testing.T) {
 }
 
 func TestMarshalTaggingXMLDeterministicAndRoundTrip(t *testing.T) {
+	t.Parallel()
 	// Empty and nil maps both emit canonical empty <TagSet></TagSet> with S3 xmlns.
 	for name, input := range map[string]map[string]string{
 		"nil":   nil,
@@ -315,6 +318,7 @@ func TestMarshalTaggingXMLDeterministicAndRoundTrip(t *testing.T) {
 }
 
 func TestParseTaggingHeader(t *testing.T) {
+	t.Parallel()
 	validCases := []struct {
 		name string
 		raw  string
@@ -434,6 +438,7 @@ func TestParseTaggingHeader(t *testing.T) {
 }
 
 func TestParseTaggingDirective(t *testing.T) {
+	t.Parallel()
 	for _, raw := range []string{"", "COPY", " COPY "} {
 		replace, err := s3.ParseTaggingDirective(raw)
 		if err != nil || replace {
@@ -454,6 +459,7 @@ func TestParseTaggingDirective(t *testing.T) {
 }
 
 func TestValidateTagSet(t *testing.T) {
+	t.Parallel()
 	// Empty/nil tag sets are valid.
 	if err := s3.ValidateTagSet(nil, s3.MaxObjectTags); err != nil {
 		t.Fatalf("ValidateTagSet(nil) = %v", err)

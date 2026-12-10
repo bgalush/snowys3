@@ -5,121 +5,119 @@
 # - snowy s3 ls --versions, cp --tags/--version-id, stat --version-id (VersionId/TagCount),
 #   tag get|set|rm, mv fallback on versioned bucket, rm --version-id/--all-versions (-y guard)
 
-[!exec:sh] skip 'requires POSIX sh for background server readiness wait'
-
 # 1. Start an ephemeral SnowyS3 server and authenticate via Control Plane + `key create --save`.
-exec snowy serve --dev --listen=127.0.0.1:19878 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
-exec sh -c 'for i in $(seq 1 80); do snowy status --addr=http://127.0.0.1:19878 >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1'
+exec snowy-bin serve --dev --listen=127.0.0.1:19878 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+waitready http://127.0.0.1:19878
 
-exec snowy login --addr=http://127.0.0.1:19878 --username=admin --password=supersecretpass
-exec snowy key create vtl-key --grants=inherit --save
+snowy login --addr=http://127.0.0.1:19878 --username=admin --password=supersecretpass
+snowy key create vtl-key --grants=inherit --save
 
 # 2. Create CAS and filetree buckets and test `snowy bucket versioning`.
-exec snowy bucket create vbucket --type=cas
-exec snowy bucket create ftbucket --type=filetree
+snowy bucket create vbucket --type=cas
+snowy bucket create ftbucket --type=filetree
 
-exec snowy bucket versioning get vbucket
+snowy bucket versioning get vbucket
 stdout 'STATUS\s+Unversioned'
 
-exec snowy bucket versioning enable vbucket
+snowy bucket versioning enable vbucket
 stdout 'STATUS\s+Enabled'
 
-exec snowy bucket versioning get vbucket -o json
+snowy bucket versioning get vbucket -o json
 stdout '"status": "Enabled"'
 
-! exec snowy bucket versioning enable ftbucket
+! snowy bucket versioning enable ftbucket
 stderr 'InvalidBucketState'
 
 # 3. Test `snowy bucket lifecycle get|set|run|delete`.
-! exec snowy bucket lifecycle get vbucket
+! snowy bucket lifecycle get vbucket
 stderr 'NoSuchLifecycleConfiguration'
 
-exec snowy bucket lifecycle set vbucket --file lifecycle.xml
+snowy bucket lifecycle set vbucket --file lifecycle.xml
 stdout 'Updated lifecycle configuration for bucket vbucket\.'
 
-exec snowy bucket lifecycle get vbucket
+snowy bucket lifecycle get vbucket
 stdout 'expire-tmp'
 stdout 'prefix=tmp/'
 stdout 'expire=30d'
 
-exec snowy bucket lifecycle get vbucket -o xml
+snowy bucket lifecycle get vbucket -o xml
 stdout '<ID>expire-tmp</ID>'
 
-exec snowy bucket lifecycle run vbucket --dry-run
+snowy bucket lifecycle run vbucket --dry-run
 stdout 'BUCKET\s+vbucket'
 stdout 'DRY_RUN\s+true'
 stdout 'RULES_EVALUATED\s+1'
 
-exec snowy bucket lifecycle run vbucket --dry-run -o json
+snowy bucket lifecycle run vbucket --dry-run -o json
 stdout '"dry_run": true'
 stdout '"rules_evaluated": 1'
 
 # Verify `snowy s3 stat` surfaces dynamic `x-amz-expiration` for matching objects across table/json/yaml.
-exec snowy s3 cp v1.txt s3://vbucket/tmp/ephemeral.txt
-exec snowy s3 stat s3://vbucket/tmp/ephemeral.txt
+snowy s3 cp v1.txt s3://vbucket/tmp/ephemeral.txt
+snowy s3 stat s3://vbucket/tmp/ephemeral.txt
 stdout 'Expiration:\s+expiry-date=".* GMT", rule-id="expire-tmp"'
 
-exec snowy s3 stat s3://vbucket/tmp/ephemeral.txt -o json
+snowy s3 stat s3://vbucket/tmp/ephemeral.txt -o json
 stdout '"expiration": "expiry-date=\\".* GMT\\", rule-id=\\"expire-tmp\\""'
 
-exec snowy s3 stat s3://vbucket/tmp/ephemeral.txt -o yaml
+snowy s3 stat s3://vbucket/tmp/ephemeral.txt -o yaml
 stdout 'expiration: .*rule-id="expire-tmp"'
 
-! exec snowy bucket lifecycle delete vbucket
+! snowy bucket lifecycle delete vbucket
 stderr '-y'
 
-exec snowy bucket lifecycle delete vbucket -y
+snowy bucket lifecycle delete vbucket -y
 stdout 'Deleted lifecycle configuration for bucket vbucket\.'
 
-! exec snowy bucket lifecycle get vbucket
+! snowy bucket lifecycle get vbucket
 stderr 'NoSuchLifecycleConfiguration'
 
 # 4. Upload two versions with `--tags` and verify `stat`, `ls --versions`, `tag`, `cp --version-id`, `mv` fallback, and `rm --all-versions`.
-exec snowy s3 cp --tags env=dev,tier=hot v1.txt s3://vbucket/notes.txt
-exec snowy s3 stat s3://vbucket/notes.txt
+snowy s3 cp --tags env=dev,tier=hot v1.txt s3://vbucket/notes.txt
+snowy s3 stat s3://vbucket/notes.txt
 stdout 'VersionId:'
 stdout 'TagCount:\s+2'
 
-exec snowy s3 cp --tags env=prod v2.txt s3://vbucket/notes.txt
-exec snowy s3 ls --versions s3://vbucket/
+snowy s3 cp --tags env=prod v2.txt s3://vbucket/notes.txt
+snowy s3 ls --versions s3://vbucket/
 stdout 'VERSION_ID'
 stdout 'notes\.txt'
 
-exec snowy s3 tag get s3://vbucket/notes.txt
+snowy s3 tag get s3://vbucket/notes.txt
 stdout 'env\s+prod'
 
-exec snowy s3 tag set s3://vbucket/notes.txt env=release owner=ops
+snowy s3 tag set s3://vbucket/notes.txt env=release owner=ops
 stdout 'owner\s+ops'
 
-exec snowy s3 tag get s3://vbucket/notes.txt -o json
+snowy s3 tag get s3://vbucket/notes.txt -o json
 stdout '"key": "owner"'
 
-exec snowy s3 tag rm s3://vbucket/notes.txt
+snowy s3 tag rm s3://vbucket/notes.txt
 stdout 'deleted tags on s3://vbucket/notes.txt'
 
-exec snowy s3 tag get s3://vbucket/notes.txt
+snowy s3 tag get s3://vbucket/notes.txt
 ! stdout .
 stderr 'No tags found\.'
 
 # 5. `snowy s3 mv` automatically falls back from RenameObject (400 InvalidBucketState) to Copy+Delete on versioned bucket.
-exec snowy s3 mv s3://vbucket/notes.txt s3://vbucket/notes-moved.txt
-exec snowy s3 cp s3://vbucket/notes-moved.txt -
+snowy s3 mv s3://vbucket/notes.txt s3://vbucket/notes-moved.txt
+snowy s3 cp s3://vbucket/notes-moved.txt -
 stdout '^second version$'
-exec snowy s3 ls --versions s3://vbucket/notes.txt
+snowy s3 ls --versions s3://vbucket/notes.txt
 stdout '\[DELETE MARKER\]'
 
 # 6. `snowy s3 rm --all-versions` enforces non-TTY -y guard and permanently purges versions and delete markers.
-! exec snowy s3 rm --all-versions s3://vbucket/notes.txt
+! snowy s3 rm --all-versions s3://vbucket/notes.txt
 stderr '-y'
 
-exec snowy s3 rm --all-versions -y s3://vbucket/notes.txt
+snowy s3 rm --all-versions -y s3://vbucket/notes.txt
 stdout 'deleted s3://vbucket/notes.txt \(version '
 
-exec snowy s3 ls --versions s3://vbucket/notes.txt -o json
+snowy s3 ls --versions s3://vbucket/notes.txt -o json
 stdout '^\[\]$'
 
 # 7. Suspend versioning cleanly.
-exec snowy bucket versioning suspend vbucket
+snowy bucket versioning suspend vbucket
 stdout 'STATUS\s+Suspended'
 
 kill

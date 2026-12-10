@@ -137,7 +137,7 @@ func TestBucketNotificationsControlAuditAndStrictMode503(t *testing.T) {
 	}
 	defer func() { _ = disp.Close() }()
 
-	srv, err := server.New(t.Context(), server.Config{
+	srv, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:          hash.MinRounds,
 		DataDir:                t.TempDir(),
 		Dev:                    true,

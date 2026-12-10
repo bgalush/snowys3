@@ -19,6 +19,7 @@ import (
 )
 
 func TestStoreVersioningTransitionsAndFiletreeRejection(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	// Filetree rejects SetBucketVersioning with 400 InvalidBucketState.
@@ -115,6 +116,7 @@ func TestStoreVersioningTransitionsAndFiletreeRejection(t *testing.T) {
 }
 
 func TestStoreVersioningCoreSemanticsAcrossCASAndMemory(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {
@@ -467,6 +469,7 @@ func TestStoreVersioningCoreSemanticsAcrossCASAndMemory(t *testing.T) {
 }
 
 func TestStoreVersionedCopyAndMultipartAcrossBackends(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	for _, nameKind := range []struct {
@@ -677,6 +680,7 @@ func TestStoreVersionedCopyAndMultipartAcrossBackends(t *testing.T) {
 }
 
 func TestStoreListObjectVersionsPaginationDelimiterAndFiletree(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	frozen := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
@@ -893,6 +897,7 @@ func TestStoreListObjectVersionsPaginationDelimiterAndFiletree(t *testing.T) {
 }
 
 func TestStoreVersioningQuotasAllowDeleteMarkerAtCeiling(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {
@@ -957,6 +962,7 @@ func TestStoreVersioningQuotasAllowDeleteMarkerAtCeiling(t *testing.T) {
 }
 
 func TestStoreVersioningConcurrentRace(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {

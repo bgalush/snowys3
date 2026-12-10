@@ -1,23 +1,21 @@
 # End-to-end testscript for `snowy webhook` CRUD, non-admin catalog redaction,
 # and online + offline master key rotation re-wrapping webhook secrets.
 
-[!exec:sh] skip 'requires POSIX sh for background server readiness wait'
-
 env KEY1=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
 env KEY2=201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a090807060504030201
 env KEY3=a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0
 
 # 1. Start server with persistent KEY1 on dedicated port 19912.
-exec snowy serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:19912 --secret-key=$KEY1 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
-exec sh -c 'for i in $(seq 1 200); do snowy status --addr=http://127.0.0.1:19912 >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1'
+exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:19912 --secret-key=$KEY1 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+waitready http://127.0.0.1:19912
 
-exec snowy login --addr=http://127.0.0.1:19912 --username=admin --password=supersecretpass
+snowy login --addr=http://127.0.0.1:19912 --username=admin --password=supersecretpass
 
 # 2. Empty list, create with --secret-file and --auth-token-file, inspect, update.
-exec snowy webhook list -o json
+snowy webhook list -o json
 stdout '^\[\]$'
 
-exec snowy webhook create ops-alerts --url=https://hooks.example.com/s3 --secret-file=secret.txt --auth-token-file=token.txt -o json
+snowy webhook create ops-alerts --url=https://hooks.example.com/s3 --secret-file=secret.txt --auth-token-file=token.txt -o json
 stdout '"name": "ops-alerts"'
 stdout '"arn": "arn:snowy:webhook::ops-alerts"'
 stdout '"url": "https://hooks\.example\.com/s3"'
@@ -28,34 +26,34 @@ stdout '"has_auth_token": true'
 ! stdout 'script-bearer-token'
 
 # Duplicate creation fails with conflict.
-! exec snowy webhook create ops-alerts --url=https://hooks.example.com/dup
+! snowy webhook create ops-alerts --url=https://hooks.example.com/dup
 stderr '409|already exists'
 
-exec snowy webhook get ops-alerts
+snowy webhook get ops-alerts
 stdout 'NAME\s+ops-alerts'
 stdout 'ARN\s+arn:snowy:webhook::ops-alerts'
 stdout 'HAS_SECRET\s+true'
 stdout 'HAS_AUTH_TOKEN\s+true'
 
 # 3. Non-admin member sees safe catalog only (no url/has_secret/has_auth_token).
-exec snowy user create bob --kind=human --role=member --password=bob-password-123
-exec snowy login --profile=bob --addr=http://127.0.0.1:19912 --username=bob --password=bob-password-123
+snowy user create bob --kind=human --role=member --password=bob-password-123
+snowy login --profile=bob --addr=http://127.0.0.1:19912 --username=bob --password=bob-password-123
 
-exec snowy webhook list --profile=bob -o json
+snowy webhook list --profile=bob -o json
 stdout '"name": "ops-alerts"'
 stdout '"arn": "arn:snowy:webhook::ops-alerts"'
 ! stdout 'hooks\.example\.com'
 ! stdout 'has_secret'
 ! stdout 'has_auth_token'
 
-! exec snowy webhook delete ops-alerts --profile=bob -y
+! snowy webhook delete ops-alerts --profile=bob -y
 stderr '403|Forbidden|authorized'
 
 # Switch active profile back to admin default profile.
-exec snowy profile use default
+snowy profile use default
 
 # 4. Update webhook target.
-exec snowy webhook update ops-alerts --disabled --url=https://hooks.example.com/v2 -o json
+snowy webhook update ops-alerts --disabled --url=https://hooks.example.com/v2 -o json
 stdout '"enabled": false'
 stdout '"url": "https://hooks\.example\.com/v2"'
 
@@ -63,31 +61,31 @@ stdout '"url": "https://hooks\.example\.com/v2"'
 kill -INT
 wait
 
-exec snowy serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:19912 --secret-key=$KEY2 --previous-secret-keys=$KEY1 &
-exec sh -c 'for i in $(seq 1 200); do snowy status --addr=http://127.0.0.1:19912 >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1'
+exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:19912 --secret-key=$KEY2 --previous-secret-keys=$KEY1 &
+waitready http://127.0.0.1:19912
 
-exec snowy encryption rotate
+snowy encryption rotate
 stdout 'REWRAPPED_WEBHOOKS\s+1'
 
 # 6. Stop server gracefully and run offline `snowy rotate-key` from KEY2 -> KEY3.
 kill -INT
 wait
 
-exec snowy rotate-key --data-dir=$WORK/whdata --secret-key=$KEY3 --previous-secret-keys=$KEY2 -o json
+snowy rotate-key --data-dir=$WORK/whdata --secret-key=$KEY3 --previous-secret-keys=$KEY2 -o json
 stdout '"rewrapped_webhooks": 1'
 
 # 7. Restart with KEY3 only, clear secrets, and delete target.
-exec snowy serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:19912 --secret-key=$KEY3 &
-exec sh -c 'for i in $(seq 1 200); do snowy status --addr=http://127.0.0.1:19912 >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1'
+exec snowy-bin serve --dev --data-dir=$WORK/whdata --listen=127.0.0.1:19912 --secret-key=$KEY3 &
+waitready http://127.0.0.1:19912
 
-exec snowy webhook update ops-alerts --clear-secret --clear-auth-token --enabled -o json
+snowy webhook update ops-alerts --clear-secret --clear-auth-token --enabled -o json
 stdout '"enabled": true'
 stdout '"has_secret": false'
 stdout '"has_auth_token": false'
 
-! exec snowy webhook delete ops-alerts
+! snowy webhook delete ops-alerts
 stderr '-y'
-exec snowy webhook delete ops-alerts -y
+snowy webhook delete ops-alerts -y
 stdout 'Deleted webhook ops-alerts\.'
 
 kill -INT

@@ -1,18 +1,18 @@
 # Verify end-to-end offline snowy restore validation, pre-restore backup, sidecar cleanup, and split dirs.
 
 # 1. Invalid / non-SQLite snapshot fails cleanly without creating snowy.sqlite.
-! exec snowy restore bad.sqlite --data-dir=$WORK/target -y
+! snowy restore bad.sqlite --data-dir=$WORK/target -y
 stderr 'validate snapshot'
 ! exists $WORK/target/db/snowy.sqlite
 
 # 2. Initialize a real migrated SnowyS3 database by starting serve with an invalid listen port
 #    so migrations and admin bootstrap complete and SQLite closes cleanly without holding a port.
-! exec snowy serve --data-dir=$WORK/seed --listen=127.0.0.1:999999 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass
+! exec snowy-bin serve --data-dir=$WORK/seed --listen=127.0.0.1:999999 --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass
 exists $WORK/seed/db/snowy.sqlite
 cp $WORK/seed/db/snowy.sqlite $WORK/snap.sqlite
 
 # 3. Restore snapshot into a fresh data directory.
-exec snowy restore $WORK/snap.sqlite --data-dir=$WORK/target -y
+snowy restore $WORK/snap.sqlite --data-dir=$WORK/target -y
 stdout 'Restore completed successfully\.'
 stdout 'Reconciled buckets:'
 exists $WORK/target/db/snowy.sqlite
@@ -22,7 +22,7 @@ exists $WORK/target/db/snowy.sqlite
 #    is recorded and stale sidecars are removed.
 cp stale.bin $WORK/target/db/snowy.sqlite-wal
 cp stale.bin $WORK/target/db/snowy.sqlite-shm
-exec snowy restore $WORK/snap.sqlite --data-dir=$WORK/target -y
+snowy restore $WORK/snap.sqlite --data-dir=$WORK/target -y
 stdout 'Restore completed successfully\.'
 stdout 'Pre-restore backup:.*\.pre-restore\.'
 exists $WORK/target/db/snowy.sqlite
@@ -30,7 +30,7 @@ exists $WORK/target/db/snowy.sqlite
 ! exists $WORK/target/db/snowy.sqlite-shm
 
 # 5. Restore honors split-volume overrides (--db-dir, --cas-dir, --buckets-dir, --backup-dir).
-exec snowy restore $WORK/snap.sqlite --db-dir=$WORK/split-db --cas-dir=$WORK/split-cas --buckets-dir=$WORK/split-buckets --backup-dir=$WORK/split-backups -y
+snowy restore $WORK/snap.sqlite --db-dir=$WORK/split-db --cas-dir=$WORK/split-cas --buckets-dir=$WORK/split-buckets --backup-dir=$WORK/split-backups -y
 stdout 'Restore completed successfully\.'
 exists $WORK/split-db/snowy.sqlite
 

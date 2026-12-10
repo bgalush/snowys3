@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -77,7 +76,7 @@ func newBackupListCmd() *cobra.Command {
 					FormatTimestamp(b.CreatedAt),
 				}
 			}
-			return WriteTable(cmd.OutOrStdout(), os.LookupEnv, []string{"NAME", "SIZE", "CREATED"}, rows)
+			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "SIZE", "CREATED"}, rows)
 		},
 	}
 
@@ -104,7 +103,7 @@ func newBackupCreateCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, backup)
 			}
-			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 				{"NAME", backup.Name},
 				{"SIZE", FormatIECBytes(backup.Size)},
 				{"CREATED", FormatTimestamp(backup.CreatedAt)},
@@ -198,7 +197,7 @@ func newProfileCmd() *cobra.Command {
 }
 
 func resolveProfileOutput(cmd *cobra.Command, raw string) (OutputFormat, error) {
-	chosen := pickClientString(cmd.Flags(), os.LookupEnv, "output", "SNOWY_OUTPUT", raw, string(OutputTable))
+	chosen := pickClientString(cmd.Flags(), lookupEnv(cmd), "output", "SNOWY_OUTPUT", raw, string(OutputTable))
 	return ParseOutputFormat(chosen)
 }
 
@@ -214,7 +213,7 @@ func newProfileListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			pf, err := LoadProfiles(os.LookupEnv)
+			pf, err := LoadProfiles(lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
@@ -244,7 +243,7 @@ func newProfileListCmd() *cobra.Command {
 				}
 				rows[i] = []string{item.Name, active, profileAuthSummary(item), item.Addr}
 			}
-			return WriteTable(cmd.OutOrStdout(), os.LookupEnv, []string{"NAME", "ACTIVE", "AUTH", "ADDR"}, rows)
+			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "ACTIVE", "AUTH", "ADDR"}, rows)
 		},
 	}
 
@@ -268,7 +267,7 @@ func newProfileGetCmd() *cobra.Command {
 			if !naming.ValidResourceSlug(name) {
 				return fmt.Errorf("invalid profile name %q", name)
 			}
-			pf, err := LoadProfiles(os.LookupEnv)
+			pf, err := LoadProfiles(lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
@@ -301,7 +300,7 @@ func newProfileUseCmd() *cobra.Command {
 			if !naming.ValidResourceSlug(name) {
 				return fmt.Errorf("invalid profile name %q", name)
 			}
-			pf, err := LoadProfiles(os.LookupEnv)
+			pf, err := LoadProfiles(lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
@@ -309,7 +308,7 @@ func newProfileUseCmd() *cobra.Command {
 				return fmt.Errorf("profile %q not found", name)
 			}
 			pf.ActiveProfile = name
-			if err := SaveProfiles(os.LookupEnv, pf); err != nil {
+			if err := SaveProfiles(lookupEnv(cmd), pf); err != nil {
 				return err
 			}
 			if outFmt != OutputTable {
@@ -343,7 +342,7 @@ func newProfileUpdateCmd() *cobra.Command {
 				return fmt.Errorf("invalid profile name %q", name)
 			}
 
-			pf, err := LoadProfiles(os.LookupEnv)
+			pf, err := LoadProfiles(lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
@@ -358,7 +357,7 @@ func newProfileUpdateCmd() *cobra.Command {
 			if pf.ActiveProfile == "" {
 				pf.ActiveProfile = name
 			}
-			if err := SaveProfiles(os.LookupEnv, pf); err != nil {
+			if err := SaveProfiles(lookupEnv(cmd), pf); err != nil {
 				return err
 			}
 
@@ -429,7 +428,7 @@ func newProfileDeleteCmd() *cobra.Command {
 			if !naming.ValidResourceSlug(name) {
 				return fmt.Errorf("invalid profile name %q", name)
 			}
-			pf, err := LoadProfiles(os.LookupEnv)
+			pf, err := LoadProfiles(lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
@@ -443,7 +442,7 @@ func newProfileDeleteCmd() *cobra.Command {
 			if pf.ActiveProfile == name {
 				pf.ActiveProfile = ""
 			}
-			if err := SaveProfiles(os.LookupEnv, pf); err != nil {
+			if err := SaveProfiles(lookupEnv(cmd), pf); err != nil {
 				return err
 			}
 			if outFmt != OutputTable {
@@ -503,7 +502,7 @@ func renderProfileDetail(cmd *cobra.Command, format OutputFormat, r profileListR
 		}
 		return s
 	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"NAME", r.Name},
 		{"ACTIVE", strconv.FormatBool(r.Active)},
 		{"ADDR", valOrDash(r.Addr)},

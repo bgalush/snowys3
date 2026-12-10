@@ -10,6 +10,7 @@ import (
 )
 
 func TestNotificationConfigurationXMLRoundTripAndValidation(t *testing.T) {
+	t.Parallel()
 	// Empty NotificationConfiguration clears rules.
 	for _, emptyXML := range []string{
 		`<NotificationConfiguration/>`,

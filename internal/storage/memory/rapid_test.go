@@ -729,6 +729,7 @@ func (sm *memStateMachine) Check(t *rapid.T) {
 }
 
 func TestMemoryBackendStateMachine(t *testing.T) {
+	t.Parallel()
 	rapid.Check(t, func(t *rapid.T) {
 		sm := newMemStateMachine(t)
 		t.Repeat(rapid.StateMachineActions(sm))

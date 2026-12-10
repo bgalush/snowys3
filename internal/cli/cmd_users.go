@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 
@@ -59,7 +58,7 @@ func newUserListCmd() *cobra.Command {
 					FormatTimestamp(u.CreatedAt),
 				}
 			}
-			return WriteTable(cmd.OutOrStdout(), os.LookupEnv, []string{"NAME", "KIND", "ROLE", "STATUS", "CREATED"}, rows)
+			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "KIND", "ROLE", "STATUS", "CREATED"}, rows)
 		},
 	}
 
@@ -206,7 +205,7 @@ func newUserDeleteCmd() *cobra.Command {
 }
 
 func authenticatedClient(cmd *cobra.Command, cFlags *clientFlagValues) (ClientConfig, *ControlPlaneClient, error) {
-	cfg, err := ResolveClientConfig(cmd.Flags(), cFlags, os.LookupEnv, false)
+	cfg, err := ResolveClientConfig(cmd.Flags(), cFlags, lookupEnv(cmd), false)
 	if err != nil {
 		return ClientConfig{}, nil, err
 	}
@@ -231,7 +230,7 @@ func renderUserDetail(cmd *cobra.Command, format OutputFormat, u apiUser) error 
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, u)
 	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"NAME", u.Username},
 		{"ID", strconv.FormatInt(u.ID, 10)},
 		{"KIND", u.Kind},

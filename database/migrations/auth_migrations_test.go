@@ -9,6 +9,7 @@ import (
 )
 
 func TestAuthMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
+	t.Parallel()
 	conn, ctx := openMigrationTestDB(t)
 
 	migrator := db.Migrator{DB: conn, Migrations: All}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -92,7 +91,7 @@ func newKeyListCmd() *cobra.Command {
 					FormatTimestamp(k.CreatedAt),
 				}
 			}
-			return WriteTable(cmd.OutOrStdout(), os.LookupEnv, []string{"ACCESS_KEY", "NAME", "GRANTS", "EXPIRES", "CREATED"}, rows)
+			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"ACCESS_KEY", "NAME", "GRANTS", "EXPIRES", "CREATED"}, rows)
 		},
 	}
 
@@ -169,7 +168,7 @@ func newKeyCreateCmd() *cobra.Command {
 			}
 
 			if save {
-				profileName, err := saveKeyToActiveProfile(os.LookupEnv, cfg, resp.Credential.AccessKeyID, resp.SecretAccessKey)
+				profileName, err := saveKeyToActiveProfile(lookupEnv(cmd), cfg, resp.Credential.AccessKeyID, resp.SecretAccessKey)
 				if err != nil {
 					return err
 				}
@@ -181,7 +180,7 @@ func newKeyCreateCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, resp)
 			}
-			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 				{"ACCESS_KEY", resp.Credential.AccessKeyID},
 				{"SECRET_ACCESS_KEY", resp.SecretAccessKey},
 				{"NAME", resp.Credential.Name},
@@ -349,7 +348,7 @@ func newTokenListCmd() *cobra.Command {
 					FormatTimestamp(t.CreatedAt),
 				}
 			}
-			return WriteTable(cmd.OutOrStdout(), os.LookupEnv, []string{"TOKEN_ID", "NAME", "EXPIRES", "LAST_USED", "CREATED"}, rows)
+			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"TOKEN_ID", "NAME", "EXPIRES", "LAST_USED", "CREATED"}, rows)
 		},
 	}
 
@@ -389,7 +388,7 @@ func newTokenCreateCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, resp)
 			}
-			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 				{"TOKEN_ID", resp.TokenInfo.TokenID},
 				{"NAME", resp.TokenInfo.Name},
 				{"TOKEN", resp.Token},
@@ -448,7 +447,7 @@ func newTokenUpdateCmd() *cobra.Command {
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, tok)
 			}
-			return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 				{"TOKEN_ID", tok.TokenID},
 				{"NAME", tok.Name},
 				{"EXPIRES", FormatOptionalTimestamp(tok.ExpiresAt)},
@@ -602,7 +601,7 @@ func renderKeyDetail(cmd *cobra.Command, format OutputFormat, cred apiS3Credenti
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, cred)
 	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"ACCESS_KEY", cred.AccessKeyID},
 		{"NAME", cred.Name},
 		{"GRANTS", summarizeGrants(cred.Grants)},

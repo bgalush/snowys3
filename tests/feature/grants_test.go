@@ -14,6 +14,7 @@ import (
 	"github.com/bgalush/snowys3/database/factories"
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 )
@@ -211,6 +212,8 @@ func TestBucketGrantsConcurrentUpsertRace(t *testing.T) {
 		Dev:                     true,
 		DefaultBucketType:       storage.StorageCAS,
 		AllowMemberBucketCreate: true,
+		SQLiteSyncOff:           true,
+		TemplateDB:              testutil.MustTemplateDBBytes(t),
 	})
 	if err != nil {
 		t.Fatalf("bootstrap.New: %v", err)
@@ -218,9 +221,6 @@ func TestBucketGrantsConcurrentUpsertRace(t *testing.T) {
 	t.Cleanup(func() { _ = app.Close() })
 
 	baseCtx := app.Context(context.Background())
-	if err := bootstrap.Migrate(baseCtx, app); err != nil {
-		t.Fatalf("bootstrap.Migrate: %v", err)
-	}
 
 	owner := models.User{Username: "alice", Kind: models.KindHuman, Role: models.RoleMember}
 	if err := model.Create(baseCtx, &owner); err != nil {

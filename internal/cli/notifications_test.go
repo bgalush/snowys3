@@ -18,6 +18,7 @@ import (
 	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/internal/server"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
 
 func lookupFromMap(m map[string]string) func(string) (string, bool) {
@@ -117,14 +118,18 @@ func TestBucketNotificationAndWebhookDeliveriesCLILive(t *testing.T) {
 
 	allowHTTP := true
 	srv, err := server.New(ctx, server.Config{
-		DataDir:                t.TempDir(),
-		Dev:                    true,
-		HashingRounds:          hash.MinRounds,
-		BootstrapAdminUsername: "admin",
-		BootstrapAdminPassword: "cli-notif-password-123",
-		WebhookAllowHTTP:       &allowHTTP,
-		WebhookAllowedCIDRs:    []string{"127.0.0.0/8", "::1/128"},
-		WebhookBackoffs:        []time.Duration{0, 10 * time.Millisecond},
+		DataDir:                  t.TempDir(),
+		Dev:                      true,
+		HashingRounds:            hash.MinRounds,
+		DisableBackgroundWorkers: true,
+		DisableShutdownBackup:    true,
+		SQLiteSyncOff:            true,
+		TemplateDB:               testutil.MustTemplateDBBytes(t),
+		BootstrapAdminUsername:   "admin",
+		BootstrapAdminPassword:   "cli-notif-password-123",
+		WebhookAllowHTTP:         &allowHTTP,
+		WebhookAllowedCIDRs:      []string{"127.0.0.0/8", "::1/128"},
+		WebhookBackoffs:          []time.Duration{0, 10 * time.Millisecond},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -162,7 +167,7 @@ func TestBucketNotificationAndWebhookDeliveriesCLILive(t *testing.T) {
 		if time.Now().After(readyDeadline) {
 			t.Fatalf("server not ready at %s/snowy/readyz", serverURL)
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 
 	// Login to isolated profile.

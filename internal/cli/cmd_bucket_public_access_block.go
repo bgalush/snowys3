@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 
 	"github.com/spf13/cobra"
@@ -159,7 +158,7 @@ func renderBucketPublicAccessBlockResult(cmd *cobra.Command, format OutputFormat
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, res)
 	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), os.LookupEnv, [][2]string{
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"BUCKET", sanitizeDisplayText(res.Bucket)},
 		{"BLOCK_PUBLIC_ACLS", strconv.FormatBool(res.BlockPublicAcls)},
 		{"IGNORE_PUBLIC_ACLS", strconv.FormatBool(res.IgnorePublicAcls)},

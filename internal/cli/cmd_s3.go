@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -73,7 +72,7 @@ type s3Runtime struct {
 }
 
 func (r *s3Runtime) connect(cmd *cobra.Command) (S3ClientConfig, *s3.Client, func(), error) {
-	cfg, err := ResolveS3ClientConfig(cmd.Flags(), r.flags, os.LookupEnv)
+	cfg, err := ResolveS3ClientConfig(cmd.Flags(), r.flags, lookupEnv(cmd))
 	if err != nil {
 		return S3ClientConfig{}, nil, nil, err
 	}
@@ -85,7 +84,7 @@ func (r *s3Runtime) connect(cmd *cobra.Command) (S3ClientConfig, *s3.Client, fun
 }
 
 func (r *s3Runtime) connectWithHTTP(cmd *cobra.Command) (S3ClientConfig, *s3.Client, *httpClientCloser, error) {
-	cfg, err := ResolveS3ClientConfig(cmd.Flags(), r.flags, os.LookupEnv)
+	cfg, err := ResolveS3ClientConfig(cmd.Flags(), r.flags, lookupEnv(cmd))
 	if err != nil {
 		return S3ClientConfig{}, nil, nil, err
 	}
@@ -180,7 +179,7 @@ func newS3LsCmd(rt *s3Runtime) *cobra.Command {
 		Args:              cobra.MaximumNArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, os.LookupEnv)
+			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
 			if err != nil {
 				return err
 			}
@@ -422,7 +421,7 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, os.LookupEnv)
+			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
 			if err != nil {
 				return err
 			}

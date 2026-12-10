@@ -19,6 +19,7 @@ import (
 	"go.laravel.com/hash"
 
 	"github.com/bgalush/snowys3/internal/server"
+	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/internal/webhook"
 )
 
@@ -142,13 +143,17 @@ func TestWebhookCLILiveCRUDTestAndRoleCatalog(t *testing.T) {
 
 	allowHTTP := true
 	srv, err := server.New(ctx, server.Config{
-		DataDir:                t.TempDir(),
-		Dev:                    true,
-		HashingRounds:          hash.MinRounds,
-		BootstrapAdminUsername: "admin",
-		BootstrapAdminPassword: "cli-admin-password-123",
-		WebhookAllowHTTP:       &allowHTTP,
-		WebhookAllowedCIDRs:    []string{"127.0.0.0/8", "::1/128"},
+		DataDir:                  t.TempDir(),
+		Dev:                      true,
+		HashingRounds:            hash.MinRounds,
+		DisableBackgroundWorkers: true,
+		DisableShutdownBackup:    true,
+		SQLiteSyncOff:            true,
+		TemplateDB:               testutil.MustTemplateDBBytes(t),
+		BootstrapAdminUsername:   "admin",
+		BootstrapAdminPassword:   "cli-admin-password-123",
+		WebhookAllowHTTP:         &allowHTTP,
+		WebhookAllowedCIDRs:      []string{"127.0.0.0/8", "::1/128"},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -186,7 +191,7 @@ func TestWebhookCLILiveCRUDTestAndRoleCatalog(t *testing.T) {
 		if time.Now().After(readyDeadline) {
 			t.Fatalf("server not ready at %s after 20s", addr)
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 
 	// Login as admin.

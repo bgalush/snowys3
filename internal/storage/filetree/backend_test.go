@@ -18,18 +18,13 @@ import (
 	"testing"
 	"time"
 
-	laravel "go.laravel.com"
-	"go.laravel.com/config"
-	"go.laravel.com/console"
-	"go.laravel.com/crypt"
 	"go.laravel.com/db"
-	"go.laravel.com/db/sqlite"
 
-	"github.com/bgalush/snowys3/database/migrations"
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/storage/quota"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
 
 type testHarness struct {
@@ -51,28 +46,7 @@ func openMigratedTestApp(t *testing.T, dataDir string) (context.Context, layout.
 		t.Fatalf("dirs.Ensure: %v", err)
 	}
 
-	lcfg := config.Default()
-	lcfg.App.Env = config.Local
-	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
-	lcfg.App.BasePath = dirs.DataDir
-	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
-	lcfg.Cache.Store = "memory"
-
-	app, err := laravel.New(laravel.Options{
-		Env:        config.NewEnv(nil),
-		Config:     lcfg,
-		Drivers:    []db.Driver{sqlite.Driver},
-		Migrations: migrations.All,
-	})
-	if err != nil {
-		t.Fatalf("laravel.New: %v", err)
-	}
-	t.Cleanup(func() { _ = app.Close() })
-
-	ctx := app.Context(context.Background())
-	if err := app.Call(ctx, console.New(nil, io.Discard, io.Discard), "migrate", "--force"); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
+	_, ctx := testutil.OpenMigratedApp(t, dirs.DataDir, dirs.DBPath())
 	return ctx, dirs
 }
 
@@ -165,6 +139,7 @@ func assertStagingClean(t *testing.T, bucketDir string) {
 }
 
 func TestBucketLifecycleAndStagingExclusion(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t, false)
 
 	// Invalid bucket name & invalid storage types.
@@ -291,6 +266,7 @@ func TestBucketLifecycleAndStagingExclusion(t *testing.T) {
 }
 
 func TestSymlinkEscapeAndNameTooLong(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t, true)
 	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "sec"}); err != nil {
 		t.Fatalf("CreateBucket: %v", err)
@@ -349,6 +325,7 @@ func TestSymlinkEscapeAndNameTooLong(t *testing.T) {
 }
 
 func TestFileVsDirectoryConflicts(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t, true)
 	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "conf"}); err != nil {
 		t.Fatalf("CreateBucket: %v", err)
@@ -404,6 +381,7 @@ func TestFileVsDirectoryConflicts(t *testing.T) {
 }
 
 func TestCorruptedAndMissingFileOnDisk(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t, true)
 	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "corrupt"}); err != nil {
 		t.Fatalf("CreateBucket: %v", err)
@@ -435,6 +413,7 @@ func TestCorruptedAndMissingFileOnDisk(t *testing.T) {
 }
 
 func TestConcurrentPerKeyLockingAndPreconditions(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t, true)
 	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "race"}); err != nil {
 		t.Fatalf("CreateBucket: %v", err)
@@ -523,6 +502,7 @@ func TestConcurrentPerKeyLockingAndPreconditions(t *testing.T) {
 }
 
 func TestMultipartAssemblyValidationAndCleanup(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t, false)
 	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "mp-bucket"}); err != nil {
 		t.Fatalf("CreateBucket: %v", err)
@@ -671,6 +651,7 @@ func TestMultipartAssemblyValidationAndCleanup(t *testing.T) {
 }
 
 func TestRenameObjectRollbackAndDirtyScanFallback(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t, true)
 	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "ren"}); err != nil {
 		t.Fatalf("CreateBucket: %v", err)
@@ -797,6 +778,7 @@ func TestRenameObjectRollbackAndDirtyScanFallback(t *testing.T) {
 }
 
 func TestCopyObjectUploadPartCopyAndListing(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t, true)
 	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "srcb"}); err != nil {
 		t.Fatalf("CreateBucket(srcb): %v", err)
@@ -933,6 +915,7 @@ func TestCopyObjectUploadPartCopyAndListing(t *testing.T) {
 }
 
 func TestQuotaAndListMultipartUploads(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t, true)
 	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{
 		Name:       "qbucket",
@@ -1005,6 +988,7 @@ func TestQuotaAndListMultipartUploads(t *testing.T) {
 }
 
 func TestFiletreeSymlinkBucketRootRejected(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t, true)
 	outsideDir := t.TempDir()
 	sentinel := filepath.Join(outsideDir, "sentinel.txt")
@@ -1060,6 +1044,7 @@ func TestFiletreeSymlinkBucketRootRejected(t *testing.T) {
 }
 
 func TestFiletreeMultipartCompletionQuotaAndFailedPartPreservation(t *testing.T) {
+	t.Parallel()
 	// DiskMaxBytes fits part 1 (5 MiB) + part 2 (64B), but NOT an additional 5 MiB + 64B concatenated temp file.
 	diskCap := int64(storage.MinMultipartPartSize) + 1024
 	h := newTestHarness(t, true, quota.Config{DiskMaxBytes: diskCap})
@@ -1207,6 +1192,7 @@ func (r *blockingReader) Read(p []byte) (int, error) {
 }
 
 func TestFiletreeConcurrentOverlappingUploadPartNoDeadlock(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t, true)
 	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "mp-race"}); err != nil {
 		t.Fatalf("CreateBucket: %v", err)
@@ -1331,6 +1317,7 @@ func TestFiletreeConcurrentOverlappingUploadPartNoDeadlock(t *testing.T) {
 }
 
 func TestFiletreeListObjectsV2DelimiterStartAfterCommonPrefix(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t, true)
 	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "delim-ft"}); err != nil {
 		t.Fatalf("CreateBucket: %v", err)
@@ -1356,6 +1343,7 @@ func TestFiletreeListObjectsV2DelimiterStartAfterCommonPrefix(t *testing.T) {
 }
 
 func TestFiletreeConcurrentOverlappingPutObjectNoDeadlock(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t, true)
 	if _, err := h.fb.CreateBucket(h.ctx, storage.CreateBucketInput{Name: "put-race"}); err != nil {
 		t.Fatalf("CreateBucket: %v", err)

@@ -23,6 +23,7 @@ import (
 
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
 
 func testPersistentKey(seed byte) string {
@@ -68,17 +69,21 @@ func startManagedServer(t *testing.T, dataDir string, dev bool, secretKey string
 	ctx, cancel := context.WithCancel(context.Background())
 
 	cfg := server.Config{
-		DataDir:            dataDir,
-		ListenAddr:         addr,
-		SecretKey:          secretKey,
-		PreviousSecretKeys: prevKeys,
-		Dev:                dev,
-		BootstrapStderr:    &bootBuf,
-		WorkerConcurrency:  2,
-		HashingRounds:      hash.MinRounds,
-		DefaultBucketType:  storage.StorageCAS,
-		ShutdownTimeout:    5 * time.Second,
-		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DataDir:                  dataDir,
+		ListenAddr:               addr,
+		SecretKey:                secretKey,
+		PreviousSecretKeys:       prevKeys,
+		Dev:                      dev,
+		BootstrapStderr:          &bootBuf,
+		WorkerConcurrency:        2,
+		HashingRounds:            hash.MinRounds,
+		DisableBackgroundWorkers: true,
+		DisableShutdownBackup:    true,
+		SQLiteSyncOff:            true,
+		TemplateDB:               testutil.MustTemplateDBBytes(t),
+		DefaultBucketType:        storage.StorageCAS,
+		ShutdownTimeout:          5 * time.Second,
+		Logger:                   slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	if bootstrapAdmin {
 		cfg.BootstrapAdminUsername = "admin"
@@ -119,7 +124,7 @@ func startManagedServer(t *testing.T, dataDir string, dev bool, secretKey string
 				return ms
 			}
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 	t.Fatalf("server at %s did not become ready in time", ms.baseURL)
 	return nil

@@ -1,35 +1,35 @@
 # Verify fail-fast server config validation and restore non-TTY confirmation guards.
 
 env SNOWY_SERVER_SECRET_KEY_FILE=$WORK/missing-secret.txt
-! exec snowy serve
+! snowy serve
 stderr 'SNOWY_SERVER_SECRET_KEY_FILE'
 
 env SNOWY_SERVER_SECRET_KEY_FILE=
-! exec snowy serve --tls-cert=$WORK/cert.pem
+! snowy serve --tls-cert=$WORK/cert.pem
 stderr '--tls-cert and --tls-key'
 
-! exec snowy serve --public-url=https://console.s3.example.test --s3-domain=s3.example.test
+! snowy serve --public-url=https://console.s3.example.test --s3-domain=s3.example.test
 stderr 'subdomain of s3-domain'
 
 # Invalid --watch flag and SNOWY_SERVER_WATCH env fail fast at config validation.
-! exec snowy serve --watch '*,photos'
+! snowy serve --watch '*,photos'
 stderr 'invalid watch'
 
 env SNOWY_SERVER_WATCH=Bad_Bucket
-! exec snowy serve
+! snowy serve
 stderr 'invalid watch'
 env SNOWY_SERVER_WATCH=
 
 # Explicit --watch targeting a nonexistent bucket fails fast before binding listener.
-! exec snowy serve --data-dir=$WORK/watchdata --watch missing-bucket
+! snowy serve --data-dir=$WORK/watchdata --watch missing-bucket
 stderr 'watch target bucket does not exist'
 
 # Non-TTY restore without -y fails immediately naming -y without hanging on stdin.
-! exec snowy restore snap.sqlite --data-dir=$WORK/data
+! snowy restore snap.sqlite --data-dir=$WORK/data
 stderr '-y'
 
 # Missing snapshot file fails cleanly.
-! exec snowy restore missing.sqlite --data-dir=$WORK/data -y
+! snowy restore missing.sqlite --data-dir=$WORK/data -y
 stderr 'missing.sqlite'
 
 -- snap.sqlite --

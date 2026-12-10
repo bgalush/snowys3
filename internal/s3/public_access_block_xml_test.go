@@ -11,6 +11,7 @@ import (
 )
 
 func TestParseAndMarshalPublicAccessBlockXML(t *testing.T) {
+	t.Parallel()
 	validCases := []struct {
 		name string
 		xml  string
@@ -105,6 +106,7 @@ func TestParseAndMarshalPublicAccessBlockXML(t *testing.T) {
 }
 
 func TestMarshalPolicyStatusXML(t *testing.T) {
+	t.Parallel()
 	body, err := s3.MarshalPolicyStatusXML(true)
 	if err != nil {
 		t.Fatalf("MarshalPolicyStatusXML(true): %v", err)

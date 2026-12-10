@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -52,7 +51,7 @@ func (rt *s3Runtime) completeS3URI(cmd *cobra.Command, toComplete string) ([]str
 	ctx, cancel := context.WithTimeout(baseCtx, s3CompletionTimeout)
 	defer cancel()
 
-	cfg, err := ResolveS3ClientConfig(cmd.Flags(), rt.flags, os.LookupEnv)
+	cfg, err := ResolveS3ClientConfig(cmd.Flags(), rt.flags, lookupEnv(cmd))
 	if err != nil {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}

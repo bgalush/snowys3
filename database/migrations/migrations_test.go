@@ -29,7 +29,7 @@ func openMigrationTestDB(t *testing.T) (*db.DB, context.Context) {
 	t.Helper()
 
 	dbPath := filepath.ToSlash(filepath.Join(t.TempDir(), "migrations.sqlite"))
-	conn, err := db.Open(db.Config{URL: "sqlite://" + dbPath}, sqlite.Driver)
+	conn, err := db.Open(db.Config{URL: "sqlite://" + dbPath + "?_pragma=synchronous(0)"}, sqlite.Driver)
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -39,6 +39,7 @@ func openMigrationTestDB(t *testing.T) (*db.DB, context.Context) {
 }
 
 func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
+	t.Parallel()
 	conn, ctx := openMigrationTestDB(t)
 
 	fkEnabled, err := db.SelectOne[int](ctx, "PRAGMA foreign_keys")
@@ -714,6 +715,7 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 }
 
 func TestStorageMigrationsRoundTripAndFresh(t *testing.T) {
+	t.Parallel()
 	conn, ctx := openMigrationTestDB(t)
 
 	migrator := db.Migrator{DB: conn, Migrations: All}
@@ -807,6 +809,7 @@ func TestStorageMigrationsRoundTripAndFresh(t *testing.T) {
 }
 
 func TestMigration0004UpgradeFromV010AndRoundTrip(t *testing.T) {
+	t.Parallel()
 	conn, ctx := openMigrationTestDB(t)
 
 	// Step 1: Migrate only 0001..0003 to simulate a live v0.1.0 SQLite database.
@@ -1068,6 +1071,7 @@ func TestMigration0004UpgradeFromV010AndRoundTrip(t *testing.T) {
 }
 
 func TestMigration0005UpgradeFromV020AndRoundTrip(t *testing.T) {
+	t.Parallel()
 	conn, ctx := openMigrationTestDB(t)
 
 	// Step 1: Migrate only 0001..0004 to simulate a live v0.2.0 SQLite database.
@@ -1282,6 +1286,7 @@ func TestMigration0005UpgradeFromV020AndRoundTrip(t *testing.T) {
 }
 
 func TestMigration0006UpgradeFromV030AndRoundTrip(t *testing.T) {
+	t.Parallel()
 	conn, ctx := openMigrationTestDB(t)
 
 	// Step 1: Migrate only 0001..0005 to simulate a live v0.3.0 SQLite database.
@@ -1520,6 +1525,7 @@ func TestMigration0006UpgradeFromV030AndRoundTrip(t *testing.T) {
 }
 
 func TestMigration0007UpgradeFromV040AndRoundTrip(t *testing.T) {
+	t.Parallel()
 	conn, ctx := openMigrationTestDB(t)
 
 	// Step 1: Migrate only 0001..0006 to simulate a live v0.4.0 SQLite database.
@@ -1842,6 +1848,7 @@ func TestMigration0007UpgradeFromV040AndRoundTrip(t *testing.T) {
 }
 
 func TestMigration0008UpgradeFrom0007AndRoundTrip(t *testing.T) {
+	t.Parallel()
 	conn, ctx := openMigrationTestDB(t)
 
 	// Step 1: Migrate only 0001..0007 to simulate a live v0.6.0/v0.6.1 SQLite database.
@@ -1935,6 +1942,7 @@ func TestMigration0008UpgradeFrom0007AndRoundTrip(t *testing.T) {
 }
 
 func TestMigration0009UpgradeFrom0008AndRoundTrip(t *testing.T) {
+	t.Parallel()
 	conn, ctx := openMigrationTestDB(t)
 
 	// Step 1: Migrate only 0001..0008 to simulate an existing 0008 SQLite database.
@@ -2074,6 +2082,7 @@ func TestMigration0009UpgradeFrom0008AndRoundTrip(t *testing.T) {
 }
 
 func TestMigration0010UpgradeFrom0009AndRoundTrip(t *testing.T) {
+	t.Parallel()
 	conn, ctx := openMigrationTestDB(t)
 
 	// Step 1: Migrate only 0001..0009 to simulate an existing 0009 SQLite database.
@@ -2183,6 +2192,7 @@ func TestMigration0010UpgradeFrom0009AndRoundTrip(t *testing.T) {
 }
 
 func TestMigration0011UpgradeFrom0010AndRoundTrip(t *testing.T) {
+	t.Parallel()
 	conn, ctx := openMigrationTestDB(t)
 
 	// Step 1: Migrate only 0001..0010 to simulate an existing 0010 SQLite database.

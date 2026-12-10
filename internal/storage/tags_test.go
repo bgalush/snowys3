@@ -12,6 +12,7 @@ import (
 )
 
 func TestValidateTagAndLimits(t *testing.T) {
+	t.Parallel()
 	validCases := []struct {
 		name string
 		k, v string
@@ -86,6 +87,7 @@ func TestValidateTagAndLimits(t *testing.T) {
 }
 
 func TestParseTaggingQuery(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		raw     string
@@ -137,6 +139,7 @@ func TestParseTaggingQuery(t *testing.T) {
 }
 
 func TestParseTaggingDirectiveAndJSONRoundTrip(t *testing.T) {
+	t.Parallel()
 	if rep, err := storage.ParseTaggingDirective(""); err != nil || rep {
 		t.Fatalf("ParseTaggingDirective('') = (%v, %v), want (false, nil)", rep, err)
 	}

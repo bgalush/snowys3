@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +26,7 @@ import (
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/storage/memory"
 	"github.com/bgalush/snowys3/internal/storage/quota"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
 
 type engineHarness struct {
@@ -47,11 +47,13 @@ func newEngineHarness(t *testing.T, start time.Time) *engineHarness {
 		t.Fatalf("dirs.Ensure: %v", err)
 	}
 
+	testutil.SeedSQLiteDB(t, dirs.DBPath())
+
 	lcfg := config.Default()
 	lcfg.App.Env = config.Local
 	lcfg.App.Key = crypt.GenerateKey(crypt.AES256CBC)
 	lcfg.App.BasePath = dirs.DataDir
-	lcfg.Database.URL = "sqlite://" + filepath.ToSlash(dirs.DBPath())
+	lcfg.Database.URL = testutil.SQLiteURL(dirs.DBPath())
 	lcfg.Cache.Store = "memory"
 
 	client := laraveltest.New(t, laravel.Options{
@@ -59,7 +61,7 @@ func newEngineHarness(t *testing.T, start time.Time) *engineHarness {
 		Config:     lcfg,
 		Drivers:    []db.Driver{sqlite.Driver},
 		Migrations: migrations.All,
-	}, laraveltest.RefreshDatabase)
+	})
 	client.TravelTo(start.UTC())
 
 	gate := sqlitex.NewWriterGate()
@@ -116,6 +118,7 @@ func (h *engineHarness) mustPutObject(t *testing.T, bucket, key string, body []b
 }
 
 func TestEngineCurrentExpirationDaysAndDateAllBackends(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageFiletree, storage.StorageMemory} {
@@ -206,6 +209,7 @@ func TestEngineCurrentExpirationDaysAndDateAllBackends(t *testing.T) {
 }
 
 func TestEngineVersionedExpirationInsertsDeleteMarker(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {
@@ -330,6 +334,7 @@ func TestEngineVersionedExpirationInsertsDeleteMarker(t *testing.T) {
 }
 
 func TestEngineExpiredObjectDeleteMarker(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {
@@ -413,6 +418,7 @@ func TestEngineExpiredObjectDeleteMarker(t *testing.T) {
 }
 
 func TestEngineNoncurrentVersionExpirationAndRetention(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {
@@ -528,6 +534,7 @@ func TestEngineNoncurrentVersionExpirationAndRetention(t *testing.T) {
 }
 
 func TestEngineAbortIncompleteMultipartUploadAllBackends(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageFiletree, storage.StorageMemory} {
@@ -631,6 +638,7 @@ func TestEngineAbortIncompleteMultipartUploadAllBackends(t *testing.T) {
 }
 
 func TestEngineFiltersDisabledRulesAndMultiRuleDedup(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageFiletree, storage.StorageMemory} {
@@ -770,6 +778,7 @@ func TestEngineFiltersDisabledRulesAndMultiRuleDedup(t *testing.T) {
 }
 
 func TestEngineDryRunMatchesLiveRunExactly(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {
@@ -903,6 +912,7 @@ func TestEngineDryRunMatchesLiveRunExactly(t *testing.T) {
 }
 
 func TestEngineBoundedPaginationMaxActionsAndRunAll(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	h := newEngineHarness(t, t0)
 
@@ -1055,6 +1065,7 @@ func (s *interceptingLifecycleStore) ListLifecycleObjectPage(ctx context.Context
 }
 
 func TestEngineCurrentExpirationSkipsConcurrentlyOverwrittenObject(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
 
 	for _, tc := range []struct {
@@ -1135,6 +1146,7 @@ func TestEngineCurrentExpirationSkipsConcurrentlyOverwrittenObject(t *testing.T)
 }
 
 func TestEngineNoncurrentExpirationSkipsLockedVersionsAndExpiresAfterUnlock(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {
@@ -1295,6 +1307,7 @@ func TestEngineNoncurrentExpirationSkipsLockedVersionsAndExpiresAfterUnlock(t *t
 }
 
 func TestEngineNoncurrentExpirationHandlesConcurrentLockRace(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 9, 15, 0, 0, 0, 0, time.UTC)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {
@@ -1355,6 +1368,7 @@ func TestEngineNoncurrentExpirationHandlesConcurrentLockRace(t *testing.T) {
 }
 
 func TestEngineCurrentExpirationOnLockedBucketInsertsDeleteMarker(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 9, 20, 0, 0, 0, 0, time.UTC)
 
 	for _, kind := range []storage.StorageType{storage.StorageCAS, storage.StorageMemory} {

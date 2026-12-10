@@ -13,6 +13,7 @@ import (
 )
 
 func TestNormalizeContentType(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		in   string
 		want string
@@ -31,6 +32,7 @@ func TestNormalizeContentType(t *testing.T) {
 }
 
 func TestNormalizeAndValidateUserMetadata(t *testing.T) {
+	t.Parallel()
 	gotEmpty, err := storage.NormalizeAndValidateUserMetadata(nil)
 	if err != nil {
 		t.Fatalf("nil meta err = %v", err)
@@ -82,6 +84,7 @@ func TestNormalizeAndValidateUserMetadata(t *testing.T) {
 }
 
 func TestNormalizeETagAndComputeMultipartETag(t *testing.T) {
+	t.Parallel()
 	etagCases := []struct {
 		raw  string
 		want string
@@ -128,6 +131,7 @@ func TestNormalizeETagAndComputeMultipartETag(t *testing.T) {
 }
 
 func TestRangeParsingAndResolution(t *testing.T) {
+	t.Parallel()
 	// 0-byte object rejects all range requests with ErrInvalidRange.
 	for _, spec := range []string{"bytes=0-0", "bytes=0-", "bytes=-1", "0-0"} {
 		if _, err := storage.ParseByteRange(spec, 0); !errors.Is(err, storage.ErrInvalidRange) {
@@ -231,6 +235,7 @@ func TestRangeParsingAndResolution(t *testing.T) {
 }
 
 func TestEvaluatePreconditions(t *testing.T) {
+	t.Parallel()
 	baseTime := time.Date(2026, 12, 6, 10, 0, 5, 900_000_000, time.UTC) // truncated to 10:00:05
 	obj := &storage.Object{
 		ETag:      "abc123",

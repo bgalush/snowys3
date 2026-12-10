@@ -30,6 +30,7 @@ import (
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/services"
+	"github.com/bgalush/snowys3/tests"
 )
 
 type toggleSink struct {
@@ -179,7 +180,7 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 	// Prod defaults: AuditLevel=mutations, AuditMode=best-effort, LogFormat=json.
 	var prodLog syncBuffer
 	var prodAudit syncBuffer
-	prodSrv, err := server.New(t.Context(), server.Config{
+	prodSrv, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		Dev:               false,
@@ -208,7 +209,7 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 	}
 
 	// Dev defaults: AuditLevel=off, LogFormat=text.
-	devSrv, err := server.New(t.Context(), server.Config{
+	devSrv, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:   hash.MinRounds,
 		DataDir:         t.TempDir(),
 		Dev:             true,
@@ -231,7 +232,7 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 
 	// hmac PII redaction MUST fail startup without a persistent --secret-key (both prod and dev).
 	for _, dev := range []bool{false, true} {
-		_, err := server.New(t.Context(), server.Config{
+		_, err := tests.NewServer(t, t.Context(), server.Config{
 			HashingRounds:     hash.MinRounds,
 			DataDir:           t.TempDir(),
 			Dev:               dev,
@@ -247,7 +248,7 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 	}
 
 	// Invalid log level/format rejected eagerly.
-	if _, err := server.New(t.Context(), server.Config{
+	if _, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:   hash.MinRounds,
 		DataDir:         t.TempDir(),
 		Dev:             true,
@@ -256,7 +257,7 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected error for invalid LogLevel")
 	}
-	if _, err := server.New(t.Context(), server.Config{
+	if _, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:   hash.MinRounds,
 		DataDir:         t.TempDir(),
 		Dev:             true,
@@ -275,7 +276,7 @@ func TestControlPlaneAuditTraceparentTrustedIPAndZeroSecretLeakage(t *testing.T)
 	var bootBuf bytes.Buffer
 
 	secretKey, _ := newTestMasterKey(t)
-	srv, err := server.New(t.Context(), server.Config{
+	srv, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:     hash.MinRounds,
 		DataDir:           t.TempDir(),
 		SecretKey:         secretKey,
@@ -410,7 +411,7 @@ func TestControlPlaneStrictModePreMutation503ProbeExemptionAndMultiSinkQuorum(t 
 	sinkB := &toggleSink{name: "stdout"}
 	var bootBuf bytes.Buffer
 
-	srv, err := server.New(t.Context(), server.Config{
+	srv, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:   hash.MinRounds,
 		DataDir:         t.TempDir(),
 		BootstrapStderr: &bootBuf,
@@ -514,7 +515,7 @@ func TestBestEffortFailOpenAndFileSinkReopen(t *testing.T) {
 	auditPath := filepath.Join(dir, "audit-logs", "audit.jsonl")
 	var bootBuf bytes.Buffer
 
-	srv, err := server.New(t.Context(), server.Config{
+	srv, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:   hash.MinRounds,
 		DataDir:         filepath.Join(dir, "data"),
 		BootstrapStderr: &bootBuf,
@@ -591,7 +592,7 @@ func TestBestEffortFailOpenAndFileSinkReopen(t *testing.T) {
 	failSink := &toggleSink{name: "file"}
 	var failBoot bytes.Buffer
 	var failLog syncBuffer
-	beSrv, err := server.New(t.Context(), server.Config{
+	beSrv, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:   hash.MinRounds,
 		DataDir:         filepath.Join(dir, "data-be"),
 		BootstrapStderr: &failBoot,
@@ -637,7 +638,7 @@ func TestBackgroundMutatorsAuditAndStrictPauseGuard(t *testing.T) {
 	var logBuf syncBuffer
 	var bootBuf bytes.Buffer
 
-	srv, err := server.New(t.Context(), server.Config{
+	srv, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:   hash.MinRounds,
 		DataDir:         t.TempDir(),
 		BootstrapStderr: &bootBuf,
@@ -820,7 +821,7 @@ func TestAuditWebhookSinkRoutingAndStatusRedaction(t *testing.T) {
 			if tc.logPath != "" {
 				logPath = filepath.Join(dir, tc.logPath)
 			}
-			srv, err := server.New(t.Context(), server.Config{
+			srv, err := tests.NewServer(t, t.Context(), server.Config{
 				HashingRounds:       hash.MinRounds,
 				DataDir:             filepath.Join(dir, "data"),
 				BootstrapStderr:     &bootBuf,
@@ -861,7 +862,7 @@ func TestAuditWebhookSinkRoutingAndStatusRedaction(t *testing.T) {
 	}
 
 	// Production server rejects http:// audit webhook URL without AllowHTTP.
-	if _, err := server.New(t.Context(), server.Config{
+	if _, err := tests.NewServer(t, t.Context(), server.Config{
 		HashingRounds:   hash.MinRounds,
 		DataDir:         t.TempDir(),
 		AuditLevel:      "mutations",

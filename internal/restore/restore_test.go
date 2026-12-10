@@ -23,25 +23,24 @@ import (
 	"github.com/bgalush/snowys3/internal/restore"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/services"
 )
 
 func setupMigratedStore(t *testing.T, dirs layout.Dirs) (*laravel.App, context.Context, *storage.Store) {
 	t.Helper()
 	app, err := bootstrap.New(bootstrap.Config{
-		DataDir:    dirs.DataDir,
-		DBDir:      dirs.DBDir,
-		CASDir:     dirs.CASDir,
-		BucketsDir: dirs.BucketsDir,
-		BackupDir:  dirs.BackupDir,
-		Dev:        true,
+		DataDir:       dirs.DataDir,
+		DBDir:         dirs.DBDir,
+		CASDir:        dirs.CASDir,
+		BucketsDir:    dirs.BucketsDir,
+		BackupDir:     dirs.BackupDir,
+		Dev:           true,
+		SQLiteSyncOff: true,
+		TemplateDB:    testutil.MustTemplateDBBytes(t),
 	})
 	if err != nil {
 		t.Fatalf("bootstrap.New: %v", err)
-	}
-	if err := bootstrap.Migrate(context.Background(), app); err != nil {
-		_ = app.Close()
-		t.Fatalf("bootstrap.Migrate: %v", err)
 	}
 	ctx := app.Context(context.Background())
 	svc := services.From(ctx)
@@ -63,6 +62,7 @@ func md5Hex(b []byte) string {
 }
 
 func TestRestoreLockEnforcementAndInvalidSnapshotsDoNotTouchLiveDB(t *testing.T) {
+	t.Parallel()
 	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("layout.Resolve: %v", err)
@@ -195,6 +195,7 @@ func TestRestoreLockEnforcementAndInvalidSnapshotsDoNotTouchLiveDB(t *testing.T)
 }
 
 func TestRestorePreRestoreBackupCapturesWALAndHandlesCorruptLiveDB(t *testing.T) {
+	t.Parallel()
 	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("layout.Resolve: %v", err)
@@ -319,6 +320,7 @@ func TestRestorePreRestoreBackupCapturesWALAndHandlesCorruptLiveDB(t *testing.T)
 }
 
 func TestRestoreFullReconciliationAcrossMemoryCASAndFiletree(t *testing.T) {
+	t.Parallel()
 	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("layout.Resolve: %v", err)
@@ -728,6 +730,7 @@ func TestRestoreFullReconciliationAcrossMemoryCASAndFiletree(t *testing.T) {
 }
 
 func TestRestoreSecurityContainmentAndQuotedPath(t *testing.T) {
+	t.Parallel()
 	t.Run("rejects tampered snapshot with traversal filetree bucket name", func(t *testing.T) {
 		dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
 		if err != nil {
@@ -987,6 +990,7 @@ func TestRestoreSecurityContainmentAndQuotedPath(t *testing.T) {
 }
 
 func TestRestoreReconcilesVersionedCASQuotasAndPromotesLatest(t *testing.T) {
+	t.Parallel()
 	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("layout.Resolve: %v", err)

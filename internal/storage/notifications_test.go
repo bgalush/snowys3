@@ -12,6 +12,7 @@ import (
 )
 
 func TestNormalizeAndValidateNotificationConfig(t *testing.T) {
+	t.Parallel()
 	// Empty rules is valid (clears configuration).
 	empty, err := storage.NormalizeAndValidateNotificationConfig(storage.NotificationConfig{})
 	if err != nil {
@@ -137,6 +138,7 @@ func TestNormalizeAndValidateNotificationConfig(t *testing.T) {
 }
 
 func TestNotificationRuleMatching(t *testing.T) {
+	t.Parallel()
 	rule := storage.NotificationRule{
 		ID:         "r1",
 		TargetName: "ops",
@@ -166,6 +168,7 @@ func TestNotificationRuleMatching(t *testing.T) {
 }
 
 func TestBucketNotificationPersistenceAllBackends(t *testing.T) {
+	t.Parallel()
 	h := newRouterHarness(t)
 	ctx := h.ctx
 	store := h.store

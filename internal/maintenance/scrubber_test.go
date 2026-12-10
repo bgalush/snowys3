@@ -22,6 +22,7 @@ import (
 )
 
 func TestScrubberCASValidCorruptedMissingAndHealed(t *testing.T) {
+	t.Parallel()
 	env := newMaintenanceTestEnv(t)
 
 	if _, err := env.casB.CreateBucket(env.ctx, storage.CreateBucketInput{
@@ -133,6 +134,7 @@ func TestScrubberCASValidCorruptedMissingAndHealed(t *testing.T) {
 }
 
 func TestScrubberFiletreeDetectsBitRotAndSkipsOutOfBandEdits(t *testing.T) {
+	t.Parallel()
 	env := newMaintenanceTestEnv(t)
 
 	if _, err := env.ftB.CreateBucket(env.ctx, storage.CreateBucketInput{
@@ -256,6 +258,7 @@ func TestScrubberFiletreeDetectsBitRotAndSkipsOutOfBandEdits(t *testing.T) {
 }
 
 func TestScrubberOrdersByOldestLastVerifiedAtNullsFirst(t *testing.T) {
+	t.Parallel()
 	env := newMaintenanceTestEnv(t)
 
 	if _, err := env.casB.CreateBucket(env.ctx, storage.CreateBucketInput{
@@ -357,6 +360,7 @@ func TestScrubberOrdersByOldestLastVerifiedAtNullsFirst(t *testing.T) {
 }
 
 func TestScrubberBudgetPacingAndCancellation(t *testing.T) {
+	t.Parallel()
 	if got := BytesPerSecond(0, time.Minute); got != 0 {
 		t.Fatalf("BytesPerSecond(0, 1m) = %v, want 0", got)
 	}
@@ -439,6 +443,7 @@ func TestScrubberBudgetPacingAndCancellation(t *testing.T) {
 }
 
 func TestCASScrubberDoesNotClobberConcurrentHealing(t *testing.T) {
+	t.Parallel()
 	env := newMaintenanceTestEnv(t)
 
 	if _, err := env.casB.CreateBucket(env.ctx, storage.CreateBucketInput{
