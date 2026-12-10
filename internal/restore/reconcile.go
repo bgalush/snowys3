@@ -110,8 +110,16 @@ func reconcileStagedDB(ctx context.Context, stagedPath string, dirs layout.Dirs,
 		return err
 	}
 
-	if _, err := db.Exec(dbCtx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+	cp, err := db.SelectOne[struct {
+		Busy         int `db:"busy"`
+		Log          int `db:"log"`
+		Checkpointed int `db:"checkpointed"`
+	}](dbCtx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	if err != nil {
 		return fmt.Errorf("checkpoint staged database: %w", err)
+	}
+	if cp.Busy != 0 {
+		return fmt.Errorf("checkpoint staged database: wal_checkpoint(TRUNCATE) busy (%d/%d frames checkpointed)", cp.Checkpointed, cp.Log)
 	}
 	if err := stagedDB.Close(); err != nil {
 		return fmt.Errorf("close staged database: %w", err)

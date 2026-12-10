@@ -115,6 +115,95 @@ func TestRestoreSchemaVersionDowngradeAndForeignKeyValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects snapshot missing migrations table or carrying incompatible pre-v1 migrations", func(t *testing.T) {
+		dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("layout.Resolve: %v", err)
+		}
+		app, ctx, _ := setupMigratedStore(t, dirs)
+		mgr, err := backups.New(backups.Config{Dirs: dirs, DevMode: true})
+		if err != nil {
+			t.Fatalf("backups.New: %v", err)
+		}
+		snap, err := mgr.Create(ctx)
+		if err != nil {
+			t.Fatalf("mgr.Create: %v", err)
+		}
+		_ = app.Close()
+
+		baseSnapPath := filepath.Join(dirs.BackupDir, snap.Name)
+		rawSnap, err := os.ReadFile(baseSnapPath)
+		if err != nil {
+			t.Fatalf("read snap: %v", err)
+		}
+
+		// Case 1: Missing migrations table.
+		noMigPath := filepath.Join(t.TempDir(), "no-migrations.sqlite")
+		if err := os.WriteFile(noMigPath, rawSnap, 0o600); err != nil {
+			t.Fatalf("write no-migrations snap: %v", err)
+		}
+		noMigDB, err := sql.Open("sqlite", noMigPath)
+		if err != nil {
+			t.Fatalf("open noMigDB: %v", err)
+		}
+		if _, err := noMigDB.Exec("DROP TABLE migrations"); err != nil {
+			_ = noMigDB.Close()
+			t.Fatalf("drop migrations: %v", err)
+		}
+		_ = noMigDB.Close()
+
+		if _, err := restore.Run(context.Background(), restore.Options{
+			SnapshotFile: noMigPath,
+			Dirs:         dirs,
+		}); !errors.Is(err, restore.ErrUnsupportedSchemaVersion) {
+			t.Fatalf("restore.Run(missing migrations) err = %v, want ErrUnsupportedSchemaVersion", err)
+		}
+
+		// Case 2: Incompatible pre-v1 migration history with user_version=0.
+		preV1Path := filepath.Join(t.TempDir(), "pre-v1.sqlite")
+		if err := os.WriteFile(preV1Path, rawSnap, 0o600); err != nil {
+			t.Fatalf("write pre-v1 snap: %v", err)
+		}
+		preV1DB, err := sql.Open("sqlite", preV1Path)
+		if err != nil {
+			t.Fatalf("open preV1DB: %v", err)
+		}
+		if _, err := preV1DB.Exec("PRAGMA user_version = 0; DELETE FROM migrations; INSERT INTO migrations (migration, batch) VALUES ('0001_01_01_000000_create_framework_tables', 1)"); err != nil {
+			_ = preV1DB.Close()
+			t.Fatalf("seed pre-v1 migrations: %v", err)
+		}
+		_ = preV1DB.Close()
+
+		if _, err := restore.Run(context.Background(), restore.Options{
+			SnapshotFile: preV1Path,
+			Dirs:         dirs,
+		}); !errors.Is(err, restore.ErrUnsupportedSchemaVersion) {
+			t.Fatalf("restore.Run(pre-v1 migrations) err = %v, want ErrUnsupportedSchemaVersion", err)
+		}
+
+		// Case 3: Baseline already recorded in migrations table but user_version=0 (stale/inconsistent header).
+		staleVerPath := filepath.Join(t.TempDir(), "stale-version.sqlite")
+		if err := os.WriteFile(staleVerPath, rawSnap, 0o600); err != nil {
+			t.Fatalf("write stale-version snap: %v", err)
+		}
+		staleDB, err := sql.Open("sqlite", staleVerPath)
+		if err != nil {
+			t.Fatalf("open staleDB: %v", err)
+		}
+		if _, err := staleDB.Exec("PRAGMA user_version = 0"); err != nil {
+			_ = staleDB.Close()
+			t.Fatalf("set user_version=0: %v", err)
+		}
+		_ = staleDB.Close()
+
+		if _, err := restore.Run(context.Background(), restore.Options{
+			SnapshotFile: staleVerPath,
+			Dirs:         dirs,
+		}); !errors.Is(err, restore.ErrUnsupportedSchemaVersion) {
+			t.Fatalf("restore.Run(inconsistent user_version=0) err = %v, want ErrUnsupportedSchemaVersion", err)
+		}
+	})
+
 	t.Run("rejects snapshot failing PRAGMA foreign_key_check without touching live DB", func(t *testing.T) {
 		dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
 		if err != nil {

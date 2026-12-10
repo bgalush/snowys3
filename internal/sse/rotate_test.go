@@ -214,24 +214,37 @@ func TestRotateDatabaseKeysMultiBatchAndIdempotent(t *testing.T) {
 	insertCred(3, credCurrent, "current-session-token")
 	insertCred(4, credPlain, "legacy-plain-session-token")
 	insertCred(5, credOld1, "")
+	// Also seed a legacy pre-v1 bare (unprefixed) session_token on a current-secret row.
+	bareSec, err := credCurrent.EncodeSecret("SNOWYKEY0006", 1, "secret-material-0006")
+	if err != nil {
+		t.Fatalf("EncodeSecret 6: %v", err)
+	}
+	if _, err := db.Exec(ctx, `
+		INSERT INTO s3_credentials (id, user_id, name, access_key_id, secret_access_key, session_token, grants, created_at, updated_at)
+		VALUES (6, 1, 'cred-6', 'SNOWYKEY0006', ?, 'legacy-bare-session-token', '[]', ?, ?)
+	`, bareSec, now, now); err != nil {
+		t.Fatalf("insert cred 6: %v", err)
+	}
+	expectedCreds = append(expectedCreds, credExpect{accessKey: "SNOWYKEY0006", rawSecret: "secret-material-0006", rawToken: "legacy-bare-session-token"})
 
 	// Rotate with small batchSize=2 to exercise multi-batch pagination & WriterGate release.
-	// Cred 4 (legacy plain: secret + plain: session_token) MUST be upgraded to encv1: alongside old1/old2!
+	// Cred 4 (legacy plain: secret + plain: session_token) and Cred 6 (legacy bare session_token)
+	// MUST both be upgraded to encv1: alongside old1/old2!
 	res, err := sse.RotateDatabaseKeys(ctx, gate, ringRotate, credRewrapper, 2)
 	if err != nil {
 		t.Fatalf("RotateDatabaseKeys: %v", err)
 	}
-	if res.RewrappedBlobs != 4 || res.RewrappedCredentials != 4 || res.SkippedCurrent != 2 {
-		t.Fatalf("RotateResult = %+v, want {RewrappedBlobs:4 RewrappedCredentials:4 SkippedCurrent:2}", res)
+	if res.RewrappedBlobs != 4 || res.RewrappedCredentials != 5 || res.SkippedCurrent != 2 {
+		t.Fatalf("RotateResult = %+v, want {RewrappedBlobs:4 RewrappedCredentials:5 SkippedCurrent:2}", res)
 	}
 
-	// Second pass is completely idempotent: 0 rewrapped, all 10 encrypted rows (5 blobs + 5 creds) skipped.
+	// Second pass is completely idempotent: 0 rewrapped, all 11 encrypted rows (5 blobs + 6 creds) skipped.
 	res2, err := sse.RotateDatabaseKeys(ctx, gate, ringRotate, credRewrapper, 2)
 	if err != nil {
 		t.Fatalf("RotateDatabaseKeys pass 2: %v", err)
 	}
-	if res2.RewrappedBlobs != 0 || res2.RewrappedCredentials != 0 || res2.SkippedCurrent != 10 {
-		t.Fatalf("RotateResult pass 2 = %+v, want {RewrappedBlobs:0 RewrappedCredentials:0 SkippedCurrent:10}", res2)
+	if res2.RewrappedBlobs != 0 || res2.RewrappedCredentials != 0 || res2.SkippedCurrent != 11 {
+		t.Fatalf("RotateResult pass 2 = %+v, want {RewrappedBlobs:0 RewrappedCredentials:0 SkippedCurrent:11}", res2)
 	}
 
 	// Verify EVERY blob DEK decrypts using ringCurrent ALONE (previous keys removed!).

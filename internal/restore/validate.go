@@ -142,13 +142,36 @@ func verifySchemaVersion(ctx context.Context, conn *sql.DB) (int, error) {
 			ErrUnsupportedSchemaVersion, snapVersion, targetVersion,
 		)
 	}
-	if err := verifyMigrationsTable(ctx, conn, snapVersion, targetVersion); err != nil {
+	if err := verifyMigrationsTable(ctx, conn); err != nil {
 		return 0, err
 	}
 	return snapVersion, nil
 }
 
-func verifyMigrationsTable(ctx context.Context, conn *sql.DB, snapVersion, targetVersion int) error {
+func verifyPostMigrationSchemaVersion(ctx context.Context, stagedPath string, targetVersion int) error {
+	conn, err := sql.Open("sqlite", sqliteReadOnlyDSN(stagedPath))
+	if err != nil {
+		return fmt.Errorf("migrate staged snapshot: reopen sqlite: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	var afterVersion int
+	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&afterVersion); err != nil {
+		return fmt.Errorf("migrate staged snapshot: read PRAGMA user_version: %w", err)
+	}
+	if afterVersion != targetVersion {
+		return fmt.Errorf(
+			"migrate staged snapshot: %w: expected PRAGMA user_version=%d after migration, got %d",
+			ErrUnsupportedSchemaVersion, targetVersion, afterVersion,
+		)
+	}
+	if err := conn.Close(); err != nil {
+		return fmt.Errorf("migrate staged snapshot: close sqlite: %w", err)
+	}
+	return nil
+}
+
+func verifyMigrationsTable(ctx context.Context, conn *sql.DB) error {
 	var count int
 	if err := conn.QueryRowContext(ctx, `
 		SELECT COUNT(*)
@@ -158,7 +181,7 @@ func verifyMigrationsTable(ctx context.Context, conn *sql.DB, snapVersion, targe
 		return fmt.Errorf("validate snapshot: inspect migrations table: %w", err)
 	}
 	if count == 0 {
-		return nil
+		return fmt.Errorf("validate snapshot: %w: snapshot is missing the migrations table", ErrUnsupportedSchemaVersion)
 	}
 
 	rows, err := conn.QueryContext(ctx, "SELECT migration FROM migrations ORDER BY id ASC")
@@ -181,9 +204,9 @@ func verifyMigrationsTable(ctx context.Context, conn *sql.DB, snapVersion, targe
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("validate snapshot: iterate migrations table: %w", err)
 	}
-	if len(unknown) > 0 && snapVersion >= targetVersion {
+	if len(unknown) > 0 {
 		return fmt.Errorf(
-			"validate snapshot: %w: snapshot contains unknown newer migration(s): %s",
+			"validate snapshot: %w: snapshot contains unsupported migration(s): %s",
 			ErrUnsupportedSchemaVersion, strings.Join(unknown, ", "),
 		)
 	}

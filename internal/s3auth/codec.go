@@ -140,18 +140,30 @@ func (c *SecretCodec) EncodeSessionToken(accessKeyID string, userID int64, rawTo
 	return encodeValue(c.hasPersistentKey, c.currentSessionKey, sessionTokenAAD(userID, accessKeyID), rawToken)
 }
 
-// DecodeSessionToken decodes a stored session_token value. Callers MUST zero the
-// returned byte slice with clear(token) immediately after constant-time comparison.
+// DecodeSessionToken decodes a stored session_token value, handling encv1:
+// (failing closed without a persistent key), plain:, and legacy unprefixed
+// session tokens. Callers MUST zero the returned byte slice with clear(token)
+// immediately after constant-time comparison.
 func (c *SecretCodec) DecodeSessionToken(accessKeyID string, userID int64, stored string) ([]byte, error) {
-	if c == nil {
-		return decodeValue(false, nil, nil, sessionTokenAAD(userID, accessKeyID), stored)
+	if stored == "" {
+		return nil, ErrInvalidSecretFormat
 	}
-	return decodeValue(c.hasPersistentKey, c.currentSessionKey, c.previousSessionKeys, sessionTokenAAD(userID, accessKeyID), stored)
+	if strings.HasPrefix(stored, encV1Prefix) {
+		if c == nil {
+			return decodeValue(false, nil, nil, sessionTokenAAD(userID, accessKeyID), stored)
+		}
+		return decodeValue(c.hasPersistentKey, c.currentSessionKey, c.previousSessionKeys, sessionTokenAAD(userID, accessKeyID), stored)
+	}
+	if raw, ok := strings.CutPrefix(stored, plainPrefix); ok {
+		return []byte(raw), nil
+	}
+	// Legacy pre-v1 rows stored session_token bare without a plain: prefix.
+	return []byte(stored), nil
 }
 
-// ReencodeSessionToken upgrades a legacy plain: session_token or re-wraps a
-// previous-key encv1: session_token onto the current persistent key. An empty
-// stored value returns ("", false, nil) without rotation.
+// ReencodeSessionToken upgrades a legacy plain: or unprefixed session_token, or
+// re-wraps a previous-key encv1: session_token, onto the current persistent key.
+// An empty stored value returns ("", false, nil) without rotation.
 func (c *SecretCodec) ReencodeSessionToken(accessKeyID string, userID int64, stored string) (newStored string, rotated bool, err error) {
 	if c == nil || !c.hasPersistentKey || c.currentSessionKey == nil {
 		return "", false, ErrMissingSecretKey
@@ -159,7 +171,17 @@ func (c *SecretCodec) ReencodeSessionToken(accessKeyID string, userID int64, sto
 	if stored == "" {
 		return "", false, nil
 	}
-	return reencodeValue(c.hasPersistentKey, c.currentSessionKey, c.previousSessionKeys, sessionTokenAAD(userID, accessKeyID), stored)
+	if strings.HasPrefix(stored, encV1Prefix) || strings.HasPrefix(stored, plainPrefix) {
+		return reencodeValue(c.hasPersistentKey, c.currentSessionKey, c.previousSessionKeys, sessionTokenAAD(userID, accessKeyID), stored)
+	}
+	// Legacy pre-v1 bare session_token: upgrade in-place to encv1:.
+	plaintext := []byte(stored)
+	defer clear(plaintext)
+	sealed, err := sealValue(c.currentSessionKey, sessionTokenAAD(userID, accessKeyID), plaintext)
+	if err != nil {
+		return "", false, err
+	}
+	return sealed, true, nil
 }
 
 func encodeValue(hasPersistentKey bool, current cipher.AEAD, aad []byte, raw string) (string, error) {

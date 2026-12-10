@@ -484,8 +484,8 @@ func TestEncryptionRotateAPIUpgradesLegacyPlainCredentialsAndSessionTokens(t *te
 	}
 
 	ctx1 := srvUnkeyed.App.Context(t.Context())
-	if _, err := db.Exec(ctx1, `UPDATE s3_credentials SET session_token = 'plain:legacy-sts-tok' WHERE access_key_id = ?`, keyResp.Credential.AccessKeyID); err != nil {
-		t.Fatalf("seed legacy plain session_token: %v", err)
+	if _, err := db.Exec(ctx1, `UPDATE s3_credentials SET session_token = 'legacy-bare-sts-tok' WHERE access_key_id = ?`, keyResp.Credential.AccessKeyID); err != nil {
+		t.Fatalf("seed legacy bare session_token: %v", err)
 	}
 	if err := srvUnkeyed.Close(); err != nil {
 		t.Fatalf("close unkeyed server: %v", err)
@@ -543,7 +543,7 @@ func TestEncryptionRotateAPIUpgradesLegacyPlainCredentialsAndSessionTokens(t *te
 		t.Fatalf("DecodeSecret = (%q, %v), want %q", string(decSec), err, keyResp.SecretAccessKey)
 	}
 	clear(decSec)
-	if err := loaded.VerifySessionToken("legacy-sts-tok"); err != nil {
+	if err := loaded.VerifySessionToken("legacy-bare-sts-tok"); err != nil {
 		t.Fatalf("VerifySessionToken after upgrade: %v", err)
 	}
 }

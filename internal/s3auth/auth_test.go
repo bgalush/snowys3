@@ -271,6 +271,19 @@ func TestSecretCodecLifecycleAndRotation(t *testing.T) {
 	if err != nil || string(gotUpgTok) != "raw-session-token" {
 		t.Fatalf("codec2NoPrev.DecodeSessionToken(upgTok) = (%q, %v), want raw-session-token", gotUpgTok, err)
 	}
+	// Legacy bare (unprefixed) session_token remains decodable and upgrades cleanly to encv1:.
+	gotBareTok, err := codec2NoPrev.DecodeSessionToken("SNOWYABC", 42, "legacy-bare-sts-token")
+	if err != nil || string(gotBareTok) != "legacy-bare-sts-token" {
+		t.Fatalf("DecodeSessionToken(bare) = (%q, %v), want legacy-bare-sts-token", gotBareTok, err)
+	}
+	upgBare, bareUpg, err := codec2NoPrev.ReencodeSessionToken("SNOWYABC", 42, "legacy-bare-sts-token")
+	if err != nil || !bareUpg || !strings.HasPrefix(upgBare, "encv1:") {
+		t.Fatalf("ReencodeSessionToken(bare) = (%q, %v, %v), want upgraded encv1:", upgBare, bareUpg, err)
+	}
+	gotUpgBare, err := codec2NoPrev.DecodeSessionToken("SNOWYABC", 42, upgBare)
+	if err != nil || string(gotUpgBare) != "legacy-bare-sts-token" {
+		t.Fatalf("DecodeSessionToken(upgBare) = (%q, %v), want legacy-bare-sts-token", gotUpgBare, err)
+	}
 }
 
 func TestLookupCredentialAndSessionToken(t *testing.T) {

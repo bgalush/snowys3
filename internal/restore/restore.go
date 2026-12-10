@@ -162,11 +162,15 @@ func executeLockedRestore(ctx context.Context, opts Options, summary *Summary) (
 		return *summary, err
 	}
 
-	if snapVersion < currentSchemaVersion() {
+	targetVersion := currentSchemaVersion()
+	if snapVersion < targetVersion {
 		if err := migrateStagedDB(ctx, tmpPath); err != nil {
 			return *summary, fmt.Errorf("migrate staged snapshot: %w", err)
 		}
 		removeStagedSidecars(dbRoot, tmpName)
+		if err := verifyPostMigrationSchemaVersion(ctx, tmpPath, targetVersion); err != nil {
+			return *summary, err
+		}
 	}
 
 	if err := reconcileStagedDB(ctx, tmpPath, opts.Dirs, summary); err != nil {
@@ -380,18 +384,19 @@ func choosePreRestoreBackupName(dbRoot *os.Root, dbName string, now time.Time) (
 }
 
 func installSnapshot(dbRoot *os.Root, tmpName, dbName, dbDir string) error {
-	for _, sidecar := range []string{dbName + "-wal", dbName + "-shm"} {
-		if err := dbRoot.Remove(sidecar); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove stale sqlite sidecar %s: %w", sidecar, err)
-		}
-	}
-
 	if err := layout.TightenFileIfExists(filepath.Join(dbDir, tmpName)); err != nil {
 		return fmt.Errorf("tighten staged snapshot permissions: %w", err)
 	}
 	if err := syncRootFile(dbRoot, tmpName); err != nil {
 		return fmt.Errorf("sync staged snapshot: %w", err)
 	}
+
+	for _, sidecar := range []string{dbName + "-wal", dbName + "-shm"} {
+		if err := dbRoot.Remove(sidecar); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove stale sqlite sidecar %s: %w", sidecar, err)
+		}
+	}
+
 	if err := dbRoot.Rename(tmpName, dbName); err != nil {
 		return fmt.Errorf("install restored snapshot: %w", err)
 	}
