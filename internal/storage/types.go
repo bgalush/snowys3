@@ -106,6 +106,9 @@ func (e BlobEncoding) String() string {
 	return string(e)
 }
 
+// ObjectOwnershipBucketOwnerEnforced is SnowyS3's supported S3 object ownership mode.
+const ObjectOwnershipBucketOwnerEnforced = "BucketOwnerEnforced"
+
 type Bucket struct {
 	ID                  int64
 	Name                string
@@ -120,6 +123,7 @@ type Bucket struct {
 	PublicAccessBlock   *PublicAccessBlock
 	WebsiteConfig       *WebsiteConfig
 	NotificationConfig  string
+	OwnershipControls   string // "" (unset/deleted) | "BucketOwnerEnforced"
 	LifecycleJSON       string
 	MaxBytes            int64
 	MaxObjects          int64

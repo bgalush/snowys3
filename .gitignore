@@ -35,3 +35,7 @@ go.work.sum
 /site/public/
 /site/resources/
 /site/.hugo_build.lock
+
+# Python bytecode (Ceph s3-tests pytest plugin)
+__pycache__/
+*.py[cod]

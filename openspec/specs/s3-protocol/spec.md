@@ -57,15 +57,41 @@ The S3 router SHALL accept path-style requests (`/{bucket}/{key}`) and, with `--
 - **THEN** the trusted-proxy response emits an `https://<bucket>.s3.example.test/...` `Location`, whereas the untrusted peer's `X-Forwarded-Proto` is ignored and yields `http://<bucket>.s3.example.test/...`
 
 ### Requirement: Atomic RenameObject Operation
-The S3 data plane SHALL implement `PUT /{bucket}/{dstKey}?renameObject` with URL-decoded `x-amz-rename-source` (same bucket, rejecting cross-bucket or `?versionId=` sources, self-rename as a precondition-checked no-op) and `If-Match`/`If-None-Match` preconditions atomically without copying bytes across unversioned `cas`, `filetree`, and `memory` buckets, and MUST reject `RenameObject` on `Enabled` or `Suspended` buckets with `400 InvalidBucketState`.
+The S3 data plane SHALL implement `PUT /{bucket}/{dstKey}?renameObject` with URL-decoded literal same-bucket `x-amz-rename-source` keys (treating any leading `/` as part of the key, rejecting `?versionId=`, and treating self-rename as a precondition-checked no-op) and `If-Match`/`If-None-Match` preconditions atomically without copying bytes across unversioned buckets, rejecting `Enabled` or `Suspended` buckets with `400 InvalidBucketState`.
 
 #### Scenario: RenameObject moves key atomically without copying blob
 - **WHEN** a client sends `PUT /data/final.parquet?renameObject` with `x-amz-rename-source: staging.parquet` on an unversioned bucket
 - **THEN** `final.parquet` points to the original object's payload/metadata, `HeadObject` on `staging.parquet` returns `404 NoSuchKey`, and zero payload bytes are duplicated
 
+#### Scenario: RenameObject treats leading slash in x-amz-rename-source as a literal key
+- **WHEN** a client sends `PUT /data/dst?renameObject` with `x-amz-rename-source: /missing-literal-src` on an unversioned `cas` or `memory` bucket
+- **THEN** the server looks up literal key `/missing-literal-src` in bucket `data` and responds with `404 NoSuchKey` rather than parsing `/bucket/key`
+
 #### Scenario: RenameObject rejected on versioned bucket
 - **WHEN** a client sends `PUT /versioned/dst?renameObject` with `x-amz-rename-source: src` on a bucket whose versioning status is `Enabled` or `Suspended`
 - **THEN** the server rejects the request with `400 InvalidBucketState` and leaves both keys unchanged
+
+### Requirement: Bucket Ownership Controls Protocol Semantics
+Across `cas`, `filetree`, and `memory`, S3 SHALL default buckets to `BucketOwnerEnforced` and implement `GET`/`PUT`/`DELETE /{bucket}?ownershipControls`. `Put`/`Delete` MUST require `admin`/owner RBAC (`403`). `Put` MUST accept only `BucketOwnerEnforced` (`501` for `BucketOwnerPreferred`/`ObjectWriter`, `400 MalformedXML` otherwise); `Delete` MUST clear config idempotently (`204`) so `Get` returns `404 OwnershipControlsNotFoundError` while ACLs stay disabled.
+
+#### Scenario: Owner reads, deletes, and restores BucketOwnerEnforced ownership controls
+- **WHEN** a bucket owner calls `GetBucketOwnershipControls` on a new bucket, calls `DeleteBucketOwnershipControls` twice, calls `GetBucketOwnershipControls` again, and then calls `PutBucketOwnershipControls` with `BucketOwnerEnforced`
+- **THEN** the initial `GetBucketOwnershipControls` returns `200 OK` with `BucketOwnerEnforced`, both deletes return `204 No Content`, the post-delete `GetBucketOwnershipControls` returns `404 OwnershipControlsNotFoundError` (while non-private `PutBucketAcl` still returns `400 AccessControlListNotSupported`), and `PutBucketOwnershipControls` restores `200 OK` with `BucketOwnerEnforced`
+
+#### Scenario: Unsupported ownership modes and unauthorized mutations rejected
+- **WHEN** a bucket owner submits `BucketOwnerPreferred` or `ObjectWriter` to `PutBucketOwnershipControls`, or a non-owner collaborator calls `PutBucketOwnershipControls` or `DeleteBucketOwnershipControls`
+- **THEN** unsupported ACL-enabling modes fail with `501 NotImplemented` and unauthorized callers receive `403 AccessDenied`
+
+### Requirement: Idempotent CompleteMultipartUpload Retries
+Across `cas`, `filetree`, and `memory`, `CompleteMultipartUpload` SHALL support bounded in-memory idempotent retries when a recently completed `UploadId` is re-submitted with identical bucket, key, parts, checksum headers, and preconditions, returning `200 OK` with matching `ETag`, `VersionId`, and checksums without re-emitting notifications. Retries MUST validate `SSE-C` keys, return `404 NoSuchUpload` on mismatches, and invalidate on object or bucket mutation.
+
+#### Scenario: Identical CompleteMultipartUpload retry returns matching ETag and checksum without duplicate notification
+- **WHEN** a client completes a multipart upload with a SHA-256 checksum and immediately retries `CompleteMultipartUpload` with the same `UploadId`, parts, and checksum headers
+- **THEN** the retry returns `200 OK` with the exact same `ETag` and `ChecksumSHA256` without duplicating storage writes or firing a second `s3:ObjectCreated:CompleteMultipartUpload` notification
+
+#### Scenario: Mismatched or post-delete CompleteMultipartUpload retry fails with 404 NoSuchUpload
+- **WHEN** a client retries a completed `UploadId` with a different part ETag, or retries after `DeleteObject` removes the completed object
+- **THEN** the server rejects the retry with `404 NoSuchUpload`
 
 ### Requirement: SigV4 Browser POST Object Uploads
 The S3 data plane SHALL support `POST /{bucket}` multipart/form-data uploads authenticated with SigV4 POST policies (`X-Amz-Algorithm=AWS4-HMAC-SHA256`, `policy`, `X-Amz-Signature`), enforcing policy expiration, content-length-range, and field conditions. In `--audit-mode=strict`, `POST /{bucket}` MUST authenticate and parse the target key before emitting `StageIntent` and MUST emit an `S3Authenticate` (`control`) failure audit event if POST policy authentication fails.

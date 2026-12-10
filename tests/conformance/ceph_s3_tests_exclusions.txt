@@ -167,8 +167,11 @@ kms
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------
-# 8. Logging (?logging), Notifications (?notification) & Replication (?replication)
-# Not in the closed subresource allowlist (returns 501 NotImplemented).
+# 8. Logging (?logging), RGW PubSub Notifications & Replication (?replication)
+# Logging and replication are not in the closed subresource allowlist (501
+# NotImplemented). Standard S3 ?notification (<TopicConfiguration>) is supported
+# across cas/filetree/memory and ratcheted in Tigris; upstream Ceph s3-tests
+# pubsub/topic/notification tests target Ceph RGW pubsub extensions.
 # -----------------------------------------------------------------------------
 logging
 notification
@@ -177,10 +180,17 @@ pubsub
 topic
 
 # -----------------------------------------------------------------------------
-# 9. Glacier/Restore, Storage Classes, Tiering & Analytics Subresources
+# 9. Glacier/Restore, Storage Classes, Tiering, Analytics & ACL Ownership Modes
 # Storage class transitions, Glacier restore, inventory, analytics, metrics,
-# accelerate, requestPayment, and Put/DeleteBucketOwnershipControls are out of
-# scope (501 NotImplemented).
+# accelerate, and requestPayment are out of scope (501 NotImplemented).
+# Put/Get/DeleteBucketOwnershipControls is SUPPORTED for BucketOwnerEnforced
+# (new buckets default to BucketOwnerEnforced per post-2023 AWS S3;
+# test_bucket_create_delete_bucket_ownership stays active across cas/filetree).
+# Excluded here:
+# - test_create_bucket_no_ownership_controls: asserts pre-2023 AWS 404 default.
+# - test_put_bucket_ownership_bucket_owner_enforced: requires public-read ACL.
+# - test_put_bucket_ownership_bucket_owner_preferred / object_writer: ACL modes
+#   return 501 NotImplemented by design.
 # -----------------------------------------------------------------------------
 restore
 glacier
@@ -193,7 +203,13 @@ analytics
 metrics
 accelerate
 request_payment
-ownership
+s3tests/functional/test_s3.py::test_create_bucket_no_ownership_controls
+s3tests/functional/test_s3.py::test_create_bucket_bucket_owner_enforced
+s3tests/functional/test_s3.py::test_create_bucket_bucket_owner_preferred
+s3tests/functional/test_s3.py::test_create_bucket_object_writer
+s3tests/functional/test_s3.py::test_put_bucket_ownership_bucket_owner_enforced
+s3tests/functional/test_s3.py::test_put_bucket_ownership_bucket_owner_preferred
+s3tests/functional/test_s3.py::test_put_bucket_ownership_object_writer
 intelligent_tiering
 
 # -----------------------------------------------------------------------------
@@ -253,10 +269,6 @@ dedup
 #   BucketAlreadyExists on duplicate CreateBucket rather than legacy us-east-1
 #   200 OK recreate (and upstream test_bucket_create_exists has an
 #   AttributeError `e.status` bug on any ClientError); nonowner test stays active.
-# - test_multipart_upload / test_multipart_upload_small /
-#   test_multipart_reupload_checksum_and_etag: upstream sends a second
-#   duplicate CompleteMultipartUpload expecting idempotent 200 after deletion;
-#   all other multipart upload & checksum tests stay active.
 # - test_multipart_resend_first_finishes_last: upstream passes duplicate
 #   PartNumber=1 twice in CompleteMultipartUpload, rejected with InvalidPartOrder.
 # - test_multipart_get_part / test_multipart_single_get_part /
@@ -295,9 +307,6 @@ s3tests/functional/test_s3.py::test_bucket_create_exists
 test_bucket_recreate_not_overriding
 s3tests/functional/test_s3.py::test_bucket_list_return_data_versioning
 s3tests/functional/test_s3.py::test_versioning_concurrent_multi_object_delete
-s3tests/functional/test_s3.py::test_multipart_upload
-test_multipart_upload_small
-s3tests/functional/test_s3.py::test_multipart_reupload_checksum_and_etag
 test_multipart_resend_first_finishes_last
 s3tests/functional/test_s3.py::test_multipart_get_part
 s3tests/functional/test_s3.py::test_multipart_single_get_part

@@ -41,7 +41,7 @@ Pull request review automation (`.github/workflows/opencode-review.yml`) SHALL e
 - **THEN** the skipped `synchronize` run does not cancel the in-flight review job
 
 ### Requirement: Mise-Managed Custom ARC Runner Image
-The custom ARC runner image (`docker/actions-runner/Dockerfile`, rebuilt by `.github/workflows/runner-image.yml` on `main` changes to runner files, `mise.toml`, `go.mod`/`go.sum`, or `run_tigris.sh`) SHALL install `mise`, pre-bake all repo-pinned tools from root `mise.toml` plus CI-only `python`, pre-download `GOMODCACHE`, and pre-build the pinned `tigris-s3-compat` binary.
+The custom ARC runner image (`docker/actions-runner/Dockerfile`, rebuilt by `.github/workflows/runner-image.yml` on `main` changes to runner files, `mise.toml`, `go.mod`/`go.sum`, or `run_tigris.sh`) SHALL install `mise`, pre-bake all repo-pinned tools from root `mise.toml`, pre-download `GOMODCACHE`, and pre-build the pinned `tigris-s3-compat` binary.
 
 #### Scenario: Runner image stays synchronized with repository mise manifests and dependencies
 - **WHEN** `mise.toml`, `go.mod`, `go.sum`, or `tests/conformance/run_tigris.sh` is updated on `main`

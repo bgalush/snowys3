@@ -153,6 +153,7 @@ func createBucketsAndGrantsV1(ctx context.Context) error {
 		table.Text("public_access_block_config").Default("")
 		table.Text("website_config").Default("")
 		table.Text("notification_config").Default("")
+		table.Text("ownership_controls").Nullable().Default("BucketOwnerEnforced")
 		table.Timestamps()
 
 		table.Check("buckets_max_bytes_check", "max_bytes >= 0")
@@ -163,6 +164,7 @@ func createBucketsAndGrantsV1(ctx context.Context) error {
 		table.Check("buckets_object_lock_default_days_check", "object_lock_default_days IS NULL OR object_lock_default_days > 0")
 		table.Check("buckets_object_lock_default_years_check", "object_lock_default_years IS NULL OR object_lock_default_years > 0")
 		table.Check("buckets_default_sse_algorithm_check", "default_sse_algorithm IS NULL OR default_sse_algorithm IN ('AES256')")
+		table.Check("buckets_ownership_controls_check", "ownership_controls IS NULL OR ownership_controls IN ('BucketOwnerEnforced')")
 	}); err != nil {
 		return err
 	}

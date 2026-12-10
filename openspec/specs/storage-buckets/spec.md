@@ -14,7 +14,7 @@ The system SHALL support three bucket kinds—`cas` (persistent content-addressa
 - **THEN** the system rejects the request with a validation error and leaves `storage_type` unchanged
 
 ### Requirement: Pure In-RAM State for Memory Buckets
-For `memory` buckets, the system SHALL persist only the `buckets` row in SQLite (ownership, grants, `versioning_status`, `object_lock_*`, `default_sse_algorithm`, `public_access_block_config`, `tags_json`, `lifecycle_json`), storing all object versions, delete markers, tags, HTTP headers, lock/SSE metadata, checksums, `object_parts`, manifests, multiparts, and blobs (`raw`/`aes256gcm-v1`) in Go RAM bounded by `memory_max_bytes` (`403 QuotaExceeded` without eviction).
+For `memory` buckets, the system SHALL persist only the `buckets` row in SQLite (ownership, grants, versioning, Object Lock, SSE, PAB, website, notifications, `ownership_controls`, tags, lifecycle), storing all object versions, delete markers, tags, HTTP headers, lock/SSE metadata, checksums, `object_parts`, manifests, multiparts, and blobs (`raw`/`aes256gcm-v1`) in Go RAM bounded by `memory_max_bytes` (`403 QuotaExceeded` without eviction).
 
 #### Scenario: Memory bucket uploads perform zero disk writes and reset on restart
 - **WHEN** versioned, Object Lock-protected, encrypted (`SSE-S3` or `SSE-C`), checksummed, or multipart objects are uploaded to a `memory` bucket and the server later restarts

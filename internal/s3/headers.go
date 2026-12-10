@@ -121,10 +121,10 @@ func parseCopySourceQuery(queryPart string) (string, error) {
 }
 
 // ParseRenameSource strictly parses an S3 x-amz-rename-source header value for RenameObject
-// within destBucket. It accepts either a URL-encoded key ("dir/file.parquet") or a same-bucket
-// leading-slash path ("/<destBucket>/dir/file.parquet"), rejecting cross-bucket sources,
-// any "?versionId=" or query string, invalid percent-encoding, NUL bytes, invalid UTF-8,
-// and keys exceeding MaxObjectKeyBytes.
+// within destBucket. Per AWS S3 RenameObject semantics, x-amz-rename-source is a URL-encoded
+// literal object key in destBucket (leading slashes are part of the key, not a /bucket/key
+// prefix), rejecting any "?versionId=" or query string, invalid percent-encoding, control
+// characters, NUL bytes, invalid UTF-8, and keys exceeding MaxObjectKeyBytes.
 func ParseRenameSource(raw, destBucket string) (string, error) {
 	if raw == "" || !naming.ValidBucketName(destBucket) {
 		return "", invalidArgError("x-amz-rename-source and destination bucket are required.")
@@ -136,20 +136,7 @@ func ParseRenameSource(raw, destBucket string) (string, error) {
 		return "", invalidArgError("x-amz-rename-source does not support query parameters or versionId.")
 	}
 
-	rawKey := raw
-	if strings.HasPrefix(raw, "/") {
-		rawBucket, remainder, ok := strings.Cut(raw[1:], "/")
-		if !ok || rawBucket == "" || remainder == "" {
-			return "", invalidArgError("x-amz-rename-source with leading slash must be formatted as /bucket/key.")
-		}
-		bucket, err := url.PathUnescape(rawBucket)
-		if err != nil || bucket != destBucket {
-			return "", invalidArgError("x-amz-rename-source must reference the same bucket as the destination.")
-		}
-		rawKey = remainder
-	}
-
-	return decodeAndValidateObjectKey(rawKey, "x-amz-rename-source")
+	return decodeAndValidateObjectKey(raw, "x-amz-rename-source")
 }
 
 func decodeAndValidateObjectKey(rawKey, headerName string) (string, error) {

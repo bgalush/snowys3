@@ -137,7 +137,9 @@ func classifyS3Operation(op string) audit.Category {
 		metrics.S3OpDeleteBucketPolicy,
 		metrics.S3OpGetBucketTagging,
 		metrics.S3OpPutBucketTagging,
-		metrics.S3OpDeleteBucketTagging:
+		metrics.S3OpDeleteBucketTagging,
+		metrics.S3OpPutBucketOwnershipControls,
+		metrics.S3OpDeleteBucketOwnershipControls:
 		return audit.CategoryControl
 
 	case metrics.S3OpPutObject,

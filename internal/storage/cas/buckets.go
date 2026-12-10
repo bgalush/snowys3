@@ -68,6 +68,7 @@ func (b *Backend) CreateBucket(ctx context.Context, in storage.CreateBucketInput
 			"versioning_status":          string(versioningStatus),
 			"object_lock_enabled":        in.ObjectLockEnabled,
 			"public_access_block_config": pabJSON,
+			"ownership_controls":         storage.ObjectOwnershipBucketOwnerEnforced,
 			"max_bytes":                  in.MaxBytes,
 			"max_objects":                in.MaxObjects,
 			"logical_bytes":              int64(0),

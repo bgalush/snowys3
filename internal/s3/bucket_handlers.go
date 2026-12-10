@@ -73,6 +73,9 @@ func (rc *requestContext) handleCreateBucket() error {
 	if err := validateBucketOwnerEnforcedACL(rc.r.Header); err != nil {
 		return err
 	}
+	if err := validateCreateBucketOwnershipHeader(rc.r.Header); err != nil {
+		return err
+	}
 	if err := s3auth.CanCreateBucket(rc.ctx(), cred, rc.svc.Security.AllowMemberBucketCreate); err != nil {
 		return err
 	}
@@ -192,6 +195,19 @@ func (rc *requestContext) handleGetBucketLocation() error {
 	return rc.writeXML(http.StatusOK, BuildLocationConstraint(""))
 }
 
+func validateCreateBucketOwnershipHeader(h http.Header) error {
+	raw := strings.TrimSpace(h.Get("X-Amz-Object-Ownership"))
+	if raw == "" || raw == ObjectOwnershipBucketOwnerEnforced {
+		return nil
+	}
+	switch raw {
+	case "BucketOwnerPreferred", "ObjectWriter":
+		return WrapError(http.StatusNotImplemented, "NotImplemented", "Only BucketOwnerEnforced object ownership is supported.", ErrNotImplemented)
+	default:
+		return invalidArgError("x-amz-object-ownership must be BucketOwnerEnforced, BucketOwnerPreferred, or ObjectWriter.")
+	}
+}
+
 func (rc *requestContext) handleGetBucketOwnershipControls() error {
 	cred, err := requireAuthenticated(rc.svc, rc.verified)
 	if err != nil {
@@ -204,7 +220,56 @@ func (rc *requestContext) handleGetBucketOwnershipControls() error {
 	if err := authorizeAnyAction(rc.ctx(), cred, &bkt, "", false, models.PermManage, models.PermList, models.PermRead); err != nil {
 		return err
 	}
+	if _, err := rc.svc.Store.GetBucketOwnershipControls(rc.ctx(), bkt.Name); err != nil {
+		return err
+	}
 	return rc.writeXML(http.StatusOK, BuildBucketOwnerEnforcedControls())
+}
+
+func (rc *requestContext) handlePutBucketOwnershipControls() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
+		return err
+	}
+	data, err := rc.readAndVerifyBody(MaxConfigXMLBytes, ErrMalformedXML, true)
+	if err != nil {
+		return err
+	}
+	ownership, err := ParseOwnershipControlsXML(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	if err := rc.svc.Store.PutBucketOwnershipControls(rc.ctx(), bkt.Name, ownership); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+func (rc *requestContext) handleDeleteBucketOwnershipControls() error {
+	cred, err := requireAuthenticated(rc.svc, rc.verified)
+	if err != nil {
+		return err
+	}
+	bkt, err := rc.loadBucket(rc.target.Bucket)
+	if err != nil {
+		return err
+	}
+	if err := s3auth.CanManageBucketConfig(rc.ctx(), cred, &bkt); err != nil {
+		return err
+	}
+	if err := rc.svc.Store.DeleteBucketOwnershipControls(rc.ctx(), bkt.Name); err != nil {
+		return err
+	}
+	rc.w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 type accessControlPolicyXML struct {

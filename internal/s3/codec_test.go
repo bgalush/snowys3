@@ -665,7 +665,7 @@ func TestCopyAndRenameSourceParsers(t *testing.T) {
 		t.Fatalf("oversized copy key err = %v, want ErrKeyTooLong", err)
 	}
 
-	// Valid x-amz-rename-source cases
+	// Valid x-amz-rename-source cases (literal URL-encoded keys in the destination bucket)
 	for _, tc := range []struct {
 		raw     string
 		bucket  string
@@ -673,8 +673,10 @@ func TestCopyAndRenameSourceParsers(t *testing.T) {
 	}{
 		{"staging.parquet", "data", "staging.parquet"},
 		{"dir/sub/my%20file%2B1.parquet", "data", "dir/sub/my file+1.parquet"},
-		{"/data/staging.parquet", "data", "staging.parquet"},
-		{"/data/dir/staging.parquet", "data", "dir/staging.parquet"},
+		{"/test-rename-literal-src", "data", "/test-rename-literal-src"},
+		{"/data/staging.parquet", "data", "/data/staging.parquet"},
+		{"/other-bucket/staging.parquet", "data", "/other-bucket/staging.parquet"},
+		{"//data/staging.parquet", "data", "//data/staging.parquet"},
 	} {
 		got, err := s3.ParseRenameSource(tc.raw, tc.bucket)
 		if err != nil || got != tc.wantKey {
@@ -685,10 +687,6 @@ func TestCopyAndRenameSourceParsers(t *testing.T) {
 	// Invalid x-amz-rename-source cases
 	for _, raw := range []string{
 		"",
-		"/other-bucket/staging.parquet",
-		"/data/",
-		"/onlyone",
-		"//data/staging.parquet",
 		"staging.parquet?versionId=null",
 		"staging.parquet?versionId=v1",
 		"staging.parquet?foo=bar",
@@ -1115,6 +1113,46 @@ func TestCORSPreflightAndResponseHeaders(t *testing.T) {
 	} {
 		if _, err := s3.ParseCORSRulesJSON(bad); err == nil {
 			t.Fatalf("ParseCORSRulesJSON(%s) unexpectedly succeeded", bad)
+		}
+	}
+}
+
+func TestParseOwnershipControlsXML(t *testing.T) {
+	t.Parallel()
+
+	got, err := s3.ParseOwnershipControlsXML(strings.NewReader(`<?xml version="1.0" encoding="UTF-8"?>
+<OwnershipControls xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Rule>
+    <ObjectOwnership>BucketOwnerEnforced</ObjectOwnership>
+  </Rule>
+</OwnershipControls>`))
+	if err != nil || got != s3.ObjectOwnershipBucketOwnerEnforced {
+		t.Fatalf("ParseOwnershipControlsXML(BucketOwnerEnforced) = (%q, %v), want (%q, nil)", got, err, s3.ObjectOwnershipBucketOwnerEnforced)
+	}
+
+	for _, mode := range []string{"BucketOwnerPreferred", "ObjectWriter"} {
+		body := fmt.Sprintf(`<OwnershipControls><Rule><ObjectOwnership>%s</ObjectOwnership></Rule></OwnershipControls>`, mode)
+		_, err := s3.ParseOwnershipControlsXML(strings.NewReader(body))
+		apiErr := s3.MapError(err)
+		if !errors.Is(err, s3.ErrNotImplemented) || apiErr == nil || apiErr.Status != http.StatusNotImplemented || apiErr.Code != "NotImplemented" {
+			t.Fatalf("ParseOwnershipControlsXML(%s) = %v (mapped=%+v), want 501 NotImplemented", mode, err, apiErr)
+		}
+	}
+
+	for _, bad := range []string{
+		``,
+		`<WrongRoot/>`,
+		`<OwnershipControls/>`,
+		`<OwnershipControls><Rule/></OwnershipControls>`,
+		`<OwnershipControls><Rule><ObjectOwnership>InvalidMode</ObjectOwnership></Rule></OwnershipControls>`,
+		`<OwnershipControls><Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule></OwnershipControls>`,
+		`<OwnershipControls><Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule><Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule></OwnershipControls>`,
+		`<OwnershipControls><Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership><Extra/></Rule></OwnershipControls>`,
+		`<OwnershipControls>stray<Rule><ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule></OwnershipControls>`,
+		`<OwnershipControls><Rule>stray<ObjectOwnership>BucketOwnerEnforced</ObjectOwnership></Rule></OwnershipControls>`,
+	} {
+		if _, err := s3.ParseOwnershipControlsXML(strings.NewReader(bad)); !errors.Is(err, s3.ErrMalformedXML) {
+			t.Fatalf("ParseOwnershipControlsXML(%q) err = %v, want ErrMalformedXML", bad, err)
 		}
 	}
 }
