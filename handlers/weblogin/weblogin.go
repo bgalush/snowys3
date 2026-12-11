@@ -36,7 +36,7 @@ var (
 )
 
 // SecurityHeaders attaches strict anti-framing, anti-caching, and CSP headers to
-// every Control-Plane browser authentication response (including CSRF 419 rejections).
+// every Control-Plane browser authentication response (including CSRF 403 rejections).
 type SecurityHeaders struct{}
 
 func (SecurityHeaders) Handle(r *web.Request, next web.Next) *web.Response {

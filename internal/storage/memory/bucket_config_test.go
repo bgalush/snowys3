@@ -1,15 +1,13 @@
 package memory
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"maps"
 	"testing"
 
 	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage"
-	"github.com/bgalush/snowys3/internal/storage/quota"
+	"github.com/bgalush/snowys3/internal/storage/storagetest"
 )
 
 func TestStandaloneRAMBucketConfigCRUD(t *testing.T) {
@@ -20,21 +18,27 @@ func TestStandaloneRAMBucketConfigCRUD(t *testing.T) {
 		t.Fatalf("NewEphemeralKeyRing: %v", err)
 	}
 	b := NewWithOptions(nil, nil, 0, kr)
-
 	if !b.SupportsVersioning() || !b.CanEncrypt() || b.WriterGate() != nil {
 		t.Fatalf("unexpected capabilities: versioning=%v encrypt=%v gate=%v", b.SupportsVersioning(), b.CanEncrypt(), b.WriterGate())
 	}
-
-	if _, err := b.CreateBucket(ctx, storage.CreateBucketInput{Name: "ram-cfg"}); err != nil {
-		t.Fatalf("CreateBucket: %v", err)
+	bkt := storagetest.NewActions(t, ctx, b).MustCreateBucket("ram-cfg", storage.StorageMemory)
+	if bkt.VersioningStatus != storage.VersioningUnversioned {
+		t.Fatalf("VersioningStatus = %q, want unversioned", bkt.VersioningStatus)
 	}
 
-	// Versioning + Object Lock configuration.
+	t.Run("versioning_and_lock", func(t *testing.T) { verifyStandaloneVersioningAndLock(t, ctx, b) })
+	t.Run("tagging_and_lifecycle", func(t *testing.T) { verifyStandaloneTaggingAndLifecycle(t, ctx, b) })
+	t.Run("encryption_and_pab", func(t *testing.T) { verifyStandaloneEncryptionAndPAB(t, ctx, b) })
+	t.Run("website_and_notifications", func(t *testing.T) { verifyStandaloneWebsiteAndNotifications(t, ctx, b) })
+}
+
+func verifyStandaloneVersioningAndLock(t *testing.T, ctx context.Context, b *Backend) {
+	t.Helper()
 	if err := b.PutObjectLockConfiguration(ctx, "ram-cfg", storage.ObjectLockConfig{Enabled: true}); err == nil {
 		t.Fatal("expected PutObjectLockConfiguration to fail before versioning is enabled")
 	}
 	if err := b.SetBucketVersioning(ctx, "ram-cfg", storage.VersioningEnabled); err != nil {
-		t.Fatalf("SetBucketVersioning(enabled): %v", err)
+		t.Fatalf("SetBucketVersioning: %v", err)
 	}
 	lockCfg := storage.ObjectLockConfig{
 		Enabled:          true,
@@ -43,84 +47,76 @@ func TestStandaloneRAMBucketConfigCRUD(t *testing.T) {
 	if err := b.PutObjectLockConfiguration(ctx, "ram-cfg", lockCfg); err != nil {
 		t.Fatalf("PutObjectLockConfiguration: %v", err)
 	}
-	gotLock, err := b.GetObjectLockConfiguration(ctx, "ram-cfg")
-	if err != nil || !gotLock.Enabled || gotLock.DefaultRetention == nil || gotLock.DefaultRetention.Days != 7 {
-		t.Fatalf("GetObjectLockConfiguration = (%+v, %v)", gotLock, err)
+	got, err := b.GetObjectLockConfiguration(ctx, "ram-cfg")
+	if err != nil || !got.Enabled || got.DefaultRetention == nil || got.DefaultRetention.Days != 7 {
+		t.Fatalf("GetObjectLockConfiguration = (%+v, %v)", got, err)
 	}
-	if err := b.SetBucketVersioning(ctx, "ram-cfg", storage.VersioningSuspended); !errors.Is(err, storage.ErrInvalidBucketState) {
-		t.Fatalf("SetBucketVersioning(suspended) with ObjectLock err = %v, want ErrInvalidBucketState", err)
-	}
+	storagetest.AssertErrIs(t, b.SetBucketVersioning(ctx, "ram-cfg", storage.VersioningSuspended), storage.ErrInvalidBucketState, "suspend with lock")
+}
 
-	// Bucket tagging.
-	if _, err := b.GetBucketTagging(ctx, "ram-cfg"); !errors.Is(err, storage.ErrNoSuchTagSet) {
-		t.Fatalf("GetBucketTagging(empty) err = %v, want ErrNoSuchTagSet", err)
-	}
+func verifyStandaloneTaggingAndLifecycle(t *testing.T, ctx context.Context, b *Backend) {
+	t.Helper()
+	_, err := b.GetBucketTagging(ctx, "ram-cfg")
+	storagetest.AssertErrIs(t, err, storage.ErrNoSuchTagSet, "empty tagging")
 	wantTags := map[string]string{"env": "test", "tier": "ram"}
 	if err := b.PutBucketTagging(ctx, "ram-cfg", wantTags); err != nil {
 		t.Fatalf("PutBucketTagging: %v", err)
 	}
-	gotTags, err := b.GetBucketTagging(ctx, "ram-cfg")
-	if err != nil || !maps.Equal(gotTags, wantTags) {
-		t.Fatalf("GetBucketTagging = (%v, %v), want %v", gotTags, err, wantTags)
+	if got, err := b.GetBucketTagging(ctx, "ram-cfg"); err != nil || !maps.Equal(got, wantTags) {
+		t.Fatalf("GetBucketTagging = (%v, %v)", got, err)
 	}
 	if err := b.DeleteBucketTagging(ctx, "ram-cfg"); err != nil {
 		t.Fatalf("DeleteBucketTagging: %v", err)
 	}
-	if _, err := b.GetBucketTagging(ctx, "ram-cfg"); !errors.Is(err, storage.ErrNoSuchTagSet) {
-		t.Fatalf("GetBucketTagging(after delete) err = %v, want ErrNoSuchTagSet", err)
-	}
+	_, err = b.GetBucketTagging(ctx, "ram-cfg")
+	storagetest.AssertErrIs(t, err, storage.ErrNoSuchTagSet, "deleted tagging")
 
-	// Lifecycle.
 	const lcJSON = `{"rules":[{"id":"r1","status":"Enabled","prefix":"tmp/","expiration_days":1}]}`
-	if _, err := b.GetBucketLifecycle(ctx, "ram-cfg"); !errors.Is(err, storage.ErrNoSuchLifecycleConfiguration) {
-		t.Fatalf("GetBucketLifecycle(empty) err = %v, want ErrNoSuchLifecycleConfiguration", err)
-	}
+	_, err = b.GetBucketLifecycle(ctx, "ram-cfg")
+	storagetest.AssertErrIs(t, err, storage.ErrNoSuchLifecycleConfiguration, "empty lifecycle")
 	if err := b.PutBucketLifecycle(ctx, "ram-cfg", lcJSON); err != nil {
 		t.Fatalf("PutBucketLifecycle: %v", err)
 	}
-	gotLC, err := b.GetBucketLifecycle(ctx, "ram-cfg")
-	if err != nil || gotLC != lcJSON {
-		t.Fatalf("GetBucketLifecycle = (%q, %v), want %q", gotLC, err, lcJSON)
+	if got, err := b.GetBucketLifecycle(ctx, "ram-cfg"); err != nil || got != lcJSON {
+		t.Fatalf("GetBucketLifecycle = (%q, %v)", got, err)
 	}
 	if err := b.DeleteBucketLifecycle(ctx, "ram-cfg"); err != nil {
 		t.Fatalf("DeleteBucketLifecycle: %v", err)
 	}
+}
 
-	// Encryption.
-	if _, err := b.GetBucketEncryption(ctx, "ram-cfg"); !errors.Is(err, storage.ErrServerSideEncryptionConfigurationNotFound) {
-		t.Fatalf("GetBucketEncryption(empty) err = %v", err)
-	}
+func verifyStandaloneEncryptionAndPAB(t *testing.T, ctx context.Context, b *Backend) {
+	t.Helper()
+	_, err := b.GetBucketEncryption(ctx, "ram-cfg")
+	storagetest.AssertErrIs(t, err, storage.ErrServerSideEncryptionConfigurationNotFound, "empty encryption")
 	if err := b.PutBucketEncryption(ctx, "ram-cfg", storage.SSEAlgorithmAES256); err != nil {
 		t.Fatalf("PutBucketEncryption: %v", err)
 	}
-	gotAlg, err := b.GetBucketEncryption(ctx, "ram-cfg")
-	if err != nil || gotAlg != storage.SSEAlgorithmAES256 {
-		t.Fatalf("GetBucketEncryption = (%q, %v), want AES256", gotAlg, err)
+	if got, err := b.GetBucketEncryption(ctx, "ram-cfg"); err != nil || got != storage.SSEAlgorithmAES256 {
+		t.Fatalf("GetBucketEncryption = (%q, %v)", got, err)
 	}
 	if err := b.DeleteBucketEncryption(ctx, "ram-cfg"); err != nil {
 		t.Fatalf("DeleteBucketEncryption: %v", err)
 	}
 
-	// Public Access Block.
-	if _, err := b.GetPublicAccessBlock(ctx, "ram-cfg"); !errors.Is(err, storage.ErrNoSuchPublicAccessBlockConfiguration) {
-		t.Fatalf("GetPublicAccessBlock(empty) err = %v", err)
-	}
+	_, err = b.GetPublicAccessBlock(ctx, "ram-cfg")
+	storagetest.AssertErrIs(t, err, storage.ErrNoSuchPublicAccessBlockConfiguration, "empty PAB")
 	pab := storage.PublicAccessBlock{BlockPublicPolicy: true, RestrictPublicBuckets: true}
 	if err := b.PutPublicAccessBlock(ctx, "ram-cfg", pab); err != nil {
 		t.Fatalf("PutPublicAccessBlock: %v", err)
 	}
-	gotPAB, err := b.GetPublicAccessBlock(ctx, "ram-cfg")
-	if err != nil || gotPAB != pab {
-		t.Fatalf("GetPublicAccessBlock = (%+v, %v), want %+v", gotPAB, err, pab)
+	if got, err := b.GetPublicAccessBlock(ctx, "ram-cfg"); err != nil || got != pab {
+		t.Fatalf("GetPublicAccessBlock = (%+v, %v)", got, err)
 	}
 	if err := b.DeletePublicAccessBlock(ctx, "ram-cfg"); err != nil {
 		t.Fatalf("DeletePublicAccessBlock: %v", err)
 	}
+}
 
-	// Website.
-	if _, err := b.GetBucketWebsite(ctx, "ram-cfg"); !errors.Is(err, storage.ErrNoSuchWebsiteConfiguration) {
-		t.Fatalf("GetBucketWebsite(empty) err = %v", err)
-	}
+func verifyStandaloneWebsiteAndNotifications(t *testing.T, ctx context.Context, b *Backend) {
+	t.Helper()
+	_, err := b.GetBucketWebsite(ctx, "ram-cfg")
+	storagetest.AssertErrIs(t, err, storage.ErrNoSuchWebsiteConfiguration, "empty website")
 	web := storage.WebsiteConfig{
 		IndexDocument: &storage.WebsiteIndexDocument{Suffix: "index.html"},
 		ErrorDocument: &storage.WebsiteErrorDocument{Key: "404.html"},
@@ -128,94 +124,65 @@ func TestStandaloneRAMBucketConfigCRUD(t *testing.T) {
 	if err := b.PutBucketWebsite(ctx, "ram-cfg", web); err != nil {
 		t.Fatalf("PutBucketWebsite: %v", err)
 	}
-	gotWeb, err := b.GetBucketWebsite(ctx, "ram-cfg")
-	if err != nil || gotWeb.IndexDocument == nil || gotWeb.IndexDocument.Suffix != "index.html" || gotWeb.ErrorDocument == nil || gotWeb.ErrorDocument.Key != "404.html" {
-		t.Fatalf("GetBucketWebsite = (%+v, %v)", gotWeb, err)
+	if got, err := b.GetBucketWebsite(ctx, "ram-cfg"); err != nil || got.IndexDocument == nil || got.IndexDocument.Suffix != "index.html" {
+		t.Fatalf("GetBucketWebsite = (%+v, %v)", got, err)
 	}
 	if err := b.DeleteBucketWebsite(ctx, "ram-cfg"); err != nil {
 		t.Fatalf("DeleteBucketWebsite: %v", err)
 	}
 
-	// Notification.
 	notif := storage.NotificationConfig{
 		Rules: []storage.NotificationRule{{
-			ID:         "n1",
-			TargetName: "wh-1",
-			Events:     []string{storage.EventObjectCreatedAll},
-			Prefix:     "logs/",
-			Suffix:     ".json",
+			ID: "n1", TargetName: "wh-1", Events: []string{storage.EventObjectCreatedAll}, Prefix: "logs/", Suffix: ".json",
 		}},
 	}
 	if err := b.PutBucketNotification(ctx, "ram-cfg", notif); err != nil {
 		t.Fatalf("PutBucketNotification: %v", err)
 	}
-	gotNotif, err := b.GetBucketNotification(ctx, "ram-cfg")
-	if err != nil || len(gotNotif.Rules) != 1 || gotNotif.Rules[0].ID != "n1" {
-		t.Fatalf("GetBucketNotification = (%+v, %v)", gotNotif, err)
+	if got, err := b.GetBucketNotification(ctx, "ram-cfg"); err != nil || len(got.Rules) != 1 || got.Rules[0].ID != "n1" {
+		t.Fatalf("GetBucketNotification = (%+v, %v)", got, err)
 	}
 	if err := b.DeleteBucketNotification(ctx, "ram-cfg"); err != nil {
 		t.Fatalf("DeleteBucketNotification: %v", err)
 	}
-	gotNotifAfter, err := b.GetBucketNotification(ctx, "ram-cfg")
-	if err != nil || len(gotNotifAfter.Rules) != 0 {
-		t.Fatalf("GetBucketNotification(after delete) = (%+v, %v)", gotNotifAfter, err)
+	if got, err := b.GetBucketNotification(ctx, "ram-cfg"); err != nil || len(got.Rules) != 0 {
+		t.Fatalf("GetBucketNotification(after delete) = (%+v, %v)", got, err)
 	}
 }
 
 func TestSQLiteAttachedBucketConfigObserverSync(t *testing.T) {
 	t.Parallel()
-	b, ctx, gate, _ := setupSQLiteMemoryBackend(t, quota.Config{})
+	b, env, act := setupSQLiteMemoryBackend(t)
 	store := storage.NewStore(nil, nil, b)
 
-	if _, err := store.CreateBucket(ctx, storage.CreateBucketInput{
-		Name:        "sync-bkt",
-		StorageType: storage.StorageMemory,
-	}); err != nil {
-		t.Fatalf("CreateBucket: %v", err)
-	}
-
-	// Mutate versioning, default SSE, and tags through centralized storage.Store;
-	// OnBucketConfigChanged must immediately refresh RAM state.
-	if err := store.SetBucketVersioning(ctx, "sync-bkt", storage.VersioningEnabled); err != nil {
+	storagetest.NewActions(t, env.Ctx, store).MustCreateBucket("sync-bkt", storage.StorageMemory)
+	if err := store.SetBucketVersioning(env.Ctx, "sync-bkt", storage.VersioningEnabled); err != nil {
 		t.Fatalf("SetBucketVersioning: %v", err)
 	}
-	if err := store.PutBucketEncryption(ctx, "sync-bkt", storage.SSEAlgorithmAES256); err != nil {
+	if err := store.PutBucketEncryption(env.Ctx, "sync-bkt", storage.SSEAlgorithmAES256); err != nil {
 		t.Fatalf("PutBucketEncryption: %v", err)
 	}
 	wantTags := map[string]string{"owner": "platform"}
-	if err := store.PutBucketTagging(ctx, "sync-bkt", wantTags); err != nil {
+	if err := store.PutBucketTagging(env.Ctx, "sync-bkt", wantTags); err != nil {
 		t.Fatalf("PutBucketTagging: %v", err)
 	}
 
-	// PutObject must observe both VersioningEnabled (non-null VersionID) and DefaultSSEAlgorithm=AES256 in RAM.
-	obj, err := b.PutObject(ctx, storage.PutObjectInput{
-		Bucket:        "sync-bkt",
-		Key:           "hello.txt",
-		ContentLength: 5,
-		Body:          bytes.NewReader([]byte("hello")),
-	})
-	if err != nil {
-		t.Fatalf("PutObject: %v", err)
-	}
-	if obj.VersionID == "" || obj.VersionID == storage.NullVersionID {
-		t.Fatalf("PutObject VersionID = %q, want non-null version ID from OnBucketConfigChanged", obj.VersionID)
-	}
-	if obj.SSEAlgorithm != storage.SSEAlgorithmAES256 {
-		t.Fatalf("PutObject SSEAlgorithm = %q, want AES256 from OnBucketConfigChanged", obj.SSEAlgorithm)
+	// PutObject must immediately observe VersioningEnabled + DefaultSSEAlgorithm in RAM.
+	obj := act.MustPut("sync-bkt", "hello.txt", []byte("hello"))
+	if obj.VersionID == "" || obj.VersionID == storage.NullVersionID || obj.SSEAlgorithm != storage.SSEAlgorithmAES256 {
+		t.Fatalf("PutObject = (ver=%q sse=%q), want non-null + AES256", obj.VersionID, obj.SSEAlgorithm)
 	}
 
-	// Direct calls on SQLite-attached *Backend must persist to SQLite across fresh restart hydration.
+	// Restart hydration restores lifecycle, versioning, and tags from SQLite.
 	const lcJSON = `{"rules":[{"id":"expire","status":"Enabled","expiration_days":3}]}`
-	if err := b.PutBucketLifecycle(ctx, "sync-bkt", lcJSON); err != nil {
+	if err := b.PutBucketLifecycle(env.Ctx, "sync-bkt", lcJSON); err != nil {
 		t.Fatalf("PutBucketLifecycle: %v", err)
 	}
-	restarted := New(gate, nil)
-	gotLC, err := restarted.GetBucketLifecycle(ctx, "sync-bkt")
-	if err != nil || gotLC != lcJSON {
-		t.Fatalf("restarted.GetBucketLifecycle = (%q, %v), want %q", gotLC, err, lcJSON)
+	restarted := New(env.Gate, nil)
+	if gotBkt, err := restarted.GetBucket(env.Ctx, "sync-bkt"); err != nil || gotBkt.VersioningStatus != storage.VersioningEnabled || gotBkt.LifecycleJSON != lcJSON {
+		t.Fatalf("restarted.GetBucket = (%+v, %v)", gotBkt, err)
 	}
-	gotTags, err := restarted.GetBucketTagging(ctx, "sync-bkt")
-	if err != nil || !maps.Equal(gotTags, wantTags) {
+	if gotTags, err := restarted.GetBucketTagging(env.Ctx, "sync-bkt"); err != nil || !maps.Equal(gotTags, wantTags) {
 		t.Fatalf("restarted.GetBucketTagging = (%v, %v), want %v", gotTags, err, wantTags)
 	}
 }

@@ -1,0 +1,95 @@
+# End-to-end testscript for:
+# - `snowy bucket scan` (--dry-run, live durable workflow add, --prune -y guard & prune)
+# - `snowy backup create|list|download|delete` (-y guard)
+# - Full backup -> offline `snowy restore` -> restart with real CAS objects, filetree objects, and vectors
+
+# Enable in-process background queue/workflow workers so durable `bucket scan` runs end-to-end.
+env _SNOWY_TESTSCRIPT_ENABLE_WORKERS=1
+
+# 1. Start persistent server and authenticate.
+exec snowy-bin serve --data-dir=$WORK/data --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+waitready http://127.0.0.1:$PORT
+
+snowy login --addr=http://127.0.0.1:$PORT --username=admin --password=supersecretpass
+snowy key create bs-key --grants=inherit --save
+
+# 2. Seed CAS bucket with an object and a vector index, plus a filetree bucket.
+snowy bucket create casbkt --type=cas
+snowy bucket create ftbkt --type=filetree
+
+snowy s3 cp cas.txt s3://casbkt/hello.txt
+snowy bucket vectors index create casbkt --dimension 3 --metric cosine
+snowy bucket vectors put casbkt --key vec-1 --vector '[1, 0, 0]' --metadata '{"tag":"keep"}'
+
+# 3. Drop two out-of-band files into the filetree bucket directory and reconcile via `snowy bucket scan`.
+cp dropped.txt $WORK/data/buckets/ftbkt/dropped.txt
+cp removable.txt $WORK/data/buckets/ftbkt/removable.txt
+
+snowy bucket scan ftbkt --dry-run -o json
+stdout '"dry_run": true'
+stdout '"added": 2'
+
+snowy bucket scan ftbkt -o json
+stdout '"status": "completed"'
+stdout '"added": 2'
+
+snowy s3 cp s3://ftbkt/dropped.txt -
+stdout '^out-of-band-filetree-payload$'
+
+# Delete one file out-of-band on disk; verify --prune -y guard and live pruning.
+rm $WORK/data/buckets/ftbkt/removable.txt
+! snowy bucket scan ftbkt --prune
+stderr '-y'
+
+snowy bucket scan ftbkt --prune -y -o json
+stdout '"status": "completed"'
+stdout '"pruned": 1'
+
+! snowy s3 stat s3://ftbkt/removable.txt
+stderr 'NotFound|NoSuchKey|404'
+
+# 4. Online backup create, list, download, and delete (-y guard).
+capture SNAP backup create -q
+
+snowy backup list
+stdout $SNAP
+
+snowy backup download $SNAP $WORK/offbox.sqlite
+exists $WORK/offbox.sqlite
+
+! snowy backup delete $SNAP
+stderr '-y'
+
+snowy backup delete $SNAP -y
+stdout 'Deleted backup'
+
+# 5. Stop server, restore downloaded backup over $WORK/data, restart, and verify CAS, filetree, and vectors survive.
+kill -INT
+wait
+
+snowy restore $WORK/offbox.sqlite --data-dir=$WORK/data --audit-level=off -y
+stdout 'Restore completed successfully\.'
+
+env _SNOWY_TESTSCRIPT_ENABLE_WORKERS=
+exec snowy-bin serve --data-dir=$WORK/data --listen=127.0.0.1:$PORT &
+waitready http://127.0.0.1:$PORT
+
+snowy s3 cp s3://casbkt/hello.txt -
+stdout '^cas-backup-payload$'
+
+snowy s3 cp s3://ftbkt/dropped.txt -
+stdout '^out-of-band-filetree-payload$'
+
+snowy bucket vectors query casbkt --vector '[1, 0, 0]' -o json
+stdout '"key": "vec-1"'
+stdout '"tag": "keep"'
+
+kill -INT
+wait
+
+-- cas.txt --
+cas-backup-payload
+-- dropped.txt --
+out-of-band-filetree-payload
+-- removable.txt --
+prune-me-payload

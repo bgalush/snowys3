@@ -116,32 +116,64 @@ func testFixtureSession(token, tokenName string) authSessionResponse {
 	}
 }
 
-func TestBrowserHelpersValidationCommandsSSHAndClientLabel(t *testing.T) {
+func (h *deviceLoginHarness) mustSaveProfile(addr, token string) {
+	h.t.Helper()
+	if err := SaveProfiles(h.lookup(), ProfilesFile{
+		ActiveProfile: "default",
+		Profiles:      map[string]Profile{"default": {Addr: addr, Token: token}},
+	}); err != nil {
+		h.t.Fatalf("SaveProfiles: %v", err)
+	}
+}
+
+func (h *deviceLoginHarness) mustLoadDefaultProfile() Profile {
+	h.t.Helper()
+	pf, err := LoadProfiles(h.lookup())
+	if err != nil {
+		h.t.Fatalf("LoadProfiles: %v", err)
+	}
+	return pf.Profiles["default"]
+}
+
+func newSimpleDeviceServer(t *testing.T, deviceCode, userCode, token string) *httptest.Server {
+	t.Helper()
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/snowy/api/v1/auth/device":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(deviceStartResponse{
+				DeviceCode:              deviceCode,
+				UserCode:                userCode,
+				VerificationURI:         srv.URL + "/snowy/login/device",
+				VerificationURIComplete: srv.URL + "/snowy/login/device?code=" + userCode,
+				ExpiresIn:               300,
+				Interval:                1,
+			})
+		case "/snowy/api/v1/auth/device/token":
+			_ = json.NewEncoder(w).Encode(testFixtureSession(token, ""))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestBrowserURLValidationAndCommandMapping(t *testing.T) {
 	t.Parallel()
 
-	// Valid http/https URLs pass.
 	for _, raw := range []string{
 		"http://127.0.0.1:9000/snowy/login/device?code=ABCD-EFGH",
 		"https://s3.example.test/snowy/login/device",
 	} {
-		got, err := validateBrowserURL(raw)
-		if err != nil || got != raw {
+		if got, err := validateBrowserURL(raw); err != nil || got != raw {
 			t.Fatalf("validateBrowserURL(%q) = (%q, %v), want (%q, nil)", raw, got, err, raw)
 		}
 	}
 
-	// Unsafe or malformed URLs are rejected before calling any opener.
 	for _, raw := range []string{
-		"",
-		"   ",
-		"file:///etc/passwd",
-		"javascript:alert(1)",
-		"ftp://example.com/file",
-		"http:opaque",
-		"https://",
-		"/snowy/login/device",
-		"https://s3.example/snowy\nlogin",
-		"https://s3.example/snowy login",
+		"", "   ", "file:///etc/passwd", "javascript:alert(1)", "ftp://example.com/file",
+		"http:opaque", "https://", "/snowy/login/device", "https://s3.example/snowy\nlogin", "https://s3.example/snowy login",
 	} {
 		if _, err := validateBrowserURL(raw); err == nil {
 			t.Fatalf("validateBrowserURL(%q) unexpectedly succeeded", raw)
@@ -151,58 +183,51 @@ func TestBrowserHelpersValidationCommandsSSHAndClientLabel(t *testing.T) {
 			called = true
 			return nil
 		})
-		if err := openBrowser(ctx, raw); err == nil {
-			t.Fatalf("openBrowser(%q) unexpectedly succeeded", raw)
-		}
-		if called {
-			t.Fatalf("openBrowser(%q) invoked opener hook despite invalid URL", raw)
+		if err := openBrowser(ctx, raw); err == nil || called {
+			t.Fatalf("openBrowser(%q) err=%v called=%v, want error without calling opener", raw, err, called)
 		}
 	}
 
-	// OS command mapping.
 	target := "https://s3.example/snowy/login/device?code=WXYZ-2345"
-	if cmd, args := browserCommand("darwin", target); cmd != "open" || len(args) != 1 || args[0] != target {
-		t.Fatalf("darwin command = (%q, %v)", cmd, args)
-	}
-	if cmd, args := browserCommand("windows", target); cmd != "rundll32" || len(args) != 2 || args[0] != "url.dll,FileProtocolHandler" || args[1] != target {
-		t.Fatalf("windows command = (%q, %v)", cmd, args)
-	}
-	if cmd, args := browserCommand("linux", target); cmd != "xdg-open" || len(args) != 1 || args[0] != target {
-		t.Fatalf("linux command = (%q, %v)", cmd, args)
-	}
-
-	// SSH detection checks SSH_CONNECTION, SSH_CLIENT, and SSH_TTY.
-	for _, key := range []string{"SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"} {
-		lookup := func(k string) (string, bool) {
-			if k == key {
-				return "1", true
-			}
-			return "", false
+	for _, tc := range []struct {
+		goos     string
+		wantCmd  string
+		wantArgs []string
+	}{
+		{"darwin", "open", []string{target}},
+		{"windows", "rundll32", []string{"url.dll,FileProtocolHandler", target}},
+		{"linux", "xdg-open", []string{target}},
+	} {
+		cmd, args := browserCommand(tc.goos, target)
+		if cmd != tc.wantCmd || strings.Join(args, "\x00") != strings.Join(tc.wantArgs, "\x00") {
+			t.Fatalf("%s command = (%q, %v), want (%q, %v)", tc.goos, cmd, args, tc.wantCmd, tc.wantArgs)
 		}
+	}
+}
+
+func TestSSHClientLabelAndRetryAfterHelpers(t *testing.T) {
+	t.Parallel()
+
+	for _, key := range []string{"SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"} {
+		lookup := func(k string) (string, bool) { return "1", k == key }
 		if !isSSHSession(lookup) {
 			t.Fatalf("isSSHSession(%s) = false, want true", key)
 		}
 	}
-	if isSSHSession(func(string) (string, bool) { return "   ", true }) {
-		t.Fatal("isSSHSession with whitespace-only values should be false")
-	}
-	if isSSHSession(func(string) (string, bool) { return "", false }) {
-		t.Fatal("isSSHSession with empty env should be false")
+	if isSSHSession(func(string) (string, bool) { return "   ", true }) || isSSHSession(func(string) (string, bool) { return "", false }) {
+		t.Fatal("isSSHSession should be false for blank or empty env")
 	}
 
-	// sanitizeClientLabel strips non-printable chars and caps at 64 bytes.
 	if got := sanitizeClientLabel("  dev-laptop\x00\n\t.local  "); got != "dev-laptop.local" {
 		t.Fatalf("sanitizeClientLabel = %q, want %q", got, "dev-laptop.local")
 	}
-	longHost := strings.Repeat("a", 80)
-	if got := sanitizeClientLabel(longHost); len(got) != maxDeviceClientLabelBytes {
+	if got := sanitizeClientLabel(strings.Repeat("a", 80)); len(got) != maxDeviceClientLabelBytes {
 		t.Fatalf("len(sanitizeClientLabel(80)) = %d, want %d", len(got), maxDeviceClientLabelBytes)
 	}
 	if got := sanitizeClientLabel("\n\r\t"); got != "" {
 		t.Fatalf("sanitizeClientLabel(control) = %q, want empty", got)
 	}
 
-	// Production default poll duration uses time.Second.
 	if got := devicePollDuration(context.Background(), 2); got != 2*time.Second {
 		t.Fatalf("devicePollDuration(default, 2) = %v, want 2s", got)
 	}
@@ -210,16 +235,25 @@ func TestBrowserHelpersValidationCommandsSSHAndClientLabel(t *testing.T) {
 		t.Fatalf("devicePollDuration(default, 0) = %v, want 2s", got)
 	}
 
-	// Retry-After parsing supports both integer seconds and HTTP-date.
 	now := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
-	if got := parseRetryAfterSeconds("7", now); got != 7 {
-		t.Fatalf("parseRetryAfterSeconds(7) = %d, want 7", got)
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"7", 7},
+		{now.Add(5 * time.Second).Format(http.TimeFormat), 5},
+		{"-3", 0},
+	} {
+		if got := parseRetryAfterSeconds(tc.raw, now); got != tc.want {
+			t.Fatalf("parseRetryAfterSeconds(%q) = %d, want %d", tc.raw, got, tc.want)
+		}
 	}
-	if got := parseRetryAfterSeconds(now.Add(5*time.Second).Format(http.TimeFormat), now); got != 5 {
-		t.Fatalf("parseRetryAfterSeconds(http-date) = %d, want 5", got)
-	}
-	if got := parseRetryAfterSeconds("-3", now); got != 0 {
-		t.Fatalf("parseRetryAfterSeconds(-3) = %d, want 0", got)
+}
+
+func assertAlreadyLoggedInPayload(t *testing.T, got alreadyLoggedInResponse, wantAddr string) {
+	t.Helper()
+	if got.Status != "already_logged_in" || got.User.Username != "alice" || got.Profile != "default" || got.Addr != wantAddr {
+		t.Fatalf("unexpected short-circuit payload: %+v", got)
 	}
 }
 
@@ -248,37 +282,21 @@ func TestLoginShortCircuitValidSavedTokenFormats(t *testing.T) {
 	defer srv.Close()
 
 	h := newDeviceLoginHarness(t)
-	// Non-TTY stdin: short-circuit must still succeed (e.g., TOKEN=$(snowy login -q)).
 	h.interactive = false
+	h.mustSaveProfile(srv.URL+"/", "snowy_tok_saved_valid")
 
-	if err := SaveProfiles(h.lookup(), ProfilesFile{
-		ActiveProfile: "default",
-		Profiles: map[string]Profile{
-			"default": {
-				// Trailing slash should normalize equal to resolved cfg.Addr.
-				Addr:  srv.URL + "/",
-				Token: "snowy_tok_saved_valid",
-			},
-		},
-	}); err != nil {
-		t.Fatalf("SaveProfiles: %v", err)
-	}
-
-	// 1. Default table mode writes key-value summary to stdout and --force hint to stderr.
+	// 1. Default table mode writes summary to stdout and --force hint to stderr.
 	stdout, stderr, code := h.exec(context.Background(), "login")
-	if code != ExitOK {
-		t.Fatalf("table short-circuit exit = %d, want 0 (stderr=%q)", code, stderr)
+	if code != ExitOK || !strings.Contains(stderr, "Already logged in. Pass --force to re-authenticate.") {
+		t.Fatalf("table short-circuit exit=%d stderr=%q", code, stderr)
 	}
 	for _, want := range []string{"STATUS", "already_logged_in", "USER", "alice", "ROLE", "admin", "PROFILE", "default", "ADDR", srv.URL} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("table stdout missing %q:\n%s", want, stdout)
 		}
 	}
-	if !strings.Contains(stderr, "Already logged in. Pass --force to re-authenticate.") {
-		t.Fatalf("expected --force hint on stderr, got %q", stderr)
-	}
 
-	// 2. -o json emits pure JSON on stdout and empty stderr.
+	// 2. -o json and -o yaml emit pure structured output with empty stderr.
 	stdout, stderr, code = h.exec(context.Background(), "login", "-o", "json")
 	if code != ExitOK || stderr != "" {
 		t.Fatalf("-o json short-circuit exit=%d stderr=%q", code, stderr)
@@ -287,11 +305,8 @@ func TestLoginShortCircuitValidSavedTokenFormats(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &jsonOut); err != nil {
 		t.Fatalf("unmarshal json short-circuit: %v\n%s", err, stdout)
 	}
-	if jsonOut.Status != "already_logged_in" || jsonOut.User.Username != "alice" || jsonOut.Profile != "default" || jsonOut.Addr != srv.URL {
-		t.Fatalf("unexpected json short-circuit payload: %+v", jsonOut)
-	}
+	assertAlreadyLoggedInPayload(t, jsonOut, srv.URL)
 
-	// 3. -o yaml emits pure YAML on stdout and empty stderr.
 	stdout, stderr, code = h.exec(context.Background(), "login", "-o", "yaml")
 	if code != ExitOK || stderr != "" {
 		t.Fatalf("-o yaml short-circuit exit=%d stderr=%q", code, stderr)
@@ -300,27 +315,15 @@ func TestLoginShortCircuitValidSavedTokenFormats(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(stdout), &yamlOut); err != nil {
 		t.Fatalf("unmarshal yaml short-circuit: %v\n%s", err, stdout)
 	}
-	if yamlOut.Status != "already_logged_in" || yamlOut.User.Username != "alice" || yamlOut.Profile != "default" || yamlOut.Addr != srv.URL {
-		t.Fatalf("unexpected yaml short-circuit payload: %+v", yamlOut)
-	}
+	assertAlreadyLoggedInPayload(t, yamlOut, srv.URL)
 
-	// 4. -q prints bare saved token to stdout and empty stderr.
+	// 3. -q prints bare saved token to stdout and empty stderr.
 	stdout, stderr, code = h.exec(context.Background(), "login", "-q")
-	if code != ExitOK || stderr != "" {
-		t.Fatalf("-q short-circuit exit=%d stderr=%q", code, stderr)
+	if code != ExitOK || stderr != "" || strings.TrimSpace(stdout) != "snowy_tok_saved_valid" {
+		t.Fatalf("-q short-circuit exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	if strings.TrimSpace(stdout) != "snowy_tok_saved_valid" {
-		t.Fatalf("-q stdout = %q, want saved token", stdout)
-	}
-
-	if whoamiHits.Load() != 4 {
-		t.Fatalf("whoamiHits = %d, want 4", whoamiHits.Load())
-	}
-	if deviceHits.Load() != 0 {
-		t.Fatalf("deviceHits = %d, want 0", deviceHits.Load())
-	}
-	if len(h.opened()) != 0 {
-		t.Fatalf("expected no browser launches during short-circuit, got %v", h.opened())
+	if whoamiHits.Load() != 4 || deviceHits.Load() != 0 || len(h.opened()) != 0 {
+		t.Fatalf("whoami=%d device=%d opened=%v", whoamiHits.Load(), deviceHits.Load(), h.opened())
 	}
 }
 
@@ -361,150 +364,97 @@ func TestLoginShortCircuitNon401ErrorAbortsWithoutDeviceFlow(t *testing.T) {
 	}
 }
 
+type shortCircuitSkipCase struct {
+	name           string
+	whoamiStatus   int
+	savedAddr      string
+	extraArgs      []string
+	wantWhoamiHits int32
+	wantTokenName  string
+	wantExpiresSet bool
+	wantSavedToken string
+}
+
+func runShortCircuitSkippedCase(t *testing.T, tc shortCircuitSkipCase) {
+	t.Helper()
+	var whoamiHits, startHits atomic.Int32
+	var gotStart deviceStartRequest
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/snowy/api/v1/whoami":
+			whoamiHits.Add(1)
+			w.WriteHeader(tc.whoamiStatus)
+			if tc.whoamiStatus == http.StatusOK {
+				_ = json.NewEncoder(w).Encode(testFixtureUser())
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Token expired."})
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/snowy/api/v1/auth/device":
+			startHits.Add(1)
+			_ = json.NewDecoder(r.Body).Decode(&gotStart)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(deviceStartResponse{
+				DeviceCode:              "dev-code-123",
+				UserCode:                "ABCD-EFGH",
+				VerificationURI:         srv.URL + "/snowy/login/device",
+				VerificationURIComplete: srv.URL + "/snowy/login/device?code=ABCD-EFGH",
+				ExpiresIn:               300,
+				Interval:                1,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/snowy/api/v1/auth/device/token":
+			_ = json.NewEncoder(w).Encode(testFixtureSession("snowy_tok_fresh", tc.wantTokenName))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	h := newDeviceLoginHarness(t)
+	h.interactive = true
+	savedAddr := tc.savedAddr
+	if savedAddr == "" {
+		savedAddr = srv.URL
+	}
+	h.mustSaveProfile(savedAddr, "snowy_tok_old")
+
+	args := append([]string{"login", "--addr", srv.URL, "-q"}, tc.extraArgs...)
+	stdout, stderr, code := h.exec(context.Background(), args...)
+	if code != ExitOK || strings.TrimSpace(stdout) != "snowy_tok_fresh" {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if whoamiHits.Load() != tc.wantWhoamiHits || startHits.Load() != 1 {
+		t.Fatalf("whoamiHits=%d (want %d) startHits=%d (want 1)", whoamiHits.Load(), tc.wantWhoamiHits, startHits.Load())
+	}
+	if tc.wantTokenName != "" && gotStart.TokenName != tc.wantTokenName {
+		t.Fatalf("start token_name = %q, want %q", gotStart.TokenName, tc.wantTokenName)
+	}
+	if tc.wantExpiresSet {
+		if _, err := time.Parse(time.RFC3339, gotStart.ExpiresAt); err != nil {
+			t.Fatalf("start expires_at = %q, expected RFC3339: %v", gotStart.ExpiresAt, err)
+		}
+	}
+	if got := h.mustLoadDefaultProfile().Token; got != tc.wantSavedToken {
+		t.Fatalf("saved profile token = %q, want %q", got, tc.wantSavedToken)
+	}
+}
+
 func TestLoginShortCircuitSkippedConditions(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
-		name           string
-		whoamiStatus   int
-		savedAddr      string // empty means match srv.URL
-		extraArgs      []string
-		wantWhoamiHits int32
-		wantTokenName  string
-		wantExpiresSet bool
-		wantSavedToken string
-	}{
-		{
-			name:           "force",
-			whoamiStatus:   http.StatusOK,
-			extraArgs:      []string{"--force"},
-			wantWhoamiHits: 0,
-			wantSavedToken: "snowy_tok_fresh",
-		},
-		{
-			name:           "no-save",
-			whoamiStatus:   http.StatusOK,
-			extraArgs:      []string{"--no-save"},
-			wantWhoamiHits: 0,
-			wantSavedToken: "snowy_tok_old",
-		},
-		{
-			name:           "token-name",
-			whoamiStatus:   http.StatusOK,
-			extraArgs:      []string{"--token-name", "laptop-dev"},
-			wantWhoamiHits: 0,
-			wantTokenName:  "laptop-dev",
-			wantSavedToken: "snowy_tok_fresh",
-		},
-		{
-			name:           "expires",
-			whoamiStatus:   http.StatusOK,
-			extraArgs:      []string{"--expires", "24h"},
-			wantWhoamiHits: 0,
-			wantExpiresSet: true,
-			wantSavedToken: "snowy_tok_fresh",
-		},
-		{
-			name:           "mismatched-addr",
-			whoamiStatus:   http.StatusOK,
-			savedAddr:      "https://different-server.example",
-			extraArgs:      nil,
-			wantWhoamiHits: 0,
-			wantSavedToken: "snowy_tok_fresh",
-		},
-		{
-			name:           "expired-401-token",
-			whoamiStatus:   http.StatusUnauthorized,
-			extraArgs:      nil,
-			wantWhoamiHits: 1,
-			wantSavedToken: "snowy_tok_fresh",
-		},
+	cases := []shortCircuitSkipCase{
+		{name: "force", whoamiStatus: http.StatusOK, extraArgs: []string{"--force"}, wantSavedToken: "snowy_tok_fresh"},
+		{name: "no-save", whoamiStatus: http.StatusOK, extraArgs: []string{"--no-save"}, wantSavedToken: "snowy_tok_old"},
+		{name: "token-name", whoamiStatus: http.StatusOK, extraArgs: []string{"--token-name", "laptop-dev"}, wantTokenName: "laptop-dev", wantSavedToken: "snowy_tok_fresh"},
+		{name: "expires", whoamiStatus: http.StatusOK, extraArgs: []string{"--expires", "24h"}, wantExpiresSet: true, wantSavedToken: "snowy_tok_fresh"},
+		{name: "mismatched-addr", whoamiStatus: http.StatusOK, savedAddr: "https://different-server.example", wantSavedToken: "snowy_tok_fresh"},
+		{name: "expired-401-token", whoamiStatus: http.StatusUnauthorized, wantWhoamiHits: 1, wantSavedToken: "snowy_tok_fresh"},
 	}
-
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-
-			var whoamiHits, startHits atomic.Int32
-			var gotStart deviceStartRequest
-			var srv *httptest.Server
-			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				switch {
-				case r.Method == http.MethodGet && r.URL.Path == "/snowy/api/v1/whoami":
-					whoamiHits.Add(1)
-					w.WriteHeader(tc.whoamiStatus)
-					if tc.whoamiStatus == http.StatusOK {
-						_ = json.NewEncoder(w).Encode(testFixtureUser())
-					} else {
-						_ = json.NewEncoder(w).Encode(map[string]string{"message": "Token expired."})
-					}
-				case r.Method == http.MethodPost && r.URL.Path == "/snowy/api/v1/auth/device":
-					startHits.Add(1)
-					_ = json.NewDecoder(r.Body).Decode(&gotStart)
-					w.WriteHeader(http.StatusCreated)
-					_ = json.NewEncoder(w).Encode(deviceStartResponse{
-						DeviceCode:              "dev-code-123",
-						UserCode:                "ABCD-EFGH",
-						VerificationURI:         srv.URL + "/snowy/login/device",
-						VerificationURIComplete: srv.URL + "/snowy/login/device?code=ABCD-EFGH",
-						ExpiresIn:               300,
-						Interval:                1,
-					})
-				case r.Method == http.MethodPost && r.URL.Path == "/snowy/api/v1/auth/device/token":
-					_ = json.NewEncoder(w).Encode(testFixtureSession("snowy_tok_fresh", tc.wantTokenName))
-				default:
-					w.WriteHeader(http.StatusNotFound)
-				}
-			}))
-			defer srv.Close()
-
-			h := newDeviceLoginHarness(t)
-			h.interactive = true
-
-			savedAddr := tc.savedAddr
-			if savedAddr == "" {
-				savedAddr = srv.URL
-			}
-			if err := SaveProfiles(h.lookup(), ProfilesFile{
-				ActiveProfile: "default",
-				Profiles: map[string]Profile{
-					"default": {Addr: savedAddr, Token: "snowy_tok_old"},
-				},
-			}); err != nil {
-				t.Fatalf("SaveProfiles: %v", err)
-			}
-
-			args := append([]string{"login", "--addr", srv.URL, "-q"}, tc.extraArgs...)
-			stdout, stderr, code := h.exec(context.Background(), args...)
-			if code != ExitOK {
-				t.Fatalf("exit = %d, want 0 (stdout=%q stderr=%q)", code, stdout, stderr)
-			}
-			if strings.TrimSpace(stdout) != "snowy_tok_fresh" {
-				t.Fatalf("stdout = %q, want fresh token", stdout)
-			}
-			if whoamiHits.Load() != tc.wantWhoamiHits {
-				t.Fatalf("whoamiHits = %d, want %d", whoamiHits.Load(), tc.wantWhoamiHits)
-			}
-			if startHits.Load() != 1 {
-				t.Fatalf("startHits = %d, want 1", startHits.Load())
-			}
-			if tc.wantTokenName != "" && gotStart.TokenName != tc.wantTokenName {
-				t.Fatalf("start token_name = %q, want %q", gotStart.TokenName, tc.wantTokenName)
-			}
-			if tc.wantExpiresSet {
-				if _, err := time.Parse(time.RFC3339, gotStart.ExpiresAt); err != nil {
-					t.Fatalf("start expires_at = %q, expected valid RFC3339: %v", gotStart.ExpiresAt, err)
-				}
-			}
-
-			pf, err := LoadProfiles(h.lookup())
-			if err != nil {
-				t.Fatalf("LoadProfiles: %v", err)
-			}
-			if pf.Profiles["default"].Token != tc.wantSavedToken {
-				t.Fatalf("saved profile token = %q, want %q", pf.Profiles["default"].Token, tc.wantSavedToken)
-			}
+			runShortCircuitSkippedCase(t, tc)
 		})
 	}
 }
@@ -569,12 +519,29 @@ func TestLoginNonTTYBareFailsFastWithUsageCode2(t *testing.T) {
 	}
 }
 
+func assertProfilesPerm0600(t *testing.T, lookup envLookup) {
+	t.Helper()
+	pfPath, err := ProfilesPath(lookup)
+	if err != nil {
+		t.Fatalf("ProfilesPath: %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	info, err := os.Stat(pfPath)
+	if err != nil {
+		t.Fatalf("stat profiles.yaml: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("profiles.yaml perms = %04o, want 0600", perm)
+	}
+}
+
 func TestLoginInteractiveBrowserFlowOutputPurityAndProfileTLS(t *testing.T) {
 	t.Parallel()
 
 	var pollCount atomic.Int32
-	var gotClientLabel string
-	var gotDeviceCode string
+	var gotClientLabel, gotDeviceCode string
 	var srv *httptest.Server
 	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -585,12 +552,9 @@ func TestLoginInteractiveBrowserFlowOutputPurityAndProfileTLS(t *testing.T) {
 			gotClientLabel = req.ClientLabel
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(deviceStartResponse{
-				DeviceCode:              "secret-device-code",
-				UserCode:                "WXYZ-2345",
-				VerificationURI:         srv.URL + "/snowy/login/device",
-				VerificationURIComplete: srv.URL + "/snowy/login/device?code=WXYZ-2345",
-				ExpiresIn:               300,
-				Interval:                1,
+				DeviceCode: "secret-device-code", UserCode: "WXYZ-2345",
+				VerificationURI: srv.URL + "/snowy/login/device", VerificationURIComplete: srv.URL + "/snowy/login/device?code=WXYZ-2345",
+				ExpiresIn: 300, Interval: 1,
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/snowy/api/v1/auth/device/token":
 			var body struct {
@@ -611,95 +575,49 @@ func TestLoginInteractiveBrowserFlowOutputPurityAndProfileTLS(t *testing.T) {
 	defer srv.Close()
 
 	caPath := filepath.Join(t.TempDir(), "ca.pem")
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
-	if err := os.WriteFile(caPath, certPEM, 0o600); err != nil {
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
 		t.Fatalf("write ca.pem: %v", err)
 	}
 
 	h := newDeviceLoginHarness(t)
 	h.interactive = true
 
-	// 1. Interactive TTY login with -o json and one-off --ca-cert (WITHOUT --save-tls).
+	// 1. Interactive TTY login with -o json and one-off --ca-cert (without --save-tls).
 	stdout, stderr, code := h.exec(context.Background(), "login", "--addr", srv.URL, "--ca-cert", caPath, "-o", "json")
-	if code != ExitOK {
-		t.Fatalf("interactive login exit = %d, want 0 (stderr=%q)", code, stderr)
-	}
-
-	// Browser launched with verification_uri_complete.
 	wantURL := srv.URL + "/snowy/login/device?code=WXYZ-2345"
-	opened := h.opened()
-	if len(opened) != 1 || opened[0] != wantURL {
-		t.Fatalf("opened browser URLs = %v, want [%q]", opened, wantURL)
+	if code != ExitOK || len(h.opened()) != 1 || h.opened()[0] != wantURL {
+		t.Fatalf("interactive login code=%d opened=%v stderr=%q", code, h.opened(), stderr)
 	}
-
-	// Prompts appear ONLY on stderr; stdout is pure authSessionResponse JSON.
 	if !strings.Contains(stderr, wantURL) || !strings.Contains(stderr, "WXYZ-2345") {
-		t.Fatalf("stderr missing verification URL or user_code:\n%s", stderr)
+		t.Fatalf("stderr missing verification URL/code:\n%s", stderr)
 	}
 	var sess authSessionResponse
-	if err := json.Unmarshal([]byte(stdout), &sess); err != nil {
-		t.Fatalf("stdout must be pure JSON under -o json: %v\nstdout=%q", err, stdout)
+	if err := json.Unmarshal([]byte(stdout), &sess); err != nil || sess.Token != "snowy_tok_tls_1" || sess.User.Username != "alice" {
+		t.Fatalf("unexpected JSON stdout: %q (err=%v)", stdout, err)
 	}
-	if sess.Token != "snowy_tok_tls_1" || sess.User.Username != "alice" {
-		t.Fatalf("unexpected JSON session: %+v", sess)
+	if gotDeviceCode != "secret-device-code" || len(gotClientLabel) > maxDeviceClientLabelBytes {
+		t.Fatalf("device_code=%q client_label_len=%d", gotDeviceCode, len(gotClientLabel))
 	}
-	if gotDeviceCode != "secret-device-code" {
-		t.Fatalf("polled device_code = %q, want secret-device-code", gotDeviceCode)
-	}
-	if len(gotClientLabel) > maxDeviceClientLabelBytes {
-		t.Fatalf("client_label len = %d > %d", len(gotClientLabel), maxDeviceClientLabelBytes)
-	}
-
-	// Profile saved with 0600 permissions, without persisting one-off --ca-cert.
-	pfPath, err := ProfilesPath(h.lookup())
-	if err != nil {
-		t.Fatalf("ProfilesPath: %v", err)
-	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(pfPath)
-		if err != nil {
-			t.Fatalf("stat profiles.yaml: %v", err)
-		}
-		if perm := info.Mode().Perm(); perm != 0o600 {
-			t.Fatalf("profiles.yaml perms = %04o, want 0600", perm)
-		}
-	}
-	pf, err := LoadProfiles(h.lookup())
-	if err != nil {
-		t.Fatalf("LoadProfiles: %v", err)
-	}
-	if pf.Profiles["default"].Token != "snowy_tok_tls_1" || pf.Profiles["default"].CACert != "" || pf.Profiles["default"].Insecure {
-		t.Fatalf("without --save-tls, TLS settings must not persist: %+v", pf.Profiles["default"])
+	assertProfilesPerm0600(t, h.lookup())
+	if prof := h.mustLoadDefaultProfile(); prof.Token != "snowy_tok_tls_1" || prof.CACert != "" || prof.Insecure {
+		t.Fatalf("without --save-tls, TLS settings must not persist: %+v", prof)
 	}
 
 	// 2. With --save-tls and --force, ca_cert IS persisted; -q emits pure token on stdout.
 	pollCount.Store(0)
 	stdout, stderr, code = h.exec(context.Background(), "login", "--addr", srv.URL, "--ca-cert", caPath, "--save-tls", "--force", "-q")
-	if code != ExitOK {
-		t.Fatalf("login --save-tls --force -q exit = %d, want 0 (stderr=%q)", code, stderr)
+	if code != ExitOK || strings.TrimSpace(stdout) != "snowy_tok_tls_1" || !strings.Contains(stderr, "WXYZ-2345") {
+		t.Fatalf("--save-tls -q exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	if strings.TrimSpace(stdout) != "snowy_tok_tls_1" {
-		t.Fatalf("-q stdout = %q, want bare token only", stdout)
-	}
-	if !strings.Contains(stderr, "WXYZ-2345") {
-		t.Fatalf("stderr should still display verification code under -q: %q", stderr)
-	}
-	pf, err = LoadProfiles(h.lookup())
-	if err != nil {
-		t.Fatalf("LoadProfiles after --save-tls: %v", err)
-	}
-	if pf.Profiles["default"].CACert != caPath {
-		t.Fatalf("saved ca_cert = %q, want %q", pf.Profiles["default"].CACert, caPath)
+	if got := h.mustLoadDefaultProfile().CACert; got != caPath {
+		t.Fatalf("saved ca_cert = %q, want %q", got, caPath)
 	}
 
-	// 3. --no-save leaves profile untouched and prints (not saved) in table mode.
+	// 3. --no-save prints (not saved) in table mode.
 	pollCount.Store(0)
 	stdout, stderr, code = h.exec(context.Background(), "login", "--addr", srv.URL, "--ca-cert", caPath, "--no-save")
-	if code != ExitOK {
-		t.Fatalf("login --no-save exit = %d, want 0 (stderr=%q)", code, stderr)
-	}
-	if !strings.Contains(stdout, "(not saved)") {
-		t.Fatalf("table stdout with --no-save should show (not saved):\n%s", stdout)
+	if code != ExitOK || !strings.Contains(stdout, "(not saved)") {
+		t.Fatalf("--no-save exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }
 
@@ -741,43 +659,15 @@ func TestLoginFallbackVerificationURIWhenCompleteOmitted(t *testing.T) {
 func TestLoginNoBrowserSSHAndBrowserLaunchErrorFallback(t *testing.T) {
 	t.Parallel()
 
-	makeServer := func(t *testing.T) *httptest.Server {
-		t.Helper()
-		var srv *httptest.Server
-		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch r.URL.Path {
-			case "/snowy/api/v1/auth/device":
-				w.WriteHeader(http.StatusCreated)
-				_ = json.NewEncoder(w).Encode(deviceStartResponse{
-					DeviceCode:              "dev-code-remote",
-					UserCode:                "RMT2-3456",
-					VerificationURI:         srv.URL + "/snowy/login/device",
-					VerificationURIComplete: srv.URL + "/snowy/login/device?code=RMT2-3456",
-					ExpiresIn:               300,
-					Interval:                1,
-				})
-			case "/snowy/api/v1/auth/device/token":
-				_ = json.NewEncoder(w).Encode(testFixtureSession("snowy_tok_remote", ""))
-			}
-		}))
-		return srv
-	}
-
 	t.Run("no-browser-in-non-tty", func(t *testing.T) {
 		t.Parallel()
-		srv := makeServer(t)
-		defer srv.Close()
-
+		srv := newSimpleDeviceServer(t, "dev-code-remote", "RMT2-3456", "snowy_tok_remote")
 		h := newDeviceLoginHarness(t)
 		h.interactive = false
 
 		stdout, stderr, code := h.exec(context.Background(), "login", "--addr", srv.URL, "--no-browser", "-o", "json")
-		if code != ExitOK {
-			t.Fatalf("--no-browser non-TTY exit = %d, want 0 (stderr=%q)", code, stderr)
-		}
-		if len(h.opened()) != 0 {
-			t.Fatalf("--no-browser must not launch browser, got %v", h.opened())
+		if code != ExitOK || len(h.opened()) != 0 {
+			t.Fatalf("code=%d opened=%v stderr=%q", code, h.opened(), stderr)
 		}
 		if !strings.Contains(stderr, "RMT2-3456") || !strings.Contains(stderr, srv.URL+"/snowy/login/device?code=RMT2-3456") {
 			t.Fatalf("stderr missing verification URL/code:\n%s", stderr)
@@ -790,49 +680,33 @@ func TestLoginNoBrowserSSHAndBrowserLaunchErrorFallback(t *testing.T) {
 
 	t.Run("ssh-skips-browser-open", func(t *testing.T) {
 		t.Parallel()
-		srv := makeServer(t)
-		defer srv.Close()
-
+		srv := newSimpleDeviceServer(t, "dev-code-remote", "RMT2-3456", "snowy_tok_remote")
 		h := newDeviceLoginHarness(t)
 		h.interactive = true
 		h.env["SSH_CONNECTION"] = "10.0.0.1 55123 10.0.0.2 22"
 
 		stdout, stderr, code := h.exec(context.Background(), "login", "--addr", srv.URL, "-q")
-		if code != ExitOK {
-			t.Fatalf("SSH login exit = %d, want 0 (stderr=%q)", code, stderr)
-		}
-		if len(h.opened()) != 0 {
-			t.Fatalf("SSH session must not auto-open browser, got %v", h.opened())
+		if code != ExitOK || len(h.opened()) != 0 || strings.TrimSpace(stdout) != "snowy_tok_remote" {
+			t.Fatalf("SSH login code=%d opened=%v stdout=%q stderr=%q", code, h.opened(), stdout, stderr)
 		}
 		if !strings.Contains(stderr, "SSH session detected; open the URL in your local browser.") {
 			t.Fatalf("stderr missing SSH note:\n%s", stderr)
-		}
-		if strings.TrimSpace(stdout) != "snowy_tok_remote" {
-			t.Fatalf("stdout = %q, want bare token", stdout)
 		}
 	})
 
 	t.Run("browser-launch-error-falls-back", func(t *testing.T) {
 		t.Parallel()
-		srv := makeServer(t)
-		defer srv.Close()
-
+		srv := newSimpleDeviceServer(t, "dev-code-remote", "RMT2-3456", "snowy_tok_remote")
 		h := newDeviceLoginHarness(t)
 		h.interactive = true
 		h.browserErr = errors.New("xdg-open not found")
 
 		stdout, stderr, code := h.exec(context.Background(), "login", "--addr", srv.URL, "-q")
-		if code != ExitOK {
-			t.Fatalf("browser launch failure should fall back cleanly, got exit %d (stderr=%q)", code, stderr)
-		}
-		if len(h.opened()) != 1 {
-			t.Fatalf("expected 1 browser open attempt, got %v", h.opened())
+		if code != ExitOK || len(h.opened()) != 1 || strings.TrimSpace(stdout) != "snowy_tok_remote" {
+			t.Fatalf("fallback login code=%d opened=%v stdout=%q stderr=%q", code, h.opened(), stdout, stderr)
 		}
 		if !strings.Contains(stderr, "Could not open browser automatically") || !strings.Contains(stderr, "xdg-open not found") {
-			t.Fatalf("stderr missing friendly fallback note:\n%s", stderr)
-		}
-		if strings.TrimSpace(stdout) != "snowy_tok_remote" {
-			t.Fatalf("stdout = %q, want bare token", stdout)
+			t.Fatalf("stderr missing fallback note:\n%s", stderr)
 		}
 	})
 }
@@ -913,115 +787,79 @@ func TestLoginDevicePollSlowDownBackoff(t *testing.T) {
 	}
 }
 
+type terminalDeviceAuthCase struct {
+	name        string
+	statusCode  int
+	serverMsg   string
+	wantCode    string
+	wantMessage string
+}
+
+func runTerminalDeviceAuthCase(t *testing.T, tc terminalDeviceAuthCase) {
+	t.Helper()
+	var pollHits atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/snowy/api/v1/auth/device":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(deviceStartResponse{
+				DeviceCode: "dev-term", UserCode: "TERM-1234",
+				VerificationURI: srv.URL + "/snowy/login/device", VerificationURIComplete: srv.URL + "/snowy/login/device?code=TERM-1234",
+				ExpiresIn: 300, Interval: 1,
+			})
+		case "/snowy/api/v1/auth/device/token":
+			pollHits.Add(1)
+			w.WriteHeader(tc.statusCode)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": tc.wantCode, "message": tc.serverMsg})
+		}
+	}))
+	defer srv.Close()
+
+	h := newDeviceLoginHarness(t)
+	h.interactive = false
+	originalProfile := Profile{Addr: srv.URL, Token: "snowy_tok_original_untouched"}
+	h.mustSaveProfile(originalProfile.Addr, originalProfile.Token)
+
+	// 1. Plain table mode exits 3, stops after 1 poll, leaves profile untouched.
+	stdout, stderr, code := h.exec(context.Background(), "login", "--addr", srv.URL, "--force", "--no-browser")
+	if code != ExitAuth || stdout != "" || !strings.Contains(strings.ToLower(stderr), tc.wantMessage) {
+		t.Fatalf("plain mode exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if pollHits.Load() != 1 {
+		t.Fatalf("pollHits = %d, want 1", pollHits.Load())
+	}
+	if got := h.mustLoadDefaultProfile(); got != originalProfile {
+		t.Fatalf("profiles.yaml mutated: got %+v, want %+v", got, originalProfile)
+	}
+
+	// 2. -o json emits JSON error envelope with matching HTTP status and exit 3.
+	stdout, stderr, code = h.exec(context.Background(), "login", "--addr", srv.URL, "--force", "--no-browser", "-o", "json")
+	if code != ExitAuth || stdout != "" {
+		t.Fatalf("-o json exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	idx := strings.Index(stderr, "{")
+	if idx < 0 {
+		t.Fatalf("expected JSON error envelope in stderr:\n%s", stderr)
+	}
+	var env jsonErrorEnvelope
+	if err := json.Unmarshal([]byte(stderr[idx:]), &env); err != nil || env.Error.Status != tc.statusCode || env.Error.Code != tc.wantCode {
+		t.Fatalf("unexpected JSON error envelope: %+v (err=%v)", env, err)
+	}
+}
+
 func TestLoginDeviceDeniedAndExpiredExitCode3LeaveProfileUntouched(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
-		name        string
-		statusCode  int
-		serverMsg   string
-		wantCode    string
-		wantMessage string
-	}{
-		{
-			name:        "denied-403",
-			statusCode:  http.StatusForbidden,
-			serverMsg:   "The login request was denied by the user.",
-			wantCode:    "forbidden",
-			wantMessage: "denied",
-		},
-		{
-			name:        "expired-410",
-			statusCode:  http.StatusGone,
-			serverMsg:   "The device login code has expired.",
-			wantCode:    "expired",
-			wantMessage: "expired",
-		},
+	cases := []terminalDeviceAuthCase{
+		{name: "denied-403", statusCode: http.StatusForbidden, serverMsg: "The login request was denied by the user.", wantCode: "forbidden", wantMessage: "denied"},
+		{name: "expired-410", statusCode: http.StatusGone, serverMsg: "The device login code has expired.", wantCode: "expired", wantMessage: "expired"},
 	}
-
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-
-			var pollHits atomic.Int32
-			var srv *httptest.Server
-			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				switch r.URL.Path {
-				case "/snowy/api/v1/auth/device":
-					w.WriteHeader(http.StatusCreated)
-					_ = json.NewEncoder(w).Encode(deviceStartResponse{
-						DeviceCode:              "dev-term",
-						UserCode:                "TERM-1234",
-						VerificationURI:         srv.URL + "/snowy/login/device",
-						VerificationURIComplete: srv.URL + "/snowy/login/device?code=TERM-1234",
-						ExpiresIn:               300,
-						Interval:                1,
-					})
-				case "/snowy/api/v1/auth/device/token":
-					pollHits.Add(1)
-					w.WriteHeader(tc.statusCode)
-					_ = json.NewEncoder(w).Encode(map[string]string{
-						"status":  tc.wantCode,
-						"message": tc.serverMsg,
-					})
-				}
-			}))
-			defer srv.Close()
-
-			h := newDeviceLoginHarness(t)
-			h.interactive = false
-
-			originalProfile := Profile{
-				Addr:  srv.URL,
-				Token: "snowy_tok_original_untouched",
-			}
-			if err := SaveProfiles(h.lookup(), ProfilesFile{
-				ActiveProfile: "default",
-				Profiles:      map[string]Profile{"default": originalProfile},
-			}); err != nil {
-				t.Fatalf("SaveProfiles: %v", err)
-			}
-
-			// 1. Plain table mode exits 3, stops after 1 poll, leaves profile untouched.
-			stdout, stderr, code := h.exec(context.Background(), "login", "--addr", srv.URL, "--force", "--no-browser")
-			if code != ExitAuth {
-				t.Fatalf("exit = %d, want %d (stderr=%q)", code, ExitAuth, stderr)
-			}
-			if stdout != "" {
-				t.Fatalf("expected empty stdout on failure, got %q", stdout)
-			}
-			if !strings.Contains(strings.ToLower(stderr), tc.wantMessage) {
-				t.Fatalf("stderr missing %q:\n%s", tc.wantMessage, stderr)
-			}
-			if pollHits.Load() != 1 {
-				t.Fatalf("expected polling to stop after terminal response, got %d polls", pollHits.Load())
-			}
-
-			pf, err := LoadProfiles(h.lookup())
-			if err != nil {
-				t.Fatalf("LoadProfiles: %v", err)
-			}
-			if pf.Profiles["default"] != originalProfile {
-				t.Fatalf("profiles.yaml was mutated on %s: got %+v, want %+v", tc.name, pf.Profiles["default"], originalProfile)
-			}
-
-			// 2. -o json emits JSON error envelope with matching HTTP status and exit 3.
-			stdout, stderr, code = h.exec(context.Background(), "login", "--addr", srv.URL, "--force", "--no-browser", "-o", "json")
-			if code != ExitAuth || stdout != "" {
-				t.Fatalf("-o json exit=%d stdout=%q stderr=%q", code, stdout, stderr)
-			}
-			idx := strings.Index(stderr, "{")
-			if idx < 0 {
-				t.Fatalf("expected JSON error envelope in stderr:\n%s", stderr)
-			}
-			var env jsonErrorEnvelope
-			if err := json.Unmarshal([]byte(stderr[idx:]), &env); err != nil {
-				t.Fatalf("unmarshal JSON error envelope: %v\n%s", err, stderr)
-			}
-			if env.Error.Status != tc.statusCode || env.Error.Code != tc.wantCode {
-				t.Fatalf("unexpected JSON error envelope: %+v", env)
-			}
+			runTerminalDeviceAuthCase(t, tc)
 		})
 	}
 }

@@ -12,63 +12,49 @@ import (
 
 func TestSafePathValidAndInvalid(t *testing.T) {
 	valid := []string{
-		"a",
-		"a.txt",
-		"a/b/c.txt",
+		"a", "a.txt", "a/b/c.txt",
 		"2026-12-06T03:00:00Z/event.json",
 		"dir:with:colon/file:1.bin",
 		"unicode-雪/データ.parquet",
-		".hidden/file",
-		".snow/file",
-		".snowx/file",
-		"foo..bar/baz..qux",
-		"a/..hidden/b",
+		".hidden/file", ".snow/file", ".snowx/file",
+		"foo..bar/baz..qux", "a/..hidden/b",
 		"space name/sub dir/item.tar.gz",
 	}
 	for _, key := range valid {
-		got, err := SafePath(key)
-		if err != nil {
-			t.Errorf("SafePath(%q) unexpected error: %v", key, err)
-			continue
-		}
-		if got != key {
-			t.Errorf("SafePath(%q) = %q, want %q", key, got, key)
+		if got, err := SafePath(key); err != nil || got != key {
+			t.Errorf("SafePath(%q) = (%q, %v), want (%q, nil)", key, got, err, key)
 		}
 	}
 
 	invalid := []string{
-		"",
-		"/",
-		"//",
-		"/leading.txt",
-		"trailing/",
-		"a//b",
-		".",
-		"..",
-		"./a",
-		"a/.",
-		"a/./b",
-		"../a",
-		"a/..",
-		"a/../b",
-		"a\\b",
-		"\\",
-		"a\x00b",
-		"\x00",
-		"invalid/\xff\xfe/utf8",
-		"\x80",
-		".snowy",
-		".snowy-staging",
-		".snowy-staging/put-123.tmp",
-		".snowy.tmp",
-		"dir/.snowy",
-		"dir/.snowy-staging/file",
-		"dir/.snowyfoo/bar",
+		"", "/", "//", "/leading.txt", "trailing/", "a//b",
+		".", "..", "./a", "a/.", "a/./b", "../a", "a/..", "a/../b",
+		"a\\b", "\\", "a\x00b", "\x00",
+		"invalid/\xff\xfe/utf8", "\x80",
+		".snowy", ".snowy-staging", ".snowy-staging/put-123.tmp", ".snowy.tmp",
+		"dir/.snowy", "dir/.snowy-staging/file", "dir/.snowyfoo/bar",
 	}
 	for _, key := range invalid {
-		got, err := SafePath(key)
-		if !errors.Is(err, storage.ErrInvalidKey) {
+		if got, err := SafePath(key); !errors.Is(err, storage.ErrInvalidKey) {
 			t.Errorf("SafePath(%q) = (%q, %v), want ErrInvalidKey", key, got, err)
+		}
+	}
+}
+
+func assertSafePathInvariants(t *testing.T, key, got string) {
+	t.Helper()
+	if got != key || got == "" || !utf8.ValidString(got) {
+		t.Fatalf("accepted invalid or modified key: in=%q got=%q", key, got)
+	}
+	if strings.ContainsRune(got, 0) || strings.ContainsRune(got, '\\') || strings.HasPrefix(got, "/") || strings.HasSuffix(got, "/") {
+		t.Fatalf("accepted forbidden char or slash in %q", got)
+	}
+	if path.Clean(got) != got {
+		t.Fatalf("accepted non-clean path: %q (clean=%q)", got, path.Clean(got))
+	}
+	for seg := range strings.SplitSeq(got, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".snowy") {
+			t.Fatalf("accepted forbidden segment %q in %q", seg, got)
 		}
 	}
 }
@@ -109,26 +95,6 @@ func FuzzSafePath(f *testing.F) {
 			}
 			return
 		}
-
-		if got != key {
-			t.Fatalf("SafePath(%q) = %q, want exact match", key, got)
-		}
-		if got == "" || !utf8.ValidString(got) {
-			t.Fatalf("accepted empty or invalid UTF-8 key: %q", got)
-		}
-		if strings.ContainsRune(got, 0) || strings.ContainsRune(got, '\\') {
-			t.Fatalf("accepted null byte or backslash: %q", got)
-		}
-		if strings.HasPrefix(got, "/") || strings.HasSuffix(got, "/") {
-			t.Fatalf("accepted leading/trailing slash: %q", got)
-		}
-		if path.Clean(got) != got {
-			t.Fatalf("accepted non-clean path: %q (clean=%q)", got, path.Clean(got))
-		}
-		for seg := range strings.SplitSeq(got, "/") {
-			if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".snowy") {
-				t.Fatalf("accepted forbidden segment %q in %q", seg, got)
-			}
-		}
+		assertSafePathInvariants(t, key, got)
 	})
 }

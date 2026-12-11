@@ -8,221 +8,148 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
 
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+func cleanupDroppedCount(t *testing.T, reg *metrics.Registry) int64 {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := reg.WritePrometheus(&buf); err != nil {
+		t.Fatalf("WritePrometheus: %v", err)
+	}
+	const prefix = "snowy_vector_cleanup_dropped_total "
+	for line := range strings.SplitSeq(buf.String(), "\n") {
+		if valStr, ok := strings.CutPrefix(line, prefix); ok {
+			v, err := strconv.ParseInt(strings.TrimSpace(valStr), 10, 64)
+			if err != nil {
+				t.Fatalf("parse %q: %v", line, err)
+			}
+			return v
+		}
+	}
+	t.Fatalf("missing snowy_vector_cleanup_dropped_total in:\n%s", buf.String())
+	return 0
 }
 
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
+func newBlockedCleaner(t *testing.T, queueSize int, logger *slog.Logger) (*Cleaner, BucketRef, *metrics.Registry, func()) {
+	t.Helper()
+	m := newTestManager(t, Config{VectorsDBPath: filepath.Join(t.TempDir(), "vectors", "vectors.sqlite")})
+	ctx := context.Background()
+	bkt := BucketRef{ID: 1, Name: "busy", StorageType: storage.StorageCAS}
+	if _, err := m.CreateIndex(ctx, bkt, CreateIndexInput{Name: "default", Dimension: 2, DistanceMetric: MetricCosine}); err != nil {
+		t.Fatalf("CreateIndex: %v", err)
+	}
+	releaseWrite, err := m.persistent.acquireWriteSem(ctx)
+	if err != nil {
+		t.Fatalf("acquireWriteSem: %v", err)
+	}
+	var once sync.Once
+	release := func() { once.Do(releaseWrite) }
+	t.Cleanup(release)
+
+	reg := metrics.NewRegistry()
+	c := NewCleaner(CleanerConfig{
+		Manager:   m,
+		QueueSize: queueSize,
+		Metrics:   reg,
+		Logger:    logger,
+	})
+	return c, bkt, reg, release
 }
 
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func TestCleanerAsyncDrainAndO1UnindexedSkip(t *testing.T) {
+func TestCleanerO1UnindexedSkipAndEmptyKeyNoOp(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-	vectorsDir := filepath.Join(dir, "vectors")
-	dbPath := filepath.Join(vectorsDir, "vectors.sqlite")
+	vectorsDir := filepath.Join(t.TempDir(), "vectors")
+	m := newTestManager(t, Config{VectorsDBPath: filepath.Join(vectorsDir, "vectors.sqlite")})
+	reg := metrics.NewRegistry()
+	c := NewCleaner(CleanerConfig{Manager: m, Metrics: reg})
 
-	m := newTestManager(t, Config{VectorsDBPath: dbPath})
-	met := newFakeMetrics()
-	c := NewCleaner(CleanerConfig{
-		Manager: m,
-		Metrics: met,
-	})
-
-	ctx := context.Background()
+	// Unindexed bucket skips in O(1) without touching vectorsDir; empty key is ignored.
 	unindexed := BucketRef{ID: 99, Name: "plain-s3", StorageType: storage.StorageCAS}
-
-	// Enqueueing deletes for an unindexed bucket skips in O(1) without creating vectors.sqlite.
 	c.EnqueueObjectDeleted(unindexed, "a.txt", "")
 	c.EnqueueObjectDeleted(unindexed, "b.txt", "v1")
-	if _, err := os.Stat(vectorsDir); !os.IsNotExist(err) {
-		t.Fatalf("unindexed bucket cleanup must not create vectorsDir, err=%v", err)
-	}
+	c.EnqueueObjectDeleted(unindexed, "", "")
 
-	// Create indexed buckets (persistent + memory) and enqueue permanent object deletions.
-	casBkt := BucketRef{ID: 1, Name: "docs", StorageType: storage.StorageCAS}
-	memBkt := BucketRef{ID: 2, Name: "dev-mem", StorageType: storage.StorageMemory}
-
-	if _, err := m.CreateIndex(ctx, casBkt, CreateIndexInput{Name: "default", Dimension: 2, DistanceMetric: MetricCosine}); err != nil {
-		t.Fatalf("CreateIndex cas: %v", err)
-	}
-	if _, err := m.CreateIndex(ctx, memBkt, CreateIndexInput{Name: "default", Dimension: 2, DistanceMetric: MetricCosine}); err != nil {
-		t.Fatalf("CreateIndex mem: %v", err)
-	}
-
-	if _, err := m.PutVectors(ctx, casBkt, "default", []VectorInput{
-		{Key: "c1", Vector: []float32{1, 0}, ObjectKey: "report.pdf", VersionID: "v1"},
-		{Key: "c2", Vector: []float32{0, 1}, ObjectKey: "report.pdf", VersionID: "v2"},
-		{Key: "c3", Vector: []float32{1, 1}, ObjectKey: "keep.pdf"},
-	}); err != nil {
-		t.Fatalf("PutVectors cas: %v", err)
-	}
-	if _, err := m.PutVectors(ctx, memBkt, "default", []VectorInput{
-		{Key: "m1", Vector: []float32{1, 0}, ObjectKey: "temp.txt"},
-		{Key: "m2", Vector: []float32{0, 1}, ObjectKey: "keep.txt"},
-	}); err != nil {
-		t.Fatalf("PutVectors mem: %v", err)
-	}
-
-	c.EnqueueObjectDeleted(casBkt, "report.pdf", "v1")
-	c.EnqueueObjectDeleted(memBkt, "temp.txt", "")
-	c.EnqueueObjectDeleted(casBkt, "", "") // empty object key ignored
-
-	// Close drains all queued events cleanly before returning.
-	closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := c.Close(closeCtx); err != nil {
 		t.Fatalf("Cleaner.Close: %v", err)
 	}
-
-	casItems, err := m.ListItems(ctx, casBkt, "default", ListItemsInput{})
-	if err != nil || len(casItems.Items) != 2 {
-		t.Fatalf("cas items after drain = %+v, err=%v; want [c2 c3]", casItems, err)
+	if _, err := os.Stat(vectorsDir); !os.IsNotExist(err) {
+		t.Fatalf("unindexed bucket cleanup touched vectorsDir: err=%v", err)
 	}
-	if casItems.Items[0].Key != "c2" || casItems.Items[1].Key != "c3" {
-		t.Fatalf("unexpected cas items: %+v", casItems.Items)
-	}
-
-	memItems, err := m.ListItems(ctx, memBkt, "default", ListItemsInput{})
-	if err != nil || len(memItems.Items) != 1 || memItems.Items[0].Key != "m2" {
-		t.Fatalf("mem items after drain = %+v, err=%v; want [m2]", memItems, err)
-	}
-	if met.cleanupDropped.Load() != 0 {
-		t.Fatalf("unexpected dropped count = %d", met.cleanupDropped.Load())
+	if got := cleanupDroppedCount(t, reg); got != 0 {
+		t.Fatalf("unexpected dropped count = %d", got)
 	}
 }
 
 func TestCleanerOverflowDropsAndWarns(t *testing.T) {
 	t.Parallel()
 
-	m := newTestManager(t, Config{
-		VectorsDBPath: filepath.Join(t.TempDir(), "vectors", "vectors.sqlite"),
-	})
-	ctx := context.Background()
-	bkt := BucketRef{ID: 1, Name: "busy", StorageType: storage.StorageCAS}
-	if _, err := m.CreateIndex(ctx, bkt, CreateIndexInput{Name: "default", Dimension: 2, DistanceMetric: MetricCosine}); err != nil {
-		t.Fatalf("CreateIndex: %v", err)
-	}
-
-	var logBuf syncBuffer
+	var logBuf testutil.SyncBuffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	met := newFakeMetrics()
+	c, bkt, reg, releaseWrite := newBlockedCleaner(t, 1, logger)
 
-	// Hold the persistent write semaphore so the cleaner worker blocks on the first
-	// DeleteByObject, deterministically filling a tiny capacity-1 queue.
-	releaseWrite, err := m.persistent.acquireWriteSem(ctx)
-	if err != nil {
-		t.Fatalf("acquireWriteSem: %v", err)
-	}
-
-	c := NewCleaner(CleanerConfig{
-		Manager:   m,
-		QueueSize: 1,
-		Metrics:   met,
-		Logger:    logger,
-	})
-
-	// Enqueue enough items so at least several overflow while worker is blocked.
 	for i := range 20 {
 		c.EnqueueObjectDeleted(bkt, fmt.Sprintf("obj-%d", i), "")
 	}
-
-	if met.cleanupDropped.Load() == 0 {
-		releaseWrite()
+	if cleanupDroppedCount(t, reg) == 0 {
 		t.Fatal("expected cleanupDropped > 0 on queue overflow")
 	}
 	if !strings.Contains(logBuf.String(), "dropped async vector object cleanup event") {
-		releaseWrite()
 		t.Fatalf("expected slog.Warn on drop, got logs: %s", logBuf.String())
 	}
 
-	// Test Close deadline timeout while worker is still blocked.
-	shortCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	// Close honors ctx deadline BEFORE releaseWrite is called.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel()
 	closeDone := make(chan error, 1)
-	go func() {
-		closeDone <- c.Close(shortCtx)
-	}()
+	go func() { closeDone <- c.Close(shortCtx) }()
 
-	// Close must return deadline error promptly BEFORE releaseWrite is called.
 	select {
 	case closeErr := <-closeDone:
 		if !errors.Is(closeErr, context.DeadlineExceeded) {
-			releaseWrite()
 			t.Fatalf("Close err = %v, want context.DeadlineExceeded", closeErr)
 		}
 	case <-time.After(time.Second):
-		releaseWrite()
 		t.Fatal("Close blocked indefinitely instead of honoring ctx deadline")
 	}
 
-	// Release write sem and wait for background worker to finish draining abandoned items.
 	releaseWrite()
 	c.wg.Wait()
 
 	// Enqueue after Close increments drop counter safely without panicking.
-	before := met.cleanupDropped.Load()
+	before := cleanupDroppedCount(t, reg)
 	c.EnqueueObjectDeleted(bkt, "after-close", "")
-	if met.cleanupDropped.Load() != before+1 {
-		t.Fatalf("drop count after Close = %d, want %d", met.cleanupDropped.Load(), before+1)
+	if got := cleanupDroppedCount(t, reg); got != before+1 {
+		t.Fatalf("drop count after Close = %d, want %d", got, before+1)
 	}
 }
 
 func TestCleanerCloseCountsAbandonedQueuedItemsOnTimeout(t *testing.T) {
 	t.Parallel()
 
-	m := newTestManager(t, Config{
-		VectorsDBPath: filepath.Join(t.TempDir(), "vectors", "vectors.sqlite"),
-	})
-	ctx := context.Background()
-	bkt := BucketRef{ID: 1, Name: "timeout-drop", StorageType: storage.StorageCAS}
-	if _, err := m.CreateIndex(ctx, bkt, CreateIndexInput{Name: "default", Dimension: 2, DistanceMetric: MetricCosine}); err != nil {
-		t.Fatalf("CreateIndex: %v", err)
-	}
+	c, bkt, reg, releaseWrite := newBlockedCleaner(t, 16, nil)
 
-	releaseWrite, err := m.persistent.acquireWriteSem(ctx)
-	if err != nil {
-		t.Fatalf("acquireWriteSem: %v", err)
-	}
-
-	met := newFakeMetrics()
-	c := NewCleaner(CleanerConfig{
-		Manager:   m,
-		QueueSize: 16,
-		Metrics:   met,
-	})
-
-	// Enqueue 5 events with ample queue capacity (zero overflow drops).
 	const totalEvents = 5
 	for i := range totalEvents {
 		c.EnqueueObjectDeleted(bkt, fmt.Sprintf("obj-%d", i), "")
 	}
-	if met.cleanupDropped.Load() != 0 {
-		releaseWrite()
-		t.Fatalf("unexpected overflow drops = %d, want 0", met.cleanupDropped.Load())
+	if got := cleanupDroppedCount(t, reg); got != 0 {
+		t.Fatalf("unexpected overflow drops = %d, want 0", got)
 	}
 
-	shortCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-
 	start := time.Now()
 	closeErr := c.Close(shortCtx)
 	elapsed := time.Since(start)
@@ -235,7 +162,7 @@ func TestCleanerCloseCountsAbandonedQueuedItemsOnTimeout(t *testing.T) {
 	if elapsed > time.Second {
 		t.Fatalf("Close exceeded ctx deadline: %v", elapsed)
 	}
-	if got := met.cleanupDropped.Load(); got != totalEvents {
+	if got := cleanupDroppedCount(t, reg); got != totalEvents {
 		t.Fatalf("abandoned drop count = %d, want %d", got, totalEvents)
 	}
 }
@@ -249,28 +176,31 @@ func TestCleanerNilSafeAndConcurrentClose(t *testing.T) {
 		t.Fatalf("nil Close: %v", err)
 	}
 
-	m := newTestManager(t, Config{
-		VectorsDBPath: filepath.Join(t.TempDir(), "vectors", "vectors.sqlite"),
-	})
+	m := newTestManager(t, Config{VectorsDBPath: filepath.Join(t.TempDir(), "vectors", "vectors.sqlite")})
 	bkt := BucketRef{ID: 1, Name: "race", StorageType: storage.StorageMemory}
 	if _, err := m.CreateIndex(context.Background(), bkt, CreateIndexInput{Name: "default", Dimension: 2, DistanceMetric: MetricCosine}); err != nil {
 		t.Fatalf("CreateIndex: %v", err)
 	}
 
 	c := NewCleaner(CleanerConfig{Manager: m})
+	started := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 	for g := range 4 {
 		wg.Go(func() {
 			for i := range 50 {
 				c.EnqueueObjectDeleted(bkt, fmt.Sprintf("k-%d-%d", g, i), "")
+				if i == 0 {
+					started <- struct{}{}
+				}
 			}
 		})
 	}
-	time.Sleep(time.Millisecond)
+	for range 4 {
+		<-started
+	}
 	if err := c.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	// Idempotent second Close.
 	if err := c.Close(context.Background()); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}

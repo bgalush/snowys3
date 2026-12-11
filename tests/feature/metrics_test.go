@@ -17,10 +17,16 @@ import (
 	metricshandler "github.com/bgalush/snowys3/handlers/metrics"
 	imetrics "github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 	"github.com/bgalush/snowys3/tests"
 )
+
+var forbiddenMetricLabels = []string{
+	"key", "object", "object_key", "user", "user_id", "username",
+	"token", "token_id", "access_key", "ip", "client_ip", "remote_addr", "path", "uri",
+}
 
 func TestMetricsEndpointRBACAndMetricsPublic(t *testing.T) {
 	t.Parallel()
@@ -28,18 +34,10 @@ func TestMetricsEndpointRBACAndMetricsPublic(t *testing.T) {
 	client := tests.New(t)
 	client.FreezeSecond()
 
-	admin := client.Create(factories.Admin, func(u *models.User) {
-		u.Username = "metrics-admin"
-	})
-	auditor := client.Create(factories.Auditor, func(u *models.User) {
-		u.Username = "metrics-auditor"
-	})
-	member := client.Create(factories.User, func(u *models.User) {
-		u.Username = "metrics-member"
-	})
-	disabledAuditor := client.Create(factories.Auditor, func(u *models.User) {
-		u.Username = "disabled-auditor"
-	})
+	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "metrics-admin" })
+	auditor := client.Create(factories.Auditor, func(u *models.User) { u.Username = "metrics-auditor" })
+	member := client.Create(factories.User, func(u *models.User) { u.Username = "metrics-member" })
+	disabledAuditor := client.Create(factories.Auditor, func(u *models.User) { u.Username = "disabled-auditor" })
 
 	adminToken := mintAPITokenForTest(t, client, &admin, admin.Username, "admin-scrape", nil)
 	auditorToken := mintAPITokenForTest(t, client, &admin, auditor.Username, "auditor-scrape", nil)
@@ -49,10 +47,7 @@ func TestMetricsEndpointRBACAndMetricsPublic(t *testing.T) {
 	exp := client.Now().Add(time.Hour).UTC()
 	expiredToken := mintAPITokenForTest(t, client, &admin, auditor.Username, "expired-scrape", &exp)
 
-	// Disable disabledAuditor and advance past expiredToken expiry.
-	client.ActingAs(&admin).PatchJSON("/snowy/api/v1/users/"+disabledAuditor.Username, map[string]any{
-		"disabled": true,
-	}).AssertOK()
+	client.ActingAs(&admin).PatchJSON("/snowy/api/v1/users/"+disabledAuditor.Username, map[string]any{"disabled": true}).AssertOK()
 	client.Travel(2 * time.Hour)
 
 	reg := imetrics.NewRegistry()
@@ -60,68 +55,48 @@ func TestMetricsEndpointRBACAndMetricsPublic(t *testing.T) {
 	reg.RecordS3Operation(imetrics.S3OpListBuckets, imetrics.S3StatusOK)
 
 	protected := metricshandler.Handler(false, reg)
+	public := metricshandler.Handler(true, reg)
 
-	// Unauthenticated GET and HEAD return 401 with WWW-Authenticate: Bearer.
-	rec := doMetricsRequest(client, protected, http.MethodGet, "prometheus.internal:9000", "")
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated GET /snowy/metrics = %d, want 401 (body=%s)", rec.Code, rec.Body.String())
-	}
-	if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
-		t.Errorf("WWW-Authenticate = %q, want Bearer", got)
-	}
-	assertJSONErrorMessage(t, rec.Body.Bytes(), "Unauthenticated.")
-
-	recHead := doMetricsRequest(client, protected, http.MethodHead, "prometheus.internal:9000", "")
-	if recHead.Code != http.StatusUnauthorized || recHead.Body.Len() != 0 {
-		t.Fatalf("unauthenticated HEAD /snowy/metrics = (%d, len=%d), want (401, 0)", recHead.Code, recHead.Body.Len())
-	}
-
-	// Non-Bearer, malformed, unknown, expired, and disabled-user tokens all return 401.
-	for _, authHeader := range []string{
-		"Basic dXNlcjpwYXNz",
-		"Bearer ",
-		"Bearer not-a-snowy-token",
-		"Bearer snowy_tok_UnknownTokenID12345678_wrongsecretvalue",
-		"Bearer " + expiredToken,
-		"Bearer " + disabledToken,
+	// Table-driven RBAC, auth, method, and --metrics-public checks.
+	for _, tc := range []struct {
+		name      string
+		handler   http.Handler
+		method    string
+		host      string
+		auth      string
+		wantCode  int
+		wantEmpty bool
+		wantMsg   string
+		wantHdr   [2]string
+	}{
+		{"unauth GET", protected, http.MethodGet, "prometheus.internal:9000", "", http.StatusUnauthorized, false, "Unauthenticated.", [2]string{"WWW-Authenticate", "Bearer"}},
+		{"unauth HEAD", protected, http.MethodHead, "prometheus.internal:9000", "", http.StatusUnauthorized, true, "", [2]string{}},
+		{"basic auth", protected, http.MethodGet, "127.0.0.1:9000", "Basic dXNlcjpwYXNz", http.StatusUnauthorized, false, "", [2]string{}},
+		{"empty bearer", protected, http.MethodGet, "127.0.0.1:9000", "Bearer ", http.StatusUnauthorized, false, "", [2]string{}},
+		{"malformed bearer", protected, http.MethodGet, "127.0.0.1:9000", "Bearer not-a-snowy-token", http.StatusUnauthorized, false, "", [2]string{}},
+		{"unknown token", protected, http.MethodGet, "127.0.0.1:9000", "Bearer snowy_tok_UnknownTokenID12345678_wrongsecretvalue", http.StatusUnauthorized, false, "", [2]string{}},
+		{"expired token", protected, http.MethodGet, "127.0.0.1:9000", "Bearer " + expiredToken, http.StatusUnauthorized, false, "", [2]string{}},
+		{"disabled user token", protected, http.MethodGet, "127.0.0.1:9000", "Bearer " + disabledToken, http.StatusUnauthorized, false, "", [2]string{}},
+		{"member GET", protected, http.MethodGet, "127.0.0.1:9000", "Bearer " + memberToken, http.StatusForbidden, false, "This action is unauthorized.", [2]string{}},
+		{"member HEAD", protected, http.MethodHead, "127.0.0.1:9000", "Bearer " + memberToken, http.StatusForbidden, true, "", [2]string{}},
+		{"POST method not allowed", protected, http.MethodPost, "127.0.0.1:9000", "Bearer " + adminToken, http.StatusMethodNotAllowed, false, "", [2]string{"Allow", "GET, HEAD"}},
+		{"auditor HEAD", protected, http.MethodHead, "127.0.0.1:9000", "Bearer " + auditorToken, http.StatusOK, true, "", [2]string{}},
+		{"admin GET", protected, http.MethodGet, "127.0.0.1:9000", "Bearer " + adminToken, http.StatusOK, false, "", [2]string{}},
+		{"public unauth GET", public, http.MethodGet, "kubelet.node.local:9000", "", http.StatusOK, false, "", [2]string{}},
+		{"public member GET", public, http.MethodGet, "127.0.0.1:9000", "Bearer " + memberToken, http.StatusOK, false, "", [2]string{}},
 	} {
-		badRec := doMetricsRequest(client, protected, http.MethodGet, "127.0.0.1:9000", authHeader)
-		if badRec.Code != http.StatusUnauthorized {
-			t.Errorf("GET /snowy/metrics with %q = %d, want 401", authHeader, badRec.Code)
-		}
+		rec := doMetricsRequest(client, tc.handler, tc.method, tc.host, tc.auth)
+		assertMetricsCaseResponse(t, tc.name, rec, tc.wantCode, tc.wantEmpty, tc.wantMsg, tc.wantHdr)
 	}
 
-	// Member token returns 403 Forbidden (both GET and HEAD).
-	memberRec := doMetricsRequest(client, protected, http.MethodGet, "127.0.0.1:9000", "Bearer "+memberToken)
-	if memberRec.Code != http.StatusForbidden {
-		t.Fatalf("member GET /snowy/metrics = %d, want 403 (body=%s)", memberRec.Code, memberRec.Body.String())
-	}
-	assertJSONErrorMessage(t, memberRec.Body.Bytes(), "This action is unauthorized.")
-
-	memberHead := doMetricsRequest(client, protected, http.MethodHead, "127.0.0.1:9000", "Bearer "+memberToken)
-	if memberHead.Code != http.StatusForbidden || memberHead.Body.Len() != 0 {
-		t.Fatalf("member HEAD /snowy/metrics = (%d, len=%d), want (403, 0)", memberHead.Code, memberHead.Body.Len())
-	}
-
-	// Unsupported HTTP method returns 405 with Allow header.
-	postRec := doMetricsRequest(client, protected, http.MethodPost, "127.0.0.1:9000", "Bearer "+adminToken)
-	if postRec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("POST /snowy/metrics = %d, want 405", postRec.Code)
-	}
-	if allow := postRec.Header().Get("Allow"); allow != "GET, HEAD" {
-		t.Errorf("Allow header = %q, want GET, HEAD", allow)
-	}
-
-	// Auditor token returns 200 OK Prometheus exposition (including with non-loopback Host).
+	// Auditor GET returns valid Prometheus exposition with bounded labels and zero secret leakage.
 	audRec := doMetricsRequest(client, protected, http.MethodGet, "prometheus.monitoring.svc:9000", "Bearer "+auditorToken)
-	if audRec.Code != http.StatusOK {
-		t.Fatalf("auditor GET /snowy/metrics = %d, want 200 (body=%s)", audRec.Code, audRec.Body.String())
-	}
-	if ct := audRec.Header().Get("Content-Type"); ct != imetrics.ContentType {
-		t.Errorf("Content-Type = %q, want %q", ct, imetrics.ContentType)
+	if audRec.Code != http.StatusOK || audRec.Header().Get("Content-Type") != imetrics.ContentType {
+		t.Fatalf("auditor GET /snowy/metrics = (%d, %q), want (200, %q)", audRec.Code, audRec.Header().Get("Content-Type"), imetrics.ContentType)
 	}
 	body := audRec.Body.String()
-	for _, want := range []string{
+	testutil.AssertValidPrometheus(t, body, forbiddenMetricLabels...)
+	assertBodyContains(t, body,
 		"go_goroutines ",
 		"go_memstats_alloc_bytes ",
 		"go_gc_duration_seconds_count ",
@@ -135,40 +110,23 @@ func TestMetricsEndpointRBACAndMetricsPublic(t *testing.T) {
 		"snowy_integrity_corrupted_objects 0",
 		"snowy_integrity_corrupted_blobs 0",
 		"snowy_scrubber_last_run_timestamp_seconds 0",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("auditor metrics output missing %q", want)
-		}
-	}
+	)
+	assertNoSecretsLeaked(t, body, admin.Username, auditor.Username, member.Username, adminToken, auditorToken, memberToken)
+}
 
-	// Auditor HEAD returns 200 OK with empty body.
-	audHead := doMetricsRequest(client, protected, http.MethodHead, "127.0.0.1:9000", "Bearer "+auditorToken)
-	if audHead.Code != http.StatusOK || audHead.Body.Len() != 0 {
-		t.Fatalf("auditor HEAD /snowy/metrics = (%d, len=%d), want (200, 0)", audHead.Code, audHead.Body.Len())
+func assertMetricsCaseResponse(t *testing.T, name string, rec *httptest.ResponseRecorder, wantCode int, wantEmpty bool, wantMsg string, wantHdr [2]string) {
+	t.Helper()
+	if rec.Code != wantCode {
+		t.Fatalf("%s: status = %d, want %d (body=%s)", name, rec.Code, wantCode, rec.Body.String())
 	}
-
-	// Admin token returns 200 OK.
-	adminRec := doMetricsRequest(client, protected, http.MethodGet, "127.0.0.1:9000", "Bearer "+adminToken)
-	if adminRec.Code != http.StatusOK {
-		t.Fatalf("admin GET /snowy/metrics = %d, want 200", adminRec.Code)
+	if wantEmpty && rec.Body.Len() != 0 {
+		t.Fatalf("%s: expected empty body, got len=%d", name, rec.Body.Len())
 	}
-
-	// With --metrics-public=true, unauthenticated and member requests both receive 200 OK.
-	public := metricshandler.Handler(true, reg)
-	pubUnauth := doMetricsRequest(client, public, http.MethodGet, "kubelet.node.local:9000", "")
-	if pubUnauth.Code != http.StatusOK || !strings.Contains(pubUnauth.Body.String(), "go_goroutines ") {
-		t.Fatalf("public unauthenticated GET /snowy/metrics = %d, want 200 with Prometheus payload", pubUnauth.Code)
+	if wantMsg != "" {
+		assertJSONErrorMessage(t, rec.Body.Bytes(), wantMsg)
 	}
-	pubMember := doMetricsRequest(client, public, http.MethodGet, "127.0.0.1:9000", "Bearer "+memberToken)
-	if pubMember.Code != http.StatusOK {
-		t.Fatalf("public member GET /snowy/metrics = %d, want 200", pubMember.Code)
-	}
-
-	// Ensure no usernames or raw bearer tokens leak into metrics output.
-	for _, secret := range []string{admin.Username, auditor.Username, member.Username, adminToken, auditorToken, memberToken} {
-		if strings.Contains(body, secret) {
-			t.Errorf("sensitive value %q leaked in /snowy/metrics output", secret)
-		}
+	if wantHdr[0] != "" && rec.Header().Get(wantHdr[0]) != wantHdr[1] {
+		t.Errorf("%s: header %s = %q, want %q", name, wantHdr[0], rec.Header().Get(wantHdr[0]), wantHdr[1])
 	}
 }
 
@@ -179,15 +137,10 @@ func TestMetricsBucketGaugesDeletedPruningAndIntegrity(t *testing.T) {
 	ctx := client.Context()
 	svc := services.From(ctx)
 
-	admin := client.Create(factories.Admin, func(u *models.User) {
-		u.Username = "storage-admin"
-	})
-	auditor := client.Create(factories.Auditor, func(u *models.User) {
-		u.Username = "storage-auditor"
-	})
+	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "storage-admin" })
+	auditor := client.Create(factories.Auditor, func(u *models.User) { u.Username = "storage-auditor" })
 	auditorToken := mintAPITokenForTest(t, client, &admin, auditor.Username, "auditor-storage-scrape", nil)
 
-	// Create buckets across all three backends and upload objects.
 	for _, tc := range []struct {
 		name string
 		kind storage.StorageType
@@ -199,18 +152,12 @@ func TestMetricsBucketGaugesDeletedPruningAndIntegrity(t *testing.T) {
 		{"gamma-mem", storage.StorageMemory, "ephemeral/mem-key.bin", "0123456789"},
 	} {
 		if _, err := svc.Store.CreateBucket(ctx, storage.CreateBucketInput{
-			Name:        tc.name,
-			StorageType: tc.kind,
-			OwnerID:     &admin.ID,
+			Name: tc.name, StorageType: tc.kind, OwnerID: &admin.ID,
 		}); err != nil {
 			t.Fatalf("CreateBucket(%s): %v", tc.name, err)
 		}
 		if _, err := svc.Store.PutObject(ctx, storage.PutObjectInput{
-			Bucket:        tc.name,
-			Key:           tc.key,
-			ContentLength: int64(len(tc.body)),
-			Body:          strings.NewReader(tc.body),
-			ContentType:   "text/plain",
+			Bucket: tc.name, Key: tc.key, ContentLength: int64(len(tc.body)), Body: strings.NewReader(tc.body), ContentType: "text/plain",
 		}); err != nil {
 			t.Fatalf("PutObject(%s/%s): %v", tc.name, tc.key, err)
 		}
@@ -218,13 +165,18 @@ func TestMetricsBucketGaugesDeletedPruningAndIntegrity(t *testing.T) {
 
 	reg := imetrics.NewRegistry()
 	handler := metricshandler.Handler(false, reg)
-
-	rec1 := doMetricsRequest(client, handler, http.MethodGet, "127.0.0.1:9000", "Bearer "+auditorToken)
-	if rec1.Code != http.StatusOK {
-		t.Fatalf("first scrape = %d, want 200 (body=%s)", rec1.Code, rec1.Body.String())
+	scrape := func() string {
+		t.Helper()
+		rec := doMetricsRequest(client, handler, http.MethodGet, "127.0.0.1:9000", "Bearer "+auditorToken)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("scrape = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
 	}
-	out1 := rec1.Body.String()
-	for _, want := range []string{
+
+	out1 := scrape()
+	testutil.AssertValidPrometheus(t, out1, forbiddenMetricLabels...)
+	assertBodyContains(t, out1,
 		`snowy_bucket_logical_bytes{bucket="alpha-cas",storage_type="cas"} 15`,
 		`snowy_bucket_objects{bucket="alpha-cas",storage_type="cas"} 1`,
 		`snowy_bucket_logical_bytes{bucket="beta-ft",storage_type="filetree"} 14`,
@@ -234,19 +186,10 @@ func TestMetricsBucketGaugesDeletedPruningAndIntegrity(t *testing.T) {
 		"snowy_integrity_corrupted_objects 0",
 		"snowy_integrity_corrupted_blobs 0",
 		"snowy_scrubber_last_run_timestamp_seconds 0",
-	} {
-		if !strings.Contains(out1, want) {
-			t.Errorf("scrape 1 missing %q\n%s", want, out1)
-		}
-	}
-	// Object keys must never appear as metric labels or anywhere in exposition output.
-	for _, key := range []string{"secret-cas-key.txt", "secret-ft-key.csv", "mem-key.bin"} {
-		if strings.Contains(out1, key) {
-			t.Errorf("object key %q leaked into /snowy/metrics output", key)
-		}
-	}
+	)
+	assertNoSecretsLeaked(t, out1, "secret-cas-key.txt", "secret-ft-key.csv", "mem-key.bin")
 
-	// Delete gamma-mem and verify both PruneBucket and live scrape remove its series completely.
+	// Delete gamma-mem and verify PruneBucket + live scrape remove its series completely.
 	if _, err := svc.Store.DeleteObject(ctx, storage.DeleteObjectInput{Bucket: "gamma-mem", Key: "ephemeral/mem-key.bin"}); err != nil {
 		t.Fatalf("DeleteObject gamma-mem: %v", err)
 	}
@@ -255,19 +198,11 @@ func TestMetricsBucketGaugesDeletedPruningAndIntegrity(t *testing.T) {
 	}
 	reg.PruneBucket("gamma-mem")
 
-	rec2 := doMetricsRequest(client, handler, http.MethodGet, "127.0.0.1:9000", "Bearer "+auditorToken)
-	if rec2.Code != http.StatusOK {
-		t.Fatalf("second scrape = %d, want 200", rec2.Code)
-	}
-	out2 := rec2.Body.String()
-	if strings.Contains(out2, "gamma-mem") {
-		t.Errorf("deleted bucket gamma-mem series was not pruned:\n%s", out2)
-	}
-	if !strings.Contains(out2, `bucket="alpha-cas"`) || !strings.Contains(out2, `bucket="beta-ft"`) {
-		t.Errorf("remaining buckets missing after gamma-mem delete")
-	}
+	out2 := scrape()
+	assertNoSecretsLeaked(t, out2, "gamma-mem")
+	assertBodyContains(t, out2, `bucket="alpha-cas"`, `bucket="beta-ft"`)
 
-	// Flag the CAS blob corrupted and the filetree object corrupted, and record a scrubber run timestamp.
+	// Flag CAS blob + filetree object corrupted and record scrubber run timestamp.
 	scrubAt := time.Date(2026, 12, 6, 16, 45, 0, 0, time.UTC)
 	if _, err := db.Exec(ctx, "UPDATE blobs SET corrupted_at = ?, last_verified_at = ?", scrubAt, scrubAt); err != nil {
 		t.Fatalf("flag blobs corrupted: %v", err)
@@ -277,20 +212,13 @@ func TestMetricsBucketGaugesDeletedPruningAndIntegrity(t *testing.T) {
 	}
 	reg.SetScrubberLastRun(scrubAt)
 
-	rec3 := doMetricsRequest(client, handler, http.MethodGet, "127.0.0.1:9000", "Bearer "+auditorToken)
-	if rec3.Code != http.StatusOK {
-		t.Fatalf("third scrape = %d, want 200", rec3.Code)
-	}
-	out3 := rec3.Body.String()
-	for _, want := range []string{
+	out3 := scrape()
+	testutil.AssertValidPrometheus(t, out3, forbiddenMetricLabels...)
+	assertBodyContains(t, out3,
 		"snowy_integrity_corrupted_blobs 1",
 		"snowy_integrity_corrupted_objects 2",
-		"snowy_scrubber_last_run_timestamp_seconds " + strconv.FormatFloat(float64(scrubAt.Unix()), 'g', -1, 64),
-	} {
-		if !strings.Contains(out3, want) {
-			t.Errorf("scrape 3 missing %q\n%s", want, out3)
-		}
-	}
+		"snowy_scrubber_last_run_timestamp_seconds "+strconv.FormatFloat(float64(scrubAt.Unix()), 'g', -1, 64),
+	)
 }
 
 func mintAPITokenForTest(
@@ -302,17 +230,12 @@ func mintAPITokenForTest(
 	expiresAt *time.Time,
 ) string {
 	t.Helper()
-	payload := map[string]any{
-		"name": name,
-		"user": targetUsername,
-	}
+	payload := map[string]any{"name": name, "user": targetUsername}
 	if expiresAt != nil {
 		payload["expires_at"] = expiresAt.UTC().Format(time.RFC3339)
 	}
-	res := client.ActingAs(actor).PostJSON("/snowy/api/v1/auth/tokens", payload).
-		AssertCreated().
-		JSON[actions.CreateTokenResult]()
-	return res.Token
+	return client.ActingAs(actor).PostJSON("/snowy/api/v1/auth/tokens", payload).
+		AssertCreated().JSON[actions.CreateTokenResult]().Token
 }
 
 func doMetricsRequest(

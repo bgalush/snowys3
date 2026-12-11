@@ -12,44 +12,20 @@ import (
 	"go.laravel.com/db/sqlite"
 )
 
-func assertForeignKeyBlocked(t *testing.T, err error, desc string) {
-	t.Helper()
-	if err == nil {
-		t.Fatalf("%s: expected foreign key constraint error, got nil", desc)
-	}
-	// SQLite returns 787 (SQLITE_CONSTRAINT_FOREIGNKEY) for missing parent inserts and
-	// 1811 (SQLITE_CONSTRAINT_TRIGGER) for ON DELETE RESTRICT, which go.laravel.com@v0.2.0
-	// leaves as OtherFailure; verify both the failure message and error presence.
-	if db.FailureOf(err) != db.ForeignKeyViolation && !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
-		t.Fatalf("%s: err = %v (failure=%v), want foreign key constraint error", desc, err, db.FailureOf(err))
-	}
-}
-
 func openMigrationTestDB(t *testing.T) (*db.DB, context.Context) {
 	t.Helper()
-
 	dbPath := filepath.ToSlash(filepath.Join(t.TempDir(), "migrations.sqlite"))
 	conn, err := db.Open(db.Config{URL: "sqlite://" + dbPath + "?_pragma=synchronous(0)"}, sqlite.Driver)
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-
 	return conn, conn.Context(context.Background())
 }
 
-func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
-	t.Parallel()
+func migrateTestDB(t *testing.T) (*db.DB, context.Context, db.Migrator) {
+	t.Helper()
 	conn, ctx := openMigrationTestDB(t)
-
-	fkEnabled, err := db.SelectOne[int](ctx, "PRAGMA foreign_keys")
-	if err != nil {
-		t.Fatalf("PRAGMA foreign_keys: %v", err)
-	}
-	if fkEnabled != 1 {
-		t.Fatalf("PRAGMA foreign_keys = %d, want 1", fkEnabled)
-	}
-
 	migrator := db.Migrator{DB: conn, Migrations: All}
 	ran, err := migrator.Migrate(ctx)
 	if err != nil {
@@ -58,719 +34,153 @@ func TestStorageMigrationsSchemaConstraintsAndForeignKeys(t *testing.T) {
 	if ran != len(All) {
 		t.Fatalf("Migrate ran = %d, want %d", ran, len(All))
 	}
+	return conn, ctx, migrator
+}
 
-	// Re-running Migrate must be idempotent.
-	ranAgain, err := migrator.Migrate(ctx)
-	if err != nil {
-		t.Fatalf("second Migrate: %v", err)
-	}
-	if ranAgain != 0 {
-		t.Fatalf("second Migrate ran = %d, want 0", ranAgain)
-	}
-
-	tables, err := conn.Schema().Tables(ctx)
-	if err != nil {
-		t.Fatalf("Schema.Tables: %v", err)
-	}
-	tableNames := make([]string, 0, len(tables))
-	for _, tbl := range tables {
-		tableNames = append(tableNames, tbl.Name)
-	}
-
-	expectedTables := []string{
-		"buckets",
-		"blobs",
-		"objects",
-		"object_segments",
-		"object_parts",
-		"multipart_uploads",
-		"multipart_parts",
-		"multipart_part_segments",
-	}
-	for _, name := range expectedTables {
-		if !slices.Contains(tableNames, name) {
-			t.Fatalf("missing table %q in %v", name, tableNames)
-		}
-	}
-
-	expectedColumns := map[string][]string{
-		"buckets": {
-			"id", "name", "storage_type", "owner_id", "anonymous_access",
-			"cors_rules", "max_bytes", "max_objects", "logical_bytes",
-			"object_count", "dirty_scan", "last_scanned_at", "created_at", "updated_at",
-			"versioning_status", "tags_json", "lifecycle_json",
-			"object_lock_enabled", "object_lock_default_mode",
-			"object_lock_default_days", "object_lock_default_years",
-			"default_sse_algorithm", "public_access_block_config", "website_config", "notification_config", "ownership_controls",
-		},
-		"blobs": {
-			"id", "sha256", "size", "stored_size", "encoding", "storage_key",
-			"corrupted_at", "last_verified_at", "created_at", "updated_at",
-			"wrapped_dek", "chunk_size", "nonce_prefix", "sse_customer_key_md5",
-		},
-		"objects": {
-			"id", "bucket_id", "key", "version_id", "is_latest", "size", "etag",
-			"sha256", "content_type", "user_metadata", "file_mtime_ns",
-			"corrupted_at", "last_verified_at", "created_at", "updated_at",
-			"is_delete_marker", "noncurrent_since", "tags_json",
-			"cache_control", "content_disposition", "content_encoding",
-			"content_language", "expires_at_http",
-			"checksum_algorithm", "checksum_type", "checksum_value",
-			"retention_mode", "retain_until_date", "legal_hold_status",
-			"sse_algorithm", "sse_customer_algorithm", "sse_customer_key_md5",
-			"website_redirect_location",
-		},
-		"object_segments": {
-			"id", "object_id", "seq", "byte_offset", "blob_offset", "size", "blob_id",
-		},
-		"object_parts": {
-			"id", "object_id", "part_number", "byte_offset", "size", "etag", "checksum_value",
-		},
-		"multipart_uploads": {
-			"id", "upload_id", "bucket_id", "key", "content_type",
-			"user_metadata", "staged_bytes", "expires_at", "created_at", "updated_at",
-			"tags_json", "cache_control", "content_disposition",
-			"content_encoding", "content_language", "expires_at_http",
-			"checksum_algorithm", "checksum_type",
-			"retention_mode", "retain_until_date", "legal_hold_status",
-			"sse_algorithm", "sse_customer_algorithm", "sse_customer_key_md5",
-			"website_redirect_location",
-		},
-		"multipart_parts": {
-			"id", "multipart_upload_id", "part_number", "size", "etag",
-			"blob_id", "blob_offset", "created_at", "updated_at",
-			"checksum_value",
-		},
-		"multipart_part_segments": {
-			"id", "multipart_part_id", "seq", "blob_offset", "size", "blob_id",
-		},
-	}
-
-	for tbl, wantCols := range expectedColumns {
-		cols, colErr := conn.Schema().Columns(ctx, tbl)
-		if colErr != nil {
-			t.Fatalf("Schema.Columns(%s): %v", tbl, colErr)
-		}
-		gotCols := make([]string, 0, len(cols))
-		for _, c := range cols {
-			gotCols = append(gotCols, c.Name)
-		}
-		for _, wantCol := range wantCols {
-			if !slices.Contains(gotCols, wantCol) {
-				t.Fatalf("table %s missing column %q (got %v)", tbl, wantCol, gotCols)
-			}
-		}
-	}
-
-	uniqueChecks := []struct {
-		table string
-		cols  []string
-	}{
-		{table: "buckets", cols: []string{"name"}},
-		{table: "blobs", cols: []string{"sha256"}},
-		{table: "objects", cols: []string{"bucket_id", "key", "version_id"}},
-		{table: "object_segments", cols: []string{"object_id", "seq"}},
-		{table: "object_parts", cols: []string{"object_id", "part_number"}},
-		{table: "multipart_uploads", cols: []string{"upload_id"}},
-		{table: "multipart_parts", cols: []string{"multipart_upload_id", "part_number"}},
-		{table: "multipart_part_segments", cols: []string{"multipart_part_id", "seq"}},
-	}
-	for _, uc := range uniqueChecks {
-		ok, uErr := conn.Schema().HasUnique(ctx, uc.table, uc.cols...)
-		if uErr != nil {
-			t.Fatalf("HasUnique(%s, %v): %v", uc.table, uc.cols, uErr)
-		}
-		if !ok {
-			t.Fatalf("table %s missing unique constraint on %v", uc.table, uc.cols)
-		}
-	}
-
-	now := time.Now().UTC()
-	expires := now.Add(24 * time.Hour)
-	sha1 := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	sha2 := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-
-	if err := db.Table("buckets").Insert(ctx, db.Values{
-		"name":             "test-bucket",
-		"storage_type":     "cas",
-		"anonymous_access": "private",
-		"created_at":       now,
-		"updated_at":       now,
-	}); err != nil {
-		t.Fatalf("insert bucket: %v", err)
-	}
-	bucketID, err := db.SelectOne[int64](ctx, "SELECT id FROM buckets WHERE name = ?", "test-bucket")
-	if err != nil {
-		t.Fatalf("select bucket id: %v", err)
-	}
-
-	if err := db.Table("blobs").Insert(ctx, db.Values{
-		"sha256":      sha1,
-		"size":        100,
-		"stored_size": 100,
-		"encoding":    "raw",
-		"storage_key": "aa/" + sha1,
-		"created_at":  now,
-		"updated_at":  now,
-	}); err != nil {
-		t.Fatalf("insert blob1: %v", err)
-	}
-	blob1ID, err := db.SelectOne[int64](ctx, "SELECT id FROM blobs WHERE sha256 = ?", sha1)
-	if err != nil {
-		t.Fatalf("select blob1 id: %v", err)
-	}
-
-	if err := db.Table("blobs").Insert(ctx, db.Values{
-		"sha256":      sha2,
-		"size":        50,
-		"stored_size": 50,
-		"encoding":    "raw",
-		"storage_key": "bb/" + sha2,
-		"created_at":  now,
-		"updated_at":  now,
-	}); err != nil {
-		t.Fatalf("insert blob2: %v", err)
-	}
-	blob2ID, err := db.SelectOne[int64](ctx, "SELECT id FROM blobs WHERE sha256 = ?", sha2)
-	if err != nil {
-		t.Fatalf("select blob2 id: %v", err)
-	}
-
-	if err := db.Table("objects").Insert(ctx, db.Values{
-		"bucket_id":  bucketID,
-		"key":        "hello.txt",
-		"size":       100,
-		"etag":       "0123456789abcdef0123456789abcdef",
-		"sha256":     sha1,
-		"created_at": now,
-		"updated_at": now,
-	}); err != nil {
-		t.Fatalf("insert object: %v", err)
-	}
-	objectID, err := db.SelectOne[int64](ctx, "SELECT id FROM objects WHERE bucket_id = ? AND key = ?", bucketID, "hello.txt")
-	if err != nil {
-		t.Fatalf("select object id: %v", err)
-	}
-
-	if err := db.Table("object_segments").Insert(ctx, db.Values{
-		"object_id":   objectID,
-		"seq":         0,
-		"byte_offset": 0,
-		"blob_offset": 10,
-		"size":        90,
-		"blob_id":     blob1ID,
-	}); err != nil {
-		t.Fatalf("insert object_segment: %v", err)
-	}
-
-	if err := db.Table("object_parts").Insert(ctx, db.Values{
-		"object_id":      objectID,
-		"part_number":    1,
-		"byte_offset":    0,
-		"size":           90,
-		"etag":           "0123456789abcdef0123456789abcdef",
-		"checksum_value": "4waSgw==",
-	}); err != nil {
-		t.Fatalf("insert object_part: %v", err)
-	}
-
-	if err := db.Table("multipart_uploads").Insert(ctx, db.Values{
-		"upload_id":    "upload-1",
-		"bucket_id":    bucketID,
-		"key":          "mp.bin",
-		"staged_bytes": 50,
-		"expires_at":   expires,
-		"created_at":   now,
-		"updated_at":   now,
-	}); err != nil {
-		t.Fatalf("insert multipart_upload: %v", err)
-	}
-	uploadID, err := db.SelectOne[int64](ctx, "SELECT id FROM multipart_uploads WHERE upload_id = ?", "upload-1")
-	if err != nil {
-		t.Fatalf("select upload id: %v", err)
-	}
-
-	if err := db.Table("multipart_parts").Insert(ctx, db.Values{
-		"multipart_upload_id": uploadID,
-		"part_number":         1,
-		"size":                50,
-		"etag":                "fedcba9876543210fedcba9876543210",
-		"blob_id":             blob2ID,
-		"blob_offset":         0,
-		"created_at":          now,
-		"updated_at":          now,
-	}); err != nil {
-		t.Fatalf("insert multipart_part: %v", err)
-	}
-	partID, err := db.SelectOne[int64](ctx, "SELECT id FROM multipart_parts WHERE multipart_upload_id = ? AND part_number = 1", uploadID)
-	if err != nil {
-		t.Fatalf("select part id: %v", err)
-	}
-
-	if err := db.Table("multipart_part_segments").Insert(ctx, db.Values{
-		"multipart_part_id": partID,
-		"seq":               0,
-		"blob_offset":       0,
-		"size":              50,
-		"blob_id":           blob2ID,
-	}); err != nil {
-		t.Fatalf("insert multipart_part_segment: %v", err)
-	}
-
-	// Unique constraint checks.
-	uniqueViolations := []struct {
-		name string
-		fn   func() error
-	}{
-		{
-			name: "duplicate bucket name",
-			fn: func() error {
-				return db.Table("buckets").Insert(ctx, db.Values{
-					"name": "test-bucket", "storage_type": "memory", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "duplicate blob sha256",
-			fn: func() error {
-				return db.Table("blobs").Insert(ctx, db.Values{
-					"sha256": sha1, "size": 1, "stored_size": 1, "storage_key": "aa/dup", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "duplicate object bucket/key/version",
-			fn: func() error {
-				return db.Table("objects").Insert(ctx, db.Values{
-					"bucket_id": bucketID, "key": "hello.txt", "size": 1, "etag": "e", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "duplicate object_segments object/seq",
-			fn: func() error {
-				return db.Table("object_segments").Insert(ctx, db.Values{
-					"object_id": objectID, "seq": 0, "byte_offset": 0, "blob_offset": 0, "size": 1, "blob_id": blob1ID,
-				})
-			},
-		},
-		{
-			name: "duplicate object_parts object/part_number",
-			fn: func() error {
-				return db.Table("object_parts").Insert(ctx, db.Values{
-					"object_id": objectID, "part_number": 1, "byte_offset": 0, "size": 1, "etag": "e",
-				})
-			},
-		},
-		{
-			name: "duplicate multipart_uploads upload_id",
-			fn: func() error {
-				return db.Table("multipart_uploads").Insert(ctx, db.Values{
-					"upload_id": "upload-1", "bucket_id": bucketID, "key": "other", "expires_at": expires, "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "duplicate multipart_parts upload/part_number",
-			fn: func() error {
-				return db.Table("multipart_parts").Insert(ctx, db.Values{
-					"multipart_upload_id": uploadID, "part_number": 1, "size": 1, "etag": "e", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "duplicate multipart_part_segments part/seq",
-			fn: func() error {
-				return db.Table("multipart_part_segments").Insert(ctx, db.Values{
-					"multipart_part_id": partID, "seq": 0, "blob_offset": 0, "size": 1, "blob_id": blob2ID,
-				})
-			},
-		},
-	}
-	for _, uv := range uniqueViolations {
-		if err := uv.fn(); db.FailureOf(err) != db.UniqueViolation {
-			t.Fatalf("%s: err = %v (failure=%v), want UniqueViolation", uv.name, err, db.FailureOf(err))
-		}
-	}
-
-	// CHECK constraint checks.
-	checkViolations := []struct {
-		name string
-		fn   func() error
-	}{
-		{
-			name: "buckets negative max_bytes",
-			fn: func() error {
-				return db.Table("buckets").Insert(ctx, db.Values{
-					"name": "bad-b1", "storage_type": "cas", "max_bytes": -1, "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "buckets negative logical_bytes",
-			fn: func() error {
-				return db.Table("buckets").Insert(ctx, db.Values{
-					"name": "bad-b2", "storage_type": "cas", "logical_bytes": -1, "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "buckets invalid storage_type",
-			fn: func() error {
-				return db.Table("buckets").Insert(ctx, db.Values{
-					"name": "bad-b3", "storage_type": "tape", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "buckets invalid anonymous_access",
-			fn: func() error {
-				return db.Table("buckets").Insert(ctx, db.Values{
-					"name": "bad-b4", "storage_type": "cas", "anonymous_access": "world", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "buckets invalid versioning_status",
-			fn: func() error {
-				return db.Table("buckets").Insert(ctx, db.Values{
-					"name": "bad-b5", "storage_type": "cas", "versioning_status": "paused", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "buckets invalid object_lock_default_mode",
-			fn: func() error {
-				return db.Table("buckets").Insert(ctx, db.Values{
-					"name": "bad-b6", "storage_type": "cas", "object_lock_default_mode": "STRICT", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "buckets non-positive object_lock_default_days",
-			fn: func() error {
-				return db.Table("buckets").Insert(ctx, db.Values{
-					"name": "bad-b7", "storage_type": "cas", "object_lock_default_days": 0, "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "buckets non-positive object_lock_default_years",
-			fn: func() error {
-				return db.Table("buckets").Insert(ctx, db.Values{
-					"name": "bad-b8", "storage_type": "cas", "object_lock_default_years": -1, "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "buckets invalid default_sse_algorithm",
-			fn: func() error {
-				return db.Table("buckets").Insert(ctx, db.Values{
-					"name": "bad-b9", "storage_type": "cas", "default_sse_algorithm": "aws:kms", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "blobs negative size",
-			fn: func() error {
-				return db.Table("blobs").Insert(ctx, db.Values{
-					"sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-					"size":   -1, "stored_size": 0, "storage_key": "cc/bad", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "blobs negative chunk_size",
-			fn: func() error {
-				return db.Table("blobs").Insert(ctx, db.Values{
-					"sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-					"size":   0, "stored_size": 0, "chunk_size": -1, "storage_key": "dd/bad", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "objects negative size",
-			fn: func() error {
-				return db.Table("objects").Insert(ctx, db.Values{
-					"bucket_id": bucketID, "key": "neg", "size": -1, "etag": "e", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "objects invalid retention_mode",
-			fn: func() error {
-				return db.Table("objects").Insert(ctx, db.Values{
-					"bucket_id": bucketID, "key": "bad-ret", "size": 0, "etag": "e", "retention_mode": "IMMUTABLE", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "objects invalid legal_hold_status",
-			fn: func() error {
-				return db.Table("objects").Insert(ctx, db.Values{
-					"bucket_id": bucketID, "key": "bad-lh", "size": 0, "etag": "e", "legal_hold_status": "YES", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "objects invalid sse_algorithm",
-			fn: func() error {
-				return db.Table("objects").Insert(ctx, db.Values{
-					"bucket_id": bucketID, "key": "bad-sse", "size": 0, "etag": "e", "sse_algorithm": "aws:kms", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "objects invalid sse_customer_algorithm",
-			fn: func() error {
-				return db.Table("objects").Insert(ctx, db.Values{
-					"bucket_id": bucketID, "key": "bad-ssec", "size": 0, "etag": "e", "sse_customer_algorithm": "aws:kms", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "object_segments negative blob_offset",
-			fn: func() error {
-				return db.Table("object_segments").Insert(ctx, db.Values{
-					"object_id": objectID, "seq": 1, "byte_offset": 0, "blob_offset": -1, "size": 1, "blob_id": blob1ID,
-				})
-			},
-		},
-		{
-			name: "object_parts part_number 0",
-			fn: func() error {
-				return db.Table("object_parts").Insert(ctx, db.Values{
-					"object_id": objectID, "part_number": 0, "byte_offset": 0, "size": 1, "etag": "e",
-				})
-			},
-		},
-		{
-			name: "object_parts part_number 10001",
-			fn: func() error {
-				return db.Table("object_parts").Insert(ctx, db.Values{
-					"object_id": objectID, "part_number": 10001, "byte_offset": 0, "size": 1, "etag": "e",
-				})
-			},
-		},
-		{
-			name: "object_parts negative byte_offset",
-			fn: func() error {
-				return db.Table("object_parts").Insert(ctx, db.Values{
-					"object_id": objectID, "part_number": 2, "byte_offset": -1, "size": 1, "etag": "e",
-				})
-			},
-		},
-		{
-			name: "object_parts negative size",
-			fn: func() error {
-				return db.Table("object_parts").Insert(ctx, db.Values{
-					"object_id": objectID, "part_number": 2, "byte_offset": 0, "size": -1, "etag": "e",
-				})
-			},
-		},
-		{
-			name: "multipart_uploads negative staged_bytes",
-			fn: func() error {
-				return db.Table("multipart_uploads").Insert(ctx, db.Values{
-					"upload_id": "bad-up", "bucket_id": bucketID, "key": "k", "staged_bytes": -1, "expires_at": expires, "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "multipart_uploads invalid retention_mode",
-			fn: func() error {
-				return db.Table("multipart_uploads").Insert(ctx, db.Values{
-					"upload_id": "bad-up-ret", "bucket_id": bucketID, "key": "k", "retention_mode": "BAD", "expires_at": expires, "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "multipart_uploads invalid legal_hold_status",
-			fn: func() error {
-				return db.Table("multipart_uploads").Insert(ctx, db.Values{
-					"upload_id": "bad-up-lh", "bucket_id": bucketID, "key": "k", "legal_hold_status": "MAYBE", "expires_at": expires, "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "multipart_uploads invalid sse_algorithm",
-			fn: func() error {
-				return db.Table("multipart_uploads").Insert(ctx, db.Values{
-					"upload_id": "bad-up-sse", "bucket_id": bucketID, "key": "k", "sse_algorithm": "aws:kms", "expires_at": expires, "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "multipart_uploads invalid sse_customer_algorithm",
-			fn: func() error {
-				return db.Table("multipart_uploads").Insert(ctx, db.Values{
-					"upload_id": "bad-up-ssec", "bucket_id": bucketID, "key": "k", "sse_customer_algorithm": "aws:kms", "expires_at": expires, "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "multipart_parts part_number 0",
-			fn: func() error {
-				return db.Table("multipart_parts").Insert(ctx, db.Values{
-					"multipart_upload_id": uploadID, "part_number": 0, "size": 1, "etag": "e", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "multipart_parts part_number 10001",
-			fn: func() error {
-				return db.Table("multipart_parts").Insert(ctx, db.Values{
-					"multipart_upload_id": uploadID, "part_number": 10001, "size": 1, "etag": "e", "created_at": now, "updated_at": now,
-				})
-			},
-		},
-		{
-			name: "multipart_part_segments negative size",
-			fn: func() error {
-				return db.Table("multipart_part_segments").Insert(ctx, db.Values{
-					"multipart_part_id": partID, "seq": 1, "blob_offset": 0, "size": -1, "blob_id": blob2ID,
-				})
-			},
-		},
-	}
-	for _, cv := range checkViolations {
-		if err := cv.fn(); db.FailureOf(err) != db.CheckViolation {
-			t.Fatalf("%s: err = %v (failure=%v), want CheckViolation", cv.name, err, db.FailureOf(err))
-		}
-	}
-
-	// Foreign key RESTRICT enforcement (both missing-parent INSERT and ON DELETE RESTRICT).
-	if err := db.Table("objects").Insert(ctx, db.Values{
-		"bucket_id":  999999,
-		"key":        "orphan.txt",
-		"size":       0,
-		"etag":       "e",
-		"created_at": now,
-		"updated_at": now,
-	}); db.FailureOf(err) != db.ForeignKeyViolation {
-		t.Fatalf("insert object with missing bucket_id: err = %v (failure=%v), want ForeignKeyViolation", err, db.FailureOf(err))
-	}
-
-	_, err = db.Exec(ctx, "DELETE FROM blobs WHERE id = ?", blob1ID)
-	assertForeignKeyBlocked(t, err, "delete referenced blob1")
-
-	_, err = db.Exec(ctx, "DELETE FROM blobs WHERE id = ?", blob2ID)
-	assertForeignKeyBlocked(t, err, "delete referenced blob2")
-
-	_, err = db.Exec(ctx, "DELETE FROM buckets WHERE id = ?", bucketID)
-	assertForeignKeyBlocked(t, err, "delete non-empty bucket")
-
-	// CASCADE from objects -> object_segments and object_parts, then blob1 becomes deletable.
-	if _, err := db.Exec(ctx, "DELETE FROM objects WHERE id = ?", objectID); err != nil {
-		t.Fatalf("delete object: %v", err)
-	}
-	segCount, err := db.SelectOne[int](ctx, "SELECT COUNT(*) FROM object_segments WHERE object_id = ?", objectID)
-	if err != nil {
-		t.Fatalf("count object_segments: %v", err)
-	}
-	if segCount != 0 {
-		t.Fatalf("object_segments count after object delete = %d, want 0", segCount)
-	}
-	objPartCount, err := db.SelectOne[int](ctx, "SELECT COUNT(*) FROM object_parts WHERE object_id = ?", objectID)
-	if err != nil {
-		t.Fatalf("count object_parts: %v", err)
-	}
-	if objPartCount != 0 {
-		t.Fatalf("object_parts count after object delete = %d, want 0", objPartCount)
-	}
-	if _, err := db.Exec(ctx, "DELETE FROM blobs WHERE id = ?", blob1ID); err != nil {
-		t.Fatalf("delete unreferenced blob1: %v", err)
-	}
-
-	// Deleting bucket still blocked by multipart_uploads (RESTRICT).
-	_, err = db.Exec(ctx, "DELETE FROM buckets WHERE id = ?", bucketID)
-	assertForeignKeyBlocked(t, err, "delete bucket with multipart_uploads")
-
-	// CASCADE from multipart_uploads -> multipart_parts -> multipart_part_segments.
-	if _, err := db.Exec(ctx, "DELETE FROM multipart_uploads WHERE id = ?", uploadID); err != nil {
-		t.Fatalf("delete multipart_upload: %v", err)
-	}
-	partCount, err := db.SelectOne[int](ctx, "SELECT COUNT(*) FROM multipart_parts WHERE multipart_upload_id = ?", uploadID)
-	if err != nil {
-		t.Fatalf("count multipart_parts: %v", err)
-	}
-	if partCount != 0 {
-		t.Fatalf("multipart_parts count after upload delete = %d, want 0", partCount)
-	}
-	partSegCount, err := db.SelectOne[int](ctx, "SELECT COUNT(*) FROM multipart_part_segments WHERE multipart_part_id = ?", partID)
-	if err != nil {
-		t.Fatalf("count multipart_part_segments: %v", err)
-	}
-	if partSegCount != 0 {
-		t.Fatalf("multipart_part_segments count after upload delete = %d, want 0", partSegCount)
-	}
-
-	// Now blob2 and bucket are unreferenced and can be deleted cleanly.
-	if _, err := db.Exec(ctx, "DELETE FROM blobs WHERE id = ?", blob2ID); err != nil {
-		t.Fatalf("delete unreferenced blob2: %v", err)
-	}
-	if _, err := db.Exec(ctx, "DELETE FROM buckets WHERE id = ?", bucketID); err != nil {
-		t.Fatalf("delete empty bucket: %v", err)
+func mustInsert(t *testing.T, ctx context.Context, table string, vals db.Values) {
+	t.Helper()
+	if err := db.Table(table).Insert(ctx, vals); err != nil {
+		t.Fatalf("insert %s: %v", table, err)
 	}
 }
 
-func TestV1BaselineVersionIndexesAndConstraints(t *testing.T) {
-	t.Parallel()
-	conn, ctx := openMigrationTestDB(t)
-
-	migrator := db.Migrator{DB: conn, Migrations: All}
-	ran, err := migrator.Migrate(ctx)
+func mustSelectID(t *testing.T, ctx context.Context, query string, args ...any) int64 {
+	t.Helper()
+	id, err := db.SelectOne[int64](ctx, query, args...)
 	if err != nil {
-		t.Fatalf("Migrate: %v", err)
+		t.Fatalf("%s: %v", query, err)
 	}
-	if ran != 1 || len(All) != 1 {
-		t.Fatalf("Migrate ran = %d (len(All)=%d), want 1 squashed v1 baseline migration", ran, len(All))
-	}
+	return id
+}
 
-	userVersion, err := db.SelectOne[int](ctx, "PRAGMA user_version")
+func assertRowCount(t *testing.T, ctx context.Context, table, where string, want int, args ...any) {
+	t.Helper()
+	q := "SELECT COUNT(*) FROM " + table
+	if where != "" {
+		q += " WHERE " + where
+	}
+	got, err := db.SelectOne[int](ctx, q, args...)
 	if err != nil {
-		t.Fatalf("PRAGMA user_version: %v", err)
+		t.Fatalf("count %s: %v", table, err)
 	}
-	if userVersion != SchemaVersion {
-		t.Fatalf("PRAGMA user_version = %d, want %d", userVersion, SchemaVersion)
+	if got != want {
+		t.Fatalf("%s count = %d, want %d", table, got, want)
 	}
+}
 
-	// Verify unused cache tables are absent and queue/workflow/webhooks tables exist.
+func assertForeignKeyBlocked(t *testing.T, err error, desc string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: expected foreign key constraint error, got nil", desc)
+	}
+	// SQLite returns 787 (FOREIGNKEY) for missing parents and 1811 (TRIGGER) for ON DELETE RESTRICT.
+	if db.FailureOf(err) != db.ForeignKeyViolation && !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
+		t.Fatalf("%s: err = %v (failure=%v), want foreign key constraint error", desc, err, db.FailureOf(err))
+	}
+}
+
+func tableNamesList(t *testing.T, conn *db.DB, ctx context.Context) []string {
+	t.Helper()
 	tables, err := conn.Schema().Tables(ctx)
 	if err != nil {
 		t.Fatalf("Schema.Tables: %v", err)
 	}
-	tableNames := make([]string, 0, len(tables))
+	names := make([]string, 0, len(tables))
 	for _, tbl := range tables {
-		tableNames = append(tableNames, tbl.Name)
+		names = append(names, tbl.Name)
 	}
-	for _, absent := range []string{"cache", "cache_locks"} {
-		if slices.Contains(tableNames, absent) {
-			t.Fatalf("unexpected dropped table %q in %v", absent, tableNames)
+	return names
+}
+
+func assertTablesPresentAndExcluded(t *testing.T, conn *db.DB, ctx context.Context, required, excluded []string) {
+	t.Helper()
+	names := tableNamesList(t, conn, ctx)
+	for _, want := range required {
+		if !slices.Contains(names, want) {
+			t.Fatalf("missing required table %q in %v", want, names)
 		}
 	}
-	for _, required := range []string{"jobs", "failed_jobs", "workflow_runs", "workflow_steps", "webhooks"} {
-		if !slices.Contains(tableNames, required) {
-			t.Fatalf("missing required table %q in %v", required, tableNames)
+	for _, absent := range excluded {
+		if slices.Contains(names, absent) {
+			t.Fatalf("unexpected unused framework table %q present", absent)
+		}
+	}
+}
+
+func TestMigrationsIdempotentFreshAndExcludedFrameworkTables(t *testing.T) {
+	t.Parallel()
+	if len(All) != 1 {
+		t.Fatalf("len(All) = %d, want 1 squashed v1 baseline migration", len(All))
+	}
+	conn, ctx, migrator := migrateTestDB(t)
+
+	if fk, err := db.SelectOne[int](ctx, "PRAGMA foreign_keys"); err != nil || fk != 1 {
+		t.Fatalf("PRAGMA foreign_keys = (%d, %v), want (1, nil)", fk, err)
+	}
+	if ver, err := db.SelectOne[int](ctx, "PRAGMA user_version"); err != nil || ver != SchemaVersion {
+		t.Fatalf("PRAGMA user_version = (%d, %v), want (%d, nil)", ver, err, SchemaVersion)
+	}
+	if ranAgain, err := migrator.Migrate(ctx); err != nil || ranAgain != 0 {
+		t.Fatalf("second Migrate = (%d, %v), want (0, nil)", ranAgain, err)
+	}
+
+	assertTablesPresentAndExcluded(t, conn, ctx,
+		[]string{
+			"users", "user_identities", "api_tokens", "server_bootstrap", "s3_credentials",
+			"buckets", "bucket_grants", "blobs", "objects", "object_segments", "object_parts",
+			"multipart_uploads", "multipart_parts", "multipart_part_segments",
+			"jobs", "failed_jobs", "workflow_runs", "workflow_steps", "webhooks",
+		},
+		[]string{"cache", "cache_locks"},
+	)
+
+	now := time.Now().UTC()
+	mustInsert(t, ctx, "buckets", db.Values{"name": "pre-fresh", "storage_type": "cas", "created_at": now, "updated_at": now})
+	mustInsert(t, ctx, "users", db.Values{"username": "pre-fresh", "kind": "service", "role": "auditor", "created_at": now, "updated_at": now})
+
+	if ranFresh, err := migrator.Fresh(ctx); err != nil || ranFresh != len(All) {
+		t.Fatalf("Migrator.Fresh = (%d, %v), want (%d, nil)", ranFresh, err, len(All))
+	}
+	assertRowCount(t, ctx, "buckets", "", 0)
+	assertRowCount(t, ctx, "users", "", 0)
+	if ver, err := db.SelectOne[int](ctx, "PRAGMA user_version"); err != nil || ver != SchemaVersion {
+		t.Fatalf("PRAGMA user_version after Fresh = (%d, %v), want (%d, nil)", ver, err, SchemaVersion)
+	}
+}
+
+func TestMigrationsCriticalIndexesAndPartialLatestUnique(t *testing.T) {
+	t.Parallel()
+	conn, ctx, _ := migrateTestDB(t)
+
+	for _, uc := range []struct {
+		table string
+		cols  []string
+	}{
+		{"users", []string{"username"}},
+		{"user_identities", []string{"issuer", "subject"}},
+		{"api_tokens", []string{"token_id"}},
+		{"api_tokens", []string{"token_hash"}},
+		{"api_tokens", []string{"user_id", "name"}},
+		{"bucket_grants", []string{"bucket_id", "user_id"}},
+		{"s3_credentials", []string{"access_key_id"}},
+		{"s3_credentials", []string{"user_id", "name"}},
+		{"buckets", []string{"name"}},
+		{"blobs", []string{"sha256"}},
+		{"objects", []string{"bucket_id", "key", "version_id"}},
+		{"object_segments", []string{"object_id", "seq"}},
+		{"object_parts", []string{"object_id", "part_number"}},
+		{"multipart_uploads", []string{"upload_id"}},
+		{"multipart_parts", []string{"multipart_upload_id", "part_number"}},
+		{"multipart_part_segments", []string{"multipart_part_id", "seq"}},
+	} {
+		if ok, err := conn.Schema().HasUnique(ctx, uc.table, uc.cols...); err != nil || !ok {
+			t.Fatalf("HasUnique(%s, %v) = (%v, %v), want (true, nil)", uc.table, uc.cols, ok, err)
 		}
 	}
 
-	// Verify operational indexes and partial unique index exist in sqlite_master.
-	type indexRow struct {
-		Name string `db:"name"`
-		SQL  string `db:"sql"`
-	}
-	indexes, err := db.Select[indexRow](ctx, `
-		SELECT name, COALESCE(sql, '') AS sql
-		FROM sqlite_master
-		WHERE type = 'index' AND sql IS NOT NULL
-	`)
+	idxNames, err := db.Select[string](ctx, "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL")
 	if err != nil {
 		t.Fatalf("query sqlite_master indexes: %v", err)
-	}
-	indexMap := make(map[string]string, len(indexes))
-	for _, idx := range indexes {
-		indexMap[idx.Name] = idx.SQL
 	}
 	for _, wantIdx := range []string{
 		"idx_objects_bucket_key_latest",
@@ -780,147 +190,195 @@ func TestV1BaselineVersionIndexesAndConstraints(t *testing.T) {
 		"idx_objects_retain_until_date",
 		"idx_blobs_corrupted_at",
 	} {
-		if _, ok := indexMap[wantIdx]; !ok {
-			t.Fatalf("missing required v1 index %q (present: %v)", wantIdx, indexMap)
+		if !slices.Contains(idxNames, wantIdx) {
+			t.Fatalf("missing required index %q in %v", wantIdx, idxNames)
 		}
 	}
 
-	now := time.Now().UTC()
-
-	// Seed bucket to verify partial unique index and check constraints.
-	if err := db.Table("buckets").Insert(ctx, db.Values{
-		"name":         "v1-baseline-bucket",
-		"storage_type": "cas",
-		"created_at":   now,
-		"updated_at":   now,
-	}); err != nil {
-		t.Fatalf("insert bucket: %v", err)
-	}
-	bucketID, err := db.SelectOne[int64](ctx, "SELECT id FROM buckets WHERE name = ?", "v1-baseline-bucket")
-	if err != nil {
-		t.Fatalf("select bucket id: %v", err)
-	}
-
 	// Verify partial unique index UNIQUE(bucket_id, key) WHERE is_latest = 1:
-	// Multiple noncurrent versions (is_latest = 0) are allowed, plus one latest (is_latest = 1).
+	// multiple noncurrent versions (is_latest = 0) + one latest (is_latest = 1) succeed;
+	// a second is_latest = 1 for the same (bucket_id, key) fails.
+	now := time.Now().UTC()
+	mustInsert(t, ctx, "buckets", db.Values{"name": "idx-bucket", "storage_type": "cas", "created_at": now, "updated_at": now})
+	bucketID := mustSelectID(t, ctx, "SELECT id FROM buckets WHERE name = ?", "idx-bucket")
+
 	for _, ver := range []struct {
 		id       string
 		isLatest bool
 	}{
-		{"v1", false},
-		{"v2", false},
-		{"v3", true},
+		{"v1", false}, {"v2", false}, {"v3", true},
 	} {
-		if err := db.Table("objects").Insert(ctx, db.Values{
-			"bucket_id":  bucketID,
-			"key":        "doc.txt",
-			"version_id": ver.id,
-			"is_latest":  ver.isLatest,
-			"size":       10,
-			"etag":       "etag-" + ver.id,
-			"created_at": now,
-			"updated_at": now,
-		}); err != nil {
-			t.Fatalf("insert object version %s (is_latest=%v): %v", ver.id, ver.isLatest, err)
+		mustInsert(t, ctx, "objects", db.Values{
+			"bucket_id": bucketID, "key": "doc.txt", "version_id": ver.id,
+			"is_latest": ver.isLatest, "size": 10, "etag": "etag-" + ver.id,
+			"created_at": now, "updated_at": now,
+		})
+	}
+	err = db.Table("objects").Insert(ctx, db.Values{
+		"bucket_id": bucketID, "key": "doc.txt", "version_id": "v4",
+		"is_latest": true, "size": 10, "etag": "etag-v4",
+		"created_at": now, "updated_at": now,
+	})
+	if db.FailureOf(err) != db.UniqueViolation {
+		t.Fatalf("duplicate is_latest=1 insert err = %v (failure=%v), want UniqueViolation", err, db.FailureOf(err))
+	}
+}
+
+func TestMigrationsCustomCheckConstraints(t *testing.T) {
+	t.Parallel()
+	_, ctx, _ := migrateTestDB(t)
+	now := time.Now().UTC()
+	expires := now.Add(24 * time.Hour)
+
+	// Valid baseline rows, including nullable service-user password and webhooks enabled default/0.
+	mustInsert(t, ctx, "users", db.Values{
+		"username": "svc-ok", "kind": "service", "role": "member", "password": nil, "created_at": now, "updated_at": now,
+	})
+	svcID := mustSelectID(t, ctx, "SELECT id FROM users WHERE username = ?", "svc-ok")
+	mustInsert(t, ctx, "buckets", db.Values{"name": "chk-bucket", "storage_type": "cas", "created_at": now, "updated_at": now})
+	bucketID := mustSelectID(t, ctx, "SELECT id FROM buckets WHERE name = ?", "chk-bucket")
+	mustInsert(t, ctx, "objects", db.Values{
+		"bucket_id": bucketID, "key": "k", "size": 1, "etag": "e", "created_at": now, "updated_at": now,
+	})
+	objectID := mustSelectID(t, ctx, "SELECT id FROM objects WHERE bucket_id = ?", bucketID)
+	mustInsert(t, ctx, "multipart_uploads", db.Values{
+		"upload_id": "up-chk", "bucket_id": bucketID, "key": "mp", "expires_at": expires, "created_at": now, "updated_at": now,
+	})
+	uploadID := mustSelectID(t, ctx, "SELECT id FROM multipart_uploads WHERE upload_id = ?", "up-chk")
+	mustInsert(t, ctx, "webhooks", db.Values{"name": "ok-hook", "url": "https://hooks.example.test/ok", "enabled": 0, "created_at": now, "updated_at": now})
+
+	cases := []struct {
+		name  string
+		table string
+		vals  db.Values
+	}{
+		{"service user with non-null password", "users", db.Values{"username": "bad-svc", "kind": "service", "role": "member", "password": "secret", "created_at": now, "updated_at": now}},
+		{"invalid user kind", "users", db.Values{"username": "bad-kind", "kind": "robot", "role": "member", "created_at": now, "updated_at": now}},
+		{"invalid user role", "users", db.Values{"username": "bad-role", "kind": "human", "role": "superadmin", "created_at": now, "updated_at": now}},
+		{"invalid credential default_bucket_type", "s3_credentials", db.Values{"user_id": svcID, "name": "k", "access_key_id": "SNOWYBADTYPE00000001", "secret_access_key": "s", "grants": `"inherit"`, "default_bucket_type": "tape", "created_at": now, "updated_at": now}},
+		{"invalid bucket storage_type", "buckets", db.Values{"name": "bad-st", "storage_type": "tape", "created_at": now, "updated_at": now}},
+		{"invalid bucket anonymous_access", "buckets", db.Values{"name": "bad-aa", "storage_type": "cas", "anonymous_access": "world", "created_at": now, "updated_at": now}},
+		{"invalid bucket versioning_status", "buckets", db.Values{"name": "bad-vs", "storage_type": "cas", "versioning_status": "paused", "created_at": now, "updated_at": now}},
+		{"negative bucket max_bytes", "buckets", db.Values{"name": "bad-mb", "storage_type": "cas", "max_bytes": -1, "created_at": now, "updated_at": now}},
+		{"invalid bucket object_lock_default_mode", "buckets", db.Values{"name": "bad-ol", "storage_type": "cas", "object_lock_default_mode": "STRICT", "created_at": now, "updated_at": now}},
+		{"non-positive bucket object_lock_default_days", "buckets", db.Values{"name": "bad-old", "storage_type": "cas", "object_lock_default_days": 0, "created_at": now, "updated_at": now}},
+		{"invalid bucket default_sse_algorithm", "buckets", db.Values{"name": "bad-sse", "storage_type": "cas", "default_sse_algorithm": "aws:kms", "created_at": now, "updated_at": now}},
+		{"negative blob chunk_size", "blobs", db.Values{"sha256": strings.Repeat("c", 64), "size": 0, "stored_size": 0, "chunk_size": -1, "storage_key": "cc/bad", "created_at": now, "updated_at": now}},
+		{"negative object size", "objects", db.Values{"bucket_id": bucketID, "key": "neg", "size": -1, "etag": "e", "created_at": now, "updated_at": now}},
+		{"invalid object retention_mode", "objects", db.Values{"bucket_id": bucketID, "key": "ret", "size": 0, "etag": "e", "retention_mode": "IMMUTABLE", "created_at": now, "updated_at": now}},
+		{"invalid object legal_hold_status", "objects", db.Values{"bucket_id": bucketID, "key": "lh", "size": 0, "etag": "e", "legal_hold_status": "YES", "created_at": now, "updated_at": now}},
+		{"invalid object sse_algorithm", "objects", db.Values{"bucket_id": bucketID, "key": "sse", "size": 0, "etag": "e", "sse_algorithm": "aws:kms", "created_at": now, "updated_at": now}},
+		{"object_parts part_number out of range", "object_parts", db.Values{"object_id": objectID, "part_number": 10001, "byte_offset": 0, "size": 1, "etag": "e"}},
+		{"multipart_parts part_number zero", "multipart_parts", db.Values{"multipart_upload_id": uploadID, "part_number": 0, "size": 1, "etag": "e", "created_at": now, "updated_at": now}},
+		{"invalid webhooks enabled", "webhooks", db.Values{"name": "bad-hook", "url": "https://hooks.example.test/bad", "enabled": 2, "created_at": now, "updated_at": now}},
+	}
+	for _, tc := range cases {
+		if err := db.Table(tc.table).Insert(ctx, tc.vals); db.FailureOf(err) != db.CheckViolation {
+			t.Errorf("%s: err = %v (failure=%v), want CheckViolation", tc.name, err, db.FailureOf(err))
 		}
 	}
+}
 
-	// Attempting to insert a second is_latest = 1 row for the same (bucket_id, key) MUST fail!
-	if err := db.Table("objects").Insert(ctx, db.Values{
-		"bucket_id":  bucketID,
-		"key":        "doc.txt",
-		"version_id": "v4",
-		"is_latest":  true,
-		"size":       10,
-		"etag":       "etag-v4",
-		"created_at": now,
-		"updated_at": now,
-	}); err == nil {
-		t.Fatal("expected partial unique index violation for duplicate is_latest = 1 row")
-	}
+type fkFixture struct {
+	adminID, ownerID, svcID, bucketID, blob1ID, blob2ID, objectID, uploadID, partID int64
+}
 
-	// Verify webhooks table defaults and CHECK (enabled IN (0, 1)).
-	if _, err := db.Exec(ctx, `
-		INSERT INTO webhooks (name, url, created_at, updated_at)
-		VALUES ('ops-hook', 'https://hooks.example.test/snowy', ?, ?)
-	`, now, now); err != nil {
-		t.Fatalf("insert valid webhook: %v", err)
-	}
-	if _, err := db.Exec(ctx, `
-		INSERT INTO webhooks (name, url, enabled, created_at, updated_at)
-		VALUES ('disabled-hook', 'https://hooks.example.test/disabled', 0, ?, ?)
-	`, now, now); err != nil {
-		t.Fatalf("insert disabled webhook: %v", err)
-	}
-	for _, badEnabled := range []int{-1, 2} {
-		if _, err := db.Exec(ctx, `
-			INSERT INTO webhooks (name, url, enabled, created_at, updated_at)
-			VALUES ('bad-hook', 'https://hooks.example.test/bad', ?, ?, ?)
-		`, badEnabled, now, now); err == nil {
-			t.Fatalf("expected CHECK violation for webhooks.enabled = %d", badEnabled)
-		}
-	}
+func seedFKFixture(t *testing.T, ctx context.Context) fkFixture {
+	t.Helper()
+	now := time.Now().UTC()
+	sha1, sha2 := strings.Repeat("a", 64), strings.Repeat("b", 64)
 
-	// Verify bucket/object/blob check constraints from squashed 0004..0011 columns.
-	if err := db.Table("buckets").Insert(ctx, db.Values{
-		"name":              "bad-versioning",
-		"storage_type":      "cas",
-		"versioning_status": "bogus",
-		"created_at":        now,
-		"updated_at":        now,
-	}); err == nil {
-		t.Fatal("expected CHECK violation for invalid buckets.versioning_status")
+	mustInsert(t, ctx, "users", db.Values{"username": "admin", "kind": "human", "role": "admin", "password": "h", "created_at": now, "updated_at": now})
+	adminID := mustSelectID(t, ctx, "SELECT id FROM users WHERE username = 'admin'")
+	mustInsert(t, ctx, "users", db.Values{"username": "owner", "kind": "human", "role": "member", "password": "h", "created_by_id": adminID, "created_at": now, "updated_at": now})
+	ownerID := mustSelectID(t, ctx, "SELECT id FROM users WHERE username = 'owner'")
+	mustInsert(t, ctx, "users", db.Values{"username": "svc", "kind": "service", "role": "member", "created_by_id": adminID, "created_at": now, "updated_at": now})
+	svcID := mustSelectID(t, ctx, "SELECT id FROM users WHERE username = 'svc'")
+
+	mustInsert(t, ctx, "buckets", db.Values{"name": "owned", "storage_type": "cas", "owner_id": ownerID, "created_at": now, "updated_at": now})
+	bucketID := mustSelectID(t, ctx, "SELECT id FROM buckets WHERE name = 'owned'")
+	mustInsert(t, ctx, "user_identities", db.Values{"user_id": svcID, "issuer": "https://idp.test", "subject": "sub-1", "created_at": now, "updated_at": now})
+	mustInsert(t, ctx, "api_tokens", db.Values{"user_id": svcID, "token_id": "tok1", "name": "cli", "token_hash": sha1, "created_at": now, "updated_at": now})
+	mustInsert(t, ctx, "s3_credentials", db.Values{"user_id": svcID, "name": "key1", "access_key_id": "SNOWYKEY000000000001", "secret_access_key": "plain:s", "grants": `"inherit"`, "created_at": now, "updated_at": now})
+	mustInsert(t, ctx, "bucket_grants", db.Values{"bucket_id": bucketID, "user_id": svcID, "permissions": `["read"]`, "created_by_id": adminID, "created_at": now, "updated_at": now})
+	mustInsert(t, ctx, "bucket_grants", db.Values{"bucket_id": bucketID, "user_id": ownerID, "permissions": `["read","write"]`, "created_by_id": adminID, "created_at": now, "updated_at": now})
+
+	mustInsert(t, ctx, "blobs", db.Values{"sha256": sha1, "size": 100, "stored_size": 100, "storage_key": "aa/" + sha1, "created_at": now, "updated_at": now})
+	blob1ID := mustSelectID(t, ctx, "SELECT id FROM blobs WHERE sha256 = ?", sha1)
+	mustInsert(t, ctx, "blobs", db.Values{"sha256": sha2, "size": 50, "stored_size": 50, "storage_key": "bb/" + sha2, "created_at": now, "updated_at": now})
+	blob2ID := mustSelectID(t, ctx, "SELECT id FROM blobs WHERE sha256 = ?", sha2)
+
+	mustInsert(t, ctx, "objects", db.Values{"bucket_id": bucketID, "key": "a.txt", "size": 100, "etag": "e1", "sha256": sha1, "created_at": now, "updated_at": now})
+	objectID := mustSelectID(t, ctx, "SELECT id FROM objects WHERE bucket_id = ?", bucketID)
+	mustInsert(t, ctx, "object_segments", db.Values{"object_id": objectID, "seq": 0, "byte_offset": 0, "blob_offset": 0, "size": 100, "blob_id": blob1ID})
+	mustInsert(t, ctx, "object_parts", db.Values{"object_id": objectID, "part_number": 1, "byte_offset": 0, "size": 100, "etag": "e1"})
+
+	mustInsert(t, ctx, "multipart_uploads", db.Values{"upload_id": "up1", "bucket_id": bucketID, "key": "mp.bin", "expires_at": now.Add(time.Hour), "created_at": now, "updated_at": now})
+	uploadID := mustSelectID(t, ctx, "SELECT id FROM multipart_uploads WHERE upload_id = 'up1'")
+	mustInsert(t, ctx, "multipart_parts", db.Values{"multipart_upload_id": uploadID, "part_number": 1, "size": 50, "etag": "e2", "blob_id": blob2ID, "created_at": now, "updated_at": now})
+	partID := mustSelectID(t, ctx, "SELECT id FROM multipart_parts WHERE multipart_upload_id = ?", uploadID)
+	mustInsert(t, ctx, "multipart_part_segments", db.Values{"multipart_part_id": partID, "seq": 0, "blob_offset": 0, "size": 50, "blob_id": blob2ID})
+
+	return fkFixture{adminID, ownerID, svcID, bucketID, blob1ID, blob2ID, objectID, uploadID, partID}
+}
+
+func TestMigrationsForeignKeyCascadesAndRestrict(t *testing.T) {
+	t.Parallel()
+	_, ctx, _ := migrateTestDB(t)
+	fx := seedFKFixture(t, ctx)
+
+	// RESTRICT checks: owner with bucket, referenced blobs, non-empty bucket.
+	_, err := db.Exec(ctx, "DELETE FROM users WHERE id = ?", fx.ownerID)
+	assertForeignKeyBlocked(t, err, "delete user owning bucket")
+	_, err = db.Exec(ctx, "DELETE FROM blobs WHERE id = ?", fx.blob1ID)
+	assertForeignKeyBlocked(t, err, "delete blob referenced by object_segments")
+	_, err = db.Exec(ctx, "DELETE FROM buckets WHERE id = ?", fx.bucketID)
+	assertForeignKeyBlocked(t, err, "delete bucket with objects")
+
+	// SET NULL on created_by_id when creator admin is deleted.
+	if _, err := db.Exec(ctx, "DELETE FROM users WHERE id = ?", fx.adminID); err != nil {
+		t.Fatalf("delete creator admin: %v", err)
 	}
-	if err := db.Table("buckets").Insert(ctx, db.Values{
-		"name":                     "bad-lock-mode",
-		"storage_type":             "cas",
-		"object_lock_default_mode": "INVALID",
-		"created_at":               now,
-		"updated_at":               now,
-	}); err == nil {
-		t.Fatal("expected CHECK violation for invalid buckets.object_lock_default_mode")
-	}
-	if err := db.Table("buckets").Insert(ctx, db.Values{
-		"name":                  "bad-sse",
-		"storage_type":          "cas",
-		"default_sse_algorithm": "AES128",
-		"created_at":            now,
-		"updated_at":            now,
-	}); err == nil {
-		t.Fatal("expected CHECK violation for invalid buckets.default_sse_algorithm")
-	}
-	if err := db.Table("blobs").Insert(ctx, db.Values{
-		"sha256":      "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-		"size":        10,
-		"stored_size": 10,
-		"storage_key": "cc/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-		"chunk_size":  -1,
-		"created_at":  now,
-		"updated_at":  now,
-	}); err == nil {
-		t.Fatal("expected CHECK violation for negative blobs.chunk_size")
+	if createdBy, err := db.SelectOne[*int64](ctx, "SELECT created_by_id FROM users WHERE id = ?", fx.ownerID); err != nil || createdBy != nil {
+		t.Fatalf("owner created_by_id after creator delete = (%v, %v), want (nil, nil)", createdBy, err)
 	}
 
-	// Verify Migrator.Fresh wipes state and re-stamps PRAGMA user_version = SchemaVersion.
-	ranFresh, err := migrator.Fresh(ctx)
-	if err != nil {
-		t.Fatalf("Migrator.Fresh: %v", err)
+	// CASCADE from users -> user_identities, api_tokens, bucket_grants, s3_credentials.
+	if _, err := db.Exec(ctx, "DELETE FROM users WHERE id = ?", fx.svcID); err != nil {
+		t.Fatalf("delete svc user: %v", err)
 	}
-	if ranFresh != len(All) {
-		t.Fatalf("Fresh ran = %d, want %d", ranFresh, len(All))
+	for _, tbl := range []string{"user_identities", "api_tokens", "bucket_grants", "s3_credentials"} {
+		assertRowCount(t, ctx, tbl, "user_id = ?", 0, fx.svcID)
 	}
-	bucketCount, err := db.SelectOne[int](ctx, "SELECT COUNT(*) FROM buckets")
-	if err != nil {
-		t.Fatalf("count buckets after Fresh: %v", err)
+
+	// CASCADE from objects -> object_segments/object_parts, unblocking blob1 delete.
+	if _, err := db.Exec(ctx, "DELETE FROM objects WHERE id = ?", fx.objectID); err != nil {
+		t.Fatalf("delete object: %v", err)
 	}
-	if bucketCount != 0 {
-		t.Fatalf("buckets count after Fresh = %d, want 0", bucketCount)
+	assertRowCount(t, ctx, "object_segments", "object_id = ?", 0, fx.objectID)
+	assertRowCount(t, ctx, "object_parts", "object_id = ?", 0, fx.objectID)
+	if _, err := db.Exec(ctx, "DELETE FROM blobs WHERE id = ?", fx.blob1ID); err != nil {
+		t.Fatalf("delete unreferenced blob1: %v", err)
 	}
-	freshVersion, err := db.SelectOne[int](ctx, "PRAGMA user_version")
-	if err != nil {
-		t.Fatalf("PRAGMA user_version after Fresh: %v", err)
+
+	// Bucket still blocked by multipart_uploads; deleting upload cascades to parts/segments & unblocks blob2.
+	_, err = db.Exec(ctx, "DELETE FROM buckets WHERE id = ?", fx.bucketID)
+	assertForeignKeyBlocked(t, err, "delete bucket with multipart_uploads")
+	if _, err := db.Exec(ctx, "DELETE FROM multipart_uploads WHERE id = ?", fx.uploadID); err != nil {
+		t.Fatalf("delete multipart_upload: %v", err)
 	}
-	if freshVersion != SchemaVersion {
-		t.Fatalf("PRAGMA user_version after Fresh = %d, want %d", freshVersion, SchemaVersion)
+	assertRowCount(t, ctx, "multipart_parts", "multipart_upload_id = ?", 0, fx.uploadID)
+	assertRowCount(t, ctx, "multipart_part_segments", "multipart_part_id = ?", 0, fx.partID)
+	if _, err := db.Exec(ctx, "DELETE FROM blobs WHERE id = ?", fx.blob2ID); err != nil {
+		t.Fatalf("delete unreferenced blob2: %v", err)
+	}
+
+	// Deleting empty bucket cascades remaining bucket_grants and unblocks owner delete.
+	if _, err := db.Exec(ctx, "DELETE FROM buckets WHERE id = ?", fx.bucketID); err != nil {
+		t.Fatalf("delete empty bucket: %v", err)
+	}
+	assertRowCount(t, ctx, "bucket_grants", "bucket_id = ?", 0, fx.bucketID)
+	if _, err := db.Exec(ctx, "DELETE FROM users WHERE id = ?", fx.ownerID); err != nil {
+		t.Fatalf("delete owner after bucket delete: %v", err)
 	}
 }

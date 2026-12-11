@@ -3,10 +3,30 @@ package webhook
 import (
 	"net/http"
 	"net/netip"
+	"net/url"
 	"slices"
 	"testing"
 	"time"
 )
+
+func assertStrictURLInvariants(t *testing.T, rawURL string, u *url.URL) {
+	t.Helper()
+	if u.Scheme != "https" {
+		t.Fatalf("strict ValidateURL(%q) accepted non-https scheme %q", rawURL, u.Scheme)
+	}
+	if u.User != nil {
+		t.Fatalf("strict ValidateURL(%q) accepted embedded userinfo", rawURL)
+	}
+	host := u.Hostname()
+	if host == "" {
+		t.Fatalf("strict ValidateURL(%q) accepted empty host", rawURL)
+	}
+	if addr, ipErr := netip.ParseAddr(host); ipErr == nil {
+		if addr.Zone() != "" || isBlockedIP(addr.Unmap()) {
+			t.Fatalf("strict ValidateURL(%q) bypassed SSRF block for literal IP %s", rawURL, addr)
+		}
+	}
+}
 
 func FuzzValidateURLAndCheckIP(f *testing.F) {
 	seeds := []struct {
@@ -38,36 +58,17 @@ func FuzzValidateURLAndCheckIP(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, rawURL, rawCIDRs string, allowHTTP bool) {
 		cidrs, _ := ParseAllowedCIDRsCSV(rawCIDRs)
-		_, _ = ValidateURL(rawURL, PolicyOptions{
-			AllowHTTP:    allowHTTP,
-			AllowedCIDRs: cidrs,
-		})
+		_, _ = ValidateURL(rawURL, PolicyOptions{AllowHTTP: allowHTTP, AllowedCIDRs: cidrs})
 
 		// Under default strict policy (HTTPS-only, zero allowed CIDRs), literal blocked IPs
 		// and non-HTTPS schemes MUST NEVER pass ValidateURL.
-		u, err := ValidateURL(rawURL, PolicyOptions{})
-		if err == nil {
-			if u.Scheme != "https" {
-				t.Fatalf("strict ValidateURL(%q) accepted non-https scheme %q", rawURL, u.Scheme)
-			}
-			if u.User != nil {
-				t.Fatalf("strict ValidateURL(%q) accepted embedded userinfo", rawURL)
-			}
-			host := u.Hostname()
-			if host == "" {
-				t.Fatalf("strict ValidateURL(%q) accepted empty host", rawURL)
-			}
-			if addr, ipErr := netip.ParseAddr(host); ipErr == nil {
-				if addr.Zone() != "" || isBlockedIP(addr.Unmap()) {
-					t.Fatalf("strict ValidateURL(%q) bypassed SSRF block for literal IP %s", rawURL, addr)
-				}
-			}
+		if u, err := ValidateURL(rawURL, PolicyOptions{}); err == nil {
+			assertStrictURLInvariants(t, rawURL, u)
 		}
 
 		// Direct IP check invariant: without allowedCIDRs, any blocked or zoned IP MUST fail.
 		if addr, ipErr := netip.ParseAddr(rawURL); ipErr == nil {
-			checkErr := CheckIP(addr, nil)
-			if (addr.Zone() != "" || isBlockedIP(addr.Unmap())) && checkErr == nil {
+			if (addr.Zone() != "" || isBlockedIP(addr.Unmap())) && CheckIP(addr, nil) == nil {
 				t.Fatalf("CheckIP(%s, nil) unexpectedly allowed blocked/zoned IP", addr)
 			}
 		}

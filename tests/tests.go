@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -28,39 +29,65 @@ import (
 
 func New(t testing.TB, with ...laraveltest.Option) *laraveltest.Client {
 	t.Helper()
+	return NewWithEnv(t, nil, with...)
+}
+
+// NewWithEnv builds an isolated *laraveltest.Client backed by a pre-migrated
+// SQLite template database, merging any caller-supplied env overrides into the
+// default testing environment and registering cleanup for Notifications,
+// VectorCleaner, and Vectors.
+func NewWithEnv(t testing.TB, overrides map[string]string, with ...laraveltest.Option) *laraveltest.Client {
+	t.Helper()
 
 	dataDir := t.TempDir()
 	dbPath := filepath.Join(dataDir, "db", "test.sqlite")
 	testutil.SeedSQLiteDB(t, dbPath)
-	defaults := []laraveltest.Option{
-		laraveltest.Env(map[string]string{
-			"APP_ENV":           "testing",
-			"APP_DEBUG":         "true",
-			"APP_KEY":           crypt.GenerateKey(crypt.AES256CBC),
-			"BCRYPT_ROUNDS":     "4",
-			"CACHE_STORE":       "memory",
-			"DATABASE_URL":      testutil.SQLiteURL(dbPath),
-			"MAIL_MAILER":       "log",
-			"OTEL_SDK_DISABLED": "true",
-			"QUEUE_CONNECTION":  "sync",
-			"SESSION_COOKIE":    "snowy_session",
-			"SESSION_DRIVER":    "memory",
-			"SESSION_HTTP_ONLY": "true",
-			"SESSION_PATH":      "/snowy",
-			"SESSION_SAME_SITE": "lax",
-			"WORKFLOW_STORE":    "memory",
-		}),
+	env := map[string]string{
+		"APP_ENV":           "testing",
+		"APP_DEBUG":         "true",
+		"APP_KEY":           crypt.GenerateKey(crypt.AES256CBC),
+		"BCRYPT_ROUNDS":     "4",
+		"CACHE_STORE":       "memory",
+		"DATABASE_URL":      testutil.SQLiteURL(dbPath),
+		"MAIL_MAILER":       "log",
+		"OTEL_SDK_DISABLED": "true",
+		"QUEUE_CONNECTION":  "sync",
+		"SESSION_COOKIE":    "snowy_session",
+		"SESSION_DRIVER":    "memory",
+		"SESSION_HTTP_ONLY": "true",
+		"SESSION_PATH":      "/snowy",
+		"SESSION_SAME_SITE": "lax",
+		"WORKFLOW_STORE":    "memory",
 	}
+	maps.Copy(env, overrides)
+	defaults := []laraveltest.Option{laraveltest.Env(env)}
 
 	client := laraveltest.New(t, bootstrap.OptionsForTesting(dataDir), append(defaults, with...)...)
 	t.Cleanup(func() {
-		if svc := services.From(client.Context()); svc != nil && svc.Notifications != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = svc.Notifications.Close(ctx)
-			cancel()
+		svc := services.From(client.Context())
+		if svc == nil {
+			return
+		}
+		if svc.Notifications != nil {
+			closeTestService(t, "notifications", svc.Notifications.Close)
+		}
+		if svc.VectorCleaner != nil {
+			closeTestService(t, "vector cleaner", svc.VectorCleaner.Close)
+		}
+		if svc.Vectors != nil {
+			closeTestService(t, "vectors", svc.Vectors.Close)
 		}
 	})
 	return client
+}
+
+func closeTestService(t testing.TB, name string, closeFn func(context.Context) error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := closeFn(ctx); err != nil {
+		t.Errorf("close %s: %v", name, err)
+	}
 }
 
 // ServerOption mutates a server.Config before constructing a test *server.Server.
@@ -252,31 +279,94 @@ func StartServer(t testing.TB, opts ...ServerOption) *server.Server {
 	return srv
 }
 
+// JSONResp wraps an in-process *httptest.ResponseRecorder with chainable
+// status assertion and JSON decoding helpers.
+type JSONResp struct {
+	*httptest.ResponseRecorder
+}
+
+// AssertStatus fails t if the response HTTP status code does not equal want.
+func (r *JSONResp) AssertStatus(t testing.TB, want int) *JSONResp {
+	t.Helper()
+	if r.Code != want {
+		t.Fatalf("HTTP status = %d, want %d (body=%s)", r.Code, want, r.Body.String())
+	}
+	return r
+}
+
+// Decode unmarshals the JSON response body into dst or fails t.
+func (r *JSONResp) Decode(t testing.TB, dst any) {
+	t.Helper()
+	if err := json.Unmarshal(r.Body.Bytes(), dst); err != nil {
+		t.Fatalf("decode JSON response: %v (body=%s)", err, r.Body.String())
+	}
+}
+
+// DoServerJSON dispatches an in-process HTTP JSON request to h (typically
+// srv.Handler) with optional Bearer token, extra headers, and JSON body.
+func DoServerJSON(t testing.TB, h http.Handler, method, path, token string, headers map[string]string, body any) *JSONResp {
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("DoServerJSON marshal %s %s: %v", method, path, err)
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, "http://127.0.0.1"+path, reader)
+	req.Host = "127.0.0.1"
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return &JSONResp{ResponseRecorder: rec}
+}
+
+// ExtractSetupToken parses the single-use first-boot setup token from either a
+// plain-text or JSON startup notice written to bootstrap stderr.
+func ExtractSetupToken(t testing.TB, bootstrapStderr string) string {
+	t.Helper()
+	const prefix = "First-boot setup token (single-use): "
+	for line := range strings.SplitSeq(bootstrapStderr, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if tok, ok := strings.CutPrefix(trimmed, prefix); ok && tok != "" {
+			return strings.TrimSpace(tok)
+		}
+		if strings.HasPrefix(trimmed, "{") {
+			var notice struct {
+				SetupToken string `json:"setup_token"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &notice); err == nil && notice.SetupToken != "" {
+				return notice.SetupToken
+			}
+		}
+	}
+	t.Fatalf("setup token missing in bootstrap stderr: %q", bootstrapStderr)
+	return ""
+}
+
 // LoginAdmin authenticates an admin user via POST /snowy/api/v1/login against
 // srv.Handler and returns the minted Bearer token.
 func LoginAdmin(t testing.TB, srv *server.Server, username, password string) string {
 	t.Helper()
-	payload, err := json.Marshal(map[string]string{
-		"username": username,
-		"password": password,
-	})
-	if err != nil {
-		t.Fatalf("marshal login payload: %v", err)
-	}
-	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/snowy/api/v1/login", bytes.NewReader(payload))
-	req.Host = "127.0.0.1"
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	rec := httptest.NewRecorder()
-	srv.Handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /snowy/api/v1/login = %d %s", rec.Code, rec.Body.String())
-	}
 	var resp struct {
 		Token string `json:"token"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Token == "" {
-		t.Fatalf("decode login response: err=%v body=%s", err, rec.Body.String())
+	DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/login", "", nil, map[string]string{
+		"username": username,
+		"password": password,
+	}).AssertStatus(t, http.StatusOK).Decode(t, &resp)
+	if resp.Token == "" {
+		t.Fatal("POST /snowy/api/v1/login returned empty token")
 	}
 	return resp.Token
 }
@@ -286,49 +376,17 @@ func LoginAdmin(t testing.TB, srv *server.Server, username, password string) str
 // POST /snowy/api/v1/bootstrap, and returns (adminBearerToken, setupToken).
 func BootstrapServerAdmin(t testing.TB, srv *server.Server, bootstrapStderr *bytes.Buffer) (adminToken string, setupToken string) {
 	t.Helper()
-	const prefix = "First-boot setup token (single-use): "
-	for line := range strings.SplitSeq(bootstrapStderr.String(), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if tok, ok := strings.CutPrefix(trimmed, prefix); ok && tok != "" {
-			setupToken = strings.TrimSpace(tok)
-			break
-		}
-		if strings.HasPrefix(trimmed, "{") {
-			var notice struct {
-				SetupToken string `json:"setup_token"`
-			}
-			if err := json.Unmarshal([]byte(trimmed), &notice); err == nil && notice.SetupToken != "" {
-				setupToken = notice.SetupToken
-				break
-			}
-		}
-	}
-	if setupToken == "" {
-		t.Fatalf("setup token missing in bootstrap stderr: %q", bootstrapStderr.String())
-	}
-
-	payload, err := json.Marshal(map[string]any{
-		"setup_token": setupToken,
-		"username":    "admin",
-		"password":    "Sup3rSecretPass!",
-	})
-	if err != nil {
-		t.Fatalf("marshal bootstrap payload: %v", err)
-	}
-	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/snowy/api/v1/bootstrap", bytes.NewReader(payload))
-	req.Host = "127.0.0.1"
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	rec := httptest.NewRecorder()
-	srv.Handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("POST /snowy/api/v1/bootstrap = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
-	}
+	setupToken = ExtractSetupToken(t, bootstrapStderr.String())
 	var resp struct {
 		Token string `json:"token"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Token == "" {
-		t.Fatalf("decode bootstrap response: err=%v body=%s", err, rec.Body.String())
+	DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/bootstrap", "", nil, map[string]any{
+		"setup_token": setupToken,
+		"username":    "admin",
+		"password":    "Sup3rSecretPass!",
+	}).AssertStatus(t, http.StatusCreated).Decode(t, &resp)
+	if resp.Token == "" {
+		t.Fatal("POST /snowy/api/v1/bootstrap returned empty token")
 	}
 	return resp.Token, setupToken
 }

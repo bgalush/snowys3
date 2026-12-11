@@ -75,142 +75,36 @@ func TestFilterOperatorsAndStrictJSONTyping(t *testing.T) {
 		filter string
 		want   []string
 	}{
-		{
-			name:   "implicit string equality",
-			filter: `{"cat": "tax"}`,
-			want:   []string{"d1", "d2"},
-		},
-		{
-			name:   "explicit $eq string",
-			filter: `{"cat": {"$eq": "legal"}}`,
-			want:   []string{"d3", "d4"},
-		},
-		{
-			name:   "strict bool true excludes int 1 and string true",
-			filter: `{"approved": true}`,
-			want:   []string{"d1"},
-		},
-		{
-			name:   "strict bool false excludes int 0 and missing",
-			filter: `{"approved": false}`,
-			want:   []string{"d3"},
-		},
-		{
-			name:   "strict number excludes bool true and string 2026",
-			filter: `{"approved": 1}`,
-			want:   []string{"d2"},
-		},
-		{
-			name:   "strict number 2026 excludes string 2026",
-			filter: `{"year": 2026}`,
-			want:   []string{"d1", "d3"},
-		},
-		{
-			name:   "strict float matches int 1 as JSON number",
-			filter: `{"score": 1.0}`,
-			want:   []string{"d4"},
-		},
-		{
-			name:   "explicit null equality excludes missing key",
-			filter: `{"nullable": null}`,
-			want:   []string{"d4"},
-		},
-		{
-			name:   "$ne includes missing key and mismatched type",
-			filter: `{"approved": {"$ne": true}}`,
-			want:   []string{"d2", "d3", "d4", "d5", "d6"},
-		},
-		{
-			name:   "$ne string includes missing key",
-			filter: `{"cat": {"$ne": "tax"}}`,
-			want:   []string{"d3", "d4", "d5", "d6"},
-		},
-		{
-			name:   "$gt numeric excludes strings and missing",
-			filter: `{"year": {"$gt": 2025}}`,
-			want:   []string{"d1", "d3"},
-		},
-		{
-			name:   "$gte and $lt multi-operator range",
-			filter: `{"score": {"$gte": 0.5, "$lt": 1.0}}`,
-			want:   []string{"d1", "d2"},
-		},
-		{
-			name:   "$lte numeric",
-			filter: `{"score": {"$lte": 0.5}}`,
-			want:   []string{"d2", "d3"},
-		},
-		{
-			name:   "$gt string comparison",
-			filter: `{"tag": {"$gt": "alpha"}}`,
-			want:   []string{"d2", "d3"},
-		},
-		{
-			name:   "$in mixed types preserves strict typing",
-			filter: `{"approved": {"$in": [true, 0]}}`,
-			want:   []string{"d1", "d4"},
-		},
-		{
-			name:   "$in empty matches nothing",
-			filter: `{"cat": {"$in": []}}`,
-			want:   nil,
-		},
-		{
-			name:   "$nin excludes only matching JSON type and includes missing",
-			filter: `{"approved": {"$nin": [true, "true"]}}`,
-			want:   []string{"d2", "d3", "d4", "d6"},
-		},
-		{
-			name:   "$nin empty matches all",
-			filter: `{"cat": {"$nin": []}}`,
-			want:   []string{"d1", "d2", "d3", "d4", "d5", "d6"},
-		},
-		{
-			name:   "$startsWith exact prefix",
-			filter: `{"path": {"$startsWith": "2026/"}}`,
-			want:   []string{"d1", "d5"},
-		},
-		{
-			name:   "$startsWith treats percent literally",
-			filter: `{"path": {"$startsWith": "2026%"}}`,
-			want:   []string{"d3"},
-		},
-		{
-			name:   "$startsWith treats underscore literally",
-			filter: `{"path": {"$startsWith": "2026_"}}`,
-			want:   []string{"d2"},
-		},
-		{
-			name:   "$startsWith is case-sensitive",
-			filter: `{"path": {"$startsWith": "2026/TAX"}}`,
-			want:   nil,
-		},
-		{
-			name:   "$startsWith multibyte UTF-8",
-			filter: `{"path": {"$startsWith": "2026/hé"}}`,
-			want:   []string{"d5"},
-		},
-		{
-			name:   "$and combining strict bool, string, and $startsWith",
-			filter: `{"$and": [{"cat": "tax"}, {"approved": true}, {"path": {"$startsWith": "2026/"}}]}`,
-			want:   []string{"d1"},
-		},
-		{
-			name:   "$or with nested $and",
-			filter: `{"$or": [{"$and": [{"cat": "tax"}, {"year": 2025}]}, {"nullable": null}]}`,
-			want:   []string{"d2", "d4"},
-		},
-		{
-			name:   "multi-key implicit AND",
-			filter: `{"cat": "legal", "year": 2026}`,
-			want:   []string{"d3"},
-		},
+		{"implicit string eq", `{"cat": "tax"}`, []string{"d1", "d2"}},
+		{"explicit $eq string", `{"cat": {"$eq": "legal"}}`, []string{"d3", "d4"}},
+		{"strict bool true", `{"approved": true}`, []string{"d1"}},
+		{"strict bool false", `{"approved": false}`, []string{"d3"}},
+		{"strict number 1", `{"approved": 1}`, []string{"d2"}},
+		{"strict number 2026", `{"year": 2026}`, []string{"d1", "d3"}},
+		{"float matches int", `{"score": 1.0}`, []string{"d4"}},
+		{"explicit null excludes missing", `{"nullable": null}`, []string{"d4"}},
+		{"$ne bool includes missing", `{"approved": {"$ne": true}}`, []string{"d2", "d3", "d4", "d5", "d6"}},
+		{"$ne string includes missing", `{"cat": {"$ne": "tax"}}`, []string{"d3", "d4", "d5", "d6"}},
+		{"$gt numeric", `{"year": {"$gt": 2025}}`, []string{"d1", "d3"}},
+		{"$gte+$lt range", `{"score": {"$gte": 0.5, "$lt": 1.0}}`, []string{"d1", "d2"}},
+		{"$lte numeric", `{"score": {"$lte": 0.5}}`, []string{"d2", "d3"}},
+		{"$gt string", `{"tag": {"$gt": "alpha"}}`, []string{"d2", "d3"}},
+		{"$in mixed types", `{"approved": {"$in": [true, 0]}}`, []string{"d1", "d4"}},
+		{"$in empty", `{"cat": {"$in": []}}`, nil},
+		{"$nin strict typing", `{"approved": {"$nin": [true, "true"]}}`, []string{"d2", "d3", "d4", "d6"}},
+		{"$nin empty", `{"cat": {"$nin": []}}`, []string{"d1", "d2", "d3", "d4", "d5", "d6"}},
+		{"$startsWith prefix", `{"path": {"$startsWith": "2026/"}}`, []string{"d1", "d5"}},
+		{"$startsWith literal %", `{"path": {"$startsWith": "2026%"}}`, []string{"d3"}},
+		{"$startsWith literal _", `{"path": {"$startsWith": "2026_"}}`, []string{"d2"}},
+		{"$startsWith case-sensitive", `{"path": {"$startsWith": "2026/TAX"}}`, nil},
+		{"$startsWith multibyte UTF-8", `{"path": {"$startsWith": "2026/hé"}}`, []string{"d5"}},
+		{"$and combined", `{"$and": [{"cat": "tax"}, {"approved": true}, {"path": {"$startsWith": "2026/"}}]}`, []string{"d1"}},
+		{"$or nested $and", `{"$or": [{"$and": [{"cat": "tax"}, {"year": 2025}]}, {"nullable": null}]}`, []string{"d2", "d4"}},
+		{"multi-key implicit AND", `{"cat": "legal", "year": 2026}`, []string{"d3"}},
 	}
-
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := evalFilter(t, db, tc.filter, nil)
-			if !slices.Equal(got, tc.want) {
+			if got := evalFilter(t, db, tc.filter, nil); !slices.Equal(got, tc.want) {
 				t.Fatalf("filter %s => %v, want %v", tc.filter, got, tc.want)
 			}
 		})
@@ -222,40 +116,19 @@ func TestFilterSpecialKeysAndSQLInjectionSafety(t *testing.T) {
 
 	injectKey := `a') OR 1=1 --`
 	injectVal := `' OR '1'='1`
-
 	meta1, _ := json.Marshal(map[string]any{
-		"a.b":       "dotted",
-		`has"quote`: "quoted",
-		`has\slash`: "slashed",
-		"has space": "spaced",
-		"arr[0]":    "bracketed",
-		"html<tag>": "ltgt",
-		injectKey:   injectVal,
+		"a.b": "dotted", `has"quote`: "quoted", `has\slash`: "slashed",
+		"has space": "spaced", "arr[0]": "bracketed", "html<tag>": "ltgt",
+		injectKey: injectVal,
 	})
-	meta2, _ := json.Marshal(map[string]any{
-		"a.b":     "other",
-		injectKey: "safe",
-	})
+	meta2, _ := json.Marshal(map[string]any{"a.b": "other", injectKey: "safe"})
+	db := openFilterTestDB(t, map[string]string{"match": string(meta1), "other": string(meta2)})
 
-	db := openFilterTestDB(t, map[string]string{
-		"match": string(meta1),
-		"other": string(meta2),
-	})
-
-	keysToCheck := []struct {
-		key string
-		val string
-	}{
-		{"a.b", "dotted"},
-		{`has"quote`, "quoted"},
-		{`has\slash`, "slashed"},
-		{"has space", "spaced"},
-		{"arr[0]", "bracketed"},
-		{"html<tag>", "ltgt"},
+	for _, tc := range []struct{ key, val string }{
+		{"a.b", "dotted"}, {`has"quote`, "quoted"}, {`has\slash`, "slashed"},
+		{"has space", "spaced"}, {"arr[0]", "bracketed"}, {"html<tag>", "ltgt"},
 		{injectKey, injectVal},
-	}
-
-	for _, tc := range keysToCheck {
+	} {
 		raw, err := json.Marshal(map[string]any{tc.key: tc.val})
 		if err != nil {
 			t.Fatalf("marshal: %v", err)
@@ -264,12 +137,10 @@ func TestFilterSpecialKeysAndSQLInjectionSafety(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CompileFilter(%s): %v", raw, err)
 		}
-		// Ensure the user-supplied key/value never appear raw in the SQL text.
 		if strings.Contains(cf.SQL, tc.key) || strings.Contains(cf.SQL, tc.val) {
 			t.Fatalf("SQL contains unparameterized key or value: %s", cf.SQL)
 		}
-		got := evalFilter(t, db, string(raw), nil)
-		if !slices.Equal(got, []string{"match"}) {
+		if got := evalFilter(t, db, string(raw), nil); !slices.Equal(got, []string{"match"}) {
 			t.Fatalf("key %q => %v, want [match]", tc.key, got)
 		}
 	}
@@ -278,79 +149,51 @@ func TestFilterSpecialKeysAndSQLInjectionSafety(t *testing.T) {
 func TestFilterValidationLimitsAndRejections(t *testing.T) {
 	t.Parallel()
 
-	t.Run("non_filterable_metadata_keys rejected top-level and nested", func(t *testing.T) {
-		for _, raw := range []string{
-			`{"raw_text": "hello"}`,
-			`{"$and": [{"cat": "tax"}, {"$or": [{"raw_text": {"$startsWith": "hi"}}]}]}`,
-		} {
-			_, err := CompileFilter(json.RawMessage(raw), []string{"raw_text"})
-			assertValidationField(t, err, "filter")
-		}
-	})
-
-	t.Run("max predicates boundary 100 vs 101", func(t *testing.T) {
-		build := func(n int) string {
-			clauses := make([]string, n)
-			for i := range n {
-				clauses[i] = fmt.Sprintf(`{"k%d": %d}`, i, i)
-			}
-			return `{"$and": [` + strings.Join(clauses, ",") + `]}`
-		}
-		if _, err := CompileFilter(json.RawMessage(build(MaxFilterPredicates)), nil); err != nil {
-			t.Fatalf("%d predicates should succeed, got %v", MaxFilterPredicates, err)
-		}
-		_, err := CompileFilter(json.RawMessage(build(MaxFilterPredicates+1)), nil)
+	for _, raw := range []string{
+		`{"raw_text": "hello"}`,
+		`{"$and": [{"cat": "tax"}, {"$or": [{"raw_text": {"$startsWith": "hi"}}]}]}`,
+	} {
+		_, err := CompileFilter(json.RawMessage(raw), []string{"raw_text"})
 		assertValidationField(t, err, "filter")
-	})
+	}
 
-	t.Run("max nesting depth boundary 8 vs 9", func(t *testing.T) {
-		buildDepth := func(depth int) string {
-			s := `{"k": 1}`
-			for i := 1; i < depth; i++ {
-				s = `{"$and": [` + s + `]}`
-			}
-			return s
+	buildPreds := func(n int) string {
+		clauses := make([]string, n)
+		for i := range n {
+			clauses[i] = fmt.Sprintf(`{"k%d": %d}`, i, i)
 		}
-		if _, err := CompileFilter(json.RawMessage(buildDepth(MaxFilterDepth)), nil); err != nil {
-			t.Fatalf("depth %d should succeed, got %v", MaxFilterDepth, err)
-		}
-		_, err := CompileFilter(json.RawMessage(buildDepth(MaxFilterDepth+1)), nil)
-		assertValidationField(t, err, "filter")
-	})
+		return `{"$and": [` + strings.Join(clauses, ",") + `]}`
+	}
+	if _, err := CompileFilter(json.RawMessage(buildPreds(MaxFilterPredicates)), nil); err != nil {
+		t.Fatalf("%d predicates failed: %v", MaxFilterPredicates, err)
+	}
+	_, err := CompileFilter(json.RawMessage(buildPreds(MaxFilterPredicates+1)), nil)
+	assertValidationField(t, err, "filter")
 
-	t.Run("invalid syntax and unknown operators", func(t *testing.T) {
-		badFilters := []string{
-			``,
-			`null`,
-			`[]`,
-			`{}`,
-			`{"a": 1} trailing`,
-			`{"$unknown": 1}`,
-			`{"$eq": 1}`,
-			`{"$and": []}`,
-			`{"$or": []}`,
-			`{"$and": {"a": 1}}`,
-			`{"$or": ["not-obj"]}`,
-			`{"$and": [{}]}`,
-			`{"a": {}}`,
-			`{"a": {"$regex": "foo"}}`,
-			`{"a": {"nested_key": 1}}`,
-			`{"a": [1, 2]}`,
-			`{"a": {"$in": "not-array"}}`,
-			`{"a": {"$nin": 123}}`,
-			`{"a": {"$in": [{}]}}`,
-			`{"a": {"$startsWith": 123}}`,
-			`{"a": {"$gt": true}}`,
-			`{"a": {"$lte": null}}`,
-			`{"a": {"$eq": [1]}}`,
-			`{"": "empty-key"}`,
-			"{\"bad\\u0000key\": 1}",
+	buildDepth := func(depth int) string {
+		s := `{"k": 1}`
+		for i := 1; i < depth; i++ {
+			s = `{"$and": [` + s + `]}`
 		}
-		for _, raw := range badFilters {
-			_, err := CompileFilter(json.RawMessage(raw), nil)
-			if !errors.Is(err, ErrValidation) {
-				t.Errorf("CompileFilter(%s) err = %v, want ErrValidation", raw, err)
-			}
+		return s
+	}
+	if _, err := CompileFilter(json.RawMessage(buildDepth(MaxFilterDepth)), nil); err != nil {
+		t.Fatalf("depth %d failed: %v", MaxFilterDepth, err)
+	}
+	_, err = CompileFilter(json.RawMessage(buildDepth(MaxFilterDepth+1)), nil)
+	assertValidationField(t, err, "filter")
+
+	badFilters := []string{
+		``, `null`, `[]`, `{}`, `{"a": 1} trailing`, `{"$unknown": 1}`, `{"$eq": 1}`,
+		`{"$and": []}`, `{"$or": []}`, `{"$and": {"a": 1}}`, `{"$or": ["not-obj"]}`,
+		`{"$and": [{}]}`, `{"a": {}}`, `{"a": {"$regex": "foo"}}`, `{"a": {"nested_key": 1}}`,
+		`{"a": [1, 2]}`, `{"a": {"$in": "not-array"}}`, `{"a": {"$nin": 123}}`, `{"a": {"$in": [{}]}}`,
+		`{"a": {"$startsWith": 123}}`, `{"a": {"$gt": true}}`, `{"a": {"$lte": null}}`,
+		`{"a": {"$eq": [1]}}`, `{"": "empty-key"}`, "{\"bad\\u0000key\": 1}",
+	}
+	for _, raw := range badFilters {
+		if _, err := CompileFilter(json.RawMessage(raw), nil); !errors.Is(err, ErrValidation) {
+			t.Errorf("CompileFilter(%s) err = %v, want ErrValidation", raw, err)
 		}
-	})
+	}
 }

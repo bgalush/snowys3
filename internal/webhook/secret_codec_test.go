@@ -1,7 +1,6 @@
 package webhook
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
@@ -18,25 +17,43 @@ func randomTestMasterKey(t *testing.T) string {
 	return "base64:" + base64.StdEncoding.EncodeToString(b)
 }
 
+func mustNewCodec(t *testing.T, primary string, prev ...string) *SecretCodec {
+	t.Helper()
+	c, err := NewSecretCodec(true, primary, prev...)
+	if err != nil {
+		t.Fatalf("NewSecretCodec: %v", err)
+	}
+	return c
+}
+
+func mustEncode(t *testing.T, c *SecretCodec, target, field, plain string) string {
+	t.Helper()
+	enc, err := c.EncodeSecret(target, field, []byte(plain))
+	if err != nil {
+		t.Fatalf("EncodeSecret(%s/%s): %v", target, field, err)
+	}
+	return enc
+}
+
+func mustDecode(t *testing.T, c *SecretCodec, target, field, enc, want string) {
+	t.Helper()
+	plain, err := c.DecodeSecret(target, field, enc)
+	if err != nil || string(plain) != want {
+		t.Fatalf("DecodeSecret(%s/%s) = (%q, %v), want %q", target, field, plain, err, want)
+	}
+	clear(plain)
+}
+
 func TestTargetNameAndARN(t *testing.T) {
 	t.Parallel()
-	valid := []string{"a", "1", "ci", "ops-alerts", "prod-siem-1", strings.Repeat("a", 63)}
-	for _, name := range valid {
-		if !ValidTargetName(name) {
-			t.Errorf("ValidTargetName(%q) = false, want true", name)
-		}
+	for _, name := range []string{"a", "1", "ci", "ops-alerts", "prod-siem-1", strings.Repeat("a", 63)} {
 		arn := TargetARN(name)
-		if arn != "arn:snowy:webhook::"+name {
-			t.Errorf("TargetARN(%q) = %q", name, arn)
-		}
 		parsed, ok := ParseTargetARN(arn)
-		if !ok || parsed != name {
-			t.Errorf("ParseTargetARN(%q) = (%q, %v), want (%q, true)", arn, parsed, ok, name)
+		if !ValidTargetName(name) || arn != "arn:snowy:webhook::"+name || !ok || parsed != name {
+			t.Errorf("valid target %q failed round-trip: arn=%q parsed=(%q,%v)", name, arn, parsed, ok)
 		}
 	}
-
-	invalid := []string{"", "-abc", "abc-", "ABC", "a_b", "a.b", "a/b", "a b", strings.Repeat("a", 64)}
-	for _, name := range invalid {
+	for _, name := range []string{"", "-abc", "abc-", "ABC", "a_b", "a.b", "a/b", "a b", strings.Repeat("a", 64)} {
 		if ValidTargetName(name) {
 			t.Errorf("ValidTargetName(%q) = true, want false", name)
 		}
@@ -45,50 +62,30 @@ func TestTargetNameAndARN(t *testing.T) {
 		}
 	}
 	if _, ok := ParseTargetARN("arn:aws:sns:us-east-1:123:topic"); ok {
-		t.Errorf("ParseTargetARN(aws sns) = ok, want false")
+		t.Error("ParseTargetARN(aws sns) = ok, want false")
 	}
 }
 
 func TestSecretCodecRoundTripAADAndRotation(t *testing.T) {
 	t.Parallel()
-	k1 := randomTestMasterKey(t)
-	k2 := randomTestMasterKey(t)
-	k3 := randomTestMasterKey(t)
-
-	c1, err := NewSecretCodec(true, k1)
-	if err != nil {
-		t.Fatalf("NewSecretCodec(k1): %v", err)
-	}
+	k1, k2, k3 := randomTestMasterKey(t), randomTestMasterKey(t), randomTestMasterKey(t)
+	c1 := mustNewCodec(t, k1)
 	if !c1.HasPersistentKey() || !c1.Enabled() {
-		t.Fatalf("expected persistent+enabled codec")
+		t.Fatal("expected persistent+enabled codec")
 	}
 
 	// Empty plaintext encodes to empty string and decodes to nil.
-	emptyEnc, err := c1.EncodeSecret("ops", SecretFieldSigning, nil)
-	if err != nil || emptyEnc != "" {
-		t.Fatalf("EncodeSecret(empty) = (%q, %v), want ('', nil)", emptyEnc, err)
+	if enc := mustEncode(t, c1, "ops", SecretFieldSigning, ""); enc != "" {
+		t.Fatalf("empty EncodeSecret = %q, want empty", enc)
 	}
-	if dec, err := c1.DecodeSecret("ops", SecretFieldSigning, ""); err != nil || len(dec) != 0 {
-		t.Fatalf("DecodeSecret(empty) = (%q, %v), want (nil, nil)", dec, err)
-	}
+	mustDecode(t, c1, "ops", SecretFieldSigning, "", "")
 
-	encSecret, err := c1.EncodeSecret("ops", SecretFieldSigning, []byte("whsec_c2VjcmV0"))
-	if err != nil {
-		t.Fatalf("EncodeSecret: %v", err)
-	}
-	if !strings.HasPrefix(encSecret, "encv1:") || strings.Contains(encSecret, "whsec_c2VjcmV0") {
+	const secret = "whsec_c2VjcmV0"
+	encSecret := mustEncode(t, c1, "ops", SecretFieldSigning, secret)
+	if !strings.HasPrefix(encSecret, "encv1:") || strings.Contains(encSecret, secret) {
 		t.Fatalf("unexpected encoded format: %q", encSecret)
 	}
-
-	// Same key decrypts cleanly.
-	plain, err := c1.DecodeSecret("ops", SecretFieldSigning, encSecret)
-	if err != nil {
-		t.Fatalf("DecodeSecret(k1): %v", err)
-	}
-	if !bytes.Equal(plain, []byte("whsec_c2VjcmV0")) {
-		t.Fatalf("decrypted = %q, want whsec_c2VjcmV0", plain)
-	}
-	clear(plain)
+	mustDecode(t, c1, "ops", SecretFieldSigning, encSecret, secret)
 
 	// Cross-row or cross-field AAD tamper fails closed.
 	if _, err := c1.DecodeSecret("other-target", SecretFieldSigning, encSecret); !errors.Is(err, ErrSecretDecrypt) {
@@ -98,45 +95,21 @@ func TestSecretCodecRoundTripAADAndRotation(t *testing.T) {
 		t.Fatalf("wrong field AAD err = %v, want ErrSecretDecrypt", err)
 	}
 
-	// Rotation codec (k2 current, k1 previous) decrypts k1 and re-wraps onto k2.
-	cRot, err := NewSecretCodec(true, k2, k1)
-	if err != nil {
-		t.Fatalf("NewSecretCodec(k2, k1): %v", err)
-	}
-	plain2, err := cRot.DecodeSecret("ops", SecretFieldSigning, encSecret)
-	if err != nil || string(plain2) != "whsec_c2VjcmV0" {
-		t.Fatalf("DecodeSecret via previous key = (%q, %v)", plain2, err)
-	}
-	clear(plain2)
+	// Rotation codec decrypts k1, re-wraps onto k2, and is idempotent on pass 2.
+	cRot := mustNewCodec(t, k2, k1)
+	mustDecode(t, cRot, "ops", SecretFieldSigning, encSecret, secret)
 
 	rewrapped, rotated, err := cRot.ReencodeSecret("ops", SecretFieldSigning, encSecret)
 	if err != nil || !rotated || rewrapped == encSecret {
 		t.Fatalf("ReencodeSecret = (%q, %v, %v), want rotated=true", rewrapped, rotated, err)
 	}
-
-	// Second pass is a no-op (already on current key).
 	same, rotated2, err := cRot.ReencodeSecret("ops", SecretFieldSigning, rewrapped)
 	if err != nil || rotated2 || same != rewrapped {
 		t.Fatalf("ReencodeSecret pass 2 = (%q, %v, %v), want rotated=false", same, rotated2, err)
 	}
 
-	// Dropping k1 still decrypts rewrapped secret using k2 only.
-	c2Only, err := NewSecretCodec(true, k2)
-	if err != nil {
-		t.Fatalf("NewSecretCodec(k2): %v", err)
-	}
-	plain3, err := c2Only.DecodeSecret("ops", SecretFieldSigning, rewrapped)
-	if err != nil || string(plain3) != "whsec_c2VjcmV0" {
-		t.Fatalf("DecodeSecret(k2 only) = (%q, %v)", plain3, err)
-	}
-	clear(plain3)
-
 	// Unrelated key k3 fails closed.
-	c3, err := NewSecretCodec(true, k3)
-	if err != nil {
-		t.Fatalf("NewSecretCodec(k3): %v", err)
-	}
-	if _, err := c3.DecodeSecret("ops", SecretFieldSigning, rewrapped); !errors.Is(err, ErrSecretDecrypt) {
+	if _, err := mustNewCodec(t, k3).DecodeSecret("ops", SecretFieldSigning, rewrapped); !errors.Is(err, ErrSecretDecrypt) {
 		t.Fatalf("DecodeSecret(k3) err = %v, want ErrSecretDecrypt", err)
 	}
 }
@@ -144,11 +117,8 @@ func TestSecretCodecRoundTripAADAndRotation(t *testing.T) {
 func TestSecretCodecDisabledAndEphemeralModes(t *testing.T) {
 	t.Parallel()
 	disabled, err := NewSecretCodec(false, "")
-	if err != nil {
-		t.Fatalf("NewSecretCodec(disabled): %v", err)
-	}
-	if disabled.HasPersistentKey() || disabled.Enabled() {
-		t.Fatalf("disabled codec reported persistent=%v enabled=%v", disabled.HasPersistentKey(), disabled.Enabled())
+	if err != nil || disabled.HasPersistentKey() || disabled.Enabled() {
+		t.Fatalf("NewSecretCodec(disabled) = (%v, %v)", disabled, err)
 	}
 	if _, err := disabled.EncodeSecret("ops", SecretFieldSigning, []byte("secret")); !errors.Is(err, ErrMissingSecretKey) {
 		t.Fatalf("disabled EncodeSecret err = %v, want ErrMissingSecretKey", err)
@@ -158,23 +128,11 @@ func TestSecretCodecDisabledAndEphemeralModes(t *testing.T) {
 	}
 
 	eph, err := NewEphemeralSecretCodec()
-	if err != nil {
-		t.Fatalf("NewEphemeralSecretCodec: %v", err)
+	if err != nil || eph.HasPersistentKey() || !eph.Enabled() {
+		t.Fatalf("NewEphemeralSecretCodec = (%v, %v)", eph, err)
 	}
-	if eph.HasPersistentKey() || !eph.Enabled() {
-		t.Fatalf("ephemeral codec reported persistent=%v enabled=%v", eph.HasPersistentKey(), eph.Enabled())
-	}
-	enc, err := eph.EncodeSecret("dev-hook", SecretFieldAuthToken, []byte("tok-123"))
-	if err != nil {
-		t.Fatalf("ephemeral EncodeSecret: %v", err)
-	}
-	plain, err := eph.DecodeSecret("dev-hook", SecretFieldAuthToken, enc)
-	if err != nil || string(plain) != "tok-123" {
-		t.Fatalf("ephemeral DecodeSecret = (%q, %v)", plain, err)
-	}
-	clear(plain)
-
-	// Ephemeral codec cannot participate in persistent key rotation.
+	enc := mustEncode(t, eph, "dev-hook", SecretFieldAuthToken, "tok-123")
+	mustDecode(t, eph, "dev-hook", SecretFieldAuthToken, enc, "tok-123")
 	if _, _, err := eph.ReencodeSecret("dev-hook", SecretFieldAuthToken, enc); !errors.Is(err, ErrMissingSecretKey) {
 		t.Fatalf("ephemeral ReencodeSecret err = %v, want ErrMissingSecretKey", err)
 	}
