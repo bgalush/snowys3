@@ -18,12 +18,13 @@ import (
 	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
+	"github.com/bgalush/snowys3/tests"
 )
 
 func TestBucketGrantsCRUDAndDelegationBoundary(t *testing.T) {
 	t.Parallel()
 
-	client := newBucketsTestClient(t)
+	client := tests.New(t)
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "ops-admin" })
 	auditor := client.Create(factories.Auditor, func(u *models.User) { u.Username = "sec-auditor" })
@@ -162,7 +163,7 @@ func TestBucketGrantsCRUDAndDelegationBoundary(t *testing.T) {
 func TestBucketGrantsValidationNotFoundAndMemoryBuckets(t *testing.T) {
 	t.Parallel()
 
-	client := newBucketsTestClient(t)
+	client := tests.New(t)
 
 	alice := client.Create(factories.User, func(u *models.User) { u.Username = "alice" })
 	bob := client.Create(factories.User, func(u *models.User) { u.Username = "bob" })

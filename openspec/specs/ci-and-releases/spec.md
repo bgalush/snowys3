@@ -7,11 +7,15 @@ Defines SnowyS3's public GitHub pull request workflow, Conventional Commit and `
 ## Requirements
 
 ### Requirement: Squash-Merged Conventional PRs and Synced Specs
-`main` SHALL require pull requests with Conventional Commit titles (`feat:`, `fix:`, `perf:`, `docs:`, `chore:`, `test:`, `ci:`), linear squash-merge history, synced `openspec/specs/` updates, and green parallel CI gates (`lint-and-spec`, unified `test` running `go test -race ./...` across every package, and `s3-conformance` with static `CGO_ENABLED=0` build and Tigris ratchet).
+`main` SHALL require pull requests with Conventional Commit titles (exempting trusted bots like `aikido-autofix[bot]`, `dependabot[bot]`, `renovate[bot]`), linear squash-merge history, synced `openspec/specs/`, and green CI gates (`lint-and-spec`, `test`, `s3-conformance`), fast-passing Go/conformance checks on PRs touching only non-Go files and non-`ci.yml` workflows while failing safe to full checks on Go/test/`ci.yml` changes, scope errors, and pushes to `main`.
 
 #### Scenario: Non-conventional PR title or unsynced spec fails PR validation
-- **WHEN** a pull request has an unstructured title or introduces a malformed OpenSpec file
+- **WHEN** a human pull request has an unstructured title or introduces a malformed OpenSpec file
 - **THEN** the GitHub Actions PR check fails and blocks squash-merging into `main`
+
+#### Scenario: Trusted automation bot PRs and non-Go PRs pass with minimal gates
+- **WHEN** `aikido-autofix[bot]` opens a workflow-only security fix PR titled `[Aikido] ...` or `release-please` updates `CHANGELOG.md` and `.release-please-manifest.json`
+- **THEN** `Conventional PR Title` passes for the trusted bot author and `lint-and-spec`, `test`, and `s3-conformance` fast-pass cleanly without running Go compilation, race tests, or S3 conformance (while any Go, test, or `ci.yml` change or scope-detection failure still executes full gates)
 
 #### Scenario: CI executes pinned linter and vulnerability scanner versions
 - **WHEN** pull request CI runs `.github/workflows/ci.yml`

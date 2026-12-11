@@ -10,7 +10,8 @@ import (
 	"github.com/bgalush/snowys3/internal/storage/filetree"
 )
 
-func FuzzSanitizeAndScanPaths(f *testing.F) {
+func setupFuzzScanRoot(f *testing.F) *os.Root {
+	f.Helper()
 	baseDir := f.TempDir()
 	bucketDir := filepath.Join(baseDir, "fuzz-bucket")
 	if err := os.MkdirAll(filepath.Join(bucketDir, "dir", "sub"), 0o700); err != nil {
@@ -33,6 +34,42 @@ func FuzzSanitizeAndScanPaths(f *testing.F) {
 		f.Fatalf("os.OpenRoot: %v", err)
 	}
 	f.Cleanup(func() { _ = root.Close() })
+	return root
+}
+
+func assertSanitizedScanKey(t *testing.T, root *os.Root, k string) {
+	t.Helper()
+	safe, err := filetree.SafePath(k)
+	if err != nil || safe != k {
+		t.Fatalf("sanitized key %q failed SafePath: safe=%q err=%v", k, safe, err)
+	}
+	for seg := range strings.SplitSeq(k, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".snowy") {
+			t.Fatalf("sanitized key %q contains forbidden segment %q", k, seg)
+		}
+	}
+
+	info, isSym, lstatErr := lstatNoSymlinkPath(root, k)
+	isKnownSymlink := k == "symlink-escape.txt" || k == "symlink-dir" || strings.HasPrefix(k, "symlink-dir/")
+	if runtime.GOOS != "windows" && isKnownSymlink && lstatErr == nil && !isSym && info != nil {
+		t.Fatalf("symlink path %q resolved without symlink detection", k)
+	}
+	_, _ = isTrackedObjectMissingOnDisk(root, k)
+}
+
+func assertUnsanitizedKeySafety(t *testing.T, root *os.Root, rawKey1, afterKey string) {
+	t.Helper()
+	_ = inferContentType(rawKey1)
+	_ = shouldDescendDir(rawKey1, afterKey)
+	missing, missErr := isTrackedObjectMissingOnDisk(root, rawKey1)
+	isEscape := rawKey1 == "symlink-escape.txt" || rawKey1 == "symlink-dir/outside-secret.txt"
+	if runtime.GOOS != "windows" && isEscape && missErr == nil && !missing {
+		t.Fatalf("symlink escape %q reported as present regular file", rawKey1)
+	}
+}
+
+func FuzzSanitizeAndScanPaths(f *testing.F) {
+	root := setupFuzzScanRoot(f)
 
 	seeds := []struct {
 		k1, k2, after string
@@ -59,35 +96,9 @@ func FuzzSanitizeAndScanPaths(f *testing.F) {
 		if skipped < 0 {
 			t.Fatalf("negative skipped count: %d", skipped)
 		}
-
 		for _, k := range keys {
-			safe, err := filetree.SafePath(k)
-			if err != nil || safe != k {
-				t.Fatalf("sanitized key %q failed SafePath: safe=%q err=%v", k, safe, err)
-			}
-			for seg := range strings.SplitSeq(k, "/") {
-				if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".snowy") {
-					t.Fatalf("sanitized key %q contains forbidden segment %q", k, seg)
-				}
-			}
-
-			info, isSym, lstatErr := lstatNoSymlinkPath(root, k)
-			if runtime.GOOS != "windows" && (k == "symlink-escape.txt" || k == "symlink-dir" || strings.HasPrefix(k, "symlink-dir/")) {
-				if lstatErr == nil && !isSym && info != nil {
-					t.Fatalf("symlink path %q resolved without symlink detection", k)
-				}
-			}
-			_, _ = isTrackedObjectMissingOnDisk(root, k)
+			assertSanitizedScanKey(t, root, k)
 		}
-
-		// Also exercise unsanitized key inputs against helper routines to ensure no panic or escape.
-		_ = inferContentType(rawKey1)
-		_ = shouldDescendDir(rawKey1, afterKey)
-		missing, missErr := isTrackedObjectMissingOnDisk(root, rawKey1)
-		if runtime.GOOS != "windows" && (rawKey1 == "symlink-escape.txt" || rawKey1 == "symlink-dir/outside-secret.txt") {
-			if missErr == nil && !missing {
-				t.Fatalf("symlink escape %q reported as present regular file", rawKey1)
-			}
-		}
+		assertUnsanitizedKeySafety(t, root, rawKey1, afterKey)
 	})
 }

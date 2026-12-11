@@ -63,6 +63,16 @@ stdout '"expiration": "expiry-date=\\".* GMT\\", rule-id=\\"expire-tmp\\""'
 snowy s3 stat s3://vbucket/tmp/ephemeral.txt -o yaml
 stdout 'expiration: .*rule-id="expire-tmp"'
 
+# Live lifecycle execution with a past UTC Date actually expires a matching object.
+snowy bucket create lclive --type=cas
+snowy s3 cp v1.txt s3://lclive/old/expired.txt
+snowy bucket lifecycle set lclive --file lifecycle_past.xml
+snowy bucket lifecycle run lclive -o json
+stdout '"dry_run": false'
+stdout '"expired_objects": 1'
+! snowy s3 stat s3://lclive/old/expired.txt
+stderr 'NotFound|NoSuchKey|404'
+
 ! snowy bucket lifecycle delete vbucket
 stderr '-y'
 
@@ -133,6 +143,20 @@ kill
     <Status>Enabled</Status>
     <Expiration>
       <Days>30</Days>
+    </Expiration>
+  </Rule>
+</LifecycleConfiguration>
+-- lifecycle_past.xml --
+<?xml version="1.0" encoding="UTF-8"?>
+<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Rule>
+    <ID>expire-past</ID>
+    <Filter>
+      <Prefix>old/</Prefix>
+    </Filter>
+    <Status>Enabled</Status>
+    <Expiration>
+      <Date>2020-01-01T00:00:00Z</Date>
     </Expiration>
   </Rule>
 </LifecycleConfiguration>

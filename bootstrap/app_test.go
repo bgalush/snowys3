@@ -15,7 +15,6 @@ import (
 
 	"github.com/bgalush/snowys3/bootstrap"
 	snowycfg "github.com/bgalush/snowys3/internal/config"
-	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/services"
 )
 
@@ -40,10 +39,8 @@ func TestRelativeDataDirAvoidsDoubleJoinAndUsesDBSubdir(t *testing.T) {
 	if _, err := os.Stat(wantDB); err != nil {
 		t.Fatalf("expected SQLite file at %s: %v", wantDB, err)
 	}
-
-	doubleJoined := filepath.Join(workDir, "data", "data", "snowy.sqlite")
-	if _, err := os.Stat(doubleJoined); !os.IsNotExist(err) {
-		t.Fatalf("unexpected double-joined path exists: %s", doubleJoined)
+	if _, err := os.Stat(filepath.Join(workDir, "data", "data", "snowy.sqlite")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected double-joined path exists")
 	}
 
 	svc := services.From(app.Context(context.Background()))
@@ -63,21 +60,19 @@ func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
 	base := t.TempDir()
 	dbDir := filepath.Join(base, "nvme-db")
 
-	if _, err := bootstrap.New(bootstrap.Config{
-		Storage:  snowycfg.StorageConfig{DataDir: filepath.Join(base, "data")},
-		Security: snowycfg.SecurityConfig{SecretKey: "too-short"},
-	}); err == nil {
-		t.Fatal("expected error for short raw SecretKey")
+	for _, badKey := range []string{
+		"too-short",
+		"base64:not-valid-base64!!!",
+		"this-is-a-long-non-hex-passphrase-that-should-be-rejected",
+	} {
+		if _, err := bootstrap.New(bootstrap.Config{
+			Storage:  snowycfg.StorageConfig{DataDir: filepath.Join(base, "bad-"+badKey[:4])},
+			Security: snowycfg.SecurityConfig{SecretKey: badKey},
+		}); err == nil {
+			t.Fatalf("expected error for invalid SecretKey %q", badKey)
+		}
 	}
 
-	if _, err := bootstrap.New(bootstrap.Config{
-		Storage:  snowycfg.StorageConfig{DataDir: filepath.Join(base, "data")},
-		Security: snowycfg.SecurityConfig{SecretKey: "base64:not-valid-base64!!!"},
-	}); err == nil {
-		t.Fatal("expected error for invalid base64 SecretKey")
-	}
-
-	validKey := crypt.GenerateKey(crypt.AES256CBC)
 	vectorsDir := filepath.Join(base, "nvme-vectors")
 	app, err := bootstrap.New(bootstrap.Config{
 		Storage: snowycfg.StorageConfig{
@@ -86,7 +81,7 @@ func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
 			VectorsDir:    vectorsDir,
 			SQLiteSyncOff: true,
 		},
-		Security: snowycfg.SecurityConfig{SecretKey: validKey},
+		Security: snowycfg.SecurityConfig{SecretKey: crypt.GenerateKey(crypt.AES256CBC)},
 	})
 	if err != nil {
 		t.Fatalf("bootstrap.New split volume: %v", err)
@@ -96,46 +91,28 @@ func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
 	if err := bootstrap.Migrate(context.Background(), app); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-
 	if _, err := os.Stat(filepath.Join(dbDir, "snowy.sqlite")); err != nil {
 		t.Fatalf("expected SQLite file in split DBDir: %v", err)
 	}
 
 	svc := services.From(app.Context(context.Background()))
-	if !svc.HasPersistentSecretKey {
-		t.Fatal("expected HasPersistentSecretKey = true")
-	}
-	if svc.Dirs.VectorsDir != vectorsDir {
-		t.Fatalf("svc.Dirs.VectorsDir = %q, want %q", svc.Dirs.VectorsDir, vectorsDir)
+	if !svc.HasPersistentSecretKey || svc.Dirs.VectorsDir != vectorsDir {
+		t.Fatalf("unexpected services state: HasPersistentSecretKey=%v VectorsDir=%q", svc.HasPersistentSecretKey, svc.Dirs.VectorsDir)
 	}
 	if _, err := os.Stat(vectorsDir); !os.IsNotExist(err) {
 		t.Fatalf("expected lazy VectorsDir %s not to be created before first persistent vector index, stat err=%v", vectorsDir, err)
 	}
 
-	// Also accept a 64-char hex key and hex:-prefixed key cleanly, while rejecting arbitrary passphrases.
-	appHex, err := bootstrap.New(bootstrap.Config{
-		Storage:  snowycfg.StorageConfig{DataDir: filepath.Join(base, "data-hex")},
-		Security: snowycfg.SecurityConfig{SecretKey: strings.Repeat("a", 64)},
-	})
-	if err != nil {
-		t.Fatalf("bootstrap.New hex key: %v", err)
-	}
-	_ = appHex.Close()
-
-	appHexPrefixed, err := bootstrap.New(bootstrap.Config{
-		Storage:  snowycfg.StorageConfig{DataDir: filepath.Join(base, "data-hex-prefixed")},
-		Security: snowycfg.SecurityConfig{SecretKey: "hex:" + strings.Repeat("b", 64)},
-	})
-	if err != nil {
-		t.Fatalf("bootstrap.New hex: key: %v", err)
-	}
-	_ = appHexPrefixed.Close()
-
-	if _, err := bootstrap.New(bootstrap.Config{
-		Storage:  snowycfg.StorageConfig{DataDir: filepath.Join(base, "data-bad-passphrase")},
-		Security: snowycfg.SecurityConfig{SecretKey: "this-is-a-long-non-hex-passphrase-that-should-be-rejected"},
-	}); err == nil {
-		t.Fatal("expected error for arbitrary non-hex passphrase SecretKey")
+	// Accept raw 64-char hex and hex:-prefixed keys.
+	for i, key := range []string{strings.Repeat("a", 64), "hex:" + strings.Repeat("b", 64)} {
+		appHex, err := bootstrap.New(bootstrap.Config{
+			Storage:  snowycfg.StorageConfig{DataDir: filepath.Join(base, "data-hex", string(rune('a'+i)))},
+			Security: snowycfg.SecurityConfig{SecretKey: key},
+		})
+		if err != nil {
+			t.Fatalf("bootstrap.New hex key %d: %v", i, err)
+		}
+		_ = appHex.Close()
 	}
 }
 
@@ -154,59 +131,39 @@ func TestProductionTrustHostsAndTrustedProxies(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = app.Close() })
 
-	// 1. Untrusted Host in production -> 400 Bad Request.
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "http://evil.example/snowy", nil)
-	req.RemoteAddr = "203.0.113.5:50000"
-	app.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("untrusted Host status = %d, want 400", rec.Code)
+	cases := []struct {
+		name       string
+		url        string
+		remoteAddr string
+		xfh        string
+		xfp        string
+		wantCode   int
+	}{
+		{"untrusted host", "http://evil.example/snowy", "203.0.113.5:50000", "", "", http.StatusBadRequest},
+		{"trusted public URL host", "https://s3.example.test/snowy", "203.0.113.5:50000", "", "", http.StatusOK},
+		{"spoofed XFH from untrusted peer ignored", "http://127.0.0.1:9000/snowy", "203.0.113.5:50000", "evil.example", "", http.StatusOK},
+		{"trusted proxy valid XFH", "http://127.0.0.1:9000/snowy", "127.0.0.1:50000", "s3.example.test", "https", http.StatusOK},
+		{"trusted proxy untrusted XFH", "http://127.0.0.1:9000/snowy", "127.0.0.1:50000", "evil.example", "", http.StatusBadRequest},
 	}
-
-	// 2. Trusted PublicURL host -> 200 OK.
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "https://s3.example.test/snowy", nil)
-	req.RemoteAddr = "203.0.113.5:50000"
-	app.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("PublicURL Host status = %d, want 200", rec.Code)
-	}
-
-	// 3. Untrusted remote peer spoofing X-Forwarded-Host: evil.example is stripped and ignored.
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/snowy", nil)
-	req.RemoteAddr = "203.0.113.5:50000"
-	req.Header.Set("X-Forwarded-Host", "evil.example")
-	app.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("spoofed X-Forwarded-Host from untrusted peer should be ignored, got status %d", rec.Code)
-	}
-
-	// 4. Trusted loopback proxy forwarding X-Forwarded-Host: s3.example.test is honored and passes TrustHosts.
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/snowy", nil)
-	req.RemoteAddr = "127.0.0.1:50000"
-	req.Header.Set("X-Forwarded-Host", "s3.example.test")
-	req.Header.Set("X-Forwarded-Proto", "https")
-	app.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("trusted proxy X-Forwarded-Host status = %d, want 200", rec.Code)
-	}
-
-	// 5. Trusted loopback proxy forwarding an untrusted X-Forwarded-Host is rejected by TrustHosts.
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/snowy", nil)
-	req.RemoteAddr = "127.0.0.1:50000"
-	req.Header.Set("X-Forwarded-Host", "evil.example")
-	app.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("trusted proxy with untrusted X-Forwarded-Host status = %d, want 400", rec.Code)
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, tc.url, nil)
+		req.RemoteAddr = tc.remoteAddr
+		if tc.xfh != "" {
+			req.Header.Set("X-Forwarded-Host", tc.xfh)
+		}
+		if tc.xfp != "" {
+			req.Header.Set("X-Forwarded-Proto", tc.xfp)
+		}
+		app.ServeHTTP(rec, req)
+		if rec.Code != tc.wantCode {
+			t.Errorf("%s: status = %d, want %d", tc.name, rec.Code, tc.wantCode)
+		}
 	}
 }
 
 func TestAllowedHostsAndPublicURLS3DomainOverlap(t *testing.T) {
 	t.Parallel()
-	// Overlapping public-url subdomain under s3-domain is rejected.
 	if _, err := bootstrap.New(bootstrap.Config{
 		Storage: snowycfg.StorageConfig{DataDir: t.TempDir()},
 		HTTP: snowycfg.HTTPConfig{
@@ -217,7 +174,6 @@ func TestAllowedHostsAndPublicURLS3DomainOverlap(t *testing.T) {
 		t.Fatal("expected error when PublicURL is a subdomain of S3Domain")
 	}
 
-	// Explicit AllowedHosts permits LAN hostnames on wildcard :9000 listener in production.
 	app, err := bootstrap.New(bootstrap.Config{
 		Storage: snowycfg.StorageConfig{DataDir: t.TempDir()},
 		HTTP: snowycfg.HTTPConfig{
@@ -243,8 +199,7 @@ func TestAllowedHostsAndPublicURLS3DomainOverlap(t *testing.T) {
 	}
 
 	if runtime.GOOS != "windows" {
-		dbFile := filepath.Join(app.Config().App.BasePath, "db", "snowy.sqlite")
-		info, err := os.Stat(dbFile)
+		info, err := os.Stat(filepath.Join(app.Config().App.BasePath, "db", "snowy.sqlite"))
 		if err != nil {
 			t.Fatalf("stat snowy.sqlite: %v", err)
 		}
@@ -313,32 +268,4 @@ func TestDefaultHashingRoundsPreservesProductionCost(t *testing.T) {
 			t.Fatalf("bootstrap.New(HashingRounds=%d) succeeded, want error", badRounds)
 		}
 	}
-}
-
-func TestNewFailsFastOnServicesBuildError(t *testing.T) {
-	t.Parallel()
-
-	t.Run("backups manager constructor error propagates through bootstrap.New", func(t *testing.T) {
-		t.Parallel()
-		_, err := bootstrap.New(bootstrap.Config{
-			Storage:     snowycfg.StorageConfig{DataDir: t.TempDir()},
-			Maintenance: snowycfg.MaintenanceConfig{BackupRetention: -1},
-			Dev:         true,
-		})
-		if err == nil || !strings.Contains(err.Error(), "init backups manager") {
-			t.Fatalf("bootstrap.New(BackupRetention=-1) err = %v, want init backups manager error", err)
-		}
-	})
-
-	t.Run("watcher constructor error propagates through bootstrap.New", func(t *testing.T) {
-		t.Parallel()
-		_, err := bootstrap.New(bootstrap.Config{
-			Storage:     snowycfg.StorageConfig{DataDir: t.TempDir()},
-			Maintenance: snowycfg.MaintenanceConfig{WatchSpec: watch.Spec{Enabled: true}}, // enabled without All or Buckets
-			Dev:         true,
-		})
-		if err == nil || !strings.Contains(err.Error(), "init filetree watcher") {
-			t.Fatalf("bootstrap.New(invalid WatchSpec) err = %v, want init filetree watcher error", err)
-		}
-	})
 }

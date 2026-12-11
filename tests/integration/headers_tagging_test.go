@@ -1,8 +1,6 @@
 package integration_test
 
 import (
-	"bytes"
-	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -13,266 +11,174 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
+	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 )
+
+type objectHTTPHeaders struct {
+	cacheControl       string
+	contentDisposition string
+	contentEncoding    string
+	contentLanguage    string
+	expires            string
+}
 
 func TestS3ObjectHTTPHeadersPersistenceAllBackends(t *testing.T) {
 	t.Parallel()
 
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
-	ctx := context.Background()
-	adminClient := env.s3Client(env.adminKey)
-
+	adminH := env.s3(env.s3Client(env.adminKey))
 	expiresVal := time.Date(2030, time.October, 21, 7, 28, 0, 0, time.UTC)
+
+	forEachBackend(t, allStorageTypes, func(t *testing.T, kind storage.StorageType) {
+		verifyObjectHTTPHeadersBackend(t, env, adminH.withT(t), kind, expiresVal)
+	})
+}
+
+func verifyObjectHTTPHeadersBackend(t *testing.T, env *testEnv, h *s3Helper, kind storage.StorageType, expiresVal time.Time) {
+	t.Helper()
+	bucket := fmt.Sprintf("bkt-hdrs-%s", kind)
 	expiresHTTP := expiresVal.Format(http.TimeFormat)
+	env.createBucketCP(env.adminToken, bucket, kind)
 
-	for _, kind := range allStorageTypes {
-		t.Run(string(kind), func(t *testing.T) {
-			bucket := fmt.Sprintf("bkt-hdrs-%s", kind)
-			env.createBucketCP(env.adminToken, bucket, kind)
+	// 1. PutObject WITHOUT ContentEncoding (AWS SDK v2 uses aws-chunked framing):
+	// verify "aws-chunked" is NOT persisted or echoed on Head/GetObject.
+	h.mustPut(bucket, "plain.txt", []byte("plain-body"))
+	if ce := aws.ToString(h.mustHead(bucket, "plain.txt").ContentEncoding); ce != "" {
+		t.Fatalf("plain ContentEncoding = %q, want empty (aws-chunked must be stripped)", ce)
+	}
 
-			// 1. PutObject WITHOUT ContentEncoding (AWS SDK v2 uses aws-chunked framing):
-			// verify "aws-chunked" is NOT persisted or echoed on Head/GetObject.
-			if _, err := adminClient.PutObject(ctx, &s3.PutObjectInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("plain.txt"),
-				Body:   strings.NewReader("plain-body"),
-			}); err != nil {
-				t.Fatalf("PutObject plain: %v", err)
-			}
-			headPlain, err := adminClient.HeadObject(ctx, &s3.HeadObjectInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("plain.txt"),
-			})
-			if err != nil {
-				t.Fatalf("HeadObject plain: %v", err)
-			}
-			if aws.ToString(headPlain.ContentEncoding) != "" {
-				t.Fatalf("plain ContentEncoding = %q, want empty (aws-chunked must be stripped)", aws.ToString(headPlain.ContentEncoding))
-			}
+	// 2. PutObject with all 5 standard HTTP headers.
+	fullHdrs := objectHTTPHeaders{
+		cacheControl:       "max-age=3600",
+		contentDisposition: `attachment; filename="a.bin"`,
+		contentEncoding:    "gzip",
+		contentLanguage:    "en-US",
+		expires:            expiresHTTP,
+	}
+	h.mustPut(bucket, "full.bin", []byte("full-headers-payload"), func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("application/octet-stream")
+		in.CacheControl = aws.String(fullHdrs.cacheControl)
+		in.ContentDisposition = aws.String(fullHdrs.contentDisposition)
+		in.ContentEncoding = aws.String(fullHdrs.contentEncoding)
+		in.ContentLanguage = aws.String(fullHdrs.contentLanguage)
+		in.Expires = aws.Time(expiresVal)
+	})
+	assertPersistedHeaders(t, h, bucket, "full.bin", fullHdrs)
 
-			// 2. PutObject with all 5 standard HTTP headers.
-			if _, err := adminClient.PutObject(ctx, &s3.PutObjectInput{
-				Bucket:             aws.String(bucket),
-				Key:                aws.String("full.bin"),
-				Body:               strings.NewReader("full-headers-payload"),
-				ContentType:        aws.String("application/octet-stream"),
-				CacheControl:       aws.String("max-age=3600"),
-				ContentDisposition: aws.String(`attachment; filename="a.bin"`),
-				ContentEncoding:    aws.String("gzip"),
-				ContentLanguage:    aws.String("en-US"),
-				Expires:            aws.Time(expiresVal),
-			}); err != nil {
-				t.Fatalf("PutObject full: %v", err)
-			}
+	// 3. GetObject response-* query overrides take precedence without mutating stored values.
+	verifyResponseHeaderOverrides(t, h, bucket, fullHdrs)
 
-			assertPersistedHeaders := func(key, wantCC, wantCD, wantCE, wantCL, wantExp string) {
-				t.Helper()
-				headOut, err := adminClient.HeadObject(ctx, &s3.HeadObjectInput{
-					Bucket: aws.String(bucket),
-					Key:    aws.String(key),
-				})
-				if err != nil {
-					t.Fatalf("HeadObject(%q): %v", key, err)
-				}
-				if aws.ToString(headOut.CacheControl) != wantCC ||
-					aws.ToString(headOut.ContentDisposition) != wantCD ||
-					aws.ToString(headOut.ContentEncoding) != wantCE ||
-					aws.ToString(headOut.ContentLanguage) != wantCL ||
-					aws.ToString(headOut.ExpiresString) != wantExp {
-					t.Fatalf("HeadObject(%q) headers = (CC=%q CD=%q CE=%q CL=%q Exp=%q), want (%q %q %q %q %q)",
-						key,
-						aws.ToString(headOut.CacheControl),
-						aws.ToString(headOut.ContentDisposition),
-						aws.ToString(headOut.ContentEncoding),
-						aws.ToString(headOut.ContentLanguage),
-						aws.ToString(headOut.ExpiresString),
-						wantCC, wantCD, wantCE, wantCL, wantExp,
-					)
-				}
+	// 4. CopyObject MetadataDirective=COPY preserves HTTP headers; REPLACE replaces them.
+	h.mustCopy(bucket, "copy-keep.bin", bucket+"/full.bin", func(in *s3.CopyObjectInput) {
+		in.MetadataDirective = types.MetadataDirectiveCopy
+	})
+	assertPersistedHeaders(t, h, bucket, "copy-keep.bin", fullHdrs)
 
-				getOut, err := adminClient.GetObject(ctx, &s3.GetObjectInput{
-					Bucket: aws.String(bucket),
-					Key:    aws.String(key),
-				})
-				if err != nil {
-					t.Fatalf("GetObject(%q): %v", key, err)
-				}
-				_ = readAllClose(t, getOut.Body)
-				if aws.ToString(getOut.CacheControl) != wantCC ||
-					aws.ToString(getOut.ContentDisposition) != wantCD ||
-					aws.ToString(getOut.ContentEncoding) != wantCE ||
-					aws.ToString(getOut.ContentLanguage) != wantCL ||
-					aws.ToString(getOut.ExpiresString) != wantExp {
-					t.Fatalf("GetObject(%q) headers = (CC=%q CD=%q CE=%q CL=%q Exp=%q), want (%q %q %q %q %q)",
-						key,
-						aws.ToString(getOut.CacheControl),
-						aws.ToString(getOut.ContentDisposition),
-						aws.ToString(getOut.ContentEncoding),
-						aws.ToString(getOut.ContentLanguage),
-						aws.ToString(getOut.ExpiresString),
-						wantCC, wantCD, wantCE, wantCL, wantExp,
-					)
-				}
-			}
+	h.mustCopy(bucket, "copy-replace.bin", bucket+"/full.bin", func(in *s3.CopyObjectInput) {
+		in.MetadataDirective = types.MetadataDirectiveReplace
+		in.CacheControl = aws.String("private, max-age=60")
+		in.ContentLanguage = aws.String("de-DE")
+	})
+	assertPersistedHeaders(t, h, bucket, "copy-replace.bin", objectHTTPHeaders{
+		cacheControl:    "private, max-age=60",
+		contentLanguage: "de-DE",
+	})
 
-			assertPersistedHeaders("full.bin", "max-age=3600", `attachment; filename="a.bin"`, "gzip", "en-US", expiresHTTP)
+	// 5. Multipart upload persists all 5 HTTP headers across Create -> Complete.
+	h.mustPutMultipart(bucket, "mpu.bin", [][]byte{[]byte(`{"ok":true}`)}, withMultipartCreate(func(in *s3.CreateMultipartUploadInput) {
+		in.ContentType = aws.String("application/json")
+		in.CacheControl = aws.String("public, max-age=120")
+		in.ContentDisposition = aws.String(`attachment; filename="mpu.json"`)
+		in.ContentEncoding = aws.String("br")
+		in.ContentLanguage = aws.String("es-ES")
+		in.Expires = aws.Time(expiresVal)
+	}))
+	assertPersistedHeaders(t, h, bucket, "mpu.bin", objectHTTPHeaders{
+		cacheControl:       "public, max-age=120",
+		contentDisposition: `attachment; filename="mpu.json"`,
+		contentEncoding:    "br",
+		contentLanguage:    "es-ES",
+		expires:            expiresHTTP,
+	})
 
-			// 3. GetObject response-* query overrides take precedence without mutating stored values.
-			overrideExp := time.Date(2031, time.January, 1, 0, 0, 0, 0, time.UTC)
-			getOv, err := adminClient.GetObject(ctx, &s3.GetObjectInput{
-				Bucket:                     aws.String(bucket),
-				Key:                        aws.String("full.bin"),
-				ResponseCacheControl:       aws.String("no-store"),
-				ResponseContentDisposition: aws.String("inline"),
-				ResponseContentEncoding:    aws.String("identity"),
-				ResponseContentLanguage:    aws.String("fr-FR"),
-				ResponseExpires:            aws.Time(overrideExp),
-			})
-			if err != nil {
-				t.Fatalf("GetObject with overrides: %v", err)
-			}
-			_ = readAllClose(t, getOv.Body)
-			if aws.ToString(getOv.CacheControl) != "no-store" ||
-				aws.ToString(getOv.ContentDisposition) != "inline" ||
-				aws.ToString(getOv.ContentEncoding) != "identity" ||
-				aws.ToString(getOv.ContentLanguage) != "fr-FR" ||
-				aws.ToString(getOv.ExpiresString) != overrideExp.Format(http.TimeFormat) {
-				t.Fatalf("GetObject overrides mismatch: CC=%q CD=%q CE=%q CL=%q Exp=%q",
-					aws.ToString(getOv.CacheControl),
-					aws.ToString(getOv.ContentDisposition),
-					aws.ToString(getOv.ContentEncoding),
-					aws.ToString(getOv.ContentLanguage),
-					aws.ToString(getOv.ExpiresString),
-				)
-			}
-			// Confirm persisted headers were not modified by response-* overrides.
-			assertPersistedHeaders("full.bin", "max-age=3600", `attachment; filename="a.bin"`, "gzip", "en-US", expiresHTTP)
+	// 6. Browser POST upload persists HTTP headers and tagging XML.
+	tagXML := `<Tagging><TagSet><Tag><Key>source</Key><Value>browser-post</Value></Tag></TagSet></Tagging>`
+	resp, body := env.doBrowserPost(env.adminKey, bucket, "post-obj.txt", []byte("post-body"), browserPostOptions{
+		Fields: map[string]string{
+			"cache-control":         "max-age=42",
+			"content-disposition":   "inline",
+			"content-encoding":      "gzip",
+			"content-language":      "en",
+			"expires":               expiresHTTP,
+			"tagging":               tagXML,
+			"success_action_status": "201",
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST status = %d, want 201 (body=%s)", resp.StatusCode, string(body))
+	}
+	assertPersistedHeaders(t, h, bucket, "post-obj.txt", objectHTTPHeaders{
+		cacheControl:       "max-age=42",
+		contentDisposition: "inline",
+		contentEncoding:    "gzip",
+		contentLanguage:    "en",
+		expires:            expiresHTTP,
+	})
+	assertTagSetEqual(t, mustGetObjectTags(t, h.client, bucket, "post-obj.txt"), map[string]string{"source": "browser-post"})
+}
 
-			// 4. CopyObject MetadataDirective=COPY preserves HTTP headers; REPLACE replaces them.
-			if _, err := adminClient.CopyObject(ctx, &s3.CopyObjectInput{
-				Bucket:            aws.String(bucket),
-				Key:               aws.String("copy-keep.bin"),
-				CopySource:        aws.String(bucket + "/full.bin"),
-				MetadataDirective: types.MetadataDirectiveCopy,
-			}); err != nil {
-				t.Fatalf("CopyObject COPY: %v", err)
-			}
-			assertPersistedHeaders("copy-keep.bin", "max-age=3600", `attachment; filename="a.bin"`, "gzip", "en-US", expiresHTTP)
+func verifyResponseHeaderOverrides(t *testing.T, h *s3Helper, bucket string, persisted objectHTTPHeaders) {
+	t.Helper()
+	overrideExp := time.Date(2031, time.January, 1, 0, 0, 0, 0, time.UTC)
+	getOv, _ := h.mustGet(bucket, "full.bin", func(in *s3.GetObjectInput) {
+		in.ResponseCacheControl = aws.String("no-store")
+		in.ResponseContentDisposition = aws.String("inline")
+		in.ResponseContentEncoding = aws.String("identity")
+		in.ResponseContentLanguage = aws.String("fr-FR")
+		in.ResponseExpires = aws.Time(overrideExp)
+	})
+	assertObjectHeadersEqual(t, "GetObject overrides", objectHTTPHeaders{
+		cacheControl:       aws.ToString(getOv.CacheControl),
+		contentDisposition: aws.ToString(getOv.ContentDisposition),
+		contentEncoding:    aws.ToString(getOv.ContentEncoding),
+		contentLanguage:    aws.ToString(getOv.ContentLanguage),
+		expires:            aws.ToString(getOv.ExpiresString),
+	}, objectHTTPHeaders{
+		cacheControl:       "no-store",
+		contentDisposition: "inline",
+		contentEncoding:    "identity",
+		contentLanguage:    "fr-FR",
+		expires:            overrideExp.Format(http.TimeFormat),
+	})
+	assertPersistedHeaders(t, h, bucket, "full.bin", persisted)
+}
 
-			if _, err := adminClient.CopyObject(ctx, &s3.CopyObjectInput{
-				Bucket:            aws.String(bucket),
-				Key:               aws.String("copy-replace.bin"),
-				CopySource:        aws.String(bucket + "/full.bin"),
-				MetadataDirective: types.MetadataDirectiveReplace,
-				CacheControl:      aws.String("private, max-age=60"),
-				ContentLanguage:   aws.String("de-DE"),
-			}); err != nil {
-				t.Fatalf("CopyObject REPLACE: %v", err)
-			}
-			assertPersistedHeaders("copy-replace.bin", "private, max-age=60", "", "", "de-DE", "")
+func assertPersistedHeaders(t *testing.T, h *s3Helper, bucket, key string, want objectHTTPHeaders) {
+	t.Helper()
+	headOut := h.mustHead(bucket, key)
+	assertObjectHeadersEqual(t, "HeadObject("+key+")", objectHTTPHeaders{
+		cacheControl:       aws.ToString(headOut.CacheControl),
+		contentDisposition: aws.ToString(headOut.ContentDisposition),
+		contentEncoding:    aws.ToString(headOut.ContentEncoding),
+		contentLanguage:    aws.ToString(headOut.ContentLanguage),
+		expires:            aws.ToString(headOut.ExpiresString),
+	}, want)
 
-			// 5. Multipart upload persists all 5 HTTP headers across Create -> Complete.
-			mpuOut, err := adminClient.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
-				Bucket:             aws.String(bucket),
-				Key:                aws.String("mpu.bin"),
-				ContentType:        aws.String("application/json"),
-				CacheControl:       aws.String("public, max-age=120"),
-				ContentDisposition: aws.String(`attachment; filename="mpu.json"`),
-				ContentEncoding:    aws.String("br"),
-				ContentLanguage:    aws.String("es-ES"),
-				Expires:            aws.Time(expiresVal),
-			})
-			if err != nil {
-				t.Fatalf("CreateMultipartUpload: %v", err)
-			}
-			partOut, err := adminClient.UploadPart(ctx, &s3.UploadPartInput{
-				Bucket:     aws.String(bucket),
-				Key:        aws.String("mpu.bin"),
-				UploadId:   mpuOut.UploadId,
-				PartNumber: aws.Int32(1),
-				Body:       bytes.NewReader([]byte(`{"ok":true}`)),
-			})
-			if err != nil {
-				t.Fatalf("UploadPart: %v", err)
-			}
-			if _, err := adminClient.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
-				Bucket:   aws.String(bucket),
-				Key:      aws.String("mpu.bin"),
-				UploadId: mpuOut.UploadId,
-				MultipartUpload: &types.CompletedMultipartUpload{
-					Parts: []types.CompletedPart{
-						{PartNumber: aws.Int32(1), ETag: partOut.ETag},
-					},
-				},
-			}); err != nil {
-				t.Fatalf("CompleteMultipartUpload: %v", err)
-			}
-			assertPersistedHeaders("mpu.bin", "public, max-age=120", `attachment; filename="mpu.json"`, "br", "es-ES", expiresHTTP)
+	getOut, _ := h.mustGet(bucket, key)
+	assertObjectHeadersEqual(t, "GetObject("+key+")", objectHTTPHeaders{
+		cacheControl:       aws.ToString(getOut.CacheControl),
+		contentDisposition: aws.ToString(getOut.ContentDisposition),
+		contentEncoding:    aws.ToString(getOut.ContentEncoding),
+		contentLanguage:    aws.ToString(getOut.ContentLanguage),
+		expires:            aws.ToString(getOut.ExpiresString),
+	}, want)
+}
 
-			// 6. Browser POST upload persists HTTP headers and tagging XML.
-			now := time.Now().UTC()
-			dateScope := now.Format("20060102")
-			amzDate := now.Format("20060102T150405Z")
-			credentialStr := fmt.Sprintf("%s/%s/%s/s3/aws4_request", env.adminKey.AccessKeyID, dateScope, testRegion)
-			tagXML := `<Tagging><TagSet><Tag><Key>source</Key><Value>browser-post</Value></Tag></TagSet></Tagging>`
-			policy := map[string]any{
-				"expiration": now.Add(15 * time.Minute).Format(time.RFC3339),
-				"conditions": []any{
-					map[string]string{"bucket": bucket},
-					map[string]string{"key": "post-obj.txt"},
-					map[string]string{"x-amz-algorithm": "AWS4-HMAC-SHA256"},
-					map[string]string{"x-amz-credential": credentialStr},
-					map[string]string{"x-amz-date": amzDate},
-					map[string]string{"cache-control": "max-age=42"},
-					map[string]string{"content-disposition": "inline"},
-					map[string]string{"content-encoding": "gzip"},
-					map[string]string{"content-language": "en"},
-					map[string]string{"expires": expiresHTTP},
-					map[string]string{"tagging": tagXML},
-					map[string]string{"success_action_status": "201"},
-				},
-			}
-			policyB64, sig := signPostPolicy(t, policy, testRegion, dateScope, env.adminKey.SecretAccessKey)
-			formBody, formCT := buildMultipartForm(t, []multipartField{
-				{name: "key", body: []byte("post-obj.txt")},
-				{name: "X-Amz-Algorithm", body: []byte("AWS4-HMAC-SHA256")},
-				{name: "X-Amz-Credential", body: []byte(credentialStr)},
-				{name: "X-Amz-Date", body: []byte(amzDate)},
-				{name: "policy", body: []byte(policyB64)},
-				{name: "X-Amz-Signature", body: []byte(sig)},
-				{name: "Cache-Control", body: []byte("max-age=42")},
-				{name: "Content-Disposition", body: []byte("inline")},
-				{name: "Content-Encoding", body: []byte("gzip")},
-				{name: "Content-Language", body: []byte("en")},
-				{name: "Expires", body: []byte(expiresHTTP)},
-				{name: "tagging", body: []byte(tagXML)},
-				{name: "success_action_status", body: []byte("201")},
-				{name: "file", filename: "post-obj.txt", body: []byte("post-body")},
-			})
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, env.baseURL+"/"+bucket, formBody)
-			if err != nil {
-				t.Fatalf("new POST request: %v", err)
-			}
-			req.Header.Set("Content-Type", formCT)
-			resp, err := env.httpClient.Do(req)
-			if err != nil {
-				t.Fatalf("POST upload: %v", err)
-			}
-			defer func() { _ = resp.Body.Close() }()
-			if resp.StatusCode != http.StatusCreated {
-				t.Fatalf("POST status = %d, want 201", resp.StatusCode)
-			}
-			assertPersistedHeaders("post-obj.txt", "max-age=42", "inline", "gzip", "en", expiresHTTP)
-			postTags, err := adminClient.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("post-obj.txt"),
-			})
-			if err != nil {
-				t.Fatalf("GetObjectTagging post-obj.txt: %v", err)
-			}
-			assertTagSetEqual(t, postTags.TagSet, map[string]string{"source": "browser-post"})
-		})
+func assertObjectHeadersEqual(t *testing.T, label string, got, want objectHTTPHeaders) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("%s headers = %+v, want %+v", label, got, want)
 	}
 }
 
@@ -280,370 +186,214 @@ func TestS3ObjectAndBucketTaggingAllBackends(t *testing.T) {
 	t.Parallel()
 
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
-	ctx := context.Background()
-	adminClient := env.s3Client(env.adminKey)
+	adminH := env.s3(env.s3Client(env.adminKey))
 
-	for _, kind := range allStorageTypes {
-		t.Run(string(kind), func(t *testing.T) {
-			bucket := fmt.Sprintf("bkt-tags-%s", kind)
-			env.createBucketCP(env.adminToken, bucket, kind)
+	forEachBackend(t, allStorageTypes, func(t *testing.T, kind storage.StorageType) {
+		h := adminH.withT(t)
+		bucket := fmt.Sprintf("bkt-tags-%s", kind)
+		env.createBucketCP(env.adminToken, bucket, kind)
 
-			// --- Bucket Tagging ---
-			// Initially empty -> 404 NoSuchTagSet.
-			_, err := adminClient.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{
-				Bucket: aws.String(bucket),
-			})
-			assertS3Error(t, err, http.StatusNotFound, "NoSuchTagSet")
+		verifyBucketTaggingLifecycle(t, h.client, bucket)
+		verifyObjectTaggingLifecycle(t, h, bucket)
+		verifyCopyTaggingDirectives(t, h, bucket)
+	})
+}
 
-			// Put 50 bucket tags (max allowed).
-			maxBucketTags := make([]types.Tag, 0, 50)
-			wantBucketTags := make(map[string]string, 50)
-			for i := 1; i <= 50; i++ {
-				k := fmt.Sprintf("bk-%02d", i)
-				v := fmt.Sprintf("bv-%02d", i)
-				maxBucketTags = append(maxBucketTags, types.Tag{Key: aws.String(k), Value: aws.String(v)})
-				wantBucketTags[k] = v
-			}
-			if _, err := adminClient.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{
-				Bucket:  aws.String(bucket),
-				Tagging: &types.Tagging{TagSet: maxBucketTags},
-			}); err != nil {
-				t.Fatalf("PutBucketTagging(50): %v", err)
-			}
+func verifyBucketTaggingLifecycle(t *testing.T, client *s3.Client, bucket string) {
+	t.Helper()
+	ctx := t.Context()
 
-			gotBktTags, err := adminClient.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{
-				Bucket: aws.String(bucket),
-			})
-			if err != nil {
-				t.Fatalf("GetBucketTagging: %v", err)
-			}
-			assertTagSetEqual(t, gotBktTags.TagSet, wantBucketTags)
+	// Initially empty -> 404 NoSuchTagSet.
+	_, err := client.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{Bucket: aws.String(bucket)})
+	assertS3Error(t, err, http.StatusNotFound, "NoSuchTagSet")
 
-			// 51 bucket tags -> 400 InvalidTag; existing 50 tags preserved.
-			tooManyBkt := append(append([]types.Tag(nil), maxBucketTags...), types.Tag{
-				Key:   aws.String("bk-51"),
-				Value: aws.String("overflow"),
-			})
-			_, err = adminClient.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{
-				Bucket:  aws.String(bucket),
-				Tagging: &types.Tagging{TagSet: tooManyBkt},
-			})
-			assertS3Error(t, err, http.StatusBadRequest, "InvalidTag")
-
-			gotBktTags, err = adminClient.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{
-				Bucket: aws.String(bucket),
-			})
-			if err != nil {
-				t.Fatalf("GetBucketTagging after rejected 51: %v", err)
-			}
-			if len(gotBktTags.TagSet) != 50 {
-				t.Fatalf("bucket tag count = %d, want 50 preserved", len(gotBktTags.TagSet))
-			}
-
-			// DeleteBucketTagging -> 204, then GetBucketTagging -> 404 NoSuchTagSet.
-			if _, err := adminClient.DeleteBucketTagging(ctx, &s3.DeleteBucketTaggingInput{
-				Bucket: aws.String(bucket),
-			}); err != nil {
-				t.Fatalf("DeleteBucketTagging: %v", err)
-			}
-			_, err = adminClient.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{
-				Bucket: aws.String(bucket),
-			})
-			assertS3Error(t, err, http.StatusNotFound, "NoSuchTagSet")
-
-			// --- Object Tagging ---
-			// Untagged object -> empty TagSet and no x-amz-tagging-count header.
-			if _, err := adminClient.PutObject(ctx, &s3.PutObjectInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("untagged.txt"),
-				Body:   strings.NewReader("no-tags"),
-			}); err != nil {
-				t.Fatalf("PutObject untagged: %v", err)
-			}
-			untaggedOut, err := adminClient.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("untagged.txt"),
-			})
-			if err != nil {
-				t.Fatalf("GetObjectTagging untagged: %v", err)
-			}
-			if len(untaggedOut.TagSet) != 0 {
-				t.Fatalf("untagged TagSet = %+v, want empty", untaggedOut.TagSet)
-			}
-			headUntagged, err := adminClient.HeadObject(ctx, &s3.HeadObjectInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("untagged.txt"),
-			})
-			if err != nil {
-				t.Fatalf("HeadObject untagged: %v", err)
-			}
-			if headUntagged.TagCount != nil {
-				t.Fatalf("untagged HeadObject TagCount = %v, want nil", *headUntagged.TagCount)
-			}
-
-			// PutObject with x-amz-tagging header -> GetObjectTagging & x-amz-tagging-count on Head/Get.
-			if _, err := adminClient.PutObject(ctx, &s3.PutObjectInput{
-				Bucket:  aws.String(bucket),
-				Key:     aws.String("tagged.txt"),
-				Body:    strings.NewReader("tagged-body"),
-				Tagging: aws.String("env=prod&team=ml"),
-			}); err != nil {
-				t.Fatalf("PutObject tagged: %v", err)
-			}
-			objTagsOut, err := adminClient.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("tagged.txt"),
-			})
-			if err != nil {
-				t.Fatalf("GetObjectTagging tagged: %v", err)
-			}
-			assertTagSetEqual(t, objTagsOut.TagSet, map[string]string{"env": "prod", "team": "ml"})
-
-			headTagged, err := adminClient.HeadObject(ctx, &s3.HeadObjectInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("tagged.txt"),
-			})
-			if err != nil {
-				t.Fatalf("HeadObject tagged: %v", err)
-			}
-			if aws.ToInt32(headTagged.TagCount) != 2 {
-				t.Fatalf("HeadObject TagCount = %v, want 2", headTagged.TagCount)
-			}
-			getTagged, err := adminClient.GetObject(ctx, &s3.GetObjectInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("tagged.txt"),
-			})
-			if err != nil {
-				t.Fatalf("GetObject tagged: %v", err)
-			}
-			_ = readAllClose(t, getTagged.Body)
-			if aws.ToInt32(getTagged.TagCount) != 2 {
-				t.Fatalf("GetObject TagCount = %v, want 2", getTagged.TagCount)
-			}
-
-			// PutObjectTagging replaces tags; 11 tags rejected with 400 InvalidTag preserving existing tags.
-			if _, err := adminClient.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("tagged.txt"),
-				Tagging: &types.Tagging{
-					TagSet: []types.Tag{
-						{Key: aws.String("tier"), Value: aws.String("gold")},
-					},
-				},
-			}); err != nil {
-				t.Fatalf("PutObjectTagging replace: %v", err)
-			}
-			tooManyObj := make([]types.Tag, 0, 11)
-			for i := 1; i <= 11; i++ {
-				tooManyObj = append(tooManyObj, types.Tag{
-					Key:   aws.String(fmt.Sprintf("k%d", i)),
-					Value: aws.String("v"),
-				})
-			}
-			_, err = adminClient.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
-				Bucket:  aws.String(bucket),
-				Key:     aws.String("tagged.txt"),
-				Tagging: &types.Tagging{TagSet: tooManyObj},
-			})
-			assertS3Error(t, err, http.StatusBadRequest, "InvalidTag")
-
-			// Invalid characters rejected with 400 InvalidTag.
-			_, err = adminClient.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("tagged.txt"),
-				Tagging: &types.Tagging{
-					TagSet: []types.Tag{
-						{Key: aws.String("bad*key"), Value: aws.String("v")},
-					},
-				},
-			})
-			assertS3Error(t, err, http.StatusBadRequest, "InvalidTag")
-
-			// Existing tag "tier=gold" preserved after rejected PutObjectTagging calls.
-			objTagsOut, err = adminClient.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("tagged.txt"),
-			})
-			if err != nil {
-				t.Fatalf("GetObjectTagging after invalid puts: %v", err)
-			}
-			assertTagSetEqual(t, objTagsOut.TagSet, map[string]string{"tier": "gold"})
-
-			// CopyObject TaggingDirective=COPY vs REPLACE.
-			if _, err := adminClient.CopyObject(ctx, &s3.CopyObjectInput{
-				Bucket:           aws.String(bucket),
-				Key:              aws.String("copy-tags-keep.txt"),
-				CopySource:       aws.String(bucket + "/tagged.txt"),
-				TaggingDirective: types.TaggingDirectiveCopy,
-			}); err != nil {
-				t.Fatalf("CopyObject TaggingDirective=COPY: %v", err)
-			}
-			keepTags, err := adminClient.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("copy-tags-keep.txt"),
-			})
-			if err != nil {
-				t.Fatalf("GetObjectTagging copy-tags-keep: %v", err)
-			}
-			assertTagSetEqual(t, keepTags.TagSet, map[string]string{"tier": "gold"})
-
-			if _, err := adminClient.CopyObject(ctx, &s3.CopyObjectInput{
-				Bucket:           aws.String(bucket),
-				Key:              aws.String("copy-tags-replace.txt"),
-				CopySource:       aws.String(bucket + "/tagged.txt"),
-				TaggingDirective: types.TaggingDirectiveReplace,
-				Tagging:          aws.String("replaced=yes&env=staging"),
-			}); err != nil {
-				t.Fatalf("CopyObject TaggingDirective=REPLACE: %v", err)
-			}
-			repTags, err := adminClient.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("copy-tags-replace.txt"),
-			})
-			if err != nil {
-				t.Fatalf("GetObjectTagging copy-tags-replace: %v", err)
-			}
-			assertTagSetEqual(t, repTags.TagSet, map[string]string{"replaced": "yes", "env": "staging"})
-
-			// Multipart upload with x-amz-tagging preserves tags on CompleteMultipartUpload.
-			mpuOut, err := adminClient.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
-				Bucket:  aws.String(bucket),
-				Key:     aws.String("mpu-tagged.bin"),
-				Tagging: aws.String("upload=mpu&stage=prod"),
-			})
-			if err != nil {
-				t.Fatalf("CreateMultipartUpload tagged: %v", err)
-			}
-			partOut, err := adminClient.UploadPart(ctx, &s3.UploadPartInput{
-				Bucket:     aws.String(bucket),
-				Key:        aws.String("mpu-tagged.bin"),
-				UploadId:   mpuOut.UploadId,
-				PartNumber: aws.Int32(1),
-				Body:       strings.NewReader("part-payload"),
-			})
-			if err != nil {
-				t.Fatalf("UploadPart tagged: %v", err)
-			}
-			if _, err := adminClient.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
-				Bucket:   aws.String(bucket),
-				Key:      aws.String("mpu-tagged.bin"),
-				UploadId: mpuOut.UploadId,
-				MultipartUpload: &types.CompletedMultipartUpload{
-					Parts: []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: partOut.ETag}},
-				},
-			}); err != nil {
-				t.Fatalf("CompleteMultipartUpload tagged: %v", err)
-			}
-			mpuTags, err := adminClient.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("mpu-tagged.bin"),
-			})
-			if err != nil {
-				t.Fatalf("GetObjectTagging mpu-tagged: %v", err)
-			}
-			assertTagSetEqual(t, mpuTags.TagSet, map[string]string{"upload": "mpu", "stage": "prod"})
-
-			// DeleteObjectTagging clears tags and removes x-amz-tagging-count.
-			if _, err := adminClient.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("tagged.txt"),
-			}); err != nil {
-				t.Fatalf("DeleteObjectTagging: %v", err)
-			}
-			afterDelTags, err := adminClient.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("tagged.txt"),
-			})
-			if err != nil {
-				t.Fatalf("GetObjectTagging after delete: %v", err)
-			}
-			if len(afterDelTags.TagSet) != 0 {
-				t.Fatalf("TagSet after delete = %+v, want empty", afterDelTags.TagSet)
-			}
-			headAfterDel, err := adminClient.HeadObject(ctx, &s3.HeadObjectInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("tagged.txt"),
-			})
-			if err != nil {
-				t.Fatalf("HeadObject after tag delete: %v", err)
-			}
-			if headAfterDel.TagCount != nil {
-				t.Fatalf("HeadObject TagCount after delete = %v, want nil", *headAfterDel.TagCount)
-			}
-
-			// Missing key -> 404 NoSuchKey.
-			_, err = adminClient.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("does-not-exist.txt"),
-			})
-			assertS3Error(t, err, http.StatusNotFound, "NoSuchKey")
-		})
+	// Put 50 bucket tags (max allowed).
+	maxBucketTags := make([]types.Tag, 0, 50)
+	wantBucketTags := make(map[string]string, 50)
+	for i := 1; i <= 50; i++ {
+		k, v := fmt.Sprintf("bk-%02d", i), fmt.Sprintf("bv-%02d", i)
+		maxBucketTags = append(maxBucketTags, types.Tag{Key: aws.String(k), Value: aws.String(v)})
+		wantBucketTags[k] = v
 	}
+	if _, err := client.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{
+		Bucket:  aws.String(bucket),
+		Tagging: &types.Tagging{TagSet: maxBucketTags},
+	}); err != nil {
+		t.Fatalf("PutBucketTagging(50): %v", err)
+	}
+	assertTagSetEqual(t, mustGetBucketTags(t, client, bucket), wantBucketTags)
+
+	// 51 bucket tags -> 400 InvalidTag; existing 50 tags preserved.
+	tooManyBkt := append(append([]types.Tag(nil), maxBucketTags...), types.Tag{Key: aws.String("bk-51"), Value: aws.String("overflow")})
+	_, err = client.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{
+		Bucket:  aws.String(bucket),
+		Tagging: &types.Tagging{TagSet: tooManyBkt},
+	})
+	assertS3Error(t, err, http.StatusBadRequest, "InvalidTag")
+	if got := mustGetBucketTags(t, client, bucket); len(got) != 50 {
+		t.Fatalf("bucket tag count = %d, want 50 preserved", len(got))
+	}
+
+	// DeleteBucketTagging -> 204, then GetBucketTagging -> 404 NoSuchTagSet.
+	if _, err := client.DeleteBucketTagging(ctx, &s3.DeleteBucketTaggingInput{Bucket: aws.String(bucket)}); err != nil {
+		t.Fatalf("DeleteBucketTagging: %v", err)
+	}
+	_, err = client.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{Bucket: aws.String(bucket)})
+	assertS3Error(t, err, http.StatusNotFound, "NoSuchTagSet")
+}
+
+func verifyObjectTaggingLifecycle(t *testing.T, h *s3Helper, bucket string) {
+	t.Helper()
+	ctx := t.Context()
+
+	// Untagged object -> empty TagSet and no x-amz-tagging-count header.
+	h.mustPut(bucket, "untagged.txt", []byte("no-tags"))
+	if tags := mustGetObjectTags(t, h.client, bucket, "untagged.txt"); len(tags) != 0 {
+		t.Fatalf("untagged TagSet = %+v, want empty", tags)
+	}
+	if head := h.mustHead(bucket, "untagged.txt"); head.TagCount != nil {
+		t.Fatalf("untagged HeadObject TagCount = %v, want nil", *head.TagCount)
+	}
+
+	// PutObject with x-amz-tagging header -> GetObjectTagging & x-amz-tagging-count on Head/Get.
+	h.mustPut(bucket, "tagged.txt", []byte("tagged-body"), func(in *s3.PutObjectInput) {
+		in.Tagging = aws.String("env=prod&team=ml")
+	})
+	assertTagSetEqual(t, mustGetObjectTags(t, h.client, bucket, "tagged.txt"), map[string]string{"env": "prod", "team": "ml"})
+	if tc := aws.ToInt32(h.mustHead(bucket, "tagged.txt").TagCount); tc != 2 {
+		t.Fatalf("HeadObject TagCount = %d, want 2", tc)
+	}
+	if getOut, _ := h.mustGet(bucket, "tagged.txt"); aws.ToInt32(getOut.TagCount) != 2 {
+		t.Fatalf("GetObject TagCount = %v, want 2", getOut.TagCount)
+	}
+
+	// PutObjectTagging replaces tags; 11 tags or invalid chars rejected with 400 InvalidTag preserving existing tags.
+	if _, err := h.client.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
+		Bucket:  aws.String(bucket),
+		Key:     aws.String("tagged.txt"),
+		Tagging: &types.Tagging{TagSet: []types.Tag{{Key: aws.String("tier"), Value: aws.String("gold")}}},
+	}); err != nil {
+		t.Fatalf("PutObjectTagging replace: %v", err)
+	}
+	tooManyObj := make([]types.Tag, 0, 11)
+	for i := 1; i <= 11; i++ {
+		tooManyObj = append(tooManyObj, types.Tag{Key: aws.String(fmt.Sprintf("k%d", i)), Value: aws.String("v")})
+	}
+	for _, badSet := range [][]types.Tag{tooManyObj, {{Key: aws.String("bad*key"), Value: aws.String("v")}}} {
+		_, err := h.client.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
+			Bucket:  aws.String(bucket),
+			Key:     aws.String("tagged.txt"),
+			Tagging: &types.Tagging{TagSet: badSet},
+		})
+		assertS3Error(t, err, http.StatusBadRequest, "InvalidTag")
+	}
+	assertTagSetEqual(t, mustGetObjectTags(t, h.client, bucket, "tagged.txt"), map[string]string{"tier": "gold"})
+
+	// Missing key -> 404 NoSuchKey.
+	_, err := h.client.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("does-not-exist.txt")})
+	assertS3Error(t, err, http.StatusNotFound, "NoSuchKey")
+}
+
+func verifyCopyTaggingDirectives(t *testing.T, h *s3Helper, bucket string) {
+	t.Helper()
+	ctx := t.Context()
+
+	// CopyObject TaggingDirective=COPY vs REPLACE.
+	h.mustCopy(bucket, "copy-tags-keep.txt", bucket+"/tagged.txt", func(in *s3.CopyObjectInput) {
+		in.TaggingDirective = types.TaggingDirectiveCopy
+	})
+	assertTagSetEqual(t, mustGetObjectTags(t, h.client, bucket, "copy-tags-keep.txt"), map[string]string{"tier": "gold"})
+
+	h.mustCopy(bucket, "copy-tags-replace.txt", bucket+"/tagged.txt", func(in *s3.CopyObjectInput) {
+		in.TaggingDirective = types.TaggingDirectiveReplace
+		in.Tagging = aws.String("replaced=yes&env=staging")
+	})
+	assertTagSetEqual(t, mustGetObjectTags(t, h.client, bucket, "copy-tags-replace.txt"), map[string]string{"replaced": "yes", "env": "staging"})
+
+	// Multipart upload with x-amz-tagging preserves tags on CompleteMultipartUpload.
+	h.mustPutMultipart(bucket, "mpu-tagged.bin", [][]byte{[]byte("part-payload")}, withMultipartCreate(func(in *s3.CreateMultipartUploadInput) {
+		in.Tagging = aws.String("upload=mpu&stage=prod")
+	}))
+	assertTagSetEqual(t, mustGetObjectTags(t, h.client, bucket, "mpu-tagged.bin"), map[string]string{"upload": "mpu", "stage": "prod"})
+
+	// DeleteObjectTagging clears tags and removes x-amz-tagging-count.
+	if _, err := h.client.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("tagged.txt")}); err != nil {
+		t.Fatalf("DeleteObjectTagging: %v", err)
+	}
+	if tags := mustGetObjectTags(t, h.client, bucket, "tagged.txt"); len(tags) != 0 {
+		t.Fatalf("TagSet after delete = %+v, want empty", tags)
+	}
+	if head := h.mustHead(bucket, "tagged.txt"); head.TagCount != nil {
+		t.Fatalf("HeadObject TagCount after delete = %v, want nil", *head.TagCount)
+	}
+}
+
+func mustGetBucketTags(t *testing.T, client *s3.Client, bucket string) []types.Tag {
+	t.Helper()
+	out, err := client.GetBucketTagging(t.Context(), &s3.GetBucketTaggingInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Fatalf("GetBucketTagging(%s): %v", bucket, err)
+	}
+	return out.TagSet
+}
+
+func mustGetObjectTags(t *testing.T, client *s3.Client, bucket, key string) []types.Tag {
+	t.Helper()
+	out, err := client.GetObjectTagging(t.Context(), &s3.GetObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	if err != nil {
+		t.Fatalf("GetObjectTagging(%s/%s): %v", bucket, key, err)
+	}
+	return out.TagSet
 }
 
 func TestS3TaggingRBAC(t *testing.T) {
 	t.Parallel()
 
-	env := startTestServer(t, withPersistentSecretKey(), withAllowMemberBucketCreate(true))
-	ctx := context.Background()
+	env := startTestServer(t,
+		withPersistentSecretKey(),
+		withConfig(func(c *server.Config) { c.Security.AllowMemberBucketCreate = true }),
+	)
+	ctx := t.Context()
 
-	env.createUser("owner", "human", "member", "owner-pass-12345")
-	env.createUser("reader", "human", "member", "reader-pass-12345")
-	env.createUser("writer", "human", "member", "writer-pass-12345")
-	env.createUser("manager", "human", "member", "manager-pass-12345")
+	owner := env.createMember("owner", "member", "inherit")
+	reader := env.createMember("reader", "member", "inherit")
+	writer := env.createMember("writer", "member", "inherit")
+	manager := env.createMember("manager", "member", "inherit")
 	env.createUser("auditor", "human", "auditor", "auditor-pass-12345")
-
-	ownerToken := env.login("owner", "owner-pass-12345")
-	readerToken := env.login("reader", "reader-pass-12345")
-	writerToken := env.login("writer", "writer-pass-12345")
-	managerToken := env.login("manager", "manager-pass-12345")
-
-	ownerKey := env.createKey(ownerToken, map[string]any{"name": "owner-key", "grants": "inherit"})
-	readerKey := env.createKey(readerToken, map[string]any{"name": "reader-key", "grants": "inherit"})
-	writerKey := env.createKey(writerToken, map[string]any{"name": "writer-key", "grants": "inherit"})
-	managerKey := env.createKey(managerToken, map[string]any{"name": "manager-key", "grants": "inherit"})
 	auditorKey := env.createKey(env.adminToken, map[string]any{"name": "auditor-key", "user": "auditor", "grants": "inherit"})
-
-	adminClient := env.s3Client(env.adminKey)
-	ownerClient := env.s3Client(ownerKey)
-	readerClient := env.s3Client(readerKey)
-	writerClient := env.s3Client(writerKey)
-	managerClient := env.s3Client(managerKey)
 	auditorClient := env.s3Client(auditorKey)
+	adminH := env.s3(env.s3Client(env.adminKey))
 
 	const bucket = "rbac-tagging-bkt"
-	env.createBucketCP(ownerToken, bucket, storage.StorageCAS)
-	env.upsertBucketGrant(ownerToken, bucket, "reader", []string{"read"})
-	env.upsertBucketGrant(ownerToken, bucket, "writer", []string{"write"})
-	env.upsertBucketGrant(ownerToken, bucket, "manager", []string{"read", "write", "delete", "list", "manage"})
-	env.upsertBucketGrant(ownerToken, bucket, "auditor", []string{"read", "list"})
+	env.createBucketCP(owner.Token, bucket, storage.StorageCAS)
+	env.upsertBucketGrant(owner.Token, bucket, "reader", []string{"read"})
+	env.upsertBucketGrant(owner.Token, bucket, "writer", []string{"write"})
+	env.upsertBucketGrant(owner.Token, bucket, "manager", []string{"read", "write", "delete", "list", "manage"})
+	env.upsertBucketGrant(owner.Token, bucket, "auditor", []string{"read", "list"})
 
-	if _, err := ownerClient.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:  aws.String(bucket),
-		Key:     aws.String("doc.txt"),
-		Body:    strings.NewReader("secret"),
-		Tagging: aws.String("owner=true"),
-	}); err != nil {
-		t.Fatalf("owner PutObject: %v", err)
-	}
+	env.s3(owner.Client).mustPut(bucket, "doc.txt", []byte("secret"), func(in *s3.PutObjectInput) {
+		in.Tagging = aws.String("owner=true")
+	})
 
 	// Bucket tagging: owner & admin succeed; non-owner (even with manage grant) & auditor get 403 AccessDenied.
-	if _, err := ownerClient.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{
+	if _, err := owner.Client.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{
 		Bucket:  aws.String(bucket),
 		Tagging: &types.Tagging{TagSet: []types.Tag{{Key: aws.String("dept"), Value: aws.String("eng")}}},
 	}); err != nil {
 		t.Fatalf("owner PutBucketTagging: %v", err)
 	}
-	if _, err := adminClient.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{Bucket: aws.String(bucket)}); err != nil {
-		t.Fatalf("admin GetBucketTagging: %v", err)
-	}
+	_ = mustGetBucketTags(t, adminH.client, bucket)
+	assertBucketTaggingDenied(t, bucket, reader.Client, writer.Client, manager.Client, auditorClient)
 
-	for name, cli := range map[string]*s3.Client{
-		"reader":  readerClient,
-		"writer":  writerClient,
-		"manager": managerClient,
-		"auditor": auditorClient,
-	} {
+	// Object tagging RBAC: reader (read-only) vs writer (write-only) vs anonymous.
+	verifyObjectTaggingRBAC(t, env, bucket, reader.Client, writer.Client)
+	verifyPublicBucketTaggingPrivacy(t, env, adminH)
+}
+
+func assertBucketTaggingDenied(t *testing.T, bucket string, clients ...*s3.Client) {
+	t.Helper()
+	ctx := t.Context()
+	for _, cli := range clients {
 		_, err := cli.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{Bucket: aws.String(bucket)})
 		assertS3Error(t, err, http.StatusForbidden, "AccessDenied")
 		_, err = cli.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{
@@ -653,34 +403,26 @@ func TestS3TaggingRBAC(t *testing.T) {
 		assertS3Error(t, err, http.StatusForbidden, "AccessDenied")
 		_, err = cli.DeleteBucketTagging(ctx, &s3.DeleteBucketTaggingInput{Bucket: aws.String(bucket)})
 		assertS3Error(t, err, http.StatusForbidden, "AccessDenied")
-		_ = name
 	}
+}
 
-	// Object tagging RBAC:
-	// - reader (read only): Get succeeds; Put & Delete denied.
-	if _, err := readerClient.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String("doc.txt"),
-	}); err != nil {
-		t.Fatalf("reader GetObjectTagging: %v", err)
-	}
+func verifyObjectTaggingRBAC(t *testing.T, env *testEnv, bucket string, readerClient, writerClient *s3.Client) {
+	t.Helper()
+	ctx := t.Context()
+
+	// reader (read only): Get succeeds; Put & Delete denied.
+	_ = mustGetObjectTags(t, readerClient, bucket, "doc.txt")
 	_, err := readerClient.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
 		Bucket:  aws.String(bucket),
 		Key:     aws.String("doc.txt"),
 		Tagging: &types.Tagging{TagSet: []types.Tag{{Key: aws.String("k"), Value: aws.String("v")}}},
 	})
 	assertS3Error(t, err, http.StatusForbidden, "AccessDenied")
-	_, err = readerClient.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String("doc.txt"),
-	})
+	_, err = readerClient.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("doc.txt")})
 	assertS3Error(t, err, http.StatusForbidden, "AccessDenied")
 
-	// - writer (write only): Put & Delete succeed; Get denied.
-	_, err = writerClient.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String("doc.txt"),
-	})
+	// writer (write only): Put & Delete succeed; Get denied.
+	_, err = writerClient.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("doc.txt")})
 	assertS3Error(t, err, http.StatusForbidden, "AccessDenied")
 	if _, err := writerClient.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{
 		Bucket:  aws.String(bucket),
@@ -689,27 +431,19 @@ func TestS3TaggingRBAC(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("writer PutObjectTagging: %v", err)
 	}
-	if _, err := writerClient.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String("doc.txt"),
-	}); err != nil {
+	if _, err := writerClient.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("doc.txt")}); err != nil {
 		t.Fatalf("writer DeleteObjectTagging: %v", err)
 	}
 
 	// Unauthenticated requests on private bucket denied.
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, env.baseURL+"/"+bucket+"/doc.txt?tagging", nil)
-	if err != nil {
-		t.Fatalf("new anon tagging req: %v", err)
-	}
-	resp, err := env.httpClient.Do(req)
-	if err != nil {
-		t.Fatalf("anon GetObjectTagging: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
+	resp, _ := env.doRawHTTP(http.MethodGet, "/"+bucket+"/doc.txt?tagging", nil, nil)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("anon GetObjectTagging status = %d, want 403", resp.StatusCode)
 	}
+}
 
+func verifyPublicBucketTaggingPrivacy(t *testing.T, env *testEnv, adminH *s3Helper) {
+	t.Helper()
 	// Anonymous access on a download/public bucket:
 	// - Anonymous GetObjectTagging MUST still return 403 AccessDenied.
 	// - Anonymous HeadObject and GetObject succeed (200) and MUST omit x-amz-tagging-count.
@@ -720,39 +454,17 @@ func TestS3TaggingRBAC(t *testing.T) {
 		"storage_type":     string(storage.StorageCAS),
 		"anonymous_access": "public",
 	}, http.StatusCreated, nil)
-	if _, err := adminClient.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:  aws.String(pubBucket),
-		Key:     aws.String("pub-doc.txt"),
-		Body:    strings.NewReader("public-content"),
-		Tagging: aws.String("env=public&team=core"),
-	}); err != nil {
-		t.Fatalf("PutObject pub-doc.txt: %v", err)
-	}
+	adminH.mustPut(pubBucket, "pub-doc.txt", []byte("public-content"), func(in *s3.PutObjectInput) {
+		in.Tagging = aws.String("env=public&team=core")
+	})
 
-	pubTagReq, err := http.NewRequestWithContext(ctx, http.MethodGet, env.baseURL+"/"+pubBucket+"/pub-doc.txt?tagging", nil)
-	if err != nil {
-		t.Fatalf("new anon public tagging req: %v", err)
-	}
-	pubTagResp, err := env.httpClient.Do(pubTagReq)
-	if err != nil {
-		t.Fatalf("anon public GetObjectTagging: %v", err)
-	}
-	defer func() { _ = pubTagResp.Body.Close() }()
+	pubTagResp, _ := env.doRawHTTP(http.MethodGet, "/"+pubBucket+"/pub-doc.txt?tagging", nil, nil)
 	if pubTagResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("anon public GetObjectTagging status = %d, want 403", pubTagResp.StatusCode)
 	}
 
 	for _, method := range []string{http.MethodHead, http.MethodGet} {
-		anonReq, err := http.NewRequestWithContext(ctx, method, env.baseURL+"/"+pubBucket+"/pub-doc.txt", nil)
-		if err != nil {
-			t.Fatalf("new anon %s req: %v", method, err)
-		}
-		anonResp, err := env.httpClient.Do(anonReq)
-		if err != nil {
-			t.Fatalf("anon %s pub-doc.txt: %v", method, err)
-		}
-		bodyBytes := readAllClose(t, anonResp.Body)
-		_ = anonResp.Body.Close()
+		anonResp, bodyBytes := env.doRawHTTP(method, "/"+pubBucket+"/pub-doc.txt", nil, nil)
 		if anonResp.StatusCode != http.StatusOK {
 			t.Fatalf("anon %s status = %d, want 200 (body=%q)", method, anonResp.StatusCode, string(bodyBytes))
 		}
@@ -761,15 +473,8 @@ func TestS3TaggingRBAC(t *testing.T) {
 		}
 	}
 
-	authHeadPub, err := adminClient.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(pubBucket),
-		Key:    aws.String("pub-doc.txt"),
-	})
-	if err != nil {
-		t.Fatalf("auth HeadObject pub-doc.txt: %v", err)
-	}
-	if aws.ToInt32(authHeadPub.TagCount) != 2 {
-		t.Fatalf("auth HeadObject pub-doc.txt TagCount = %v, want 2", authHeadPub.TagCount)
+	if tc := aws.ToInt32(adminH.mustHead(pubBucket, "pub-doc.txt").TagCount); tc != 2 {
+		t.Fatalf("auth HeadObject pub-doc.txt TagCount = %d, want 2", tc)
 	}
 }
 
@@ -793,7 +498,6 @@ func TestS3NonStreamingAWSChunkedAndBareTagKeysAllBackends(t *testing.T) {
 	t.Parallel()
 
 	env := startTestServer(t, withPersistentSecretKey(), withDefaultBucketType(storage.StorageCAS))
-	ctx := context.Background()
 
 	var lastPayloadHeader string
 	inspectRT := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
@@ -802,78 +506,43 @@ func TestS3NonStreamingAWSChunkedAndBareTagKeysAllBackends(t *testing.T) {
 		}
 		return env.httpClient.Transport.RoundTrip(r)
 	})
-	nonStreamingClient := env.s3ClientWithTransport(env.adminKey, inspectRT, func(o *s3.Options) {
+	nonStreamingH := env.s3(env.s3ClientWithTransport(env.adminKey, inspectRT, func(o *s3.Options) {
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+	}))
+
+	forEachBackend(t, allStorageTypes, func(t *testing.T, kind storage.StorageType) {
+		verifyNonStreamingAndBareTagsBackend(t, env, nonStreamingH.withT(t), &lastPayloadHeader, kind)
 	})
+}
 
-	for _, kind := range allStorageTypes {
-		t.Run(string(kind), func(t *testing.T) {
-			bucket := fmt.Sprintf("bkt-edge5a-%s", kind)
-			env.createBucketCP(env.adminToken, bucket, kind)
+func verifyNonStreamingAndBareTagsBackend(t *testing.T, env *testEnv, h *s3Helper, lastPayloadHeader *string, kind storage.StorageType) {
+	t.Helper()
+	bucket := fmt.Sprintf("bkt-edge5a-%s", kind)
+	env.createBucketCP(env.adminToken, bucket, kind)
 
-			// 1. Non-streaming PutObject with Content-Encoding: aws-chunked strips aws-chunked.
-			if _, err := nonStreamingClient.PutObject(ctx, &s3.PutObjectInput{
-				Bucket:          aws.String(bucket),
-				Key:             aws.String("ce-only.txt"),
-				Body:            strings.NewReader("payload-1"),
-				ContentEncoding: aws.String("aws-chunked"),
-			}); err != nil {
-				t.Fatalf("PutObject aws-chunked: %v", err)
-			}
-			if strings.HasPrefix(lastPayloadHeader, "STREAMING-") {
-				t.Fatalf("expected non-streaming PutObject, got X-Amz-Content-Sha256=%q", lastPayloadHeader)
-			}
-			headOnly, err := nonStreamingClient.HeadObject(ctx, &s3.HeadObjectInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("ce-only.txt"),
-			})
-			if err != nil {
-				t.Fatalf("HeadObject ce-only.txt: %v", err)
-			}
-			if aws.ToString(headOnly.ContentEncoding) != "" {
-				t.Fatalf("ce-only ContentEncoding = %q, want empty", aws.ToString(headOnly.ContentEncoding))
-			}
-
-			// 2. Non-streaming PutObject with Content-Encoding: aws-chunked, gzip preserves gzip.
-			if _, err := nonStreamingClient.PutObject(ctx, &s3.PutObjectInput{
-				Bucket:          aws.String(bucket),
-				Key:             aws.String("ce-gzip.txt"),
-				Body:            strings.NewReader("payload-2"),
-				ContentEncoding: aws.String("aws-chunked, gzip"),
-			}); err != nil {
-				t.Fatalf("PutObject aws-chunked, gzip: %v", err)
-			}
-			if strings.HasPrefix(lastPayloadHeader, "STREAMING-") {
-				t.Fatalf("expected non-streaming PutObject, got X-Amz-Content-Sha256=%q", lastPayloadHeader)
-			}
-			headGzip, err := nonStreamingClient.HeadObject(ctx, &s3.HeadObjectInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("ce-gzip.txt"),
-			})
-			if err != nil {
-				t.Fatalf("HeadObject ce-gzip.txt: %v", err)
-			}
-			if aws.ToString(headGzip.ContentEncoding) != "gzip" {
-				t.Fatalf("ce-gzip ContentEncoding = %q, want gzip", aws.ToString(headGzip.ContentEncoding))
-			}
-
-			// 3. Bare keys without '=' in x-amz-tagging header persist with empty values.
-			if _, err := nonStreamingClient.PutObject(ctx, &s3.PutObjectInput{
-				Bucket:  aws.String(bucket),
-				Key:     aws.String("bare-tags.txt"),
-				Body:    strings.NewReader("tagged"),
-				Tagging: aws.String("foo=bar&bare"),
-			}); err != nil {
-				t.Fatalf("PutObject bare tags: %v", err)
-			}
-			gotTags, err := nonStreamingClient.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{
-				Bucket: aws.String(bucket),
-				Key:    aws.String("bare-tags.txt"),
-			})
-			if err != nil {
-				t.Fatalf("GetObjectTagging bare-tags.txt: %v", err)
-			}
-			assertTagSetEqual(t, gotTags.TagSet, map[string]string{"foo": "bar", "bare": ""})
-		})
+	// 1. Non-streaming PutObject with Content-Encoding: aws-chunked strips aws-chunked;
+	//    Content-Encoding: aws-chunked, gzip preserves gzip.
+	cases := []struct {
+		key, body, sendCE, wantCE string
+	}{
+		{"ce-only.txt", "payload-1", "aws-chunked", ""},
+		{"ce-gzip.txt", "payload-2", "aws-chunked, gzip", "gzip"},
 	}
+	for _, tc := range cases {
+		h.mustPut(bucket, tc.key, []byte(tc.body), func(in *s3.PutObjectInput) {
+			in.ContentEncoding = aws.String(tc.sendCE)
+		})
+		if strings.HasPrefix(*lastPayloadHeader, "STREAMING-") {
+			t.Fatalf("%s expected non-streaming PutObject, got X-Amz-Content-Sha256=%q", tc.key, *lastPayloadHeader)
+		}
+		if got := aws.ToString(h.mustHead(bucket, tc.key).ContentEncoding); got != tc.wantCE {
+			t.Fatalf("%s ContentEncoding = %q, want %q", tc.key, got, tc.wantCE)
+		}
+	}
+
+	// 2. Bare keys without '=' in x-amz-tagging header persist with empty values.
+	h.mustPut(bucket, "bare-tags.txt", []byte("tagged"), func(in *s3.PutObjectInput) {
+		in.Tagging = aws.String("foo=bar&bare")
+	})
+	assertTagSetEqual(t, mustGetObjectTags(t, h.client, bucket, "bare-tags.txt"), map[string]string{"foo": "bar", "bare": ""})
 }

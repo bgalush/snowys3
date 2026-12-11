@@ -363,7 +363,7 @@ func (b *Backend) commitCompleteMultipartLocked(ctx context.Context, in storage.
 		return storage.Object{}, storage.NewS3Error(storage.ErrInvalidRequest, "Bucket is missing ObjectLockConfiguration")
 	}
 
-	chosen, newSize, totalSegs, etag, finalChecksum, err := validateMemCompletePartsLocked(up, in)
+	chosen, newSize, totalSegs, etag, finalChecksum, err := validateMemCompletePartsLocked(up, in, b.minMultipartPartSize)
 	if err != nil {
 		return storage.Object{}, err
 	}
@@ -544,6 +544,7 @@ func (b *Backend) ReapExpiredMultipartUploads(ctx context.Context) (int, error) 
 func validateMemCompletePartsLocked(
 	up *memUpload,
 	in storage.CompleteMultipartUploadInput,
+	minPartSize int64,
 ) ([]*memPart, int64, int, string, storage.ChecksumValues, error) {
 	if len(in.Parts) == 0 {
 		return nil, 0, 0, "", storage.ChecksumValues{}, fmt.Errorf("%w: at least one part is required", storage.ErrInvalidPart)
@@ -577,8 +578,11 @@ func validateMemCompletePartsLocked(
 		newSize += mp.part.Size
 		totalSegs += len(mp.segments)
 	}
+	if minPartSize <= 0 {
+		minPartSize = storage.MinMultipartPartSize
+	}
 	for i := range len(chosen) - 1 {
-		if chosen[i].part.Size < storage.MinMultipartPartSize {
+		if chosen[i].part.Size < minPartSize {
 			return nil, 0, 0, "", storage.ChecksumValues{}, storage.ErrEntityTooSmall
 		}
 	}

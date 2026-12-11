@@ -32,17 +32,33 @@ stdout 'WEBSITE_REDIRECT_LOCATION\s+/index\.html'
 snowy s3 stat s3://docs/moved.html -o json
 stdout '"website_redirect_location": "/index\.html"'
 
-# 4. Update website configuration via --file and verify YAML output.
+# 4. Update website configuration via --file, verify YAML/JSON/quiet outputs and unknown flag rejection.
 snowy bucket website set docs --file website.json -o yaml
 stdout 'suffix: index\.html'
 stdout 'replace_key_prefix_with: v2/'
 
-# 5. Delete website configuration requires -y in non-interactive mode.
+snowy bucket website get docs -q
+! stdout .
+
+! snowy bucket website get docs --json
+stderr 'unknown flag: --json'
+
+! snowy bucket website set docs
+stderr '--index'
+
+snowy bucket website set docs --redirect-all-host docs.example.test --redirect-all-protocol https -o json
+stdout '"host_name": "docs\.example\.test"'
+stdout '"protocol": "https"'
+
+snowy bucket website set docs --index index.html -q
+! stdout .
+
+# 5. Delete website configuration requires -y in non-interactive mode, then supports -o json and -q.
 ! snowy bucket website delete docs
 stderr '-y'
 
-snowy bucket website delete docs -y
-stdout 'Deleted static website configuration for bucket docs\.'
+snowy bucket website delete docs -y -o json
+stdout '"deleted": true'
 
 ! snowy bucket website get docs
 stderr 'not found|404'

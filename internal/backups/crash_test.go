@@ -1,7 +1,6 @@
 package backups
 
 import (
-	"bufio"
 	"context"
 	"database/sql"
 	"errors"
@@ -9,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -85,11 +83,43 @@ func assertSQLiteIntegrityOK(t *testing.T, dbPath string) {
 	}
 }
 
+func mustOpenCrashManager(t *testing.T, dirs layout.Dirs) (*db.DB, *Manager) {
+	t.Helper()
+	conn, err := db.Open(db.Config{URL: testutil.SQLiteURL(dirs.DBPath())}, sqlite.Driver)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	mgr, err := New(Config{
+		Dirs:      dirs,
+		Retention: 7,
+		DevMode:   true,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("backups.New: %v", err)
+	}
+	return conn, mgr
+}
+
+func hasTmpEntry(t *testing.T, dir string) bool {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", dir, err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			return true
+		}
+	}
+	return false
+}
+
 func TestBackupMidWriteSIGKILLRecovery(t *testing.T) {
 	t.Parallel()
 
-	dataDir := t.TempDir()
-	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
+	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("layout.Resolve: %v", err)
 	}
@@ -99,121 +129,33 @@ func TestBackupMidWriteSIGKILLRecovery(t *testing.T) {
 
 	// 1. Seed live DB and create an initial healthy backup snapshot.
 	testutil.SeedSQLiteDB(t, dirs.DBPath())
-	var baselineBackup BackupInfo
-	{
-		conn, err := db.Open(db.Config{URL: testutil.SQLiteURL(dirs.DBPath())}, sqlite.Driver)
-		if err != nil {
-			t.Fatalf("db.Open(seed): %v", err)
-		}
-		mgr, err := New(Config{
-			Dirs:      dirs,
-			Retention: 7,
-			DevMode:   true,
-			Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
-		})
-		if err != nil {
-			_ = conn.Close()
-			t.Fatalf("backups.New(seed): %v", err)
-		}
-		baselineBackup, err = mgr.Create(conn.Context(context.Background()))
-		if err != nil {
-			_ = conn.Close()
-			t.Fatalf("mgr.Create(baseline): %v", err)
-		}
-		if err := conn.Close(); err != nil {
-			t.Fatalf("conn.Close(seed): %v", err)
-		}
+	seedConn, seedMgr := mustOpenCrashManager(t, dirs)
+	baselineBackup, err := seedMgr.Create(seedConn.Context(context.Background()))
+	if err != nil {
+		_ = seedConn.Close()
+		t.Fatalf("mgr.Create(baseline): %v", err)
+	}
+	if err := seedConn.Close(); err != nil {
+		t.Fatalf("conn.Close(seed): %v", err)
 	}
 
 	// 2. Spawn subprocess creating a second backup, wait for READY (after VACUUM INTO .tmp,
 	// before atomic rename), and send SIGKILL.
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$")
-	cmd.Env = append(os.Environ(),
-		backupCrashHelperEnv+"=1",
-		backupCrashDirEnv+"="+dirs.DataDir,
-	)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatalf("StdoutPipe: %v", err)
-	}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatalf("StdinPipe: %v", err)
-	}
-	defer func() { _ = stdin.Close() }()
-
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("cmd.Start: %v", err)
-	}
-
-	readyCh := make(chan error, 1)
-	go func() {
-		sc := bufio.NewScanner(stdout)
-		for sc.Scan() {
-			if strings.TrimSpace(sc.Text()) == "READY" {
-				readyCh <- nil
-				return
-			}
-		}
-		if err := sc.Err(); err != nil {
-			readyCh <- err
-			return
-		}
-		readyCh <- errors.New("child exited before printing READY")
-	}()
-
-	select {
-	case err := <-readyCh:
-		if err != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			t.Fatalf("wait for child READY: %v", err)
-		}
-	case <-time.After(15 * time.Second):
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		t.Fatal("timed out waiting for backup crash helper READY")
-	}
-
-	if err := cmd.Process.Kill(); err != nil {
-		t.Fatalf("cmd.Process.Kill: %v", err)
-	}
-	_ = cmd.Wait()
+	testutil.SpawnAndKillAtReady(t, "TestHelperProcess", []string{
+		backupCrashHelperEnv + "=1",
+		backupCrashDirEnv + "=" + dirs.DataDir,
+	}, 15*time.Second)
 
 	// 3. Verify .tmp artifact was left behind, never promoted as a visible backup,
 	// live DB and baseline backup pass integrity checks, and a subsequent backup succeeds.
-	entries, err := os.ReadDir(dirs.BackupDir)
-	if err != nil {
-		t.Fatalf("ReadDir(BackupDir): %v", err)
-	}
-	var sawTmp bool
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".tmp") {
-			sawTmp = true
-		}
-	}
-	if !sawTmp {
+	if !hasTmpEntry(t, dirs.BackupDir) {
 		t.Fatal("expected orphaned .tmp backup file after SIGKILL before promote")
 	}
-
 	assertSQLiteIntegrityOK(t, dirs.DBPath())
 	assertSQLiteIntegrityOK(t, filepath.Join(dirs.BackupDir, baselineBackup.Name))
 
-	conn, err := db.Open(db.Config{URL: testutil.SQLiteURL(dirs.DBPath())}, sqlite.Driver)
-	if err != nil {
-		t.Fatalf("db.Open(recover): %v", err)
-	}
+	conn, mgr := mustOpenCrashManager(t, dirs)
 	t.Cleanup(func() { _ = conn.Close() })
-
-	mgr, err := New(Config{
-		Dirs:      dirs,
-		Retention: 7,
-		DevMode:   true,
-		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	if err != nil {
-		t.Fatalf("backups.New(recover): %v", err)
-	}
 
 	listed, err := mgr.List(conn.Context(context.Background()))
 	if err != nil {
@@ -233,8 +175,7 @@ func TestBackupMidWriteSIGKILLRecovery(t *testing.T) {
 func TestBackupCreateRespectsContextCancelWhileWaitingForLock(t *testing.T) {
 	t.Parallel()
 
-	dataDir := t.TempDir()
-	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
+	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("layout.Resolve: %v", err)
 	}
@@ -243,21 +184,8 @@ func TestBackupCreateRespectsContextCancelWhileWaitingForLock(t *testing.T) {
 	}
 	testutil.SeedSQLiteDB(t, dirs.DBPath())
 
-	conn, err := db.Open(db.Config{URL: testutil.SQLiteURL(dirs.DBPath())}, sqlite.Driver)
-	if err != nil {
-		t.Fatalf("db.Open: %v", err)
-	}
+	conn, mgr := mustOpenCrashManager(t, dirs)
 	t.Cleanup(func() { _ = conn.Close() })
-
-	mgr, err := New(Config{
-		Dirs:      dirs,
-		Retention: 7,
-		DevMode:   true,
-		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	if err != nil {
-		t.Fatalf("backups.New: %v", err)
-	}
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -271,7 +199,6 @@ func TestBackupCreateRespectsContextCancelWhileWaitingForLock(t *testing.T) {
 		_, createErr := mgr.Create(conn.Context(context.Background()))
 		firstDone <- createErr
 	}()
-
 	<-entered
 
 	// Second caller waiting on serialization semaphore must abort promptly when its ctx expires.
@@ -281,16 +208,14 @@ func TestBackupCreateRespectsContextCancelWhileWaitingForLock(t *testing.T) {
 	start := time.Now()
 	_, secondErr := mgr.Create(waitCtx)
 	elapsed := time.Since(start)
+	close(release)
+
 	if !errors.Is(secondErr, context.DeadlineExceeded) {
-		close(release)
 		t.Fatalf("second Create err = %v, want context.DeadlineExceeded (firstErr=%v)", secondErr, <-firstDone)
 	}
 	if elapsed > 2*time.Second {
-		close(release)
 		t.Fatalf("second Create waited %v despite 100ms timeout (firstErr=%v)", elapsed, <-firstDone)
 	}
-
-	close(release)
 	if err := <-firstDone; err != nil {
 		t.Fatalf("first Create failed: %v", err)
 	}

@@ -3,7 +3,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bgalush/snowys3/internal/audit"
+	"github.com/bgalush/snowys3/internal/testutil"
 )
 
 func TestSIGHUPReopen(t *testing.T) {
@@ -53,37 +53,24 @@ func TestSIGHUPReopen(t *testing.T) {
 	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
 		t.Fatalf("send SIGHUP: %v", err)
 	}
-
-	deadline := time.Now().Add(3 * time.Second)
-	for reopenCount.Load() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for SIGHUP reopen handler")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	pollUntil(t, 3*time.Second, "SIGHUP reopen handler", func() bool { return reopenCount.Load() > 0 })
 
 	if err := sink.Write([]byte(`{"seq":2}`+"\n"), false); err != nil {
 		t.Fatalf("write seq 2: %v", err)
 	}
 
 	oldData, err := os.ReadFile(rotatedPath)
-	if err != nil {
-		t.Fatalf("read rotated file: %v", err)
+	if err != nil || !strings.Contains(string(oldData), `{"seq":1}`) {
+		t.Fatalf("rotated file = (%q, %v), want seq 1", string(oldData), err)
 	}
 	newData, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("read reopened file: %v", err)
-	}
-	if !strings.Contains(string(oldData), `{"seq":1}`) {
-		t.Fatalf("expected seq 1 in rotated file, got %q", string(oldData))
-	}
-	if !strings.Contains(string(newData), `{"seq":2}`) {
-		t.Fatalf("expected seq 2 in reopened file, got %q", string(newData))
+	if err != nil || !strings.Contains(string(newData), `{"seq":2}`) {
+		t.Fatalf("reopened file = (%q, %v), want seq 2", string(newData), err)
 	}
 }
 
 func TestSIGHUPReopenLogsError(t *testing.T) {
-	var logBuf bytes.Buffer
+	var logBuf testutil.SyncBuffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	var called atomic.Int32
@@ -99,16 +86,7 @@ func TestSIGHUPReopenLogsError(t *testing.T) {
 	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
 		t.Fatalf("send SIGHUP: %v", err)
 	}
-
-	deadline := time.Now().Add(3 * time.Second)
-	for called.Load() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for SIGHUP reopen handler")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	// Give the goroutine a brief moment to finish writing the error log line, then stop cleanly.
+	pollUntil(t, 3*time.Second, "SIGHUP reopen error handler", func() bool { return called.Load() > 0 })
 	stop()
 
 	got := logBuf.String()

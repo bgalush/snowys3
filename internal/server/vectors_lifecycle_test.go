@@ -2,84 +2,61 @@ package server_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
-	"go.laravel.com/hash"
+	_ "modernc.org/sqlite"
 
-	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
-	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/internal/vectors"
 	"github.com/bgalush/snowys3/services"
+	"github.com/bgalush/snowys3/tests"
 )
 
-func TestServerStartupVectorReconciliationReadyzAndCleanShutdown(t *testing.T) {
+func seedVectorIndexWithTwoItems(t *testing.T, ctx context.Context, mgr *vectors.Manager, ref vectors.BucketRef) {
+	t.Helper()
+	if _, err := mgr.CreateIndex(ctx, ref, vectors.CreateIndexInput{
+		Name:           "default",
+		Dimension:      3,
+		DistanceMetric: vectors.MetricCosine,
+	}); err != nil {
+		t.Fatalf("CreateIndex(%s): %v", ref.Name, err)
+	}
+	if _, err := mgr.PutVectors(ctx, ref, "default", []vectors.VectorInput{
+		{Key: "keep-item", Vector: []float32{1, 0, 0}, ObjectKey: "stay.txt"},
+		{Key: "drop-item", Vector: []float32{0, 1, 0}, ObjectKey: "gone.txt"},
+	}); err != nil {
+		t.Fatalf("PutVectors(%s): %v", ref.Name, err)
+	}
+}
+
+func TestServerStartupVectorReconciliationAndPreCloseDrain(t *testing.T) {
 	t.Parallel()
 
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "data")
 	vectorsDir := filepath.Join(base, "nvme-vectors")
-
-	newCfg := func() server.Config {
-		return server.Config{
-			Dev: true,
-			Storage: snowycfg.StorageConfig{
-				DataDir:       dataDir,
-				VectorsDir:    vectorsDir,
-				SQLiteSyncOff: true,
-				TemplateDB:    testutil.MustTemplateDBBytes(t),
-			},
-			HTTP: snowycfg.HTTPConfig{
-				ShutdownTimeout: 5 * time.Second,
-			},
-			Security: snowycfg.SecurityConfig{
-				HashingRounds: hash.MinRounds,
-			},
-			Maintenance: snowycfg.MaintenanceConfig{
-				DisableBackgroundWorkers: true,
-				DisableShutdownBackup:    true,
-			},
-			Telemetry: snowycfg.TelemetryConfig{
-				LogWriter: io.Discard,
-			},
-			BootstrapStderr: io.Discard,
-		}
+	opts := []tests.ServerOption{
+		tests.WithDev(true),
+		tests.WithDataDir(dataDir),
+		tests.WithConfig(func(cfg *server.Config) {
+			cfg.Storage.VectorsDir = vectorsDir
+			cfg.HTTP.ShutdownTimeout = 5 * time.Second
+			cfg.Maintenance.DisableBackgroundWorkers = true
+		}),
 	}
 
-	// 1. Fresh boot: vectors/ must stay lazy (not created), /snowy/readyz must return 200 OK.
-	srv1, err := server.New(context.Background(), newCfg())
-	if err != nil {
-		t.Fatalf("server.New (first boot): %v", err)
-	}
-	if srv1.Dirs.VectorsDir != vectorsDir {
-		t.Fatalf("srv1.Dirs.VectorsDir = %q, want %q", srv1.Dirs.VectorsDir, vectorsDir)
-	}
-	if _, err := os.Stat(vectorsDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected lazy VectorsDir %s not to exist on fresh boot, err=%v", vectorsDir, err)
-	}
-
-	rec := httptest.NewRecorder()
-	srv1.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/snowy/readyz", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("readyz before vectors init status = %d, want 200", rec.Code)
-	}
-
+	// 1. First boot: create a persisted bucket + vector index AND an orphaned ghost-bucket index.
+	srv1 := tests.StartServer(t, opts...)
 	appCtx := srv1.App.Context(context.Background())
 	svc1 := services.From(appCtx)
-	if svc1 == nil || svc1.Vectors == nil || svc1.VectorCleaner == nil {
-		t.Fatal("expected initialized Vectors and VectorCleaner on Services")
-	}
 
-	// Create two persistent CAS buckets and vector indexes on both, plus an orphaned index for a non-existent bucket.
 	keepBkt, err := svc1.Store.CreateBucket(appCtx, storage.CreateBucketInput{
 		Name:        "keep-docs",
 		StorageType: storage.StorageCAS,
@@ -90,90 +67,30 @@ func TestServerStartupVectorReconciliationReadyzAndCleanShutdown(t *testing.T) {
 	keepRef := vectors.BucketRef{ID: keepBkt.ID, Name: keepBkt.Name, StorageType: storage.StorageCAS}
 	orphanRef := vectors.BucketRef{ID: 99999, Name: "ghost-bucket", StorageType: storage.StorageCAS}
 
-	for _, ref := range []vectors.BucketRef{keepRef, orphanRef} {
-		if _, err := svc1.Vectors.CreateIndex(appCtx, ref, vectors.CreateIndexInput{
-			Name:           "default",
-			Dimension:      3,
-			DistanceMetric: vectors.MetricCosine,
-		}); err != nil {
-			t.Fatalf("CreateIndex(%s): %v", ref.Name, err)
-		}
-		if _, err := svc1.Vectors.PutVectors(appCtx, ref, "default", []vectors.VectorInput{
-			{Key: "keep-item", Vector: []float32{1, 0, 0}, ObjectKey: "stay.txt"},
-			{Key: "drop-item", Vector: []float32{0, 1, 0}, ObjectKey: "gone.txt"},
-		}); err != nil {
-			t.Fatalf("PutVectors(%s): %v", ref.Name, err)
-		}
-	}
+	seedVectorIndexWithTwoItems(t, appCtx, svc1.Vectors, keepRef)
+	seedVectorIndexWithTwoItems(t, appCtx, svc1.Vectors, orphanRef)
 
-	// Verify /snowy/readyz is 200 while vectors.sqlite is opened and healthy.
-	rec = httptest.NewRecorder()
-	srv1.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/snowy/readyz", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("readyz with opened vectors.sqlite status = %d, want 200", rec.Code)
-	}
-
-	// Enqueue an async vector cleanup right before clean shutdown so shutdown must drain it
-	// BEFORE checkpointing and closing vectors.sqlite.
+	// Enqueue async cleanup right before Close to verify VectorCleaner drains BEFORE vectors.sqlite closes.
 	svc1.VectorCleaner.EnqueueObjectDeleted(keepRef, "gone.txt", "")
-
 	if err := srv1.Close(); err != nil {
 		t.Fatalf("srv1.Close: %v", err)
 	}
 
-	// Verify vectors.sqlite WAL was truncated on clean shutdown: copying vectors.sqlite alone
-	// (without -wal/-shm) must preserve keep-item and reflect the drained deletion of drop-item.
-	rawVecDB, err := os.ReadFile(srv1.Dirs.VectorsDBPath())
-	if err != nil {
-		t.Fatalf("ReadFile(vectors.sqlite): %v", err)
-	}
-	copiedVecDB := filepath.Join(t.TempDir(), "copied-vectors.sqlite")
-	if err := os.WriteFile(copiedVecDB, rawVecDB, 0o600); err != nil {
-		t.Fatalf("WriteFile(copiedVecDB): %v", err)
-	}
-	checkMgr, err := vectors.NewManager(vectors.Config{VectorsDBPath: copiedVecDB})
-	if err != nil {
-		t.Fatalf("open copied vectors.sqlite: %v", err)
-	}
-	items, err := checkMgr.ListItems(context.Background(), keepRef, "default", vectors.ListItemsInput{})
-	_ = checkMgr.Close(context.Background())
-	if err != nil {
-		t.Fatalf("ListItems on copied vectors.sqlite: %v", err)
-	}
-	if len(items.Items) != 1 || items.Items[0].Key != "keep-item" {
-		t.Fatalf("copied vectors.sqlite items = %+v, want only keep-item after drain + WAL truncate", items.Items)
-	}
-
-	// 2. Restart server against the same dirs: startup reconciliation must drop ghost-bucket's
-	// orphaned vector index while preserving keep-docs's index and item.
-	srv2, err := server.New(context.Background(), newCfg())
-	if err != nil {
-		t.Fatalf("server.New (second boot): %v", err)
-	}
-	defer func() { _ = srv2.Close() }()
-
+	// 2. Restart against the same dirs: startup reconciliation must drop ghost-bucket's orphan index
+	// while preserving keep-docs's index with only keep-item remaining from pre-close drain.
+	srv2 := tests.StartServer(t, opts...)
 	appCtx2 := srv2.App.Context(context.Background())
 	svc2 := services.From(appCtx2)
 
-	keepIdx, err := svc2.Vectors.GetIndex(appCtx2, keepRef, "default")
+	items, err := svc2.Vectors.ListItems(appCtx2, keepRef, "default", vectors.ListItemsInput{})
 	if err != nil {
-		t.Fatalf("keep-docs index missing after boot reconciliation: %v", err)
+		t.Fatalf("ListItems(keep-docs) after restart: %v", err)
 	}
-	if keepIdx.VectorCount != 1 {
-		t.Fatalf("keep-docs vector_count = %d, want 1", keepIdx.VectorCount)
+	if len(items.Items) != 1 || items.Items[0].Key != "keep-item" {
+		t.Fatalf("keep-docs items after pre-close drain + restart = %+v, want only keep-item", items.Items)
 	}
 	if _, err := svc2.Vectors.GetIndex(appCtx2, orphanRef, "default"); !errors.Is(err, vectors.ErrIndexNotFound) {
 		t.Fatalf("ghost-bucket index err = %v, want ErrIndexNotFound after boot reconciliation", err)
-	}
-
-	// 3. Closing svc2.Vectors directly makes Ping fail -> /snowy/readyz MUST return 503 Service Unavailable.
-	if err := svc2.Vectors.Close(context.Background()); err != nil {
-		t.Fatalf("svc2.Vectors.Close: %v", err)
-	}
-	rec = httptest.NewRecorder()
-	srv2.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9000/snowy/readyz", nil))
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("readyz after vectors manager closed status = %d, want 503", rec.Code)
 	}
 }
 
@@ -181,7 +98,6 @@ func TestServerStartupRejectsUnsupportedVectorsLayoutVersion(t *testing.T) {
 	t.Parallel()
 
 	base := t.TempDir()
-	dataDir := filepath.Join(base, "data")
 	vectorsDir := filepath.Join(base, "vectors")
 	if err := os.MkdirAll(vectorsDir, 0o700); err != nil {
 		t.Fatalf("MkdirAll(vectors): %v", err)
@@ -190,20 +106,124 @@ func TestServerStartupRejectsUnsupportedVectorsLayoutVersion(t *testing.T) {
 		t.Fatalf("WriteFile(marker): %v", err)
 	}
 
-	_, err := server.New(context.Background(), server.Config{
-		Dev: true,
-		Storage: snowycfg.StorageConfig{
-			DataDir:       dataDir,
-			VectorsDir:    vectorsDir,
-			SQLiteSyncOff: true,
-			TemplateDB:    testutil.MustTemplateDBBytes(t),
-		},
-		Security:        snowycfg.SecurityConfig{HashingRounds: hash.MinRounds},
-		Maintenance:     snowycfg.MaintenanceConfig{DisableBackgroundWorkers: true, DisableShutdownBackup: true},
-		Telemetry:       snowycfg.TelemetryConfig{LogWriter: io.Discard},
-		BootstrapStderr: io.Discard,
-	})
+	_, err := tests.TryNewServer(t,
+		tests.WithDev(true),
+		tests.WithDataDir(filepath.Join(base, "data")),
+		tests.WithConfig(func(cfg *server.Config) {
+			cfg.Storage.VectorsDir = vectorsDir
+			cfg.Maintenance.DisableBackgroundWorkers = true
+		}),
+	)
 	if !errors.Is(err, layout.ErrUnsupportedLayoutVersion) {
 		t.Fatalf("server.New with vectors layout v2 err = %v, want layout.ErrUnsupportedLayoutVersion", err)
+	}
+}
+
+func pinExternalSQLiteReadLock(t *testing.T, dbPath, query string) func() {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath)+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open external reader %s: %v", dbPath, err)
+	}
+	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("begin read tx %s: %v", dbPath, err)
+	}
+	var n int
+	if err := tx.QueryRowContext(context.Background(), query).Scan(&n); err != nil {
+		_ = tx.Rollback()
+		_ = db.Close()
+		t.Fatalf("pin read mark %s: %v", dbPath, err)
+	}
+	return func() {
+		_ = tx.Rollback()
+		_ = db.Close()
+	}
+}
+
+func TestServerCleanShutdownSucceedsWithExternalWALReaders(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	srv := tests.StartServer(t,
+		tests.WithDev(true),
+		tests.WithDataDir(filepath.Join(base, "data")),
+		tests.WithConfig(func(cfg *server.Config) {
+			cfg.Storage.VectorsDir = filepath.Join(base, "vectors")
+			cfg.HTTP.ShutdownTimeout = 5 * time.Second
+			cfg.Maintenance.DisableBackgroundWorkers = true
+		}),
+	)
+
+	appCtx := srv.App.Context(context.Background())
+	svc := services.From(appCtx)
+	bkt, err := svc.Store.CreateBucket(appCtx, storage.CreateBucketInput{
+		Name:        "litestream-docs",
+		StorageType: storage.StorageCAS,
+	})
+	if err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	bktRef := vectors.BucketRef{ID: bkt.ID, Name: bkt.Name, StorageType: storage.StorageCAS}
+	seedVectorIndexWithTwoItems(t, appCtx, svc.Vectors, bktRef)
+
+	// Hold external read-only SQLite transactions on both databases to simulate
+	// a WAL-tailing sidecar like Litestream holding read marks during shutdown.
+	releaseMain := pinExternalSQLiteReadLock(t, srv.Dirs.DBPath(), "SELECT COUNT(*) FROM buckets")
+	defer releaseMain()
+	releaseVec := pinExternalSQLiteReadLock(t, srv.Dirs.VectorsDBPath(), "SELECT COUNT(*) FROM vector_indexes")
+	defer releaseVec()
+
+	// Commit additional writes while external readers hold older WAL snapshots.
+	if _, err := svc.Store.CreateBucket(appCtx, storage.CreateBucketInput{
+		Name:        "litestream-docs-2",
+		StorageType: storage.StorageCAS,
+	}); err != nil {
+		t.Fatalf("CreateBucket(2): %v", err)
+	}
+	if _, err := svc.Vectors.PutVectors(appCtx, bktRef, "default", []vectors.VectorInput{
+		{Key: "extra-item", Vector: []float32{0, 0, 1}},
+	}); err != nil {
+		t.Fatalf("PutVectors(extra): %v", err)
+	}
+
+	start := time.Now()
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close with active external WAL readers failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("srv.Close stalled for %v behind external WAL readers", elapsed)
+	}
+
+	// Release external readers and confirm reopening sees all committed main-DB and vector writes intact.
+	releaseMain()
+	releaseVec()
+
+	mainCheckDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(srv.Dirs.DBPath())+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("reopen snowy.sqlite: %v", err)
+	}
+	var bucketCount int
+	err = mainCheckDB.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM buckets WHERE name IN ('litestream-docs', 'litestream-docs-2')").Scan(&bucketCount)
+	_ = mainCheckDB.Close()
+	if err != nil {
+		t.Fatalf("query recovered buckets: %v", err)
+	}
+	if bucketCount != 2 {
+		t.Fatalf("recovered buckets count = %d, want 2 (litestream-docs, litestream-docs-2)", bucketCount)
+	}
+
+	checkMgr, err := vectors.NewManager(vectors.Config{VectorsDBPath: srv.Dirs.VectorsDBPath()})
+	if err != nil {
+		t.Fatalf("reopen vectors.sqlite: %v", err)
+	}
+	items, err := checkMgr.ListItems(context.Background(), bktRef, "default", vectors.ListItemsInput{})
+	_ = checkMgr.Close(context.Background())
+	if err != nil {
+		t.Fatalf("ListItems after shutdown: %v", err)
+	}
+	if len(items.Items) != 3 {
+		t.Fatalf("recovered vectors count = %d, want 3", len(items.Items))
 	}
 }

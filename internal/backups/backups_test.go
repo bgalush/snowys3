@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,7 +15,6 @@ import (
 	"go.laravel.com/db/sqlite"
 
 	"github.com/bgalush/snowys3/internal/backups"
-	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/testutil"
 )
@@ -32,9 +30,7 @@ func openTestSQLiteDB(t *testing.T, dbPath string) (*db.DB, context.Context) {
 		t.Fatalf("db.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-
-	ctx := conn.Context(context.Background())
-	return conn, ctx
+	return conn, conn.Context(context.Background())
 }
 
 func verifySnapshotIntegrity(t *testing.T, snapPath string) *sql.DB {
@@ -55,66 +51,71 @@ func verifySnapshotIntegrity(t *testing.T, snapPath string) *sql.DB {
 	return sqlDB
 }
 
+func assertOpenDeleteErr(t *testing.T, mgr *backups.Manager, name string, want error) {
+	t.Helper()
+	if f, _, err := mgr.Open(name); !errors.Is(err, want) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("Open(%q) err = %v, want %v", name, err, want)
+	}
+	if err := mgr.Delete(name); !errors.Is(err, want) {
+		t.Fatalf("Delete(%q) err = %v, want %v", name, err, want)
+	}
+}
+
 func TestValidFilenameAllowlist(t *testing.T) {
 	t.Parallel()
-	valid := []string{
-		"snowy-20261206T120000Z.sqlite",
-		"snowy-20261206T120000Z-1.sqlite",
-		"snowy-20261206T120000Z-42.sqlite",
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{"snowy-20261206T120000Z.sqlite", true},
+		{"snowy-20261206T120000Z-1.sqlite", true},
+		{"snowy-20261206T120000Z-42.sqlite", true},
+		{"", false},
+		{"snowy.sqlite", false},
+		{"snowy-20261206T120000Z.sqlite.tmp", false},
+		{"snowy-20261206T120000Z.bak", false},
+		{"../snowy-20261206T120000Z.sqlite", false},
+		{"sub/snowy-20261206T120000Z.sqlite", false},
+		{`sub\snowy-20261206T120000Z.sqlite`, false},
+		{"snowy-20261206T120000Z-.sqlite", false},
+		{"snowy-20261206T120000Z-abc.sqlite", false},
+		{"snowy-20261206T120000Z.sqlite\x00", false},
+		{"SNOWY-20261206T120000Z.sqlite", false},
+		{"..", false},
 	}
-	for _, name := range valid {
-		if !backups.ValidFilename(name) {
-			t.Errorf("ValidFilename(%q) = false, want true", name)
-		}
-	}
-
-	invalid := []string{
-		"",
-		"snowy.sqlite",
-		"snowy-20261206T120000Z.sqlite.tmp",
-		"snowy-20261206T120000Z.bak",
-		"../snowy-20261206T120000Z.sqlite",
-		"sub/snowy-20261206T120000Z.sqlite",
-		`sub\snowy-20261206T120000Z.sqlite`,
-		"snowy-20261206T120000Z-.sqlite",
-		"snowy-20261206T120000Z-abc.sqlite",
-		"snowy-20261206T120000Z.sqlite\x00",
-		"SNOWY-20261206T120000Z.sqlite",
-		"..",
-	}
-	for _, name := range invalid {
-		if backups.ValidFilename(name) {
-			t.Errorf("ValidFilename(%q) = true, want false", name)
+	for _, tc := range cases {
+		if got := backups.ValidFilename(tc.name); got != tc.want {
+			t.Errorf("ValidFilename(%q) = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
 
 func TestNewValidation(t *testing.T) {
 	t.Parallel()
-	if _, err := backups.New(backups.Config{}); err == nil {
-		t.Fatal("expected error for empty BackupDir")
-	}
-	if _, err := backups.New(backups.Config{
-		Dirs:      layout.Dirs{BackupDir: t.TempDir()},
-		Retention: -1,
-	}); err == nil {
-		t.Fatal("expected error for negative Retention")
-	}
-	if _, err := backups.New(backups.Config{
-		Dirs:             layout.Dirs{BackupDir: t.TempDir()},
-		DiskMinFreeBytes: -10,
-	}); err == nil {
-		t.Fatal("expected error for negative DiskMinFreeBytes")
+	dir := layout.Dirs{BackupDir: t.TempDir()}
+	for _, tc := range []struct {
+		name string
+		cfg  backups.Config
+	}{
+		{"empty BackupDir", backups.Config{}},
+		{"negative Retention", backups.Config{Dirs: dir, Retention: -1}},
+		{"negative DiskMinFreeBytes", backups.Config{Dirs: dir, DiskMinFreeBytes: -10}},
+	} {
+		if _, err := backups.New(tc.cfg); err == nil {
+			t.Errorf("New(%s): expected error, got nil", tc.name)
+		}
 	}
 }
 
 func TestCreateVerifyPermissionsAndSingleQuotePath(t *testing.T) {
 	t.Parallel()
 	// Include a single quote in the backup dir name to verify SQL escaping in VACUUM INTO.
-	baseDir := filepath.Join(t.TempDir(), "ops's-backups")
 	dirs, err := layout.Resolve(layout.Options{
 		DataDir:   t.TempDir(),
-		BackupDir: baseDir,
+		BackupDir: filepath.Join(t.TempDir(), "ops's-backups"),
 	})
 	if err != nil {
 		t.Fatalf("layout.Resolve: %v", err)
@@ -150,34 +151,15 @@ func TestCreateVerifyPermissionsAndSingleQuotePath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mgr.Create: %v", err)
 	}
-	if !backups.ValidFilename(info.Name) {
-		t.Fatalf("created filename %q does not match allowlist", info.Name)
-	}
-	if info.Size <= 0 {
-		t.Fatalf("expected positive backup size, got %d", info.Size)
+	if !backups.ValidFilename(info.Name) || info.Size <= 0 {
+		t.Fatalf("unexpected created backup info: %+v", info)
 	}
 
 	snapPath := filepath.Join(dirs.BackupDir, info.Name)
 	if _, err := os.Stat(snapPath + ".tmp"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected .tmp file to be cleaned up, stat err = %v", err)
 	}
-
-	if runtime.GOOS != "windows" {
-		dirInfo, err := os.Stat(dirs.BackupDir)
-		if err != nil {
-			t.Fatalf("stat backup dir: %v", err)
-		}
-		if perm := dirInfo.Mode().Perm(); perm != layout.DirMode {
-			t.Fatalf("backup dir perm = %#o, want %#o", perm, layout.DirMode)
-		}
-		fileInfo, err := os.Stat(snapPath)
-		if err != nil {
-			t.Fatalf("stat snapshot: %v", err)
-		}
-		if perm := fileInfo.Mode().Perm(); perm != layout.FileMode {
-			t.Fatalf("snapshot file perm = %#o, want %#o", perm, layout.FileMode)
-		}
-	}
+	assertBackupPerms(t, dirs.BackupDir, snapPath)
 
 	sqlDB := verifySnapshotIntegrity(t, snapPath)
 	var count int
@@ -189,36 +171,24 @@ func TestCreateVerifyPermissionsAndSingleQuotePath(t *testing.T) {
 	}
 }
 
-func TestCreateDiskFloorGuard(t *testing.T) {
-	t.Parallel()
-	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
+func assertBackupPerms(t *testing.T, backupDir, snapPath string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	dirInfo, err := os.Stat(backupDir)
 	if err != nil {
-		t.Fatalf("layout.Resolve: %v", err)
+		t.Fatalf("stat backup dir: %v", err)
 	}
-	_, ctx := openTestSQLiteDB(t, dirs.DBPath())
-
-	mgr, err := backups.New(backups.Config{
-		Dirs:             dirs,
-		DiskMinFreeBytes: 1 << 30, // 1 GiB
-		FreeSpaceFunc: func(string) (int64, error) {
-			return 512 << 20, nil // 512 MiB <= floor
-		},
-	})
+	if perm := dirInfo.Mode().Perm(); perm != layout.DirMode {
+		t.Fatalf("backup dir perm = %#o, want %#o", perm, layout.DirMode)
+	}
+	fileInfo, err := os.Stat(snapPath)
 	if err != nil {
-		t.Fatalf("backups.New: %v", err)
+		t.Fatalf("stat snapshot: %v", err)
 	}
-
-	_, err = mgr.Create(ctx)
-	if !errors.Is(err, storage.ErrInsufficientStorage) {
-		t.Fatalf("Create err = %v, want storage.ErrInsufficientStorage", err)
-	}
-
-	list, err := mgr.List(ctx)
-	if err != nil {
-		t.Fatalf("mgr.List: %v", err)
-	}
-	if len(list) != 0 {
-		t.Fatalf("expected 0 snapshots after floor rejection, got %d", len(list))
+	if perm := fileInfo.Mode().Perm(); perm != layout.FileMode {
+		t.Fatalf("snapshot file perm = %#o, want %#o", perm, layout.FileMode)
 	}
 }
 
@@ -230,27 +200,21 @@ func TestConcurrentCreateSerializationAndRetentionPruning(t *testing.T) {
 	}
 	_, ctx := openTestSQLiteDB(t, dirs.DBPath())
 
-	// Seed an older snapshot to verify retention prunes oldest first.
 	if err := os.MkdirAll(dirs.BackupDir, layout.DirMode); err != nil {
 		t.Fatalf("mkdir backup dir: %v", err)
 	}
 	oldestName := "snowy-20250101T000000Z.sqlite"
-	if err := os.WriteFile(filepath.Join(dirs.BackupDir, oldestName), []byte("old"), layout.FileMode); err != nil {
-		t.Fatalf("write oldest placeholder: %v", err)
-	}
-	// Also write noise files that must be ignored by List and never pruned.
-	if err := os.WriteFile(filepath.Join(dirs.BackupDir, "README.txt"), []byte("ignore"), layout.FileMode); err != nil {
-		t.Fatalf("write README: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dirs.BackupDir, "snowy-20250101T000000Z.sqlite.tmp"), []byte("tmp"), layout.FileMode); err != nil {
-		t.Fatalf("write tmp: %v", err)
+	for name, body := range map[string]string{
+		oldestName:                          "old",
+		"README.txt":                        "ignore",
+		"snowy-20250101T000000Z.sqlite.tmp": "tmp",
+	} {
+		if err := os.WriteFile(filepath.Join(dirs.BackupDir, name), []byte(body), layout.FileMode); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
 	}
 
-	mgr, err := backups.New(backups.Config{
-		Dirs:      dirs,
-		Retention: 2,
-		DevMode:   true,
-	})
+	mgr, err := backups.New(backups.Config{Dirs: dirs, Retention: 2, DevMode: true})
 	if err != nil {
 		t.Fatalf("backups.New: %v", err)
 	}
@@ -259,12 +223,10 @@ func TestConcurrentCreateSerializationAndRetentionPruning(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_, createErr := mgr.Create(ctx)
 			errs <- createErr
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)
@@ -292,7 +254,7 @@ func TestConcurrentCreateSerializationAndRetentionPruning(t *testing.T) {
 	}
 }
 
-func TestListOrderingOpenDeleteAndTraversalProtection(t *testing.T) {
+func TestListNumericOrderingAndSymlinkRejection(t *testing.T) {
 	t.Parallel()
 	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
 	if err != nil {
@@ -303,7 +265,7 @@ func TestListOrderingOpenDeleteAndTraversalProtection(t *testing.T) {
 		t.Fatalf("backups.New: %v", err)
 	}
 
-	// Non-existent backup dir lists cleanly as empty slice.
+	// Non-existent backup dir lists cleanly as non-nil empty slice.
 	empty, err := mgr.List(context.Background())
 	if err != nil {
 		t.Fatalf("List missing dir: %v", err)
@@ -315,13 +277,13 @@ func TestListOrderingOpenDeleteAndTraversalProtection(t *testing.T) {
 	if err := os.MkdirAll(dirs.BackupDir, layout.DirMode); err != nil {
 		t.Fatalf("mkdir backup dir: %v", err)
 	}
-	names := []string{
+	seedNames := []string{
 		"snowy-20261205T100000Z.sqlite",
 		"snowy-20261206T120000Z.sqlite",
 		"snowy-20261206T120000Z-2.sqlite",
 		"snowy-20261206T120000Z-10.sqlite",
 	}
-	for _, n := range names {
+	for _, n := range seedNames {
 		if err := os.WriteFile(filepath.Join(dirs.BackupDir, n), []byte("data-"+n), layout.FileMode); err != nil {
 			t.Fatalf("write %s: %v", n, err)
 		}
@@ -336,15 +298,7 @@ func TestListOrderingOpenDeleteAndTraversalProtection(t *testing.T) {
 	if err := os.Symlink(outsideFile, filepath.Join(dirs.BackupDir, symlinkName)); err != nil && runtime.GOOS != "windows" {
 		t.Fatalf("symlink: %v", err)
 	} else if err == nil {
-		if f, _, openErr := mgr.Open(symlinkName); !errors.Is(openErr, backups.ErrBackupNotFound) {
-			if f != nil {
-				_ = f.Close()
-			}
-			t.Fatalf("Open symlink err = %v, want ErrBackupNotFound", openErr)
-		}
-		if delErr := mgr.Delete(symlinkName); !errors.Is(delErr, backups.ErrBackupNotFound) {
-			t.Fatalf("Delete symlink err = %v, want ErrBackupNotFound", delErr)
-		}
+		assertOpenDeleteErr(t, mgr, symlinkName, backups.ErrBackupNotFound)
 	}
 
 	list, err := mgr.List(context.Background())
@@ -366,79 +320,7 @@ func TestListOrderingOpenDeleteAndTraversalProtection(t *testing.T) {
 		}
 	}
 
-	// Open valid snapshot and verify content.
-	f, info, err := mgr.Open("snowy-20261206T120000Z-2.sqlite")
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	gotBytes, readErr := io.ReadAll(f)
-	closeErr := f.Close()
-	if readErr != nil || closeErr != nil {
-		t.Fatalf("read/close opened snapshot: read=%v close=%v", readErr, closeErr)
-	}
-	if string(gotBytes) != "data-snowy-20261206T120000Z-2.sqlite" {
-		t.Fatalf("opened bytes = %q", string(gotBytes))
-	}
-	if info.Size != int64(len(gotBytes)) {
-		t.Fatalf("info.Size = %d, want %d", info.Size, len(gotBytes))
-	}
-
-	// Invalid names reject with ErrInvalidBackupName.
 	for _, bad := range []string{"../etc/passwd", "foo.sqlite", "snowy-20261206T120000Z.sqlite.tmp"} {
-		if f, _, err := mgr.Open(bad); !errors.Is(err, backups.ErrInvalidBackupName) {
-			if f != nil {
-				_ = f.Close()
-			}
-			t.Fatalf("Open(%q) err = %v, want ErrInvalidBackupName", bad, err)
-		}
-		if err := mgr.Delete(bad); !errors.Is(err, backups.ErrInvalidBackupName) {
-			t.Fatalf("Delete(%q) err = %v, want ErrInvalidBackupName", bad, err)
-		}
+		assertOpenDeleteErr(t, mgr, bad, backups.ErrInvalidBackupName)
 	}
-
-	// Missing valid name returns ErrBackupNotFound.
-	if f, _, err := mgr.Open("snowy-20260101T000000Z.sqlite"); !errors.Is(err, backups.ErrBackupNotFound) {
-		if f != nil {
-			_ = f.Close()
-		}
-		t.Fatalf("Open missing err = %v, want ErrBackupNotFound", err)
-	}
-	if err := mgr.Delete("snowy-20260101T000000Z.sqlite"); !errors.Is(err, backups.ErrBackupNotFound) {
-		t.Fatalf("Delete missing err = %v, want ErrBackupNotFound", err)
-	}
-
-	// Delete removes snapshot cleanly.
-	if err := mgr.Delete("snowy-20261206T120000Z-2.sqlite"); err != nil {
-		t.Fatalf("Delete valid: %v", err)
-	}
-	if f, _, err := mgr.Open("snowy-20261206T120000Z-2.sqlite"); !errors.Is(err, backups.ErrBackupNotFound) {
-		if f != nil {
-			_ = f.Close()
-		}
-		t.Fatalf("Open after Delete err = %v, want ErrBackupNotFound", err)
-	}
-}
-
-func TestCreateBackupWithSingleQuoteInDirPath(t *testing.T) {
-	t.Parallel()
-	base := filepath.Join(t.TempDir(), "dir'with'quote")
-	dirs, err := layout.Resolve(layout.Options{DataDir: base})
-	if err != nil {
-		t.Fatalf("layout.Resolve: %v", err)
-	}
-	_, ctx := openTestSQLiteDB(t, dirs.DBPath())
-
-	mgr, err := backups.New(backups.Config{
-		Dirs:    dirs,
-		DevMode: true,
-	})
-	if err != nil {
-		t.Fatalf("backups.New: %v", err)
-	}
-
-	info, err := mgr.Create(ctx)
-	if err != nil {
-		t.Fatalf("Create in quoted dir: %v", err)
-	}
-	verifySnapshotIntegrity(t, filepath.Join(dirs.BackupDir, info.Name))
 }

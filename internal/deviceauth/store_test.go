@@ -340,6 +340,49 @@ func TestDenySingleUseAndUnknownUniformity(t *testing.T) {
 	}
 }
 
+func raceApproveOrDeny(store *Store, userCode string) int32 {
+	var winners atomic.Int32
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			var err error
+			if idx%2 == 0 {
+				err = store.Approve(userCode, ApprovedResult{Token: "snowy_tok_race_secret"})
+			} else {
+				_, err = store.Deny(userCode)
+			}
+			if err == nil {
+				winners.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	return winners.Load()
+}
+
+func racePollTerminal(t *testing.T, store *Store, deviceCode string) int32 {
+	t.Helper()
+	var pickups atomic.Int32
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := store.Poll(deviceCode)
+			switch {
+			case (err == nil && res.Status == StatusApproved) || errors.Is(err, ErrDenied):
+				pickups.Add(1)
+			case !errors.Is(err, ErrExpired):
+				t.Errorf("unexpected Poll error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	return pickups.Load()
+}
+
 func TestStoreConcurrentAccessSingleUseRaceClean(t *testing.T) {
 	t.Parallel()
 
@@ -351,51 +394,10 @@ func TestStoreConcurrentAccessSingleUseRaceClean(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 
-	// Race 16 concurrent Approve/Deny calls on the same user_code: exactly one must succeed.
-	var winners atomic.Int32
-	var wg sync.WaitGroup
-	for i := range 16 {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			if idx%2 == 0 {
-				if err := store.Approve(started.UserCode, ApprovedResult{Token: "snowy_tok_race_secret"}); err == nil {
-					winners.Add(1)
-				}
-			} else {
-				if _, err := store.Deny(started.UserCode); err == nil {
-					winners.Add(1)
-				}
-			}
-		}(i)
-	}
-	wg.Wait()
-	if got := winners.Load(); got != 1 {
+	if got := raceApproveOrDeny(store, started.UserCode); got != 1 {
 		t.Fatalf("concurrent approve/deny winners = %d, want exactly 1", got)
 	}
-
-	// Race 16 concurrent Poll calls on the same device_code: at most one gets Approved or Denied, all others get ErrExpired.
-	var pickups atomic.Int32
-	for range 16 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			res, err := store.Poll(started.DeviceCode)
-			if err == nil && res.Status == StatusApproved {
-				pickups.Add(1)
-				return
-			}
-			if errors.Is(err, ErrDenied) {
-				pickups.Add(1)
-				return
-			}
-			if !errors.Is(err, ErrExpired) {
-				t.Errorf("unexpected Poll error: %v", err)
-			}
-		}()
-	}
-	wg.Wait()
-	if got := pickups.Load(); got != 1 {
+	if got := racePollTerminal(t, store, started.DeviceCode); got != 1 {
 		t.Fatalf("concurrent Poll terminal pickups = %d, want exactly 1", got)
 	}
 	if store.Len() != 0 {

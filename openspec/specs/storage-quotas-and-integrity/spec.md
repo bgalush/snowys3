@@ -160,7 +160,7 @@ SnowyS3 SHALL initialize a squashed v1 SQLite baseline (`PRAGMA user_version = 1
 - **THEN** the command fails immediately with an unsupported-schema-version error before stamping `.snowy-layout-version` markers or running migrations
 
 ### Requirement: Clean Shutdown WAL Checkpoint Hygiene
-On clean `snowy serve` shutdown (after draining HTTP requests, background workers, shutdown backup, notifications, and async vector cleanup, and before closing SQLite and releasing `db/snowy.lock`), the server MUST execute `PRAGMA wal_checkpoint(TRUNCATE)` on `db/snowy.sqlite` and on `vectors/vectors.sqlite` (when initialized) so offline file copies are self-contained without `-wal`/`-shm` sidecars.
+On clean `snowy serve` shutdown (after draining requests, workers, backups, notifications, and vector cleanup, before closing SQLite and `db/snowy.lock`), the server MUST run `PRAGMA wal_checkpoint(TRUNCATE)` with a short bounded busy timeout on `db/snowy.sqlite` and initialized `vectors/vectors.sqlite`. If an external WAL reader holds a lock (`busy`), shutdown MUST log a warning and still exit `0`.
 
 #### Scenario: Clean server stop leaves snowy.sqlite self-contained without WAL sidecars
 - **WHEN** a client writes buckets and objects to `snowy serve` and the operator stops the server cleanly
@@ -169,3 +169,7 @@ On clean `snowy serve` shutdown (after draining HTTP requests, background worker
 #### Scenario: Clean server stop checkpoints vectors.sqlite WAL when initialized
 - **WHEN** a client creates persistent vector indexes and upserts vectors before stopping `snowy serve` cleanly
 - **THEN** the server drains async vector cleanup and runs `PRAGMA wal_checkpoint(TRUNCATE)` on `vectors/vectors.sqlite` before closing it, leaving committed vector data self-contained inside `vectors/vectors.sqlite`
+
+#### Scenario: Clean server stop exits cleanly when an external WAL reader holds a read lock
+- **WHEN** an external process (such as a Litestream replication sidecar) holds a read-only WAL transaction on `db/snowy.sqlite` and `vectors/vectors.sqlite` while `snowy serve` performs a clean shutdown
+- **THEN** shutdown bounds the `PRAGMA wal_checkpoint(TRUNCATE)` busy wait, logs a non-fatal warning, closes SQLite handles and releases `snowy.lock` cleanly, and exits `0` with all committed writes preserved

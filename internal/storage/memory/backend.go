@@ -21,10 +21,11 @@ const defaultMultipartTTL = 7 * 24 * time.Hour
 // Backend implements the composed storage backend capability interfaces purely in RAM,
 // optionally persisting only bucket definitions to SQLite when constructed with a non-nil WriterGate.
 type Backend struct {
-	gate         *sqlitex.WriterGate
-	qm           *quota.Manager
-	keyRing      *sse.KeyRing
-	multipartTTL time.Duration
+	gate                 *sqlitex.WriterGate
+	qm                   *quota.Manager
+	keyRing              *sse.KeyRing
+	multipartTTL         time.Duration
+	minMultipartPartSize int64
 
 	mu            sync.Mutex
 	nextBucketID  int64
@@ -94,19 +95,33 @@ type memPart struct {
 
 // New constructs a MemoryBackend. If gate is nil, buckets are kept solely in RAM;
 // if qm is nil, a default unlimited quota.Manager is used.
-func New(gate *sqlitex.WriterGate, qm *quota.Manager) *Backend {
-	return NewWithTTL(gate, qm, defaultMultipartTTL)
+func New(gate *sqlitex.WriterGate, qm *quota.Manager, opts ...Option) *Backend {
+	return NewWithTTL(gate, qm, defaultMultipartTTL, opts...)
 }
 
 // NewWithTTL constructs a MemoryBackend with an explicit multipart upload TTL
 // and an ephemeral in-memory SSE KeyRing.
-func NewWithTTL(gate *sqlitex.WriterGate, qm *quota.Manager, multipartTTL time.Duration) *Backend {
+func NewWithTTL(gate *sqlitex.WriterGate, qm *quota.Manager, multipartTTL time.Duration, opts ...Option) *Backend {
 	kr, _ := sse.NewEphemeralKeyRing()
-	return NewWithOptions(gate, qm, multipartTTL, kr)
+	return NewWithOptions(gate, qm, multipartTTL, kr, opts...)
 }
 
-// NewWithOptions constructs a MemoryBackend with explicit multipart TTL and SSE KeyRing.
-func NewWithOptions(gate *sqlitex.WriterGate, qm *quota.Manager, multipartTTL time.Duration, keyRing *sse.KeyRing) *Backend {
+// Option configures optional construction-time parameters on NewWithOptions.
+type Option func(*Backend)
+
+// WithMinMultipartPartSize overrides storage.MinMultipartPartSize at backend
+// construction time when n > 0 (test-only; never expose via CLI flags or env vars).
+func WithMinMultipartPartSize(n int64) Option {
+	return func(b *Backend) {
+		if n > 0 {
+			b.minMultipartPartSize = n
+		}
+	}
+}
+
+// NewWithOptions constructs a MemoryBackend with explicit multipart TTL, SSE
+// KeyRing, and optional construction-time options.
+func NewWithOptions(gate *sqlitex.WriterGate, qm *quota.Manager, multipartTTL time.Duration, keyRing *sse.KeyRing, opts ...Option) *Backend {
 	if qm == nil {
 		qm = quota.NewManager(quota.Config{})
 	}
@@ -116,14 +131,21 @@ func NewWithOptions(gate *sqlitex.WriterGate, qm *quota.Manager, multipartTTL ti
 	if keyRing == nil {
 		keyRing, _ = sse.NewKeyRing(false, "")
 	}
-	return &Backend{
-		gate:         gate,
-		qm:           qm,
-		keyRing:      keyRing,
-		multipartTTL: multipartTTL,
-		buckets:      make(map[string]*memBucket),
-		blobs:        make(map[string]*memBlob),
+	b := &Backend{
+		gate:                 gate,
+		qm:                   qm,
+		keyRing:              keyRing,
+		multipartTTL:         multipartTTL,
+		minMultipartPartSize: storage.MinMultipartPartSize,
+		buckets:              make(map[string]*memBucket),
+		blobs:                make(map[string]*memBlob),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(b)
+		}
+	}
+	return b
 }
 
 // Kind returns storage.StorageMemory.

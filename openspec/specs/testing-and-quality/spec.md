@@ -38,27 +38,34 @@ Pull request CI SHALL boot `snowy serve --dev` with `SNOWY_SERVER_DEFAULT_BUCKET
 - **WHEN** a change breaks an S3 operation listed in the committed conformance pass-list on `cas`
 - **THEN** the PR compatibility gate exits non-zero and names the regressed test
 
+### Requirement: Litestream SQLite Replication and Restore End-to-End Verification
+Pull request CI SHALL run `tests/conformance/run_litestream.sh` (`mise run conformance:litestream`) against the compiled `snowy` binary with pinned `litestream` (`mise.toml`) and a second `snowy serve --dev` S3 target, verifying live `snowy.sqlite`/`vectors.sqlite` replication, `VACUUM INTO` coexistence, exit-0 shutdown under WAL locks, `litestream restore` → `snowy restore` reconciliation, TXID PITR rollback/resume, and lazy `vectors.sqlite` pickup.
+
+#### Scenario: Litestream replicates SnowyS3 to SnowyS3 and restores through snowy restore
+- **WHEN** `tests/conformance/run_litestream.sh` replicates a persistent `snowy serve` node (`cas` with `SSE-S3` and versioning, `filetree`, and `vectors`) to a second `snowy serve --dev` target, wipes the primary SQLite databases with simulated `filetree` drift, restores via `litestream restore -integrity-check full` into `snowy restore`, and verifies TXID PITR rollback plus lazy `vectors/vectors.sqlite` pickup
+- **THEN** all three end-to-end scenarios pass with isolated `HOME`/`XDG_CONFIG_HOME` directories and clean exit-0 server shutdowns under active Litestream WAL locks
+
 ### Requirement: Mandatory Fuzz Targets and Scheduled Fuzzing
-Security-critical parsers and recovery entrypoints—naming, `SafePath`, SigV4/`aws-chunked`, `Range`, copy/rename sources, `X-Forwarded-*`, S3 XML/POST policies, `internal/restore` snapshot validation, `internal/filetreescan` paths, and `internal/webhook` SSRF/HMAC verification—MUST have native Go `FuzzXxx(f *testing.F)` targets whose seeds run on `go test ./...` and execute under scheduled CI fuzzing (`set -o pipefail` and crasher artifact upload).
+Security-critical parsers and recovery entrypoints—naming, `SafePath`, SigV4/`aws-chunked`, `Range`, copy/rename sources, `X-Forwarded-*`, S3 XML/POST policies, `internal/restore`, `internal/filetreescan`, `internal/webhook`, and `internal/vectors` filter SQL compilation—MUST have native Go `FuzzXxx(f *testing.F)` targets whose seeds run on `go test ./...` and execute under scheduled CI fuzzing (`set -o pipefail` with crasher upload).
 
 #### Scenario: Seed corpus runs on every PR while nightly CI explores new inputs
 - **WHEN** `go test ./...` runs on a pull request versus the scheduled fuzz workflow
 - **THEN** the PR replays deterministic `testdata/fuzz/` seeds in milliseconds and the scheduled workflow fuzzes each target without masking package compile errors
 
-#### Scenario: Restore, filetreescan, and webhook fuzz targets never panic or bypass safety invariants
-- **WHEN** native Go fuzzers feed arbitrary bytes, crafted paths, malformed URLs, or malformed HMAC signatures into `internal/restore`, `internal/filetreescan`, and `internal/webhook`
-- **THEN** no target panics, `internal/filetreescan` never escapes the bucket root, and `internal/webhook` never bypasses SSRF IP blocking or accepts invalid signatures
+#### Scenario: Restore, filetreescan, webhook, and vector-filter fuzz targets never panic or bypass safety invariants
+- **WHEN** native Go fuzzers feed arbitrary bytes, crafted paths, malformed URLs, malformed HMAC signatures, or adversarial filter JSON into `internal/restore`, `internal/filetreescan`, `internal/webhook`, and `internal/vectors`
+- **THEN** no target panics, `internal/filetreescan` never escapes the bucket root, `internal/webhook` never bypasses SSRF IP blocking or accepts invalid signatures, and `internal/vectors` compiles valid filters into parameterized SQL without unparameterized user string interpolation
 
 ### Requirement: Static Analysis and Vulnerability Scanning
-Pull request and scheduled CI workflows SHALL enforce `golangci-lint` v2 (including `gosec`, `exhaustive`, `errorlint`, `bodyclose`, `sqlclosecheck`, and a blocking `gocognit` ceiling of `35` on production functions alongside an advisory `.golangci-complexity.yml` threshold of `25`), `govulncheck ./...` call-graph CVE checks, and GitHub CodeQL + Secret Scanning.
+Pull request and scheduled CI workflows SHALL enforce `golangci-lint` v2 (including `gosec`, `exhaustive`, `errorlint`, `bodyclose`, `sqlclosecheck`, and a blocking `gocognit` ceiling of `35` across both production and test Go functions alongside an advisory `.golangci-complexity.yml` threshold of `25`), `govulncheck ./...` call-graph CVE checks, and GitHub CodeQL + Secret Scanning.
 
 #### Scenario: Vulnerable dependency call path or gosec violation blocks merge
 - **WHEN** code introduces a reachable vulnerability flagged by `govulncheck` or an unchecked security lint in `golangci-lint`
 - **THEN** the pull request check fails before merge
 
-#### Scenario: Production function exceeding cognitive complexity 35 fails lint
-- **WHEN** a non-test Go function has cognitive complexity greater than `35`
-- **THEN** `golangci-lint run` fails the check and blocks merge while `.golangci-complexity.yml` reports advisory warnings above `25`
+#### Scenario: Production or test function exceeding cognitive complexity 35 fails lint
+- **WHEN** any production or test Go function has cognitive complexity greater than `35`
+- **THEN** `golangci-lint run` fails the check and blocks merge while `.golangci-complexity.yml` reports advisory warnings above `25` across both production and test files
 
 ### Requirement: Subprocess SIGKILL Crash-Durability Verification
 Storage staging, SQLite backup, and offline restore MUST be verified by real subprocess `SIGKILL` crash-recovery tests (`TestHelperProcess` pattern, compiling cleanly on all supported OS targets) covering mid-write CAS staging, mid-write filetree staging, and mid-backup/mid-restore atomic staging.

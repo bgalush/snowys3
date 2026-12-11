@@ -3,9 +3,6 @@ package feature_test
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -15,8 +12,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,144 +21,28 @@ import (
 	"github.com/bgalush/snowys3/internal/lifecycle"
 	"github.com/bgalush/snowys3/internal/maintenance"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/services"
 	"github.com/bgalush/snowys3/tests"
 )
-
-type toggleSink struct {
-	name string
-	fail atomic.Bool
-	mu   sync.Mutex
-	buf  bytes.Buffer
-}
-
-func (s *toggleSink) Name() string {
-	if s.name != "" {
-		return s.name
-	}
-	return "file"
-}
-
-func (s *toggleSink) Write(line []byte, _ bool) error {
-	if s.fail.Load() {
-		return errors.New("simulated sink outage")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, err := s.buf.Write(line)
-	return err
-}
-
-func (s *toggleSink) Reopen() error { return nil }
-func (s *toggleSink) Close() error  { return nil }
-
-func (s *toggleSink) Events(t *testing.T) []audit.Event {
-	t.Helper()
-	s.mu.Lock()
-	raw := s.buf.String()
-	s.mu.Unlock()
-	return decodeJSONLEvents(t, raw)
-}
-
-func (s *toggleSink) Raw() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.String()
-}
-
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func decodeJSONLEvents(t *testing.T, raw string) []audit.Event {
-	t.Helper()
-	var events []audit.Event
-	for line := range strings.SplitSeq(strings.TrimSpace(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		var ev audit.Event
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			t.Fatalf("unmarshal audit JSONL line %q: %v", line, err)
-		}
-		events = append(events, ev)
-	}
-	return events
-}
-
-func newTestMasterKey(t *testing.T) (string, []byte) {
-	t.Helper()
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		t.Fatalf("rand.Read: %v", err)
-	}
-	return "base64:" + base64.StdEncoding.EncodeToString(raw), raw
-}
-
-func doAuditServerJSON(t *testing.T, h http.Handler, method, path, token string, headers map[string]string, body any) *httptest.ResponseRecorder {
-	t.Helper()
-	var reader io.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			t.Fatalf("marshal %s %s body: %v", method, path, err)
-		}
-		reader = bytes.NewReader(b)
-	}
-	req := httptest.NewRequest(method, "http://localhost"+path, reader)
-	req.RemoteAddr = "127.0.0.1:42424"
-	req.Header.Set("Accept", "application/json")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	return rec
-}
 
 func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 	t.Parallel()
 
 	// Prod defaults: AuditLevel=mutations, AuditMode=best-effort, LogFormat=json.
-	var prodLog syncBuffer
-	var prodAudit syncBuffer
+	var prodLog, prodAudit testutil.SyncBuffer
 	prodSrv := tests.StartServer(t,
 		tests.WithAudit(snowycfg.AuditConfig{StdoutWriter: &prodAudit}),
 		tests.WithLogOutput("", "", &prodLog),
 	)
 
-	rec := doAuditServerJSON(t, prodSrv.Handler, http.MethodGet, "/snowy/api/v1/status", "", nil, nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /status = %d, want 200", rec.Code)
-	}
 	var st statushandler.Response
-	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
-		t.Fatalf("unmarshal status: %v", err)
-	}
+	tests.DoServerJSON(t, prodSrv.Handler, http.MethodGet, "/snowy/api/v1/status", "", nil, nil).
+		AssertStatus(t, http.StatusOK).Decode(t, &st)
 	if !st.Audit.Enabled || st.Audit.Level != audit.LevelMutations || st.Audit.Mode != audit.ModeBestEffort || !st.Audit.Healthy {
 		t.Fatalf("prod default audit status = %+v, want enabled/mutations/best-effort/healthy", st.Audit)
 	}
-	if len(st.Audit.Sinks) != 1 || st.Audit.Sinks[0] != "stdout" {
+	if !slices.Equal(st.Audit.Sinks, []string{"stdout"}) {
 		t.Fatalf("prod default audit sinks = %v, want [stdout]", st.Audit.Sinks)
 	}
 
@@ -172,12 +51,9 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 		tests.WithDev(true),
 		tests.WithLogOutput("", "", io.Discard),
 	)
-
-	recDev := doAuditServerJSON(t, devSrv.Handler, http.MethodGet, "/snowy/api/v1/status", "", nil, nil)
 	var devSt statushandler.Response
-	if err := json.Unmarshal(recDev.Body.Bytes(), &devSt); err != nil {
-		t.Fatalf("unmarshal dev status: %v", err)
-	}
+	tests.DoServerJSON(t, devSrv.Handler, http.MethodGet, "/snowy/api/v1/status", "", nil, nil).
+		AssertStatus(t, http.StatusOK).Decode(t, &devSt)
 	if devSt.Audit.Enabled || devSt.Audit.Level != audit.LevelOff || len(devSt.Audit.Sinks) != 0 {
 		t.Fatalf("dev default audit status = %+v, want disabled/off/[]", devSt.Audit)
 	}
@@ -194,30 +70,30 @@ func TestAuditConfigDefaultsAndValidation(t *testing.T) {
 	}
 
 	// Invalid log level/format rejected eagerly.
-	if _, err := tests.TryNewServer(t,
-		tests.WithDev(true),
-		tests.WithLogOutput("verbose", "", io.Discard),
-	); err == nil {
-		t.Fatal("expected error for invalid LogLevel")
-	}
-	if _, err := tests.TryNewServer(t,
-		tests.WithDev(true),
-		tests.WithLogOutput("", "xml", io.Discard),
-	); err == nil {
-		t.Fatal("expected error for invalid LogFormat")
+	for _, tc := range []struct {
+		name, level, format string
+	}{
+		{"invalid LogLevel", "verbose", ""},
+		{"invalid LogFormat", "", "xml"},
+	} {
+		if _, err := tests.TryNewServer(t,
+			tests.WithDev(true),
+			tests.WithLogOutput(tc.level, tc.format, io.Discard),
+		); err == nil {
+			t.Fatalf("expected error for %s", tc.name)
+		}
 	}
 }
 
 func TestControlPlaneAuditTraceparentTrustedIPAndZeroSecretLeakage(t *testing.T) {
 	t.Parallel()
 
-	var auditBuf syncBuffer
-	var logBuf syncBuffer
+	var auditBuf, logBuf testutil.SyncBuffer
 	var bootBuf bytes.Buffer
-
 	secretKey, _ := newTestMasterKey(t)
+
 	srv := tests.StartServer(t,
-		tests.WithTrustedProxies("127.0.0.1/8"),
+		tests.WithTrustedProxies("127.0.0.1/8", "192.0.2.0/24"),
 		tests.WithMasterKey(secretKey),
 		tests.WithAudit(snowycfg.AuditConfig{Level: "control", Mode: "best-effort", StdoutWriter: &auditBuf}),
 		tests.WithLogOutput("debug", "json", &logBuf),
@@ -228,52 +104,40 @@ func TestControlPlaneAuditTraceparentTrustedIPAndZeroSecretLeakage(t *testing.T)
 
 	// Failed login attempt must emit a denied/error control audit event without leaking password.
 	badPassword := "WrongPass-987654321!"
-	failLogin := doAuditServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/login", "", map[string]string{
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/login", "", map[string]string{
 		"X-Forwarded-For": "203.0.113.55",
 		"traceparent":     "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
 		"User-Agent":      "SnowyAuditTest/1.0",
-	}, map[string]any{
-		"username": "admin",
-		"password": badPassword,
-	})
-	if failLogin.Code != http.StatusUnauthorized {
-		t.Fatalf("bad login status = %d, want 401", failLogin.Code)
-	}
+	}, map[string]any{"username": "admin", "password": badPassword}).AssertStatus(t, http.StatusUnauthorized)
 
 	// Create bucket + force-delete with bypass_governance=true.
-	createRec := doAuditServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/buckets", adminToken, map[string]string{
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/buckets", adminToken, map[string]string{
 		"X-Forwarded-For": "198.51.100.42",
 		"traceparent":     "00-11111111111111111111111111111111-2222222222222222-01",
-	}, map[string]any{
-		"name":         "audit-cp-bucket",
-		"storage_type": "cas",
-	})
-	if createRec.Code != http.StatusCreated {
-		t.Fatalf("create bucket status = %d, want 201 (body=%s)", createRec.Code, createRec.Body.String())
-	}
+	}, map[string]any{"name": "audit-cp-bucket", "storage_type": "cas"}).AssertStatus(t, http.StatusCreated)
 
-	delRec := doAuditServerJSON(t, srv.Handler, http.MethodDelete, "/snowy/api/v1/buckets/audit-cp-bucket?force=true&bypass_governance=true", adminToken, map[string]string{
+	tests.DoServerJSON(t, srv.Handler, http.MethodDelete, "/snowy/api/v1/buckets/audit-cp-bucket?force=true&bypass_governance=true", adminToken, map[string]string{
 		"X-Forwarded-For": "198.51.100.42",
-	}, nil)
-	if delRec.Code != http.StatusNoContent {
-		t.Fatalf("force delete bucket status = %d, want 204 (body=%s)", delRec.Code, delRec.Body.String())
-	}
+	}, nil).AssertStatus(t, http.StatusNoContent)
 
 	// Unauthenticated /snowy/metrics scrape must emit ControlPlane.ScrapeMetrics with
 	// trusted-proxy source_ip AND propagated X-Request-Id.
-	metricsDeny := doAuditServerJSON(t, srv.Handler, http.MethodGet, "/snowy/metrics", "", map[string]string{
+	metricsDeny := tests.DoServerJSON(t, srv.Handler, http.MethodGet, "/snowy/metrics", "", map[string]string{
 		"X-Forwarded-For": "203.0.113.99",
 		"X-Request-Id":    "metrics-req-12345",
-	}, nil)
-	if metricsDeny.Code != http.StatusUnauthorized {
-		t.Fatalf("unauth /snowy/metrics = %d, want 401", metricsDeny.Code)
-	}
+	}, nil).AssertStatus(t, http.StatusUnauthorized)
 	if gotReqID := metricsDeny.Header().Get("X-Request-Id"); gotReqID != "metrics-req-12345" {
 		t.Fatalf("/snowy/metrics X-Request-Id = %q, want metrics-req-12345", gotReqID)
 	}
 
 	events := decodeJSONLEvents(t, auditBuf.String())
-	var sawBootstrap, sawFailedLogin, sawCreateBucket, sawForceDelete, sawMetricsDeny bool
+	assertAuditEnvelopesValid(t, events)
+	assertControlPlaneTraceAndIPAuditEvents(t, events)
+	assertNoSecretsLeaked(t, auditBuf.String()+"\n"+logBuf.String(), secretKey, adminToken, setupToken, "Sup3rSecretPass!", badPassword)
+}
+
+func assertAuditEnvelopesValid(t *testing.T, events []audit.Event) {
+	t.Helper()
 	for _, ev := range events {
 		if ev.SchemaVersion != audit.SchemaVersion || ev.Stream != audit.StreamAudit {
 			t.Fatalf("unexpected envelope: %+v", ev)
@@ -281,157 +145,229 @@ func TestControlPlaneAuditTraceparentTrustedIPAndZeroSecretLeakage(t *testing.T)
 		if ev.RequestID == "" {
 			t.Errorf("missing request_id on control audit event %+v", ev)
 		}
-		switch ev.Action {
-		case "ControlPlane.ScrapeMetrics":
-			sawMetricsDeny = true
-			if ev.RequestID != "metrics-req-12345" || ev.SourceIP != "203.0.113.99" || ev.StatusCode != http.StatusUnauthorized {
-				t.Errorf("unexpected metrics deny audit event: %+v", ev)
-			}
-		case "ControlPlane.Bootstrap":
-			sawBootstrap = true
-			if ev.StatusCode != http.StatusCreated || ev.Actor.UserID == "" {
-				t.Errorf("unexpected bootstrap audit event: %+v", ev)
-			}
-		case "ControlPlane.Login":
-			if ev.StatusCode == http.StatusUnauthorized {
-				sawFailedLogin = true
-				if ev.SourceIP != "203.0.113.55" {
-					t.Errorf("failed login source_ip = %q, want 203.0.113.55", ev.SourceIP)
-				}
-				if ev.TraceID != "4bf92f3577b34da6a3ce929d0e0e4736" || ev.SpanID != "00f067aa0ba902b7" {
-					t.Errorf("failed login trace = (%q,%q), want traceparent IDs", ev.TraceID, ev.SpanID)
-				}
-				if ev.Actor.AuthType != audit.AuthTypeAnonymous || ev.ErrorCode != "Unauthorized" {
-					t.Errorf("failed login actor/error = %+v", ev)
-				}
-			}
-		case "ControlPlane.CreateBucket":
-			sawCreateBucket = true
-			if ev.Bucket != "audit-cp-bucket" || ev.Actor.AuthType != audit.AuthTypeBearer || ev.Actor.UserID == "" {
-				t.Errorf("unexpected create bucket audit event: %+v", ev)
-			}
-			if ev.TraceID != "11111111111111111111111111111111" || ev.SpanID != "2222222222222222" {
-				t.Errorf("create bucket trace = (%q,%q)", ev.TraceID, ev.SpanID)
-			}
-		case "ControlPlane.DeleteBucket":
-			sawForceDelete = true
-			if !ev.ForceDelete || !ev.BypassGovernance || ev.Bucket != "audit-cp-bucket" {
-				t.Errorf("unexpected force delete audit event: %+v", ev)
-			}
-		}
 	}
-	if !sawBootstrap || !sawFailedLogin || !sawCreateBucket || !sawForceDelete || !sawMetricsDeny {
-		t.Fatalf("missing control events: bootstrap=%v failedLogin=%v createBucket=%v forceDelete=%v metricsDeny=%v",
-			sawBootstrap, sawFailedLogin, sawCreateBucket, sawForceDelete, sawMetricsDeny)
+}
+
+func assertControlPlaneTraceAndIPAuditEvents(t *testing.T, events []audit.Event) {
+	t.Helper()
+
+	bootEv := mustFindAuditEvent(t, events, "ControlPlane.Bootstrap", audit.StageOutcome)
+	if bootEv.StatusCode != http.StatusCreated || bootEv.Actor.UserID == "" {
+		t.Errorf("unexpected bootstrap audit event: %+v", bootEv)
 	}
 
-	// Hard secret denylist: ZERO secrets in either audit JSONL or diagnostic slog output.
-	combined := auditBuf.String() + "\n" + logBuf.String()
-	for _, secret := range []string{secretKey, adminToken, setupToken, "Sup3rSecretPass!", badPassword} {
-		if strings.Contains(combined, secret) {
-			t.Fatalf("secret %q leaked into audit/diagnostic logs!", secret)
-		}
+	loginEv := mustFindAuditEvent(t, events, "ControlPlane.Login", audit.StageOutcome)
+	if loginEv.StatusCode != http.StatusUnauthorized || loginEv.SourceIP != "203.0.113.55" ||
+		loginEv.TraceID != "4bf92f3577b34da6a3ce929d0e0e4736" || loginEv.SpanID != "00f067aa0ba902b7" ||
+		loginEv.Actor.AuthType != audit.AuthTypeAnonymous || loginEv.ErrorCode != "Unauthorized" {
+		t.Errorf("unexpected failed login audit event: %+v", loginEv)
+	}
+
+	createEv := mustFindAuditEvent(t, events, "ControlPlane.CreateBucket", audit.StageOutcome)
+	if createEv.Bucket != "audit-cp-bucket" || createEv.Actor.AuthType != audit.AuthTypeBearer || createEv.Actor.UserID == "" ||
+		createEv.TraceID != "11111111111111111111111111111111" || createEv.SpanID != "2222222222222222" {
+		t.Errorf("unexpected create bucket audit event: %+v", createEv)
+	}
+
+	delEv := mustFindAuditEvent(t, events, "ControlPlane.DeleteBucket", audit.StageOutcome)
+	if !delEv.ForceDelete || !delEv.BypassGovernance || delEv.Bucket != "audit-cp-bucket" {
+		t.Errorf("unexpected force delete audit event: %+v", delEv)
+	}
+
+	metricsEv := mustFindAuditEvent(t, events, "ControlPlane.ScrapeMetrics", audit.StageOutcome)
+	if metricsEv.RequestID != "metrics-req-12345" || metricsEv.SourceIP != "203.0.113.99" || metricsEv.StatusCode != http.StatusUnauthorized {
+		t.Errorf("unexpected metrics deny audit event: %+v", metricsEv)
 	}
 }
 
 func TestControlPlaneStrictModePreMutation503ProbeExemptionAndMultiSinkQuorum(t *testing.T) {
 	t.Parallel()
 
-	sinkA := &toggleSink{name: "file"}
-	sinkB := &toggleSink{name: "stdout"}
+	sinkA := &toggleAuditSink{name: "file"}
+	sinkB := &toggleAuditSink{name: "stdout"}
 	var bootBuf bytes.Buffer
 
 	srv := tests.StartServer(t,
 		tests.WithAudit(snowycfg.AuditConfig{Level: "control", Mode: "strict", Sinks: []audit.Sink{sinkA, sinkB}}),
 		tests.WithBootstrapStderr(&bootBuf),
 	)
-
 	adminToken, _ := tests.BootstrapServerAdmin(t, srv, &bootBuf)
 
-	// 1) Fail ONLY sinkA: multi-sink quorum succeeds via sinkB with both intent and outcome!
+	// 1) Fail ONLY sinkA: multi-sink quorum succeeds via sinkB with both intent and outcome.
 	sinkA.fail.Store(true)
-	recQuorum := doAuditServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/buckets", adminToken, nil, map[string]any{
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/buckets", adminToken, nil, map[string]any{
 		"name":         "quorum-bucket",
 		"storage_type": "memory",
-	})
-	if recQuorum.Code != http.StatusCreated {
-		t.Fatalf("quorum bucket create = %d, want 201 (body=%s)", recQuorum.Code, recQuorum.Body.String())
-	}
+	}).AssertStatus(t, http.StatusCreated)
+
 	bEvents := sinkB.Events(t)
-	var sawIntent, sawOutcome bool
-	for _, ev := range bEvents {
-		if ev.Action == "ControlPlane.CreateBucket" && ev.Stage == audit.StageIntent {
-			if ev.Actor.UserID == "" || ev.Actor.AuthType != audit.AuthTypeBearer {
-				t.Errorf("strict intent missing authenticated actor attribution: %+v", ev.Actor)
-			}
-			sawIntent = true
-		}
-		if ev.Action == "ControlPlane.CreateBucket" && ev.Stage == audit.StageOutcome && ev.Bucket == "quorum-bucket" {
-			sawOutcome = true
-		}
+	intentEv := mustFindAuditEvent(t, bEvents, "ControlPlane.CreateBucket", audit.StageIntent)
+	if intentEv.Actor.UserID == "" || intentEv.Actor.AuthType != audit.AuthTypeBearer {
+		t.Errorf("strict intent missing authenticated actor attribution: %+v", intentEv.Actor)
 	}
-	if !sawIntent || !sawOutcome {
-		t.Fatalf("expected both intent and outcome on healthy sinkB, got %+v", bEvents)
+	outcomeEv := mustFindAuditEvent(t, bEvents, "ControlPlane.CreateBucket", audit.StageOutcome)
+	if outcomeEv.Bucket != "quorum-bucket" {
+		t.Errorf("strict outcome bucket = %q, want quorum-bucket", outcomeEv.Bucket)
 	}
 
-	// 2) Fail BOTH sinks: Control Plane mutation MUST fail pre-execution with 503 JSON,
-	//    bucket MUST NOT be created, and /healthz, /readyz, /status MUST stay 200 OK!
+	// 2) Fail BOTH sinks: mutation fails pre-execution with 503; /healthz & /status stay 200; /readyz -> 503.
 	sinkB.fail.Store(true)
-	rec503 := doAuditServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/buckets", adminToken, nil, map[string]any{
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/buckets", adminToken, nil, map[string]any{
 		"name":         "blocked-bucket",
 		"storage_type": "memory",
-	})
-	if rec503.Code != http.StatusServiceUnavailable {
-		t.Fatalf("strict fail-closed bucket create = %d, want 503 (body=%s)", rec503.Code, rec503.Body.String())
-	}
+	}).AssertStatus(t, http.StatusServiceUnavailable)
 
-	// Liveness (/healthz) and status (/api/v1/status) MUST remain 200 OK while all audit sinks are failing,
-	// whereas readiness (/readyz) MUST fail with 503 Service Unavailable in strict mode so load balancers
-	// stop routing traffic while mutations cannot be audited.
-	for _, probe := range []string{"/snowy/healthz", "/snowy/api/v1/status"} {
-		pr := doAuditServerJSON(t, srv.Handler, http.MethodGet, probe, "", nil, nil)
-		if pr.Code != http.StatusOK {
-			t.Fatalf("probe %s = %d under strict audit outage, want 200", probe, pr.Code)
-		}
-	}
-	readyRec := doAuditServerJSON(t, srv.Handler, http.MethodGet, "/snowy/readyz", "", nil, nil)
-	if readyRec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("probe /snowy/readyz = %d under strict audit outage, want 503 (body=%s)", readyRec.Code, readyRec.Body.String())
-	}
+	tests.DoServerJSON(t, srv.Handler, http.MethodGet, "/snowy/healthz", "", nil, nil).AssertStatus(t, http.StatusOK)
+	tests.DoServerJSON(t, srv.Handler, http.MethodGet, "/snowy/readyz", "", nil, nil).AssertStatus(t, http.StatusServiceUnavailable)
 
-	// Verify degraded audit status and bounded metrics while sinks failed.
-	statusRec := doAuditServerJSON(t, srv.Handler, http.MethodGet, "/snowy/api/v1/status", "", nil, nil)
 	var st statushandler.Response
-	if err := json.Unmarshal(statusRec.Body.Bytes(), &st); err != nil {
-		t.Fatalf("unmarshal status: %v", err)
-	}
+	tests.DoServerJSON(t, srv.Handler, http.MethodGet, "/snowy/api/v1/status", "", nil, nil).
+		AssertStatus(t, http.StatusOK).Decode(t, &st)
 	if st.Status != statushandler.StatusDegraded || st.Audit.Healthy || st.Audit.DroppedTotal == 0 || st.Audit.SinkErrorsTotal == 0 {
 		t.Fatalf("expected degraded status with drops/errors, got %+v", st)
 	}
 
-	// Recover sinks and prove blocked-bucket was NEVER created!
+	// Recover sinks and prove blocked-bucket was NEVER created.
 	sinkA.fail.Store(false)
 	sinkB.fail.Store(false)
-	getBlocked := doAuditServerJSON(t, srv.Handler, http.MethodGet, "/snowy/api/v1/buckets/blocked-bucket", adminToken, nil, nil)
-	if getBlocked.Code != http.StatusNotFound {
-		t.Fatalf("GET blocked-bucket = %d, want 404 (must not have been created on 503)", getBlocked.Code)
-	}
+	tests.DoServerJSON(t, srv.Handler, http.MethodGet, "/snowy/api/v1/buckets/blocked-bucket", adminToken, nil, nil).
+		AssertStatus(t, http.StatusNotFound)
 
 	// Scrape /snowy/metrics and verify bounded audit metric names + labels.
-	metricsRec := doAuditServerJSON(t, srv.Handler, http.MethodGet, "/snowy/metrics", adminToken, nil, nil)
-	if metricsRec.Code != http.StatusOK {
-		t.Fatalf("GET /snowy/metrics = %d, want 200", metricsRec.Code)
-	}
-	metricsBody := metricsRec.Body.String()
-	for _, want := range []string{
+	metricsBody := tests.DoServerJSON(t, srv.Handler, http.MethodGet, "/snowy/metrics", adminToken, nil, nil).
+		AssertStatus(t, http.StatusOK).Body.String()
+	assertBodyContains(t, metricsBody,
 		`snowy_audit_events_total{category="control",outcome="success"}`,
 		`snowy_audit_dropped_total `,
 		`snowy_audit_sink_errors_total{sink="file"}`,
 		`snowy_audit_sink_errors_total{sink="stdout"}`,
-	} {
-		if !strings.Contains(metricsBody, want) {
-			t.Errorf("metrics missing %q in:\n%s", want, metricsBody)
-		}
+	)
+}
+
+func TestControlPlaneResourcesAuditActionsAndStrict503(t *testing.T) {
+	t.Parallel()
+
+	srv, sink, token := startAuditTestServer(t, audit.LevelControl, audit.ModeStrict, tests.WithDev(true))
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer receiver.Close()
+
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/buckets", token, nil, map[string]any{
+		"name":         "audit-res-bkt",
+		"storage_type": "cas",
+	}).AssertStatus(t, http.StatusCreated)
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/webhooks", token, nil, map[string]any{
+		"name": "audit-notif-hook",
+		"url":  receiver.URL,
+	}).AssertStatus(t, http.StatusCreated)
+
+	healthyCalls := []struct {
+		method, path string
+		body         any
+		wantStatus   int
+		wantAction   string
+	}{
+		{http.MethodPost, "/snowy/api/v1/auth/tokens", map[string]any{"name": "audit-show-tok"}, http.StatusCreated, "ControlPlane.CreateToken"},
+		{http.MethodGet, "/snowy/api/v1/auth/tokens/audit-show-tok", nil, http.StatusOK, "ControlPlane.GetToken"},
+		{http.MethodGet, "/snowy/api/v1/buckets/audit-res-bkt/versioning", nil, http.StatusOK, "ControlPlane.GetBucketVersioning"},
+		{http.MethodPut, "/snowy/api/v1/buckets/audit-res-bkt/versioning", map[string]any{"status": "enabled"}, http.StatusOK, "ControlPlane.PutBucketVersioning"},
+		{http.MethodGet, "/snowy/api/v1/buckets/audit-res-bkt/lock", nil, http.StatusOK, "ControlPlane.GetBucketLock"},
+		{http.MethodPut, "/snowy/api/v1/buckets/audit-res-bkt/lock", map[string]any{"enabled": true, "default_retention": map[string]any{"mode": "GOVERNANCE", "days": 14}}, http.StatusOK, "ControlPlane.PutBucketLock"},
+		{http.MethodPut, "/snowy/api/v1/buckets/audit-res-bkt/lifecycle", map[string]any{"rules": []map[string]any{{"id": "r1", "status": "Enabled", "filter": map[string]any{"prefix": "tmp/"}, "expiration": map[string]any{"days": 3}}}}, http.StatusOK, "ControlPlane.PutBucketLifecycle"},
+		{http.MethodGet, "/snowy/api/v1/buckets/audit-res-bkt/lifecycle", nil, http.StatusOK, "ControlPlane.GetBucketLifecycle"},
+		{http.MethodDelete, "/snowy/api/v1/buckets/audit-res-bkt/lifecycle", nil, http.StatusNoContent, "ControlPlane.DeleteBucketLifecycle"},
+		{http.MethodPut, "/snowy/api/v1/buckets/audit-res-bkt/encryption", map[string]any{"sse_algorithm": "AES256"}, http.StatusOK, "ControlPlane.PutBucketEncryption"},
+		{http.MethodGet, "/snowy/api/v1/buckets/audit-res-bkt/encryption", nil, http.StatusOK, "ControlPlane.GetBucketEncryption"},
+		{http.MethodDelete, "/snowy/api/v1/buckets/audit-res-bkt/encryption", nil, http.StatusNoContent, "ControlPlane.DeleteBucketEncryption"},
+		{http.MethodPut, "/snowy/api/v1/buckets/audit-res-bkt/public-access-block", map[string]any{"block_public_policy": true}, http.StatusOK, "ControlPlane.PutBucketPublicAccessBlock"},
+		{http.MethodGet, "/snowy/api/v1/buckets/audit-res-bkt/public-access-block", nil, http.StatusOK, "ControlPlane.GetBucketPublicAccessBlock"},
+		{http.MethodDelete, "/snowy/api/v1/buckets/audit-res-bkt/public-access-block", nil, http.StatusNoContent, "ControlPlane.DeleteBucketPublicAccessBlock"},
+		{http.MethodPut, "/snowy/api/v1/buckets/audit-res-bkt/website", map[string]any{"index_document": map[string]any{"suffix": "index.html"}}, http.StatusOK, "ControlPlane.PutBucketWebsite"},
+		{http.MethodGet, "/snowy/api/v1/buckets/audit-res-bkt/website", nil, http.StatusOK, "ControlPlane.GetBucketWebsite"},
+		{http.MethodDelete, "/snowy/api/v1/buckets/audit-res-bkt/website", nil, http.StatusNoContent, "ControlPlane.DeleteBucketWebsite"},
+		{http.MethodPut, "/snowy/api/v1/buckets/audit-res-bkt/notifications", map[string]any{"rules": []map[string]any{{"target_name": "audit-notif-hook", "events": []string{"s3:ObjectCreated:Put"}}}}, http.StatusOK, "ControlPlane.PutBucketNotifications"},
+		{http.MethodGet, "/snowy/api/v1/buckets/audit-res-bkt/notifications", nil, http.StatusOK, "ControlPlane.GetBucketNotifications"},
+		{http.MethodGet, "/snowy/api/v1/webhooks/audit-notif-hook/deliveries", nil, http.StatusOK, "ControlPlane.ListWebhookDeliveries"},
+		{http.MethodPost, "/snowy/api/v1/webhooks", map[string]any{"name": "audited-hook", "url": receiver.URL, "secret": "my-webhook-secret"}, http.StatusCreated, "ControlPlane.CreateWebhook"},
+		{http.MethodPatch, "/snowy/api/v1/webhooks/audited-hook", map[string]any{"enabled": false}, http.StatusOK, "ControlPlane.UpdateWebhook"},
+		{http.MethodPost, "/snowy/api/v1/webhooks/audited-hook/test", nil, http.StatusOK, "ControlPlane.TestWebhook"},
+		{http.MethodDelete, "/snowy/api/v1/webhooks/audited-hook", nil, http.StatusNoContent, "ControlPlane.DeleteWebhook"},
+	}
+
+	wantActions := make([]string, 0, len(healthyCalls))
+	for _, call := range healthyCalls {
+		tests.DoServerJSON(t, srv.Handler, call.method, call.path, token, nil, call.body).
+			AssertStatus(t, call.wantStatus)
+		wantActions = append(wantActions, call.wantAction)
+	}
+	assertAuditActions(t, sink.Events(t), audit.StageOutcome, wantActions...)
+	assertNoSecretsLeaked(t, sink.Raw(), "my-webhook-secret")
+
+	// Strict audit outage MUST fail closed with 503 BEFORE mutating state for every resource.
+	strictCases := []struct {
+		name           string
+		method, path   string
+		body           any
+		verifyPath     string
+		verifyStatus   int
+		verifyContains string
+	}{
+		{
+			name:         "public-access-block",
+			method:       http.MethodPut,
+			path:         "/snowy/api/v1/buckets/audit-res-bkt/public-access-block",
+			body:         map[string]any{"block_public_policy": true},
+			verifyPath:   "/snowy/api/v1/buckets/audit-res-bkt/public-access-block",
+			verifyStatus: http.StatusNotFound,
+		},
+		{
+			name:         "website",
+			method:       http.MethodPut,
+			path:         "/snowy/api/v1/buckets/audit-res-bkt/website",
+			body:         map[string]any{"index_document": map[string]any{"suffix": "index.html"}},
+			verifyPath:   "/snowy/api/v1/buckets/audit-res-bkt/website",
+			verifyStatus: http.StatusNotFound,
+		},
+		{
+			name:         "encryption",
+			method:       http.MethodPut,
+			path:         "/snowy/api/v1/buckets/audit-res-bkt/encryption",
+			body:         map[string]any{"sse_algorithm": "AES256"},
+			verifyPath:   "/snowy/api/v1/buckets/audit-res-bkt/encryption",
+			verifyStatus: http.StatusNotFound,
+		},
+		{
+			name:           "notifications-delete",
+			method:         http.MethodDelete,
+			path:           "/snowy/api/v1/buckets/audit-res-bkt/notifications",
+			verifyPath:     "/snowy/api/v1/buckets/audit-res-bkt/notifications",
+			verifyStatus:   http.StatusOK,
+			verifyContains: "audit-notif-hook",
+		},
+		{
+			name:         "webhook-create",
+			method:       http.MethodPost,
+			path:         "/snowy/api/v1/webhooks",
+			body:         map[string]any{"name": "blocked-by-audit", "url": receiver.URL},
+			verifyPath:   "/snowy/api/v1/webhooks/blocked-by-audit",
+			verifyStatus: http.StatusNotFound,
+		},
+	}
+
+	for _, tc := range strictCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sink.fail.Store(true)
+			tests.DoServerJSON(t, srv.Handler, tc.method, tc.path, token, nil, tc.body).
+				AssertStatus(t, http.StatusServiceUnavailable)
+			sink.fail.Store(false)
+
+			got := tests.DoServerJSON(t, srv.Handler, http.MethodGet, tc.verifyPath, token, nil, nil).
+				AssertStatus(t, tc.verifyStatus)
+			if tc.verifyContains != "" {
+				assertBodyContains(t, got.Body.String(), tc.verifyContains)
+			}
+		})
 	}
 }
 
@@ -448,22 +384,18 @@ func TestBestEffortFailOpenAndFileSinkReopen(t *testing.T) {
 		tests.WithBootstrapStderr(&bootBuf),
 	)
 
-	// Status exposes safe sink name ["file"], NEVER the filesystem path!
-	stRec := doAuditServerJSON(t, srv.Handler, http.MethodGet, "/snowy/api/v1/status", "", nil, nil)
-	if strings.Contains(stRec.Body.String(), auditPath) || strings.Contains(stRec.Body.String(), "audit-logs") {
-		t.Fatalf("status leaked raw audit file path: %s", stRec.Body.String())
-	}
+	// Status exposes safe sink name ["file"], NEVER the filesystem path.
+	stRec := tests.DoServerJSON(t, srv.Handler, http.MethodGet, "/snowy/api/v1/status", "", nil, nil).
+		AssertStatus(t, http.StatusOK)
+	assertNoSecretsLeaked(t, stRec.Body.String(), auditPath, "audit-logs")
 	var st statushandler.Response
-	if err := json.Unmarshal(stRec.Body.Bytes(), &st); err != nil {
-		t.Fatalf("unmarshal status: %v", err)
-	}
-	if len(st.Audit.Sinks) != 1 || st.Audit.Sinks[0] != "file" {
+	stRec.Decode(t, &st)
+	if !slices.Equal(st.Audit.Sinks, []string{"file"}) {
 		t.Fatalf("status sinks = %v, want [file]", st.Audit.Sinks)
 	}
 
 	adminToken, _ := tests.BootstrapServerAdmin(t, srv, &bootBuf)
 
-	// Verify 0600 file permissions on Unix.
 	if runtime.GOOS != "windows" {
 		fi, err := os.Stat(auditPath)
 		if err != nil {
@@ -482,82 +414,89 @@ func TestBestEffortFailOpenAndFileSinkReopen(t *testing.T) {
 	if err := srv.ReopenAudit(); err != nil {
 		t.Fatalf("ReopenAudit: %v", err)
 	}
-
-	rec := doAuditServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/buckets", adminToken, nil, map[string]any{
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/buckets", adminToken, nil, map[string]any{
 		"name":         "post-reopen-bucket",
 		"storage_type": "memory",
-	})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("create bucket after reopen = %d, want 201", rec.Code)
-	}
+	}).AssertStatus(t, http.StatusCreated)
 
-	newRaw, err := os.ReadFile(auditPath)
-	if err != nil {
-		t.Fatalf("read reopened audit file: %v", err)
-	}
-	if !strings.Contains(string(newRaw), "post-reopen-bucket") {
-		t.Fatalf("reopened audit file missing post-reopen event: %s", string(newRaw))
-	}
-	oldRaw, err := os.ReadFile(rotatedPath)
-	if err != nil {
-		t.Fatalf("read rotated audit file: %v", err)
-	}
-	if !strings.Contains(string(oldRaw), "ControlPlane.Bootstrap") {
-		t.Fatalf("rotated audit file missing earlier bootstrap event: %s", string(oldRaw))
-	}
+	assertFileContains(t, auditPath, "post-reopen-bucket")
+	assertFileContains(t, rotatedPath, "ControlPlane.Bootstrap")
 
-	// Verify best-effort fail-open: failing sink never fails Control Plane requests,
-	// increments dropped_total/sink_errors_total, and marks status degraded.
-	failSink := &toggleSink{name: "file"}
-	var failBoot bytes.Buffer
-	var failLog syncBuffer
-	beSrv := tests.StartServer(t,
+	// Best-effort fail-open: failing sink never fails Control Plane requests, marks status degraded, and logs error.
+	var failLog testutil.SyncBuffer
+	beSrv, failSink, beToken := startAuditTestServer(t, audit.LevelControl, audit.ModeBestEffort,
 		tests.WithDataDir(filepath.Join(dir, "data-be")),
-		tests.WithAudit(snowycfg.AuditConfig{Level: "control", Mode: "best-effort", Sinks: []audit.Sink{failSink}}),
 		tests.WithLogOutput("error", "json", &failLog),
-		tests.WithBootstrapStderr(&failBoot),
 	)
-
-	beToken, _ := tests.BootstrapServerAdmin(t, beSrv, &failBoot)
 	failSink.fail.Store(true)
 
-	beCreate := doAuditServerJSON(t, beSrv.Handler, http.MethodPost, "/snowy/api/v1/buckets", beToken, nil, map[string]any{
+	tests.DoServerJSON(t, beSrv.Handler, http.MethodPost, "/snowy/api/v1/buckets", beToken, nil, map[string]any{
 		"name":         "fail-open-bucket",
 		"storage_type": "memory",
-	})
-	if beCreate.Code != http.StatusCreated {
-		t.Fatalf("best-effort create bucket during sink outage = %d, want 201", beCreate.Code)
-	}
-	beStRec := doAuditServerJSON(t, beSrv.Handler, http.MethodGet, "/snowy/api/v1/status", "", nil, nil)
+	}).AssertStatus(t, http.StatusCreated)
+
 	var beSt statushandler.Response
-	if err := json.Unmarshal(beStRec.Body.Bytes(), &beSt); err != nil {
-		t.Fatalf("unmarshal best-effort status: %v", err)
-	}
+	tests.DoServerJSON(t, beSrv.Handler, http.MethodGet, "/snowy/api/v1/status", "", nil, nil).
+		AssertStatus(t, http.StatusOK).Decode(t, &beSt)
 	if beSt.Status != statushandler.StatusDegraded || beSt.Audit.Healthy || beSt.Audit.DroppedTotal == 0 || beSt.Audit.SinkErrorsTotal == 0 {
 		t.Fatalf("best-effort degraded status mismatch: %+v", beSt)
 	}
-	if !strings.Contains(failLog.String(), "audit sink write failed") {
-		t.Fatalf("expected slog.Error on best-effort sink failure, got: %s", failLog.String())
+	assertBodyContains(t, failLog.String(), "audit sink write failed")
+}
+
+func assertFileContains(t *testing.T, path, want string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	if !strings.Contains(string(raw), want) {
+		t.Fatalf("%s missing %q: %s", path, want, string(raw))
 	}
 }
 
 func TestBackgroundMutatorsAuditAndStrictPauseGuard(t *testing.T) {
 	t.Parallel()
 
-	sink := &toggleSink{name: "file"}
-	var logBuf syncBuffer
-	var bootBuf bytes.Buffer
+	sink := &toggleAuditSink{name: "file"}
+	var logBuf testutil.SyncBuffer
 
 	srv := tests.StartServer(t,
 		tests.WithAudit(snowycfg.AuditConfig{Level: "mutations", Mode: "strict", Sinks: []audit.Sink{sink}}),
 		tests.WithLogOutput("info", "json", &logBuf),
-		tests.WithBootstrapStderr(&bootBuf),
 	)
 
 	appCtx := srv.App.Context(context.Background())
 	svc := services.From(appCtx)
 
-	// 1) Orphan Sweeper strict-mode pause guard.
+	assertSweeperStrictPauseAndRecover(t, appCtx, svc, sink, &logBuf)
+	assertLifecycleStrictPauseAndRecover(t, appCtx, svc, sink, &logBuf)
+
+	// 3) Backup Manager emits system_mutation audit events on create.
+	if _, err := svc.Backups.Create(appCtx); err != nil {
+		t.Fatalf("Backups.Create: %v", err)
+	}
+
+	events := sink.Events(t)
+	sweepEv := mustFindAuditEvent(t, events, "Sweeper.UnlinkOrphans", audit.StageOutcome)
+	if sweepEv.Category != audit.CategorySystemMutation || sweepEv.Actor.AuthType != audit.AuthTypeSystem || sweepEv.RunID == "" {
+		t.Errorf("unexpected sweeper audit event: %+v", sweepEv)
+	}
+	lcIntent := mustFindAuditEvent(t, events, "Lifecycle.ExpireObject", audit.StageIntent)
+	lcOutcome := mustFindAuditEvent(t, events, "Lifecycle.ExpireObject", audit.StageOutcome)
+	if lcIntent.Bucket != "strict-lc-bucket" || lcIntent.Key != "old.txt" || lcIntent.RunID == "" ||
+		lcOutcome.Bucket != "strict-lc-bucket" || lcOutcome.Key != "old.txt" || lcOutcome.RunID == "" {
+		t.Errorf("unexpected lifecycle audit events: intent=%+v outcome=%+v", lcIntent, lcOutcome)
+	}
+	backupEv := mustFindAuditEvent(t, events, "Backup.Create", audit.StageOutcome)
+	if backupEv.Category != audit.CategorySystemMutation || backupEv.RunID == "" || backupEv.BytesOut == 0 {
+		t.Errorf("unexpected backup audit event: %+v", backupEv)
+	}
+}
+
+func assertSweeperStrictPauseAndRecover(t *testing.T, ctx context.Context, svc *services.Services, sink *toggleAuditSink, logBuf *testutil.SyncBuffer) {
+	t.Helper()
+
 	orphanPath := filepath.Join(svc.Dirs.CASStagingDir(), "preboot-orphan.tmp")
 	if err := os.MkdirAll(svc.Dirs.CASStagingDir(), 0o750); err != nil {
 		t.Fatalf("mkdir staging: %v", err)
@@ -578,41 +517,40 @@ func TestBackgroundMutatorsAuditAndStrictPauseGuard(t *testing.T) {
 		Logger:        svc.Logger,
 	})
 
-	// Fail sink -> sweeper MUST pause and leave orphan file untouched!
 	sink.fail.Store(true)
-	pausedReport, sweepErr := sweeper.Run(appCtx)
+	pausedReport, sweepErr := sweeper.Run(ctx)
 	if !errors.Is(sweepErr, audit.ErrAllSinksFailed) || !pausedReport.PausedByAudit || pausedReport.TotalRemoved() != 0 {
 		t.Fatalf("sweeper under strict outage: report=%+v err=%v", pausedReport, sweepErr)
 	}
 	if _, err := os.Stat(orphanPath); err != nil {
 		t.Fatalf("orphan file must remain untouched while strict audit is failing: %v", err)
 	}
-	if !strings.Contains(logBuf.String(), "pausing storage orphan sweep") {
-		t.Fatalf("expected loud slog.Error on sweeper strict pause, logs: %s", logBuf.String())
-	}
+	assertBodyContains(t, logBuf.String(), "pausing storage orphan sweep")
 
-	// Recover sink -> next sweep removes orphan and emits system_mutation audit records!
 	sink.fail.Store(false)
-	okReport, sweepErr := sweeper.Run(appCtx)
+	okReport, sweepErr := sweeper.Run(ctx)
 	if sweepErr != nil || okReport.CASStagingFilesRemoved != 1 {
 		t.Fatalf("sweeper after recovery: report=%+v err=%v", okReport, sweepErr)
 	}
 	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
 		t.Fatalf("orphan file should be removed after recovery, stat err=%v", err)
 	}
+}
 
-	// 2) Lifecycle Engine strict-mode pause guard.
-	if _, err := svc.Store.CreateBucket(appCtx, storage.CreateBucketInput{
+func assertLifecycleStrictPauseAndRecover(t *testing.T, ctx context.Context, svc *services.Services, sink *toggleAuditSink, logBuf *testutil.SyncBuffer) {
+	t.Helper()
+
+	if _, err := svc.Store.CreateBucket(ctx, storage.CreateBucketInput{
 		Name:        "strict-lc-bucket",
 		StorageType: storage.StorageCAS,
 	}); err != nil {
 		t.Fatalf("CreateBucket: %v", err)
 	}
-	lcJSON := `{"rules":[{"id":"expire-all","status":"Enabled","filter":{},"expiration":{"days":1}}]}`
-	if err := svc.Store.PutBucketLifecycle(appCtx, "strict-lc-bucket", lcJSON); err != nil {
+	const lcJSON = `{"rules":[{"id":"expire-all","status":"Enabled","filter":{},"expiration":{"days":1}}]}`
+	if err := svc.Store.PutBucketLifecycle(ctx, "strict-lc-bucket", lcJSON); err != nil {
 		t.Fatalf("PutBucketLifecycle: %v", err)
 	}
-	if _, err := svc.Store.PutObject(appCtx, storage.PutObjectInput{
+	if _, err := svc.Store.PutObject(ctx, storage.PutObjectInput{
 		Bucket:        "strict-lc-bucket",
 		Key:           "old.txt",
 		ContentLength: 5,
@@ -621,62 +559,27 @@ func TestBackgroundMutatorsAuditAndStrictPauseGuard(t *testing.T) {
 		t.Fatalf("PutObject: %v", err)
 	}
 
-	futureNow := func() time.Time { return time.Now().UTC().Add(48 * time.Hour) }
 	engine := &lifecycle.Engine{
 		Store:  svc.Store,
-		Now:    futureNow,
+		Now:    func() time.Time { return time.Now().UTC().Add(48 * time.Hour) },
 		Audit:  svc.Audit,
 		Logger: svc.Logger,
 	}
 
-	// Fail sink -> lifecycle MUST pause BEFORE deleting old.txt!
 	sink.fail.Store(true)
-	lcResPaused, lcErr := engine.RunBucket(appCtx, "strict-lc-bucket", lifecycle.RunOptions{})
+	lcResPaused, lcErr := engine.RunBucket(ctx, "strict-lc-bucket", lifecycle.RunOptions{})
 	if !errors.Is(lcErr, audit.ErrAllSinksFailed) || lcResPaused.ExpiredObjects != 0 {
 		t.Fatalf("lifecycle under strict outage: res=%+v err=%v", lcResPaused, lcErr)
 	}
-	if _, err := svc.Store.HeadObject(appCtx, storage.HeadObjectInput{Bucket: "strict-lc-bucket", Key: "old.txt"}); err != nil {
+	if _, err := svc.Store.HeadObject(ctx, storage.HeadObjectInput{Bucket: "strict-lc-bucket", Key: "old.txt"}); err != nil {
 		t.Fatalf("object must remain intact while strict audit is failing: %v", err)
 	}
-	if !strings.Contains(logBuf.String(), "pausing lifecycle expiration") {
-		t.Fatalf("expected loud slog.Error on lifecycle strict pause")
-	}
+	assertBodyContains(t, logBuf.String(), "pausing lifecycle expiration")
 
-	// Recover sink -> lifecycle expires old.txt and emits system_mutation audit events!
 	sink.fail.Store(false)
-	lcResOK, lcErr := engine.RunBucket(appCtx, "strict-lc-bucket", lifecycle.RunOptions{})
+	lcResOK, lcErr := engine.RunBucket(ctx, "strict-lc-bucket", lifecycle.RunOptions{})
 	if lcErr != nil || lcResOK.ExpiredObjects != 1 {
 		t.Fatalf("lifecycle after recovery: res=%+v err=%v", lcResOK, lcErr)
-	}
-
-	// 3) Backup Manager emits system_mutation audit events on create.
-	if _, err := svc.Backups.Create(appCtx); err != nil {
-		t.Fatalf("Backups.Create: %v", err)
-	}
-
-	events := sink.Events(t)
-	var sawSweepOutcome, sawLifecycleIntent, sawLifecycleOutcome, sawBackupCreate bool
-	for _, ev := range events {
-		if ev.Category == audit.CategorySystemMutation && ev.Actor.AuthType == audit.AuthTypeSystem {
-			if ev.Action == "Sweeper.UnlinkOrphans" && ev.Stage == audit.StageOutcome && ev.RunID != "" {
-				sawSweepOutcome = true
-			}
-			if ev.Action == "Lifecycle.ExpireObject" && ev.Bucket == "strict-lc-bucket" && ev.Key == "old.txt" && ev.RunID != "" {
-				if ev.Stage == audit.StageIntent {
-					sawLifecycleIntent = true
-				}
-				if ev.Stage == audit.StageOutcome {
-					sawLifecycleOutcome = true
-				}
-			}
-			if ev.Action == "Backup.Create" && ev.Stage == audit.StageOutcome && ev.RunID != "" && ev.BytesOut > 0 {
-				sawBackupCreate = true
-			}
-		}
-	}
-	if !sawSweepOutcome || !sawLifecycleIntent || !sawLifecycleOutcome || !sawBackupCreate {
-		t.Fatalf("missing system_mutation audit events: sweep=%v lcIntent=%v lcOutcome=%v backup=%v",
-			sawSweepOutcome, sawLifecycleIntent, sawLifecycleOutcome, sawBackupCreate)
 	}
 }
 
@@ -689,58 +592,45 @@ func TestAuditWebhookSinkRoutingAndStatusRedaction(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	allowHTTP := true
 	cases := []struct {
 		name      string
 		logPath   string
 		stdout    bool
 		wantSinks []string
 	}{
-		{
-			name:      "webhook replaces default stdout",
-			wantSinks: []string{"webhook"},
-		},
-		{
-			name:      "webhook plus explicit stdout",
-			stdout:    true,
-			wantSinks: []string{"webhook", "stdout"},
-		},
-		{
-			name:      "file plus webhook plus stdout",
-			logPath:   "audit.jsonl",
-			stdout:    true,
-			wantSinks: []string{"file", "webhook", "stdout"},
-		},
+		{name: "webhook replaces default stdout", wantSinks: []string{"webhook"}},
+		{name: "webhook plus explicit stdout", stdout: true, wantSinks: []string{"webhook", "stdout"}},
+		{name: "file plus webhook plus stdout", logPath: "audit.jsonl", stdout: true, wantSinks: []string{"file", "webhook", "stdout"}},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			var bootBuf, stdoutBuf bytes.Buffer
+			var stdoutBuf testutil.SyncBuffer
 			logPath := ""
 			if tc.logPath != "" {
 				logPath = filepath.Join(dir, tc.logPath)
 			}
 			srv := tests.StartServer(t,
 				tests.WithDataDir(filepath.Join(dir, "data")),
-				tests.WithAudit(snowycfg.AuditConfig{Level: "control", Mode: "best-effort", LogPath: logPath, Stdout: tc.stdout, StdoutWriter: &stdoutBuf, WebhookURL: ts.URL + "/secret-ingest-path", WebhookSecret: "super-secret-signing-key", WebhookToken: "super-secret-bearer-token"}),
-				tests.WithWebhooks([]string{"127.0.0.0/8", "::1/128"}, allowHTTP),
-				tests.WithBootstrapStderr(&bootBuf),
+				tests.WithAudit(snowycfg.AuditConfig{
+					Level:         "control",
+					Mode:          "best-effort",
+					LogPath:       logPath,
+					Stdout:        tc.stdout,
+					StdoutWriter:  &stdoutBuf,
+					WebhookURL:    ts.URL + "/secret-ingest-path",
+					WebhookSecret: "super-secret-signing-key",
+					WebhookToken:  "super-secret-bearer-token",
+				}),
+				tests.WithWebhooks([]string{"127.0.0.0/8", "::1/128"}, true),
 			)
 
-			stRec := doAuditServerJSON(t, srv.Handler, http.MethodGet, "/snowy/api/v1/status", "", nil, nil)
-			if stRec.Code != http.StatusOK {
-				t.Fatalf("status HTTP %d: %s", stRec.Code, stRec.Body.String())
-			}
-			for _, forbidden := range []string{ts.URL, "secret-ingest-path", "super-secret-signing-key", "super-secret-bearer-token"} {
-				if strings.Contains(stRec.Body.String(), forbidden) {
-					t.Fatalf("status leaked %q: %s", forbidden, stRec.Body.String())
-				}
-			}
+			stRec := tests.DoServerJSON(t, srv.Handler, http.MethodGet, "/snowy/api/v1/status", "", nil, nil).
+				AssertStatus(t, http.StatusOK)
+			assertNoSecretsLeaked(t, stRec.Body.String(), ts.URL, "secret-ingest-path", "super-secret-signing-key", "super-secret-bearer-token")
 			var st statushandler.Response
-			if err := json.Unmarshal(stRec.Body.Bytes(), &st); err != nil {
-				t.Fatalf("unmarshal status: %v", err)
-			}
+			stRec.Decode(t, &st)
 			if !slices.Equal(st.Audit.Sinks, tc.wantSinks) {
 				t.Fatalf("status sinks = %v, want %v", st.Audit.Sinks, tc.wantSinks)
 			}
