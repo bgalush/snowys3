@@ -7,7 +7,7 @@ Defines SnowyS3's public GitHub pull request workflow, Conventional Commit and `
 ## Requirements
 
 ### Requirement: Squash-Merged Conventional PRs and Synced Specs
-`main` SHALL require pull requests with Conventional Commit titles (exempting trusted automation bots such as `aikido-autofix[bot]`, `dependabot[bot]`, and `renovate[bot]`), linear squash-merge history, synced `openspec/specs/` updates, and green CI gates (`lint-and-spec`, `test`, `s3-conformance`), fast-passing Go/conformance checks on PRs touching only non-Go/non-CI files while running full checks on all Go/test/CI changes and pushes to `main`.
+`main` SHALL require pull requests with Conventional Commit titles (exempting trusted bots like `aikido-autofix[bot]`, `dependabot[bot]`, `renovate[bot]`), linear squash-merge history, synced `openspec/specs/`, and green CI gates (`lint-and-spec`, `test`, `s3-conformance`), fast-passing Go/conformance checks on PRs touching only non-Go files and non-`ci.yml` workflows while failing safe to full checks on Go/test/`ci.yml` changes, scope errors, and pushes to `main`.
 
 #### Scenario: Non-conventional PR title or unsynced spec fails PR validation
 - **WHEN** a human pull request has an unstructured title or introduces a malformed OpenSpec file
@@ -15,7 +15,7 @@ Defines SnowyS3's public GitHub pull request workflow, Conventional Commit and `
 
 #### Scenario: Trusted automation bot PRs and non-Go PRs pass with minimal gates
 - **WHEN** `aikido-autofix[bot]` opens a workflow-only security fix PR titled `[Aikido] ...` or `release-please` updates `CHANGELOG.md` and `.release-please-manifest.json`
-- **THEN** `Conventional PR Title` passes for the trusted bot author and `lint-and-spec`, `test`, and `s3-conformance` fast-pass cleanly without running Go compilation, race tests, or S3 conformance (while any Go/test/CI change still executes full gates)
+- **THEN** `Conventional PR Title` passes for the trusted bot author and `lint-and-spec`, `test`, and `s3-conformance` fast-pass cleanly without running Go compilation, race tests, or S3 conformance (while any Go, test, or `ci.yml` change or scope-detection failure still executes full gates)
 
 #### Scenario: CI executes pinned linter and vulnerability scanner versions
 - **WHEN** pull request CI runs `.github/workflows/ci.yml`
