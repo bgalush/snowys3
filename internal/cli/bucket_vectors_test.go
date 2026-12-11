@@ -212,10 +212,24 @@ func TestBucketVectorsGetDelete100KeyChunkingAndSinglePageCursor(t *testing.T) {
 		t.Fatalf("get batch sizes = %v, want [100 15]", gotGet)
 	}
 
-	// 2. delete/rm 125 keys chunks into 100 + 25.
-	res = execCLI(nil, append([]string{"bucket", "vectors", "rm", "docs", "--index", "custom", "-o", "json"}, makeNumberedKeys("d", 125)...)...)
-	if res.Code != ExitOK || !strings.Contains(res.Stdout, `"deleted": 125`) {
-		t.Fatalf("rm 125 keys = %+v", res)
+	// 2. delete/rm without -y fails fast with ExitUsage (2) and sends no HTTP requests.
+	res = execCLI(nil, "bucket", "vector", "delete", "docs", "d-001")
+	if res.Code != ExitUsage || !strings.Contains(res.Stderr, "-y") {
+		t.Fatalf("delete without -y = %+v, want ExitUsage naming -y", res)
+	}
+	mock.mu.Lock()
+	if len(mock.deleteBatches) != 0 {
+		mock.mu.Unlock()
+		t.Fatalf("delete without -y sent unexpected HTTP batches: %v", mock.deleteBatches)
+	}
+	mock.mu.Unlock()
+
+	// 3. delete/rm 125 keys with -y chunks into 100 + 25 and returns uniform delete JSON.
+	res = execCLI(nil, append([]string{"bucket", "vectors", "rm", "docs", "--index", "custom", "-y", "-o", "json"}, makeNumberedKeys("d", 125)...)...)
+	var delSummary apiVectorDeleteSummary
+	if res.Code != ExitOK || json.Unmarshal([]byte(res.Stdout), &delSummary) != nil ||
+		!delSummary.Deleted || delSummary.Bucket != "docs" || delSummary.Index != "custom" || delSummary.Count != 125 {
+		t.Fatalf("rm 125 keys = (%+v, parsed=%+v)", res, delSummary)
 	}
 	mock.mu.Lock()
 	gotDel := slices.Clone(mock.deleteBatches)
@@ -224,8 +238,8 @@ func TestBucketVectorsGetDelete100KeyChunkingAndSinglePageCursor(t *testing.T) {
 		t.Fatalf("delete batch sizes = %v, want [100 25]", gotDel)
 	}
 
-	// 3. Single-page --limit prints cursor hint to stderr in table mode and preserves next_cursor in JSON.
-	res = execCLI(nil, "bucket", "vectors", "list", "docs", "--limit", "1", "--prefix", "2026/")
+	// 4. Single-page --limit prints cursor hint to stderr in table mode and preserves next_cursor in JSON.
+	res = execCLI(nil, "bucket", "vector", "list", "docs", "--limit", "1", "--prefix", "2026/")
 	if res.Code != ExitOK || !strings.Contains(res.Stderr, "Next cursor: item-cur-2") {
 		t.Fatalf("list --limit 1 table = %+v", res)
 	}
@@ -236,16 +250,17 @@ func TestBucketVectorsGetDelete100KeyChunkingAndSinglePageCursor(t *testing.T) {
 		t.Fatalf("list query = %q, want return_metadata=false and prefix=2026%%2F", gotQuery)
 	}
 
-	res = execCLI(nil, "bucket", "vectors", "list", "docs", "--limit", "1", "-o", "json")
+	res = execCLI(nil, "bucket", "vector", "list", "docs", "--limit", "1", "-o", "json")
 	var page apiVectorItemsPage
 	if res.Code != ExitOK || json.Unmarshal([]byte(res.Stdout), &page) != nil || page.NextCursor != "item-cur-2" {
 		t.Fatalf("list --limit 1 json = %+v", res)
 	}
 
-	// 4. query toggles --return-distance=false and --return-metadata=false + @- stdin vector.
-	res = execCLI(strings.NewReader("[1, 0]"), "bucket", "vectors", "query", "docs",
+	// 5. query toggles --return-distance=false and --return-metadata=false + @- stdin vector omits DISTANCE/METADATA columns.
+	res = execCLI(strings.NewReader("[1, 0]"), "bucket", "vector", "query", "docs",
 		"--vector", "@-", "--return-distance=false", "--return-metadata=false")
-	if res.Code != ExitOK || !strings.Contains(res.Stdout, "k1") {
+	if res.Code != ExitOK || !strings.Contains(res.Stdout, "k1") ||
+		strings.Contains(res.Stdout, "DISTANCE") || strings.Contains(res.Stdout, "METADATA") {
 		t.Fatalf("query @- = %+v", res)
 	}
 	mock.mu.Lock()
@@ -331,8 +346,9 @@ func TestBucketVectorsLocalFlagValidation(t *testing.T) {
 		{"index create dimension 0", "", []string{"bucket", "vectors", "index", "create", "docs", "--dimension", "0"}, ExitUsage, "dimension"},
 		{"index create dimension >4096", "", []string{"bucket", "vectors", "index", "create", "docs", "--dimension", "4097"}, ExitUsage, "dimension"},
 		{"index create invalid metric", "", []string{"bucket", "vectors", "index", "create", "docs", "--dimension", "3", "--metric", "dot"}, ExitUsage, "metric"},
-		{"index create empty index", "", []string{"bucket", "vectors", "index", "create", "docs", "--index", "", "--dimension", "3"}, ExitUsage, "index"},
-		{"index get positional and flag", "", []string{"bucket", "vectors", "index", "get", "docs", "images", "--index", "default"}, ExitUsage, "not both"},
+		{"index create empty index", "", []string{"bucket", "vector", "index", "create", "docs", "--index", "", "--dimension", "3"}, ExitUsage, "index"},
+		{"index create positional and flag", "", []string{"bucket", "vector", "index", "create", "docs", "images", "--index", "default", "--dimension", "3"}, ExitUsage, "not both"},
+		{"index get positional and flag", "", []string{"bucket", "vector", "index", "get", "docs", "images", "--index", "default"}, ExitUsage, "not both"},
 		{"put missing flags", "", []string{"bucket", "vectors", "put", "docs"}, ExitUsage, "specify -f/--file or inline"},
 		{"put file plus inline", "", []string{"bucket", "vectors", "put", "docs", "-f", "-", "--key", "a"}, ExitUsage, "cannot be combined"},
 		{"put empty stdin", "  \n ", []string{"bucket", "vectors", "put", "docs", "-f", "-"}, ExitUsage, "no items"},
@@ -359,8 +375,77 @@ func TestBucketVectorsLocalFlagValidation(t *testing.T) {
 
 	// Missing Bearer token exits ExitAuth (3) with JSON error envelope.
 	t.Setenv("SNOWY_TOKEN", "")
-	res := execCLI(nil, "bucket", "vectors", "index", "list", "docs", "-o", "json")
+	res := execCLI(nil, "bucket", "vector", "index", "list", "docs", "-o", "json")
 	if res.Code != ExitAuth || res.Stdout != "" || !strings.Contains(res.Stderr, `"code": "unauthorized"`) {
 		t.Fatalf("missing token = %+v", res)
+	}
+}
+
+func TestBucketVectorSingularPositionalCreateQuietAndColumns(t *testing.T) {
+	var createdName string
+	setupVectorMockEnv(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/snowy/api/v1/buckets/docs/vectors/indexes":
+			var in vectors.CreateIndexInput
+			_ = json.Unmarshal(body, &in)
+			createdName = in.Name
+			_ = json.NewEncoder(w).Encode(apiVectorIndex{
+				BucketName:     "docs",
+				Name:           in.Name,
+				DataType:       "float32",
+				Dimension:      in.Dimension,
+				DistanceMetric: in.DistanceMetric,
+				IndexMode:      "exact",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/snowy/api/v1/buckets/docs/vectors/indexes/images":
+			_ = json.NewEncoder(w).Encode(apiVectorIndex{BucketName: "docs", Name: "images", DataType: "float32", Dimension: 4, DistanceMetric: "cosine", IndexMode: "exact"})
+		case r.Method == http.MethodDelete && r.URL.Path == "/snowy/api/v1/buckets/docs/vectors/indexes/images":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/get"):
+			_, _ = w.Write([]byte(`{"items":[{"key":"k1","object_key":"doc.pdf","version_id":"v9","content_hash":"sha256:abc","updated_at":"2026-12-10T20:00:00Z"}]}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/query"):
+			_, _ = w.Write([]byte(`{"items":[{"key":"k1","distance":0.125,"object_key":"doc.pdf","content_hash":"sha256:abc","metadata":{"tag":"a"}}]}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/delete"):
+			_, _ = w.Write([]byte(`{"deleted":1}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	// Positional [index] on index create.
+	res := execCLI(nil, "bucket", "vector", "index", "create", "docs", "images", "--dimension", "4", "--metric", "cosine")
+	if res.Code != ExitOK || createdName != "images" || !strings.Contains(res.Stdout, "images") {
+		t.Fatalf("index create positional = (%+v, name=%q)", res, createdName)
+	}
+
+	// index get -q prints index name; index delete -y -q is silent and JSON has boolean deleted: true.
+	if res := execCLI(nil, "bucket", "vector", "index", "get", "docs", "images", "-q"); res.Code != ExitOK || strings.TrimSpace(res.Stdout) != "images" {
+		t.Fatalf("index get -q = %+v", res)
+	}
+	if res := execCLI(nil, "bucket", "vector", "index", "delete", "docs", "images", "-y", "-q"); res.Code != ExitOK || res.Stdout != "" {
+		t.Fatalf("index delete -y -q = %+v", res)
+	}
+	var idxDel map[string]any
+	if res := execCLI(nil, "bucket", "vector", "index", "delete", "docs", "images", "-y", "-o", "json"); res.Code != ExitOK ||
+		json.Unmarshal([]byte(res.Stdout), &idxDel) != nil || idxDel["deleted"] != true || idxDel["bucket"] != "docs" || idxDel["index"] != "images" {
+		t.Fatalf("index delete json = (%+v, %+v)", res, idxDel)
+	}
+
+	// vector get renders VERSION_ID and CONTENT_HASH when populated; vector delete -y -q is silent.
+	if res := execCLI(nil, "bucket", "vector", "get", "docs", "k1"); res.Code != ExitOK ||
+		!strings.Contains(res.Stdout, "VERSION_ID") || !strings.Contains(res.Stdout, "v9") ||
+		!strings.Contains(res.Stdout, "CONTENT_HASH") || !strings.Contains(res.Stdout, "sha256:abc") {
+		t.Fatalf("vector get table = %+v", res)
+	}
+	if res := execCLI(nil, "bucket", "vector", "delete", "docs", "k1", "-y", "-q"); res.Code != ExitOK || res.Stdout != "" {
+		t.Fatalf("vector delete -y -q = %+v", res)
+	}
+
+	// vector query includes DISTANCE, CONTENT_HASH, METADATA by default.
+	if res := execCLI(nil, "bucket", "vector", "query", "docs", "--vector", "[1,0,0,0]"); res.Code != ExitOK ||
+		!strings.Contains(res.Stdout, "DISTANCE") || !strings.Contains(res.Stdout, "CONTENT_HASH") ||
+		!strings.Contains(res.Stdout, "METADATA") || !strings.Contains(res.Stdout, "sha256:abc") {
+		t.Fatalf("vector query table = %+v", res)
 	}
 }

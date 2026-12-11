@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -79,7 +81,7 @@ func TestEncryptionFlagValidationAndRedaction(t *testing.T) {
 		{"cp invalid sse-c-key redacts", []string{"s3", "cp", "--sse-c-key", ssecLeak, localFile, "s3://bkt/a"}, "invalid --sse-c-key", ssecLeak},
 		{"stat sse-c-key and file conflict", []string{"s3", "stat", "--sse-c-key", b64Key, "--sse-c-key-file", rawFile, "s3://bkt/a"}, "mutually exclusive", ""},
 		{"stat invalid sse-c-key redacts", []string{"s3", "stat", "--sse-c-key", ssecLeak, "s3://bkt/a"}, "invalid --sse-c-key", ssecLeak},
-		{"bucket encryption delete -y guard", []string{"bucket", "encryption", "delete", "bkt"}, "-y", ""},
+		{"bucket encryption delete auth before confirm", []string{"bucket", "encryption", "delete", "bkt"}, "authentication token", ""},
 	}
 
 	for _, tc := range cases {
@@ -306,5 +308,46 @@ func TestOfflineRotateKeyPropagatesTightenPermissionsError(t *testing.T) {
 	}
 	if info, err := os.Lstat(srcDBPath); err != nil || info.Mode().Perm() != 0o644 {
 		t.Fatalf("--dry-run mutated file mode: err=%v perm=%#o", err, info.Mode().Perm())
+	}
+}
+
+func TestBucketEncryptionDisableAuthOrderingAndDeleteJSON(t *testing.T) {
+	isolateHome(t)
+
+	var deleteCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && r.URL.Path == "/snowy/api/v1/buckets/vault/encryption" {
+			deleteCalls++
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	// 1. Unauthenticated disable fails with ExitAuth before ConfirmDestructive.
+	t.Setenv("SNOWY_ADDR", srv.URL)
+	t.Setenv("SNOWY_TOKEN", "")
+	if res := execCLI(nil, "bucket", "encryption", "disable", "vault"); res.Code != ExitAuth {
+		t.Fatalf("unauthenticated disable = %+v, want ExitAuth", res)
+	}
+
+	// 2. Authenticated disable without -y fails with ExitUsage naming -y and sends no DELETE.
+	t.Setenv("SNOWY_TOKEN", "test-token")
+	if res := execCLI(nil, "bucket", "encryption", "disable", "vault"); res.Code != ExitUsage || !strings.Contains(res.Stderr, "-y") || deleteCalls != 0 {
+		t.Fatalf("authenticated disable without -y = (%+v, deleteCalls=%d)", res, deleteCalls)
+	}
+
+	// 3. Authenticated disable -y -o json emits uniform {"deleted": true, "disabled": true, "bucket": "vault"}.
+	res := execCLI(nil, "bucket", "encryption", "disable", "vault", "-y", "-o", "json")
+	var payload map[string]any
+	if res.Code != ExitOK || json.Unmarshal([]byte(res.Stdout), &payload) != nil ||
+		payload["deleted"] != true || payload["disabled"] != true || payload["bucket"] != "vault" {
+		t.Fatalf("disable json = (%+v, %+v)", res, payload)
+	}
+
+	// 4. disable -y -q is silent.
+	if res := execCLI(nil, "bucket", "encryption", "disable", "vault", "-y", "-q"); res.Code != ExitOK || res.Stdout != "" {
+		t.Fatalf("disable -y -q = %+v", res)
 	}
 }

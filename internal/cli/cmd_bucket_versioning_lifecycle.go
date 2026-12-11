@@ -193,6 +193,9 @@ func newBucketLifecycleGetCmd() *cobra.Command {
 				return nil
 			}
 
+			if res.Rules == nil {
+				res.Rules = []lifecycle.Rule{}
+			}
 			outFmt := OutputFormat(format)
 			if outFmt != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), outFmt, res)
@@ -207,17 +210,7 @@ func newBucketLifecycleGetCmd() *cobra.Command {
 				}
 				return WriteQuietList(cmd.OutOrStdout(), ids)
 			}
-
-			rows := make([][]string, len(res.Rules))
-			for i, r := range res.Rules {
-				rows[i] = []string{
-					sanitizeDisplayText(r.ID),
-					string(r.Status),
-					sanitizeDisplayText(formatLifecycleFilterSummary(r.Filter)),
-					sanitizeDisplayText(formatLifecycleActionsSummary(r)),
-				}
-			}
-			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"ID", "STATUS", "FILTER", "ACTIONS"}, rows)
+			return renderBucketLifecycleRules(cmd, res.Rules)
 		},
 	}
 
@@ -260,14 +253,19 @@ func newBucketLifecycleSetCmd() *cobra.Command {
 				return err
 			}
 
+			if res.Rules == nil {
+				res.Rules = []lifecycle.Rule{}
+			}
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, res)
 			}
 			if cfg.Quiet {
 				return nil
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Updated lifecycle configuration for bucket %s.\n", sanitizeDisplayText(args[0]))
-			return err
+			if len(res.Rules) == 0 {
+				return WriteEmptyList(cmd, OutputTable, "lifecycle rules")
+			}
+			return renderBucketLifecycleRules(cmd, res.Rules)
 		},
 	}
 
@@ -464,9 +462,22 @@ func readLifecycleConfigInput(cmd *cobra.Command, filePath string) (lifecycle.Co
 	return norm, nil
 }
 
+func renderBucketLifecycleRules(cmd *cobra.Command, rules []lifecycle.Rule) error {
+	rows := make([][]string, len(rules))
+	for i, r := range rules {
+		rows[i] = []string{
+			sanitizeDisplayText(r.ID),
+			string(r.Status),
+			sanitizeDisplayText(formatLifecycleFilterSummary(r.Filter)),
+			sanitizeDisplayText(formatLifecycleActionsSummary(r)),
+		}
+	}
+	return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"ID", "STATUS", "FILTER", "ACTIONS"}, rows)
+}
+
 func formatLifecycleFilterSummary(f lifecycle.Filter) string {
 	if f.IsEmpty() {
-		return "(all)"
+		return "-"
 	}
 	var parts []string
 	if f.Prefix != "" {
@@ -482,7 +493,7 @@ func formatLifecycleFilterSummary(f lifecycle.Filter) string {
 		parts = append(parts, fmt.Sprintf("size<%d", *f.ObjectSizeLessThan))
 	}
 	if len(parts) == 0 {
-		return "(all)"
+		return "-"
 	}
 	return strings.Join(parts, ", ")
 }

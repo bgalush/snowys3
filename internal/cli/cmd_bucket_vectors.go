@@ -94,23 +94,25 @@ type apiVectorDeleteResponse struct {
 }
 
 type apiVectorDeleteSummary struct {
+	Deleted bool   `json:"deleted" yaml:"deleted"`
 	Bucket  string `json:"bucket" yaml:"bucket"`
 	Index   string `json:"index" yaml:"index"`
-	Deleted int    `json:"deleted" yaml:"deleted"`
+	Count   int    `json:"count" yaml:"count"`
 }
 
 func newBucketVectorsCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "vectors",
-		Short: "Manage per-bucket vector indexes and run similarity queries",
+		Use:     "vector",
+		Aliases: []string{"vectors"},
+		Short:   "Manage per-bucket vector indexes and run similarity queries",
 		Long: "Create and manage per-bucket named vector indexes (backed by pure-Go sqlite-vec)\n" +
 			"and upsert, inspect, list, delete, or similarity-query float32 embeddings via\n" +
 			"the Control-Plane API using Bearer authentication.\n\n" +
 			"Commands target the 'default' index unless overridden via --index (or positional\n" +
-			"[index] on index get/delete).",
-		Example: "  snowy bucket vectors index create docs --dimension 768 --metric cosine\n" +
-			"  snowy bucket vectors put docs -f embeddings.jsonl\n" +
-			"  snowy bucket vectors query docs --vector '[0.1, 0.2, 0.3]' --top-k 5 --filter '{\"category\":\"tax\"}'",
+			"[index] on index create/get/delete).",
+		Example: "  snowy bucket vector index create docs --dimension 768 --metric cosine\n" +
+			"  snowy bucket vector put docs -f embeddings.jsonl\n" +
+			"  snowy bucket vector query docs --vector '[0.1, 0.2, 0.3]' --top-k 5 --filter '{\"category\":\"tax\"}'",
 	}
 	cmd.AddCommand(
 		newBucketVectorsIndexCmd(),
@@ -129,10 +131,11 @@ func newBucketVectorsIndexCmd() *cobra.Command {
 		Short: "Create, inspect, list, and delete named vector indexes on a bucket",
 		Long: "Manage named vector index definitions on a storage bucket via\n" +
 			"/snowy/api/v1/buckets/{bucket}/vectors/indexes.",
-		Example: "  snowy bucket vectors index create docs --dimension 768 --metric cosine\n" +
-			"  snowy bucket vectors index list docs\n" +
-			"  snowy bucket vectors index get docs default\n" +
-			"  snowy bucket vectors index delete docs default -y",
+		Example: "  snowy bucket vector index create docs --dimension 768 --metric cosine\n" +
+			"  snowy bucket vector index create media images --dimension 1536 --metric euclidean\n" +
+			"  snowy bucket vector index list docs\n" +
+			"  snowy bucket vector index get docs default\n" +
+			"  snowy bucket vector index delete docs default -y",
 	}
 	cmd.AddCommand(
 		newBucketVectorsIndexCreateCmd(),
@@ -152,18 +155,19 @@ func newBucketVectorsIndexCreateCmd() *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "create <bucket>",
+		Use:   "create <bucket> [index]",
 		Short: "Create a named vector index on a bucket",
 		Long: "Create a per-bucket float32 vector index with an immutable dimension (1..4096),\n" +
-			"distance metric (cosine or euclidean), and optional non-filterable metadata keys.",
-		Example: "  snowy bucket vectors index create docs --dimension 768 --metric cosine\n" +
-			"  snowy bucket vectors index create media --index images --dimension 1536 --metric euclidean --non-filterable-key raw_text",
-		Args:              cobra.ExactArgs(1),
+			"distance metric (cosine or euclidean), and optional non-filterable metadata keys.\n" +
+			"Targets 'default' unless [index] or --index is provided.",
+		Example: "  snowy bucket vector index create docs --dimension 768 --metric cosine\n" +
+			"  snowy bucket vector index create media images --dimension 1536 --metric euclidean --non-filterable-key raw_text",
+		Args:              cobra.RangeArgs(1, 2),
 		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name := strings.TrimSpace(indexName)
-			if name == "" {
-				return usageError("--index must not be empty")
+			name, err := resolveIndexNameArg(cmd, args, indexName)
+			if err != nil {
+				return err
 			}
 			if !cmd.Flags().Changed("dimension") {
 				return usageErrorf("--dimension is required (%d..%d)", vectors.MinDimension, vectors.MaxDimension)
@@ -224,9 +228,9 @@ func newBucketVectorsIndexListCmd() *cobra.Command {
 		Short:   "List vector indexes on a bucket",
 		Long: "List vector indexes configured on a bucket. Auto-paginates all indexes by default;\n" +
 			"pass --limit or --cursor to fetch a single page.",
-		Example: "  snowy bucket vectors index list docs\n" +
-			"  snowy bucket vectors index ls docs -q\n" +
-			"  snowy bucket vectors index list docs --limit 50 -o json",
+		Example: "  snowy bucket vector index list docs\n" +
+			"  snowy bucket vector index ls docs -q\n" +
+			"  snowy bucket vector index list docs --limit 50 -o json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -299,9 +303,9 @@ func newBucketVectorsIndexGetCmd() *cobra.Command {
 		Short: "Get metadata and vector count for a vector index",
 		Long: "Fetch configuration, immutable schema, and vector count for a bucket vector index.\n" +
 			"Targets 'default' unless [index] or --index is provided.",
-		Example: "  snowy bucket vectors index get docs\n" +
-			"  snowy bucket vectors index get docs images\n" +
-			"  snowy bucket vectors index get docs --index images -o json",
+		Example: "  snowy bucket vector index get docs\n" +
+			"  snowy bucket vector index get docs images\n" +
+			"  snowy bucket vector index get docs --index images -o json",
 		Args:              cobra.RangeArgs(1, 2),
 		ValidArgsFunction: completeBucketThenVectorIndex,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -320,6 +324,10 @@ func newBucketVectorsIndexGetCmd() *cobra.Command {
 			}
 			if idx.BucketName == "" {
 				idx.BucketName = args[0]
+			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), idx.Name)
+				return err
 			}
 			return renderVectorIndexDetail(cmd, cfg.Output, idx)
 		},
@@ -343,8 +351,8 @@ func newBucketVectorsIndexDeleteCmd() *cobra.Command {
 		Long: "Permanently delete a named vector index and all vectors stored in it.\n" +
 			"Targets 'default' unless [index] or --index is provided. Prompts for\n" +
 			"confirmation on an interactive TTY unless -y/--yes is passed.",
-		Example: "  snowy bucket vectors index delete docs -y\n" +
-			"  snowy bucket vectors index rm docs images -y -o json",
+		Example: "  snowy bucket vector index delete docs -y\n" +
+			"  snowy bucket vector index rm docs images -y -o json",
 		Args:              cobra.RangeArgs(1, 2),
 		ValidArgsFunction: completeBucketThenVectorIndex,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -405,9 +413,9 @@ func newBucketVectorsPutCmd() *cobra.Command {
 			"Supply either -f/--file (<path> or '-' for stdin) accepting JSON ({\"items\":[...]},\n" +
 			"[...], or single {...}) or JSONL (one JSON object per line, automatically chunked\n" +
 			"into batches of up to 500 items), or inline single-item flags (--key and --vector).",
-		Example: "  snowy bucket vectors put docs -f embeddings.jsonl\n" +
-			"  cat batch.jsonl | snowy bucket vectors put docs -f -\n" +
-			"  snowy bucket vectors put docs --key doc-1#0 --vector '[0.1, 0.2, 0.3]' --metadata '{\"category\":\"tax\"}' --object-key report.pdf",
+		Example: "  snowy bucket vector put docs -f embeddings.jsonl\n" +
+			"  cat batch.jsonl | snowy bucket vector put docs -f -\n" +
+			"  snowy bucket vector put docs --key doc-1#0 --vector '[0.1, 0.2, 0.3]' --metadata '{\"category\":\"tax\"}' --object-key report.pdf",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -524,8 +532,8 @@ func newBucketVectorsGetCmd() *cobra.Command {
 		Short: "Fetch vector items by key from a bucket vector index",
 		Long: "Fetch one or more stored vector items by key via\n" +
 			"POST /snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/get.",
-		Example: "  snowy bucket vectors get docs --key doc-1#0 --key doc-1#1\n" +
-			"  snowy bucket vectors get docs doc-1#0 --return-vector -o json",
+		Example: "  snowy bucket vector get docs --key doc-1#0 --key doc-1#1\n" +
+			"  snowy bucket vector get docs doc-1#0 --return-vector -o json",
 		Args:              cobra.MinimumNArgs(1),
 		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -573,7 +581,7 @@ func newBucketVectorsGetCmd() *cobra.Command {
 				}
 				return WriteQuietList(cmd.OutOrStdout(), ids)
 			}
-			return renderVectorItemsTable(cmd, allItems, returnVector, returnMetadata, false)
+			return renderVectorItemsTable(cmd, allItems, returnVector, returnMetadata, true)
 		},
 	}
 
@@ -600,9 +608,9 @@ func newBucketVectorsListCmd() *cobra.Command {
 		Short:   "List vector items in a bucket vector index",
 		Long: "List stored vector keys in a bucket vector index ordered by key.\n" +
 			"Auto-paginates all pages by default; pass --limit or --cursor to fetch a single page.",
-		Example: "  snowy bucket vectors list docs\n" +
-			"  snowy bucket vectors ls docs --prefix doc-1# -q\n" +
-			"  snowy bucket vectors list docs --limit 100 --return-metadata -o json",
+		Example: "  snowy bucket vector list docs\n" +
+			"  snowy bucket vector ls docs --prefix doc-1# -q\n" +
+			"  snowy bucket vector list docs --limit 100 --return-metadata -o json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -696,6 +704,7 @@ func newBucketVectorsDeleteCmd() *cobra.Command {
 	var (
 		indexFlag string
 		keysFlag  []string
+		yes       bool
 	)
 
 	cmd := &cobra.Command{
@@ -703,9 +712,10 @@ func newBucketVectorsDeleteCmd() *cobra.Command {
 		Aliases: []string{"rm"},
 		Short:   "Delete vector items by key from a bucket vector index",
 		Long: "Delete one or more vector items by key via\n" +
-			"POST /snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/delete.",
-		Example: "  snowy bucket vectors delete docs --key doc-1#0\n" +
-			"  snowy bucket vectors rm docs doc-1#0 doc-1#1 -o json",
+			"POST /snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/delete.\n" +
+			"Prompts for confirmation on an interactive TTY unless -y/--yes is passed.",
+		Example: "  snowy bucket vector delete docs --key doc-1#0 -y\n" +
+			"  snowy bucket vector rm docs doc-1#0 doc-1#1 -y -o json",
 		Args:              cobra.MinimumNArgs(1),
 		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -722,6 +732,14 @@ func newBucketVectorsDeleteCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			keyNoun := "vectors"
+			if len(keys) == 1 {
+				keyNoun = "vector"
+			}
+			prompt := fmt.Sprintf("Delete %d %s from %q/%q?", len(keys), keyNoun, args[0], indexName)
+			if err := ConfirmDestructive(cmd, yes, prompt); err != nil {
+				return err
+			}
 
 			path := bucketVectorIndexPath(args[0], indexName) + "/delete"
 			var totalDeleted int
@@ -736,9 +754,10 @@ func newBucketVectorsDeleteCmd() *cobra.Command {
 
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, apiVectorDeleteSummary{
+					Deleted: true,
 					Bucket:  args[0],
 					Index:   indexName,
-					Deleted: totalDeleted,
+					Count:   totalDeleted,
 				})
 			}
 			if cfg.Quiet {
@@ -756,6 +775,7 @@ func newBucketVectorsDeleteCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name (defaults to 'default')")
 	cmd.Flags().StringArrayVar(&keysFlag, "key", nil, "Vector key to delete (repeatable; may also be passed positionally)")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	_ = cmd.RegisterFlagCompletionFunc("index", completeBucketVectorIndexFlag)
 	return cmd
 }
@@ -779,9 +799,9 @@ func newBucketVectorsQueryCmd() *cobra.Command {
 		Long: "Find the top-K nearest vectors in a bucket vector index using a query float32\n" +
 			"embedding, optional AWS-aligned JSON metadata pre-filter, and optional inclusive\n" +
 			"maximum distance cutoff.",
-		Example: "  snowy bucket vectors query docs --vector '[0.1, 0.2, 0.3]' --top-k 5\n" +
-			"  snowy bucket vectors query docs --vector-file query.json --max-distance 0.25 --filter '{\"category\":\"tax\"}' -o json\n" +
-			"  snowy bucket vectors query docs --vector @- --top-k 10 -q < query.json",
+		Example: "  snowy bucket vector query docs --vector '[0.1, 0.2, 0.3]' --top-k 5\n" +
+			"  snowy bucket vector query docs --vector-file query.json --max-distance 0.25 --filter '{\"category\":\"tax\"}' -o json\n" +
+			"  snowy bucket vector query docs --vector @- --top-k 10 -q < query.json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -841,7 +861,7 @@ func runBucketVectorsQuery(
 		}
 		return WriteQuietList(cmd.OutOrStdout(), ids)
 	}
-	return renderVectorQueryTable(cmd, resp.Items, returnVector)
+	return renderVectorQueryTable(cmd, resp.Items, returnVector, returnMetadata, returnDistance)
 }
 
 func buildVectorQueryPayload(
@@ -1331,9 +1351,13 @@ func renderVectorItemsListTable(cmd *cobra.Command, quiet bool, items []apiVecto
 }
 
 func renderVectorItemsTable(cmd *cobra.Command, items []apiVectorItem, showVector, showMetadata, showVersionID bool) error {
+	showContentHash := hasVectorItemContentHash(items)
 	headers := []string{"KEY", "OBJECT_KEY"}
 	if showVersionID {
 		headers = append(headers, "VERSION_ID")
+	}
+	if showContentHash {
+		headers = append(headers, "CONTENT_HASH")
 	}
 	headers = append(headers, "UPDATED")
 	if showMetadata {
@@ -1352,6 +1376,9 @@ func renderVectorItemsTable(cmd *cobra.Command, items []apiVectorItem, showVecto
 		if showVersionID {
 			row = append(row, displayOptionalText(item.VersionID))
 		}
+		if showContentHash {
+			row = append(row, displayOptionalText(item.ContentHash))
+		}
 		row = append(row, FormatTimestamp(item.UpdatedAt))
 		if showMetadata {
 			row = append(row, formatMetadataSummary(item.Metadata))
@@ -1364,22 +1391,48 @@ func renderVectorItemsTable(cmd *cobra.Command, items []apiVectorItem, showVecto
 	return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), headers, rows)
 }
 
-func renderVectorQueryTable(cmd *cobra.Command, hits []apiVectorQueryHit, showVector bool) error {
-	headers := []string{"KEY", "DISTANCE", "OBJECT_KEY", "METADATA"}
+func hasVectorItemContentHash(items []apiVectorItem) bool {
+	for _, item := range items {
+		if item.ContentHash != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func renderVectorQueryTable(cmd *cobra.Command, hits []apiVectorQueryHit, showVector, showMetadata, showDistance bool) error {
+	showContentHash := hasVectorQueryContentHash(hits)
+	headers := []string{"KEY"}
+	if showDistance {
+		headers = append(headers, "DISTANCE")
+	}
+	headers = append(headers, "OBJECT_KEY")
+	if showContentHash {
+		headers = append(headers, "CONTENT_HASH")
+	}
+	if showMetadata {
+		headers = append(headers, "METADATA")
+	}
 	if showVector {
 		headers = append(headers, "VECTOR")
 	}
+
 	rows := make([][]string, len(hits))
 	for i, hit := range hits {
-		dist := "-"
-		if hit.Distance != nil {
-			dist = fmt.Sprintf("%.6f", *hit.Distance)
+		row := []string{sanitizeDisplayText(hit.Key)}
+		if showDistance {
+			dist := "-"
+			if hit.Distance != nil {
+				dist = fmt.Sprintf("%.6f", *hit.Distance)
+			}
+			row = append(row, dist)
 		}
-		row := []string{
-			sanitizeDisplayText(hit.Key),
-			dist,
-			displayOptionalText(hit.ObjectKey),
-			formatMetadataSummary(hit.Metadata),
+		row = append(row, displayOptionalText(hit.ObjectKey))
+		if showContentHash {
+			row = append(row, displayOptionalText(hit.ContentHash))
+		}
+		if showMetadata {
+			row = append(row, formatMetadataSummary(hit.Metadata))
 		}
 		if showVector {
 			row = append(row, formatVectorSummary(hit.Vector))
@@ -1387,6 +1440,15 @@ func renderVectorQueryTable(cmd *cobra.Command, hits []apiVectorQueryHit, showVe
 		rows[i] = row
 	}
 	return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), headers, rows)
+}
+
+func hasVectorQueryContentHash(hits []apiVectorQueryHit) bool {
+	for _, hit := range hits {
+		if hit.ContentHash != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func displayOptionalText(s string) string {
