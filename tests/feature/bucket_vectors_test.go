@@ -734,3 +734,40 @@ func TestBucketVectorsAuditLevelFiltering(t *testing.T) {
 		t.Fatalf("oversized /put via server.Handler = %d, want 413 (body=%s)", rec.Code, rec.Body.String())
 	}
 }
+
+func TestBucketVectorsHighDimensionPutAndQueryExceedDefaultFieldLimit(t *testing.T) {
+	t.Parallel()
+
+	client := tests.New(t)
+	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "vec-hidim-admin" })
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{
+		"name": "hidim-vec", "storage_type": "memory",
+	}).AssertCreated()
+
+	// 1536-dimensional embeddings exceed go.laravel.com's default 1000-field JSON
+	// limit on both single-vector /query and multi-vector /put payloads.
+	const dim = 1536
+	const base = "/snowy/api/v1/buckets/hidim-vec/vectors/indexes"
+	client.ActingAs(&admin).PostJSON(base, map[string]any{
+		"name": "default", "dimension": dim, "distance_metric": "cosine",
+	}).AssertCreated()
+
+	v1 := make([]float32, dim)
+	v2 := make([]float32, dim)
+	v1[0] = 1
+	v2[dim-1] = 1
+
+	client.ActingAs(&admin).PostJSON(base+"/default/put", map[string]any{
+		"items": []map[string]any{
+			{"key": "doc-a#0", "vector": v1, "metadata": map[string]any{"topic": "alpha"}},
+			{"key": "doc-b#0", "vector": v2, "metadata": map[string]any{"topic": "beta"}},
+		},
+	}).AssertOK().AssertJSONPath("upserted", 2)
+
+	client.ActingAs(&admin).PostJSON(base+"/default/query", map[string]any{
+		"vector": v1,
+		"top_k":  2,
+	}).AssertOK().
+		AssertJSONCount("items", 2).
+		AssertJSONPath("items.0.key", "doc-a#0")
+}

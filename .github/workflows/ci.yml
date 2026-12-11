@@ -283,6 +283,39 @@ jobs:
             npx --yes @fission-ai/openspec@2.3.0 validate --all --strict
           fi
 
+      - name: Ensure ruff and ty match mise.toml
+        if: steps.scope.outputs.run_go == 'true'
+        run: |
+          for tool in ruff ty; do
+            want=$(awk -F'"' -v t="$tool" '$1 ~ "^" t "[[:space:]]*=[[:space:]]*$" { print $2; exit }' mise.toml)
+            if [ -z "$want" ]; then
+              echo "ERROR: failed to parse ${tool} version from mise.toml" >&2
+              exit 1
+            fi
+            want_re=$(printf '%s' "$want" | sed 's/\./\\./g')
+            if command -v "$tool" >/dev/null 2>&1 && "$tool" --version 2>/dev/null | grep -Eq "(^|[^0-9])${want_re}([^0-9]|$)"; then
+              echo "Using pre-baked ${tool} ${want}"
+            elif command -v mise >/dev/null 2>&1; then
+              echo "Installing ${tool}@${want} via mise..."
+              mise install "${tool}@${want}"
+              tool_bin=$(mise x "${tool}@${want}" -- which "$tool")
+              echo "$(dirname "$tool_bin")" >> "$GITHUB_PATH"
+            else
+              echo "ERROR: ${tool} ${want} not found and mise is unavailable" >&2
+              exit 1
+            fi
+          done
+
+      - name: Run Python formatting, lint, complexity, type-check, and unit tests
+        if: steps.scope.outputs.run_go == 'true'
+        env:
+          PYTHONPATH: tests/conformance
+        run: |
+          ruff format --check tests/conformance
+          ruff check tests/conformance
+          ty check
+          python3 -m unittest discover -s tests/conformance -p 'test_*.py'
+
   test:
     name: Test (Go Race)
     needs: changes
@@ -439,13 +472,14 @@ jobs:
       - name: Run Tigris S3 compatibility suite and enforce pass-list ratchet
         if: steps.scope.outputs.run_conformance == 'true'
         env:
+          PYTHONPATH: tests/conformance
           SNOWY_BIN: ./target/snowy
           PASSLIST_FILE: tests/conformance/tigris_passlist.txt
           TIGRIS_SUITE_REF: 1f5a825b1c0d91c74cdb7bd31d50b38f47deabd3
           TIGRIS_BIN: /home/runner/.local/bin/tigris-s3-compat
           TIGRIS_BIN_REF_FILE: /home/runner/.local/share/tigris-s3-compat.ref
           RESULTS_OUT: target/tigris-results.json
-        run: ./tests/conformance/run_tigris.sh
+        run: python3 -m snowy_conformance tigris
 
       - name: Upload Tigris compatibility report
         if: always() && steps.scope.outputs.run_conformance == 'true'
@@ -479,5 +513,6 @@ jobs:
       - name: Run Litestream replication and restore E2E suite
         if: steps.scope.outputs.run_conformance == 'true'
         env:
+          PYTHONPATH: tests/conformance
           SNOWY_BIN: ./target/snowy
-        run: ./tests/conformance/run_litestream.sh
+        run: python3 -m snowy_conformance litestream

@@ -54,13 +54,14 @@ jobs:
 
       - name: Run pinned Ceph s3-tests suite
         env:
+          PYTHONPATH: tests/conformance
           STORAGE_BACKEND: ${{ matrix.backend }}
           SNOWY_BIN: ./target/snowy
           EXCLUSIONS_FILE: tests/conformance/ceph_s3_tests_exclusions.txt
           # Pinned to final archived master commit of ceph/s3-tests.
           CEPH_S3TESTS_REF: 5b3987116eca0b4b8fa57d6b10f3db57bab196b6
           JUNIT_OUT: target/ceph-s3tests-${{ matrix.backend }}.xml
-        run: ./tests/conformance/run_ceph_s3tests.sh
+        run: python3 -m snowy_conformance ceph
 
       - name: Upload Ceph s3-tests JUnit report
         if: always()

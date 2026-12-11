@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime
-import importlib
 import sys
 import types
 import unittest
@@ -108,7 +107,7 @@ class _FakeS3Client:
         self.calls.append(("delete_objects", kwargs))
         bypass = bool(kwargs.get("BypassGovernanceRetention", False))
         errors: list[dict[str, str]] = []
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.UTC)
         for obj in kwargs["Delete"]["Objects"]:
             key = obj["Key"]
             vid = obj.get("VersionId", "")
@@ -134,9 +133,7 @@ class _FakeS3Client:
                 errors.append(err)
                 continue
             self.versions = [
-                v
-                for v in self.versions
-                if not (v["Key"] == key and v.get("VersionId", "") == vid)
+                v for v in self.versions if not (v["Key"] == key and v.get("VersionId", "") == vid)
             ]
             self.delete_markers = [
                 m
@@ -204,18 +201,14 @@ class SnowyNukeBucketTests(unittest.TestCase):
 
         self.assertTrue(client.bucket_deleted)
         self.assertEqual(client.legal_holds[("held", "v1")], "OFF")
-        put_calls = [
-            kw for name, kw in client.calls if name == "put_object_legal_hold"
-        ]
+        put_calls = [kw for name, kw in client.calls if name == "put_object_legal_hold"]
         self.assertEqual(len(put_calls), 1)
         self.assertEqual(put_calls[0]["LegalHold"], {"Status": "OFF"})
 
     def test_short_compliance_lock_waits_and_deletes(self) -> None:
         client = _FakeS3Client()
         client.versions = [{"Key": "comp", "VersionId": "v1"}]
-        soon = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
-            seconds=2
-        )
+        soon = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=2)
         client.compliance_until[("comp", "v1")] = soon
 
         def _fake_sleep(seconds: float) -> None:
@@ -223,7 +216,7 @@ class SnowyNukeBucketTests(unittest.TestCase):
             self.assertLessEqual(seconds, 5)
             # Simulate time passing past RetainUntilDate.
             client.compliance_until[("comp", "v1")] = datetime.datetime.now(
-                datetime.timezone.utc
+                datetime.UTC
             ) - datetime.timedelta(seconds=1)
 
         with mock.patch.object(plugin.time, "sleep", side_effect=_fake_sleep) as sleep:
@@ -235,14 +228,14 @@ class SnowyNukeBucketTests(unittest.TestCase):
     def test_long_compliance_lock_raises_without_sleeping(self) -> None:
         client = _FakeS3Client()
         client.versions = [{"Key": "long", "VersionId": "v1"}]
-        far_future = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
-            days=30
-        )
+        far_future = datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=30)
         client.compliance_until[("long", "v1")] = far_future
 
-        with mock.patch.object(plugin.time, "sleep") as sleep:
-            with self.assertRaises(RuntimeError) as ctx:
-                plugin.snowy_nuke_bucket(client, "long-bucket")
+        with (
+            mock.patch.object(plugin.time, "sleep") as sleep,
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            plugin.snowy_nuke_bucket(client, "long-bucket")
 
         sleep.assert_not_called()
         self.assertIn("not waiting for bucket cleanup", str(ctx.exception))
@@ -287,16 +280,16 @@ class SnowyNukeBucketTests(unittest.TestCase):
         ]
         deselected_calls: list[list[str]] = []
         config = types.SimpleNamespace(
-            getoption=lambda name: [
-                "s3tests/functional/test_s3.py::test_copy_part_enc[sse-s3-sse-c-STANDARD-STANDARD-8388608]",
-                "s3tests/functional/test_s3.py::test_copy_part_enc[sse-c-sse-c-STANDARD-STANDARD-8388608]",
-            ]
-            if name == "--snowy-deselect-exact"
-            else [],
+            getoption=lambda name: (
+                [
+                    "s3tests/functional/test_s3.py::test_copy_part_enc[sse-s3-sse-c-STANDARD-STANDARD-8388608]",
+                    "s3tests/functional/test_s3.py::test_copy_part_enc[sse-c-sse-c-STANDARD-STANDARD-8388608]",
+                ]
+                if name == "--snowy-deselect-exact"
+                else []
+            ),
             hook=types.SimpleNamespace(
-                pytest_deselected=lambda items: deselected_calls.append(
-                    [it.nodeid for it in items]
-                )
+                pytest_deselected=lambda items: deselected_calls.append([it.nodeid for it in items])
             ),
         )
 

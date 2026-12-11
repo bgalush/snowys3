@@ -101,11 +101,11 @@ func API(route *routing.Router, _ *config.Config) {
 		route.Post("/buckets/{bucket}/vectors/indexes", bucketvectors.CreateIndex)
 		route.Get("/buckets/{bucket}/vectors/indexes/{index}", bucketvectors.ShowIndex)
 		route.Delete("/buckets/{bucket}/vectors/indexes/{index}", bucketvectors.DestroyIndex)
-		route.Post("/buckets/{bucket}/vectors/indexes/{index}/put", bucketvectors.Put).Limits(web.Limits{Body: 32 << 20})
+		route.Post("/buckets/{bucket}/vectors/indexes/{index}/put", bucketvectors.Put).Limits(web.Limits{Body: 32 << 20, Fields: web.NoLimit})
 		route.Post("/buckets/{bucket}/vectors/indexes/{index}/get", bucketvectors.Get)
 		route.Get("/buckets/{bucket}/vectors/indexes/{index}/items", bucketvectors.ListItems)
 		route.Post("/buckets/{bucket}/vectors/indexes/{index}/delete", bucketvectors.Delete)
-		route.Post("/buckets/{bucket}/vectors/indexes/{index}/query", bucketvectors.Query)
+		route.Post("/buckets/{bucket}/vectors/indexes/{index}/query", bucketvectors.Query).Limits(web.Limits{Body: 1 << 20, Fields: web.NoLimit})
 		route.Post("/buckets/{bucket}/scan", bucketscan.Store)
 		route.Get("/buckets/{bucket}/scan/{run_id}", bucketscan.Show)
 
