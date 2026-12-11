@@ -21,6 +21,7 @@ import (
 	"github.com/bgalush/snowys3/handlers/bucketvectors"
 	"github.com/bgalush/snowys3/handlers/bucketversioning"
 	"github.com/bgalush/snowys3/handlers/bucketwebsite"
+	"github.com/bgalush/snowys3/handlers/deviceauth"
 	"github.com/bgalush/snowys3/handlers/encryption"
 	"github.com/bgalush/snowys3/handlers/keys"
 	"github.com/bgalush/snowys3/handlers/sessions"
@@ -42,6 +43,8 @@ func API(route *routing.Router, _ *config.Config) {
 
 	route.Post("/bootstrap", bootstrap.Store)
 	route.Post("/login", sessions.Store)
+	route.Post("/auth/device", deviceauth.Start)
+	route.Post("/auth/device/token", deviceauth.Token)
 
 	route.Middleware(auth.Via(middleware.BearerUser)).Group(func(route *routing.Router) {
 		route.Post("/logout", sessions.Destroy)

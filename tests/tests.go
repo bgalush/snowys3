@@ -43,7 +43,11 @@ func New(t testing.TB, with ...laraveltest.Option) *laraveltest.Client {
 			"MAIL_MAILER":       "log",
 			"OTEL_SDK_DISABLED": "true",
 			"QUEUE_CONNECTION":  "sync",
+			"SESSION_COOKIE":    "snowy_session",
 			"SESSION_DRIVER":    "memory",
+			"SESSION_HTTP_ONLY": "true",
+			"SESSION_PATH":      "/snowy",
+			"SESSION_SAME_SITE": "lax",
 			"WORKFLOW_STORE":    "memory",
 		}),
 	}

@@ -150,4 +150,29 @@ func TestClassifyBucketVectorAuditMetadata(t *testing.T) {
 	if got := controlPlaneErrorCode(http.StatusInsufficientStorage); got != "InsufficientStorage" {
 		t.Errorf("controlPlaneErrorCode(507) = %q, want InsufficientStorage", got)
 	}
+	if got := controlPlaneErrorCode(http.StatusGone); got != "Gone" {
+		t.Errorf("controlPlaneErrorCode(410) = %q, want Gone", got)
+	}
+}
+
+func TestClassifyDeviceAuthAuditMetadataAndExemption(t *testing.T) {
+	t.Parallel()
+
+	if isAuditExemptControlPath(http.MethodPost, "/snowy/api/v1/auth/device") {
+		t.Fatal("POST /snowy/api/v1/auth/device must not be audit-exempt")
+	}
+	if !isAuditExemptControlPath(http.MethodPost, "/snowy/api/v1/auth/device/token") {
+		t.Fatal("POST /snowy/api/v1/auth/device/token must be exempt from blanket per-poll middleware")
+	}
+	if got := classifyControlPlaneAction(http.MethodPost, "/snowy/api/v1/auth/device"); got != "ControlPlane.StartDeviceLogin" {
+		t.Errorf("StartDeviceLogin action = %q", got)
+	}
+	if got := classifyControlPlaneAction(http.MethodPost, "/snowy/api/v1/auth/device/token"); got != "ControlPlane.ExchangeDeviceToken" {
+		t.Errorf("ExchangeDeviceToken action = %q", got)
+	}
+	httpReq := httptest.NewRequest(http.MethodPost, "/snowy/api/v1/auth/device", nil)
+	resType, resID := inferControlPlaneResource(&web.Request{Request: httpReq})
+	if resType != "device_challenge" || resID != "" {
+		t.Errorf("resource = (%q, %q), want (device_challenge, \"\")", resType, resID)
+	}
 }
