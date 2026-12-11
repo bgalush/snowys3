@@ -87,4 +87,16 @@ func TestDecodeStrictJSONRejectsMalformedUnknownTrailingEmptyAndOversized(t *tes
 	big := `{"enabled":true,"name":"` + strings.Repeat("a", 128) + `"}`
 	_, err = DecodeStrictJSON[samplePayload](makeRequest(big), 64, false)
 	assertWebStatus(t, err, http.StatusRequestEntityTooLarge)
+
+	// Upstream web.Error 413 (e.g. from go.laravel.com limitedBody) preserves 413 instead of turning into 400.
+	limitedReq := httptest.NewRequest(http.MethodPost, "/test", errReadCloser{err: web.Errorf(http.StatusRequestEntityTooLarge, "too large")})
+	_, err = DecodeStrictJSON[samplePayload](&web.Request{Request: limitedReq}, 64, false)
+	assertWebStatus(t, err, http.StatusRequestEntityTooLarge)
 }
+
+type errReadCloser struct {
+	err error
+}
+
+func (e errReadCloser) Read(_ []byte) (int, error) { return 0, e.err }
+func (e errReadCloser) Close() error               { return nil }

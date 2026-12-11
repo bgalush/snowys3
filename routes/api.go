@@ -18,6 +18,7 @@ import (
 	"github.com/bgalush/snowys3/handlers/bucketpab"
 	"github.com/bgalush/snowys3/handlers/buckets"
 	"github.com/bgalush/snowys3/handlers/bucketscan"
+	"github.com/bgalush/snowys3/handlers/bucketvectors"
 	"github.com/bgalush/snowys3/handlers/bucketversioning"
 	"github.com/bgalush/snowys3/handlers/bucketwebsite"
 	"github.com/bgalush/snowys3/handlers/encryption"
@@ -93,6 +94,15 @@ func API(route *routing.Router, _ *config.Config) {
 		route.Get("/buckets/{bucket}/notifications", bucketnotifications.Show)
 		route.Put("/buckets/{bucket}/notifications", bucketnotifications.Update)
 		route.Delete("/buckets/{bucket}/notifications", bucketnotifications.Destroy)
+		route.Get("/buckets/{bucket}/vectors/indexes", bucketvectors.ListIndexes)
+		route.Post("/buckets/{bucket}/vectors/indexes", bucketvectors.CreateIndex)
+		route.Get("/buckets/{bucket}/vectors/indexes/{index}", bucketvectors.ShowIndex)
+		route.Delete("/buckets/{bucket}/vectors/indexes/{index}", bucketvectors.DestroyIndex)
+		route.Post("/buckets/{bucket}/vectors/indexes/{index}/put", bucketvectors.Put).Limits(web.Limits{Body: 32 << 20})
+		route.Post("/buckets/{bucket}/vectors/indexes/{index}/get", bucketvectors.Get)
+		route.Get("/buckets/{bucket}/vectors/indexes/{index}/items", bucketvectors.ListItems)
+		route.Post("/buckets/{bucket}/vectors/indexes/{index}/delete", bucketvectors.Delete)
+		route.Post("/buckets/{bucket}/vectors/indexes/{index}/query", bucketvectors.Query)
 		route.Post("/buckets/{bucket}/scan", bucketscan.Store)
 		route.Get("/buckets/{bucket}/scan/{run_id}", bucketscan.Show)
 

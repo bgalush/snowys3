@@ -131,42 +131,49 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 	}
 
 	expectedOps := map[string][]string{
-		"/snowy/healthz":                                     {"get", "head"},
-		"/snowy/readyz":                                      {"get", "head"},
-		"/snowy/metrics":                                     {"get", "head"},
-		"/snowy/api/v1/openapi.json":                         {"get"},
-		"/snowy/api/v1/status":                               {"get"},
-		"/snowy/api/v1/bootstrap":                            {"post"},
-		"/snowy/api/v1/login":                                {"post"},
-		"/snowy/api/v1/logout":                               {"post"},
-		"/snowy/api/v1/whoami":                               {"get"},
-		"/snowy/api/v1/auth/tokens":                          {"get", "post"},
-		"/snowy/api/v1/auth/tokens/{token}":                  {"get", "patch", "delete"},
-		"/snowy/api/v1/users":                                {"get", "post"},
-		"/snowy/api/v1/users/{user}":                         {"get", "patch", "delete"},
-		"/snowy/api/v1/keys":                                 {"get", "post"},
-		"/snowy/api/v1/keys/{key}":                           {"get", "patch", "delete"},
-		"/snowy/api/v1/buckets":                              {"get", "post"},
-		"/snowy/api/v1/buckets/{bucket}":                     {"get", "patch", "delete"},
-		"/snowy/api/v1/buckets/{bucket}/grants":              {"get"},
-		"/snowy/api/v1/buckets/{bucket}/grants/{user}":       {"put", "delete"},
-		"/snowy/api/v1/buckets/{bucket}/versioning":          {"get", "put"},
-		"/snowy/api/v1/buckets/{bucket}/lifecycle":           {"get", "put", "delete"},
-		"/snowy/api/v1/buckets/{bucket}/lifecycle/run":       {"post"},
-		"/snowy/api/v1/buckets/{bucket}/lock":                {"get", "put"},
-		"/snowy/api/v1/buckets/{bucket}/encryption":          {"get", "put", "delete"},
-		"/snowy/api/v1/buckets/{bucket}/public-access-block": {"get", "put", "delete"},
-		"/snowy/api/v1/buckets/{bucket}/website":             {"get", "put", "delete"},
-		"/snowy/api/v1/buckets/{bucket}/notifications":       {"get", "put", "delete"},
-		"/snowy/api/v1/buckets/{bucket}/scan":                {"post"},
-		"/snowy/api/v1/buckets/{bucket}/scan/{run_id}":       {"get"},
-		"/snowy/api/v1/backups":                              {"get", "post"},
-		"/snowy/api/v1/backups/{backup}":                     {"get", "delete"},
-		"/snowy/api/v1/webhooks":                             {"get", "post"},
-		"/snowy/api/v1/webhooks/{webhook}":                   {"get", "patch", "delete"},
-		"/snowy/api/v1/webhooks/{webhook}/test":              {"post"},
-		"/snowy/api/v1/webhooks/{webhook}/deliveries":        {"get"},
-		"/snowy/api/v1/encryption/rotate":                    {"post"},
+		"/snowy/healthz":                                                {"get", "head"},
+		"/snowy/readyz":                                                 {"get", "head"},
+		"/snowy/metrics":                                                {"get", "head"},
+		"/snowy/api/v1/openapi.json":                                    {"get"},
+		"/snowy/api/v1/status":                                          {"get"},
+		"/snowy/api/v1/bootstrap":                                       {"post"},
+		"/snowy/api/v1/login":                                           {"post"},
+		"/snowy/api/v1/logout":                                          {"post"},
+		"/snowy/api/v1/whoami":                                          {"get"},
+		"/snowy/api/v1/auth/tokens":                                     {"get", "post"},
+		"/snowy/api/v1/auth/tokens/{token}":                             {"get", "patch", "delete"},
+		"/snowy/api/v1/users":                                           {"get", "post"},
+		"/snowy/api/v1/users/{user}":                                    {"get", "patch", "delete"},
+		"/snowy/api/v1/keys":                                            {"get", "post"},
+		"/snowy/api/v1/keys/{key}":                                      {"get", "patch", "delete"},
+		"/snowy/api/v1/buckets":                                         {"get", "post"},
+		"/snowy/api/v1/buckets/{bucket}":                                {"get", "patch", "delete"},
+		"/snowy/api/v1/buckets/{bucket}/grants":                         {"get"},
+		"/snowy/api/v1/buckets/{bucket}/grants/{user}":                  {"put", "delete"},
+		"/snowy/api/v1/buckets/{bucket}/versioning":                     {"get", "put"},
+		"/snowy/api/v1/buckets/{bucket}/lifecycle":                      {"get", "put", "delete"},
+		"/snowy/api/v1/buckets/{bucket}/lifecycle/run":                  {"post"},
+		"/snowy/api/v1/buckets/{bucket}/lock":                           {"get", "put"},
+		"/snowy/api/v1/buckets/{bucket}/encryption":                     {"get", "put", "delete"},
+		"/snowy/api/v1/buckets/{bucket}/public-access-block":            {"get", "put", "delete"},
+		"/snowy/api/v1/buckets/{bucket}/website":                        {"get", "put", "delete"},
+		"/snowy/api/v1/buckets/{bucket}/notifications":                  {"get", "put", "delete"},
+		"/snowy/api/v1/buckets/{bucket}/vectors/indexes":                {"get", "post"},
+		"/snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}":        {"get", "delete"},
+		"/snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/put":    {"post"},
+		"/snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/get":    {"post"},
+		"/snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/items":  {"get"},
+		"/snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/delete": {"post"},
+		"/snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/query":  {"post"},
+		"/snowy/api/v1/buckets/{bucket}/scan":                           {"post"},
+		"/snowy/api/v1/buckets/{bucket}/scan/{run_id}":                  {"get"},
+		"/snowy/api/v1/backups":                                         {"get", "post"},
+		"/snowy/api/v1/backups/{backup}":                                {"get", "delete"},
+		"/snowy/api/v1/webhooks":                                        {"get", "post"},
+		"/snowy/api/v1/webhooks/{webhook}":                              {"get", "patch", "delete"},
+		"/snowy/api/v1/webhooks/{webhook}/test":                         {"post"},
+		"/snowy/api/v1/webhooks/{webhook}/deliveries":                   {"get"},
+		"/snowy/api/v1/encryption/rotate":                               {"post"},
 	}
 	for path, wantMethods := range expectedOps {
 		item, ok := paths[path].(map[string]any)
@@ -196,7 +203,7 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 	assertSchemaFieldRequired(t, schemas, "LifecycleRuleInput", "id", false)
 	assertSchemaFieldRequired(t, schemas, "LifecycleRule", "id", true)
 
-	// Verify all 8 collection endpoints expose limit/cursor params and {items, next_cursor} envelope.
+	// Verify all 10 collection endpoints expose limit/cursor params and {items, next_cursor} envelope.
 	collectionPaths := []string{
 		"/snowy/api/v1/users",
 		"/snowy/api/v1/buckets",
@@ -205,6 +212,8 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 		"/snowy/api/v1/backups",
 		"/snowy/api/v1/webhooks",
 		"/snowy/api/v1/buckets/{bucket}/grants",
+		"/snowy/api/v1/buckets/{bucket}/vectors/indexes",
+		"/snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/items",
 		"/snowy/api/v1/webhooks/{webhook}/deliveries",
 	}
 	for _, colPath := range collectionPaths {
@@ -289,6 +298,7 @@ func TestOpenAPILiveResponsesMatchDocumentedSchemas(t *testing.T) {
 	t.Parallel()
 
 	client := tests.New(t)
+	closeTestVectors(t, client.Context())
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "oapi-admin" })
 
 	var spec map[string]any
@@ -378,6 +388,42 @@ func TestOpenAPILiveResponsesMatchDocumentedSchemas(t *testing.T) {
 		}).AssertStatus(http.StatusBadRequest).Body)
 	assertMatches("GET /users 422", "/snowy/api/v1/users", "get", "422",
 		client.ActingAs(&admin).GetJSON("/snowy/api/v1/users?limit=0").AssertUnprocessable().Body)
+
+	// Bucket vector index and data endpoints match OpenAPI 3.1 schemas.
+	assertMatches("GET /buckets/{bucket}/vectors/indexes", "/snowy/api/v1/buckets/{bucket}/vectors/indexes", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/oapi-bucket/vectors/indexes").AssertOK().Body)
+	assertMatches("POST /buckets/{bucket}/vectors/indexes", "/snowy/api/v1/buckets/{bucket}/vectors/indexes", "post", "201",
+		client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/oapi-bucket/vectors/indexes", map[string]any{
+			"name":            "default",
+			"dimension":       3,
+			"distance_metric": "cosine",
+		}).AssertCreated().Body)
+	assertMatches("GET /buckets/{bucket}/vectors/indexes/{index}", "/snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/oapi-bucket/vectors/indexes/default").AssertOK().Body)
+	assertMatches("POST /buckets/{bucket}/vectors/indexes/{index}/put", "/snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/put", "post", "200",
+		client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/oapi-bucket/vectors/indexes/default/put", map[string]any{
+			"items": []map[string]any{{
+				"key":      "doc-1",
+				"vector":   []float32{1, 0, 0},
+				"metadata": map[string]any{"tag": "demo"},
+			}},
+		}).AssertOK().Body)
+	assertMatches("POST /buckets/{bucket}/vectors/indexes/{index}/get", "/snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/get", "post", "200",
+		client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/oapi-bucket/vectors/indexes/default/get", map[string]any{
+			"keys":          []string{"doc-1"},
+			"return_vector": true,
+		}).AssertOK().Body)
+	assertMatches("GET /buckets/{bucket}/vectors/indexes/{index}/items", "/snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/items", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/oapi-bucket/vectors/indexes/default/items").AssertOK().Body)
+	assertMatches("POST /buckets/{bucket}/vectors/indexes/{index}/query", "/snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/query", "post", "200",
+		client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/oapi-bucket/vectors/indexes/default/query", map[string]any{
+			"vector": []float32{1, 0, 0},
+			"top_k":  5,
+		}).AssertOK().Body)
+	assertMatches("POST /buckets/{bucket}/vectors/indexes/{index}/delete", "/snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/delete", "post", "200",
+		client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets/oapi-bucket/vectors/indexes/default/delete", map[string]any{
+			"keys": []string{"doc-1"},
+		}).AssertOK().Body)
 }
 
 func TestOpenAPILinkedFromLandingPage(t *testing.T) {
