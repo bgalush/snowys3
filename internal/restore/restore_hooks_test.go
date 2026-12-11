@@ -10,9 +10,35 @@ import (
 	"testing"
 
 	"github.com/bgalush/snowys3/database/migrations"
+	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/testutil"
+	"github.com/bgalush/snowys3/internal/vectors"
 )
+
+func assertFileEquals(t *testing.T, path, want string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	if string(got) != want {
+		t.Fatalf("%s content = %q, want %q", path, string(got), want)
+	}
+}
+
+func assertNoAsideFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", dir, err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".aside") {
+			t.Fatalf("leftover aside sidecar in %s: %s", dir, e.Name())
+		}
+	}
+}
 
 func TestRestoreAutoMigratesOlderSnapshotAndIncludesBackupPathOnSwapError(t *testing.T) {
 	// Not parallel because this test temporarily overrides package-level hooks.
@@ -24,7 +50,6 @@ func TestRestoreAutoMigratesOlderSnapshotAndIncludesBackupPathOnSwapError(t *tes
 		t.Fatalf("dirs.Ensure: %v", err)
 	}
 
-	// Seed a live DB and an "older" snapshot with PRAGMA user_version = 0.
 	testutil.SeedSQLiteDB(t, dirs.DBPath())
 	olderSnap := filepath.Join(t.TempDir(), "older-v0.sqlite")
 	testutil.SeedSQLiteDB(t, olderSnap)
@@ -39,7 +64,7 @@ func TestRestoreAutoMigratesOlderSnapshotAndIncludesBackupPathOnSwapError(t *tes
 	}
 	_ = snapDB.Close()
 
-	// 1. Verify older snapshot (< current) triggers migrateStagedDB BEFORE reconciliation!
+	// 1. Older snapshot (< current) triggers migrateStagedDB BEFORE reconciliation.
 	origMigrate := migrateStagedDB
 	t.Cleanup(func() { migrateStagedDB = origMigrate })
 	var migrateCalled bool
@@ -48,7 +73,6 @@ func TestRestoreAutoMigratesOlderSnapshotAndIncludesBackupPathOnSwapError(t *tes
 		if err := origMigrate(ctx, dbPath); err != nil {
 			return err
 		}
-		// Ensure PRAGMA user_version is stamped back to SchemaVersion after migration.
 		conn, openErr := sql.Open("sqlite", dbPath)
 		if openErr != nil {
 			return openErr
@@ -58,57 +82,34 @@ func TestRestoreAutoMigratesOlderSnapshotAndIncludesBackupPathOnSwapError(t *tes
 		return execErr
 	}
 
-	summary, err := Run(context.Background(), Options{
-		SnapshotFile: olderSnap,
-		Dirs:         dirs,
-	})
-	if err != nil {
-		t.Fatalf("Run(older snapshot): %v", err)
+	summary, err := Run(context.Background(), Options{SnapshotFile: olderSnap, Dirs: dirs})
+	if err != nil || !migrateCalled || summary.BackupPath == "" {
+		t.Fatalf("Run(older) = (%+v, %v), migrateCalled=%v", summary, err, migrateCalled)
 	}
-	if !migrateCalled {
-		t.Fatal("expected migrateStagedDB to be called for snapshot with user_version < SchemaVersion")
-	}
-	if summary.BackupPath == "" {
-		t.Fatal("expected non-empty BackupPath")
-	}
-
-	// Verify restored live DB has user_version == SchemaVersion.
 	checkDB, err := sql.Open("sqlite", dirs.DBPath())
 	if err != nil {
 		t.Fatalf("open restored live db: %v", err)
 	}
 	var gotVer int
-	if err := checkDB.QueryRow("PRAGMA user_version").Scan(&gotVer); err != nil {
+	if err := checkDB.QueryRow("PRAGMA user_version").Scan(&gotVer); err != nil || gotVer != migrations.SchemaVersion {
 		_ = checkDB.Close()
-		t.Fatalf("query user_version: %v", err)
+		t.Fatalf("restored user_version = %d (err=%v), want %d", gotVer, err, migrations.SchemaVersion)
 	}
 	_ = checkDB.Close()
-	if gotVer != migrations.SchemaVersion {
-		t.Fatalf("restored user_version = %d, want %d", gotVer, migrations.SchemaVersion)
-	}
 
-	// 2. Verify post-backup swap failure ALWAYS includes BackupPath in the returned error.
+	// 2. Post-backup swap failure ALWAYS includes BackupPath in the returned error.
 	origInstall := installSnapshotFn
 	t.Cleanup(func() { installSnapshotFn = origInstall })
 	installSnapshotFn = func(_ *os.Root, _, _, _ string) error {
 		return errors.New("simulated atomic rename failure")
 	}
 
-	failSummary, err := Run(context.Background(), Options{
-		SnapshotFile: olderSnap,
-		Dirs:         dirs,
-	})
-	if err == nil {
-		t.Fatal("expected error from simulated install failure")
-	}
-	if failSummary.BackupPath == "" {
-		t.Fatal("expected BackupPath to be populated in Summary on post-backup error")
-	}
-	if !strings.Contains(err.Error(), failSummary.BackupPath) {
-		t.Fatalf("error %q does not include BackupPath %q", err.Error(), failSummary.BackupPath)
+	failSummary, err := Run(context.Background(), Options{SnapshotFile: olderSnap, Dirs: dirs})
+	if err == nil || failSummary.BackupPath == "" || !strings.Contains(err.Error(), failSummary.BackupPath) {
+		t.Fatalf("expected error containing BackupPath: summary=%+v err=%v", failSummary, err)
 	}
 	if _, statErr := os.Stat(failSummary.BackupPath); statErr != nil {
-		t.Fatalf("expected pre-restore backup file to exist at %s: %v", failSummary.BackupPath, statErr)
+		t.Fatalf("expected pre-restore backup at %s: %v", failSummary.BackupPath, statErr)
 	}
 }
 
@@ -124,22 +125,17 @@ func TestInstallSnapshotRestoresLiveSidecarsOnRenameFailure(t *testing.T) {
 
 	dbName := filepath.Base(dirs.DBPath())
 	tmpName := dbName + ".restore.test1234.tmp"
-	if err := os.WriteFile(dirs.DBPath(), []byte("live-db-bytes"), 0o600); err != nil {
-		t.Fatalf("write live db: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dirs.DBDir, tmpName), []byte("staged-restored-db-bytes"), 0o600); err != nil {
-		t.Fatalf("write staged db: %v", err)
-	}
-
 	walPath := dirs.DBPath() + "-wal"
 	shmPath := dirs.DBPath() + "-shm"
-	wantWAL := []byte("live-wal-bytes-must-survive-failed-rename")
-	wantSHM := []byte("live-shm-bytes-must-survive-failed-rename")
-	if err := os.WriteFile(walPath, wantWAL, 0o600); err != nil {
-		t.Fatalf("write live wal: %v", err)
-	}
-	if err := os.WriteFile(shmPath, wantSHM, 0o600); err != nil {
-		t.Fatalf("write live shm: %v", err)
+	for path, body := range map[string]string{
+		dirs.DBPath():                      "live-db-bytes",
+		filepath.Join(dirs.DBDir, tmpName): "staged-restored-db-bytes",
+		walPath:                            "live-wal-bytes-must-survive-failed-rename",
+		shmPath:                            "live-shm-bytes-must-survive-failed-rename",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
 	}
 
 	dbRoot, err := os.OpenRoot(dirs.DBDir)
@@ -150,69 +146,80 @@ func TestInstallSnapshotRestoresLiveSidecarsOnRenameFailure(t *testing.T) {
 
 	origRename := renameDBFn
 	t.Cleanup(func() { renameDBFn = origRename })
-	renameDBFn = func(_ *os.Root, _, _ string) error {
-		return errors.New("simulated rename failure")
-	}
+	renameDBFn = func(_ *os.Root, _, _ string) error { return errors.New("simulated rename failure") }
 
 	if err := installSnapshot(dbRoot, tmpName, dbName, dirs.DBDir); err == nil {
 		t.Fatal("expected error from simulated rename failure")
 	}
+	assertFileEquals(t, walPath, "live-wal-bytes-must-survive-failed-rename")
+	assertFileEquals(t, shmPath, "live-shm-bytes-must-survive-failed-rename")
+	assertNoAsideFiles(t, dirs.DBDir)
 
-	// Live -wal and -shm must be restored intact when atomic Rename fails, with no stray .aside-* files.
-	gotWAL, err := os.ReadFile(walPath)
-	if err != nil {
-		t.Fatalf("live -wal missing after failed rename: %v", err)
+	// Stale aside sidecar from a prior crash is cleaned up on subsequent successful install.
+	if err := os.WriteFile(filepath.Join(dirs.DBDir, dbName+".restore.priorcrash.tmp.aside-wal"), []byte("stale-aside"), 0o600); err != nil {
+		t.Fatalf("write stale aside: %v", err)
 	}
-	if string(gotWAL) != string(wantWAL) {
-		t.Fatalf("live -wal content = %q, want %q", string(gotWAL), string(wantWAL))
-	}
-	gotSHM, err := os.ReadFile(shmPath)
-	if err != nil {
-		t.Fatalf("live -shm missing after failed rename: %v", err)
-	}
-	if string(gotSHM) != string(wantSHM) {
-		t.Fatalf("live -shm content = %q, want %q", string(gotSHM), string(wantSHM))
-	}
-	entries, err := os.ReadDir(dirs.DBDir)
-	if err != nil {
-		t.Fatalf("ReadDir(DBDir): %v", err)
-	}
-	for _, e := range entries {
-		if strings.Contains(e.Name(), ".aside") {
-			t.Fatalf("leftover aside sidecar after failed rename: %s", e.Name())
-		}
-	}
-
-	// Seed a stale aside sidecar from a simulated prior crashed restore to verify cleanup on success.
-	staleAside := filepath.Join(dirs.DBDir, dbName+".restore.priorcrash.tmp.aside-wal")
-	if err := os.WriteFile(staleAside, []byte("stale-aside"), 0o600); err != nil {
-		t.Fatalf("write stale aside sidecar: %v", err)
-	}
-
-	// Restoring normal rename succeeds, swaps the staged DB into place, and deletes aside sidecars.
 	renameDBFn = origRename
 	if err := installSnapshot(dbRoot, tmpName, dbName, dirs.DBDir); err != nil {
 		t.Fatalf("installSnapshot after restoring renameDBFn: %v", err)
 	}
-	gotDB, err := os.ReadFile(dirs.DBPath())
-	if err != nil {
-		t.Fatalf("read installed db: %v", err)
-	}
-	if string(gotDB) != "staged-restored-db-bytes" {
-		t.Fatalf("installed db content = %q, want staged-restored-db-bytes", string(gotDB))
-	}
+	assertFileEquals(t, dirs.DBPath(), "staged-restored-db-bytes")
 	for _, path := range []string{walPath, shmPath} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected superseded sidecar %s to be deleted after successful rename (err=%v)", path, err)
+			t.Fatalf("expected superseded sidecar %s deleted (err=%v)", path, err)
 		}
 	}
-	entries, err = os.ReadDir(dirs.DBDir)
+	assertNoAsideFiles(t, dirs.DBDir)
+}
+
+func TestRestoreInstallVectorsFailureAfterDBSwapIncludesBackupPathAndWarning(t *testing.T) {
+	// Not parallel because this test overrides package-level installVectorsFn.
+	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
 	if err != nil {
-		t.Fatalf("ReadDir(DBDir) after success: %v", err)
+		t.Fatalf("layout.Resolve: %v", err)
 	}
-	for _, e := range entries {
-		if strings.Contains(e.Name(), ".aside") {
-			t.Fatalf("leftover aside sidecar after successful rename: %s", e.Name())
-		}
+	if err := dirs.Ensure(); err != nil {
+		t.Fatalf("dirs.Ensure: %v", err)
+	}
+
+	testutil.SeedSQLiteDB(t, dirs.DBPath())
+	snapPath := filepath.Join(t.TempDir(), "snap.sqlite")
+	testutil.SeedSQLiteDB(t, snapPath)
+
+	// Seed a real vectors.sqlite so stageAndReconcileVectorsDB produces a non-nil stagedVec.
+	vecMgr, err := vectors.NewManager(vectors.Config{
+		VectorsDBPath:    dirs.VectorsDBPath(),
+		EnsureVectorsDir: dirs.EnsureVectorsDir,
+	})
+	if err != nil {
+		t.Fatalf("vectors.NewManager: %v", err)
+	}
+	if _, err := vecMgr.CreateIndex(context.Background(), vectors.BucketRef{ID: 1, Name: "orphan", StorageType: storage.StorageCAS}, vectors.CreateIndexInput{
+		Name: "default", Dimension: 2, DistanceMetric: vectors.MetricCosine,
+	}); err != nil {
+		t.Fatalf("CreateIndex: %v", err)
+	}
+	if err := vecMgr.Close(context.Background()); err != nil {
+		t.Fatalf("vecMgr.Close: %v", err)
+	}
+
+	origInstallVec := installVectorsFn
+	t.Cleanup(func() { installVectorsFn = origInstallVec })
+	installVectorsFn = func(_ *os.Root, _, _, _ string) error {
+		return errors.New("simulated vectors swap EIO")
+	}
+
+	summary, err := Run(context.Background(), Options{SnapshotFile: snapPath, Dirs: dirs})
+	if err == nil {
+		t.Fatal("expected error when installVectorsFn fails after snowy.sqlite swap")
+	}
+	if summary.BackupPath == "" {
+		t.Fatal("expected BackupPath populated in summary on post-swap vectors install failure")
+	}
+	if !strings.Contains(err.Error(), "live snowy.sqlite was updated") || !strings.Contains(err.Error(), summary.BackupPath) {
+		t.Fatalf("error %q missing expected warning and BackupPath %q", err.Error(), summary.BackupPath)
+	}
+	if _, statErr := os.Stat(summary.BackupPath); statErr != nil {
+		t.Fatalf("pre-restore backup missing at %s: %v", summary.BackupPath, statErr)
 	}
 }

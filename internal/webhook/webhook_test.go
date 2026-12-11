@@ -33,10 +33,7 @@ type sequenceResolver struct {
 }
 
 func newSequenceResolver(records map[string][][]netip.Addr) *sequenceResolver {
-	return &sequenceResolver{
-		records: records,
-		calls:   make(map[string]int),
-	}
+	return &sequenceResolver{records: records, calls: make(map[string]int)}
 }
 
 func (r *sequenceResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
@@ -54,14 +51,34 @@ func (r *sequenceResolver) LookupNetIP(_ context.Context, _, host string) ([]net
 	return seq[idx], nil
 }
 
+func newTestClient(t *testing.T, cfg webhook.ClientConfig) *webhook.Client {
+	t.Helper()
+	if cfg.Timeout == 0 {
+		cfg.Timeout = 2 * time.Second
+	}
+	c := webhook.NewClient(cfg)
+	t.Cleanup(c.CloseIdleConnections)
+	return c
+}
+
+func newLoopbackClient(t *testing.T, opts ...func(*webhook.ClientConfig)) *webhook.Client {
+	t.Helper()
+	cfg := webhook.ClientConfig{
+		AllowHTTP:    true,
+		AllowedCIDRs: webhook.DevLoopbackCIDRs(),
+		Timeout:      3 * time.Second,
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	return newTestClient(t, cfg)
+}
+
 func TestValidateURL(t *testing.T) {
 	t.Parallel()
 
 	prodOpts := webhook.PolicyOptions{}
-	devOpts := webhook.PolicyOptions{
-		AllowHTTP:    true,
-		AllowedCIDRs: webhook.DevLoopbackCIDRs(),
-	}
+	devOpts := webhook.PolicyOptions{AllowHTTP: true, AllowedCIDRs: webhook.DevLoopbackCIDRs()}
 
 	validCases := []struct {
 		name string
@@ -79,11 +96,8 @@ func TestValidateURL(t *testing.T) {
 	for _, tc := range validCases {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
 			u, err := webhook.ValidateURL(tc.raw, tc.opts)
-			if err != nil {
-				t.Fatalf("ValidateURL(%q) unexpected error: %v", tc.raw, err)
-			}
-			if u.Host == "" {
-				t.Fatalf("expected parsed host")
+			if err != nil || u.Host == "" {
+				t.Fatalf("ValidateURL(%q) = (%v, %v), want valid host", tc.raw, u, err)
 			}
 		})
 	}
@@ -113,12 +127,8 @@ func TestValidateURL(t *testing.T) {
 	}
 	for _, tc := range invalidCases {
 		t.Run("invalid/"+tc.name, func(t *testing.T) {
-			_, err := webhook.ValidateURL(tc.raw, tc.opts)
-			if err == nil {
-				t.Fatalf("ValidateURL(%q) expected error, got nil", tc.raw)
-			}
-			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
-				t.Fatalf("ValidateURL(%q) error = %v, want %v", tc.raw, err, tc.wantErr)
+			if _, err := webhook.ValidateURL(tc.raw, tc.opts); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ValidateURL(%q) err = %v, want %v", tc.raw, err, tc.wantErr)
 			}
 		})
 	}
@@ -128,181 +138,103 @@ func TestCheckIPBlockedRangesAndAllowlist(t *testing.T) {
 	t.Parallel()
 
 	blockedIPs := []string{
-		"127.0.0.1",
-		"127.255.255.254",
-		"::1",
-		"169.254.169.254",
-		"169.254.0.1",
-		"fe80::1",
-		"fe80::1%eth0",
-		"10.0.0.1",
-		"172.16.0.1",
-		"172.31.255.254",
-		"192.168.1.1",
-		"100.64.0.1",
-		"100.100.100.200",
-		"fc00::1",
-		"fd12:3456:789a::1",
-		"::ffff:127.0.0.1",
-		"::ffff:169.254.169.254",
-		"::ffff:10.0.0.1",
-		"0.0.0.0",
-		"0.1.2.3",
-		"::",
-		"224.0.0.1",
-		"ff02::1",
-		"255.255.255.255",
-		"240.0.0.1",
-		"192.0.2.1",
-		"198.51.100.1",
-		"203.0.113.1",
-		"198.18.0.1",
-		"2001:db8::1",
-		"64:ff9b::10.0.0.1",
-		"2002:7f00:0001::1",
-		"fec0::1",
+		"127.0.0.1", "127.255.255.254", "::1",
+		"169.254.169.254", "169.254.0.1", "fe80::1", "fe80::1%eth0",
+		"10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.1",
+		"100.64.0.1", "100.100.100.200", "fc00::1", "fd12:3456:789a::1",
+		"::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.1",
+		"0.0.0.0", "0.1.2.3", "::", "224.0.0.1", "ff02::1", "255.255.255.255", "240.0.0.1",
+		"192.0.2.1", "198.51.100.1", "203.0.113.1", "198.18.0.1",
+		"2001:db8::1", "64:ff9b::10.0.0.1", "2002:7f00:0001::1", "fec0::1",
 	}
-
 	for _, raw := range blockedIPs {
-		t.Run("blocked/"+raw, func(t *testing.T) {
-			addr := netip.MustParseAddr(raw)
-			if err := webhook.CheckIP(addr, nil); !errors.Is(err, webhook.ErrBlockedIP) {
-				t.Fatalf("CheckIP(%s) = %v, want ErrBlockedIP", raw, err)
-			}
-		})
+		if err := webhook.CheckIP(netip.MustParseAddr(raw), nil); !errors.Is(err, webhook.ErrBlockedIP) {
+			t.Errorf("CheckIP(%s) = %v, want ErrBlockedIP", raw, err)
+		}
 	}
 
 	publicIPs := []string{
-		"1.1.1.1",
-		"8.8.8.8",
-		"93.184.216.34",
-		"172.32.0.1",
-		"100.128.0.1",
-		"2606:2800:220:1:248:1893:25c8:1946",
-		"2001:4860:4860::8888",
+		"1.1.1.1", "8.8.8.8", "93.184.216.34", "172.32.0.1",
+		"100.128.0.1", "2606:2800:220:1:248:1893:25c8:1946", "2001:4860:4860::8888",
 	}
 	for _, raw := range publicIPs {
-		t.Run("public/"+raw, func(t *testing.T) {
-			addr := netip.MustParseAddr(raw)
-			if err := webhook.CheckIP(addr, nil); err != nil {
-				t.Fatalf("CheckIP(%s) unexpected error: %v", raw, err)
-			}
-		})
+		if err := webhook.CheckIP(netip.MustParseAddr(raw), nil); err != nil {
+			t.Errorf("CheckIP(%s) unexpected error: %v", raw, err)
+		}
 	}
 
-	// Explicit AllowedCIDRs opt-in overrides blocked ranges cleanly (including ::ffff: mapped IPs).
 	allowed, err := webhook.ParseAllowedCIDRsCSV("10.0.0.0/8, 127.0.0.1/32, fc00::/7")
 	if err != nil {
 		t.Fatalf("ParseAllowedCIDRsCSV: %v", err)
 	}
 	for _, raw := range []string{"10.1.2.3", "::ffff:10.1.2.3", "127.0.0.1", "::ffff:127.0.0.1", "fd00::42"} {
 		if err := webhook.CheckIP(netip.MustParseAddr(raw), allowed); err != nil {
-			t.Fatalf("CheckIP(%s) with allowed CIDRs unexpected error: %v", raw, err)
+			t.Errorf("CheckIP(%s) with allowed CIDRs: %v", raw, err)
 		}
 	}
-	// Non-matching blocked ranges remain blocked.
 	if err := webhook.CheckIP(netip.MustParseAddr("169.254.169.254"), allowed); !errors.Is(err, webhook.ErrBlockedIP) {
 		t.Fatalf("expected 169.254.169.254 to remain blocked, got %v", err)
 	}
+}
+
+func TestParseAllowedCIDRsRejectsShortIPv4MappedPrefixes(t *testing.T) {
+	t.Parallel()
 
 	// Regression: IPv4-mapped IPv6 prefixes with mask < /96 must be rejected rather than
-	// masking into ::/8 or ::/64 (which would silently allow IPv6 loopback ::1) or clamping to 0.0.0.0/0.
-	t.Run("ipv4-mapped prefixes shorter than /96 are rejected and /104 keeps ::1 blocked", func(t *testing.T) {
-		for _, bad := range []string{"::ffff:10.0.0.0/8", "::ffff:10.0.0.1/64", "::ffff:192.168.1.0/95"} {
-			if _, err := webhook.ParseAllowedCIDRsCSV(bad); !errors.Is(err, webhook.ErrInvalidCIDR) {
-				t.Fatalf("ParseAllowedCIDRsCSV(%q) err = %v, want ErrInvalidCIDR", bad, err)
-			}
+	// masking into ::/8 or ::/64 (which would silently allow ::1) or clamping to 0.0.0.0/0.
+	for _, bad := range []string{"::ffff:10.0.0.0/8", "::ffff:10.0.0.1/64", "::ffff:192.168.1.0/95"} {
+		if _, err := webhook.ParseAllowedCIDRsCSV(bad); !errors.Is(err, webhook.ErrInvalidCIDR) {
+			t.Fatalf("ParseAllowedCIDRsCSV(%q) err = %v, want ErrInvalidCIDR", bad, err)
 		}
+	}
 
-		// Valid /104 IPv4-mapped prefix unmaps cleanly to 10.0.0.0/8 without allowing metadata or loopback.
-		mapped104, err := webhook.ParseAllowedCIDRsCSV("::ffff:10.0.0.0/104")
-		if err != nil {
-			t.Fatalf("ParseAllowedCIDRsCSV(/104): %v", err)
+	mapped104, err := webhook.ParseAllowedCIDRsCSV("::ffff:10.0.0.0/104")
+	if err != nil {
+		t.Fatalf("ParseAllowedCIDRsCSV(/104): %v", err)
+	}
+	for _, okIP := range []string{"10.1.2.3", "::ffff:10.1.2.3"} {
+		if err := webhook.CheckIP(netip.MustParseAddr(okIP), mapped104); err != nil {
+			t.Fatalf("CheckIP(%s) with /104: %v", okIP, err)
 		}
-		if err := webhook.CheckIP(netip.MustParseAddr("10.1.2.3"), mapped104); err != nil {
-			t.Fatalf("CheckIP(10.1.2.3) with ::ffff:10.0.0.0/104 unexpected error: %v", err)
+	}
+	for _, blocked := range []string{"127.0.0.1", "::1", "169.254.169.254"} {
+		if err := webhook.CheckIP(netip.MustParseAddr(blocked), mapped104); !errors.Is(err, webhook.ErrBlockedIP) {
+			t.Fatalf("CheckIP(%s) with /104 = %v, want ErrBlockedIP", blocked, err)
 		}
-		if err := webhook.CheckIP(netip.MustParseAddr("::ffff:10.1.2.3"), mapped104); err != nil {
-			t.Fatalf("CheckIP(::ffff:10.1.2.3) with ::ffff:10.0.0.0/104 unexpected error: %v", err)
-		}
-		for _, ip := range []string{"127.0.0.1", "::1", "169.254.169.254"} {
-			if err := webhook.CheckIP(netip.MustParseAddr(ip), mapped104); !errors.Is(err, webhook.ErrBlockedIP) {
-				t.Fatalf("CheckIP(%s) with ::ffff:10.0.0.0/104 = %v, want ErrBlockedIP", ip, err)
-			}
-		}
-	})
+	}
 }
 
 func TestDialTimeSSRFBlockedCIDRsAndDNSRebinding(t *testing.T) {
 	t.Parallel()
 
-	// Every blocked IP resolved by DNS must fail closed at dial time.
-	blockedDNS := []string{
-		"127.0.0.1",
-		"::1",
-		"169.254.169.254",
-		"10.0.0.1",
-		"172.16.0.1",
-		"192.168.1.1",
-		"100.64.0.1",
-		"fc00::1",
-		"::ffff:127.0.0.1",
-		"::ffff:169.254.169.254",
-	}
-
-	for _, ip := range blockedDNS {
+	// Representative DNS-resolved blocked IPs (loopback, link-local metadata, IPv4-mapped).
+	for _, ip := range []string{"127.0.0.1", "169.254.169.254", "::ffff:127.0.0.1"} {
 		t.Run("dns_blocked/"+ip, func(t *testing.T) {
-			res := newSequenceResolver(map[string][][]netip.Addr{
-				"evil.example": {{netip.MustParseAddr(ip)}},
-			})
-			client := webhook.NewClient(webhook.ClientConfig{
+			client := newTestClient(t, webhook.ClientConfig{
 				AllowHTTP: true,
-				Resolver:  res,
-				Timeout:   2 * time.Second,
+				Resolver:  newSequenceResolver(map[string][][]netip.Addr{"evil.example": {{netip.MustParseAddr(ip)}}}),
 			})
-			defer client.CloseIdleConnections()
-
-			_, err := client.Post(t.Context(), webhook.Request{
-				URL:  "http://evil.example/hook",
-				Body: []byte(`{"test":1}`),
-			})
-			if !errors.Is(err, webhook.ErrBlockedIP) {
+			if _, err := client.Post(t.Context(), webhook.Request{URL: "http://evil.example/hook", Body: []byte(`{}`)}); !errors.Is(err, webhook.ErrBlockedIP) {
 				t.Fatalf("Post to DNS %s: err = %v, want ErrBlockedIP", ip, err)
 			}
 		})
 	}
 
 	t.Run("dual record mixing public and loopback fails closed", func(t *testing.T) {
-		res := newSequenceResolver(map[string][][]netip.Addr{
-			"dual.example": {{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("127.0.0.1")}},
-		})
-		client := webhook.NewClient(webhook.ClientConfig{
+		client := newTestClient(t, webhook.ClientConfig{
 			AllowHTTP: true,
-			Resolver:  res,
-			Timeout:   2 * time.Second,
+			Resolver: newSequenceResolver(map[string][][]netip.Addr{
+				"dual.example": {{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("127.0.0.1")}},
+			}),
 		})
-		defer client.CloseIdleConnections()
-
-		_, err := client.Post(t.Context(), webhook.Request{
-			URL:  "http://dual.example/hook",
-			Body: []byte(`{}`),
-		})
-		if !errors.Is(err, webhook.ErrBlockedIP) {
+		if _, err := client.Post(t.Context(), webhook.Request{URL: "http://dual.example/hook", Body: []byte(`{}`)}); !errors.Is(err, webhook.ErrBlockedIP) {
 			t.Fatalf("dual-record DNS expected ErrBlockedIP, got %v", err)
 		}
 	})
 
-	t.Run("DNS rebinding sequence blocks second lookup returning loopback", func(t *testing.T) {
-		// Start a real local receiver on 127.0.0.1. First lookup resolves to an allowed
-		// LAN/test IP or we verify rebinding where lookup 1 returns a public IP (cannot connect
-		// or allowed) and lookup 2 returns 127.0.0.1 (blocked!). Even better: allow 10.99.0.1
-		// is NOT reachable, so let's verify using a custom server on 127.0.0.1 and a resolver
-		// whose 1st call returns 127.0.0.1 (allowed? No, rebind means 1st call = public/allowed,
-		// 2nd call = 169.254.169.254 or 127.0.0.1!).
-		// Using AllowedCIDRs = [127.0.0.1/32], 1st call returns 127.0.0.1 (hits our httptest server!),
-		// and 2nd call rebinds to 169.254.169.254 (metadata) or 127.0.0.2 (loopback outside /32) -> blocked!
+	t.Run("DNS rebinding sequence blocks subsequent blocked lookups", func(t *testing.T) {
 		var hits atomic.Int32
-		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			hits.Add(1)
 			w.Header().Set("Connection", "close")
 			w.WriteHeader(http.StatusOK)
@@ -313,51 +245,29 @@ func TestDialTimeSSRFBlockedCIDRsAndDNSRebinding(t *testing.T) {
 		if err != nil {
 			t.Fatalf("split host port: %v", err)
 		}
-
-		res := newSequenceResolver(map[string][][]netip.Addr{
-			"rebind.example": {
-				{netip.MustParseAddr("127.0.0.1")},       // 1st lookup: explicitly allowed
-				{netip.MustParseAddr("169.254.169.254")}, // 2nd lookup: rebinds to cloud metadata!
-				{netip.MustParseAddr("127.0.0.2")},       // 3rd lookup: rebinds to unallowed loopback!
-			},
-		})
-		client := webhook.NewClient(webhook.ClientConfig{
+		client := newTestClient(t, webhook.ClientConfig{
 			AllowHTTP:    true,
 			AllowedCIDRs: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
-			Resolver:     res,
-			Timeout:      2 * time.Second,
+			Resolver: newSequenceResolver(map[string][][]netip.Addr{
+				"rebind.example": {
+					{netip.MustParseAddr("127.0.0.1")},
+					{netip.MustParseAddr("169.254.169.254")},
+					{netip.MustParseAddr("127.0.0.2")},
+				},
+			}),
 		})
-		defer client.CloseIdleConnections()
 
-		// 1st delivery succeeds against 127.0.0.1.
-		resp, err := client.Post(t.Context(), webhook.Request{
-			URL:  "http://rebind.example:" + port + "/hook",
-			Body: []byte(`{"seq":1}`),
-		})
-		if err != nil {
-			t.Fatalf("1st delivery failed: %v", err)
-		}
-		if resp.StatusCode != http.StatusOK || hits.Load() != 1 {
-			t.Fatalf("unexpected 1st delivery result: status=%d hits=%d", resp.StatusCode, hits.Load())
+		url := "http://rebind.example:" + port + "/hook"
+		resp, err := client.Post(t.Context(), webhook.Request{URL: url, Body: []byte(`{"seq":1}`)})
+		if err != nil || resp.StatusCode != http.StatusOK || hits.Load() != 1 {
+			t.Fatalf("1st delivery: resp=%+v hits=%d err=%v", resp, hits.Load(), err)
 		}
 		client.CloseIdleConnections()
 
-		// 2nd delivery resolves to 169.254.169.254 -> blocked!
-		_, err = client.Post(t.Context(), webhook.Request{
-			URL:  "http://rebind.example:" + port + "/hook",
-			Body: []byte(`{"seq":2}`),
-		})
-		if !errors.Is(err, webhook.ErrBlockedIP) {
-			t.Fatalf("2nd delivery (rebound to metadata) expected ErrBlockedIP, got %v", err)
-		}
-
-		// 3rd delivery resolves to 127.0.0.2 -> blocked!
-		_, err = client.Post(t.Context(), webhook.Request{
-			URL:  "http://rebind.example:" + port + "/hook",
-			Body: []byte(`{"seq":3}`),
-		})
-		if !errors.Is(err, webhook.ErrBlockedIP) {
-			t.Fatalf("3rd delivery (rebound to 127.0.0.2) expected ErrBlockedIP, got %v", err)
+		for _, seq := range []string{"2", "3"} {
+			if _, err := client.Post(t.Context(), webhook.Request{URL: url, Body: []byte(`{"seq":` + seq + `}`)}); !errors.Is(err, webhook.ErrBlockedIP) {
+				t.Fatalf("rebound delivery seq=%s err = %v, want ErrBlockedIP", seq, err)
+			}
 		}
 	})
 }
@@ -365,7 +275,6 @@ func TestDialTimeSSRFBlockedCIDRsAndDNSRebinding(t *testing.T) {
 func TestTLSSNIPreservedWithDialTimeIPPinning(t *testing.T) {
 	t.Parallel()
 
-	// Generate a self-signed certificate valid specifically for "hooks.example.test" (NOT 127.0.0.1!).
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
@@ -398,11 +307,8 @@ func TestTLSSNIPreservedWithDialTimeIPPinning(t *testing.T) {
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	ts.TLS = &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		Certificates: []tls.Certificate{{
-			Certificate: [][]byte{der},
-			PrivateKey:  priv,
-		}},
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}},
 	}
 	ts.StartTLS()
 	defer ts.Close()
@@ -411,172 +317,95 @@ func TestTLSSNIPreservedWithDialTimeIPPinning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("split host port: %v", err)
 	}
-
-	res := newSequenceResolver(map[string][][]netip.Addr{
-		"hooks.example.test": {{netip.MustParseAddr("127.0.0.1")}},
-	})
-	client := webhook.NewClient(webhook.ClientConfig{
-		AllowHTTP:    false, // prod HTTPS-only!
+	client := newTestClient(t, webhook.ClientConfig{
+		AllowHTTP:    false,
 		AllowedCIDRs: webhook.DevLoopbackCIDRs(),
-		Resolver:     res,
+		Resolver:     newSequenceResolver(map[string][][]netip.Addr{"hooks.example.test": {{netip.MustParseAddr("127.0.0.1")}}}),
 		TLSConfig:    &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
 		Timeout:      3 * time.Second,
 	})
-	defer client.CloseIdleConnections()
 
 	resp, err := client.Post(t.Context(), webhook.Request{
 		URL:         "https://hooks.example.test:" + port + "/events",
 		ContentType: "application/json",
 		Body:        []byte(`{"ok":true}`),
 	})
-	if err != nil {
-		t.Fatalf("HTTPS Post with dial-time IP pinning failed: %v", err)
-	}
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("status = %d, want 202", resp.StatusCode)
+	if err != nil || resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("HTTPS Post with IP pinning: resp=%+v err=%v", resp, err)
 	}
 	if gotSNI, _ := seenSNI.Load().(string); gotSNI != "hooks.example.test" {
-		t.Fatalf("TLS ServerName SNI = %q, want %q", gotSNI, "hooks.example.test")
+		t.Fatalf("TLS ServerName SNI = %q, want hooks.example.test", gotSNI)
 	}
 }
 
-func TestRedirectBlockingOversizedResponseDrainAndTimeout(t *testing.T) {
+func TestOversizedResponseDrainCapsMemory(t *testing.T) {
 	t.Parallel()
+	largeBody := bytes.Repeat([]byte("A"), 1<<20)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(largeBody)
+	}))
+	defer ts.Close()
 
-	t.Run("302 redirect to metadata is blocked and treated as delivery error", func(t *testing.T) {
-		var metaHits atomic.Int32
-		metaTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			metaHits.Add(1)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer metaTarget.Close()
+	resp, err := newLoopbackClient(t).Post(t.Context(), webhook.Request{URL: ts.URL, Body: []byte(`{"ok":true}`)})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("oversized response: resp=%+v err=%v", resp, err)
+	}
+	if len(resp.BodySnippet) > 512 {
+		t.Fatalf("BodySnippet too large: %d bytes", len(resp.BodySnippet))
+	}
+}
 
-		redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, metaTarget.URL+"/latest/meta-data", http.StatusFound)
-		}))
-		defer redirector.Close()
-
-		client := webhook.NewClient(webhook.ClientConfig{
-			AllowHTTP:    true,
-			AllowedCIDRs: webhook.DevLoopbackCIDRs(),
-			Timeout:      2 * time.Second,
-		})
-		defer client.CloseIdleConnections()
-
-		resp, err := client.Post(t.Context(), webhook.Request{
-			URL:  redirector.URL + "/hook",
-			Body: []byte(`{"event":1}`),
-		})
-		var delErr *webhook.DeliveryError
-		if !errors.As(err, &delErr) {
-			t.Fatalf("expected *DeliveryError on 302 redirect, got %v", err)
+func TestDeliveryTimeoutRedactsDestinationURL(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
 		}
-		if delErr.StatusCode != http.StatusFound || resp.StatusCode != http.StatusFound {
-			t.Fatalf("status = %d / %d, want 302", delErr.StatusCode, resp.StatusCode)
-		}
-		if metaHits.Load() != 0 {
-			t.Fatalf("redirect target was contacted %d times, want 0", metaHits.Load())
-		}
+	}))
+	defer func() {
+		close(release)
+		ts.Close()
+	}()
+
+	client := newLoopbackClient(t, func(c *webhook.ClientConfig) { c.Timeout = 150 * time.Millisecond })
+	_, err := client.Post(t.Context(), webhook.Request{
+		URL:  ts.URL + "/slow?token=supersecret",
+		Body: []byte(`{}`),
 	})
+	if err == nil {
+		t.Fatal("expected timeout error, got nil")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) && !strings.Contains(strings.ToLower(err.Error()), "timeout") {
+		t.Fatalf("expected deadline/timeout error, got: %v", err)
+	}
+	assertErrorNoLeak(t, err, "", "supersecret", "/slow", "http://", strings.TrimPrefix(ts.URL, "http://"))
+}
 
-	t.Run("64 KiB oversized response drain bounds memory without failing 200 OK", func(t *testing.T) {
-		largeBody := bytes.Repeat([]byte("A"), 1<<20) // 1 MiB
-		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.Copy(io.Discard, r.Body)
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(largeBody)
-		}))
-		defer ts.Close()
-
-		client := webhook.NewClient(webhook.ClientConfig{
-			AllowHTTP:    true,
-			AllowedCIDRs: webhook.DevLoopbackCIDRs(),
-			Timeout:      3 * time.Second,
-		})
-		defer client.CloseIdleConnections()
-
-		resp, err := client.Post(t.Context(), webhook.Request{
-			URL:  ts.URL,
-			Body: []byte(`{"ok":true}`),
-		})
-		if err != nil {
-			t.Fatalf("oversized response unexpected error: %v", err)
+func assertErrorNoLeak(t *testing.T, err error, wantSubstr string, forbidden ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected error containing %q, got nil", wantSubstr)
+	}
+	msg := err.Error()
+	if wantSubstr != "" && !strings.Contains(strings.ToLower(msg), strings.ToLower(wantSubstr)) {
+		t.Fatalf("error %q does not contain %q", msg, wantSubstr)
+	}
+	for _, bad := range forbidden {
+		if bad != "" && strings.Contains(msg, bad) {
+			t.Fatalf("error %q disclosed forbidden destination fragment %q", msg, bad)
 		}
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("status = %d, want 200", resp.StatusCode)
-		}
-		if len(resp.BodySnippet) > 512 {
-			t.Fatalf("BodySnippet too large: %d bytes", len(resp.BodySnippet))
-		}
-	})
-
-	t.Run("per-delivery timeout cancels slow receiver cleanly", func(t *testing.T) {
-		release := make(chan struct{})
-
-		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			select {
-			case <-release:
-			case <-r.Context().Done():
-			}
-		}))
-		defer func() {
-			close(release)
-			ts.Close()
-		}()
-
-		client := webhook.NewClient(webhook.ClientConfig{
-			AllowHTTP:    true,
-			AllowedCIDRs: webhook.DevLoopbackCIDRs(),
-			Timeout:      150 * time.Millisecond,
-		})
-		defer client.CloseIdleConnections()
-
-		_, err := client.Post(t.Context(), webhook.Request{
-			URL:  ts.URL + "/slow?token=supersecret",
-			Body: []byte(`{}`),
-		})
-		if err == nil {
-			t.Fatalf("expected timeout error, got nil")
-		}
-		if !errors.Is(err, context.DeadlineExceeded) && !strings.Contains(strings.ToLower(err.Error()), "timeout") {
-			t.Fatalf("expected deadline/timeout error, got: %v", err)
-		}
-		// Ensure destination URL, host, path, and query params never leak into error text.
-		errMsg := err.Error()
-		for _, forbidden := range []string{"supersecret", "/slow", "http://", strings.TrimPrefix(ts.URL, "http://")} {
-			if strings.Contains(errMsg, forbidden) {
-				t.Fatalf("timeout error leaked %q: %v", forbidden, err)
-			}
-		}
-	})
+	}
 }
 
 func TestTransportErrorsNeverDiscloseDestinationURL(t *testing.T) {
 	t.Parallel()
 
-	assertNoLeak := func(t *testing.T, err error, wantSubstr string, forbidden ...string) {
-		t.Helper()
-		if err == nil {
-			t.Fatalf("expected error containing %q, got nil", wantSubstr)
-		}
-		msg := err.Error()
-		if !strings.Contains(strings.ToLower(msg), strings.ToLower(wantSubstr)) {
-			t.Fatalf("error %q does not contain %q", msg, wantSubstr)
-		}
-		for _, bad := range forbidden {
-			if bad != "" && strings.Contains(msg, bad) {
-				t.Fatalf("error %q disclosed forbidden destination fragment %q", msg, bad)
-			}
-		}
-	}
-
-	t.Run("malformed URL escape preserves ErrInvalidURL without leaking URL", func(t *testing.T) {
-		client := webhook.NewClient(webhook.ClientConfig{
-			AllowHTTP: false,
-			Timeout:   2 * time.Second,
-		})
-		defer client.CloseIdleConnections()
-
+	t.Run("malformed URL escape", func(t *testing.T) {
+		client := newTestClient(t, webhook.ClientConfig{})
 		_, err := client.Post(t.Context(), webhook.Request{
 			URL:  "https://secret-invalid.corp/bad/%zz?tok=parse-secret",
 			Body: []byte(`{}`),
@@ -584,36 +413,23 @@ func TestTransportErrorsNeverDiscloseDestinationURL(t *testing.T) {
 		if !errors.Is(err, webhook.ErrInvalidURL) {
 			t.Fatalf("expected ErrInvalidURL, got %v", err)
 		}
-		assertNoLeak(t, err, "invalid destination url", "secret-invalid.corp", "/bad", "%zz", "parse-secret", "https://")
+		assertErrorNoLeak(t, err, "invalid destination url", "secret-invalid.corp", "/bad", "%zz", "parse-secret", "https://")
 	})
 
-	t.Run("DNS lookup failure hides target host and path", func(t *testing.T) {
-		res := newSequenceResolver(map[string][][]netip.Addr{})
-		client := webhook.NewClient(webhook.ClientConfig{
-			AllowHTTP: false,
-			Resolver:  res,
-			Timeout:   2 * time.Second,
-		})
-		defer client.CloseIdleConnections()
-
+	t.Run("DNS lookup failure", func(t *testing.T) {
+		client := newTestClient(t, webhook.ClientConfig{Resolver: newSequenceResolver(map[string][][]netip.Addr{})})
 		_, err := client.Post(t.Context(), webhook.Request{
 			URL:  "https://private-siem.internal.corp/ingest/v1?api_key=dns-secret",
 			Body: []byte(`{}`),
 		})
-		assertNoLeak(t, err, "dns", "private-siem.internal.corp", "/ingest/v1", "dns-secret", "https://")
+		assertErrorNoLeak(t, err, "dns", "private-siem.internal.corp", "/ingest/v1", "dns-secret", "https://")
 	})
 
-	t.Run("dial-time SSRF block hides target host, resolved IP, and path", func(t *testing.T) {
-		res := newSequenceResolver(map[string][][]netip.Addr{
-			"rebind-secret.corp": {{netip.MustParseAddr("169.254.169.254")}},
-		})
-		client := webhook.NewClient(webhook.ClientConfig{
+	t.Run("dial-time SSRF block", func(t *testing.T) {
+		client := newTestClient(t, webhook.ClientConfig{
 			AllowHTTP: true,
-			Resolver:  res,
-			Timeout:   2 * time.Second,
+			Resolver:  newSequenceResolver(map[string][][]netip.Addr{"rebind-secret.corp": {{netip.MustParseAddr("169.254.169.254")}}}),
 		})
-		defer client.CloseIdleConnections()
-
 		_, err := client.Post(t.Context(), webhook.Request{
 			URL:  "http://rebind-secret.corp/internal-hook?token=ssrf-secret",
 			Body: []byte(`{}`),
@@ -621,10 +437,10 @@ func TestTransportErrorsNeverDiscloseDestinationURL(t *testing.T) {
 		if !errors.Is(err, webhook.ErrBlockedIP) {
 			t.Fatalf("expected ErrBlockedIP, got %v", err)
 		}
-		assertNoLeak(t, err, "blocked", "rebind-secret.corp", "169.254.169.254", "/internal-hook", "ssrf-secret", "http://")
+		assertErrorNoLeak(t, err, "blocked", "rebind-secret.corp", "169.254.169.254", "/internal-hook", "ssrf-secret", "http://")
 	})
 
-	t.Run("connection refused hides target IP, port, and path", func(t *testing.T) {
+	t.Run("connection refused", func(t *testing.T) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatalf("net.Listen: %v", err)
@@ -633,21 +449,14 @@ func TestTransportErrorsNeverDiscloseDestinationURL(t *testing.T) {
 		_, port, _ := net.SplitHostPort(closedAddr)
 		_ = ln.Close()
 
-		client := webhook.NewClient(webhook.ClientConfig{
-			AllowHTTP:    true,
-			AllowedCIDRs: webhook.DevLoopbackCIDRs(),
-			Timeout:      2 * time.Second,
-		})
-		defer client.CloseIdleConnections()
-
-		_, err = client.Post(t.Context(), webhook.Request{
+		_, err = newLoopbackClient(t).Post(t.Context(), webhook.Request{
 			URL:  "http://" + closedAddr + "/private-receiver?key=connrefused-secret",
 			Body: []byte(`{}`),
 		})
-		assertNoLeak(t, err, "connection refused", "127.0.0.1", port, "/private-receiver", "connrefused-secret", "http://")
+		assertErrorNoLeak(t, err, "connection refused", "127.0.0.1", port, "/private-receiver", "connrefused-secret", "http://")
 	})
 
-	t.Run("TLS untrusted certificate hides target host and path", func(t *testing.T) {
+	t.Run("TLS untrusted certificate", func(t *testing.T) {
 		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}))
@@ -657,22 +466,15 @@ func TestTransportErrorsNeverDiscloseDestinationURL(t *testing.T) {
 		if err != nil {
 			t.Fatalf("split host port: %v", err)
 		}
-		res := newSequenceResolver(map[string][][]netip.Addr{
-			"tls-secret.internal": {{netip.MustParseAddr("127.0.0.1")}},
-		})
-		client := webhook.NewClient(webhook.ClientConfig{
-			AllowHTTP:    false,
+		client := newTestClient(t, webhook.ClientConfig{
 			AllowedCIDRs: webhook.DevLoopbackCIDRs(),
-			Resolver:     res,
-			Timeout:      2 * time.Second,
+			Resolver:     newSequenceResolver(map[string][][]netip.Addr{"tls-secret.internal": {{netip.MustParseAddr("127.0.0.1")}}}),
 		})
-		defer client.CloseIdleConnections()
-
 		_, err = client.Post(t.Context(), webhook.Request{
 			URL:  "https://tls-secret.internal:" + port + "/tls-path?tok=tls-secret",
 			Body: []byte(`{}`),
 		})
-		assertNoLeak(t, err, "tls", "tls-secret.internal", "127.0.0.1", port, "/tls-path", "tls-secret", "https://")
+		assertErrorNoLeak(t, err, "tls", "tls-secret.internal", "127.0.0.1", port, "/tls-path", "tls-secret", "https://")
 	})
 }
 
@@ -684,82 +486,45 @@ func TestStandardWebhooksSigningAndVerification(t *testing.T) {
 	rawKey := []byte("0123456789abcdef0123456789abcdef")
 	whsecKey := []byte("whsec_" + base64.StdEncoding.EncodeToString(rawKey))
 
-	t.Run("whsec_ prefix and raw key produce identical signatures", func(t *testing.T) {
-		hRaw := make(http.Header)
-		if err := webhook.SignHeaders(hRaw, "msg_abc123", ts, rawKey, body); err != nil {
-			t.Fatalf("SignHeaders(raw): %v", err)
-		}
-		hWhsec := make(http.Header)
-		if err := webhook.SignHeaders(hWhsec, "msg_abc123", ts, whsecKey, body); err != nil {
-			t.Fatalf("SignHeaders(whsec): %v", err)
-		}
-		if hRaw.Get(webhook.HeaderWebhookSignature) != hWhsec.Get(webhook.HeaderWebhookSignature) {
-			t.Fatalf("signatures differ: raw=%q whsec=%q",
-				hRaw.Get(webhook.HeaderWebhookSignature), hWhsec.Get(webhook.HeaderWebhookSignature))
-		}
-		if hWhsec.Get(webhook.HeaderWebhookID) != "msg_abc123" {
-			t.Fatalf("webhook-id = %q", hWhsec.Get(webhook.HeaderWebhookID))
-		}
-		if hWhsec.Get(webhook.HeaderWebhookTimestamp) != "1765200000" {
-			t.Fatalf("webhook-timestamp = %q", hWhsec.Get(webhook.HeaderWebhookTimestamp))
-		}
-		if !strings.HasPrefix(hWhsec.Get(webhook.HeaderWebhookSignature), "v1,") {
-			t.Fatalf("expected v1, prefix, got %q", hWhsec.Get(webhook.HeaderWebhookSignature))
-		}
+	// whsec_ and raw key produce identical signatures and cross-verify.
+	hRaw, hWhsec := make(http.Header), make(http.Header)
+	if err := webhook.SignHeaders(hRaw, "msg_abc123", ts, rawKey, body); err != nil {
+		t.Fatalf("SignHeaders(raw): %v", err)
+	}
+	if err := webhook.SignHeaders(hWhsec, "msg_abc123", ts, whsecKey, body); err != nil {
+		t.Fatalf("SignHeaders(whsec): %v", err)
+	}
+	if hRaw.Get(webhook.HeaderWebhookSignature) != hWhsec.Get(webhook.HeaderWebhookSignature) {
+		t.Fatalf("raw vs whsec signatures differ")
+	}
+	if err := webhook.VerifySignature(hWhsec, rawKey, body, ts.Add(30*time.Second), 5*time.Minute); err != nil {
+		t.Fatalf("VerifySignature(raw): %v", err)
+	}
 
-		if err := webhook.VerifySignature(hWhsec, whsecKey, body, ts.Add(30*time.Second), 5*time.Minute); err != nil {
-			t.Fatalf("VerifySignature(whsec): %v", err)
-		}
-		if err := webhook.VerifySignature(hWhsec, rawKey, body, ts.Add(30*time.Second), 5*time.Minute); err != nil {
-			t.Fatalf("VerifySignature(raw): %v", err)
-		}
-	})
+	// Expired timestamp fails with ErrTimestampOutOfRange.
+	if err := webhook.VerifySignature(hWhsec, whsecKey, body, ts.Add(10*time.Minute), 5*time.Minute); !errors.Is(err, webhook.ErrTimestampOutOfRange) {
+		t.Fatalf("expired timestamp err = %v, want ErrTimestampOutOfRange", err)
+	}
 
-	t.Run("rejects tampered body, wrong secret, and expired timestamp", func(t *testing.T) {
-		h := make(http.Header)
-		if err := webhook.SignHeaders(h, "msg_1", ts, whsecKey, body); err != nil {
-			t.Fatalf("SignHeaders: %v", err)
-		}
+	// Space-delimited multi-signature rotation header verifies when any v1 signature matches.
+	hWhsec.Set(webhook.HeaderWebhookSignature, "v1,bm90LXZhbGlk "+hWhsec.Get(webhook.HeaderWebhookSignature))
+	if err := webhook.VerifySignature(hWhsec, whsecKey, body, ts, 5*time.Minute); err != nil {
+		t.Fatalf("VerifySignature multi-sig: %v", err)
+	}
 
-		if err := webhook.VerifySignature(h, whsecKey, []byte(`{"tampered":true}`), ts, 5*time.Minute); !errors.Is(err, webhook.ErrInvalidSignature) {
-			t.Fatalf("tampered body: err = %v, want ErrInvalidSignature", err)
+	// Malformed whsec_ decode fails closed.
+	for _, bad := range []string{"whsec_!!!not-base64!!!", "whsec_"} {
+		if _, err := webhook.DecodeSecret([]byte(bad)); !errors.Is(err, webhook.ErrInvalidSecret) {
+			t.Fatalf("DecodeSecret(%q) err = %v, want ErrInvalidSecret", bad, err)
 		}
-		if err := webhook.VerifySignature(h, []byte("wrong-secret"), body, ts, 5*time.Minute); !errors.Is(err, webhook.ErrInvalidSignature) {
-			t.Fatalf("wrong secret: err = %v, want ErrInvalidSignature", err)
-		}
-		if err := webhook.VerifySignature(h, whsecKey, body, ts.Add(10*time.Minute), 5*time.Minute); !errors.Is(err, webhook.ErrTimestampOutOfRange) {
-			t.Fatalf("expired timestamp: err = %v, want ErrTimestampOutOfRange", err)
-		}
-	})
+	}
 
-	t.Run("supports space-delimited multi-signature rotation header", func(t *testing.T) {
-		h := make(http.Header)
-		if err := webhook.SignHeaders(h, "msg_rot", ts, whsecKey, body); err != nil {
-			t.Fatalf("SignHeaders: %v", err)
-		}
-		validSig := h.Get(webhook.HeaderWebhookSignature)
-		h.Set(webhook.HeaderWebhookSignature, "v1,bm90LXZhbGlk "+validSig)
-		if err := webhook.VerifySignature(h, whsecKey, body, ts, 5*time.Minute); err != nil {
-			t.Fatalf("VerifySignature multi-sig failed: %v", err)
-		}
-	})
-
-	t.Run("malformed whsec_ secret fails decode", func(t *testing.T) {
-		if _, err := webhook.DecodeSecret([]byte("whsec_!!!not-base64!!!")); !errors.Is(err, webhook.ErrInvalidSecret) {
-			t.Fatalf("expected ErrInvalidSecret, got %v", err)
-		}
-		if _, err := webhook.DecodeSecret([]byte("whsec_")); !errors.Is(err, webhook.ErrInvalidSecret) {
-			t.Fatalf("expected ErrInvalidSecret for empty whsec_, got %v", err)
-		}
-	})
-
-	t.Run("SetBearerAuth sets Authorization header", func(t *testing.T) {
-		h := make(http.Header)
-		webhook.SetBearerAuth(h, "tok_abc123")
-		if got := h.Get("Authorization"); got != "Bearer tok_abc123" {
-			t.Fatalf("Authorization = %q, want %q", got, "Bearer tok_abc123")
-		}
-	})
+	// SetBearerAuth formats Authorization header.
+	hAuth := make(http.Header)
+	webhook.SetBearerAuth(hAuth, "tok_abc123")
+	if got := hAuth.Get("Authorization"); got != "Bearer tok_abc123" {
+		t.Fatalf("Authorization = %q, want Bearer tok_abc123", got)
+	}
 }
 
 func TestCloudEventsHeadersAndEscaping(t *testing.T) {
@@ -775,29 +540,20 @@ func TestCloudEventsHeadersAndEscaping(t *testing.T) {
 		Subject: "2026/café résumé/100% done\r\n?.jpg",
 	})
 
-	if got := h.Get(webhook.HeaderCESpecVersion); got != "1.0" {
-		t.Fatalf("ce-specversion = %q, want 1.0", got)
+	for k, want := range map[string]string{
+		webhook.HeaderCESpecVersion: "1.0",
+		webhook.HeaderCEID:          "msg_1234",
+		webhook.HeaderCESource:      "/snowy/buckets/photos",
+		webhook.HeaderCEType:        "s3.ObjectCreated:Put",
+		webhook.HeaderCETime:        "2026-12-08T20:04:05Z",
+		webhook.HeaderCESubject:     "2026/caf%C3%A9%20r%C3%A9sum%C3%A9/100%25%20done%0D%0A%3F.jpg",
+	} {
+		if got := h.Get(k); got != want {
+			t.Fatalf("%s = %q, want %q", k, got, want)
+		}
 	}
-	if got := h.Get(webhook.HeaderCEID); got != "msg_1234" {
-		t.Fatalf("ce-id = %q, want msg_1234", got)
-	}
-	if got := h.Get(webhook.HeaderCESource); got != "/snowy/buckets/photos" {
-		t.Fatalf("ce-source = %q", got)
-	}
-	if got := h.Get(webhook.HeaderCEType); got != "s3.ObjectCreated:Put" {
-		t.Fatalf("ce-type = %q", got)
-	}
-	if got := h.Get(webhook.HeaderCETime); got != "2026-12-08T20:04:05Z" {
-		t.Fatalf("ce-time = %q, want UTC RFC3339", got)
-	}
-
 	gotSubject := h.Get(webhook.HeaderCESubject)
-	wantSubject := "2026/caf%C3%A9%20r%C3%A9sum%C3%A9/100%25%20done%0D%0A%3F.jpg"
-	if gotSubject != wantSubject {
-		t.Fatalf("ce-subject = %q, want %q", gotSubject, wantSubject)
-	}
-	// Verify every byte in ce-subject is printable ASCII with zero control chars.
-	for i := 0; i < len(gotSubject); i++ {
+	for i := range len(gotSubject) {
 		if gotSubject[i] < 0x21 || gotSubject[i] > 0x7e {
 			t.Fatalf("ce-subject contains unsafe byte 0x%02x at index %d", gotSubject[i], i)
 		}

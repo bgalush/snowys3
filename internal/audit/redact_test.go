@@ -29,14 +29,8 @@ func TestDeriveHMACKeyAndHashPII(t *testing.T) {
 		t.Fatalf("DeriveHMACKey: %v", err)
 	}
 	k2, err := DeriveHMACKey(master)
-	if err != nil {
-		t.Fatalf("DeriveHMACKey second call: %v", err)
-	}
-	if len(k1) != 32 {
-		t.Fatalf("len(derived key) = %d, want 32", len(k1))
-	}
-	if string(k1) != string(k2) {
-		t.Fatalf("DeriveHMACKey not deterministic")
+	if err != nil || len(k1) != 32 || string(k1) != string(k2) {
+		t.Fatalf("DeriveHMACKey deterministic/len check failed: len=%d err=%v", len(k1), err)
 	}
 
 	// Verify domain separation from SSE KEK derivation ("snowy-sse-s3-kek-v1").
@@ -45,75 +39,49 @@ func TestDeriveHMACKeyAndHashPII(t *testing.T) {
 		t.Fatalf("hkdf.Key: %v", err)
 	}
 	if string(k1) == string(sseKey) {
-		t.Fatalf("audit HMAC subkey must be domain-separated from SSE KEK")
+		t.Fatal("audit HMAC subkey must be domain-separated from SSE KEK")
 	}
 
 	h1 := HashPII(k1, "hr/alice-passport.pdf")
-	h2 := HashPII(k2, "hr/alice-passport.pdf")
-	hOther := HashPII(k1, "hr/bob-passport.pdf")
-
-	if h1 != h2 {
-		t.Fatalf("HashPII not deterministic: %q != %q", h1, h2)
+	if h1 != HashPII(k2, "hr/alice-passport.pdf") || !strings.HasPrefix(h1, HMACPrefix) || len(h1) != len(HMACPrefix)+64 {
+		t.Fatalf("invalid HashPII output: %q", h1)
 	}
-	if !strings.HasPrefix(h1, HMACPrefix) || len(h1) != len(HMACPrefix)+64 {
-		t.Fatalf("HashPII format invalid: %q", h1)
-	}
-	if h1 == hOther {
-		t.Fatalf("distinct inputs produced identical HMAC: %q", h1)
-	}
-	if got := HashPII(k1, ""); got != "" {
-		t.Fatalf("HashPII(empty) = %q, want empty", got)
+	if h1 == HashPII(k1, "hr/bob-passport.pdf") || HashPII(k1, "") != "" {
+		t.Fatal("HashPII collision or non-empty empty-string output")
 	}
 
-	otherMaster := []byte("fedcba9876543210fedcba9876543210")
-	kOther, err := DeriveHMACKey(otherMaster)
+	kOther, err := DeriveHMACKey([]byte("fedcba9876543210fedcba9876543210"))
 	if err != nil {
 		t.Fatalf("DeriveHMACKey(other): %v", err)
 	}
 	if HashPII(kOther, "hr/alice-passport.pdf") == h1 {
-		t.Fatalf("different master keys produced identical HMAC")
+		t.Fatal("different master keys produced identical HMAC")
 	}
 }
 
 func TestSanitizeValueAndUserAgent(t *testing.T) {
 	t.Parallel()
 
-	// Control characters stripped (CR, LF, TAB, NUL, ESC, C1).
 	raw := "curl/8.5.0\r\nX-Injected: bad\x00\t\x1b[31m\u0085ok"
 	got := SanitizeValue(raw, 256)
-	if strings.ContainsAny(got, "\r\n\t\x00\x1b\u0085") {
-		t.Fatalf("SanitizeValue retained control chars: %q", got)
-	}
 	if got != "curl/8.5.0X-Injected: bad[31mok" {
 		t.Fatalf("SanitizeValue = %q", got)
 	}
 
-	// UTF-8 multi-byte boundary truncation.
-	multi := strings.Repeat("é", 200) // 400 bytes, 2 bytes per rune
-	trunc := SanitizeUserAgent(multi)
-	if len(trunc) > MaxUserAgentBytes {
-		t.Fatalf("len(SanitizeUserAgent) = %d, want <= %d", len(trunc), MaxUserAgentBytes)
+	// Multi-byte UTF-8 truncation never splits runes.
+	trunc := SanitizeUserAgent(strings.Repeat("é", 200))
+	if len(trunc) != MaxUserAgentBytes || !utf8.ValidString(trunc) {
+		t.Fatalf("SanitizeUserAgent multi-byte: len=%d valid=%v", len(trunc), utf8.ValidString(trunc))
 	}
-	if !utf8.ValidString(trunc) {
-		t.Fatalf("truncated string is invalid UTF-8")
-	}
-	if len(trunc) != 256 {
-		t.Fatalf("len(trunc) = %d, want 256", len(trunc))
-	}
-
-	// Odd boundary with 3-byte runes never splits a rune.
-	threeByte := strings.Repeat("€", 100) // 300 bytes
-	trunc3 := SanitizeValue(threeByte, 10)
+	trunc3 := SanitizeValue(strings.Repeat("€", 100), 10)
 	if len(trunc3) != 9 || !utf8.ValidString(trunc3) {
 		t.Fatalf("trunc3 = %q (len %d), want 9 valid UTF-8 bytes", trunc3, len(trunc3))
 	}
 
-	// Secret scrubbing inside User-Agent.
-	leakyUA := "custom-client Bearer supersecret-token-123 X-Amz-Signature=deadbeef0123 X-Amz-Security-Token=tok999"
-	cleanUA := SanitizeUserAgent(leakyUA)
+	cleanUA := SanitizeUserAgent("custom-client Bearer supersecret-token-123 X-Amz-Signature=deadbeef0123 X-Amz-Security-Token=tok999")
 	for _, secret := range []string{"supersecret-token-123", "deadbeef0123", "tok999"} {
 		if strings.Contains(cleanUA, secret) {
-			t.Fatalf("SanitizeUserAgent leaked secret %q in %q", secret, cleanUA)
+			t.Fatalf("SanitizeUserAgent leaked %q in %q", secret, cleanUA)
 		}
 	}
 	if !strings.Contains(cleanUA, RedactedValue) {
@@ -124,75 +92,60 @@ func TestSanitizeValueAndUserAgent(t *testing.T) {
 func TestSecretHelpers(t *testing.T) {
 	t.Parallel()
 
-	secretHeaders := []string{
-		"Authorization",
-		"authorization",
-		"Cookie",
-		"Set-Cookie",
-		"X-Amz-Security-Token",
-		"X-Amz-Signature",
-		"x-amz-server-side-encryption-customer-key",
-		"x-amz-copy-source-server-side-encryption-customer-key",
-	}
-	for _, h := range secretHeaders {
-		if !IsSecretHeader(h) {
-			t.Errorf("IsSecretHeader(%q) = false, want true", h)
+	for h, want := range map[string]bool{
+		"Authorization": true, "authorization": true, "Cookie": true, "Set-Cookie": true,
+		"X-Amz-Security-Token": true, "X-Amz-Signature": true,
+		"x-amz-server-side-encryption-customer-key":             true,
+		"x-amz-copy-source-server-side-encryption-customer-key": true,
+		"User-Agent": false, "X-Request-Id": false,
+	} {
+		if got := IsSecretHeader(h); got != want {
+			t.Errorf("IsSecretHeader(%q) = %v, want %v", h, got, want)
 		}
 	}
-	if IsSecretHeader("User-Agent") || IsSecretHeader("X-Request-Id") {
-		t.Errorf("safe header flagged as secret")
+	if !IsSecretField("setup_token") {
+		t.Error("IsSecretField(setup_token) = false, want true")
 	}
 
 	q := SanitizeQueryString("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc123&X-Amz-Security-Token=st999&list-type=2")
-	if strings.Contains(q, "abc123") || strings.Contains(q, "st999") {
-		t.Fatalf("SanitizeQueryString leaked secrets: %q", q)
-	}
-	if !strings.Contains(q, "list-type=2") || !strings.Contains(q, "X-Amz-Algorithm=AWS4-HMAC-SHA256") {
-		t.Fatalf("SanitizeQueryString corrupted safe params: %q", q)
+	if strings.Contains(q, "abc123") || strings.Contains(q, "st999") || !strings.Contains(q, "list-type=2") {
+		t.Fatalf("SanitizeQueryString unexpected: %q", q)
 	}
 
-	if attr := SanitizeLogAttr(nil, slog.String("secret_key", "my-master-key")); attr.Value.String() != RedactedValue {
-		t.Fatalf("SanitizeLogAttr(secret_key) = %q, want %q", attr.Value.String(), RedactedValue)
+	// Secret keys, safe keys, and embedded secrets inside error/detail attributes.
+	attrCases := []struct {
+		attr      slog.Attr
+		wantExact string
+		forbidden []string
+	}{
+		{slog.String("secret_key", "my-master-key"), RedactedValue, nil},
+		{slog.String("previous_secret_keys", "k1,k2"), RedactedValue, nil},
+		{slog.String("bucket", "photos"), "photos", nil},
+		{slog.String("detail", "Authorization: AWS4-HMAC-SHA256-SECRET"), "", []string{"AWS4-HMAC-SHA256-SECRET"}},
+		{slog.Any("error", errors.New("rejected Bearer super-secret-tok X-Amz-Signature=deadbeef99 x-amz-server-side-encryption-customer-key: RawCustKey==")), "", []string{"super-secret-tok", "deadbeef99", "RawCustKey=="}},
+		{slog.Any("error", errors.New("rejected snowy_tok_id42_sec99 and snowy_setup_boot88")), "", []string{"id42_sec99", "boot88"}},
 	}
-	if attr := SanitizeLogAttr(nil, slog.String("previous_secret_keys", "k1,k2")); attr.Value.String() != RedactedValue {
-		t.Fatalf("SanitizeLogAttr(previous_secret_keys) = %q, want %q", attr.Value.String(), RedactedValue)
-	}
-	if attr := SanitizeLogAttr(nil, slog.String("bucket", "photos")); attr.Value.String() != "photos" {
-		t.Fatalf("SanitizeLogAttr(bucket) = %q, want photos", attr.Value.String())
-	}
-
-	// Ordinary keys (e.g. "error", "detail") carrying embedded secret values MUST be scrubbed.
-	errAttr := SanitizeLogAttr(nil, slog.Any("error", errors.New("upstream rejected Bearer super-secret-tok with X-Amz-Signature=deadbeef99 and x-amz-server-side-encryption-customer-key: RawCustKey==")))
-	gotErr := errAttr.Value.String()
-	for _, secret := range []string{"super-secret-tok", "deadbeef99", "RawCustKey=="} {
-		if strings.Contains(gotErr, secret) {
-			t.Fatalf("SanitizeLogAttr(error) leaked %q: %q", secret, gotErr)
+	for _, tc := range attrCases {
+		got := SanitizeLogAttr(nil, tc.attr).Value.String()
+		if tc.wantExact != "" && got != tc.wantExact {
+			t.Errorf("SanitizeLogAttr(%s) = %q, want %q", tc.attr.Key, got, tc.wantExact)
+		}
+		for _, bad := range tc.forbidden {
+			if strings.Contains(got, bad) {
+				t.Errorf("SanitizeLogAttr(%s) leaked %q in %q", tc.attr.Key, bad, got)
+			}
 		}
 	}
-	detailAttr := SanitizeLogAttr(nil, slog.String("detail", "Authorization: AWS4-HMAC-SHA256-SECRET"))
-	if strings.Contains(detailAttr.Value.String(), "AWS4-HMAC-SHA256-SECRET") {
-		t.Fatalf("SanitizeLogAttr(detail) leaked Authorization value: %q", detailAttr.Value.String())
-	}
 
-	if !IsSecretField("setup_token") {
-		t.Errorf("IsSecretField(setup_token) = false, want true")
-	}
-
-	// Bare snowy_tok_ and snowy_setup_ tokens MUST be scrubbed even without a "Bearer " prefix.
-	rawBare := "auth failed for snowy_tok_abc123_supersecretXYZ and setup snowy_setup_oneTimeSecret999 and SNOWY_TOK_upper_secret"
-	scrubbedBare := RedactSecretString(rawBare)
+	// Bare snowy_tok_ and snowy_setup_ scrubbing without "Bearer " prefix.
+	scrubbed := RedactSecretString("failed snowy_tok_abc123_supersecretXYZ setup snowy_setup_oneTimeSecret999 SNOWY_TOK_upper_secret")
 	for _, secret := range []string{"abc123_supersecretXYZ", "oneTimeSecret999", "upper_secret"} {
-		if strings.Contains(scrubbedBare, secret) {
-			t.Fatalf("RedactSecretString leaked bare token secret %q in %q", secret, scrubbedBare)
+		if strings.Contains(scrubbed, secret) {
+			t.Fatalf("RedactSecretString leaked %q in %q", secret, scrubbed)
 		}
 	}
-	if !strings.Contains(scrubbedBare, "snowy_tok_"+RedactedValue) || !strings.Contains(scrubbedBare, "snowy_setup_"+RedactedValue) {
-		t.Fatalf("RedactSecretString did not redact bare Snowy token prefixes cleanly: %q", scrubbedBare)
-	}
-
-	tokErrAttr := SanitizeLogAttr(nil, slog.Any("error", errors.New("rejected snowy_tok_id42_sec99 and snowy_setup_boot88")))
-	if strings.Contains(tokErrAttr.Value.String(), "id42_sec99") || strings.Contains(tokErrAttr.Value.String(), "boot88") {
-		t.Fatalf("SanitizeLogAttr(error) leaked bare Snowy tokens: %q", tokErrAttr.Value.String())
+	if !strings.Contains(scrubbed, "snowy_tok_"+RedactedValue) || !strings.Contains(scrubbed, "snowy_setup_"+RedactedValue) {
+		t.Fatalf("RedactSecretString missing expected prefix markers: %q", scrubbed)
 	}
 }
 
@@ -204,53 +157,39 @@ func TestExtractTraceContext(t *testing.T) {
 		validSpan  = "00f067aa0ba902b7"
 	)
 
-	// 1. W3C traceparent fallback when ctx has no OTel span.
-	tid, sid := ExtractTraceContext(context.Background(), "00-"+validTrace+"-"+validSpan+"-01")
-	if tid != validTrace || sid != validSpan {
-		t.Fatalf("ExtractTraceContext(traceparent) = (%q, %q), want (%q, %q)", tid, sid, validTrace, validSpan)
+	// W3C traceparent fallback + uppercase hex normalization.
+	for _, hdr := range []string{
+		"00-" + validTrace + "-" + validSpan + "-01",
+		" 00-" + strings.ToUpper(validTrace) + "-" + strings.ToUpper(validSpan) + "-00 ",
+	} {
+		if tid, sid := ExtractTraceContext(context.Background(), hdr); tid != validTrace || sid != validSpan {
+			t.Fatalf("ExtractTraceContext(%q) = (%q, %q), want (%q, %q)", hdr, tid, sid, validTrace, validSpan)
+		}
 	}
 
-	// Uppercase hex normalized to lowercase.
-	tid, sid = ExtractTraceContext(context.Background(), " 00-"+strings.ToUpper(validTrace)+"-"+strings.ToUpper(validSpan)+"-00 ")
-	if tid != validTrace || sid != validSpan {
-		t.Fatalf("ExtractTraceContext(uppercase) = (%q, %q), want (%q, %q)", tid, sid, validTrace, validSpan)
+	// OTel SpanContext takes precedence over traceparent header.
+	otelTraceID, _ := trace.TraceIDFromHex("11111111111111111111111111111111")
+	otelSpanID, _ := trace.SpanIDFromHex("2222222222222222")
+	ctxWithSpan := trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: otelTraceID, SpanID: otelSpanID, TraceFlags: trace.FlagsSampled,
+	}))
+	if tid, sid := ExtractTraceContext(ctxWithSpan, "00-"+validTrace+"-"+validSpan+"-01"); tid != otelTraceID.String() || sid != otelSpanID.String() {
+		t.Fatalf("OTel ctx precedence failed: got (%q, %q)", tid, sid)
 	}
 
-	// 2. OTel SpanContext in ctx takes precedence over traceparent header.
-	otelTraceID, err := trace.TraceIDFromHex("11111111111111111111111111111111")
-	if err != nil {
-		t.Fatalf("TraceIDFromHex: %v", err)
-	}
-	otelSpanID, err := trace.SpanIDFromHex("2222222222222222")
-	if err != nil {
-		t.Fatalf("SpanIDFromHex: %v", err)
-	}
-	sc := trace.NewSpanContext(trace.SpanContextConfig{
-		TraceID:    otelTraceID,
-		SpanID:     otelSpanID,
-		TraceFlags: trace.FlagsSampled,
-	})
-	ctxWithSpan := trace.ContextWithSpanContext(context.Background(), sc)
-	tid, sid = ExtractTraceContext(ctxWithSpan, "00-"+validTrace+"-"+validSpan+"-01")
-	if tid != otelTraceID.String() || sid != otelSpanID.String() {
-		t.Fatalf("OTel ctx should take precedence: got (%q, %q), want (%q, %q)", tid, sid, otelTraceID, otelSpanID)
-	}
-
-	// 3. Invalid traceparent headers return empty strings.
 	invalidHeaders := []string{
-		"",
-		"not-a-traceparent",
-		"01-" + validTrace + "-" + validSpan + "-01",               // unsupported version
-		"ff-" + validTrace + "-" + validSpan + "-01",               // invalid version
-		"00-00000000000000000000000000000000-" + validSpan + "-01", // all-zero trace id
-		"00-" + validTrace + "-0000000000000000-01",                // all-zero span id
-		"00-short-" + validSpan + "-01",                            // short trace id
-		"00-" + validTrace + "-short-01",                           // short span id
-		"00-" + validTrace + "-" + validSpan + "-1",                // short flags
-		"00-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-" + validSpan + "-01", // non-hex trace id
-		"00-" + validTrace + "-" + validSpan + "-01-extra",         // too many parts
-		"00-" + validTrace + "-zzzzzzzzzzzzzzzz-01",                // non-hex span id
-		"00-" + validTrace + "-" + validSpan + "-zz",               // non-hex flags
+		"", "not-a-traceparent",
+		"01-" + validTrace + "-" + validSpan + "-01",
+		"ff-" + validTrace + "-" + validSpan + "-01",
+		"00-00000000000000000000000000000000-" + validSpan + "-01",
+		"00-" + validTrace + "-0000000000000000-01",
+		"00-short-" + validSpan + "-01",
+		"00-" + validTrace + "-short-01",
+		"00-" + validTrace + "-" + validSpan + "-1",
+		"00-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-" + validSpan + "-01",
+		"00-" + validTrace + "-" + validSpan + "-01-extra",
+		"00-" + validTrace + "-zzzzzzzzzzzzzzzz-01",
+		"00-" + validTrace + "-" + validSpan + "-zz",
 	}
 	for _, h := range invalidHeaders {
 		if gotT, gotS := ExtractTraceContext(context.Background(), h); gotT != "" || gotS != "" {
