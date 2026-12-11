@@ -53,18 +53,42 @@ type clientFlagValues struct {
 	quiet    bool
 }
 
+const (
+	flagDescAddr     = "SnowyS3 server base URL (SNOWY_ADDR)"
+	flagDescProfile  = "Named profile from profiles.yaml (SNOWY_PROFILE)"
+	flagDescCACert   = "Path to custom CA certificate PEM file (SNOWY_CA_CERT)"
+	flagDescInsecure = "Skip TLS certificate verification (SNOWY_INSECURE)"
+	flagDescOutput   = "Output format: table, json, or yaml (SNOWY_OUTPUT)"
+	flagDescQuiet    = "Suppress non-essential output"
+	flagDescToken    = "Control-Plane Bearer API token (SNOWY_TOKEN)"
+)
+
 func (f *clientFlagValues) bindConnectionAndOutput(fs *pflag.FlagSet) {
-	fs.StringVar(&f.addr, "addr", "", "SnowyS3 server base URL (SNOWY_ADDR)")
-	fs.StringVar(&f.profile, "profile", "", "Named profile from profiles.yaml (SNOWY_PROFILE)")
-	fs.StringVar(&f.caCert, "ca-cert", "", "Path to custom CA certificate PEM file (SNOWY_CA_CERT)")
-	fs.BoolVar(&f.insecure, "insecure", false, "Skip TLS certificate verification (SNOWY_INSECURE)")
-	fs.StringVarP(&f.output, "output", "o", "", "Output format: table, json, or yaml (SNOWY_OUTPUT)")
-	fs.BoolVarP(&f.quiet, "quiet", "q", false, "Suppress non-essential output")
+	fs.StringVar(&f.addr, "addr", "", flagDescAddr)
+	fs.StringVar(&f.profile, "profile", "", flagDescProfile)
+	fs.StringVar(&f.caCert, "ca-cert", "", flagDescCACert)
+	fs.BoolVar(&f.insecure, "insecure", false, flagDescInsecure)
+	fs.StringVarP(&f.output, "output", "o", "", flagDescOutput)
+	fs.BoolVarP(&f.quiet, "quiet", "q", false, flagDescQuiet)
 }
 
 func (f *clientFlagValues) bind(fs *pflag.FlagSet) {
 	f.bindConnectionAndOutput(fs)
-	fs.StringVar(&f.token, "token", "", "Control-Plane Bearer API token (SNOWY_TOKEN)")
+	fs.StringVar(&f.token, "token", "", flagDescToken)
+}
+
+func registerNoFileFlagCompletions(cmd *cobra.Command, names ...string) {
+	for _, name := range names {
+		_ = cmd.RegisterFlagCompletionFunc(name, cobra.NoFileCompletions)
+	}
+}
+
+func markCACertFlagFilename(cmd *cobra.Command, persistent bool) {
+	if persistent {
+		_ = cmd.MarkPersistentFlagFilename("ca-cert", "pem", "crt", "cer")
+		return
+	}
+	_ = cmd.MarkFlagFilename("ca-cert", "pem", "crt", "cer")
 }
 
 func bindClientFlags(cmd *cobra.Command, persistent bool) {
@@ -76,6 +100,8 @@ func bindClientFlags(cmd *cobra.Command, persistent bool) {
 	flags.bind(fs)
 	_ = cmd.RegisterFlagCompletionFunc("profile", completeProfileNames)
 	_ = cmd.RegisterFlagCompletionFunc("output", completeOutputFormats)
+	registerNoFileFlagCompletions(cmd, "addr", "token")
+	markCACertFlagFilename(cmd, persistent)
 }
 
 func bindClientFlagsWithoutToken(cmd *cobra.Command, persistent bool) {
@@ -87,6 +113,8 @@ func bindClientFlagsWithoutToken(cmd *cobra.Command, persistent bool) {
 	flags.bindConnectionAndOutput(fs)
 	_ = cmd.RegisterFlagCompletionFunc("profile", completeProfileNames)
 	_ = cmd.RegisterFlagCompletionFunc("output", completeOutputFormats)
+	registerNoFileFlagCompletions(cmd, "addr")
+	markCACertFlagFilename(cmd, persistent)
 }
 
 func lookupCmdFlagAny(cmd *cobra.Command, name string) *pflag.Flag {
@@ -293,7 +321,7 @@ func resolveClientConfig(fs *pflag.FlagSet, flags *clientFlagValues, lookup envL
 		var ok bool
 		prof, ok = pf.Profiles[profileName]
 		if !ok && profileExplicit && !allowMissingProfile {
-			return ClientConfig{}, notFoundErrorf("profile %q not found", profileName)
+			return ClientConfig{}, profileNotFoundError(profileName, pf.Profiles)
 		}
 	}
 
@@ -344,7 +372,7 @@ func loadProfileForS3(profileName string, lookup func(string) (string, bool)) (S
 	prof, ok := pf.Profiles[name]
 	if !ok {
 		if explicit {
-			return S3ClientConfig{}, notFoundErrorf("profile %q not found", name)
+			return S3ClientConfig{}, profileNotFoundError(name, pf.Profiles)
 		}
 		return S3ClientConfig{}, nil
 	}
@@ -390,4 +418,71 @@ func pickClientBool(fs *pflag.FlagSet, lookup envLookup, flagName, envName strin
 		return parseBoolValue(envName, v)
 	}
 	return fallback, nil
+}
+
+func profileNotFoundError(name string, profiles map[string]Profile) error {
+	if suggestion := suggestProfileName(name, profiles); suggestion != "" {
+		return notFoundErrorf("profile %q not found. Did you mean %q?", name, suggestion)
+	}
+	return notFoundErrorf("profile %q not found", name)
+}
+
+// suggestProfileName returns the closest configured profile name to target within a
+// small Levenshtein edit distance (<= 2 or <= len/2), or "" when none is close enough.
+func suggestProfileName(target string, profiles map[string]Profile) string {
+	target = strings.TrimSpace(target)
+	if target == "" || len(profiles) == 0 {
+		return ""
+	}
+	bestName := ""
+	bestDist := -1
+	for name := range profiles {
+		if name == "" {
+			continue
+		}
+		dist := levenshteinDistance(target, name)
+		limit := max(2, min(len(target), len(name))/2)
+		if len(target) <= 2 && len(name) <= 2 {
+			limit = 1
+		}
+		if dist > limit {
+			continue
+		}
+		if bestDist < 0 || dist < bestDist || (dist == bestDist && name < bestName) {
+			bestDist = dist
+			bestName = name
+		}
+	}
+	return bestName
+}
+
+func levenshteinDistance(a, b string) int {
+	ra := []rune(a)
+	rb := []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i, ca := range ra {
+		curr[0] = i + 1
+		for j, cb := range rb {
+			cost := 1
+			if ca == cb {
+				cost = 0
+			}
+			delCost := prev[j+1] + 1
+			insCost := curr[j] + 1
+			subCost := prev[j] + cost
+			curr[j+1] = min(delCost, insCost, subCost)
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
 }

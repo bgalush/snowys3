@@ -98,7 +98,7 @@ func newS3Cmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "s3",
-		Short: "S3 data-plane operations (ls, cp, mv, stat, rm, tag, lock, presign)",
+		Short: "Run S3 object operations against SnowyS3",
 		Long: "Run S3 object operations against SnowyS3 using S3 SigV4 access keys.\n\n" +
 			"Credentials resolve in precedence: --access-key/--secret-key/--session-token flags,\n" +
 			"SNOWY_* environment variables, explicit/active profile in profiles.yaml, then AWS_*\n" +
@@ -111,6 +111,8 @@ func newS3Cmd() *cobra.Command {
 	flags.bind(cmd.PersistentFlags())
 	_ = cmd.RegisterFlagCompletionFunc("profile", completeProfileNames)
 	_ = cmd.RegisterFlagCompletionFunc("output", completeOutputFormats)
+	registerNoFileFlagCompletions(cmd, "addr", "access-key", "secret-key", "session-token")
+	markCACertFlagFilename(cmd, true)
 
 	cmd.AddCommand(
 		newS3LsCmd(rt),
@@ -210,9 +212,10 @@ func newS3LsCmd(rt *s3Runtime) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "ls [s3://<bucket>[/<prefix>]]",
-		Short: "List buckets or objects under an S3 URI",
-		Long:  "List accessible S3 buckets (with no arguments) or list objects/versions under an s3:// URI.",
+		Use:     "ls [s3://<bucket>[/<prefix>]]",
+		Aliases: []string{"list"},
+		Short:   "List buckets or objects under an S3 URI",
+		Long:    "List accessible S3 buckets (with no arguments) or list objects/versions under an s3:// URI.",
 		Example: "  snowy s3 ls\n" +
 			"  snowy s3 ls s3://docs/guides/ -r\n" +
 			"  snowy s3 ls --versions s3://backups/ -o json",
@@ -511,8 +514,9 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "stat s3://<bucket>/<key>",
-		Short: "Show metadata for an S3 object",
+		Use:     "stat s3://<bucket>/<key>",
+		Aliases: []string{"head"},
+		Short:   "Show metadata for an S3 object",
 		Long: "Issue HeadObject (with x-amz-checksum-mode: ENABLED) and print size, ETag,\n" +
 			"content type, HTTP metadata headers, lifecycle expiration, website redirect,\n" +
 			"checksums, Object Lock, SSE metadata, and custom user metadata.",
@@ -616,6 +620,8 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Inspect a specific object version ID")
 	cmd.Flags().StringVar(&sseCKey, "sse-c-key", "", "Base64-encoded 32-byte AES-256 customer key for SSE-C (prefer --sse-c-key-file to avoid process-list exposure)")
 	cmd.Flags().StringVar(&sseCKeyFile, "sse-c-key-file", "", "Path to file containing 32 raw bytes or base64-encoded 32-byte AES-256 customer key for SSE-C")
+	_ = cmd.MarkFlagFilename("sse-c-key-file")
+	registerNoFileFlagCompletions(cmd, "version-id", "sse-c-key")
 	return cmd
 }
 
@@ -787,7 +793,7 @@ func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "rm s3://<bucket>[/<key>]",
 		Aliases: []string{"delete"},
-		Short:   "Delete an S3 object, specific version, all versions, or recursively delete a prefix",
+		Short:   "Delete S3 objects, versions, or prefixes",
 		Long: "Delete an S3 object or version, or pass --recursive / --all-versions (guarded by\n" +
 			"confirmation or -y/--yes) to purge an entire prefix or version history.",
 		Example: "  snowy s3 rm s3://docs/old.pdf\n" +
@@ -804,6 +810,7 @@ func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().BoolVar(&allVersions, "all-versions", false, "Permanently delete all object versions and delete markers")
 	cmd.Flags().BoolVar(&bypassGovernance, "bypass-governance", false, "Bypass active GOVERNANCE Object Lock retention (admin/owner only)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm destructive deletion without interactive prompt")
+	registerNoFileFlagCompletions(cmd, "version-id")
 	return cmd
 }
 
@@ -1208,5 +1215,6 @@ func newS3PresignCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().StringVar(&ttlRaw, "ttl", "15m", "Presigned URL lifetime (e.g. 15m, 1h, 7d)")
 	cmd.Flags().StringVar(&method, "method", "GET", "HTTP method to sign: GET or PUT")
 	_ = cmd.RegisterFlagCompletionFunc("method", completePresignMethods)
+	registerNoFileFlagCompletions(cmd, "ttl")
 	return cmd
 }

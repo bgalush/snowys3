@@ -25,7 +25,7 @@ type s3ObjectLockResult struct {
 func newS3LockCmd(rt *s3Runtime) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "lock",
-		Short: "Inspect or update S3 Object Lock retention and legal hold on an object",
+		Short: "Manage S3 Object Lock retention and legal hold",
 		Long:  "Read or modify per-object Object Lock retention and legal hold status via S3 SigV4.",
 		Example: "  snowy s3 lock get s3://backups/snap.tar\n" +
 			"  snowy s3 lock set-retention s3://backups/snap.tar --mode GOVERNANCE --retain-until 2027-01-01T00:00:00Z\n" +
@@ -44,7 +44,7 @@ func newS3LockGetCmd(rt *s3Runtime) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "get s3://<bucket>/<key>",
-		Short: "Show Object Lock retention and legal hold status for an S3 object",
+		Short: "Show Object Lock retention and legal hold status",
 		Long:  "Display the Object Lock retention mode, retain-until timestamp, and legal hold status for an object.",
 		Example: "  snowy s3 lock get s3://backups/snap.tar\n" +
 			"  snowy s3 lock get s3://backups/snap.tar --version-id <id> -o json",
@@ -56,6 +56,7 @@ func newS3LockGetCmd(rt *s3Runtime) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Inspect lock status for a specific object version ID")
+	registerNoFileFlagCompletions(cmd, "version-id")
 	return cmd
 }
 
@@ -172,6 +173,7 @@ func newS3LockSetRetentionCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().BoolVar(&bypassGovernance, "bypass-governance", false, "Bypass GOVERNANCE retention restrictions (admin/owner only)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm irreversible COMPLIANCE retention without interactive prompt")
 	_ = cmd.RegisterFlagCompletionFunc("mode", completeObjectLockModes)
+	registerNoFileFlagCompletions(cmd, "version-id", "retain-until")
 	return cmd
 }
 
@@ -286,7 +288,7 @@ func newS3LockSetLegalHoldCmd(rt *s3Runtime) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "set-legal-hold s3://<bucket>/<key>",
-		Short: "Set Object Lock legal hold status (ON or OFF) on an S3 object",
+		Short: "Set Object Lock legal hold status on an S3 object",
 		Long:  "Enable (ON) or disable (OFF) an Object Lock legal hold on an S3 object or version.",
 		Example: "  snowy s3 lock set-legal-hold s3://backups/snap.tar --status ON\n" +
 			"  snowy s3 lock set-legal-hold s3://backups/snap.tar --status OFF --version-id <id>",
@@ -354,6 +356,7 @@ func newS3LockSetLegalHoldCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Target a specific object version ID")
 	cmd.Flags().StringVar(&statusRaw, "status", "", "Legal hold status: ON or OFF")
 	_ = cmd.RegisterFlagCompletionFunc("status", completeLegalHoldStatuses)
+	registerNoFileFlagCompletions(cmd, "version-id")
 	return cmd
 }
 
