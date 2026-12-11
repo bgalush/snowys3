@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestRunBackgroundTaskErrorVisibility(t *testing.T) {
@@ -53,4 +55,36 @@ func TestRunBackgroundTaskErrorVisibility(t *testing.T) {
 			t.Fatalf("expected no error logs on clean shutdown / nil return, got: %s", buf.String())
 		}
 	})
+}
+
+func TestWaitGroupWithTimeoutBoundsHangingWorkers(t *testing.T) {
+	t.Parallel()
+
+	var fast sync.WaitGroup
+	fast.Add(1)
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		fast.Done()
+	}()
+	if !waitGroupWithTimeout(&fast, time.Second) {
+		t.Fatal("waitGroupWithTimeout returned false for fast worker")
+	}
+
+	unblock := make(chan struct{})
+	defer close(unblock)
+
+	var stuck sync.WaitGroup
+	stuck.Add(1)
+	go func() {
+		defer stuck.Done()
+		<-unblock
+	}()
+
+	start := time.Now()
+	if waitGroupWithTimeout(&stuck, 40*time.Millisecond) {
+		t.Fatal("waitGroupWithTimeout returned true for stuck worker")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("waitGroupWithTimeout took %v, want ~40ms", elapsed)
+	}
 }

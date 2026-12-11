@@ -15,87 +15,79 @@ import (
 func TestNewWithOptionsFailsFastOnComponentInitErrors(t *testing.T) {
 	t.Parallel()
 
-	t.Run("cas backend error propagates instead of nil backend", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-		blocker := filepath.Join(root, "cas-blocker")
-		if err := os.WriteFile(blocker, []byte("not-a-dir"), 0o600); err != nil {
-			t.Fatalf("WriteFile: %v", err)
-		}
-		_, err := services.NewWithOptions(services.Options{
-			Dirs: layout.Dirs{
-				DataDir: root,
-				CASDir:  blocker,
+	cases := []struct {
+		name    string
+		build   func(t *testing.T, root string) services.Options
+		wantErr string
+	}{
+		{
+			name: "cas backend error propagates instead of nil backend",
+			build: func(t *testing.T, root string) services.Options {
+				blocker := filepath.Join(root, "cas-blocker")
+				if err := os.WriteFile(blocker, []byte("not-a-dir"), 0o600); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+				return services.Options{Dirs: layout.Dirs{DataDir: root, CASDir: blocker}}
 			},
-		})(nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "init cas backend") {
-			t.Fatalf("expected cas backend init error, got %v", err)
-		}
-	})
+			wantErr: "init cas backend",
+		},
+		{
+			name: "backups manager error propagates instead of nil manager",
+			build: func(_ *testing.T, root string) services.Options {
+				return services.Options{
+					Dirs:        layout.Dirs{DataDir: root, BackupDir: filepath.Join(root, "backups")},
+					Maintenance: snowycfg.MaintenanceConfig{BackupRetention: -1},
+				}
+			},
+			wantErr: "init backups manager",
+		},
+		{
+			name: "watcher error propagates when watch is enabled without required dirs",
+			build: func(_ *testing.T, root string) services.Options {
+				return services.Options{
+					Dirs:        layout.Dirs{DataDir: root},
+					Maintenance: snowycfg.MaintenanceConfig{WatchSpec: watch.Spec{Enabled: true, All: true}},
+				}
+			},
+			wantErr: "init filetree watcher",
+		},
+		{
+			name: "invalid persistent secret key returns error instead of panicking",
+			build: func(_ *testing.T, root string) services.Options {
+				return services.Options{
+					Dirs:                   layout.Dirs{DataDir: root},
+					HasPersistentSecretKey: true,
+					Security:               snowycfg.SecurityConfig{SecretKey: "not-a-valid-key"},
+				}
+			},
+			wantErr: "initialize SSE key ring",
+		},
+	}
 
-	t.Run("backups manager error propagates instead of nil manager", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-		_, err := services.NewWithOptions(services.Options{
-			Dirs: layout.Dirs{
-				DataDir:   root,
-				BackupDir: filepath.Join(root, "backups"),
-			},
-			Maintenance: snowycfg.MaintenanceConfig{BackupRetention: -1},
-		})(nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "init backups manager") {
-			t.Fatalf("expected backups manager init error, got %v", err)
-		}
-	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := services.NewWithOptions(tc.build(t, t.TempDir()))(nil, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
 
-	t.Run("watcher error propagates when watch is enabled without required dirs", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-		_, err := services.NewWithOptions(services.Options{
-			Dirs: layout.Dirs{
-				DataDir: root,
-				// BucketsDir intentionally empty so watch.New fails.
-			},
-			Maintenance: snowycfg.MaintenanceConfig{WatchSpec: watch.Spec{Enabled: true, All: true}},
-		})(nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "init filetree watcher") {
-			t.Fatalf("expected watcher init error, got %v", err)
-		}
-	})
-
-	t.Run("invalid persistent secret key returns error instead of panicking", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-		_, err := services.NewWithOptions(services.Options{
-			Dirs: layout.Dirs{
-				DataDir: root,
-			},
-			HasPersistentSecretKey: true,
-			Security:               snowycfg.SecurityConfig{SecretKey: "not-a-valid-key"},
-		})(nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "initialize SSE key ring") {
-			t.Fatalf("expected SSE key ring init error, got %v", err)
-		}
-	})
-
-	t.Run("optional unconfigured components remain nil without error", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-		svc, err := services.NewWithOptions(services.Options{
-			Dirs: layout.Dirs{
-				DataDir: root,
-				// CASDir, BucketsDir, BackupDir empty; WatchSpec disabled.
-			},
-		})(nil, nil)
-		if err != nil {
-			t.Fatalf("expected nil error for unconfigured optional components, got %v", err)
-		}
-		if svc.CAS != nil || svc.Filetree != nil || svc.Backups != nil || svc.Watcher != nil {
-			t.Fatalf("expected unconfigured optional components to stay nil, got CAS=%v FT=%v Backups=%v Watcher=%v",
-				svc.CAS != nil, svc.Filetree != nil, svc.Backups != nil, svc.Watcher != nil)
-		}
-		if svc.Memory == nil || svc.Store == nil {
-			t.Fatalf("expected Memory and Store initialized")
-		}
-	})
+func TestNewWithOptionsLeavesUnconfiguredOptionalComponentsNil(t *testing.T) {
+	t.Parallel()
+	svc, err := services.NewWithOptions(services.Options{
+		Dirs: layout.Dirs{DataDir: t.TempDir()},
+	})(nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if svc.CAS != nil || svc.Filetree != nil || svc.Backups != nil || svc.Watcher != nil {
+		t.Fatalf("expected optional components nil, got CAS=%v FT=%v Backups=%v Watcher=%v",
+			svc.CAS != nil, svc.Filetree != nil, svc.Backups != nil, svc.Watcher != nil)
+	}
+	if svc.Memory == nil || svc.Store == nil {
+		t.Fatal("expected Memory and Store initialized")
+	}
 }
