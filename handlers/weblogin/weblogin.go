@@ -27,9 +27,13 @@ const (
 	defaultNextPath  = "/snowy"
 	strictCSPHeader  = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 	deviceLookupRate = 30
+	deviceDecideRate = 30
 )
 
-var deviceLookupLimit = rate.PerMinute(deviceLookupRate)
+var (
+	deviceLookupLimit = rate.PerMinute(deviceLookupRate)
+	deviceDecideLimit = rate.PerMinute(deviceDecideRate)
+)
 
 // SecurityHeaders attaches strict anti-framing, anti-caching, and CSP headers to
 // every Control-Plane browser authentication response (including CSRF 419 rejections).
@@ -258,6 +262,10 @@ func DecideDevice(r *web.Request) *web.Response {
 		return web.Redirect(loginRedirectForDevice(form.Code))
 	}
 
+	if resp := checkDeviceDecideRateLimit(r, user); resp != nil {
+		return resp
+	}
+
 	decision := strings.ToLower(strings.TrimSpace(form.Decision))
 	if decision != "approve" && decision != "deny" {
 		return renderStatusHTML(http.StatusBadRequest, "Invalid Request", "Invalid Decision",
@@ -309,7 +317,11 @@ func handleDeviceApprove(r *web.Request, svc *services.Services, start time.Time
 
 	loginRes, err := actions.MintLoginToken(r, user, view.TokenName, view.TokenExpiresAt, nil)
 	if err != nil {
-		svc.DeviceAuth.CancelApprove(claim)
+		if _, isInput := errors.AsType[*web.InputError](err); isInput {
+			svc.DeviceAuth.ExpireApprove(claim)
+		} else {
+			svc.DeviceAuth.CancelApprove(claim)
+		}
 		return handleApproveMintError(r, svc, start, actor, view.TokenName, err)
 	}
 
@@ -319,7 +331,7 @@ func handleDeviceApprove(r *web.Request, svc *services.Services, start time.Time
 		TokenInfo: loginRes.TokenInfo,
 	})
 	if err != nil {
-		_ = actions.RevokePresentingBearerToken(r, loginRes.Token)
+		revokeExpiredApprovalToken(r, svc, loginRes.Token, loginRes.TokenInfo.TokenID)
 		emitWebAuditOutcome(r, svc, start, "ControlPlane.ApproveDeviceLogin", actor, "token", "", http.StatusGone, "Gone")
 		return renderStatusHTML(http.StatusGone, "Code Expired", "Login Request Expired",
 			"This CLI login request expired before approval completed.", "Re-run snowy login in your terminal to start a new request.", false)
@@ -347,6 +359,33 @@ func handleApproveMintError(r *web.Request, svc *services.Services, start time.T
 
 	emitWebAuditOutcome(r, svc, start, "ControlPlane.ApproveDeviceLogin", actor, "token", "", http.StatusInternalServerError, "InternalError")
 	return web.Fail(err)
+}
+
+func checkDeviceDecideRateLimit(r *web.Request, user *models.User) *web.Response {
+	keys := []string{
+		"device:decide:ip:" + r.IP(),
+		"device:decide:user:" + strconv.FormatInt(user.ID, 10),
+	}
+	for _, key := range keys {
+		if _, err := rate.Attempt(r, key, deviceDecideLimit); err != nil {
+			if tooMany, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok {
+				retrySecs := max(int(math.Ceil(tooMany.RetryAfter.Seconds())), 1)
+				return renderStatusHTML(http.StatusTooManyRequests, "Too Many Requests", "Too Many Authorization Attempts",
+					fmt.Sprintf("Too many device authorization attempts. Please wait %d seconds and try again.", retrySecs), "", false).
+					WithHeader("Retry-After", strconv.Itoa(retrySecs))
+			}
+			return web.Fail(err)
+		}
+	}
+	return nil
+}
+
+func revokeExpiredApprovalToken(r *web.Request, svc *services.Services, rawToken, tokenID string) {
+	if err := actions.RevokePresentingBearerToken(r, rawToken); err != nil {
+		if retryErr := actions.RevokePresentingBearerToken(r, rawToken); retryErr != nil && svc != nil && svc.Logger != nil {
+			svc.Logger.WarnContext(r, "failed to revoke orphaned token after expired device approval", "token_id", tokenID, "error", retryErr)
+		}
+	}
 }
 
 func loginRedirectForDevice(code string) string {

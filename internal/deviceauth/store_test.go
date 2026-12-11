@@ -402,3 +402,32 @@ func TestStoreConcurrentAccessSingleUseRaceClean(t *testing.T) {
 		t.Fatalf("Len() = %d, want 0", store.Len())
 	}
 }
+
+func TestStoreExpireApproveRemovesChallengeImmediately(t *testing.T) {
+	t.Parallel()
+
+	clk := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	store := NewStore(Config{Now: clk.Now})
+
+	started, err := store.Start(StartInput{})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	_, claim, err := store.BeginApprove(started.UserCode)
+	if err != nil {
+		t.Fatalf("BeginApprove: %v", err)
+	}
+
+	store.ExpireApprove(claim)
+
+	if _, err := store.Poll(started.DeviceCode); !errors.Is(err, ErrExpired) {
+		t.Fatalf("Poll after ExpireApprove = %v, want ErrExpired", err)
+	}
+	if _, err := store.LookupByUserCode(started.UserCode); !errors.Is(err, ErrExpired) {
+		t.Fatalf("LookupByUserCode after ExpireApprove = %v, want ErrExpired", err)
+	}
+	if store.Len() != 0 {
+		t.Fatalf("Len() = %d, want 0", store.Len())
+	}
+}

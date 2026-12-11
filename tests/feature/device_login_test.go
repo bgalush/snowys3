@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/hash"
 
@@ -856,6 +857,115 @@ func TestDeviceLoginStrictAuditHealthyAndFailClosedZeroSecretLeakage(t *testing.
 	}); rec.Code != http.StatusAccepted {
 		t.Fatalf("unapproved chalB after fail-closed 503 = %d %s, want 202 pending", rec.Code, rec.Body.String())
 	}
+}
+
+func TestDeviceLoginPostDecideRateLimitedBeforeAudit(t *testing.T) {
+	t.Parallel()
+
+	sink := &toggleSink{name: "decide-limit-sink"}
+	disp, err := audit.NewDispatcher(audit.Config{
+		Level: audit.LevelControl,
+		Mode:  audit.ModeStrict,
+		Sinks: []audit.Sink{sink},
+	})
+	if err != nil {
+		t.Fatalf("audit.NewDispatcher: %v", err)
+	}
+	t.Cleanup(func() { _ = disp.Close() })
+
+	srv := tests.StartServer(t,
+		tests.WithBootstrapAdmin("admin", "AdminPass123!"),
+		tests.WithAudit(snowycfg.AuditConfig{Dispatcher: disp}),
+	)
+
+	getLogin := doRawWebReq(srv.Handler, http.MethodGet, "http://localhost/snowy/login", nil, nil)
+	jar := getLogin.Result().Cookies()
+	csrf := extractHiddenInput(t, getLogin.Body.String(), csrfInputRe, "_token")
+	postLogin := doRawWebReq(srv.Handler, http.MethodPost, "http://localhost/snowy/login", jar, url.Values{
+		"_token": {csrf}, "username": {"admin"}, "password": {"AdminPass123!"},
+	})
+	if postLogin.Code != http.StatusFound {
+		t.Fatalf("POST /snowy/login = %d, want 302", postLogin.Code)
+	}
+	jar = mergeCookies(jar, postLogin.Result().Cookies())
+
+	getDevice := doRawWebReq(srv.Handler, http.MethodGet, "http://localhost/snowy/login/device", jar, nil)
+	jar = mergeCookies(jar, getDevice.Result().Cookies())
+	csrfDevice := extractHiddenInput(t, getDevice.Body.String(), csrfInputRe, "_token")
+
+	// Exceed POST /snowy/login/device 30/min limit; the 31st request must return 429 before hitting audit.
+	for i := range 30 {
+		rec := doRawWebReq(srv.Handler, http.MethodPost, "http://localhost/snowy/login/device", jar, url.Values{
+			"_token": {csrfDevice}, "code": {"AAAA-AAAA"}, "decision": {"deny"},
+		})
+		if rec.Code != http.StatusGone {
+			t.Fatalf("attempt %d POST /snowy/login/device = %d, want 410", i+1, rec.Code)
+		}
+	}
+
+	eventsBefore := len(sink.Events(t))
+
+	rec31 := doRawWebReq(srv.Handler, http.MethodPost, "http://localhost/snowy/login/device", jar, url.Values{
+		"_token": {csrfDevice}, "code": {"AAAA-AAAA"}, "decision": {"deny"},
+	})
+	if rec31.Code != http.StatusTooManyRequests {
+		t.Fatalf("31st POST /snowy/login/device = %d, want 429", rec31.Code)
+	}
+	if rec31.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on 429 POST /snowy/login/device")
+	}
+	assertWebAuthSecurityHeaders(t, rec31.Header())
+
+	if eventsAfter := len(sink.Events(t)); eventsAfter != eventsBefore {
+		t.Fatalf("throttled POST /snowy/login/device emitted %d audit events, want 0", eventsAfter-eventsBefore)
+	}
+}
+
+func TestDeviceLoginExpiredTokenParametersTerminateChallengeImmediately(t *testing.T) {
+	t.Parallel()
+
+	client := tests.New(t)
+	client.FreezeSecond()
+	alice := client.Create(factories.User, func(u *models.User) {
+		u.Username = "exp-alice"
+	})
+
+	// Sign Alice into browser session.
+	loginGet := client.Get("/snowy/login")
+	csrf := extractHiddenInput(t, loginGet.Body, csrfInputRe, "_token")
+	client.Post("/snowy/login", url.Values{
+		"_token":   {csrf},
+		"username": {alice.Username},
+		"password": {"password"},
+	}).AssertRedirect("/snowy")
+
+	// Start a device challenge whose requested expires_at is 1 minute in the future.
+	expiresSoon := date.Now(client.Context()).Add(time.Minute).UTC().Format(time.RFC3339)
+	startRes := client.PostJSON("/snowy/api/v1/auth/device", map[string]any{
+		"expires_at": expiresSoon,
+	}).AssertStatus(http.StatusCreated)
+	var chal deviceStartPayload
+	if err := json.Unmarshal([]byte(startRes.Body), &chal); err != nil {
+		t.Fatalf("decode start response: %v", err)
+	}
+
+	confirmRes := client.Get("/snowy/login/device?code=" + url.QueryEscape(chal.UserCode)).AssertOK()
+	csrfConfirm := extractHiddenInput(t, confirmRes.Body, csrfInputRe, "_token")
+
+	// Advance Laravel's clock past requested expires_at while the in-memory device challenge is still alive.
+	client.Travel(2 * time.Minute)
+
+	approveRes := client.Post("/snowy/login/device", url.Values{
+		"_token":   {csrfConfirm},
+		"code":     {chal.UserCode},
+		"decision": {"approve"},
+	}).AssertStatus(http.StatusUnprocessableEntity)
+	assertWebAuthSecurityHeaders(t, approveRes.Header)
+
+	// Because the challenge was expired immediately on non-retryable 422, the CLI poll receives 410 Gone (not 202 pending).
+	client.PostJSON("/snowy/api/v1/auth/device/token", map[string]any{
+		"device_code": chal.DeviceCode,
+	}).AssertStatus(http.StatusGone).AssertJSONPath("status", "expired")
 }
 
 func doDeviceStartReq(t *testing.T, h http.Handler, rawURL, remoteAddr, host string, headers map[string]string) *httptest.ResponseRecorder {

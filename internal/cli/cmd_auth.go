@@ -381,7 +381,7 @@ func runDeviceLogin(cmd *cobra.Command, cfg ClientConfig, opts loginOptions, exp
 		return err
 	}
 
-	promptAndOpenDeviceBrowser(cmd, ctx, startResp, targetURL, opts.noBrowser)
+	promptAndOpenDeviceBrowser(cmd, ctx, cfg.Addr, startResp, targetURL, opts.noBrowser)
 
 	resp, err := pollDeviceLogin(ctx, client, startResp)
 	if err != nil {
@@ -498,7 +498,7 @@ func startDeviceLogin(ctx context.Context, client *ControlPlaneClient, tokenName
 	return resp, targetURL, nil
 }
 
-func promptAndOpenDeviceBrowser(cmd *cobra.Command, ctx context.Context, startResp deviceStartResponse, targetURL string, noBrowser bool) {
+func promptAndOpenDeviceBrowser(cmd *cobra.Command, ctx context.Context, serverAddr string, startResp deviceStartResponse, targetURL string, noBrowser bool) {
 	errOut := cmd.ErrOrStderr()
 	switch {
 	case noBrowser:
@@ -508,6 +508,11 @@ func promptAndOpenDeviceBrowser(cmd *cobra.Command, ctx context.Context, startRe
 		_, _ = fmt.Fprintln(errOut, "SSH session detected; open the URL in your local browser.")
 		writeDeviceVerificationDetails(errOut, targetURL, startResp.UserCode)
 	default:
+		if ok, reason := checkAutoOpenDeviceURL(serverAddr, targetURL, startResp.UserCode); !ok {
+			_, _ = fmt.Fprintf(errOut, "Skipping automatic browser launch (%s). Open the URL manually only if you trust it:\n", reason)
+			writeDeviceVerificationDetails(errOut, targetURL, startResp.UserCode)
+			break
+		}
 		_, _ = fmt.Fprintln(errOut, "Opening browser to complete login...")
 		writeDeviceVerificationDetails(errOut, targetURL, startResp.UserCode)
 		if err := openBrowser(ctx, targetURL); err != nil {

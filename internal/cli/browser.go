@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -97,6 +98,56 @@ func validateBrowserURL(rawURL string) (string, error) {
 		return "", fmt.Errorf("invalid browser URL %q: expected http:// or https:// URL", rawURL)
 	}
 	return parsed.String(), nil
+}
+
+// checkAutoOpenDeviceURL verifies defense-in-depth safety invariants before automatically
+// launching a server-supplied verification URL in the user's browser:
+//  1. URL must have no embedded userinfo and exact path /snowy/login/device.
+//  2. When serverAddr uses https://, targetURL must also use https:// unless targeting loopback.
+//  3. When a code query parameter is present, it must match userCode (case/hyphen-insensitive).
+func checkAutoOpenDeviceURL(serverAddr, targetURL, userCode string) (bool, string) {
+	parsed, err := url.Parse(targetURL)
+	if err != nil {
+		return false, "malformed verification URL"
+	}
+	if parsed.User != nil {
+		return false, "verification URL must not contain userinfo"
+	}
+	if parsed.Path != "/snowy/login/device" {
+		return false, fmt.Sprintf("unexpected verification path %q", parsed.Path)
+	}
+	if addrParsed, err := url.Parse(strings.TrimSpace(serverAddr)); err == nil &&
+		strings.EqualFold(addrParsed.Scheme, "https") &&
+		!strings.EqualFold(parsed.Scheme, "https") &&
+		!isLoopbackHost(parsed.Hostname()) {
+		return false, "refusing non-HTTPS verification URL for HTTPS server"
+	}
+	if q := parsed.Query(); q.Has("code") {
+		if normalizeDeviceCodeForCompare(q.Get("code")) != normalizeDeviceCodeForCompare(userCode) {
+			return false, "verification URL code does not match displayed one-time code"
+		}
+	}
+	return true, ""
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
+func normalizeDeviceCodeForCompare(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if unicode.IsSpace(r) || r == '-' {
+			continue
+		}
+		b.WriteRune(unicode.ToUpper(r))
+	}
+	return b.String()
 }
 
 func browserCommand(goos, targetURL string) (string, []string) {

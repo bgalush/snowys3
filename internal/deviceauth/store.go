@@ -326,6 +326,22 @@ func (s *Store) CancelApprove(claim string) {
 	entry.state = statePending
 }
 
+// ExpireApprove removes an in-progress approval claim permanently (for example,
+// when token parameters such as expires_at are deterministically invalid) so the
+// polling CLI immediately receives ErrExpired instead of waiting until TTL.
+func (s *Store) ExpireApprove(claim string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.sweepLocked(s.now())
+
+	entry, ok := s.byDeviceHash[claim]
+	if !ok || entry.state != stateApproving {
+		return
+	}
+	s.deleteEntryLocked(entry)
+}
+
 // Approve atomically marks a pending challenge approved with result and retires its user_code.
 func (s *Store) Approve(userCode string, result ApprovedResult) error {
 	norm, ok := NormalizeUserCode(userCode)

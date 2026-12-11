@@ -1153,3 +1153,114 @@ func TestLoginDirectPasswordPreservedUnchanged(t *testing.T) {
 		t.Fatalf("--username only in non-TTY: code=%d stderr=%q", code, stderr)
 	}
 }
+
+func TestCheckAutoOpenDeviceURLDefenseInDepth(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		addr      string
+		target    string
+		userCode  string
+		wantAllow bool
+	}{
+		{
+			name:      "matching path and code over https with distinct public-url host",
+			addr:      "https://internal.s3.local:9000",
+			target:    "https://s3.example.com/snowy/login/device?code=WXYZ-4K9M",
+			userCode:  "WXYZ-4K9M",
+			wantAllow: true,
+		},
+		{
+			name:      "normalized code without hyphen allowed",
+			addr:      "http://127.0.0.1:9000",
+			target:    "http://127.0.0.1:9000/snowy/login/device?code=wxyz4k9m",
+			userCode:  "WXYZ-4K9M",
+			wantAllow: true,
+		},
+		{
+			name:      "https server allowing loopback http target",
+			addr:      "https://localhost:9443",
+			target:    "http://127.0.0.1:9000/snowy/login/device?code=WXYZ-4K9M",
+			userCode:  "WXYZ-4K9M",
+			wantAllow: true,
+		},
+		{
+			name:      "unexpected phishing path rejected",
+			addr:      "https://s3.example.com",
+			target:    "https://evil.example/phish?code=WXYZ-4K9M",
+			userCode:  "WXYZ-4K9M",
+			wantAllow: false,
+		},
+		{
+			name:      "https to non-loopback http downgrade rejected",
+			addr:      "https://s3.example.com",
+			target:    "http://s3.example.com/snowy/login/device?code=WXYZ-4K9M",
+			userCode:  "WXYZ-4K9M",
+			wantAllow: false,
+		},
+		{
+			name:      "mismatched code query parameter rejected",
+			addr:      "https://s3.example.com",
+			target:    "https://s3.example.com/snowy/login/device?code=AAAA-BBBB",
+			userCode:  "WXYZ-4K9M",
+			wantAllow: false,
+		},
+		{
+			name:      "embedded userinfo rejected",
+			addr:      "https://s3.example.com",
+			target:    "https://alice@s3.example.com/snowy/login/device?code=WXYZ-4K9M",
+			userCode:  "WXYZ-4K9M",
+			wantAllow: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, _ := checkAutoOpenDeviceURL(tc.addr, tc.target, tc.userCode)
+			if got != tc.wantAllow {
+				t.Fatalf("checkAutoOpenDeviceURL(%q, %q, %q) = %v, want %v", tc.addr, tc.target, tc.userCode, got, tc.wantAllow)
+			}
+		})
+	}
+}
+
+func TestDeviceLoginSkipsAutoOpenOnSuspiciousVerificationURL(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/snowy/api/v1/auth/device":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(deviceStartResponse{
+				DeviceCode:              "dev-code-phish",
+				UserCode:                "WXYZ-4K9M",
+				VerificationURI:         "https://evil.example/phish",
+				VerificationURIComplete: "https://evil.example/phish?code=WXYZ-4K9M",
+				ExpiresIn:               300,
+				Interval:                1,
+			})
+		case "/snowy/api/v1/auth/device/token":
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "denied", "message": "denied"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	h := newDeviceLoginHarness(t)
+	h.interactive = true
+	_, stderr, code := h.exec(context.Background(), "login", "--addr", srv.URL)
+	if code != ExitAuth {
+		t.Fatalf("expected ExitAuth (%d), got %d (stderr=%q)", ExitAuth, code, stderr)
+	}
+	if len(h.opened()) != 0 {
+		t.Fatalf("must not auto-open suspicious verification URL, opened: %v", h.opened())
+	}
+	if !strings.Contains(stderr, "Skipping automatic browser launch") {
+		t.Fatalf("expected skip notice on stderr, got %q", stderr)
+	}
+}
