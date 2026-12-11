@@ -92,7 +92,7 @@ func newBucketVersioningSetCmd(verb, short string, targetStatus storage.Versioni
 	return &cobra.Command{
 		Use:   verb + " <bucket>",
 		Short: short,
-		Long:  short + " via PUT /snowy/api/v1/buckets/{bucket}/versioning.",
+		Long:  short + " via the Control Plane.",
 		Example: fmt.Sprintf("  snowy bucket versioning %s artifacts\n", verb) +
 			fmt.Sprintf("  snowy bucket versioning %s artifacts -o json", verb),
 		Args:              cobra.ExactArgs(1),
@@ -129,7 +129,7 @@ func renderBucketVersioning(cmd *cobra.Command, format OutputFormat, res apiBuck
 func newBucketLifecycleCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "lifecycle",
-		Short: "Manage bucket lifecycle rules and execute lifecycle evaluation runs",
+		Short: "Manage bucket lifecycle rules and evaluation runs",
 		Long:  "Inspect, upload, delete, and run bucket lifecycle expiration policies via the Control Plane.",
 		Example: "  snowy bucket lifecycle set artifacts -f lifecycle.json\n" +
 			"  snowy bucket lifecycle get artifacts\n" +
@@ -147,7 +147,7 @@ func newBucketLifecycleCmd() *cobra.Command {
 func newBucketLifecycleGetCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "get <bucket>",
-		Short: "Display a bucket's lifecycle configuration",
+		Short: "Show a bucket's lifecycle configuration",
 		Long: "Fetch a bucket's lifecycle rules from the Control Plane and render them as a table,\n" +
 			"JSON, YAML, or canonical S3 Lifecycle XML (-o xml).",
 		Example: "  snowy bucket lifecycle get artifacts\n" +
@@ -217,8 +217,8 @@ func newBucketLifecycleSetCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "set <bucket>",
-		Short: "Upload a lifecycle configuration file (JSON or S3 XML) to a bucket",
-		Long: "Replace a bucket's lifecycle rules via PUT /snowy/api/v1/buckets/{bucket}/lifecycle.\n" +
+		Short: "Set lifecycle rules on a bucket from JSON or XML",
+		Long: "Replace a bucket's lifecycle rules via the Control Plane.\n" +
 			"Accepts either Control-Plane JSON ({\"rules\":[...]}) or S3 Lifecycle XML from a file or stdin ('-').",
 		Example: "  snowy bucket lifecycle set artifacts -f lifecycle.json\n" +
 			"  snowy bucket lifecycle set artifacts -f lifecycle.xml\n" +
@@ -263,6 +263,8 @@ func newBucketLifecycleSetCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVarP(&filePath, "file", "f", "", "Path to lifecycle JSON or S3 XML file (or '-' for stdin)")
+	_ = cmd.MarkFlagRequired("file")
+	_ = cmd.MarkFlagFilename("file", "json", "xml")
 	return cmd
 }
 
@@ -273,7 +275,7 @@ func newBucketLifecycleDeleteCmd() *cobra.Command {
 		Use:     "delete <bucket>",
 		Aliases: []string{"rm"},
 		Short:   "Delete a bucket's lifecycle configuration",
-		Long:    "Remove all lifecycle rules configured on a bucket via DELETE /snowy/api/v1/buckets/{bucket}/lifecycle.",
+		Long:    "Remove all lifecycle rules configured on a bucket.",
 		Example: "  snowy bucket lifecycle delete artifacts -y\n" +
 			"  snowy bucket lifecycle rm artifacts -y -o json",
 		Args:              cobra.ExactArgs(1),

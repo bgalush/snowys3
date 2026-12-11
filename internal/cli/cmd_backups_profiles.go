@@ -52,12 +52,14 @@ func newBackupCmd() *cobra.Command {
 
 func newBackupListCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "list",
-		Short: "List online SQLite backup snapshots",
-		Long:  "List SQLite backup snapshots stored in the server's backup directory.",
+		Use:     "list",
+		Aliases: []string{"ls"},
+		Short:   "List online SQLite backup snapshots",
+		Long:    "List SQLite backup snapshots stored in the server's backup directory.",
 		Example: "  snowy backup list\n" +
 			"  snowy backup list -o json",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
@@ -100,7 +102,8 @@ func newBackupCreateCmd() *cobra.Command {
 		Long:  "Trigger an immediate online SQLite VACUUM INTO snapshot on the server.",
 		Example: "  snowy backup create\n" +
 			"  snowy backup create -o json",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
@@ -224,13 +227,15 @@ func newProfileCmd() *cobra.Command {
 
 func newProfileListCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "list",
-		Short: "List configured CLI profiles",
-		Long:  "List all named connection profiles stored in profiles.yaml.",
+		Use:     "list",
+		Aliases: []string{"ls"},
+		Short:   "List configured CLI profiles",
+		Long:    "List all named connection profiles stored in profiles.yaml.",
 		Example: "  snowy profile list\n" +
 			"  snowy profile list -q\n" +
 			"  snowy profile list -o json",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			outFmt, err := resolveCmdOutputFormat(cmd)
 			if err != nil {
@@ -329,6 +334,12 @@ func (f *profileFieldFlags) bind(cmd *cobra.Command) {
 	fs.StringVar(&f.sessionToken, "session-token", "", "Optional S3 session token")
 	fs.StringVar(&f.caCert, "ca-cert", "", "Path to custom CA certificate PEM file")
 	fs.BoolVar(&f.insecure, "insecure", false, "Skip TLS certificate verification")
+	_ = cmd.RegisterFlagCompletionFunc("addr", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("token", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("access-key", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("secret-key", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("session-token", cobra.NoFileCompletions)
+	_ = cmd.MarkFlagFilename("ca-cert", "pem", "crt", "cer")
 }
 
 func newProfileCreateCmd() *cobra.Command {
@@ -342,7 +353,8 @@ func newProfileCreateCmd() *cobra.Command {
 			"if the profile already exists (use `snowy profile update` to modify an existing profile).",
 		Example: "  snowy profile create staging --addr https://staging.s3.internal --ca-cert ./ca.pem\n" +
 			"  snowy profile create local --addr http://127.0.0.1:9000 --access-key SNOWY... --secret-key SECRET... --use",
-		Args: cobra.ExactArgs(1),
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			outFmt, err := resolveCmdOutputFormat(cmd)
 			if err != nil {
@@ -435,7 +447,7 @@ func newProfileUpdateCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "update <name>",
-		Short: "Update or clear fields on an existing CLI profile in profiles.yaml",
+		Short: "Update or clear fields on a CLI profile",
 		Long: "Modify fields of an existing profile in profiles.yaml. Fails with exit code 4\n" +
 			"if the profile does not exist (use `snowy profile create` to create one).",
 		Example: "  snowy profile update prod --ca-cert /etc/ssl/snowy-ca.pem\n" +

@@ -20,9 +20,10 @@ type apiBucketPublicAccessBlock struct {
 
 func newBucketPublicAccessBlockCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "public-access-block",
-		Short: "Manage S3 Public Access Block configuration on a bucket",
-		Long:  "Inspect, set, or remove the four S3 Public Access Block flags on a bucket via the Control Plane.",
+		Use:     "public-access-block",
+		Aliases: []string{"pab"},
+		Short:   "Manage S3 Public Access Block configuration on a bucket",
+		Long:    "Inspect, set, or remove the four S3 Public Access Block flags on a bucket via the Control Plane.",
 		Example: "  snowy bucket public-access-block get assets\n" +
 			"  snowy bucket public-access-block set assets --all\n" +
 			"  snowy bucket public-access-block delete assets -y",
@@ -39,7 +40,7 @@ func newBucketPublicAccessBlockGetCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "get <bucket>",
 		Short: "Show Public Access Block configuration for a bucket",
-		Long:  "Fetch a bucket's Public Access Block flags via GET /snowy/api/v1/buckets/{bucket}/public-access-block.",
+		Long:  "Show the four S3 Public Access Block flags configured on a bucket.",
 		Example: "  snowy bucket public-access-block get assets\n" +
 			"  snowy bucket public-access-block get assets -o json",
 		Args:              cobra.ExactArgs(1),
@@ -70,7 +71,7 @@ func newBucketPublicAccessBlockSetCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "set <bucket>",
 		Short: "Configure Public Access Block flags on a bucket",
-		Long: "Set one or more Public Access Block flags (or --all) on a bucket via PUT /snowy/api/v1/buckets/{bucket}/public-access-block.\n" +
+		Long: "Set one or more Public Access Block flags (or --all) on a bucket.\n" +
 			"Partial flag updates without --all preserve existing flag values via read-modify-write.",
 		Example: "  snowy bucket public-access-block set assets --all\n" +
 			"  snowy bucket public-access-block set assets --block-public-policy=false --restrict-public-buckets=true",
@@ -123,7 +124,7 @@ func newBucketPublicAccessBlockDeleteCmd() *cobra.Command {
 		Use:     "delete <bucket>",
 		Aliases: []string{"rm"},
 		Short:   "Remove Public Access Block configuration from a bucket",
-		Long:    "Delete a bucket's Public Access Block configuration via DELETE /snowy/api/v1/buckets/{bucket}/public-access-block.",
+		Long:    "Delete a bucket's Public Access Block configuration.",
 		Example: "  snowy bucket public-access-block delete assets -y\n" +
 			"  snowy bucket public-access-block rm assets -y -o json",
 		Args:              cobra.ExactArgs(1),

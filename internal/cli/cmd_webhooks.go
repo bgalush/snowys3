@@ -66,12 +66,14 @@ func newWebhookCmd() *cobra.Command {
 
 func newWebhookListCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "list",
-		Short: "List configured webhook targets",
-		Long:  "List outbound webhook targets (admins see full details; non-admin principals see redacted catalog rows).",
+		Use:     "list",
+		Aliases: []string{"ls"},
+		Short:   "List configured webhook targets",
+		Long:    "List outbound webhook targets (admins see full details; non-admin principals see redacted catalog rows).",
 		Example: "  snowy webhook list\n" +
 			"  snowy webhook list -o json",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
@@ -134,7 +136,7 @@ func newWebhookListCmd() *cobra.Command {
 func newWebhookGetCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "get <name>",
-		Short: "Get details for a webhook target",
+		Short: "Show details for a webhook target",
 		Long:  "Fetch configuration and credential presence metadata for a named webhook target.",
 		Example: "  snowy webhook get indexer\n" +
 			"  snowy webhook get indexer -o yaml",
@@ -170,7 +172,8 @@ func newWebhookCreateCmd() *cobra.Command {
 			"HMAC signing secret and Bearer authorization token loaded from flags or secret files.",
 		Example: "  snowy webhook create indexer --url https://hooks.example/s3 --secret-file ./wh.secret\n" +
 			"  snowy webhook create audit-sink --url https://hooks.example/s3 --auth-token-file ./tok --disabled",
-		Args: cobra.ExactArgs(1),
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
@@ -228,6 +231,11 @@ func newWebhookCreateCmd() *cobra.Command {
 	cmd.Flags().StringVar(&authTokenFile, "auth-token-file", "", "Read Bearer authorization token from a file (mutually exclusive with --auth-token)")
 	cmd.Flags().BoolVar(&enabled, "enabled", true, "Enable the webhook target")
 	cmd.Flags().BoolVar(&disabled, "disabled", false, "Create the webhook target in a disabled state")
+	_ = cmd.RegisterFlagCompletionFunc("url", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("secret", cobra.NoFileCompletions)
+	_ = cmd.MarkFlagFilename("secret-file")
+	_ = cmd.RegisterFlagCompletionFunc("auth-token", cobra.NoFileCompletions)
+	_ = cmd.MarkFlagFilename("auth-token-file")
 	return cmd
 }
 
@@ -237,7 +245,7 @@ func newWebhookUpdateCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "update <name>",
-		Short: "Update a webhook target's URL, enabled state, or encrypted credentials",
+		Short: "Update a webhook target's URL, state, or credentials",
 		Long:  "Update an existing webhook target's URL, enabled state, or stored signing/Bearer credentials.",
 		Example: "  snowy webhook update indexer --disabled\n" +
 			"  snowy webhook update indexer --secret-file ./new-wh.secret --clear-auth-token",
@@ -312,6 +320,11 @@ func newWebhookUpdateCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&clearAuthToken, "clear-auth-token", false, "Remove any stored Bearer authorization token")
 	cmd.Flags().BoolVar(&enabled, "enabled", false, "Enable (true) or disable (false) the webhook target")
 	cmd.Flags().BoolVar(&disabled, "disabled", false, "Disable (true) or enable (false) the webhook target")
+	_ = cmd.RegisterFlagCompletionFunc("url", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("secret", cobra.NoFileCompletions)
+	_ = cmd.MarkFlagFilename("secret-file")
+	_ = cmd.RegisterFlagCompletionFunc("auth-token", cobra.NoFileCompletions)
+	_ = cmd.MarkFlagFilename("auth-token-file")
 	return cmd
 }
 

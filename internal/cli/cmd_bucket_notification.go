@@ -44,7 +44,7 @@ func newBucketNotificationGetCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "get <bucket>",
 		Short: "Show event notification rules configured on a bucket",
-		Long:  "Fetch a bucket's configured webhook event notification rules via GET /snowy/api/v1/buckets/{bucket}/notifications.",
+		Long:  "Show a bucket's configured webhook event notification rules via the Control Plane.",
 		Example: "  snowy bucket notification get uploads\n" +
 			"  snowy bucket notification get uploads -o json",
 		Args:              cobra.ExactArgs(1),
@@ -78,7 +78,7 @@ func newBucketNotificationSetCmd() *cobra.Command {
 		Use:   "set <bucket>",
 		Short: "Replace event notification rules on a bucket",
 		Long: "Replace a bucket's webhook event notification rules using inline flags or a JSON\n" +
-			"file (-f/--file, or '-' for stdin) via PUT /snowy/api/v1/buckets/{bucket}/notifications.",
+			"configuration file (-f/--file, or '-' for stdin).",
 		Example: "  snowy bucket notification set uploads --target indexer --event s3:ObjectCreated:* --prefix incoming/\n" +
 			"  snowy bucket notification set uploads -f notifications.json",
 		Args:              cobra.ExactArgs(1),
@@ -121,7 +121,12 @@ func newBucketNotificationSetCmd() *cobra.Command {
 	cmd.Flags().StringVar(&prefix, "prefix", "", "Optional object key prefix filter")
 	cmd.Flags().StringVar(&suffix, "suffix", "", "Optional object key suffix filter")
 	cmd.Flags().StringVarP(&configFile, "file", "f", "", "Path to a JSON notification config file ({\"rules\":[...]}) or '-' for stdin")
+	_ = cmd.RegisterFlagCompletionFunc("id", cobra.NoFileCompletions)
 	_ = cmd.RegisterFlagCompletionFunc("target", completeWebhooks)
+	_ = cmd.RegisterFlagCompletionFunc("event", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("prefix", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("suffix", cobra.NoFileCompletions)
+	_ = cmd.MarkFlagFilename("file", "json")
 	return cmd
 }
 
@@ -216,7 +221,7 @@ func newBucketNotificationDeleteCmd() *cobra.Command {
 		Use:     "delete <bucket>",
 		Aliases: []string{"rm"},
 		Short:   "Clear all event notification rules from a bucket",
-		Long:    "Remove all event notification rules from a bucket via DELETE /snowy/api/v1/buckets/{bucket}/notifications.",
+		Long:    "Remove all event notification rules configured on a bucket.",
 		Example: "  snowy bucket notification delete uploads -y\n" +
 			"  snowy bucket notification rm uploads -y -o json",
 		Args:              cobra.ExactArgs(1),
