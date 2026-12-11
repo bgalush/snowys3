@@ -2,10 +2,8 @@ package s3_test
 
 import (
 	"bytes"
-	"encoding/xml"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -31,64 +29,71 @@ func FuzzS3XMLDecoders(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, raw []byte) {
-		if parts, err := s3.DecodeCompleteMultipartUpload(bytes.NewReader(raw)); err == nil {
-			if len(parts) < 1 || len(parts) > s3.MaxCompleteMultipartParts {
-				t.Fatalf("CompleteMultipartUpload parts out of bounds: %d", len(parts))
-			}
-			for _, p := range parts {
-				if p.PartNumber < 1 || p.PartNumber > s3.MaxCompleteMultipartParts || strings.TrimSpace(p.ETag) == "" {
-					t.Fatalf("invalid decoded part: %+v", p)
-				}
-			}
-		} else {
-			assertXMLErrorMapsCleanly(t, err)
-		}
-
-		if delReq, err := s3.DecodeDeleteObjects(bytes.NewReader(raw)); err == nil {
-			if len(delReq.Objects) < 1 || len(delReq.Objects) > s3.MaxDeleteObjects {
-				t.Fatalf("DeleteObjects count out of bounds: %d", len(delReq.Objects))
-			}
-			for _, obj := range delReq.Objects {
-				if obj.Key == "" || !utf8.ValidString(obj.Key) {
-					t.Fatalf("invalid decoded delete object: %+v", obj)
-				}
-			}
-		} else {
-			assertXMLErrorMapsCleanly(t, err)
-		}
-
-		if rules, err := s3.DecodeCORSConfiguration(bytes.NewReader(raw)); err == nil {
-			if len(rules) < 1 || len(rules) > s3.MaxCORSRules {
-				t.Fatalf("CORS rules out of bounds: %d", len(rules))
-			}
-			jsonStr, mErr := s3.MarshalCORSRulesJSON(rules)
-			if mErr != nil {
-				t.Fatalf("MarshalCORSRulesJSON failed for decoded CORS rules: %v", mErr)
-			}
-			if vErr := actions.ValidateCORSRulesJSON(jsonStr); vErr != nil {
-				t.Fatalf("actions.ValidateCORSRulesJSON failed: %v (json=%s)", vErr, jsonStr)
-			}
-			if _, pErr := s3.ParseCORSRulesJSON(jsonStr); pErr != nil {
-				t.Fatalf("ParseCORSRulesJSON round-trip failed: %v", pErr)
-			}
-		} else {
-			assertXMLErrorMapsCleanly(t, err)
-		}
+		verifyXMLDecoderInvariants(t, raw)
 	})
 }
 
-func assertXMLErrorMapsCleanly(t *testing.T, err error) {
+func verifyXMLDecoderInvariants(t *testing.T, raw []byte) {
 	t.Helper()
-	mapped := s3.MapError(err)
-	if mapped == nil || mapped.Status != http.StatusBadRequest || mapped.Code != "MalformedXML" {
-		t.Fatalf("expected 400 MalformedXML, got %+v (err=%v)", mapped, err)
+	malformedOnly := map[int][]string{http.StatusBadRequest: {"MalformedXML"}}
+
+	if parts, err := s3.DecodeCompleteMultipartUpload(bytes.NewReader(raw)); err == nil {
+		verifyCompleteMultipartParts(t, parts)
+	} else {
+		assertFuzzErrorClean(t, err, malformedOnly)
 	}
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "http://s3.test/bucket", nil)
-	s3.WriteError(rec, req, mapped, "FUZZREQID")
-	var parsed s3.ErrorResponse
-	if uErr := xml.Unmarshal(rec.Body.Bytes(), &parsed); uErr != nil {
-		t.Fatalf("WriteError produced unparseable XML: %v (body=%q)", uErr, rec.Body.String())
+
+	if delReq, err := s3.DecodeDeleteObjects(bytes.NewReader(raw)); err == nil {
+		verifyDeleteObjectsRequest(t, delReq)
+	} else {
+		assertFuzzErrorClean(t, err, malformedOnly)
+	}
+
+	if rules, err := s3.DecodeCORSConfiguration(bytes.NewReader(raw)); err == nil {
+		verifyDecodedCORSRules(t, rules)
+	} else {
+		assertFuzzErrorClean(t, err, malformedOnly)
+	}
+}
+
+func verifyCompleteMultipartParts(t *testing.T, parts []storage.CompletePart) {
+	t.Helper()
+	if len(parts) < 1 || len(parts) > s3.MaxCompleteMultipartParts {
+		t.Fatalf("CompleteMultipartUpload parts out of bounds: %d", len(parts))
+	}
+	for _, p := range parts {
+		if p.PartNumber < 1 || p.PartNumber > s3.MaxCompleteMultipartParts || strings.TrimSpace(p.ETag) == "" {
+			t.Fatalf("invalid decoded part: %+v", p)
+		}
+	}
+}
+
+func verifyDeleteObjectsRequest(t *testing.T, delReq s3.DeleteObjectsRequest) {
+	t.Helper()
+	if len(delReq.Objects) < 1 || len(delReq.Objects) > s3.MaxDeleteObjects {
+		t.Fatalf("DeleteObjects count out of bounds: %d", len(delReq.Objects))
+	}
+	for _, obj := range delReq.Objects {
+		if obj.Key == "" || !utf8.ValidString(obj.Key) {
+			t.Fatalf("invalid decoded delete object: %+v", obj)
+		}
+	}
+}
+
+func verifyDecodedCORSRules(t *testing.T, rules []s3.CORSRule) {
+	t.Helper()
+	if len(rules) < 1 || len(rules) > s3.MaxCORSRules {
+		t.Fatalf("CORS rules out of bounds: %d", len(rules))
+	}
+	jsonStr, err := s3.MarshalCORSRulesJSON(rules)
+	if err != nil {
+		t.Fatalf("MarshalCORSRulesJSON failed for decoded CORS rules: %v", err)
+	}
+	if err := actions.ValidateCORSRulesJSON(jsonStr); err != nil {
+		t.Fatalf("actions.ValidateCORSRulesJSON failed: %v (json=%s)", err, jsonStr)
+	}
+	if _, err := s3.ParseCORSRulesJSON(jsonStr); err != nil {
+		t.Fatalf("ParseCORSRulesJSON round-trip failed: %v", err)
 	}
 }
 
@@ -100,67 +105,76 @@ func FuzzS3Headers(f *testing.F) {
 	f.Add("src-bucket/%FF%00", "%ZZ", "snowy", "items=0-5", "X-Amz-Checksum-Crc32", "y/Q5Jg==", "x-amz-checksum-crc32")
 
 	f.Fuzz(func(t *testing.T, rawCopy, rawRename, destBucket, rawRange, hdrKey, hdrVal, rawTrailer string) {
-		if cs, err := s3.ParseCopySource(rawCopy); err == nil {
-			if !naming.ValidBucketName(cs.Bucket) {
-				t.Fatalf("ParseCopySource accepted invalid bucket %q", cs.Bucket)
-			}
-			if cs.Key == "" || len(cs.Key) > s3.MaxObjectKeyBytes || !utf8.ValidString(cs.Key) || strings.ContainsRune(cs.Key, 0) {
-				t.Fatalf("ParseCopySource accepted invalid key %q", cs.Key)
-			}
-			if cs.VersionID != "" && (!utf8.ValidString(cs.VersionID) || len(cs.VersionID) > s3.MaxObjectKeyBytes || strings.ContainsRune(cs.VersionID, 0)) {
-				t.Fatalf("ParseCopySource accepted invalid versionId %q", cs.VersionID)
-			}
-		}
-
-		if rk, err := s3.ParseRenameSource(rawRename, destBucket); err == nil {
-			if !naming.ValidBucketName(destBucket) {
-				t.Fatalf("ParseRenameSource accepted invalid destBucket %q", destBucket)
-			}
-			if rk == "" || len(rk) > s3.MaxObjectKeyBytes || !utf8.ValidString(rk) || strings.ContainsRune(rk, 0) {
-				t.Fatalf("ParseRenameSource accepted invalid key %q", rk)
-			}
-		}
-
-		if br, err := s3.ParseCopySourceRange(rawRange); err == nil {
-			if br.Start < 0 || br.End < br.Start || br.Suffix != 0 {
-				t.Fatalf("ParseCopySourceRange accepted non-closed range: %+v", br)
-			}
-		}
-
-		_, _ = s3.ParseMetadataDirective(hdrVal)
-		_, _ = s3.ParseHTTPTime(hdrVal)
-
-		h := http.Header{}
-		if hdrKey != "" {
-			h[hdrKey] = []string{hdrVal}
-		}
-		if rawTrailer != "" {
-			h["X-Amz-Trailer"] = []string{rawTrailer}
-		}
-
-		_, _ = s3.ParsePreconditions(h)
-		_, _ = s3.ParseCopySourcePreconditions(h)
-		_, _ = s3.ParseRenameSourcePreconditions(h)
-
-		if meta, err := s3.ExtractUserMetadata(h); err == nil {
-			total := 0
-			for k, v := range meta {
-				if k == "" || k != strings.ToLower(k) {
-					t.Fatalf("ExtractUserMetadata returned unnormalized key %q", k)
-				}
-				total += len("x-amz-meta-") + len(k) + len(v)
-			}
-			if total > storage.MaxUserMetadataBytes {
-				t.Fatalf("ExtractUserMetadata exceeded max bytes: %d", total)
-			}
-		}
-
-		if spec, err := s3.ParseChecksumHeaders(h); err == nil {
-			if _, vErr := storage.NewChecksumValidator(spec); vErr != nil {
-				t.Fatalf("ParseChecksumHeaders returned invalid ChecksumSpec %+v: %v", spec, vErr)
-			}
-		}
+		verifyS3HeaderInvariants(t, rawCopy, rawRename, destBucket, rawRange, hdrKey, hdrVal, rawTrailer)
 	})
+}
+
+func verifyS3HeaderInvariants(t *testing.T, rawCopy, rawRename, destBucket, rawRange, hdrKey, hdrVal, rawTrailer string) {
+	t.Helper()
+	verifyCopyAndRenameSourceInvariants(t, rawCopy, rawRename, destBucket, rawRange)
+
+	_, _ = s3.ParseMetadataDirective(hdrVal)
+	_, _ = s3.ParseHTTPTime(hdrVal)
+
+	h := http.Header{}
+	if hdrKey != "" {
+		h[hdrKey] = []string{hdrVal}
+	}
+	if rawTrailer != "" {
+		h["X-Amz-Trailer"] = []string{rawTrailer}
+	}
+
+	_, _ = s3.ParsePreconditions(h)
+	_, _ = s3.ParseCopySourcePreconditions(h)
+	_, _ = s3.ParseRenameSourcePreconditions(h)
+	verifyUserMetadataAndChecksumInvariants(t, h)
+}
+
+func verifyCopyAndRenameSourceInvariants(t *testing.T, rawCopy, rawRename, destBucket, rawRange string) {
+	t.Helper()
+	if cs, err := s3.ParseCopySource(rawCopy); err == nil {
+		if !naming.ValidBucketName(cs.Bucket) || !validFuzzKey(cs.Key) {
+			t.Fatalf("ParseCopySource accepted invalid bucket/key: %+v", cs)
+		}
+		if cs.VersionID != "" && !validFuzzKey(cs.VersionID) {
+			t.Fatalf("ParseCopySource accepted invalid versionId %q", cs.VersionID)
+		}
+	}
+	if rk, err := s3.ParseRenameSource(rawRename, destBucket); err == nil {
+		if !naming.ValidBucketName(destBucket) || !validFuzzKey(rk) {
+			t.Fatalf("ParseRenameSource accepted invalid destBucket/key (%q, %q)", destBucket, rk)
+		}
+	}
+	if br, err := s3.ParseCopySourceRange(rawRange); err == nil {
+		if br.Start < 0 || br.End < br.Start || br.Suffix != 0 {
+			t.Fatalf("ParseCopySourceRange accepted non-closed range: %+v", br)
+		}
+	}
+}
+
+func validFuzzKey(s string) bool {
+	return s != "" && len(s) <= s3.MaxObjectKeyBytes && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
+}
+
+func verifyUserMetadataAndChecksumInvariants(t *testing.T, h http.Header) {
+	t.Helper()
+	if meta, err := s3.ExtractUserMetadata(h); err == nil {
+		total := 0
+		for k, v := range meta {
+			if k == "" || k != strings.ToLower(k) {
+				t.Fatalf("ExtractUserMetadata returned unnormalized key %q", k)
+			}
+			total += len("x-amz-meta-") + len(k) + len(v)
+		}
+		if total > storage.MaxUserMetadataBytes {
+			t.Fatalf("ExtractUserMetadata exceeded max bytes: %d", total)
+		}
+	}
+	if spec, err := s3.ParseChecksumHeaders(h); err == nil {
+		if _, vErr := storage.NewChecksumValidator(spec); vErr != nil {
+			t.Fatalf("ParseChecksumHeaders returned invalid ChecksumSpec %+v: %v", spec, vErr)
+		}
+	}
 }
 
 func FuzzHTTPRange(f *testing.F) {
@@ -176,44 +190,36 @@ func FuzzHTTPRange(f *testing.F) {
 	f.Add("bytes=9223372036854775807-9223372036854775807", int64(100))
 
 	f.Fuzz(func(t *testing.T, header string, objectSize int64) {
-		trimmed := strings.TrimSpace(header)
-		hasBytesPrefix := len(trimmed) >= 6 && strings.EqualFold(trimmed[:6], "bytes=")
+		verifyHTTPRangeInvariants(t, header, objectSize)
+	})
+}
 
-		br, parseErr := s3.ParseHTTPRange(header)
-		if parseErr == nil {
-			if !hasBytesPrefix {
-				t.Fatalf("ParseHTTPRange(%q) accepted missing bytes= prefix", header)
-			}
-			validSuffix := br.Suffix > 0 && br.End == -1
-			validOffset := br.Suffix == 0 && br.Start >= 0 && (br.End == -1 || br.End >= br.Start)
-			if !validSuffix && !validOffset {
-				t.Fatalf("ParseHTTPRange(%q) returned impossible ByteRange %+v", header, br)
-			}
-		} else if !errors.Is(parseErr, storage.ErrInvalidRange) {
-			t.Fatalf("ParseHTTPRange(%q) unexpected error: %v", header, parseErr)
+func verifyHTTPRangeInvariants(t *testing.T, header string, objectSize int64) {
+	t.Helper()
+	trimmed := strings.TrimSpace(header)
+	hasBytesPrefix := len(trimmed) >= 6 && strings.EqualFold(trimmed[:6], "bytes=")
+
+	if br, parseErr := s3.ParseHTTPRange(header); parseErr == nil {
+		validSuffix := br.Suffix > 0 && br.End == -1
+		validOffset := br.Suffix == 0 && br.Start >= 0 && (br.End == -1 || br.End >= br.Start)
+		if !hasBytesPrefix || (!validSuffix && !validOffset) {
+			t.Fatalf("ParseHTTPRange(%q) returned invalid ByteRange %+v", header, br)
 		}
+	} else if !errors.Is(parseErr, storage.ErrInvalidRange) {
+		t.Fatalf("ParseHTTPRange(%q) unexpected error: %v", header, parseErr)
+	}
 
-		rr, resErr := s3.ResolveHTTPRange(header, objectSize)
-		if resErr == nil {
-			if !hasBytesPrefix {
-				t.Fatalf("ResolveHTTPRange(%q, %d) accepted missing bytes= prefix", header, objectSize)
-			}
-			if objectSize <= 0 {
-				t.Fatalf("ResolveHTTPRange(%q, %d) succeeded on non-positive objectSize", header, objectSize)
-			}
-			if rr.Start < 0 || rr.End < rr.Start || rr.End >= objectSize {
-				t.Fatalf("ResolveHTTPRange(%q, %d) out-of-bounds %+v", header, objectSize, rr)
-			}
-			if rr.Length != rr.End-rr.Start+1 || rr.Total != objectSize {
-				t.Fatalf("ResolveHTTPRange(%q, %d) inconsistent %+v", header, objectSize, rr)
-			}
-			if !strings.HasPrefix(rr.ContentRangeHeader(), "bytes ") {
-				t.Fatalf("invalid Content-Range header: %q", rr.ContentRangeHeader())
-			}
-		} else if !errors.Is(resErr, storage.ErrInvalidRange) {
+	rr, resErr := s3.ResolveHTTPRange(header, objectSize)
+	if resErr != nil {
+		if !errors.Is(resErr, storage.ErrInvalidRange) {
 			t.Fatalf("ResolveHTTPRange(%q, %d) unexpected error: %v", header, objectSize, resErr)
 		}
-	})
+		return
+	}
+	if !hasBytesPrefix || objectSize <= 0 || rr.Start < 0 || rr.End < rr.Start || rr.End >= objectSize ||
+		rr.Length != rr.End-rr.Start+1 || rr.Total != objectSize || !strings.HasPrefix(rr.ContentRangeHeader(), "bytes ") {
+		t.Fatalf("ResolveHTTPRange(%q, %d) invalid resolved range %+v", header, objectSize, rr)
+	}
 }
 
 func FuzzBucketPolicy(f *testing.F) {
@@ -228,27 +234,18 @@ func FuzzBucketPolicy(f *testing.F) {
 	f.Fuzz(func(t *testing.T, bucket string, policyJSON []byte) {
 		access, err := s3.ParseBucketPolicy(bucket, bytes.NewReader(policyJSON))
 		if err != nil {
-			mapped := s3.MapError(err)
-			if mapped == nil || mapped.Status != http.StatusBadRequest {
-				t.Fatalf("ParseBucketPolicy error mapped to %+v, want 400", mapped)
-			}
+			assertFuzzErrorClean(t, err, map[int][]string{http.StatusBadRequest: nil})
 			return
 		}
-
-		if !naming.ValidBucketName(bucket) {
-			t.Fatalf("ParseBucketPolicy accepted invalid bucket %q", bucket)
+		if !naming.ValidBucketName(bucket) || (access != storage.AccessDownload && access != storage.AccessPublic) {
+			t.Fatalf("ParseBucketPolicy accepted invalid (%q, %q)", bucket, access)
 		}
-		if access != storage.AccessDownload && access != storage.AccessPublic {
-			t.Fatalf("ParseBucketPolicy returned unsupported access %q", access)
+		rendered, err := s3.RenderBucketPolicy(bucket, access)
+		if err != nil {
+			t.Fatalf("RenderBucketPolicy(%q, %q): %v", bucket, access, err)
 		}
-
-		rendered, rErr := s3.RenderBucketPolicy(bucket, access)
-		if rErr != nil {
-			t.Fatalf("RenderBucketPolicy(%q, %q): %v", bucket, access, rErr)
-		}
-		roundTripped, rtErr := s3.ParseBucketPolicy(bucket, bytes.NewReader(rendered))
-		if rtErr != nil || roundTripped != access {
-			t.Fatalf("policy round-trip(%q, %q) = (%q, %v)", bucket, access, roundTripped, rtErr)
+		if roundTripped, err := s3.ParseBucketPolicy(bucket, bytes.NewReader(rendered)); err != nil || roundTripped != access {
+			t.Fatalf("policy round-trip(%q, %q) = (%q, %v)", bucket, access, roundTripped, err)
 		}
 	})
 }
@@ -261,55 +258,66 @@ func FuzzCORSEval(f *testing.F) {
 	f.Add(`[{"AllowedOrigins":["*"],"AllowedMethods":["GET"]}]`, "https://evil.com\r\nInject: 1", "GET", "X-Test")
 
 	f.Fuzz(func(t *testing.T, rulesJSON, origin, method, reqHeaders string) {
-		rules, err := s3.ParseCORSRulesJSON(rulesJSON)
-		if err == nil && len(rules) > 0 {
-			if vErr := s3.ValidateCORSRules(rules); vErr != nil {
-				t.Fatalf("ParseCORSRulesJSON returned invalid rules: %v", vErr)
-			}
-			encoded, mErr := s3.MarshalCORSRulesJSON(rules)
-			if mErr != nil {
-				t.Fatalf("MarshalCORSRulesJSON failed: %v", mErr)
-			}
-			if aErr := actions.ValidateCORSRulesJSON(encoded); aErr != nil {
-				t.Fatalf("actions.ValidateCORSRulesJSON rejected marshaled rules: %v", aErr)
-			}
-		}
-
-		var reqHeaderSlice []string
-		if reqHeaders != "" {
-			reqHeaderSlice = []string{reqHeaders}
-		}
-
-		res := s3.EvaluateCORSPreflight(origin, method, reqHeaderSlice, rules)
-		assertSafeCORSHeaders(t, res.Headers, true)
-		if res.Allowed {
-			if res.StatusCode != http.StatusOK || res.Error != nil {
-				t.Fatalf("allowed preflight had status=%d err=%v", res.StatusCode, res.Error)
-			}
-			if res.Headers.Get("Access-Control-Allow-Origin") == "" || res.Headers.Get("Access-Control-Allow-Methods") == "" {
-				t.Fatalf("allowed preflight missing ACAO/ACAM: %+v", res.Headers)
-			}
-		} else {
-			if (res.StatusCode != http.StatusBadRequest && res.StatusCode != http.StatusForbidden) || res.Error == nil {
-				t.Fatalf("rejected preflight had status=%d err=%v", res.StatusCode, res.Error)
-			}
-		}
-
-		normalHdrs := s3.EvaluateCORSHeaders(origin, method, rules)
-		if normalHdrs != nil {
-			assertSafeCORSHeaders(t, normalHdrs, true)
-			if normalHdrs.Get("Access-Control-Allow-Origin") == "" {
-				t.Fatalf("EvaluateCORSHeaders returned empty ACAO")
-			}
-		}
+		verifyCORSInvariants(t, rulesJSON, origin, method, reqHeaders)
 	})
+}
+
+func verifyCORSInvariants(t *testing.T, rulesJSON, origin, method, reqHeaders string) {
+	t.Helper()
+	rules, err := s3.ParseCORSRulesJSON(rulesJSON)
+	if err == nil && len(rules) > 0 {
+		verifyParsedCORSRules(t, rules)
+	}
+
+	var reqHeaderSlice []string
+	if reqHeaders != "" {
+		reqHeaderSlice = []string{reqHeaders}
+	}
+
+	res := s3.EvaluateCORSPreflight(origin, method, reqHeaderSlice, rules)
+	assertSafeCORSHeaders(t, res.Headers, true)
+	assertPreflightResult(t, res)
+
+	if normalHdrs := s3.EvaluateCORSHeaders(origin, method, rules); normalHdrs != nil {
+		assertSafeCORSHeaders(t, normalHdrs, true)
+		if normalHdrs.Get("Access-Control-Allow-Origin") == "" {
+			t.Fatalf("EvaluateCORSHeaders returned empty ACAO")
+		}
+	}
+}
+
+func verifyParsedCORSRules(t *testing.T, rules []s3.CORSRule) {
+	t.Helper()
+	if err := s3.ValidateCORSRules(rules); err != nil {
+		t.Fatalf("ParseCORSRulesJSON returned invalid rules: %v", err)
+	}
+	encoded, err := s3.MarshalCORSRulesJSON(rules)
+	if err != nil {
+		t.Fatalf("MarshalCORSRulesJSON failed: %v", err)
+	}
+	if err := actions.ValidateCORSRulesJSON(encoded); err != nil {
+		t.Fatalf("actions.ValidateCORSRulesJSON rejected marshaled rules: %v", err)
+	}
+}
+
+func assertPreflightResult(t *testing.T, res s3.CORSPreflightResult) {
+	t.Helper()
+	if res.Allowed {
+		if res.StatusCode != http.StatusOK || res.Error != nil ||
+			res.Headers.Get("Access-Control-Allow-Origin") == "" ||
+			res.Headers.Get("Access-Control-Allow-Methods") == "" {
+			t.Fatalf("invalid allowed preflight: %+v", res)
+		}
+		return
+	}
+	if (res.StatusCode != http.StatusBadRequest && res.StatusCode != http.StatusForbidden) || res.Error == nil {
+		t.Fatalf("rejected preflight had status=%d err=%v", res.StatusCode, res.Error)
+	}
 }
 
 func assertSafeCORSHeaders(t *testing.T, h http.Header, requireVary bool) {
 	t.Helper()
-	acao := h.Get("Access-Control-Allow-Origin")
-	acac := h.Get("Access-Control-Allow-Credentials")
-	if acao == "*" && strings.EqualFold(acac, "true") {
+	if h.Get("Access-Control-Allow-Origin") == "*" && strings.EqualFold(h.Get("Access-Control-Allow-Credentials"), "true") {
 		t.Fatalf("CORS paired Access-Control-Allow-Origin: * with Access-Control-Allow-Credentials: true")
 	}
 	for k, vals := range h {
@@ -319,12 +327,13 @@ func assertSafeCORSHeaders(t *testing.T, h http.Header, requireVary bool) {
 			}
 		}
 	}
-	if requireVary {
-		vary := strings.ToLower(h.Get("Vary"))
-		for _, want := range []string{"origin", "access-control-request-method", "access-control-request-headers"} {
-			if !strings.Contains(vary, want) {
-				t.Fatalf("Vary %q missing %q", vary, want)
-			}
+	if !requireVary {
+		return
+	}
+	vary := strings.ToLower(h.Get("Vary"))
+	for _, want := range []string{"origin", "access-control-request-method", "access-control-request-headers"} {
+		if !strings.Contains(vary, want) {
+			t.Fatalf("Vary %q missing %q", vary, want)
 		}
 	}
 }
