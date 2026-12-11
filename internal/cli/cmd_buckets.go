@@ -95,12 +95,16 @@ type apiScanRunResponse struct {
 	UpdatedAt string           `json:"updated_at" yaml:"updated_at"`
 }
 
-const scanStatusCancelled = "cancelled" //nolint:misspell // matches OpenAPI ScanRunResponse status enum
+const (
+	scanStatusCancelled   = "cancelled" //nolint:misspell // matches OpenAPI ScanRunResponse status enum
+	groupBucketManagement = "bucket-management"
+	groupBucketPolicies   = "bucket-policies"
+)
 
 func newBucketCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "bucket",
-		Short: "Manage storage buckets and bucket-level policies via the Control Plane",
+		Short: "Manage storage buckets and bucket-level policies",
 		Long: "Create, inspect, update, delete, scan, and configure storage buckets via the\n" +
 			"Control-Plane API using Bearer authentication.\n\n" +
 			"All bucket subcommands (grants, versioning, lifecycle, Object Lock, encryption,\n" +
@@ -114,7 +118,17 @@ func newBucketCmd() *cobra.Command {
 			"  snowy bucket vector index create docs --dimension 768 --metric cosine",
 	}
 	bindClientFlags(cmd, true)
-	cmd.AddCommand(
+	cmd.AddGroup(
+		&cobra.Group{ID: groupBucketManagement, Title: "Bucket Management:"},
+		&cobra.Group{ID: groupBucketPolicies, Title: "Bucket Policies & Features:"},
+	)
+	addGrouped := func(groupID string, cmds ...*cobra.Command) {
+		for _, c := range cmds {
+			c.GroupID = groupID
+			cmd.AddCommand(c)
+		}
+	}
+	addGrouped(groupBucketManagement,
 		newBucketListCmd(),
 		newBucketGetCmd(),
 		newBucketCreateCmd(),
@@ -122,6 +136,8 @@ func newBucketCmd() *cobra.Command {
 		newBucketDeleteCmd(),
 		newBucketScanCmd(),
 		newBucketGrantCmd(),
+	)
+	addGrouped(groupBucketPolicies,
 		newBucketVersioningCmd(),
 		newBucketLifecycleCmd(),
 		newBucketLockCmd(),
@@ -136,13 +152,15 @@ func newBucketCmd() *cobra.Command {
 
 func newBucketListCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "list",
-		Short: "List storage buckets",
-		Long:  "List all storage buckets visible to the authenticated principal.",
+		Use:     "list",
+		Aliases: []string{"ls"},
+		Short:   "List storage buckets",
+		Long:    "List all storage buckets visible to the authenticated principal.",
 		Example: "  snowy bucket list\n" +
 			"  snowy bucket list -q\n" +
 			"  snowy bucket list -o json",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
@@ -185,7 +203,7 @@ func newBucketListCmd() *cobra.Command {
 func newBucketGetCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "get <bucket>",
-		Short: "Get details for a storage bucket",
+		Short: "Show details for a storage bucket",
 		Long:  "Fetch storage type, quotas, versioning, Object Lock, owner, and usage statistics for a bucket.",
 		Example: "  snowy bucket get backups\n" +
 			"  snowy bucket get backups -o json",
@@ -222,7 +240,8 @@ func newBucketCreateCmd() *cobra.Command {
 			"filetree (plain POSIX files), or memory (ephemeral RAM).",
 		Example: "  snowy bucket create media --type filetree\n" +
 			"  snowy bucket create backups --type cas --object-lock --max-bytes 100GiB",
-		Args: cobra.ExactArgs(1),
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
@@ -280,7 +299,10 @@ func newBucketCreateCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&objectLock, "object-lock", false, "Enable S3 Object Lock (WORM) and object versioning on bucket creation (cas/memory only)")
 	_ = cmd.RegisterFlagCompletionFunc("type", completeBucketTypes)
 	_ = cmd.RegisterFlagCompletionFunc("access", completeBucketAccess)
+	_ = cmd.RegisterFlagCompletionFunc("max-bytes", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("max-objects", cobra.NoFileCompletions)
 	_ = cmd.RegisterFlagCompletionFunc("owner", completeUsers)
+	_ = cmd.RegisterFlagCompletionFunc("cors", cobra.NoFileCompletions)
 	return cmd
 }
 
@@ -325,6 +347,9 @@ func newBucketUpdateCmd() *cobra.Command {
 	cmd.Flags().StringVar(&owner, "owner", "", "Bucket owner username (admin only)")
 	cmd.Flags().BoolVar(&clearOwner, "clear-owner", false, "Clear the bucket owner (admin only)")
 	_ = cmd.RegisterFlagCompletionFunc("access", completeBucketAccess)
+	_ = cmd.RegisterFlagCompletionFunc("cors", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("max-bytes", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("max-objects", cobra.NoFileCompletions)
 	_ = cmd.RegisterFlagCompletionFunc("owner", completeUsers)
 	return cmd
 }
@@ -475,7 +500,7 @@ func newBucketScanRunCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "run <bucket>",
-		Short: "Scan a filetree bucket to reconcile on-disk files with SQLite metadata",
+		Short: "Scan a filetree bucket to reconcile files with metadata",
 		Long: "Reconcile out-of-band filesystem changes in a filetree bucket with SQLite metadata.\n" +
 			"By default, waits until the durable scan workflow completes; pass --no-wait and\n" +
 			"inspect progress later with `snowy bucket scan status <bucket> <run-id>`.",
@@ -483,7 +508,7 @@ func newBucketScanRunCmd() *cobra.Command {
 			"  snowy bucket scan run media --prune -y\n" +
 			"  snowy bucket scan run media --no-wait -o json",
 		Args:              cobra.ExactArgs(1),
-		ValidArgsFunction: completeSingleArg(completeBuckets),
+		ValidArgsFunction: completeSingleArg(completeFiletreeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runBucketScanCmd(cmd, args[0], dryRun, prune, noWait, yes)
 		},
@@ -531,7 +556,9 @@ func runBucketScanCmd(cmd *cobra.Command, bucket string, dryRun, prune, noWait, 
 		return fmt.Errorf("decode scan run response: %w", err)
 	}
 	if !noWait && !isTerminalScanStatus(run.Status) {
-		run, err = pollBucketScan(cmd.Context(), client, bucket, run.RunID)
+		prog := newTTYProgress(cmd, cfg.Output, cfg.Quiet)
+		run, err = pollBucketScan(cmd.Context(), client, bucket, run.RunID, prog)
+		prog.Done()
 		if err != nil {
 			return err
 		}
@@ -579,7 +606,7 @@ func newBucketScanStatusCmd() *cobra.Command {
 		Args: cobra.ExactArgs(2),
 		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 			if len(args) == 0 {
-				return completeBuckets(cmd, args, toComplete)
+				return completeFiletreeBuckets(cmd, args, toComplete)
 			}
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		},
@@ -594,7 +621,9 @@ func newBucketScanStatusCmd() *cobra.Command {
 				return err
 			}
 			if wait && !isTerminalScanStatus(run.Status) {
-				run, err = pollBucketScan(cmd.Context(), client, args[0], args[1])
+				prog := newTTYProgress(cmd, cfg.Output, cfg.Quiet)
+				run, err = pollBucketScan(cmd.Context(), client, args[0], args[1], prog)
+				prog.Done()
 				if err != nil {
 					return err
 				}
@@ -607,7 +636,7 @@ func newBucketScanStatusCmd() *cobra.Command {
 	return cmd
 }
 
-func pollBucketScan(ctx context.Context, client *ControlPlaneClient, bucket, runID string) (apiScanRunResponse, error) {
+func pollBucketScan(ctx context.Context, client *ControlPlaneClient, bucket, runID string, prog *ttyProgress) (apiScanRunResponse, error) {
 	path := fmt.Sprintf("/snowy/api/v1/buckets/%s/scan/%s", url.PathEscape(bucket), url.PathEscape(runID))
 	interval := 200 * time.Millisecond
 	const maxInterval = time.Second
@@ -628,6 +657,9 @@ func pollBucketScan(ctx context.Context, client *ControlPlaneClient, bucket, run
 		if isTerminalScanStatus(run.Status) {
 			return run, nil
 		}
+		if prog != nil {
+			prog.Update(formatScanProgressLine(bucket, run))
+		}
 		if interval < maxInterval {
 			interval *= 2
 			if interval > maxInterval {
@@ -635,6 +667,18 @@ func pollBucketScan(ctx context.Context, client *ControlPlaneClient, bucket, run
 			}
 		}
 	}
+}
+
+func formatScanProgressLine(bucket string, run apiScanRunResponse) string {
+	phase := run.Phase
+	if phase == "" {
+		phase = run.Status
+	}
+	if run.Progress != nil && (run.Progress.BatchesTotal > 0 || run.Progress.KeysTotal > 0) {
+		return fmt.Sprintf("Scanning %s (%s): %d/%d batches (%d keys)...",
+			sanitizeDisplayText(bucket), phase, run.Progress.BatchesCompleted, run.Progress.BatchesTotal, run.Progress.KeysTotal)
+	}
+	return fmt.Sprintf("Scanning %s (%s)...", sanitizeDisplayText(bucket), phase)
 }
 
 func isTerminalScanStatus(status string) bool {
@@ -665,9 +709,10 @@ func newBucketGrantCmd() *cobra.Command {
 
 func newBucketGrantListCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "list <bucket>",
-		Short: "List collaboration grants on a bucket",
-		Long:  "List all principals granted access to a storage bucket and their assigned permissions.",
+		Use:     "list <bucket>",
+		Aliases: []string{"ls"},
+		Short:   "List collaboration grants on a bucket",
+		Long:    "List all principals granted access to a storage bucket and their assigned permissions.",
 		Example: "  snowy bucket grant list backups\n" +
 			"  snowy bucket grant list backups -o json",
 		Args:              cobra.ExactArgs(1),
@@ -751,6 +796,7 @@ func newBucketGrantSetCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&permsRaw, "permissions", "", "Comma-separated permissions: read,write,delete,list,manage")
+	_ = cmd.MarkFlagRequired("permissions")
 	_ = cmd.RegisterFlagCompletionFunc("permissions", completeGrantPermissions)
 	return cmd
 }
@@ -766,7 +812,7 @@ func newBucketGrantDeleteCmd() *cobra.Command {
 		Example: "  snowy bucket grant delete backups alice -y\n" +
 			"  snowy bucket grant rm backups ci-bot -y -o json",
 		Args:              cobra.ExactArgs(2),
-		ValidArgsFunction: completeBucketThenUser,
+		ValidArgsFunction: completeBucketGrantUsers,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {

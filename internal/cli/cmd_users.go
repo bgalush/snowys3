@@ -32,13 +32,15 @@ func newUserCmd() *cobra.Command {
 
 func newUserListCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "list",
-		Short: "List all principals",
-		Long:  "List all human and service principals configured on the SnowyS3 server.",
+		Use:     "list",
+		Aliases: []string{"ls"},
+		Short:   "List all principals",
+		Long:    "List all human and service principals configured on the SnowyS3 server.",
 		Example: "  snowy user list\n" +
 			"  snowy user list -q\n" +
 			"  snowy user list -o json",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
@@ -79,7 +81,7 @@ func newUserListCmd() *cobra.Command {
 func newUserGetCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "get <user>",
-		Short: "Get details for a principal",
+		Short: "Show details for a principal",
 		Long:  "Fetch and display details for a single human or service principal.",
 		Example: "  snowy user get alice\n" +
 			"  snowy user get deploy-bot -o yaml",
@@ -114,7 +116,8 @@ func newUserCreateCmd() *cobra.Command {
 			"Human principals require --password (>= 8 characters); service principals cannot have passwords.",
 		Example: "  snowy user create alice --kind human --role member --password secretpass\n" +
 			"  snowy user create ci-uploader --kind service --role member",
-		Args: cobra.ExactArgs(1),
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
@@ -145,6 +148,7 @@ func newUserCreateCmd() *cobra.Command {
 	cmd.Flags().StringVar(&password, "password", "", "Password for human principals")
 	_ = cmd.RegisterFlagCompletionFunc("kind", completeUserKinds)
 	_ = cmd.RegisterFlagCompletionFunc("role", completeUserRoles)
+	_ = cmd.RegisterFlagCompletionFunc("password", cobra.NoFileCompletions)
 	return cmd
 }
 
@@ -199,6 +203,8 @@ func newUserUpdateCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&enabled, "enabled", false, "Enable (true) or disable (false) the principal")
 	cmd.Flags().BoolVar(&disabled, "disabled", false, "Disable (true) or re-enable (false) the principal")
 	_ = cmd.RegisterFlagCompletionFunc("role", completeUserRoles)
+	_ = cmd.RegisterFlagCompletionFunc("password", cobra.NoFileCompletions)
+	cmd.MarkFlagsMutuallyExclusive("enabled", "disabled")
 	return cmd
 }
 
@@ -263,14 +269,8 @@ func userStatusString(u apiUser) string {
 	return "active"
 }
 
-func renderUserDetail(cmd *cobra.Command, format OutputFormat, u apiUser) error {
-	if format != OutputTable {
-		return WriteStructured(cmd.OutOrStdout(), format, u)
-	}
-	if isQuiet(cmd) {
-		return nil
-	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
+func userDetailRows(u apiUser) [][2]string {
+	return [][2]string{
 		{"NAME", u.Username},
 		{"ID", strconv.FormatInt(u.ID, 10)},
 		{"KIND", u.Kind},
@@ -279,5 +279,15 @@ func renderUserDetail(cmd *cobra.Command, format OutputFormat, u apiUser) error 
 		{"DISABLED_AT", FormatOptionalTimestamp(u.DisabledAt)},
 		{"CREATED", FormatTimestamp(u.CreatedAt)},
 		{"UPDATED", FormatTimestamp(u.UpdatedAt)},
-	})
+	}
+}
+
+func renderUserDetail(cmd *cobra.Command, format OutputFormat, u apiUser) error {
+	if format != OutputTable {
+		return WriteStructured(cmd.OutOrStdout(), format, u)
+	}
+	if isQuiet(cmd) {
+		return nil
+	}
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), userDetailRows(u))
 }

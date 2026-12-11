@@ -3,7 +3,6 @@ package cli
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -128,9 +127,8 @@ func newBucketVectorsCmd() *cobra.Command {
 func newBucketVectorsIndexCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "index",
-		Short: "Create, inspect, list, and delete named vector indexes on a bucket",
-		Long: "Manage named vector index definitions on a storage bucket via\n" +
-			"/snowy/api/v1/buckets/{bucket}/vectors/indexes.",
+		Short: "Manage named vector indexes on a bucket",
+		Long:  "Create, inspect, list, and delete named vector index definitions on a storage bucket.",
 		Example: "  snowy bucket vector index create docs --dimension 768 --metric cosine\n" +
 			"  snowy bucket vector index create media images --dimension 1536 --metric euclidean\n" +
 			"  snowy bucket vector index list docs\n" +
@@ -212,7 +210,11 @@ func newBucketVectorsIndexCreateCmd() *cobra.Command {
 	cmd.Flags().IntVar(&dimension, "dimension", 0, "Vector embedding dimension (required, 1..4096)")
 	cmd.Flags().StringVar(&metric, "metric", vectors.MetricCosine, "Distance metric: cosine or euclidean")
 	cmd.Flags().StringArrayVar(&nonFilterableRaw, "non-filterable-key", nil, "Metadata keys stored but excluded from query filtering (repeatable or comma-separated)")
+	_ = cmd.MarkFlagRequired("dimension")
+	_ = cmd.RegisterFlagCompletionFunc("index", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("dimension", cobra.NoFileCompletions)
 	_ = cmd.RegisterFlagCompletionFunc("metric", completeVectorMetrics)
+	_ = cmd.RegisterFlagCompletionFunc("non-filterable-key", cobra.NoFileCompletions)
 	return cmd
 }
 
@@ -240,6 +242,8 @@ func newBucketVectorsIndexListCmd() *cobra.Command {
 
 	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum number of indexes to return in a single page (1..1000)")
 	cmd.Flags().StringVar(&cursor, "cursor", "", "Pagination cursor from a previous page")
+	_ = cmd.RegisterFlagCompletionFunc("limit", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("cursor", cobra.NoFileCompletions)
 	return cmd
 }
 
@@ -300,7 +304,7 @@ func newBucketVectorsIndexGetCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "get <bucket> [index]",
-		Short: "Get metadata and vector count for a vector index",
+		Short: "Show metadata and vector count for a vector index",
 		Long: "Fetch configuration, immutable schema, and vector count for a bucket vector index.\n" +
 			"Targets 'default' unless [index] or --index is provided.",
 		Example: "  snowy bucket vector index get docs\n" +
@@ -333,7 +337,7 @@ func newBucketVectorsIndexGetCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name (defaults to 'default')")
+	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name")
 	_ = cmd.RegisterFlagCompletionFunc("index", completeBucketVectorIndexFlag)
 	return cmd
 }
@@ -388,7 +392,7 @@ func newBucketVectorsIndexDeleteCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name (defaults to 'default')")
+	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	_ = cmd.RegisterFlagCompletionFunc("index", completeBucketVectorIndexFlag)
 	return cmd
@@ -423,7 +427,7 @@ func newBucketVectorsPutCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name (defaults to 'default')")
+	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name")
 	cmd.Flags().StringVarP(&filePath, "file", "f", "", "Path to JSON or JSONL vector file, or '-' for stdin")
 	cmd.Flags().StringVar(&key, "key", "", "Vector item key (inline mode)")
 	cmd.Flags().StringVar(&vectorRaw, "vector", "", "JSON array of float32 values, e.g. '[0.1, 0.2]' (inline mode)")
@@ -432,6 +436,13 @@ func newBucketVectorsPutCmd() *cobra.Command {
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Optional linked S3 object version ID (inline mode)")
 	cmd.Flags().StringVar(&contentHash, "content-hash", "", "Optional caller content hash (inline mode)")
 	_ = cmd.RegisterFlagCompletionFunc("index", completeBucketVectorIndexFlag)
+	_ = cmd.MarkFlagFilename("file", "json", "jsonl", "ndjson")
+	_ = cmd.RegisterFlagCompletionFunc("key", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("vector", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("metadata", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("object-key", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("version-id", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("content-hash", cobra.NoFileCompletions)
 	return cmd
 }
 
@@ -472,6 +483,11 @@ func runBucketVectorsPut(
 
 	path := bucketVectorIndexPath(bucket, indexName) + "/put"
 	var totalUpserted, batchCount int
+	var prog *ttyProgress
+	if hasFile {
+		prog = newTTYProgress(cmd, cfg.Output, cfg.Quiet)
+		defer prog.Done()
+	}
 	sendBatch := func(batch []vectors.VectorInput) error {
 		var resp apiVectorPutResponse
 		if _, err := client.DoJSON(cmd.Context(), http.MethodPost, path, map[string]any{"items": batch}, &resp); err != nil {
@@ -479,6 +495,9 @@ func runBucketVectorsPut(
 		}
 		totalUpserted += resp.Upserted
 		batchCount++
+		if prog != nil {
+			prog.Update(fmt.Sprintf("Upserted %d vectors (%d batches)...", totalUpserted, batchCount))
+		}
 		return nil
 	}
 
@@ -529,13 +548,12 @@ func newBucketVectorsGetCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "get <bucket> [key...]",
-		Short: "Fetch vector items by key from a bucket vector index",
-		Long: "Fetch one or more stored vector items by key via\n" +
-			"POST /snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/get.",
+		Short: "Show vector items by key from a vector index",
+		Long:  "Show one or more stored vector items by key from a bucket vector index.",
 		Example: "  snowy bucket vector get docs --key doc-1#0 --key doc-1#1\n" +
 			"  snowy bucket vector get docs doc-1#0 --return-vector -o json",
 		Args:              cobra.MinimumNArgs(1),
-		ValidArgsFunction: completeSingleArg(completeBuckets),
+		ValidArgsFunction: completeVectorKeys,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			indexName := strings.TrimSpace(indexFlag)
 			if indexName == "" {
@@ -585,11 +603,12 @@ func newBucketVectorsGetCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name (defaults to 'default')")
+	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name")
 	cmd.Flags().StringArrayVar(&keysFlag, "key", nil, "Vector key to fetch (repeatable; may also be passed positionally)")
 	cmd.Flags().BoolVar(&returnVector, "return-vector", false, "Include raw float32 vector embeddings in output")
 	cmd.Flags().BoolVar(&returnMetadata, "return-metadata", true, "Include item metadata in output")
 	_ = cmd.RegisterFlagCompletionFunc("index", completeBucketVectorIndexFlag)
+	_ = cmd.RegisterFlagCompletionFunc("key", completeVectorKeyFlag)
 	return cmd
 }
 
@@ -618,12 +637,15 @@ func newBucketVectorsListCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name (defaults to 'default')")
+	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name")
 	cmd.Flags().StringVar(&prefix, "prefix", "", "Optional literal key prefix filter")
 	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum number of items to return in a single page (1..1000)")
 	cmd.Flags().StringVar(&cursor, "cursor", "", "Pagination cursor from a previous page")
 	cmd.Flags().BoolVar(&returnMetadata, "return-metadata", false, "Include item metadata in response")
 	_ = cmd.RegisterFlagCompletionFunc("index", completeBucketVectorIndexFlag)
+	_ = cmd.RegisterFlagCompletionFunc("prefix", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("limit", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("cursor", cobra.NoFileCompletions)
 	return cmd
 }
 
@@ -711,13 +733,12 @@ func newBucketVectorsDeleteCmd() *cobra.Command {
 		Use:     "delete <bucket> [key...]",
 		Aliases: []string{"rm"},
 		Short:   "Delete vector items by key from a bucket vector index",
-		Long: "Delete one or more vector items by key via\n" +
-			"POST /snowy/api/v1/buckets/{bucket}/vectors/indexes/{index}/delete.\n" +
+		Long: "Delete one or more vector items by key from a bucket vector index.\n" +
 			"Prompts for confirmation on an interactive TTY unless -y/--yes is passed.",
 		Example: "  snowy bucket vector delete docs --key doc-1#0 -y\n" +
 			"  snowy bucket vector rm docs doc-1#0 doc-1#1 -y -o json",
 		Args:              cobra.MinimumNArgs(1),
-		ValidArgsFunction: completeSingleArg(completeBuckets),
+		ValidArgsFunction: completeVectorKeys,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			indexName := strings.TrimSpace(indexFlag)
 			if indexName == "" {
@@ -773,10 +794,11 @@ func newBucketVectorsDeleteCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name (defaults to 'default')")
+	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name")
 	cmd.Flags().StringArrayVar(&keysFlag, "key", nil, "Vector key to delete (repeatable; may also be passed positionally)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	_ = cmd.RegisterFlagCompletionFunc("index", completeBucketVectorIndexFlag)
+	_ = cmd.RegisterFlagCompletionFunc("key", completeVectorKeyFlag)
 	return cmd
 }
 
@@ -809,7 +831,7 @@ func newBucketVectorsQueryCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name (defaults to 'default')")
+	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name")
 	cmd.Flags().StringVar(&vectorRaw, "vector", "", "Query vector JSON float array (e.g. '[0.1, 0.2]') or '@<path>' / '@-'")
 	cmd.Flags().StringVar(&vectorFile, "vector-file", "", "Path to file containing query vector JSON array, or '-' for stdin")
 	cmd.Flags().IntVar(&topK, "top-k", vectors.DefaultTopK, "Maximum nearest neighbors to return (1..1000)")
@@ -819,6 +841,11 @@ func newBucketVectorsQueryCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&returnMetadata, "return-metadata", true, "Include item metadata in results")
 	cmd.Flags().BoolVar(&returnDistance, "return-distance", true, "Include similarity distance in results")
 	_ = cmd.RegisterFlagCompletionFunc("index", completeBucketVectorIndexFlag)
+	_ = cmd.RegisterFlagCompletionFunc("vector", cobra.NoFileCompletions)
+	_ = cmd.MarkFlagFilename("vector-file", "json")
+	_ = cmd.RegisterFlagCompletionFunc("top-k", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("max-distance", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("filter", cobra.NoFileCompletions)
 	return cmd
 }
 
@@ -1489,16 +1516,4 @@ func formatVectorSummary(vec []float32) string {
 		return fmt.Sprintf("[%s, ... (%dd)]", strings.Join(parts, ", "), len(vec))
 	}
 	return "[" + strings.Join(parts, ", ") + "]"
-}
-
-func listBucketVectorIndexNames(ctx context.Context, client *ControlPlaneClient, bucket string) ([]string, error) {
-	indexes, err := listAllPages[apiVectorIndex](ctx, client, bucketVectorIndexesBasePath(bucket))
-	if err != nil {
-		return nil, err
-	}
-	names := make([]string, 0, len(indexes))
-	for _, idx := range indexes {
-		names = append(names, idx.Name)
-	}
-	return names, nil
 }

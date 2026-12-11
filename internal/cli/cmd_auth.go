@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -138,7 +139,7 @@ func newInitCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "init",
-		Short: "Bootstrap a fresh SnowyS3 server with the initial admin account",
+		Short: "Bootstrap a SnowyS3 server with the initial admin",
 		Long: "Redeem a server's single-use setup token to create the initial human admin\n" +
 			"account and mint a Control-Plane Bearer token.\n\n" +
 			"Unless --no-save is passed, the address and minted token are saved into\n" +
@@ -149,7 +150,8 @@ func newInitCmd() *cobra.Command {
 			"  # Non-interactive bootstrap storing into a named profile\n" +
 			"  snowy init --addr https://s3.internal:9000 --profile prod --save-tls \\\n" +
 			"    --ca-cert ./ca.pem --setup-token snowy_setup_... --username admin --password secretpass",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := resolveClientConfigFromCmd(cmd, true)
 			if err != nil {
@@ -216,6 +218,7 @@ func newInitCmd() *cobra.Command {
 	cmd.Flags().StringVar(&password, "password", "", "Initial admin password")
 	cmd.Flags().BoolVar(&noSave, "no-save", false, "Do not save session token to profiles.yaml")
 	cmd.Flags().BoolVar(&saveTLS, "save-tls", false, "Persist --ca-cert and --insecure settings into profiles.yaml")
+	registerNoFileFlagCompletions(cmd, "setup-token", "username", "password")
 	return cmd
 }
 
@@ -224,11 +227,11 @@ func newLoginCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "login",
-		Short: "Authenticate with SnowyS3 and store a Control-Plane Bearer token",
+		Short: "Authenticate with SnowyS3 and save a session token",
 		Long: "Authenticate a human principal to mint a Control-Plane Bearer token.\n\n" +
 			"By default (without --username or --password), snowy uses the browser device\n" +
 			"login flow. If the target profile already holds a valid token for the same\n" +
-			"server address, snowy verifies it via /whoami and exits immediately unless\n" +
+			"server address, snowy verifies it against the server and exits immediately unless\n" +
 			"--force, --no-save, --token-name, or --expires is passed.\n\n" +
 			"Pass --no-browser in headless, container, or SSH environments to print the\n" +
 			"verification URL and one-time code without launching a local browser. Pass\n" +
@@ -245,7 +248,8 @@ func newLoginCmd() *cobra.Command {
 			"  # Mint a 24h CI token directly without modifying profiles.yaml\n" +
 			"  snowy login --addr https://s3.example --username ci --password \"$PASS\" \\\n" +
 			"    --token-name ci-run --expires 24h --no-save -q",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runLoginCmd(cmd, opts)
 		},
@@ -260,6 +264,7 @@ func newLoginCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.saveTLS, "save-tls", false, "Persist --ca-cert and --insecure settings into profiles.yaml")
 	cmd.Flags().BoolVar(&opts.force, "force", false, "Re-authenticate even when the profile already holds a valid token")
 	cmd.Flags().BoolVar(&opts.noBrowser, "no-browser", false, "Print verification URL and code without launching a browser")
+	registerNoFileFlagCompletions(cmd, "username", "password", "token-name", "expires")
 	return cmd
 }
 
@@ -388,9 +393,13 @@ func runDeviceLogin(cmd *cobra.Command, cfg ClientConfig, opts loginOptions, exp
 		return err
 	}
 
-	promptAndOpenDeviceBrowser(cmd, ctx, cfg.Addr, startResp, targetURL, opts.noBrowser)
+	prog := newTTYProgress(cmd, cfg.Output, cfg.Quiet)
+	defer prog.Done()
 
-	resp, err := pollDeviceLogin(ctx, client, startResp)
+	promptAndOpenDeviceBrowser(cmd, ctx, cfg.Addr, startResp, targetURL, opts.noBrowser, prog)
+
+	resp, err := pollDeviceLogin(ctx, client, startResp, prog)
+	prog.Done()
 	if err != nil {
 		return err
 	}
@@ -510,7 +519,29 @@ func startDeviceLogin(ctx context.Context, client *ControlPlaneClient, tokenName
 	return resp, targetURL, nil
 }
 
-func promptAndOpenDeviceBrowser(cmd *cobra.Command, ctx context.Context, serverAddr string, startResp deviceStartResponse, targetURL string, noBrowser bool) {
+func formatDeviceExpiry(seconds int) string {
+	if seconds <= 0 {
+		return ""
+	}
+	d := time.Duration(seconds) * time.Second
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
+}
+
+func formatDeviceWaitingMessage(expiresIn int) string {
+	if expiry := formatDeviceExpiry(expiresIn); expiry != "" {
+		return fmt.Sprintf("Waiting for browser approval (expires in %s)...", expiry)
+	}
+	return "Waiting for browser approval..."
+}
+
+func promptAndOpenDeviceBrowser(cmd *cobra.Command, ctx context.Context, serverAddr string, startResp deviceStartResponse, targetURL string, noBrowser bool, prog *ttyProgress) {
 	errOut := cmd.ErrOrStderr()
 	switch {
 	case noBrowser:
@@ -531,7 +562,12 @@ func promptAndOpenDeviceBrowser(cmd *cobra.Command, ctx context.Context, serverA
 			_, _ = fmt.Fprintf(errOut, "Could not open browser automatically (%v). Open the URL above in your browser.\n", err)
 		}
 	}
-	_, _ = fmt.Fprintln(errOut, "Waiting for browser approval...")
+	waitMsg := formatDeviceWaitingMessage(startResp.ExpiresIn)
+	if prog.Enabled() {
+		prog.ForceUpdate(waitMsg)
+		return
+	}
+	_, _ = fmt.Fprintln(errOut, waitMsg)
 }
 
 func writeDeviceVerificationDetails(errOut io.Writer, targetURL, userCode string) {
@@ -539,10 +575,21 @@ func writeDeviceVerificationDetails(errOut io.Writer, targetURL, userCode string
 	_, _ = fmt.Fprintf(errOut, "  One-time code:    %s\n", userCode)
 }
 
-func pollDeviceLogin(ctx context.Context, client *ControlPlaneClient, startResp deviceStartResponse) (authSessionResponse, error) {
+func pollDeviceLogin(ctx context.Context, client *ControlPlaneClient, startResp deviceStartResponse, prog *ttyProgress) (authSessionResponse, error) {
 	intervalSec := startResp.Interval
 	if intervalSec <= 0 {
 		intervalSec = defaultDevicePollSeconds
+	}
+	var deadline time.Time
+	if startResp.ExpiresIn > 0 {
+		deadline = time.Now().Add(time.Duration(startResp.ExpiresIn) * time.Second)
+	}
+	updateProgress := func() {
+		if !prog.Enabled() || deadline.IsZero() {
+			return
+		}
+		rem := max(int(math.Ceil(time.Until(deadline).Seconds())), 0)
+		prog.Update(formatDeviceWaitingMessage(rem))
 	}
 
 	for {
@@ -562,10 +609,12 @@ func pollDeviceLogin(ctx context.Context, client *ControlPlaneClient, startResp 
 			if outcome.interval > 0 {
 				intervalSec = outcome.interval
 			}
+			updateProgress()
 			continue
 		}
 		if outcome.slowDown {
 			intervalSec = nextSlowDownInterval(intervalSec, outcome.interval, outcome.retryAfter)
+			updateProgress()
 			continue
 		}
 		return outcome.session, nil
@@ -728,12 +777,13 @@ func decodeDevicePollStatus(r io.Reader) devicePollStatusBody {
 func newLogoutCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "logout",
-		Short: "Revoke the active Control-Plane Bearer token and clear it from profiles.yaml",
+		Short: "Revoke the active session token and clear it",
 		Long: "Revoke the current Control-Plane Bearer token on the server and clear it from\n" +
 			"the matching profile in profiles.yaml.",
 		Example: "  snowy logout\n" +
 			"  snowy logout --profile staging -o json",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
@@ -771,7 +821,8 @@ func newWhoamiCmd() *cobra.Command {
 		Long:  "Fetch and display the principal record associated with the active Control-Plane Bearer token.",
 		Example: "  snowy whoami\n" +
 			"  snowy whoami -o json",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
@@ -781,11 +832,22 @@ func newWhoamiCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, "/snowy/api/v1/whoami", nil, &user); err != nil {
 				return err
 			}
-			if cfg.Output == OutputTable && cfg.Quiet {
+			if cfg.Output != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, user)
+			}
+			if cfg.Quiet {
 				_, err = fmt.Fprintln(cmd.OutOrStdout(), user.Username)
 				return err
 			}
-			return renderUserDetail(cmd, cfg.Output, user)
+			profileDisplay := cfg.ProfileName
+			if profileDisplay == "" {
+				profileDisplay = "-"
+			}
+			rows := append(userDetailRows(user),
+				[2]string{"PROFILE", profileDisplay},
+				[2]string{"ADDR", cfg.Addr},
+			)
+			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), rows)
 		},
 	}
 
@@ -796,12 +858,13 @@ func newWhoamiCmd() *cobra.Command {
 func newStatusCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Show SnowyS3 server status, version, and storage integrity summary",
-		Long: "Query GET /snowy/api/v1/status to inspect server health, version, bucket count,\n" +
-			"corruption totals, background scrubber status, and audit sink health.",
+		Short: "Show SnowyS3 server status and integrity summary",
+		Long: "Inspect server health, version, bucket count, corruption totals,\n" +
+			"background scrubber status, and audit sink health.",
 		Example: "  snowy status\n" +
 			"  snowy status --addr http://127.0.0.1:9000 -o json",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := resolveClientConfigFromCmd(cmd, false)
 			if err != nil {

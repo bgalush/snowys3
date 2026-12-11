@@ -244,6 +244,111 @@ func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.auditWebhookFlushInterval, "audit-webhook-flush-interval", DefaultAuditWebhookFlushInterval, "Maximum wait before flushing a partial best-effort audit webhook batch (SNOWY_SERVER_AUDIT_WEBHOOK_FLUSH_INTERVAL)")
 }
 
+type serveFlagSection struct {
+	Title string
+	Flags []string
+}
+
+var serveFlagSections = []serveFlagSection{
+	{
+		Title: "Core & Storage Flags",
+		Flags: []string{
+			"listen",
+			"dev",
+			"data-dir",
+			"db-dir",
+			"cas-dir",
+			"buckets-dir",
+			"backup-dir",
+			"vectors-dir",
+			"default-bucket-type",
+			"worker-concurrency",
+			"watch",
+		},
+	},
+	{
+		Title: "Auth & Secrets Flags",
+		Flags: []string{
+			"master-key",
+			"master-key-file",
+			"previous-master-keys",
+			"previous-master-keys-file",
+			"bootstrap-admin-username",
+			"bootstrap-admin-password",
+			"bootstrap-admin-password-file",
+			"allow-member-bucket-create",
+			"default-block-public-access",
+		},
+	},
+	{
+		Title: "Capacity & Maintenance Flags",
+		Flags: []string{
+			"memory-max-bytes",
+			"disk-max-bytes",
+			"disk-min-free-bytes",
+			"default-bucket-max-bytes",
+			"default-bucket-max-objects",
+			"multipart-ttl",
+			"scrubber-interval",
+			"scrubber-budget",
+			"backup-interval",
+			"backup-retention",
+			"lifecycle-interval",
+		},
+	},
+	{
+		Title: "HTTP, TLS & Proxy Flags",
+		Flags: []string{
+			"s3-domain",
+			"website-domain",
+			"website-custom-domains",
+			"public-url",
+			"allowed-hosts",
+			"trusted-proxies",
+			"metrics-public",
+			"tls-cert",
+			"tls-key",
+			"hsts-max-age",
+			"shutdown-timeout",
+			"shutdown-backup-timeout",
+		},
+	},
+	{
+		Title: "Logging, OTel & Audit Flags",
+		Flags: []string{
+			"log-level",
+			"log-format",
+			"access-log",
+			"otel-endpoint",
+			"otel-service-name",
+			"otel-sample-ratio",
+			"otel-headers",
+			"otel-headers-file",
+			"audit-level",
+			"audit-mode",
+			"audit-log-path",
+			"audit-stdout",
+			"audit-log-max-size",
+			"audit-log-max-backups",
+			"audit-log-max-age",
+			"audit-log-compress",
+			"audit-redact-pii",
+			"webhook-allowed-cidrs",
+			"webhook-allow-http",
+			"webhook-timeout",
+			"webhook-queue-size",
+			"webhook-concurrency",
+			"audit-webhook-url",
+			"audit-webhook-secret",
+			"audit-webhook-secret-file",
+			"audit-webhook-token",
+			"audit-webhook-token-file",
+			"audit-webhook-batch-size",
+			"audit-webhook-flush-interval",
+		},
+	},
+}
+
 type envLookup func(string) (string, bool)
 
 // ResolveServeConfigFromFlags reads parsed flag values from fs and resolves

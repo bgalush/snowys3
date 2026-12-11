@@ -59,7 +59,8 @@ func newAuditHashCmd() *cobra.Command {
 			"  snowy audit hash hr/alice-passport.pdf --master-key-file ./master.key\n\n" +
 			"  # Hash newline-delimited values from stdin as JSON\n" +
 			"  printf '198.51.100.42\\nhr/doc.pdf\\n' | snowy audit hash --stdin -o json",
-		Args: cobra.MaximumNArgs(1),
+		Args:              cobra.MaximumNArgs(1),
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runAuditHash(cmd, &flags, args, lookupEnv(cmd))
 		},
@@ -67,6 +68,8 @@ func newAuditHashCmd() *cobra.Command {
 
 	flags.bind(cmd.Flags())
 	bindOutputAndQuietFlags(cmd, false)
+	_ = cmd.MarkFlagFilename("master-key-file")
+	registerNoFileFlagCompletions(cmd, "master-key")
 	return cmd
 }
 

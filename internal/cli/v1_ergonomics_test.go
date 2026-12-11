@@ -86,10 +86,41 @@ func TestRootHelpGroupsAndCommandMetadataHygiene(t *testing.T) {
 		t.Fatalf("s3 verbs = %v", s3Verbs)
 	}
 
-	if compCmd, _, _ := root.Find([]string{"completion"}); compCmd.Use != "completion <bash|zsh|fish>" {
+	if compCmd, _, _ := root.Find([]string{"completion"}); compCmd.Use != "completion <bash|zsh|fish|powershell>" {
 		t.Fatalf("completion Use = %q", compCmd.Use)
 	}
 	assertCommandMetadata(t, root)
+	assertExamplesResolve(t, root, root)
+}
+
+func assertExamplesResolve(t *testing.T, root, cmd *cobra.Command) {
+	t.Helper()
+	for line := range strings.SplitSeq(cmd.Example, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "snowy ") {
+			continue
+		}
+		fields := strings.Fields(trimmed)[1:]
+		var path []string
+		for _, tok := range fields {
+			if strings.HasPrefix(tok, "-") || strings.ContainsAny(tok, "<>|$'\"") || strings.HasPrefix(tok, "s3://") {
+				break
+			}
+			path = append(path, tok)
+		}
+		if len(path) == 0 {
+			continue
+		}
+		target, _, err := root.Find(path)
+		if err != nil || target == nil || target == root {
+			t.Errorf("command %q has unresolved Example line %q (parsed path=%v, err=%v)", cmd.CommandPath(), trimmed, path, err)
+		}
+	}
+	for _, sub := range cmd.Commands() {
+		if !sub.Hidden {
+			assertExamplesResolve(t, root, sub)
+		}
+	}
 }
 
 func assertJSONErrorEnvelope(t *testing.T, res cliResult, wantExit int, wantCode string, wantStatus int) {

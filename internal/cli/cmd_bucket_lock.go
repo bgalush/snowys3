@@ -48,7 +48,7 @@ func newBucketLockCmd() *cobra.Command {
 func newBucketLockGetCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "get <bucket>",
-		Short: "Display the S3 Object Lock configuration for a bucket",
+		Short: "Show S3 Object Lock configuration for a bucket",
 		Long:  "Fetch a bucket's Object Lock status and optional default retention rule via the Control Plane.",
 		Example: "  snowy bucket lock get backups\n" +
 			"  snowy bucket lock get backups -o json",
@@ -168,6 +168,8 @@ func newBucketLockSetDefaultCmd() *cobra.Command {
 	cmd.Flags().IntVar(&years, "years", 0, "Default retention period in years (mutually exclusive with --days)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm irreversible COMPLIANCE default retention without interactive prompt")
 	_ = cmd.RegisterFlagCompletionFunc("mode", completeObjectLockModes)
+	_ = cmd.RegisterFlagCompletionFunc("days", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("years", cobra.NoFileCompletions)
 	return cmd
 }
 
@@ -175,7 +177,7 @@ func newBucketLockClearDefaultCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "clear-default <bucket>",
 		Short: "Clear bucket-level default Object Lock retention",
-		Long:  "Clear a bucket's default Object Lock retention rule while keeping Object Lock enabled via PUT /snowy/api/v1/buckets/{bucket}/lock.",
+		Long:  "Clear a bucket's default Object Lock retention rule while keeping Object Lock enabled.",
 		Example: "  snowy bucket lock clear-default backups\n" +
 			"  snowy bucket lock clear-default backups -o json",
 		Args:              cobra.ExactArgs(1),
@@ -309,10 +311,7 @@ func parseObjectLockRetainUntil(flagName, raw string) (time.Time, error) {
 	return ts.UTC(), nil
 }
 
-func completeObjectLockModes(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
-	return []string{"GOVERNANCE", "COMPLIANCE"}, cobra.ShellCompDirectiveNoFileComp
-}
-
-func completeLegalHoldStatuses(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
-	return []string{"ON", "OFF"}, cobra.ShellCompDirectiveNoFileComp
-}
+var (
+	completeObjectLockModes   = completeEnum("GOVERNANCE", "COMPLIANCE")
+	completeLegalHoldStatuses = completeEnum("ON", "OFF")
+)

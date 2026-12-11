@@ -26,7 +26,7 @@ import (
 const (
 	defaultS3Region = "us-east-1"
 
-	errMissingS3Credentials = "missing S3 credentials; run `snowy key create --save` or set SNOWY_ACCESS_KEY_ID and SNOWY_SECRET_ACCESS_KEY" //nolint:gosec // G101: user help text naming env vars, not credentials
+	errMissingS3Credentials = "S3 credentials are required: pass --access-key/--secret-key, set SNOWY_ACCESS_KEY_ID and SNOWY_SECRET_ACCESS_KEY, or run 'snowy key create --save'" //nolint:gosec // G101: user help text naming env vars, not credentials
 )
 
 // S3ClientConfig holds resolved connection, TLS, and credential settings for `snowy s3`.
@@ -55,15 +55,15 @@ type s3FlagValues struct {
 }
 
 func (f *s3FlagValues) bind(fs *pflag.FlagSet) {
-	fs.StringVar(&f.addr, "addr", "", "SnowyS3 server URL (SNOWY_ADDR)")
-	fs.StringVar(&f.profile, "profile", "", "Profile name to use (SNOWY_PROFILE)")
-	fs.StringVar(&f.accessKey, "access-key", "", "S3 access key ID (SNOWY_ACCESS_KEY_ID)")
-	fs.StringVar(&f.secretKey, "secret-key", "", "S3 secret access key (SNOWY_SECRET_ACCESS_KEY)")
-	fs.StringVar(&f.sessionToken, "session-token", "", "Optional S3 session token (SNOWY_SESSION_TOKEN)")
-	fs.StringVar(&f.caCert, "ca-cert", "", "Path to custom CA certificate PEM file (SNOWY_CA_CERT)")
-	fs.BoolVar(&f.insecure, "insecure", false, "Skip TLS certificate verification (SNOWY_INSECURE)")
-	fs.StringVarP(&f.output, "output", "o", "", "Output format: table, json, or yaml (SNOWY_OUTPUT)")
-	fs.BoolVarP(&f.quiet, "quiet", "q", false, "Suppress non-essential output")
+	fs.StringVar(&f.addr, "addr", "", flagDescAddr)
+	fs.StringVar(&f.profile, "profile", "", flagDescProfile)
+	fs.StringVar(&f.accessKey, "access-key", "", "S3 access key ID (SNOWY_ACCESS_KEY_ID, fallback AWS_ACCESS_KEY_ID)")
+	fs.StringVar(&f.secretKey, "secret-key", "", "S3 secret access key (SNOWY_SECRET_ACCESS_KEY, fallback AWS_SECRET_ACCESS_KEY)")
+	fs.StringVar(&f.sessionToken, "session-token", "", "Optional S3 session token (SNOWY_SESSION_TOKEN, fallback AWS_SESSION_TOKEN)")
+	fs.StringVar(&f.caCert, "ca-cert", "", flagDescCACert)
+	fs.BoolVar(&f.insecure, "insecure", false, flagDescInsecure)
+	fs.StringVarP(&f.output, "output", "o", "", flagDescOutput)
+	fs.BoolVarP(&f.quiet, "quiet", "q", false, flagDescQuiet)
 }
 
 // ResolveS3ClientConfig resolves `snowy s3` connection and credential settings in strict precedence:
@@ -97,7 +97,7 @@ func ResolveS3ClientConfig(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(s
 
 	cfg.Addr = strings.TrimRight(strings.TrimSpace(cfg.Addr), "/")
 	if cfg.Addr == "" {
-		return S3ClientConfig{}, usageError("missing SnowyS3 server address; pass --addr, set SNOWY_ADDR, or configure a profile with `snowy login`")
+		return S3ClientConfig{}, usageError(errServerAddrRequired)
 	}
 	if err := validateS3Addr(cfg.Addr); err != nil {
 		return S3ClientConfig{}, err

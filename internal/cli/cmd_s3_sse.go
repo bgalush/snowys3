@@ -14,7 +14,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/spf13/cobra"
 
 	"github.com/bgalush/snowys3/internal/sse"
 )
@@ -62,9 +61,7 @@ func parseS3SSEAlgorithm(raw string) (types.ServerSideEncryption, error) {
 	return "", usageErrorf("invalid --sse %q: only AES256 is supported", raw)
 }
 
-func completeS3SSEAlgorithms(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
-	return []string{string(types.ServerSideEncryptionAes256)}, cobra.ShellCompDirectiveNoFileComp
-}
+var completeS3SSEAlgorithms = completeEnum(string(types.ServerSideEncryptionAes256))
 
 func parseSSECKeyInput(keyFlag, fileFlag string, hasKey bool, keyVal string, hasFile bool, filePath string) (*cliSSECustomerKey, error) {
 	if !hasKey && !hasFile {

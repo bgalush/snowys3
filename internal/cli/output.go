@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -108,9 +109,175 @@ func bindOutputAndQuietFlags(cmd *cobra.Command, persistent bool) {
 	if persistent {
 		fs = cmd.PersistentFlags()
 	}
-	fs.StringP("output", "o", "", "Output format: table, json, or yaml (SNOWY_OUTPUT)")
-	fs.BoolP("quiet", "q", false, "Suppress non-essential output")
+	fs.StringP("output", "o", "", flagDescOutput)
+	fs.BoolP("quiet", "q", false, flagDescQuiet)
 	_ = cmd.RegisterFlagCompletionFunc("output", completeOutputFormats)
+}
+
+const ttyProgressThrottle = 100 * time.Millisecond
+
+// ttyProgressForceForTest can be toggled by unit tests in package cli to
+// deterministically exercise interactive stderr progress without a PTY.
+var ttyProgressForceForTest bool
+
+// ttyProgressNow provides the clock for progress throttling; overridable in tests.
+var ttyProgressNow = time.Now
+
+// isTTY reports whether w is an interactive terminal writer.
+func isTTY(w io.Writer) bool {
+	return isTerminalWriter(w)
+}
+
+// ttyProgress writes throttled, single-line transient progress status strictly to stderr
+// when stdout is rendering a non-quiet human table on an interactive TTY.
+type ttyProgress struct {
+	mu       sync.Mutex
+	w        io.Writer
+	enabled  bool
+	dumb     bool
+	throttle time.Duration
+	lastEmit time.Time
+	rendered bool
+	lastLine string
+}
+
+func newTTYProgress(cmd *cobra.Command, format OutputFormat, quiet bool) *ttyProgress {
+	var errOut io.Writer
+	var lookup envLookup
+	if cmd != nil {
+		errOut = cmd.ErrOrStderr()
+		lookup = lookupEnv(cmd)
+	}
+	return newTTYProgressWithWriter(errOut, lookup, format, quiet, ttyProgressForceForTest)
+}
+
+func newTTYProgressWithWriter(errOut io.Writer, lookup envLookup, format OutputFormat, quiet, forceTTY bool) *ttyProgress {
+	if errOut == nil || quiet || format != OutputTable {
+		return &ttyProgress{}
+	}
+	if !forceTTY && !isTTY(errOut) {
+		return &ttyProgress{}
+	}
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	dumb := false
+	if v, ok := lookup("TERM"); ok && strings.EqualFold(strings.TrimSpace(v), "dumb") {
+		dumb = true
+	}
+	if v, ok := lookup("NO_COLOR"); ok && v != "" {
+		dumb = true
+	}
+	return &ttyProgress{
+		w:        errOut,
+		enabled:  true,
+		dumb:     dumb,
+		throttle: ttyProgressThrottle,
+	}
+}
+
+func (p *ttyProgress) Enabled() bool {
+	return p != nil && p.enabled
+}
+
+func (p *ttyProgress) Update(msg string) {
+	p.emit(msg, false)
+}
+
+func (p *ttyProgress) Updatef(format string, args ...any) {
+	if !p.Enabled() {
+		return
+	}
+	p.emit(fmt.Sprintf(format, args...), false)
+}
+
+func (p *ttyProgress) ForceUpdate(msg string) {
+	p.emit(msg, true)
+}
+
+func (p *ttyProgress) emit(msg string, force bool) {
+	if !p.Enabled() {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	now := ttyProgressNow()
+	if !force && !p.lastEmit.IsZero() && now.Sub(p.lastEmit) < p.throttle {
+		return
+	}
+	clean := sanitizeTableCell(msg)
+	if p.dumb {
+		if clean == p.lastLine {
+			return
+		}
+		_, _ = fmt.Fprintln(p.w, clean)
+	} else {
+		_, _ = fmt.Fprintf(p.w, "\r\033[K%s", clean)
+	}
+	p.lastEmit = now
+	p.rendered = true
+	p.lastLine = clean
+}
+
+// Done clears any rendered inline progress line before final stdout or error output.
+func (p *ttyProgress) Done() {
+	if !p.Enabled() {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if !p.rendered {
+		return
+	}
+	if !p.dumb {
+		_, _ = io.WriteString(p.w, "\r\033[K")
+	}
+	p.rendered = false
+	p.lastLine = ""
+}
+
+type progressReader struct {
+	r          io.Reader
+	read       int64
+	onProgress func(read int64)
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		p.read += int64(n)
+		if p.onProgress != nil {
+			p.onProgress(p.read)
+		}
+	}
+	return n, err
+}
+
+type progressReadSeeker struct {
+	rs         io.ReadSeeker
+	pos        int64
+	onProgress func(read int64)
+}
+
+func (p *progressReadSeeker) Read(b []byte) (int, error) {
+	n, err := p.rs.Read(b)
+	if n > 0 {
+		p.pos += int64(n)
+		if p.onProgress != nil {
+			p.onProgress(p.pos)
+		}
+	}
+	return n, err
+}
+
+func (p *progressReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	pos, err := p.rs.Seek(offset, whence)
+	if err == nil {
+		p.pos = pos
+	}
+	return pos, err
 }
 
 // SupportsColor reports whether ANSI escapes are permitted for out.

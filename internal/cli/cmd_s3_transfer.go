@@ -91,7 +91,7 @@ func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "cp <src> <dst>",
-		Short: "Copy files or streams between local filesystem and S3 or between S3 URIs",
+		Short: "Copy files or streams between local storage and S3",
 		Long: "Copy local files, directories (--recursive), stdin/stdout streams ('-'), or S3\n" +
 			"objects between local paths and s3:// URIs, with optional tags, checksums,\n" +
 			"Object Lock retention/legal holds, SSE-S3/SSE-C encryption, and website redirects.",
@@ -143,12 +143,14 @@ func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().StringVar(&sseCCopySourceKey, "sse-c-copy-source-key", "", "Base64-encoded 32-byte AES-256 customer key for decrypting an SSE-C copy source (prefer --sse-c-copy-source-key-file)")
 	cmd.Flags().StringVar(&sseCCopySourceKeyFile, "sse-c-copy-source-key-file", "", "Path to file containing 32 raw bytes or base64-encoded 32-byte AES-256 customer key for decrypting an SSE-C copy source")
 	cmd.Flags().StringVar(&websiteRedirect, "website-redirect", "", "Set x-amz-website-redirect-location on upload or copy (must start with /, http://, or https://)")
-	_ = cmd.RegisterFlagCompletionFunc("checksum-algorithm", func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
-		return []string{"CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	_ = cmd.RegisterFlagCompletionFunc("checksum-algorithm", completeEnum("CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"))
 	_ = cmd.RegisterFlagCompletionFunc("lock-mode", completeObjectLockModes)
 	_ = cmd.RegisterFlagCompletionFunc("lock-legal-hold", completeLegalHoldStatuses)
 	_ = cmd.RegisterFlagCompletionFunc("sse", completeS3SSEAlgorithms)
+	_ = cmd.MarkFlagFilename("sse-c-key-file")
+	_ = cmd.MarkFlagFilename("sse-c-copy-source-key-file")
+	_ = cmd.RegisterFlagCompletionFunc("version-id", rt.completeS3VersionIDs)
+	registerNoFileFlagCompletions(cmd, "tags", "lock-retain-until", "sse-c-key", "sse-c-copy-source-key", "website-redirect")
 	return cmd
 }
 
@@ -157,7 +159,7 @@ func newS3MvCmd(rt *s3Runtime) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "mv <src> <dst>",
-		Short: "Move files between local filesystem and S3 or between S3 URIs",
+		Short: "Move files between local storage and S3",
 		Long: "Move files or prefixes (--recursive) between local paths and s3:// URIs.\n" +
 			"Within a single unversioned bucket, uses atomic RenameObject and falls back\n" +
 			"automatically to CopyObject + DeleteObject on versioned buckets.",
@@ -207,13 +209,51 @@ type s3TransferContext struct {
 	websiteRedirect    string
 	requirePutChecksum bool
 	renameUnsupported  bool
+	recursive          bool
+	prog               *ttyProgress
+	batchFiles         int
+	batchBytes         int64
 	records            []s3TransferRecord
+}
+
+func (tc *s3TransferContext) transferVerb() string {
+	if tc.deleteSrc {
+		return "Moving"
+	}
+	return "Copying"
+}
+
+func (tc *s3TransferContext) reportByteProgress(action, label string, done, total int64) {
+	if !tc.prog.Enabled() {
+		return
+	}
+	if tc.recursive {
+		if total > 0 {
+			tc.prog.Updatef("%s %d files (%s): %s (%s / %s)",
+				action, tc.batchFiles+1, FormatIECBytes(tc.batchBytes+done), label, FormatIECBytes(done), FormatIECBytes(total))
+			return
+		}
+		tc.prog.Updatef("%s %d files (%s): %s", action, tc.batchFiles+1, FormatIECBytes(tc.batchBytes+done), label)
+		return
+	}
+	if total > 0 {
+		tc.prog.Updatef("%s %s (%s / %s)...", action, label, FormatIECBytes(done), FormatIECBytes(total))
+		return
+	}
+	tc.prog.Updatef("%s %s (%s)...", action, label, FormatIECBytes(done))
 }
 
 func (tc *s3TransferContext) recordTransfer(src, dst string, size int64, hasSize bool, etag, versionID string) {
 	action := "cp"
 	if tc.deleteSrc {
 		action = "mv"
+	}
+	tc.batchFiles++
+	if hasSize && size > 0 {
+		tc.batchBytes += size
+	}
+	if tc.recursive && tc.prog.Enabled() {
+		tc.prog.Updatef("%s %d files (%s): %s", tc.transferVerb(), tc.batchFiles, FormatIECBytes(tc.batchBytes), dst)
 	}
 	tc.records = append(tc.records, s3TransferRecord{
 		Action:      action,
@@ -452,6 +492,9 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 	}
 	defer hc.Close()
 
+	prog := newTTYProgress(cmd, format, isQuiet(cmd))
+	defer prog.Done()
+
 	tc := &s3TransferContext{
 		ctx:               cmd.Context(),
 		cfg:               cfg,
@@ -460,6 +503,8 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 		in:                cmd.InOrStdin(),
 		out:               cmd.OutOrStdout(),
 		deleteSrc:         opts.move,
+		recursive:         opts.recursive,
+		prog:              prog,
 		versionID:         opts.versionID,
 		tagging:           params.taggingHeader,
 		hasTags:           opts.hasTags,
@@ -481,6 +526,7 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 	default:
 		err = tc.transferS3ToLocal(src, dst, opts.recursive)
 	}
+	prog.Done()
 	if err != nil {
 		return err
 	}
@@ -634,17 +680,27 @@ func (tc *s3TransferContext) uploadOpenedFile(f *os.File, displayPath string, ds
 	}
 	size := info.Size()
 
+	var body io.ReadSeeker = f
+	if tc.prog.Enabled() && size > 0 {
+		body = &progressReadSeeker{
+			rs: f,
+			onProgress: func(cur int64) {
+				tc.reportByteProgress("Uploading", dst.String(), cur, size)
+			},
+		}
+	}
+
 	input := &s3.PutObjectInput{
 		Bucket:        aws.String(dst.Bucket),
 		Key:           aws.String(dst.Key),
-		Body:          f,
+		Body:          body,
 		ContentLength: aws.Int64(size),
 	}
 	tc.applyPutObjectOptions(input)
 	resp, err := tc.client.PutObject(tc.ctx, input)
 	if err != nil {
 		if input.ChecksumAlgorithm == "" && isMissingObjectLockChecksumError(err) {
-			if _, seekErr := f.Seek(0, io.SeekStart); seekErr == nil {
+			if _, seekErr := body.Seek(0, io.SeekStart); seekErr == nil {
 				tc.requirePutChecksum = true
 				input.ChecksumAlgorithm = types.ChecksumAlgorithmCrc32
 				retryResp, retryErr := tc.client.PutObject(tc.ctx, input)
@@ -772,6 +828,7 @@ func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk
 	var completed []types.CompletedPart
 	uploadPart := func(partNum int32, payload []byte) error {
 		totalBytes += int64(len(payload))
+		tc.prog.Updatef("Uploading %s (%s, part %d)...", dst.String(), FormatIECBytes(totalBytes), partNum)
 		partInput := &s3.UploadPartInput{
 			Bucket:        aws.String(dst.Bucket),
 			Key:           aws.String(dst.Key),
@@ -985,7 +1042,18 @@ func (tc *s3TransferContext) downloadToRootFile(root *os.Root, src S3URI, relPat
 		}
 	}()
 
-	n, err := io.Copy(tmpFile, resp.Body)
+	var body io.Reader = resp.Body
+	if tc.prog.Enabled() {
+		total := aws.ToInt64(resp.ContentLength)
+		body = &progressReader{
+			r: resp.Body,
+			onProgress: func(cur int64) {
+				tc.reportByteProgress("Downloading", src.String(), cur, total)
+			},
+		}
+	}
+
+	n, err := io.Copy(tmpFile, body)
 	if err != nil {
 		_ = tmpFile.Close()
 		return fmt.Errorf("write %s: %w", displayPath, err)
@@ -1039,7 +1107,18 @@ func (tc *s3TransferContext) downloadToWriter(src S3URI, w io.Writer) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	n, err := io.Copy(w, resp.Body)
+	var body io.Reader = resp.Body
+	if tc.prog.Enabled() {
+		total := aws.ToInt64(resp.ContentLength)
+		body = &progressReader{
+			r: resp.Body,
+			onProgress: func(cur int64) {
+				tc.reportByteProgress("Downloading", src.String(), cur, total)
+			},
+		}
+	}
+
+	n, err := io.Copy(w, body)
 	if err != nil {
 		return fmt.Errorf("stream %s: %w", src.String(), err)
 	}
@@ -1079,7 +1158,18 @@ func (tc *s3TransferContext) downloadToLocalFile(src S3URI, dstPath string) erro
 		}
 	}()
 
-	n, err := io.Copy(tmpFile, resp.Body)
+	var body io.Reader = resp.Body
+	if tc.prog.Enabled() {
+		total := aws.ToInt64(resp.ContentLength)
+		body = &progressReader{
+			r: resp.Body,
+			onProgress: func(cur int64) {
+				tc.reportByteProgress("Downloading", src.String(), cur, total)
+			},
+		}
+	}
+
+	n, err := io.Copy(tmpFile, body)
 	if err != nil {
 		_ = tmpFile.Close()
 		return fmt.Errorf("write %s: %w", dstPath, err)
