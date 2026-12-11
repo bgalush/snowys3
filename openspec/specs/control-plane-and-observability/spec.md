@@ -352,3 +352,10 @@ The Control Plane SHALL serve minimal, server-rendered, CSRF-protected HTML rout
 #### Scenario: Strict audit mode fails closed on browser login and device approval without leaking secrets
 - **WHEN** `--audit-mode=strict` is active with all audit sinks healthy versus all sinks failing while a user completes `POST /snowy/login`, `POST /snowy/login/device` approval, and `POST /snowy/api/v1/auth/device/token` pickup
 - **THEN** healthy sinks record `control` audit events (`actor.auth_type="session"` for browser actions, `resource_type="token"` on approval/pickup) without logging raw passwords, `device_code`, or Bearer tokens, and failing sinks abort mutations pre-execution with `503 Service Unavailable`
+
+### Requirement: Online Key Rotation Dry-Run Mode
+`POST /snowy/api/v1/encryption/rotate` SHALL accept an optional JSON body `{"dry_run": true|false}` (default `false`; empty body runs live rotation). When `dry_run` is `true`, the server MUST evaluate envelopes without mutating SQLite rows, return `dry_run: true` with candidate counts (or `422` partial details if undecryptable rows exist), and document the schema in `/snowy/api/v1/openapi.json`.
+
+#### Scenario: Admin previews online key rotation without mutating encrypted rows
+- **WHEN** an `admin` calls `POST /snowy/api/v1/encryption/rotate` with `{"dry_run": true}` while legacy or previous-key encrypted credentials, blobs, or webhooks exist
+- **THEN** the Control Plane responds with `200 OK` reporting `dry_run: true` and exact candidate counts (`rewrapped_blobs`, `rewrapped_credentials`, `rewrapped_webhooks`, `skipped_current`) while leaving all database rows unchanged

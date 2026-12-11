@@ -75,16 +75,17 @@ func WriteQuietList(out io.Writer, ids []string) error {
 	return nil
 }
 
-// isQuiet reports whether -q/--quiet is enabled on cmd or its ancestors.
+// isQuiet reports whether -q/--quiet (or SNOWY_QUIET when the flag was not explicitly set)
+// is enabled on cmd or its ancestors.
 func isQuiet(cmd *cobra.Command) bool {
 	if cmd == nil {
 		return false
 	}
-	f := lookupCmdFlagAny(cmd, "quiet")
-	if f == nil {
-		return false
+	if f := lookupCmdFlagAny(cmd, "quiet"); f != nil && f.Changed {
+		return strings.EqualFold(f.Value.String(), "true")
 	}
-	return strings.EqualFold(f.Value.String(), "true")
+	q, err := resolveCmdQuiet(cmd)
+	return err == nil && q
 }
 
 // resolveCmdOutputFormat resolves -o/--output or SNOWY_OUTPUT for commands that bind -o/--output.

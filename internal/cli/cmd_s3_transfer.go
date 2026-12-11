@@ -35,7 +35,6 @@ const (
 	emptyPayloadSHA256   = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 	s3DefaultConcurrency = 4
 	s3MaxConcurrency     = 64
-	s3MaxPartNumber      = 10000
 )
 
 // s3MultipartChunkSize is the streaming chunk size for stdin `-` uploads (5 MiB S3 minimum part size).

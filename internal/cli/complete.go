@@ -113,7 +113,7 @@ var (
 	completeBucketAccess           = completeEnum("private", "download", "public")
 	completeUserKinds              = completeEnum("human", "service")
 	completeUserRoles              = completeEnum("admin", "member", "auditor")
-	completePresignMethods         = completeEnum("GET", "PUT")
+	completePresignMethods         = completeEnum("GET", "PUT", "HEAD", "DELETE")
 	completeLogLevels              = completeEnum("debug", "info", "warn", "error")
 	completeLogFormats             = completeEnum("json", "text")
 	completeAuditLevels            = completeEnum("off", "control", "mutations", "all")

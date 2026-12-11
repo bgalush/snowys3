@@ -28,9 +28,6 @@ const (
 	s3MaxListPageLimit = 1000
 )
 
-// Keep completePresignMethods referenced until complete.go expands it to GET|PUT|HEAD|DELETE.
-var _ = completePresignMethods
-
 // S3URI represents a parsed `s3://<bucket>[/<key>]` URI.
 type S3URI struct {
 	Bucket string
@@ -141,6 +138,7 @@ func newS3Cmd() *cobra.Command {
 		newS3LsCmd(rt),
 		newS3CpCmd(rt),
 		newS3MvCmd(rt),
+		rt.newS3SyncCmd(),
 		newS3CatCmd(rt),
 		newS3StatCmd(rt),
 		newS3RmCmd(rt),
@@ -1679,7 +1677,7 @@ func newS3PresignCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().StringVar(&opts.responseContentDisposition, "response-content-disposition", "", "Override response Content-Disposition header (GET or HEAD)")
 	cmd.Flags().StringVar(&opts.responseContentType, "response-content-type", "", "Override response Content-Type header (GET or HEAD)")
 	cmd.Flags().StringVar(&opts.responseCacheControl, "response-cache-control", "", "Override response Cache-Control header (GET or HEAD)")
-	_ = cmd.RegisterFlagCompletionFunc("method", completeEnum("GET", "PUT", "HEAD", "DELETE"))
+	_ = cmd.RegisterFlagCompletionFunc("method", completePresignMethods)
 	_ = cmd.RegisterFlagCompletionFunc("version-id", rt.completeS3VersionIDs)
 	registerNoFileFlagCompletions(cmd, "ttl", "content-type", "response-content-disposition", "response-content-type", "response-cache-control")
 	return cmd
