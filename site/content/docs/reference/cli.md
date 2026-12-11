@@ -1,0 +1,211 @@
+---
+title: CLI Reference
+weight: 1
+aliases:
+  - /docs/cli-reference/
+---
+
+The `snowy` binary bundles the server daemon, offline maintenance utilities, a Vault-style remote management CLI, and an S3 client (`snowy s3`).
+
+## Profiles
+
+Connection settings and credentials live in `$XDG_CONFIG_HOME/snowy/profiles.yaml` (default `~/.config/snowy/profiles.yaml`, directory `0700`, file `0600`):
+
+```yaml
+active_profile: prod
+profiles:
+  prod:
+    addr: https://s3.example.com
+    token: snowy_tok_...
+    access_key_id: SNOWY...
+    secret_access_key: ...
+    ca_cert: /etc/ssl/certs/homelab-ca.pem
+  dev:
+    addr: http://127.0.0.1:9000
+    token: snowy_tok_...
+```
+
+- `snowy init` and `snowy login` save `addr` and `token` to `--profile` (default `default`) and make it active (pass `--no-save` to skip). One-off `--insecure` or `--ca-cert` flags are not saved unless `--save-tls` is passed.
+- `snowy key create <name> --save` writes the new S3 key pair into the active profile.
+- `snowy profile create` fails with exit code `5` if the profile exists; `snowy profile update` fails with exit code `4` if missing and supports `--clear-*` flags to unset individual fields.
+
+### Settings precedence
+
+Remote commands resolve settings in strict order:
+
+1. CLI flags (`--addr`, `--token`, `--profile`, `--ca-cert`, `--insecure`, `-o`, `-q`)
+2. Environment variables (`SNOWY_ADDR`, `SNOWY_TOKEN`, `SNOWY_PROFILE`, `SNOWY_CA_CERT`, `SNOWY_INSECURE`, `SNOWY_OUTPUT`)
+3. Active profile in `profiles.yaml`
+
+---
+
+## Output formats, exit codes, and confirmations
+
+- **`-o table`** *(default)*: Aligned human-readable tables.
+- **`-o json` / `-o yaml`**: Structured `snake_case` output supported across all commands (including `version`, `restore`, `healthcheck`, `audit hash`, and `s3`).
+- **`-q` / `--quiet`**: In table mode, prints bare IDs one per line on list commands, bare values on secret/scalar commands (`login`, `token create`, `key create`, `whoami`, `status`, `version`, `s3 presign`, `audit hash`), and suppresses chatter while preserving exit codes.
+- **Confirmations:** Destructive commands (`delete`/`rm`, `bucket encryption disable`, `bucket scan --prune`, `s3 rm --recursive`, `s3 rm --all-versions`, `restore`) prompt interactively unless `-y`/`--yes` is set (non-TTY runs fail with exit code `2`). All `delete` subcommands accept `rm` as an alias, and `s3 rm` / `s3 tag rm` accept `delete`.
+
+### Exit codes
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Success |
+| `1` | General runtime, I/O, or server (`5xx`) error |
+| `2` | Usage, flag, or validation (`400` / `422`) error |
+| `3` | Authentication, permission (`401` / `403`), or denied/expired device login error |
+| `4` | Resource not found (`404`) |
+| `5` | Conflict or precondition failure (`409` / `412`) |
+
+When `-o json` or `SNOWY_OUTPUT=json` is active, errors are written to standard error as `{"error": {"code", "status", "message", "errors", "details"}}`.
+
+---
+
+## Server and host commands
+
+Host commands operate locally and never inherit remote client flags (`--addr`, `--token`, `--profile`):
+
+| Command | Description |
+| :--- | :--- |
+| `snowy serve [flags]` | Start the single-port S3 and Control-Plane server (handles `SIGHUP` for audit log reopen and TLS reload). |
+| `snowy restore <snapshot-file> [flags]` | Offline SQLite snapshot restore and storage drift reconciliation while `snowy serve` is stopped. |
+| `snowy encryption rotate [--offline ...]` | Re-wrap DEKs, S3 credentials, and webhook secrets onto the active master key (online by default; `--offline` rotates SQLite directly). |
+| `snowy healthcheck [--url ...] [--probe readyz\|healthz]` | Zero-dependency HTTP(S) probe helper for distroless containers. Exits `0` on HTTP `200`. |
+| `snowy audit hash [value] [--stdin]` | Offline utility computing `hmac-sha256:<hex>` digests matching `--audit-redact-pii=hmac`. |
+
+---
+
+## Control-Plane commands
+
+All Control-Plane commands (including every `snowy bucket` subcommand) authenticate with Bearer tokens.
+
+### Auth, status, and profiles
+
+| Command | Description |
+| :--- | :--- |
+| `snowy init [--setup-token ...] [--username ...] [--password ...]` | Redeem the first-boot setup token and create the initial admin account. |
+| `snowy login [--force] [--no-browser] [--username ...] [--password ...] [--expires ...]` | Authenticate a `human` principal and save a Bearer token to `profiles.yaml`. Uses browser device login by default, reusing a valid saved token unless `--force` is passed. |
+| `snowy logout` | Revoke the active Bearer token and clear it from the profile. |
+| `snowy whoami` | Show the authenticated principal and role. |
+| `snowy status` | Show server version, bucket count, corruption counts, scrubber state, and audit summary. |
+| `snowy version` / `snowy -v` | Print binary version, commit, and build date. |
+| `snowy profile list\|get\|use\|create\|update\|delete` | Manage named client profiles in `profiles.yaml`. |
+
+#### Browser login vs. direct credentials (`snowy login`)
+
+- **Default browser flow:** Running `snowy login` without `--username` or `--password` starts a device challenge, prints the URL and 8-character code to standard error (keeping standard output clean for `-o json` and `-q`), opens your browser on local desktops, and polls until approved.
+- **Reusing valid tokens:** If the profile already holds a valid token for the same `--addr` (checked via `/whoami`), `snowy login` exits `0` without opening a browser—making `TOKEN=$(snowy login -q)` idempotent. Pass `--force` to mint a fresh token anyway.
+- **SSH, containers, and scripts:** Pass `--no-browser` to print the verification URL without launching a browser (SSH sessions skip auto-launching automatically). Bare non-TTY runs without `--no-browser` or credentials fail fast with exit code `2`. Pass `--username` and `--password` for direct password login in CI or with private self-signed CAs.
+
+```sh
+# Interactive browser login (reuses an active valid token)
+snowy login --addr https://s3.example.com
+
+# Force a fresh browser login
+snowy login --force
+
+# Headless / SSH device login with JSON output on stdout
+snowy login --addr https://s3.example.com --no-browser -o json
+
+# Direct scripted login without modifying profiles.yaml
+snowy login --addr https://s3.example.com \
+  --username ci-ops --password "$SNOWY_PASS" --expires 24h --no-save -q
+```
+
+### Users, S3 keys, tokens, and backups
+
+| Command | Description |
+| :--- | :--- |
+| `snowy user list\|get\|create\|update\|delete` | Manage `human` and `service` principals (`--kind`, `--role`, `--enabled`/`--disabled`). |
+| `snowy key list\|get\|create\|update\|delete` | Manage S3 SigV4 keys (`--user`, `--grants`, `--expires`, `--default-bucket-type`, `--save`). |
+| `snowy token list\|get\|create\|update\|delete` | Manage Control-Plane Bearer tokens (`--user`, `--expires`). |
+| `snowy backup list\|create\|download\|delete` | Manage online SQLite snapshots (`admin` only). |
+
+### Buckets (`snowy bucket`)
+
+| Command | Description |
+| :--- | :--- |
+| `snowy bucket list\|get\|create\|update\|delete` | Manage buckets (`--type`, `--access`, `--object-lock`, `--max-bytes`, `--max-objects`, `--force`, `--bypass-governance`). |
+| `snowy bucket grant list\|set\|delete` | Manage collaborator grants (`--permissions read,write,delete,list,manage`). |
+| `snowy bucket scan <bucket> [--dry-run] [--prune] [--no-wait]` | Scan a `filetree` bucket for out-of-band disk changes (`scan status <bucket> <run-id>` checks progress). |
+| `snowy bucket versioning get\|enable\|suspend` | Manage Object Versioning on `cas` and `memory` buckets. |
+| `snowy bucket lock get\|enable\|set-default` | Enable Object Lock and set default retention (`--mode`, `--days` or `--years`). |
+| `snowy bucket encryption get\|enable\|disable` | Manage default `AES256` bucket encryption (`cas` and `memory`). |
+| `snowy bucket public-access-block get\|set\|delete` | Manage Public Access Block flags (`--all` or individual `--block-*` / `--restrict-*` flags). |
+| `snowy bucket website get\|set\|delete` | Manage Static Website Hosting (`--index`, `--error`, `--redirect-all-host`, or `-f <file\|->`). |
+| `snowy bucket notification get\|set\|delete` | Manage bucket event notification rules (`--target`, `--event`, `--prefix`, `--suffix`, or `-f <file\|->`). |
+| `snowy bucket lifecycle get\|set\|delete\|run` | Manage lifecycle rules (`-f <file\|->`) and run on-demand evaluation (`--dry-run`). |
+
+### Vector indexes (`snowy bucket vectors`)
+
+All commands default `--index` to `default`:
+
+| Command | Description |
+| :--- | :--- |
+| `snowy bucket vectors index create\|list\|get\|delete` | Manage named `float32` vector indexes (`--dimension`, `--metric cosine\|euclidean`, `--non-filterable-key`). |
+| `snowy bucket vectors put <bucket>` | Upsert vectors inline (`--key`, `--vector`, `--metadata`, `--object-key`) or bulk from JSON/JSONL (`-f <path\|->`). |
+| `snowy bucket vectors get\|list\|delete <bucket>` | Fetch by key, list by `--prefix`, or delete vector items (auto-chunks batches). |
+| `snowy bucket vectors query <bucket>` | Similarity search (`--vector` or `--vector-file`, `--top-k`, `--max-distance`, `--filter`, `--return-vector`). |
+
+### Webhook targets (`snowy webhook`)
+
+| Command | Description |
+| :--- | :--- |
+| `snowy webhook list\|get` | List or inspect targets (admins see URLs and credential flags; non-admins see a safe ARN catalog). |
+| `snowy webhook create\|update\|delete` | Register, update, or delete targets (`admin` only; `--url`, `--secret-file`, `--auth-token-file`, `--enabled`/`--disabled`). |
+| `snowy webhook test <name>` | Send a synchronous `s3:TestEvent` ping (`admin` only). |
+| `snowy webhook deliveries <name>` | Inspect up to 100 recent in-memory deliveries (`admin` or `auditor`). |
+
+---
+
+## `snowy s3` client
+
+`snowy s3` talks directly to the S3 Data Plane with SigV4. It **never** reads `~/.aws/credentials`, `~/.aws/config`, or cloud IMDS; credentials resolve strictly from `--access-key`/`--secret-key`/`--session-token` flags, `SNOWY_*` or `AWS_*` environment variables, or the active profile.
+
+| Command | Description |
+| :--- | :--- |
+| `snowy s3 ls [s3://bucket[/prefix]] [-r] [--versions]` | List buckets, objects/prefixes, or full version history. |
+| `snowy s3 cp <src> <dst> [flags]` | Copy local ↔ S3, S3 ↔ S3, or stream stdin/stdout (`-`). Supports `-r`, `--version-id`, `--tags`, `--checksum-algorithm`, `--lock-*`, `--sse AES256`, `--sse-c-key-file`, `--sse-c-copy-source-key-file`, and `--website-redirect`. |
+| `snowy s3 mv <src> <dst> [-r]` | Move objects. Uses zero-copy `RenameObject` within unversioned buckets and falls back to copy-then-delete on versioned buckets or across buckets. |
+| `snowy s3 stat s3://<bucket>/<key>` | Inspect size, ETag, version, tags, persisted checksum, part count, expiration, redirect, Object Lock, and SSE metadata (`--version-id`, `--sse-c-key-file`). |
+| `snowy s3 rm s3://<bucket>[/<key>] [flags]` | Delete objects (`-r`, `--version-id`, `--all-versions`, `--bypass-governance`, `-y`). |
+| `snowy s3 tag get\|set\|rm s3://<bucket>/<key>` | Read, replace, or delete object tags (`--version-id`). |
+| `snowy s3 lock get\|set-retention\|set-legal-hold` | Inspect or update per-version Object Lock retention and legal hold (`--version-id`, `--bypass-governance`). |
+| `snowy s3 presign s3://<bucket>/<key>` | Generate a SigV4 presigned URL (`--ttl 15m`, `--method GET\|PUT`). |
+
+### Common `snowy s3` examples
+
+```sh
+# Stream a tarball directly to S3 with tags and CRC32C verification
+tar czf - ./project | snowy s3 cp - s3://backups/project.tar.gz \
+  --tags env=prod,app=web \
+  --checksum-algorithm CRC32C
+
+# Stream an object back to stdout
+snowy s3 cp s3://backups/project.tar.gz - | tar tzf -
+
+# Atomically rename inside an unversioned bucket
+snowy s3 mv s3://data/staging/report.parquet s3://data/final/report.parquet
+
+# Inspect full metadata (including checksums, lock state, and expiration) as JSON
+snowy s3 stat s3://backups/project.tar.gz -o json
+```
+
+---
+
+## Shell completion
+
+Generate static and dynamic completions for Bash, Zsh, or Fish:
+
+```sh
+# Bash
+source <(snowy completion bash)
+
+# Zsh
+source <(snowy completion zsh)
+
+# Fish
+snowy completion fish | source
+```
+
+Dynamic completion covers local profiles, buckets, vector indexes, users, keys, tokens, webhooks, backups, enum flags, and `s3://` paths—with a 1-second timeout so an unreachable server never stalls your prompt.
