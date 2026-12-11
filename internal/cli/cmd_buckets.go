@@ -104,12 +104,14 @@ func newBucketCmd() *cobra.Command {
 		Long: "Create, inspect, update, delete, scan, and configure storage buckets via the\n" +
 			"Control-Plane API using Bearer authentication.\n\n" +
 			"All bucket subcommands (grants, versioning, lifecycle, Object Lock, encryption,\n" +
-			"public access block, website hosting, and notifications) authenticate with your\n" +
-			"Control-Plane Bearer token. For object-level S3 operations, use `snowy s3`.",
+			"public access block, website hosting, notifications, and vector indexes)\n" +
+			"authenticate with your Control-Plane Bearer token. For object-level S3\n" +
+			"operations, use `snowy s3`.",
 		Example: "  snowy bucket list\n" +
 			"  snowy bucket create backups --type cas --object-lock\n" +
 			"  snowy bucket grant set backups alice --permissions read,list\n" +
-			"  snowy bucket versioning enable backups",
+			"  snowy bucket versioning enable backups\n" +
+			"  snowy bucket vectors index create docs --dimension 768 --metric cosine",
 	}
 	bindClientFlags(cmd, true)
 	cmd.AddCommand(
@@ -127,6 +129,7 @@ func newBucketCmd() *cobra.Command {
 		newBucketPublicAccessBlockCmd(),
 		newBucketWebsiteCmd(),
 		newBucketNotificationCmd(),
+		newBucketVectorsCmd(),
 	)
 	return cmd
 }

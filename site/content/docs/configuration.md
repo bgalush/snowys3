@@ -41,11 +41,12 @@ Configuration resolves in strict order (highest to lowest):
 | :--- | :--- | :--- | :--- |
 | `--listen` | `SNOWY_SERVER_LISTEN` | `127.0.0.1:9000` | TCP bind address for the unified S3 + `/snowy` HTTP listener (`:9000` in OCI/systemd). |
 | `--dev` | `SNOWY_SERVER_DEV` | `false` | Ephemeral dev mode: temp data dir (unless `--data-dir` set), `memory` default bucket type, auto-seeded dev admin printed to `stderr`, `text` diagnostic logs, `--audit-level=off`, ephemeral random 32-byte `SSE-S3` KEK, plaintext HTTP `SSE-C` allowed, skips `fsync` and shutdown backup. |
-| `--data-dir` | `SNOWY_SERVER_DATA_DIR` | `./data` | Root data directory containing `db/`, `cas/`, `buckets/`, and `backups/`. |
+| `--data-dir` | `SNOWY_SERVER_DATA_DIR` | `./data` | Root data directory containing `db/`, `cas/`, `buckets/`, `backups/`, and (lazily) `vectors/`. |
 | `--db-dir` | `SNOWY_SERVER_DB_DIR` | `<data-dir>/db` | Override directory for `snowy.sqlite` and `snowy.lock` (e.g., fast local NVMe). |
 | `--cas-dir` | `SNOWY_SERVER_CAS_DIR` | `<data-dir>/cas` | Override directory for CAS blobs (`blobs/`) and staging (`staging/`). |
 | `--buckets-dir` | `SNOWY_SERVER_BUCKETS_DIR` | `<data-dir>/buckets` | Override directory for `filetree` buckets (`<bucket>/<key>`). |
 | `--backup-dir` | `SNOWY_SERVER_BACKUP_DIR` | `<data-dir>/backups` | Override directory for online SQLite `VACUUM INTO` snapshots. |
+| `--vectors-dir` | `SNOWY_SERVER_VECTORS_DIR` | `<data-dir>/vectors` | Override directory for the lazily initialized persistent `vectors.sqlite` database used by `cas`/`filetree` bucket vector indexes (e.g., fast local SSD/NVMe). |
 | `--default-bucket-type` | `SNOWY_SERVER_DEFAULT_BUCKET_TYPE` | `cas` (`memory` in `--dev`) | Default backend (`cas`, `filetree`, or `memory`) for S3 `CreateBucket` and Control-Plane bucket creation when unspecified. |
 | `--worker-concurrency` | `SNOWY_SERVER_WORKER_CONCURRENCY` | `4` | Concurrency of the embedded background queue worker (`>= 1`). |
 | `--watch` | `SNOWY_SERVER_WATCH` | *(disabled)* | Live-watch `filetree` buckets via `fsnotify`: `*` (all `filetree` buckets, auto-attaching new ones) or comma-separated bucket names (`photos,media`). |
@@ -65,9 +66,9 @@ Configuration resolves in strict order (highest to lowest):
 
 | CLI Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--memory-max-bytes` | `SNOWY_SERVER_MEMORY_MAX_BYTES` | `512MiB` | Global RAM cap across unique `memory` blobs and active `memory` staging/parts (must be positive). |
+| `--memory-max-bytes` | `SNOWY_SERVER_MEMORY_MAX_BYTES` | `512MiB` | Global RAM cap shared across unique `memory` blobs, active `memory` staging/parts, and ephemeral `memory`-bucket vector indexes (must be positive). |
 | `--disk-max-bytes` | `SNOWY_SERVER_DISK_MAX_BYTES` | `0` | Global persistent disk cap across `cas/` and `buckets/` (`0` = unlimited). |
-| `--disk-min-free-bytes` | `SNOWY_SERVER_DISK_MIN_FREE_BYTES` | `1GiB` | Minimum free filesystem space floor checked on both `DBDir` and the target storage/backup volume before writes (`507 InsufficientStorage` when breached). |
+| `--disk-min-free-bytes` | `SNOWY_SERVER_DISK_MIN_FREE_BYTES` | `1GiB` | Minimum free filesystem space floor checked on `DBDir` and the target storage, backup, or `VectorsDir` volume before writes (`507 InsufficientStorage` when breached). |
 | `--default-bucket-max-bytes` | `SNOWY_SERVER_DEFAULT_BUCKET_MAX_BYTES` | `0` | Default per-bucket logical byte quota assigned to new buckets (`0` = unlimited). |
 | `--default-bucket-max-objects` | `SNOWY_SERVER_DEFAULT_BUCKET_MAX_OBJECTS` | `0` | Default per-bucket committed object count quota assigned to new buckets (`0` = unlimited). |
 | `--multipart-ttl` | `SNOWY_SERVER_MULTIPART_TTL` | `168h` | Lifetime of incomplete multipart uploads before the background reaper aborts them and releases quota/blobs. |
@@ -127,7 +128,7 @@ Configuration resolves in strict order (highest to lowest):
 | `--tls-cert` | `SNOWY_SERVER_TLS_CERT` | *(unset)* | Path to PEM TLS certificate file (must be paired with `--tls-key`; serves TLS 1.2+ with atomic `SIGHUP` hot-reload). |
 | `--tls-key` | `SNOWY_SERVER_TLS_KEY` | *(unset)* | Path to PEM TLS private key file (must be paired with `--tls-cert`). |
 | `--hsts-max-age` | `SNOWY_SERVER_HSTS_MAX_AGE` | `31536000` | `Strict-Transport-Security` `max-age` in seconds emitted ONLY when serving native TLS (`0` disables; never emitted over plain HTTP). |
-| `--shutdown-timeout` | `SNOWY_SERVER_SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown timeout budget for HTTP draining, background worker draining, notification draining, and WAL checkpointing. |
+| `--shutdown-timeout` | `SNOWY_SERVER_SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown timeout budget for HTTP draining, background worker draining, notification and async vector cleanup draining, and WAL checkpointing (`snowy.sqlite` and opened `vectors.sqlite`). |
 | `--shutdown-backup-timeout` | `SNOWY_SERVER_SHUTDOWN_BACKUP_TIMEOUT` | `10s` | Graceful shutdown timeout budget for the final online SQLite snapshot backup. |
 
 {{< callout type="warning" >}}
@@ -153,6 +154,7 @@ Outside `--dev` mode, SnowyS3 fails closed on unsafe encryption configurations:
 - `--cas-dir` (`SNOWY_SERVER_CAS_DIR`, `snowy serve` / `snowy restore`)
 - `--buckets-dir` (`SNOWY_SERVER_BUCKETS_DIR`, `snowy serve` / `snowy restore`)
 - `--backup-dir` (`SNOWY_SERVER_BACKUP_DIR`, `snowy serve` / `snowy restore`)
+- `--vectors-dir` (`SNOWY_SERVER_VECTORS_DIR`, `snowy serve` / `snowy restore`)
 
 Additional command-specific flags:
 

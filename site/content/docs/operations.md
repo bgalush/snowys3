@@ -288,7 +288,7 @@ snowy restore /mnt/backup/snowy-20261206T120000Z.sqlite \
   --data-dir /var/lib/snowy
 ```
 
-For split-volume deployments, pass the same `--db-dir`, `--cas-dir`, `--buckets-dir`, and `--backup-dir` flags (or `SNOWY_SERVER_*_DIR` env vars) used by `snowy serve`.
+For split-volume deployments, pass the same `--db-dir`, `--cas-dir`, `--buckets-dir`, `--backup-dir`, and `--vectors-dir` flags (or `SNOWY_SERVER_*_DIR` env vars) used by `snowy serve`.
 
 ### What `snowy restore` Does
 
@@ -299,6 +299,7 @@ For split-volume deployments, pass the same `--db-dir`, `--cas-dir`, `--buckets-
    - **`cas` buckets:** Prunes dangling `objects` (across current and noncurrent versions), `blobs`, `multipart_parts`, and `multipart_uploads` rows whose backing blob files were deleted after the snapshot, promoting remaining versions as needed.
    - **`filetree` buckets:** Reconciles **bidirectionally**—prunes rows for files missing on disk, re-hashes modified files, and indexes files added after the snapshot.
    - **`memory` buckets:** Preserves bucket definitions (including versioning status, Object Lock configuration, default encryption `default_sse_algorithm`, bucket tags, and lifecycle configuration) while zeroing `logical_bytes` and `object_count` and pruning stale multipart rows.
+   - **Persistent vector indexes (`vectors/vectors.sqlite`):** When `--vectors-dir` contains `vectors.sqlite`, validates `vectors/.snowy-layout-version`, reconciles `(bucket_id, bucket_name)` pairs against surviving buckets in the restored `snowy.sqlite` (dropping orphaned or mismatched indexes while preserving surviving buckets' indexes), and checkpoints WAL cleanly.
 5. **Version-Aware Quota Recomputation & Audit Recording:** Recomputes all bucket `logical_bytes` and `object_count` counters accurately across current versions, noncurrent versions, and delete markers (`0` bytes / `1` object count), emits `run_id`-correlated `slog` diagnostics (`stderr`) and `system_mutation` audit records, and prints a recovery summary.
 
 ---
@@ -337,7 +338,7 @@ Verifies stored data in the background ordered by oldest `last_verified_at`:
 | :--- | :--- | :--- |
 | `GET /snowy` | None | Minimal static HTML status page (shows version, OpenAPI link, and `Status: OK` / `Status: Degraded`). |
 | `GET /snowy/healthz` | None | Liveness probe (`200 OK` immediately). |
-| `GET /snowy/readyz` | None | Readiness probe (verifies SQLite responsiveness before returning `200 OK`). |
+| `GET /snowy/readyz` | None | Readiness probe (verifies `db/snowy.sqlite`—and `vectors/vectors.sqlite` when lazily opened—before returning `200 OK`). |
 | `GET /snowy/api/v1/status` | None | JSON server status, version, bucket count, corruption counts, scrubber summary, and safe `audit` summary (`enabled`, `level`, `mode`, `redact_pii`, active `sinks` names without paths, `healthy`, `dropped_total`, `sink_errors_total`). |
 | `GET /snowy/api/v1/openapi.json` | None | Self-documenting OpenAPI 3.1 specification for `/snowy/api/v1/*`. |
 | `GET /snowy/metrics` | `admin` or `auditor` Bearer token *(unless `--metrics-public`)* | Prometheus exposition format metrics. |
@@ -368,6 +369,11 @@ All labels use strictly bounded enums or bucket names—never S3 object keys, en
 | `snowy_webhook_deliveries_total` | Counter | `status` | Total outbound bucket event webhook deliveries by bounded status (`succeeded`, `retrying`, `failed`, or `skipped`). |
 | `snowy_webhook_dropped_total` | Counter | — | Total bucket event notifications dropped because the bounded in-memory delivery queue was full or shutting down. |
 | `snowy_webhook_queue_depth` | Gauge | — | Current number of bucket event notifications queued in RAM awaiting delivery. |
+| `snowy_vector_indexes_total` | Gauge | — | Total vector indexes across persistent and ephemeral stores. |
+| `snowy_vector_items_total` | Gauge | — | Total stored vector items across all indexes. |
+| `snowy_vector_queries_total` | Counter | `metric` | Total similarity queries executed by distance metric (`cosine` or `euclidean`). |
+| `snowy_vector_mutations_total` | Counter | `operation` | Total vector Control-Plane mutations by operation (`create_index`, `delete_index`, `put`, or `delete`). |
+| `snowy_vector_cleanup_dropped_total` | Counter | — | Total async object-delete vector cleanup events dropped due to queue overflow or shutdown. |
 
 Standard Go runtime metrics (`go_info`, `go_goroutines`, `go_threads`, `go_memstats_*`, `go_gc_duration_seconds`) are also exported.
 
