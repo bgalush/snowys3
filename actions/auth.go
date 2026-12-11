@@ -156,44 +156,83 @@ func touchTokenLastUsed(ctx context.Context, tokenRowID int64, now time.Time) er
 	})
 }
 
-// AttemptLogin authenticates a human user with dual-key rate limiting and constant-time
-// bcrypt verification, returning a newly minted API bearer token on success.
-func AttemptLogin(ctx context.Context, clientIP string, in LoginInput) (LoginResult, error) {
-	if in.ExpiresAt != nil && !in.ExpiresAt.After(date.Now(ctx)) {
-		return LoginResult{}, invalidField("expires_at", "The expires_at field must be a date after now.")
-	}
-
-	keys := newLoginThrottleKeys(in.Username, clientIP)
+// VerifyHumanCredentials authenticates an enabled human principal using dual-key rate limiting
+// and constant-time bcrypt verification without minting an API token. When the stored password
+// hash needs rehashing for the current bcrypt cost, rehashed is returned non-nil so callers can
+// persist it atomically alongside token creation or via PersistRehashedPassword.
+func VerifyHumanCredentials(ctx context.Context, clientIP, username, password string) (user *models.User, rehashed *string, err error) {
+	keys := newLoginThrottleKeys(username, clientIP)
 	if err := checkLoginRateLimits(ctx, keys); err != nil {
-		actionLogger(ctx).WarnContext(ctx, "login rate limit exceeded", "username", in.Username, "client_ip", clientIP)
-		return LoginResult{}, err
+		actionLogger(ctx).WarnContext(ctx, "login rate limit exceeded", "username", username, "client_ip", clientIP)
+		return nil, nil, err
 	}
 
-	foundUser, err := findUserByUsernameOptional(ctx, in.Username)
+	foundUser, err := findUserByUsernameOptional(ctx, username)
 	if err != nil {
-		actionLogger(ctx).ErrorContext(ctx, "login user lookup failed", "username", in.Username, "error", err)
-		return LoginResult{}, fmt.Errorf("login: lookup user: %w", err)
+		actionLogger(ctx).ErrorContext(ctx, "login user lookup failed", "username", username, "error", err)
+		return nil, nil, fmt.Errorf("login: lookup user: %w", err)
 	}
 
 	hasher := hash.From(ctx)
 	hashed, eligible := loginPasswordHash(foundUser)
-	passwordOK := checkLoginPassword(hasher, in.Password, hashed)
+	passwordOK := checkLoginPassword(hasher, password, hashed)
 	if !passwordOK || !eligible {
-		actionLogger(ctx).WarnContext(ctx, "login authentication failed", "username", in.Username, "client_ip", clientIP, "eligible", eligible)
+		actionLogger(ctx).WarnContext(ctx, "login authentication failed", "username", username, "client_ip", clientIP, "eligible", eligible)
 		if hitErr := hitLoginRateLimits(ctx, keys); hitErr != nil {
-			return LoginResult{}, hitErr
+			return nil, nil, hitErr
 		}
-		return LoginResult{}, unauthorizedErr("Invalid credentials.")
+		return nil, nil, unauthorizedErr("Invalid credentials.")
 	}
 
 	if err := clearLoginRateLimits(ctx, keys); err != nil {
-		return LoginResult{}, err
+		return nil, nil, err
 	}
 
-	if in.TokenName != "" {
+	rehashed, err = maybeRehashPassword(hasher, password, hashed)
+	if err != nil {
+		return nil, nil, fmt.Errorf("login: rehash password: %w", err)
+	}
+
+	return foundUser, rehashed, nil
+}
+
+// PersistRehashedPassword updates a human user's stored password hash when VerifyHumanCredentials
+// detected an outdated bcrypt cost during a password-only sign-in (such as browser login).
+func PersistRehashedPassword(ctx context.Context, user *models.User, newHash string) error {
+	if user == nil || newHash == "" {
+		return nil
+	}
+	err := writerGate(ctx).Write(ctx, func(txCtx context.Context) error {
+		_, uErr := db.Table("users").
+			Where("id", "=", user.ID).
+			Update(txCtx, db.Values{
+				"password":   newHash,
+				"updated_at": date.Now(txCtx),
+			})
+		return uErr
+	})
+	if err != nil {
+		return fmt.Errorf("login: persist rehashed password: %w", err)
+	}
+	copied := newHash
+	user.Password = &copied
+	return nil
+}
+
+// MintLoginToken validates optional token metadata, enforces per-user token_name uniqueness,
+// optionally updates a rehashed password hash, and persists a freshly minted Control-Plane Bearer token.
+func MintLoginToken(ctx context.Context, user *models.User, tokenName string, expiresAt *time.Time, rehashed *string) (LoginResult, error) {
+	if user == nil || !user.IsEnabled() {
+		return LoginResult{}, unauthorizedErr("Invalid credentials.")
+	}
+	if expiresAt != nil && !expiresAt.After(date.Now(ctx)) {
+		return LoginResult{}, invalidField("expires_at", "The expires_at field must be a date after now.")
+	}
+
+	if tokenName != "" {
 		exists, err := model.Query[models.APIToken]().
-			WhereEq("user_id", foundUser.ID).
-			WhereEq("name", in.TokenName).
+			WhereEq("user_id", user.ID).
+			WhereEq("name", tokenName).
 			Exists(ctx)
 		if err != nil {
 			return LoginResult{}, fmt.Errorf("login: check token name: %w", err)
@@ -203,12 +242,22 @@ func AttemptLogin(ctx context.Context, clientIP string, in LoginInput) (LoginRes
 		}
 	}
 
-	rehashed, err := maybeRehashPassword(hasher, in.Password, hashed)
-	if err != nil {
-		return LoginResult{}, fmt.Errorf("login: rehash password: %w", err)
+	return persistLoginToken(ctx, user, tokenName, expiresAt, rehashed)
+}
+
+// AttemptLogin authenticates a human user with dual-key rate limiting and constant-time
+// bcrypt verification, returning a newly minted API bearer token on success.
+func AttemptLogin(ctx context.Context, clientIP string, in LoginInput) (LoginResult, error) {
+	if in.ExpiresAt != nil && !in.ExpiresAt.After(date.Now(ctx)) {
+		return LoginResult{}, invalidField("expires_at", "The expires_at field must be a date after now.")
 	}
 
-	return persistLoginToken(ctx, foundUser, in.TokenName, in.ExpiresAt, rehashed)
+	foundUser, rehashed, err := VerifyHumanCredentials(ctx, clientIP, in.Username, in.Password)
+	if err != nil {
+		return LoginResult{}, err
+	}
+
+	return MintLoginToken(ctx, foundUser, in.TokenName, in.ExpiresAt, rehashed)
 }
 
 type loginThrottleKeys struct {

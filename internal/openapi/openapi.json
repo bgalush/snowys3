@@ -411,6 +411,172 @@
         }
       }
     },
+    "/snowy/api/v1/auth/device": {
+      "post": {
+        "operationId": "startDeviceLogin",
+        "summary": "Start an interactive CLI browser device login challenge",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceAuthStartRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Device authorization challenge created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceAuthStartResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed JSON or unknown request fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit or active challenge capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Audit logging unavailable in strict mode",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/snowy/api/v1/auth/device/token": {
+      "post": {
+        "operationId": "exchangeDeviceToken",
+        "summary": "Poll or exchange a device_code once for an approved Control-Plane Bearer token",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceAuthTokenRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Approved device login exchanged once for a Bearer API token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthTokenSessionResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Device authorization is still pending browser approval",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceAuthPendingResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed JSON or unknown request fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Device login request was denied in the browser",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceAuthStatusErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Device login request expired, was already consumed, or is unknown",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceAuthStatusErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Polling faster than the allowed cadence or rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceAuthSlowDownResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Audit logging unavailable in strict mode",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/snowy/api/v1/auth/tokens": {
       "get": {
         "operationId": "listAPITokens",
@@ -6970,6 +7136,132 @@
           },
           "token_info": {
             "$ref": "#/components/schemas/APIToken"
+          }
+        }
+      },
+      "DeviceAuthStartRequest": {
+        "type": "object",
+        "properties": {
+          "token_name": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "client_label": {
+            "type": "string",
+            "maxLength": 64
+          }
+        }
+      },
+      "DeviceAuthStartResponse": {
+        "type": "object",
+        "required": [
+          "device_code",
+          "user_code",
+          "verification_uri",
+          "verification_uri_complete",
+          "expires_in",
+          "interval"
+        ],
+        "properties": {
+          "device_code": {
+            "type": "string"
+          },
+          "user_code": {
+            "type": "string"
+          },
+          "verification_uri": {
+            "type": "string",
+            "format": "uri"
+          },
+          "verification_uri_complete": {
+            "type": "string",
+            "format": "uri"
+          },
+          "expires_in": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "interval": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "DeviceAuthTokenRequest": {
+        "type": "object",
+        "required": [
+          "device_code"
+        ],
+        "properties": {
+          "device_code": {
+            "type": "string"
+          }
+        }
+      },
+      "DeviceAuthPendingResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "interval"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending"
+            ]
+          },
+          "interval": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "DeviceAuthSlowDownResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "interval",
+          "message"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "slow_down"
+            ]
+          },
+          "interval": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "DeviceAuthStatusErrorResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "message"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "denied",
+              "expired"
+            ]
+          },
+          "message": {
+            "type": "string"
           }
         }
       },

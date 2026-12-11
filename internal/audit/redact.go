@@ -108,7 +108,8 @@ func IsSecretQueryParam(name string) bool {
 		"access_token",
 		"password",
 		"secret",
-		"secret_key":
+		"secret_key",
+		"device_code":
 		return true
 	default:
 		return false
@@ -145,6 +146,7 @@ func IsSecretField(name string) bool {
 		"api_key",
 		"auth_token",
 		"setup_token",
+		"device_code",
 		"webhook_secret",
 		"webhook_token",
 		"audit_webhook_secret",

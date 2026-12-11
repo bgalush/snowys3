@@ -177,6 +177,8 @@ type AuthType string
 const (
 	// AuthTypeBearer indicates Control-Plane Bearer token authentication.
 	AuthTypeBearer AuthType = "bearer"
+	// AuthTypeSession indicates Control-Plane browser session cookie authentication.
+	AuthTypeSession AuthType = "session"
 	// AuthTypeSigV4 indicates S3 header-based AWS Signature Version 4 authentication.
 	AuthTypeSigV4 AuthType = "sigv4"
 	// AuthTypePresigned indicates S3 SigV4 query-string presigned URL authentication.

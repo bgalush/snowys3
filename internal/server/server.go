@@ -174,13 +174,14 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	maintCfg.WatchSpec = watchSpec
 
 	app, err := bootstrap.New(bootstrap.Config{
-		Dev:         cfg.Dev,
-		Storage:     storageCfg,
-		HTTP:        httpCfg,
-		Security:    cfg.Security,
-		Audit:       cfg.Audit,
-		Maintenance: maintCfg,
-		Telemetry:   cfg.Telemetry,
+		Dev:              cfg.Dev,
+		Storage:          storageCfg,
+		HTTP:             httpCfg,
+		Security:         cfg.Security,
+		Audit:            cfg.Audit,
+		Maintenance:      maintCfg,
+		Telemetry:        cfg.Telemetry,
+		EffectiveBaseURL: proxyResolver.EffectiveBaseURL,
 	})
 	if err != nil {
 		_ = lock.Release()

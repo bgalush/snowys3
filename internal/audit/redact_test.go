@@ -106,6 +106,9 @@ func TestSecretHelpers(t *testing.T) {
 	if !IsSecretField("setup_token") {
 		t.Error("IsSecretField(setup_token) = false, want true")
 	}
+	if !IsSecretField("device_code") || !IsSecretQueryParam("device_code") {
+		t.Error("device_code must be redacted in both structured log fields and query strings")
+	}
 
 	q := SanitizeQueryString("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc123&X-Amz-Security-Token=st999&list-type=2")
 	if strings.Contains(q, "abc123") || strings.Contains(q, "st999") || !strings.Contains(q, "list-type=2") {

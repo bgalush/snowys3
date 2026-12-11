@@ -4,19 +4,24 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
+	"go.laravel.com/date"
 	"go.laravel.com/db"
+	"go.laravel.com/web"
 
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/backups"
 	"github.com/bgalush/snowys3/internal/build"
 	snowycfg "github.com/bgalush/snowys3/internal/config"
+	"github.com/bgalush/snowys3/internal/deviceauth"
 	"github.com/bgalush/snowys3/internal/maintenance"
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/notifications"
@@ -62,6 +67,8 @@ type Options struct {
 	Audit              *audit.Dispatcher
 	Vectors            *vectors.Manager
 	VectorCleaner      *vectors.Cleaner
+	DeviceAuth         *deviceauth.Store
+	EffectiveBaseURL   func(*http.Request) string
 }
 
 type Services struct {
@@ -97,6 +104,8 @@ type Services struct {
 	Notifications      *notifications.Dispatcher
 	Vectors            *vectors.Manager
 	VectorCleaner      *vectors.Cleaner
+	DeviceAuth         *deviceauth.Store
+	EffectiveBaseURL   func(*http.Request) string
 
 	app *atomic.Pointer[laravel.App]
 }
@@ -205,6 +214,17 @@ func Build(opts Options) (Services, error) {
 	if err != nil {
 		return Services{}, err
 	}
+	deviceAuth := opts.DeviceAuth
+	if deviceAuth == nil {
+		deviceAuth = deviceauth.NewStore(deviceauth.Config{
+			Now: func() time.Time {
+				if app := appPtr.Load(); app != nil {
+					return date.Now(app.Context(context.Background()))
+				}
+				return time.Now()
+			},
+		})
+	}
 
 	storageCfg := opts.Storage
 	storageCfg.DataDir = dirs.DataDir
@@ -257,6 +277,8 @@ func Build(opts Options) (Services, error) {
 		Notifications:      notifDisp,
 		Vectors:            vecMgr,
 		VectorCleaner:      vecCleaner,
+		DeviceAuth:         deviceAuth,
+		EffectiveBaseURL:   opts.EffectiveBaseURL,
 		app:                appPtr,
 	}, nil
 }
@@ -649,6 +671,20 @@ func (s *Services) PruneBucketMetrics(name string) {
 	if s != nil && s.Metrics != nil {
 		s.Metrics.PruneBucket(name)
 	}
+}
+
+// ResolveBaseURL returns the effective external base URL (without trailing slash) for r,
+// preferring ProxyResolver.EffectiveBaseURL when wired and falling back to r.Root().
+func (s *Services) ResolveBaseURL(r *web.Request) string {
+	if s != nil && s.EffectiveBaseURL != nil && r != nil && r.Request != nil {
+		if base := strings.TrimRight(strings.TrimSpace(s.EffectiveBaseURL(r.Request)), "/"); base != "" {
+			return base
+		}
+	}
+	if r != nil {
+		return strings.TrimRight(r.Root(), "/")
+	}
+	return ""
 }
 
 func From(ctx context.Context) *Services {

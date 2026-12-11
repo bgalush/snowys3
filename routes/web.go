@@ -6,6 +6,8 @@ import (
 	"go.laravel.com/config"
 	"go.laravel.com/routing"
 	"go.laravel.com/web"
+
+	"github.com/bgalush/snowys3/handlers/weblogin"
 )
 
 const landingPageHTML = `<!doctype html>
@@ -26,6 +28,12 @@ const landingPageHTML = `<!doctype html>
 
 func Web(route *routing.Router, _ *config.Config) {
 	route.Get("/snowy", landing)
+
+	route.Get("/snowy/login", weblogin.ShowLogin).Name("login")
+	route.Post("/snowy/login", weblogin.Login)
+	route.Post("/snowy/logout", weblogin.Logout)
+	route.Get("/snowy/login/device", weblogin.ShowDevice)
+	route.Post("/snowy/login/device", weblogin.DecideDevice)
 
 	route.Fallback(func(*web.Request) *web.Response {
 		return web.Abort(http.StatusNotFound)
