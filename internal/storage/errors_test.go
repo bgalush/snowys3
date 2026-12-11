@@ -1,63 +1,60 @@
 package storage_test
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"testing"
 
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/storage/storagetest"
 )
 
 func TestLookupErrorDeleteMarkerExplicit(t *testing.T) {
 	t.Parallel()
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+		wantMsg    string
+		sentinels  []error
+	}{
+		{
+			name:       "unversioned delete marker maps to 404 NoSuchKey",
+			err:        fmt.Errorf("wrap: %w", &storage.DeleteMarkerError{VersionID: "dm-1", IsLatest: true}),
+			wantStatus: http.StatusNotFound,
+			wantCode:   "NoSuchKey",
+			sentinels:  []error{storage.ErrDeleteMarker, storage.ErrNoSuchKey},
+		},
+		{
+			name:       "method-not-allowed delete marker maps to 405 MethodNotAllowed",
+			err:        fmt.Errorf("wrap: %w", &storage.DeleteMarkerError{VersionID: "dm-2", MethodNotAllowed: true}),
+			wantStatus: http.StatusMethodNotAllowed,
+			wantCode:   "MethodNotAllowed",
+			sentinels:  []error{storage.ErrDeleteMarker, storage.ErrMethodNotAllowed},
+		},
+		{
+			name:       "retention date sentinel precedes parent ErrInvalidArgument",
+			err:        storage.ErrInvalidRetentionDate,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "InvalidArgument",
+			wantMsg:    "The retain until date must be in the future!",
+		},
+	}
 
-	t.Run("unversioned delete marker maps to 404 NoSuchKey", func(t *testing.T) {
-		t.Parallel()
-		err := fmt.Errorf("wrap: %w", &storage.DeleteMarkerError{
-			VersionID:        "dm-1",
-			IsLatest:         true,
-			MethodNotAllowed: false,
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			desc, ok := storage.LookupError(tc.err)
+			if !ok || desc.HTTPStatus != tc.wantStatus || desc.Code != tc.wantCode {
+				t.Fatalf("LookupError(%v) = (%+v, %v), want (%d, %q)", tc.err, desc, ok, tc.wantStatus, tc.wantCode)
+			}
+			if tc.wantMsg != "" && desc.Message != tc.wantMsg {
+				t.Fatalf("desc.Message = %q, want %q", desc.Message, tc.wantMsg)
+			}
+			for _, s := range tc.sentinels {
+				storagetest.AssertErrIs(t, tc.err, s, tc.name)
+			}
 		})
-		desc, ok := storage.LookupError(err)
-		if !ok {
-			t.Fatalf("LookupError(%v) = false", err)
-		}
-		if desc.HTTPStatus != http.StatusNotFound || desc.Code != "NoSuchKey" {
-			t.Fatalf("desc = %+v, want 404 NoSuchKey", desc)
-		}
-		if !errors.Is(err, storage.ErrDeleteMarker) || !errors.Is(err, storage.ErrNoSuchKey) {
-			t.Fatalf("errors.Is mismatch for unversioned DeleteMarkerError")
-		}
-	})
-
-	t.Run("method-not-allowed delete marker maps to 405 MethodNotAllowed", func(t *testing.T) {
-		t.Parallel()
-		err := fmt.Errorf("wrap: %w", &storage.DeleteMarkerError{
-			VersionID:        "dm-2",
-			IsLatest:         false,
-			MethodNotAllowed: true,
-		})
-		desc, ok := storage.LookupError(err)
-		if !ok {
-			t.Fatalf("LookupError(%v) = false", err)
-		}
-		if desc.HTTPStatus != http.StatusMethodNotAllowed || desc.Code != "MethodNotAllowed" {
-			t.Fatalf("desc = %+v, want 405 MethodNotAllowed", desc)
-		}
-		if !errors.Is(err, storage.ErrDeleteMarker) || !errors.Is(err, storage.ErrMethodNotAllowed) {
-			t.Fatalf("errors.Is mismatch for versioned DeleteMarkerError")
-		}
-	})
-
-	t.Run("retention date sentinel precedes parent ErrInvalidArgument", func(t *testing.T) {
-		t.Parallel()
-		desc, ok := storage.LookupError(storage.ErrInvalidRetentionDate)
-		if !ok {
-			t.Fatal("LookupError(ErrInvalidRetentionDate) = false")
-		}
-		if desc.HTTPStatus != http.StatusBadRequest || desc.Code != "InvalidArgument" || desc.Message != "The retain until date must be in the future!" {
-			t.Fatalf("desc = %+v, want 400 InvalidArgument with future-date message", desc)
-		}
-	})
+	}
 }
