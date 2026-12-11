@@ -158,5 +158,5 @@ snowy s3 stat s3://artifacts/secret.bin
 {{< /callout >}}
 
 {{< callout type="tip" >}}
-New in `v0.6.0`: **Structured Diagnostic Logging & Append-Only Audit Trail** unifies 12-factor `slog` diagnostics on `stderr` with a strictly off-SQLite JSONL audit stream (`schema_version: 1`) on `stdout` or a pure-Go `0600` rotating file sink (`SIGHUP` reopen for `logrotate`), adding Vault-style 2-stage `strict` fail-closed quorum mode, HKDF-SHA256 PII `hmac` redaction + `snowy audit hash`, and bounded Prometheus audit metrics. See [Configuration Reference](../configuration/), [CLI & snowy s3 Reference](../cli-reference/), and [Operations, Audit, Backups & Integrity](../operations/).
+New in `v0.9.0`: **Per-Bucket Vector Indexes (`sqlite-vec`)** add pure-Go similarity search and AWS-aligned metadata pre-filtering across `cas`, `filetree`, and `memory` buckets (`snowy bucket vector`), alongside **v1 Control-Plane/CLI ergonomics & hardening** (`--master-key`, paginated `{items, next_cursor}` responses, structured exit codes `0–5`, OTel metrics/tracing) and expanded **S3 conformance** (`BucketOwnershipControls` CRUD, literal `RenameObject` keys, idempotent `CompleteMultipartUpload` retries). See [Vector Indexes](../vector-indexes/), [CLI & snowy s3 Reference](../cli-reference/), and [S3 Compatibility & Conformance](../s3-compatibility/).
 {{< /callout >}}

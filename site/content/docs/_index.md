@@ -3,7 +3,7 @@ title: Documentation
 weight: 1
 ---
 
-Welcome to the **SnowyS3** documentation (`v0.6.0`). SnowyS3 is a single-node, S3-compatible object storage server and Vault-style CLI distributed as a single static binary (`snowy`, `CGO_ENABLED=0`) backed by pure-Go SQLite.
+Welcome to the **SnowyS3** documentation (`v0.9.0`). SnowyS3 is a single-node, S3-compatible object storage server and Vault-style CLI distributed as a single static binary (`snowy`, `CGO_ENABLED=0`) backed by pure-Go SQLite.
 
 ## Guides
 
