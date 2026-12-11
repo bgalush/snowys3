@@ -1,6 +1,6 @@
 ---
 name: snowy-laravel-embedding
-description: SnowyS3-specific invariants and go.laravel.com (v0.2.0) gotchas for embedding *laravel.App inside the Cobra CLI and single-port S3 HTTP server. Load whenever modifying cmd/snowy/, internal/cli/, bootstrap/, internal/server/, tests/tests.go, models, jobs, workflows, or database access.
+description: SnowyS3-specific invariants and go.laravel.com (v0.3.0) gotchas for embedding *laravel.App inside the Cobra CLI and single-port S3 HTTP server. Load whenever modifying cmd/snowy/, internal/cli/, bootstrap/, internal/server/, tests/tests.go, models, jobs, workflows, or database access.
 ---
 
 # Embedding Laravel for Go in SnowyS3
