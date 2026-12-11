@@ -184,22 +184,35 @@ print(best)
 PY
 }
 
-sync_and_wait_txid_gt() {
+sync_wait_txid() {
 	local sock="$1"
 	local cfg="$2"
 	local db_path="$3"
-	local min_exclusive="$4"
-	local txid=0
+	local out txid=0
 	for _ in $(seq 1 120); do
-		"$LITESTREAM_BIN" sync -socket "$sock" "$db_path" >/dev/null 2>&1 || true
-		txid="$(max_ltx_txid "$cfg" "$db_path")"
-		if (( txid > min_exclusive )); then
-			printf '%s\n' "$txid"
-			return 0
+		if out="$("$LITESTREAM_BIN" sync -wait -timeout 30 -json -socket "$sock" "$db_path" 2>/dev/null)"; then
+			txid="$("$PYTHON_BIN" - "$out" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+tx = data.get("txid") or data.get("TXID") or 0
+if isinstance(tx, str):
+    tx = int(tx, 16)
+print(tx)
+PY
+)"
+			if (( txid > 0 )); then
+				# Verify the remote replica listing observes at least txid.
+				local remote_txid
+				remote_txid="$(max_ltx_txid "$cfg" "$db_path")"
+				if (( remote_txid >= txid )); then
+					printf '%s\n' "$txid"
+					return 0
+				fi
+			fi
 		fi
 		sleep 0.1
 	done
-	echo "ERROR: timed out waiting for ${db_path} replica txid > ${min_exclusive} (got ${txid})" >&2
+	echo "ERROR: timed out waiting for synchronous litestream sync of ${db_path} (last txid=${txid})" >&2
 	return 1
 }
 
@@ -322,8 +335,8 @@ EOF
 LITESTREAM_PID=$!
 wait_socket "$PRIMARY_SOCK" "$LITESTREAM_PID"
 
-TX_MAIN_1="$(sync_and_wait_txid_gt "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite" 0)"
-TX_VEC_1="$(sync_and_wait_txid_gt "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/vectors/vectors.sqlite" 0)"
+sync_wait_txid "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite" >/dev/null
+sync_wait_txid "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/vectors/vectors.sqlite" >/dev/null
 
 # Perform live mutations + online VACUUM INTO backup while Litestream replicates.
 printf 'encrypted-v2-live\n' | "$SNOWY_BIN" s3 --addr "$PRIMARY_URL" --access-key "$PRIMARY_AK" --secret-key "$PRIMARY_SK" \
@@ -338,8 +351,8 @@ done
 	--key "doc#2" --vector '[0.1, 0.9, 0.0]' --object-key "secret.txt" --metadata '{"phase":"live"}' >/dev/null
 "$SNOWY_BIN" --addr "$PRIMARY_URL" --token "$PRIMARY_TOKEN" backup create -o json >/dev/null
 
-TX_MAIN_2="$(sync_and_wait_txid_gt "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite" "$TX_MAIN_1")"
-TX_VEC_2="$(sync_and_wait_txid_gt "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/vectors/vectors.sqlite" "$TX_VEC_1")"
+TX_MAIN_2="$(sync_wait_txid "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite")"
+TX_VEC_2="$(sync_wait_txid "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/vectors/vectors.sqlite")"
 echo "Scenario 1 replicated cleanly: snowy.sqlite txid=${TX_MAIN_2}, vectors.sqlite txid=${TX_VEC_2}"
 
 # Stop Primary while Litestream still holds WAL read locks — MUST exit 0 cleanly!
@@ -389,20 +402,24 @@ echo "=== Scenario 2: PITR rollback by TXID and post-restore Litestream resume =
 LITESTREAM_PID=$!
 wait_socket "$PRIMARY_SOCK" "$LITESTREAM_PID"
 
-# Wait for Litestream to publish the post-restore baseline snapshot BEFORE writing before-pitr.txt
-# so PITR_TXID is guaranteed to include before-pitr.txt.
-TX_BASELINE="$(sync_and_wait_txid_gt "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite" "$TX_MAIN_2")"
+# Flush startup sync first, then write before-pitr.txt and synchronously flush
+# to S3 so PITR_TXID is guaranteed to contain before-pitr.txt.
+sync_wait_txid "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite" >/dev/null
 
 printf 'before-pitr\n' | "$SNOWY_BIN" s3 --addr "$PRIMARY_URL" --access-key "$PRIMARY_AK" --secret-key "$PRIMARY_SK" \
 	cp - s3://app-data/before-pitr.txt >/dev/null
-PITR_TXID="$(sync_and_wait_txid_gt "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite" "$TX_BASELINE")"
+PITR_TXID="$(sync_wait_txid "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite")"
 PITR_TXID_HEX="$(printf '%016x' "$PITR_TXID")"
 
 # Mutate after PITR_TXID (accidental bucket + object we will roll back).
 "$SNOWY_BIN" --addr "$PRIMARY_URL" --token "$PRIMARY_TOKEN2" bucket create accidental-bucket --type cas >/dev/null
 printf 'after-pitr\n' | "$SNOWY_BIN" s3 --addr "$PRIMARY_URL" --access-key "$PRIMARY_AK" --secret-key "$PRIMARY_SK" \
 	cp - s3://app-data/after-pitr.txt >/dev/null
-TX_AFTER_PITR="$(sync_and_wait_txid_gt "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite" "$PITR_TXID")"
+TX_AFTER_PITR="$(sync_wait_txid "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite")"
+if (( TX_AFTER_PITR <= PITR_TXID )); then
+	echo "ERROR: expected post-mutation txid (${TX_AFTER_PITR}) > PITR_TXID (${PITR_TXID})" >&2
+	exit 1
+fi
 echo "Recorded PITR target txid=${PITR_TXID_HEX}, post-mutation txid=${TX_AFTER_PITR}"
 
 stop_primary_expect_clean
@@ -431,16 +448,16 @@ if "$SNOWY_BIN" --addr "$PRIMARY_URL" --token "$PRIMARY_TOKEN3" bucket get accid
 	exit 1
 fi
 
-# Resume Litestream with .snowy.sqlite-litestream left intact; wait for its
-# post-rollback baseline snapshot before writing post-resume.txt.
+# Resume Litestream with .snowy.sqlite-litestream left intact; flush startup
+# sync, upload post-resume.txt, and synchronously flush it to S3.
 "$LITESTREAM_BIN" replicate -config "$PRIMARY_CFG" >"${WORK_DIR}/litestream-3.log" 2>&1 &
 LITESTREAM_PID=$!
 wait_socket "$PRIMARY_SOCK" "$LITESTREAM_PID"
 
-TX_RESUME_BASE="$(sync_and_wait_txid_gt "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite" "$TX_AFTER_PITR")"
+sync_wait_txid "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite" >/dev/null
 printf 'post-resume-write\n' | "$SNOWY_BIN" s3 --addr "$PRIMARY_URL" --access-key "$PRIMARY_AK" --secret-key "$PRIMARY_SK" \
 	cp - s3://app-data/post-resume.txt >/dev/null
-TX_POST_RESUME="$(sync_and_wait_txid_gt "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite" "$TX_RESUME_BASE")"
+TX_POST_RESUME="$(sync_wait_txid "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite")"
 
 # Confirm the latest Litestream restore captures post-resume.txt and both versions of secret.txt.
 "$LITESTREAM_BIN" restore -config "$PRIMARY_CFG" -o "${WORK_DIR}/recovered-post-resume.sqlite" -integrity-check full "${PRIMARY_DATA}/db/snowy.sqlite"
@@ -517,7 +534,7 @@ EOF
 "$LITESTREAM_BIN" replicate -config "$LAZY_CFG" >"${WORK_DIR}/litestream-lazy.log" 2>&1 &
 LAZY_LS_PID=$!
 wait_socket "$LAZY_SOCK" "$LAZY_LS_PID"
-sync_and_wait_txid_gt "$LAZY_SOCK" "$LAZY_CFG" "${LAZY_DATA}/db/snowy.sqlite" 0 >/dev/null
+sync_wait_txid "$LAZY_SOCK" "$LAZY_CFG" "${LAZY_DATA}/db/snowy.sqlite" >/dev/null
 
 LAZY_TOKEN="$(curl -fsS -X POST "${LAZY_URL}/snowy/api/v1/login" \
 	-H "Content-Type: application/json" \
@@ -528,7 +545,7 @@ LAZY_TOKEN="$(curl -fsS -X POST "${LAZY_URL}/snowy/api/v1/login" \
 "$SNOWY_BIN" --addr "$LAZY_URL" --token "$LAZY_TOKEN" bucket vectors put lazy-docs \
 	--key "lazy#1" --vector '[0.0, 0.0, 1.0]' --metadata '{"lazy":true}' >/dev/null
 
-LAZY_VEC_TXID="$(sync_and_wait_txid_gt "$LAZY_SOCK" "$LAZY_CFG" "${LAZY_DATA}/vectors/vectors.sqlite" 0)"
+LAZY_VEC_TXID="$(sync_wait_txid "$LAZY_SOCK" "$LAZY_CFG" "${LAZY_DATA}/vectors/vectors.sqlite")"
 "$LITESTREAM_BIN" restore -config "$LAZY_CFG" -o "${WORK_DIR}/recovered-lazy-vectors.sqlite" -integrity-check full "${LAZY_DATA}/vectors/vectors.sqlite"
 
 "$PYTHON_BIN" - "${WORK_DIR}/recovered-lazy-vectors.sqlite" <<'PY'
