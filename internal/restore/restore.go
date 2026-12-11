@@ -59,19 +59,19 @@ type Options struct {
 
 // Summary reports the actions taken during an offline restore and reconciliation run.
 type Summary struct {
-	RunID                  string `json:"run_id,omitempty"`
-	BackupPath             string `json:"backup_path"`
-	PrunedBlobs            int64  `json:"pruned_blobs"`
-	PrunedObjects          int64  `json:"pruned_objects"`
-	PrunedUploads          int64  `json:"pruned_uploads"`
-	IndexedFiletreeObjects int64  `json:"indexed_filetree_objects"`
-	UpdatedFiletreeObjects int64  `json:"updated_filetree_objects"`
-	ResetMemoryBuckets     int64  `json:"reset_memory_buckets"`
-	ReconciledBuckets      int64  `json:"reconciled_buckets"`
-	ClearedJobs            int64  `json:"cleared_jobs,omitempty"`
-	ClearedWorkflowRuns    int64  `json:"cleared_workflow_runs,omitempty"`
-	PrunedVectorIndexes    int64  `json:"pruned_vector_indexes,omitempty"`
-	PreservedVectorIndexes int64  `json:"preserved_vector_indexes,omitempty"`
+	RunID                  string `json:"run_id,omitempty" yaml:"run_id,omitempty"`
+	BackupPath             string `json:"backup_path" yaml:"backup_path"`
+	PrunedBlobs            int64  `json:"pruned_blobs" yaml:"pruned_blobs"`
+	PrunedObjects          int64  `json:"pruned_objects" yaml:"pruned_objects"`
+	PrunedUploads          int64  `json:"pruned_uploads" yaml:"pruned_uploads"`
+	IndexedFiletreeObjects int64  `json:"indexed_filetree_objects" yaml:"indexed_filetree_objects"`
+	UpdatedFiletreeObjects int64  `json:"updated_filetree_objects" yaml:"updated_filetree_objects"`
+	ResetMemoryBuckets     int64  `json:"reset_memory_buckets" yaml:"reset_memory_buckets"`
+	ReconciledBuckets      int64  `json:"reconciled_buckets" yaml:"reconciled_buckets"`
+	ClearedJobs            int64  `json:"cleared_jobs,omitempty" yaml:"cleared_jobs,omitempty"`
+	ClearedWorkflowRuns    int64  `json:"cleared_workflow_runs,omitempty" yaml:"cleared_workflow_runs,omitempty"`
+	PrunedVectorIndexes    int64  `json:"pruned_vector_indexes,omitempty" yaml:"pruned_vector_indexes,omitempty"`
+	PreservedVectorIndexes int64  `json:"preserved_vector_indexes,omitempty" yaml:"preserved_vector_indexes,omitempty"`
 }
 
 // String renders a concise human-readable recovery summary for CLI output.

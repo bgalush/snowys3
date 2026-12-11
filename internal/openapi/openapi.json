@@ -1473,9 +1473,19 @@
             "name": "user",
             "in": "query",
             "required": false,
-            "description": "Filter credentials by owning username",
+            "description": "Filter credentials by owning username (defaults to caller's own keys; admin/auditor only for other users). Cannot be combined with all=true.",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "all",
+            "in": "query",
+            "required": false,
+            "description": "List S3 credentials across all users (admin/auditor only). Cannot be combined with user.",
+            "schema": {
+              "type": "boolean",
+              "default": false
             }
           },
           {
@@ -1658,7 +1668,7 @@
     "/snowy/api/v1/keys/{key}": {
       "get": {
         "operationId": "getS3Key",
-        "summary": "Get an S3 credential by access_key_id",
+        "summary": "Get an S3 credential by access_key_id or per-user name",
         "security": [
           {
             "bearerAuth": []
@@ -1669,7 +1679,16 @@
             "name": "key",
             "in": "path",
             "required": true,
-            "description": "S3 access_key_id",
+            "description": "S3 access_key_id or per-user key name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "description": "Target principal username when resolving by key name (admin/auditor only for other users)",
             "schema": {
               "type": "string"
             }
@@ -1730,7 +1749,7 @@
       },
       "patch": {
         "operationId": "updateS3Key",
-        "summary": "Update an S3 credential by access_key_id",
+        "summary": "Update an S3 credential by access_key_id or per-user name",
         "security": [
           {
             "bearerAuth": []
@@ -1741,7 +1760,16 @@
             "name": "key",
             "in": "path",
             "required": true,
-            "description": "S3 access_key_id",
+            "description": "S3 access_key_id or per-user key name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "description": "Target principal username when resolving by key name (admin only for other users)",
             "schema": {
               "type": "string"
             }
@@ -1832,7 +1860,7 @@
       },
       "delete": {
         "operationId": "deleteS3Key",
-        "summary": "Revoke and delete an S3 credential by access_key_id",
+        "summary": "Revoke and delete an S3 credential by access_key_id or per-user name",
         "security": [
           {
             "bearerAuth": []
@@ -1843,7 +1871,16 @@
             "name": "key",
             "in": "path",
             "required": true,
-            "description": "S3 access_key_id",
+            "description": "S3 access_key_id or per-user key name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "description": "Target principal username when resolving by key name (admin only for other users)",
             "schema": {
               "type": "string"
             }
@@ -7018,6 +7055,7 @@
         "type": "object",
         "required": [
           "user_id",
+          "username",
           "name",
           "access_key_id",
           "grants",
@@ -7031,6 +7069,9 @@
           "user_id": {
             "type": "integer",
             "format": "int64"
+          },
+          "username": {
+            "type": "string"
           },
           "name": {
             "type": "string"

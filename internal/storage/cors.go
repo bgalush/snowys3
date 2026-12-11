@@ -22,14 +22,14 @@ const (
 )
 
 // CORSRule represents a single S3 bucket CORS rule, shared between S3 XML <CORSRule>
-// and the Control-Plane Bucket.cors_rules JSON array.
+// and the Control-Plane Bucket.cors_rules JSON/YAML array.
 type CORSRule struct {
-	ID             string   `xml:"ID,omitempty" json:"ID,omitempty" yaml:"id,omitempty"`
-	AllowedOrigins []string `xml:"AllowedOrigin" json:"AllowedOrigins" yaml:"allowed_origins"`
-	AllowedMethods []string `xml:"AllowedMethod" json:"AllowedMethods" yaml:"allowed_methods"`
-	AllowedHeaders []string `xml:"AllowedHeader,omitempty" json:"AllowedHeaders,omitempty" yaml:"allowed_headers,omitempty"`
-	ExposeHeaders  []string `xml:"ExposeHeader,omitempty" json:"ExposeHeaders,omitempty" yaml:"expose_headers,omitempty"`
-	MaxAgeSeconds  *int     `xml:"MaxAgeSeconds,omitempty" json:"MaxAgeSeconds,omitempty" yaml:"max_age_seconds,omitempty"`
+	ID             string   `xml:"ID,omitempty" json:"ID,omitempty" yaml:"ID,omitempty"`
+	AllowedOrigins []string `xml:"AllowedOrigin" json:"AllowedOrigins" yaml:"AllowedOrigins"`
+	AllowedMethods []string `xml:"AllowedMethod" json:"AllowedMethods" yaml:"AllowedMethods"`
+	AllowedHeaders []string `xml:"AllowedHeader,omitempty" json:"AllowedHeaders,omitempty" yaml:"AllowedHeaders,omitempty"`
+	ExposeHeaders  []string `xml:"ExposeHeader,omitempty" json:"ExposeHeaders,omitempty" yaml:"ExposeHeaders,omitempty"`
+	MaxAgeSeconds  *int     `xml:"MaxAgeSeconds,omitempty" json:"MaxAgeSeconds,omitempty" yaml:"MaxAgeSeconds,omitempty"`
 }
 
 // ValidateCORSRules validates a non-empty slice of S3 CORS rules (1..100 rules).
