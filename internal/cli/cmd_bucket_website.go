@@ -47,7 +47,7 @@ func newBucketWebsiteGetCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "get <bucket>",
 		Short: "Show Static Website Hosting configuration for a bucket",
-		Long:  "Fetch a bucket's static website hosting configuration via GET /snowy/api/v1/buckets/{bucket}/website.",
+		Long:  "Show a bucket's static website hosting configuration.",
 		Example: "  snowy bucket website get docs\n" +
 			"  snowy bucket website get docs -o json",
 		Args:              cobra.ExactArgs(1),
@@ -84,7 +84,7 @@ func newBucketWebsiteSetCmd() *cobra.Command {
 		Use:   "set <bucket>",
 		Short: "Configure Static Website Hosting on a bucket",
 		Long: "Configure static website index/error documents, full-bucket redirects, or a JSON\n" +
-			"website document (including routing rules) via PUT /snowy/api/v1/buckets/{bucket}/website.",
+			"website document (including routing rules).",
 		Example: "  snowy bucket website set docs --index index.html --error 404.html\n" +
 			"  snowy bucket website set legacy --redirect-all-host docs.example --redirect-all-protocol https\n" +
 			"  snowy bucket website set docs -f website.json",
@@ -125,7 +125,11 @@ func newBucketWebsiteSetCmd() *cobra.Command {
 	cmd.Flags().StringVar(&redirectAllHost, "redirect-all-host", "", "Redirect all website requests to this hostname")
 	cmd.Flags().StringVar(&redirectAllProtocol, "redirect-all-protocol", "", "Protocol for --redirect-all-host (http or https)")
 	cmd.Flags().StringVarP(&configFile, "file", "f", "", "Path to a JSON website configuration file (or '-' for stdin)")
+	_ = cmd.RegisterFlagCompletionFunc("index", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("error", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("redirect-all-host", cobra.NoFileCompletions)
 	_ = cmd.RegisterFlagCompletionFunc("redirect-all-protocol", completeRedirectProtocols)
+	_ = cmd.MarkFlagFilename("file", "json")
 	return cmd
 }
 
@@ -216,7 +220,7 @@ func newBucketWebsiteDeleteCmd() *cobra.Command {
 		Use:     "delete <bucket>",
 		Aliases: []string{"rm"},
 		Short:   "Remove Static Website Hosting configuration from a bucket",
-		Long:    "Remove static website hosting configuration from a bucket via DELETE /snowy/api/v1/buckets/{bucket}/website.",
+		Long:    "Remove static website hosting configuration from a bucket.",
 		Example: "  snowy bucket website delete docs -y\n" +
 			"  snowy bucket website rm docs -y -o json",
 		Args:              cobra.ExactArgs(1),

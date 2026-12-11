@@ -18,7 +18,7 @@ type apiBucketEncryption struct {
 func newBucketEncryptionCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "encryption",
-		Short: "Manage default S3 server-side encryption (SSE-S3) on a bucket",
+		Short: "Manage default S3 server-side encryption on a bucket",
 		Long:  "Inspect, enable, or disable default AES256 (SSE-S3) server-side encryption on a bucket via the Control Plane.",
 		Example: "  snowy bucket encryption enable vault\n" +
 			"  snowy bucket encryption get vault\n" +
@@ -35,8 +35,8 @@ func newBucketEncryptionCmd() *cobra.Command {
 func newBucketEncryptionGetCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "get <bucket>",
-		Short: "Show default server-side encryption configuration for a bucket",
-		Long:  "Fetch a bucket's default server-side encryption algorithm via GET /snowy/api/v1/buckets/{bucket}/encryption.",
+		Short: "Show default server-side encryption for a bucket",
+		Long:  "Show a bucket's default server-side encryption algorithm configured on the Control Plane.",
 		Example: "  snowy bucket encryption get vault\n" +
 			"  snowy bucket encryption get vault -o json",
 		Args:              cobra.ExactArgs(1),
@@ -63,8 +63,8 @@ func newBucketEncryptionGetCmd() *cobra.Command {
 func newBucketEncryptionEnableCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "enable <bucket>",
-		Short: "Enable default AES256 (SSE-S3) server-side encryption on a bucket",
-		Long:  "Configure default AES256 (SSE-S3) encryption for new uploads on a bucket via PUT /snowy/api/v1/buckets/{bucket}/encryption.",
+		Short: "Enable default AES256 (SSE-S3) encryption on a bucket",
+		Long:  "Configure default AES256 (SSE-S3) server-side encryption for new object uploads on a bucket.",
 		Example: "  snowy bucket encryption enable vault\n" +
 			"  snowy bucket encryption enable vault -o json",
 		Args:              cobra.ExactArgs(1),
@@ -94,8 +94,8 @@ func newBucketEncryptionDisableCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "disable <bucket>",
 		Aliases: []string{"delete", "rm"},
-		Short:   "Disable and remove default server-side encryption configuration on a bucket",
-		Long:    "Remove default SSE-S3 encryption from a bucket via DELETE /snowy/api/v1/buckets/{bucket}/encryption (existing encrypted objects remain readable).",
+		Short:   "Disable default server-side encryption on a bucket",
+		Long:    "Remove default SSE-S3 server-side encryption from a bucket. Existing encrypted objects remain readable.",
 		Example: "  snowy bucket encryption disable vault -y\n" +
 			"  snowy bucket encryption delete vault -y -o json",
 		Args:              cobra.ExactArgs(1),
