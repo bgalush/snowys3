@@ -1,10 +1,18 @@
 package cli
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -37,6 +45,59 @@ type authSessionResponse struct {
 	Token     string   `json:"token" yaml:"token"`
 	TokenInfo apiToken `json:"token_info" yaml:"token_info"`
 }
+
+type alreadyLoggedInResponse struct {
+	Status  string  `json:"status" yaml:"status"`
+	User    apiUser `json:"user" yaml:"user"`
+	Profile string  `json:"profile" yaml:"profile"`
+	Addr    string  `json:"addr" yaml:"addr"`
+}
+
+type deviceStartRequest struct {
+	TokenName   string `json:"token_name,omitempty"`
+	ExpiresAt   string `json:"expires_at,omitempty"`
+	ClientLabel string `json:"client_label,omitempty"`
+}
+
+type deviceStartResponse struct {
+	DeviceCode              string `json:"device_code"`
+	UserCode                string `json:"user_code"`
+	VerificationURI         string `json:"verification_uri"`
+	VerificationURIComplete string `json:"verification_uri_complete"`
+	ExpiresIn               int    `json:"expires_in"`
+	Interval                int    `json:"interval"`
+}
+
+type devicePollStatusBody struct {
+	Status   string `json:"status"`
+	Interval int    `json:"interval"`
+	Message  string `json:"message"`
+}
+
+type devicePollOutcome struct {
+	pending    bool
+	slowDown   bool
+	interval   int
+	retryAfter int
+	session    authSessionResponse
+}
+
+type loginOptions struct {
+	username    string
+	password    string
+	tokenName   string
+	expires     string
+	profileName string
+	noSave      bool
+	saveTLS     bool
+	force       bool
+	noBrowser   bool
+}
+
+const (
+	defaultDevicePollSeconds = 2
+	maxDevicePollBackoffSec  = 30
+)
 
 type apiScrubberSummary struct {
 	State             string  `json:"state" yaml:"state"`
@@ -154,95 +215,497 @@ func newInitCmd() *cobra.Command {
 }
 
 func newLoginCmd() *cobra.Command {
-	var username, password, tokenName, expires string
-	var noSave, saveTLS bool
+	var opts loginOptions
 
 	cmd := &cobra.Command{
 		Use:   "login",
 		Short: "Authenticate with SnowyS3 and store a Control-Plane Bearer token",
-		Long: "Authenticate a human principal with username and password to mint a\n" +
-			"Control-Plane Bearer token.\n\n" +
+		Long: "Authenticate a human principal to mint a Control-Plane Bearer token.\n\n" +
+			"By default (without --username or --password), snowy uses the browser device\n" +
+			"login flow. If the target profile already holds a valid token for the same\n" +
+			"server address, snowy verifies it via /whoami and exits immediately unless\n" +
+			"--force, --no-save, --token-name, or --expires is passed.\n\n" +
+			"Pass --no-browser in headless, container, or SSH environments to print the\n" +
+			"verification URL and one-time code without launching a local browser. Pass\n" +
+			"--username and --password for direct scripted authentication.\n\n" +
 			"Unless --no-save is passed, the server address and token are written to the\n" +
 			"selected (or default) profile in profiles.yaml. One-off --ca-cert and --insecure\n" +
 			"flags are not persisted unless --save-tls is passed.",
-		Example: "  # Interactive login against a local server\n" +
-			"  snowy login --addr http://127.0.0.1:9000 --username admin\n\n" +
-			"  # Mint a 24h CI token without modifying profiles.yaml\n" +
+		Example: "  # Interactive browser login against a local server\n" +
+			"  snowy login --addr http://127.0.0.1:9000\n\n" +
+			"  # Headless or SSH device login without launching a local browser\n" +
+			"  snowy login --addr https://s3.example --no-browser\n\n" +
+			"  # Force a fresh token even when the active profile token is still valid\n" +
+			"  snowy login --force\n\n" +
+			"  # Mint a 24h CI token directly without modifying profiles.yaml\n" +
 			"  snowy login --addr https://s3.example --username ci --password \"$PASS\" \\\n" +
 			"    --token-name ci-run --expires 24h --no-save -q",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := resolveClientConfigFromCmd(cmd, true)
-			if err != nil {
-				return err
-			}
-			profileName := cfg.ProfileName
-			if profileName == "" {
-				profileName = "default"
-			}
-			if !naming.ValidResourceSlug(profileName) {
-				return usageErrorf("invalid profile name %q", profileName)
-			}
-
-			if strings.TrimSpace(username) == "" {
-				username, err = promptLine(cmd, "Username")
-				if err != nil {
-					return usageError("--username is required in non-interactive mode")
-				}
-			}
-			if password == "" {
-				password, err = promptSecret(cmd, "Password")
-				if err != nil {
-					return usageError("--password is required in non-interactive mode")
-				}
-			}
-
-			expAt, err := parseExpiresFlag(expires)
-			if err != nil {
-				return usageError(err.Error())
-			}
-
-			client, err := NewControlPlaneClient(cfg)
-			if err != nil {
-				return err
-			}
-
-			payload := map[string]any{
-				"username": strings.TrimSpace(username),
-				"password": password,
-			}
-			if strings.TrimSpace(tokenName) != "" {
-				payload["token_name"] = strings.TrimSpace(tokenName)
-			}
-			if expAt != nil {
-				payload["expires_at"] = *expAt
-			}
-
-			var resp authSessionResponse
-			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/login", payload, &resp); err != nil {
-				return err
-			}
-
-			savedProfile := ""
-			if !noSave {
-				if err := saveSessionProfile(lookupEnv(cmd), profileName, cfg, resp.Token, saveTLS); err != nil {
-					return err
-				}
-				savedProfile = profileName
-			}
-
-			return renderAuthSession(cmd, cfg.Output, cfg.Quiet, resp, cfg.Addr, savedProfile)
+			return runLoginCmd(cmd, opts)
 		},
 	}
 
 	bindClientFlags(cmd, false)
-	cmd.Flags().StringVar(&username, "username", "", "Account username")
-	cmd.Flags().StringVar(&password, "password", "", "Account password")
-	cmd.Flags().StringVar(&tokenName, "token-name", "", "Optional label for the minted API token")
-	cmd.Flags().StringVar(&expires, "expires", "", "Optional token expiration (RFC3339 or duration like 24h, 7d)")
-	cmd.Flags().BoolVar(&noSave, "no-save", false, "Do not save session token to profiles.yaml")
-	cmd.Flags().BoolVar(&saveTLS, "save-tls", false, "Persist --ca-cert and --insecure settings into profiles.yaml")
+	cmd.Flags().StringVar(&opts.username, "username", "", "Account username (uses direct password login)")
+	cmd.Flags().StringVar(&opts.password, "password", "", "Account password (uses direct password login)")
+	cmd.Flags().StringVar(&opts.tokenName, "token-name", "", "Optional label for the minted API token")
+	cmd.Flags().StringVar(&opts.expires, "expires", "", "Optional token expiration (RFC3339 or duration like 24h, 7d)")
+	cmd.Flags().BoolVar(&opts.noSave, "no-save", false, "Do not save session token to profiles.yaml")
+	cmd.Flags().BoolVar(&opts.saveTLS, "save-tls", false, "Persist --ca-cert and --insecure settings into profiles.yaml")
+	cmd.Flags().BoolVar(&opts.force, "force", false, "Re-authenticate even when the profile already holds a valid token")
+	cmd.Flags().BoolVar(&opts.noBrowser, "no-browser", false, "Print verification URL and code without launching a browser")
 	return cmd
+}
+
+func runLoginCmd(cmd *cobra.Command, opts loginOptions) error {
+	cfg, err := resolveClientConfigFromCmd(cmd, true)
+	if err != nil {
+		return err
+	}
+	profileName := cfg.ProfileName
+	if profileName == "" {
+		profileName = "default"
+	}
+	if !naming.ValidResourceSlug(profileName) {
+		return usageErrorf("invalid profile name %q", profileName)
+	}
+	opts.profileName = profileName
+	opts.tokenName = strings.TrimSpace(opts.tokenName)
+	opts.expires = strings.TrimSpace(opts.expires)
+
+	if opts.tokenName != "" && !naming.ValidResourceSlug(opts.tokenName) {
+		return usageErrorf("invalid --token-name %q: must match ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$", opts.tokenName)
+	}
+
+	expAt, err := parseExpiresFlag(opts.expires)
+	if err != nil {
+		return usageError(err.Error())
+	}
+
+	directPassword := cmd.Flags().Changed("username") ||
+		cmd.Flags().Changed("password") ||
+		strings.TrimSpace(opts.username) != "" ||
+		opts.password != ""
+	if directPassword {
+		return runDirectPasswordLogin(cmd, cfg, opts, expAt)
+	}
+	return runDeviceLogin(cmd, cfg, opts, expAt)
+}
+
+func runDirectPasswordLogin(cmd *cobra.Command, cfg ClientConfig, opts loginOptions, expAt *string) error {
+	username := opts.username
+	password := opts.password
+	var err error
+
+	if strings.TrimSpace(username) == "" {
+		username, err = promptLine(cmd, "Username")
+		if err != nil {
+			return usageError("--username is required in non-interactive mode")
+		}
+	}
+	if password == "" {
+		password, err = promptSecret(cmd, "Password")
+		if err != nil {
+			return usageError("--password is required in non-interactive mode")
+		}
+	}
+
+	client, err := NewControlPlaneClient(cfg)
+	if err != nil {
+		return err
+	}
+
+	payload := map[string]any{
+		"username": strings.TrimSpace(username),
+		"password": password,
+	}
+	if opts.tokenName != "" {
+		payload["token_name"] = opts.tokenName
+	}
+	if expAt != nil {
+		payload["expires_at"] = *expAt
+	}
+
+	var resp authSessionResponse
+	if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/login", payload, &resp); err != nil {
+		return err
+	}
+
+	savedProfile := ""
+	if !opts.noSave {
+		if err := saveSessionProfile(lookupEnv(cmd), opts.profileName, cfg, resp.Token, opts.saveTLS); err != nil {
+			return err
+		}
+		savedProfile = opts.profileName
+	}
+
+	return renderAuthSession(cmd, cfg.Output, cfg.Quiet, resp, cfg.Addr, savedProfile)
+}
+
+func runDeviceLogin(cmd *cobra.Command, cfg ClientConfig, opts loginOptions, expAt *string) error {
+	if cfg.Addr == "" {
+		return usageError("server address is required: pass --addr, set SNOWY_ADDR, or configure a profile")
+	}
+
+	unauthCfg := cfg
+	unauthCfg.Token = ""
+	client, err := NewControlPlaneClient(unauthCfg)
+	if err != nil {
+		return err
+	}
+
+	if shouldTryLoginShortCircuit(opts) {
+		handled, scErr := tryShortCircuitLogin(cmd, cfg, opts.profileName)
+		if scErr != nil {
+			return scErr
+		}
+		if handled {
+			return nil
+		}
+	}
+
+	if !opts.noBrowser && !isInteractiveLoginInput(cmd) {
+		return usageError("interactive browser login requires a TTY; pass --username/--password for scripted login or --no-browser to print a device login URL")
+	}
+
+	baseCtx := cmd.Context()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, stop := signal.NotifyContext(baseCtx, os.Interrupt)
+	defer stop()
+
+	startResp, targetURL, err := startDeviceLogin(ctx, client, opts.tokenName, expAt)
+	if err != nil {
+		return err
+	}
+
+	promptAndOpenDeviceBrowser(cmd, ctx, startResp, targetURL, opts.noBrowser)
+
+	resp, err := pollDeviceLogin(ctx, client, startResp)
+	if err != nil {
+		return err
+	}
+
+	savedProfile := ""
+	if !opts.noSave {
+		if err := saveSessionProfile(lookupEnv(cmd), opts.profileName, cfg, resp.Token, opts.saveTLS); err != nil {
+			return err
+		}
+		savedProfile = opts.profileName
+	}
+
+	return renderAuthSession(cmd, cfg.Output, cfg.Quiet, resp, cfg.Addr, savedProfile)
+}
+
+func shouldTryLoginShortCircuit(opts loginOptions) bool {
+	return !opts.force && !opts.noSave && opts.tokenName == "" && opts.expires == ""
+}
+
+func tryShortCircuitLogin(cmd *cobra.Command, cfg ClientConfig, profileName string) (bool, error) {
+	pf, err := LoadProfiles(lookupEnv(cmd))
+	if err != nil {
+		return false, err
+	}
+	prof, ok := pf.Profiles[profileName]
+	if !ok {
+		return false, nil
+	}
+	savedToken := strings.TrimSpace(prof.Token)
+	savedAddr := strings.TrimRight(strings.TrimSpace(prof.Addr), "/")
+	if savedToken == "" || savedAddr != cfg.Addr {
+		return false, nil
+	}
+
+	probeCfg := cfg
+	probeCfg.Token = savedToken
+	probeClient, err := NewControlPlaneClient(probeCfg)
+	if err != nil {
+		return false, err
+	}
+
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var user apiUser
+	status, err := probeClient.DoJSON(ctx, http.MethodGet, "/snowy/api/v1/whoami", nil, &user)
+	if err == nil {
+		return true, renderAlreadyLoggedIn(cmd, cfg.Output, cfg.Quiet, user, savedToken, profileName, cfg.Addr)
+	}
+	if status == http.StatusUnauthorized {
+		return false, nil
+	}
+	return false, err
+}
+
+func renderAlreadyLoggedIn(cmd *cobra.Command, format OutputFormat, quiet bool, user apiUser, token, profileName, addr string) error {
+	if format != OutputTable {
+		return WriteStructured(cmd.OutOrStdout(), format, alreadyLoggedInResponse{
+			Status:  "already_logged_in",
+			User:    user,
+			Profile: profileName,
+			Addr:    addr,
+		})
+	}
+	if quiet {
+		_, err := fmt.Fprintln(cmd.OutOrStdout(), token)
+		return err
+	}
+	if err := WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
+		{"STATUS", "already_logged_in"},
+		{"USER", user.Username},
+		{"ROLE", user.Role},
+		{"PROFILE", profileName},
+		{"ADDR", addr},
+	}); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintln(cmd.ErrOrStderr(), "Already logged in. Pass --force to re-authenticate.")
+	return err
+}
+
+func startDeviceLogin(ctx context.Context, client *ControlPlaneClient, tokenName string, expAt *string) (deviceStartResponse, string, error) {
+	req := deviceStartRequest{
+		TokenName:   tokenName,
+		ClientLabel: deviceClientLabel(),
+	}
+	if expAt != nil {
+		req.ExpiresAt = *expAt
+	}
+
+	var resp deviceStartResponse
+	status, err := client.DoJSON(ctx, http.MethodPost, "/snowy/api/v1/auth/device", req, &resp)
+	if err != nil {
+		return deviceStartResponse{}, "", err
+	}
+	if status != http.StatusCreated && status != http.StatusOK {
+		return deviceStartResponse{}, "", fmt.Errorf("unexpected HTTP %d starting device login", status)
+	}
+	if strings.TrimSpace(resp.DeviceCode) == "" || strings.TrimSpace(resp.UserCode) == "" {
+		return deviceStartResponse{}, "", errors.New("server returned incomplete device login challenge")
+	}
+
+	rawURL := strings.TrimSpace(resp.VerificationURIComplete)
+	if rawURL == "" {
+		rawURL = strings.TrimSpace(resp.VerificationURI)
+	}
+	targetURL, err := validateBrowserURL(rawURL)
+	if err != nil {
+		return deviceStartResponse{}, "", fmt.Errorf("server returned invalid verification URL: %w", err)
+	}
+	return resp, targetURL, nil
+}
+
+func promptAndOpenDeviceBrowser(cmd *cobra.Command, ctx context.Context, startResp deviceStartResponse, targetURL string, noBrowser bool) {
+	errOut := cmd.ErrOrStderr()
+	switch {
+	case noBrowser:
+		_, _ = fmt.Fprintln(errOut, "Open the following URL in your browser to complete login:")
+		writeDeviceVerificationDetails(errOut, targetURL, startResp.UserCode)
+	case isSSHSession(lookupEnv(cmd)):
+		_, _ = fmt.Fprintln(errOut, "SSH session detected; open the URL in your local browser.")
+		writeDeviceVerificationDetails(errOut, targetURL, startResp.UserCode)
+	default:
+		_, _ = fmt.Fprintln(errOut, "Opening browser to complete login...")
+		writeDeviceVerificationDetails(errOut, targetURL, startResp.UserCode)
+		if err := openBrowser(ctx, targetURL); err != nil {
+			_, _ = fmt.Fprintf(errOut, "Could not open browser automatically (%v). Open the URL above in your browser.\n", err)
+		}
+	}
+	_, _ = fmt.Fprintln(errOut, "Waiting for browser approval...")
+}
+
+func writeDeviceVerificationDetails(errOut io.Writer, targetURL, userCode string) {
+	_, _ = fmt.Fprintf(errOut, "  Verification URL: %s\n", targetURL)
+	_, _ = fmt.Fprintf(errOut, "  One-time code:    %s\n", userCode)
+}
+
+func pollDeviceLogin(ctx context.Context, client *ControlPlaneClient, startResp deviceStartResponse) (authSessionResponse, error) {
+	intervalSec := startResp.Interval
+	if intervalSec <= 0 {
+		intervalSec = defaultDevicePollSeconds
+	}
+
+	for {
+		if err := waitForDevicePoll(ctx, devicePollDuration(ctx, intervalSec)); err != nil {
+			return authSessionResponse{}, fmt.Errorf("login canceled: %w", err)
+		}
+
+		outcome, err := doDeviceTokenPoll(ctx, client, startResp.DeviceCode)
+		if err != nil {
+			if ctx.Err() != nil {
+				return authSessionResponse{}, fmt.Errorf("login canceled: %w", ctx.Err())
+			}
+			return authSessionResponse{}, err
+		}
+
+		if outcome.pending {
+			if outcome.interval > 0 {
+				intervalSec = outcome.interval
+			}
+			continue
+		}
+		if outcome.slowDown {
+			intervalSec = nextSlowDownInterval(intervalSec, outcome.interval, outcome.retryAfter)
+			continue
+		}
+		return outcome.session, nil
+	}
+}
+
+func waitForDevicePoll(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func devicePollDuration(ctx context.Context, seconds int) time.Duration {
+	if seconds <= 0 {
+		seconds = defaultDevicePollSeconds
+	}
+	unit := time.Second
+	if ctx != nil {
+		if custom, ok := ctx.Value(devicePollUnitCtxKey{}).(time.Duration); ok && custom > 0 {
+			unit = custom
+		}
+	}
+	return time.Duration(seconds) * unit
+}
+
+func nextSlowDownInterval(currentSec, bodyInterval, retryAfterSec int) int {
+	if currentSec <= 0 {
+		currentSec = defaultDevicePollSeconds
+	}
+	suggested := max(bodyInterval, retryAfterSec)
+	if suggested > currentSec {
+		return suggested
+	}
+	next := currentSec + 2
+	if next > maxDevicePollBackoffSec {
+		return maxDevicePollBackoffSec
+	}
+	return next
+}
+
+func parseRetryAfterSeconds(raw string, now time.Time) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(s); err == nil {
+		if secs > 0 {
+			return secs
+		}
+		return 0
+	}
+	if t, err := http.ParseTime(s); err == nil {
+		delta := t.Sub(now)
+		if delta <= 0 {
+			return 0
+		}
+		secs := int(delta / time.Second)
+		if delta%time.Second != 0 {
+			secs++
+		}
+		return secs
+	}
+	return 0
+}
+
+func doDeviceTokenPoll(ctx context.Context, client *ControlPlaneClient, deviceCode string) (devicePollOutcome, error) {
+	encoded, err := json.Marshal(map[string]string{"device_code": deviceCode})
+	if err != nil {
+		return devicePollOutcome{}, fmt.Errorf("encode device poll request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.baseURL+"/snowy/api/v1/auth/device/token", bytes.NewReader(encoded))
+	if err != nil {
+		return devicePollOutcome{}, fmt.Errorf("build device poll request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.httpClient.Do(req) //nolint:gosec // G704: operator-configured SnowyS3 server address
+	if err != nil {
+		return devicePollOutcome{}, fmt.Errorf("request POST /snowy/api/v1/auth/device/token: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	return parseDeviceTokenPollResponse(resp)
+}
+
+func parseDeviceTokenPollResponse(resp *http.Response) (devicePollOutcome, error) {
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var session authSessionResponse
+		if err := json.NewDecoder(resp.Body).Decode(&session); err != nil {
+			return devicePollOutcome{}, fmt.Errorf("decode device login response: %w", err)
+		}
+		if strings.TrimSpace(session.Token) == "" {
+			return devicePollOutcome{}, errors.New("server returned empty token in device login response")
+		}
+		return devicePollOutcome{session: session}, nil
+
+	case http.StatusAccepted:
+		body := decodeDevicePollStatus(resp.Body)
+		return devicePollOutcome{pending: true, interval: body.Interval}, nil
+
+	case http.StatusTooManyRequests:
+		body := decodeDevicePollStatus(resp.Body)
+		retryAfter := parseRetryAfterSeconds(resp.Header.Get("Retry-After"), time.Now())
+		return devicePollOutcome{slowDown: true, interval: body.Interval, retryAfter: retryAfter}, nil
+
+	case http.StatusForbidden:
+		body := decodeDevicePollStatus(resp.Body)
+		msg := strings.TrimSpace(body.Message)
+		if msg == "" {
+			msg = "device login request was denied"
+		}
+		return devicePollOutcome{}, &CLIError{
+			ExitCode: ExitAuth,
+			Code:     "forbidden",
+			Status:   http.StatusForbidden,
+			Message:  msg,
+		}
+
+	case http.StatusGone:
+		body := decodeDevicePollStatus(resp.Body)
+		msg := strings.TrimSpace(body.Message)
+		if msg == "" {
+			msg = "device login request expired; run 'snowy login' to try again"
+		}
+		return devicePollOutcome{}, &CLIError{
+			ExitCode: ExitAuth,
+			Code:     "expired",
+			Status:   http.StatusGone,
+			Message:  msg,
+		}
+
+	default:
+		if resp.StatusCode >= 400 {
+			return devicePollOutcome{}, decodeAPIError(resp)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return devicePollOutcome{}, fmt.Errorf("unexpected HTTP %d from device token endpoint", resp.StatusCode)
+	}
+}
+
+func decodeDevicePollStatus(r io.Reader) devicePollStatusBody {
+	raw, _ := io.ReadAll(io.LimitReader(r, 1<<20))
+	var body devicePollStatusBody
+	_ = json.Unmarshal(raw, &body)
+	return body
 }
 
 func newLogoutCmd() *cobra.Command {
