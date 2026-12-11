@@ -314,20 +314,24 @@ def _verify_filters_and_cutoffs(
     )
 
     d1, d2 = float(first_hits[0]["distance"]), float(first_hits[1]["distance"])
-    if d1 < d2:
-        cutoff = (d1 + d2) / 2.0
-        cutoff_hits = state.snowy.api(
-            "POST",
-            f"{INDEX_BASE}/query",
-            state.token,
-            payload={"vector": query_vectors[0], "top_k": 10, "max_distance": cutoff},
-        )["items"]
-        assert_eq(
-            [hit["key"] for hit in cutoff_hits],
-            [SEMANTIC_QUERIES[0].expected_top_key],
-            f"max_distance={cutoff:.4f} cutoff",
+    if not (d1 < d2):
+        raise ConformanceError(
+            f"Expected strictly ascending distances between top-1 and #2 hits, "
+            f"got d1={d1:.4f}, d2={d2:.4f}"
         )
-        print(f"  Verified max_distance={cutoff:.4f} (d1={d1:.4f} < cutoff < d2={d2:.4f})")
+    cutoff = (d1 + d2) / 2.0
+    cutoff_hits = state.snowy.api(
+        "POST",
+        f"{INDEX_BASE}/query",
+        state.token,
+        payload={"vector": query_vectors[0], "top_k": 10, "max_distance": cutoff},
+    )["items"]
+    assert_eq(
+        [hit["key"] for hit in cutoff_hits],
+        [SEMANTIC_QUERIES[0].expected_top_key],
+        f"max_distance={cutoff:.4f} cutoff",
+    )
+    print(f"  Verified max_distance={cutoff:.4f} (d1={d1:.4f} < cutoff < d2={d2:.4f})")
 
     state.snowy.api(
         "POST",

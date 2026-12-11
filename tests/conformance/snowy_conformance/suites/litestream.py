@@ -19,6 +19,7 @@ from typing import Any
 from snowy_conformance.env import (
     DEFAULT_SNOWY_BIN,
     ConformanceError,
+    isolated_env,
     pick_free_ports,
     require_executable,
     resolve_tool,
@@ -46,6 +47,35 @@ class PrimaryContext:
     cfg_path: Path
 
 
+class ProcessRegistry:
+    """Tracks servers and daemons immediately upon construction for safe teardown."""
+
+    def __init__(self, work_dir: Path) -> None:
+        self.work_dir = work_dir
+        self.servers: list[SnowyServer] = []
+        self.daemons: list[LitestreamDaemon] = []
+
+    def add_server(self, server: SnowyServer) -> SnowyServer:
+        self.servers.append(server)
+        return server
+
+    def add_daemon(self, daemon: LitestreamDaemon) -> LitestreamDaemon:
+        self.daemons.append(daemon)
+        return daemon
+
+    def stop_all(self) -> None:
+        for daemon in reversed(self.daemons):
+            daemon.stop()
+        for server in reversed(self.servers):
+            server.stop(expect_clean=False)
+
+    def dump_all_logs(self, tail_lines: int = 60) -> None:
+        for server in self.servers:
+            server.dump_logs(tail_lines=tail_lines)
+        for daemon in self.daemons:
+            daemon.dump_logs(tail_lines=tail_lines)
+
+
 class LitestreamDaemon:
     """Manages a `litestream replicate` subprocess and synchronous TXID helpers."""
 
@@ -56,9 +86,16 @@ class LitestreamDaemon:
         self.cfg_path = cfg_path
         self.sock_path = sock_path
         self.work_dir = work_dir
+        self.home_dir = work_dir / "home"
+        self.xdg_dir = work_dir / "xdg"
+        self.home_dir.mkdir(parents=True, exist_ok=True)
+        self.xdg_dir.mkdir(parents=True, exist_ok=True)
         self.proc: subprocess.Popen[str] | None = None
         self.log_paths: list[Path] = []
         self._start_count = 0
+
+    def _env(self) -> dict[str, str]:
+        return isolated_env(self.home_dir, self.xdg_dir)
 
     def start(self, *, log_prefix: str = "litestream") -> None:
         if self.proc is not None:
@@ -69,6 +106,7 @@ class LitestreamDaemon:
         with log_path.open("w", encoding="utf-8") as log_file:
             self.proc = subprocess.Popen(
                 [str(self.litestream_bin), "replicate", "-config", str(self.cfg_path)],
+                env=self._env(),
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -110,10 +148,13 @@ class LitestreamDaemon:
                 "-json",
                 str(db_path),
             ],
+            env=self._env(),
             capture_output=True,
             text=True,
             check=False,
         )
+        if proc.returncode != 0:
+            return 0
         return parse_max_txid(proc.stdout)
 
     def sync_wait_txid(self, db_path: Path, wall_timeout: float = 30.0) -> int:
@@ -133,6 +174,7 @@ class LitestreamDaemon:
                     str(self.sock_path),
                     str(db_path),
                 ],
+                env=self._env(),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -152,7 +194,7 @@ class LitestreamDaemon:
         if txid_hex is not None:
             cmd.extend(["-txid", txid_hex])
         cmd.extend(["-o", str(output_path), "-integrity-check", "full", str(db_path)])
-        run_checked(cmd)
+        run_checked(cmd, env=self._env())
 
     def dump_logs(self, tail_lines: int = 60) -> None:
         for log_path in self.log_paths:
@@ -165,10 +207,15 @@ class LitestreamDaemon:
 
 
 def parse_txid_value(raw: Any) -> int:
+    if isinstance(raw, bool):
+        return 0
     if isinstance(raw, int):
         return raw
     if isinstance(raw, str) and raw:
-        return int(raw, 16)
+        try:
+            return int(raw, 16)
+        except ValueError:
+            return 0
     return 0
 
 
@@ -176,7 +223,10 @@ def parse_sync_txid(raw: str) -> int:
     text = raw.strip()
     if not text:
         return 0
-    data = json.loads(text)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return 0
     if not isinstance(data, dict):
         return 0
     return parse_txid_value(data.get("txid") or data.get("TXID") or 0)
@@ -186,11 +236,19 @@ def parse_max_txid(raw: str) -> int:
     text = raw.strip()
     if not text:
         return 0
+    items: list[Any] = []
     try:
         parsed = json.loads(text)
         items = parsed if isinstance(parsed, list) else [parsed]
     except json.JSONDecodeError:
-        items = [json.loads(line) for line in text.splitlines() if line.strip()]
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                items.append(json.loads(stripped))
+            except json.JSONDecodeError:
+                continue
     best = 0
     for item in items:
         if isinstance(item, dict):
@@ -243,18 +301,22 @@ def _remove_if_exists(path: Path) -> None:
         path.unlink()
 
 
-def _setup_target(snowy_bin: Path, work_dir: Path, port: int) -> tuple[SnowyServer, S3Credentials]:
+def _setup_target(
+    snowy_bin: Path, registry: ProcessRegistry, port: int
+) -> tuple[SnowyServer, S3Credentials]:
     addr = f"127.0.0.1:{port}"
     print(f"=== Setup: Starting SnowyS3 #2 (Backup Target --dev) on {addr} ===")
-    target = SnowyServer(
-        SnowyServerSpec(
-            snowy_bin=snowy_bin,
-            work_dir=work_dir,
-            listen_addr=addr,
-            admin_username="target-admin",
-            admin_password="target-password-12345",
-            dev=True,
-            log_prefix="target",
+    target = registry.add_server(
+        SnowyServer(
+            SnowyServerSpec(
+                snowy_bin=snowy_bin,
+                work_dir=registry.work_dir,
+                listen_addr=addr,
+                admin_username="target-admin",
+                admin_password="target-password-12345",
+                dev=True,
+                log_prefix="target",
+            )
         )
     )
     target.start()
@@ -270,24 +332,27 @@ def _setup_target(snowy_bin: Path, work_dir: Path, port: int) -> tuple[SnowyServ
 
 def _seed_primary(
     snowy_bin: Path,
-    work_dir: Path,
+    registry: ProcessRegistry,
     port: int,
     target_url: str,
     target_creds: S3Credentials,
 ) -> PrimaryContext:
+    work_dir = registry.work_dir
     data_dir = work_dir / "primary-data"
     sock_path = work_dir / "ls1.sock"
     cfg_path = work_dir / "litestream-primary.yml"
-    primary = SnowyServer(
-        SnowyServerSpec(
-            snowy_bin=snowy_bin,
-            work_dir=work_dir,
-            listen_addr=f"127.0.0.1:{port}",
-            admin_username="primary-admin",
-            admin_password="primary-password-12345",
-            data_dir=data_dir,
-            master_key=MASTER_KEY,
-            log_prefix="primary",
+    primary = registry.add_server(
+        SnowyServer(
+            SnowyServerSpec(
+                snowy_bin=snowy_bin,
+                work_dir=work_dir,
+                listen_addr=f"127.0.0.1:{port}",
+                admin_username="primary-admin",
+                admin_password="primary-password-12345",
+                data_dir=data_dir,
+                master_key=MASTER_KEY,
+                log_prefix="primary",
+            )
         )
     )
     primary.start()
@@ -540,27 +605,32 @@ def _assert_post_resume_sqlite(db_path: Path) -> None:
 
 def _run_scenario_3(
     cfg: LitestreamConfig,
-    work_dir: Path,
+    registry: ProcessRegistry,
     lazy_port: int,
     target_url: str,
     target_creds: S3Credentials,
-) -> tuple[SnowyServer, LitestreamDaemon]:
+) -> None:
     print("=== Scenario 3: Lazy vectors/vectors.sqlite pickup under live Litestream ===")
+    work_dir = registry.work_dir
     lazy_data = work_dir / "lazy-data"
     lazy_sock = work_dir / "ls-lazy.sock"
     lazy_cfg = work_dir / "litestream-lazy.yml"
-    lazy_server = SnowyServer(
-        SnowyServerSpec(
-            snowy_bin=cfg.snowy_bin,
-            work_dir=work_dir,
-            listen_addr=f"127.0.0.1:{lazy_port}",
-            admin_username="lazy-admin",
-            admin_password="lazy-password-12345",
-            data_dir=lazy_data,
-            log_prefix="lazy-primary",
+    lazy_server = registry.add_server(
+        SnowyServer(
+            SnowyServerSpec(
+                snowy_bin=cfg.snowy_bin,
+                work_dir=work_dir,
+                listen_addr=f"127.0.0.1:{lazy_port}",
+                admin_username="lazy-admin",
+                admin_password="lazy-password-12345",
+                data_dir=lazy_data,
+                log_prefix="lazy-primary",
+            )
         )
     )
-    lazy_daemon = LitestreamDaemon(cfg.litestream_bin, lazy_cfg, lazy_sock, work_dir)
+    lazy_daemon = registry.add_daemon(
+        LitestreamDaemon(cfg.litestream_bin, lazy_cfg, lazy_sock, work_dir)
+    )
     lazy_server.start()
     if (lazy_data / "vectors" / "vectors.sqlite").exists():
         raise ConformanceError("Expected lazy vectors.sqlite not to exist on fresh server boot")
@@ -621,54 +691,47 @@ def _run_scenario_3(
     lazy_server.stop(expect_clean=True)
     lazy_daemon.stop()
     print(f"PASS: Scenario 3 verified (lazy vectors.sqlite txid={vec_txid} restored cleanly).")
-    return lazy_server, lazy_daemon
 
 
 def run(cfg: LitestreamConfig) -> None:
     require_executable(cfg.snowy_bin, "build with: mise run build")
-    ls_version = run_checked([str(cfg.litestream_bin), "version"]).strip()
-    print(f"Using snowy={cfg.snowy_bin}, litestream={cfg.litestream_bin} ({ls_version})")
-
     # Keep work_dir path short so Unix domain sockets stay well below macOS's 104-byte limit.
     work_dir = Path(tempfile.mkdtemp(prefix="snowy-ls."))
-    target_port, primary_port, lazy_port = pick_free_ports(3)
-    servers: list[SnowyServer] = []
-    daemons: list[LitestreamDaemon] = []
+    home_dir = work_dir / "home"
+    xdg_dir = work_dir / "xdg"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    xdg_dir.mkdir(parents=True, exist_ok=True)
+    registry = ProcessRegistry(work_dir)
     failed = False
     try:
-        target, target_creds = _setup_target(cfg.snowy_bin, work_dir, target_port)
-        servers.append(target)
+        ls_version = run_checked(
+            [str(cfg.litestream_bin), "version"],
+            env=isolated_env(home_dir, xdg_dir),
+        ).strip()
+        print(f"Using snowy={cfg.snowy_bin}, litestream={cfg.litestream_bin} ({ls_version})")
 
+        target_port, primary_port, lazy_port = pick_free_ports(3)
+        target, target_creds = _setup_target(cfg.snowy_bin, registry, target_port)
         primary_ctx = _seed_primary(
-            cfg.snowy_bin, work_dir, primary_port, target.base_url, target_creds
+            cfg.snowy_bin, registry, primary_port, target.base_url, target_creds
         )
-        servers.append(primary_ctx.snowy)
-        primary_daemon = LitestreamDaemon(
-            cfg.litestream_bin, primary_ctx.cfg_path, primary_ctx.sock_path, work_dir
+        primary_daemon = registry.add_daemon(
+            LitestreamDaemon(
+                cfg.litestream_bin, primary_ctx.cfg_path, primary_ctx.sock_path, work_dir
+            )
         )
-        daemons.append(primary_daemon)
 
         token2 = _run_scenario_1(primary_ctx, primary_daemon, work_dir)
         _run_scenario_2(primary_ctx, token2, primary_daemon, work_dir)
-        lazy_server, lazy_daemon = _run_scenario_3(
-            cfg, work_dir, lazy_port, target.base_url, target_creds
-        )
-        servers.append(lazy_server)
-        daemons.append(lazy_daemon)
+        _run_scenario_3(cfg, registry, lazy_port, target.base_url, target_creds)
         print("ALL LITESTREAM E2E SCENARIOS PASSED!")
     except BaseException:
         failed = True
         raise
     finally:
-        for daemon in reversed(daemons):
-            daemon.stop()
-        for server in reversed(servers):
-            server.stop(expect_clean=False)
+        registry.stop_all()
         if failed:
-            for server in servers:
-                server.dump_logs(tail_lines=60)
-            for daemon in daemons:
-                daemon.dump_logs(tail_lines=60)
+            registry.dump_all_logs(tail_lines=60)
         shutil.rmtree(work_dir, ignore_errors=True)
 
 

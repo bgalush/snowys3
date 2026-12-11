@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from snowy_conformance.env import CONFORMANCE_DIR, ConformanceError, load_dotenv
+from snowy_conformance.env import CONFORMANCE_DIR, ConformanceError, load_dotenv, redact_command
 from snowy_conformance.suites.ceph_exclusions import (
     build_exclusion_expr,
     collect_exact_deselects,
@@ -38,6 +38,28 @@ class DotEnvTests(unittest.TestCase):
                 self.assertEqual(os.environ["TEST_DOTENV_B"], "double-val")
                 self.assertEqual(os.environ["TEST_DOTENV_EXISTING"], "from-env")
 
+    def test_redact_command_masks_sensitive_flags(self) -> None:
+        cmd = [
+            "snowy",
+            "--token",
+            "snowy_tok_supersecret",
+            "s3",
+            "--secret-key=my-secret-key",
+            "--password",
+            "hunter2",
+            "--api-key=sk-live-123",
+            "ls",
+            "s3://bucket",
+        ]
+        rendered = redact_command(cmd)
+        for secret in ("snowy_tok_supersecret", "my-secret-key", "hunter2", "sk-live-123"):
+            self.assertNotIn(secret, rendered)
+        self.assertIn("--token <redacted>", rendered)
+        self.assertIn("--secret-key=<redacted>", rendered)
+        self.assertIn("--password <redacted>", rendered)
+        self.assertIn("--api-key=<redacted>", rendered)
+        self.assertIn("s3://bucket", rendered)
+
 
 class LitestreamTXIDTests(unittest.TestCase):
     def test_parse_sync_and_max_txid_formats(self) -> None:
@@ -47,6 +69,13 @@ class LitestreamTXIDTests(unittest.TestCase):
         ndjson = '{"max_txid": "0000000000000005"}\n{"MaxTXID": "00000000000000ff"}\n'
         self.assertEqual(parse_max_txid(ndjson), 0xFF)
         self.assertEqual(parse_max_txid('[{"max_txid": 7}, {"max_txid": 19}]'), 19)
+
+    def test_txid_parsers_tolerate_malformed_output(self) -> None:
+        self.assertEqual(parse_sync_txid("not-json"), 0)
+        self.assertEqual(parse_sync_txid('{"txid": "not-hex"}'), 0)
+        self.assertEqual(parse_sync_txid('{"txid": true}'), 0)
+        self.assertEqual(parse_max_txid('not-json\n{"max_txid": "0a"}\n'), 0x0A)
+        self.assertEqual(parse_max_txid("garbage only"), 0)
 
 
 class TigrisRatchetTests(unittest.TestCase):

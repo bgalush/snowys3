@@ -145,6 +145,32 @@ def git_shallow_checkout(repo_url: str, ref: str, dest: Path) -> str:
     return run_checked([str(git_bin), "-C", str(dest), "rev-parse", "HEAD"]).strip()
 
 
+SENSITIVE_FLAGS: frozenset[str] = frozenset({"--token", "--secret-key", "--password", "--api-key"})
+
+
+def redact_command(cmd: list[str]) -> str:
+    """Format argv for error output while masking sensitive flag values."""
+    redacted: list[str] = []
+    mask_next = False
+    for arg in cmd:
+        if mask_next:
+            redacted.append("<redacted>")
+            mask_next = False
+            continue
+        if arg in SENSITIVE_FLAGS:
+            redacted.append(arg)
+            mask_next = True
+            continue
+        matched_prefix = next(
+            (flag for flag in SENSITIVE_FLAGS if arg.startswith(f"{flag}=")), None
+        )
+        if matched_prefix is not None:
+            redacted.append(f"{matched_prefix}=<redacted>")
+        else:
+            redacted.append(arg)
+    return " ".join(redacted)
+
+
 def run_checked(
     cmd: list[str],
     *,
@@ -164,7 +190,7 @@ def run_checked(
     )
     if completed.returncode != 0:
         raise ConformanceError(
-            f"Command failed (exit {completed.returncode}): {' '.join(cmd)}\n"
+            f"Command failed (exit {completed.returncode}): {redact_command(cmd)}\n"
             f"stdout: {completed.stdout}\n"
             f"stderr: {completed.stderr}"
         )
