@@ -3,11 +3,10 @@ package sse_test
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -21,426 +20,316 @@ import (
 	"github.com/bgalush/snowys3/tests"
 )
 
-func ensureBlobEncryptionColumns(t *testing.T, ctx context.Context) {
+type blobExpect struct {
+	id          int64
+	dek, prefix []byte
+}
+
+type credExpect struct {
+	id                             int64
+	accessKey, rawSecret, rawToken string
+}
+
+func mustExec(t *testing.T, ctx context.Context, query string, args ...any) {
 	t.Helper()
-	// Migration 0007 lands from migration-7a; add the additive columns if absent
-	// so rotate_test.go exercises real SQLite queries in isolation.
-	stmts := []string{
-		`ALTER TABLE blobs ADD COLUMN wrapped_dek TEXT`,
-		`ALTER TABLE blobs ADD COLUMN chunk_size INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE blobs ADD COLUMN nonce_prefix TEXT`,
-		`ALTER TABLE blobs ADD COLUMN sse_customer_key_md5 TEXT`,
+	if _, err := db.Exec(ctx, query, args...); err != nil {
+		t.Fatalf("db.Exec(%s): %v", query, err)
 	}
-	for _, stmt := range stmts {
-		_, _ = db.Exec(ctx, stmt)
+}
+
+func mustSelectOne[T any](t *testing.T, ctx context.Context, query string, args ...any) T {
+	t.Helper()
+	row, err := db.SelectOne[T](ctx, query, args...)
+	if err != nil {
+		t.Fatalf("db.SelectOne(%s): %v", query, err)
+	}
+	return row
+}
+
+func mustCredCodec(t *testing.T, persistent bool, key string, prev ...string) *s3auth.SecretCodec {
+	t.Helper()
+	c, err := s3auth.NewSecretCodec(persistent, key, prev...)
+	if err != nil {
+		t.Fatalf("s3auth.NewSecretCodec: %v", err)
+	}
+	return c
+}
+
+func mustWebhookCodec(t *testing.T, persistent bool, key string, prev ...string) *webhook.SecretCodec {
+	t.Helper()
+	c, err := webhook.NewSecretCodec(persistent, key, prev...)
+	if err != nil {
+		t.Fatalf("webhook.NewSecretCodec: %v", err)
+	}
+	return c
+}
+
+func seedUser(t *testing.T, ctx context.Context, id int64, username string, ts time.Time) {
+	t.Helper()
+	mustExec(t, ctx, `INSERT INTO users (id, username, kind, role, created_at, updated_at) VALUES (?, ?, 'human', 'admin', ?, ?)`, id, username, ts, ts)
+}
+
+func seedEncryptedBlob(t *testing.T, ctx context.Context, id int64, ring *sse.KeyRing, ts time.Time, missingPrefix bool) blobExpect {
+	t.Helper()
+	dek, prefix, wrapped := wrapFreshDEK(t, ring)
+	var prefixArg any
+	if !missingPrefix {
+		encPrefix, err := sse.EncodeNoncePrefix(prefix)
+		if err != nil {
+			t.Fatalf("EncodeNoncePrefix: %v", err)
+		}
+		prefixArg = encPrefix
+	}
+	sha := hex.EncodeToString(randomBytes(t, 32))
+	mustExec(t, ctx,
+		`INSERT INTO blobs (id, sha256, size, stored_size, encoding, storage_key, wrapped_dek, chunk_size, nonce_prefix, sse_customer_key_md5, created_at, updated_at) VALUES (?, ?, 100, 116, ?, ?, ?, 65536, ?, NULL, ?, ?)`,
+		id, sha, sse.EncodingAES256GCMv1, "cas/blobs/"+sha[:2]+"/"+sha, wrapped, prefixArg, ts, ts)
+	return blobExpect{id: id, dek: dek, prefix: prefix}
+}
+
+func seedUnkeyedBlob(t *testing.T, ctx context.Context, id int64, isSSEC bool, ts time.Time) {
+	t.Helper()
+	sha := hex.EncodeToString(randomBytes(t, 32))
+	var enc, md5Val any = sse.EncodingRaw, nil
+	if isSSEC {
+		enc, md5Val = sse.EncodingAES256GCMv1, "dummyMD5=="
+	}
+	mustExec(t, ctx,
+		`INSERT INTO blobs (id, sha256, size, stored_size, encoding, storage_key, wrapped_dek, chunk_size, nonce_prefix, sse_customer_key_md5, created_at, updated_at) VALUES (?, ?, 100, 100, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
+		id, sha, enc, "cas/blobs/"+sha[:2]+"/"+sha, md5Val, ts, ts)
+}
+
+func seedEncryptedCred(t *testing.T, ctx context.Context, id int64, codec *s3auth.SecretCodec, rawToken string, ts time.Time) credExpect {
+	t.Helper()
+	ak, rawSec := fmt.Sprintf("SNOWYKEY%04d", id), fmt.Sprintf("secret-material-%04d", id)
+	stored, err := codec.EncodeSecret(ak, 1, rawSec)
+	if err != nil {
+		t.Fatalf("EncodeSecret %d: %v", id, err)
+	}
+	var storedTok *string
+	if rawToken != "" {
+		tok, err := codec.EncodeSessionToken(ak, 1, rawToken)
+		if err != nil {
+			t.Fatalf("EncodeSessionToken %d: %v", id, err)
+		}
+		storedTok = &tok
+	}
+	seedRawCred(t, ctx, id, ak, stored, storedTok, ts)
+	return credExpect{id: id, accessKey: ak, rawSecret: rawSec, rawToken: rawToken}
+}
+
+func seedRawCred(t *testing.T, ctx context.Context, id int64, ak, storedSecret string, storedTok *string, ts time.Time) {
+	t.Helper()
+	mustExec(t, ctx,
+		`INSERT INTO s3_credentials (id, user_id, name, access_key_id, secret_access_key, session_token, grants, created_at, updated_at) VALUES (?, 1, ?, ?, ?, ?, '[]', ?, ?)`,
+		id, fmt.Sprintf("cred-%d", id), ak, storedSecret, storedTok, ts, ts)
+}
+
+func seedEncryptedWebhook(t *testing.T, ctx context.Context, name, url, encSec, encTok string, ts time.Time) {
+	t.Helper()
+	mustExec(t, ctx,
+		`INSERT INTO webhooks (name, url, encrypted_secret, encrypted_auth_token, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)`,
+		name, url, encSec, encTok, ts, ts)
+}
+
+func assertBlobUnwrapsWith(t *testing.T, ctx context.Context, ring *sse.KeyRing, exp blobExpect, wantUpdatedAt time.Time) {
+	t.Helper()
+	row := mustSelectOne[struct {
+		WrappedDEK string    `db:"wrapped_dek"`
+		UpdatedAt  time.Time `db:"updated_at"`
+	}](t, ctx, `SELECT wrapped_dek, updated_at FROM blobs WHERE id = ?`, exp.id)
+	assertUnwrapDEK(t, fmt.Sprintf("blob %d", exp.id), ring, row.WrappedDEK, exp.prefix, exp.dek, false)
+	if !wantUpdatedAt.IsZero() && !row.UpdatedAt.UTC().Equal(wantUpdatedAt) {
+		t.Fatalf("blob %d updated_at changed from %v to %v (must remain untouched for concurrent scrubber)", exp.id, wantUpdatedAt, row.UpdatedAt.UTC())
+	}
+}
+
+func assertCredDecryptsWith(t *testing.T, ctx context.Context, codec *s3auth.SecretCodec, exp credExpect) {
+	t.Helper()
+	row := mustSelectOne[struct {
+		Secret       string  `db:"secret_access_key"`
+		SessionToken *string `db:"session_token"`
+	}](t, ctx, `SELECT secret_access_key, session_token FROM s3_credentials WHERE access_key_id = ?`, exp.accessKey)
+	if !bytes.HasPrefix([]byte(row.Secret), []byte("encv1:")) {
+		t.Fatalf("cred %s secret_access_key = %q, want encv1: prefix", exp.accessKey, row.Secret)
+	}
+	gotSec, err := codec.DecodeSecret(exp.accessKey, 1, row.Secret)
+	if err != nil || string(gotSec) != exp.rawSecret {
+		t.Fatalf("cred %s decode under current-only key failed: got=%q err=%v", exp.accessKey, string(gotSec), err)
+	}
+	clear(gotSec)
+	if exp.rawToken == "" {
+		return
+	}
+	if row.SessionToken == nil || !bytes.HasPrefix([]byte(*row.SessionToken), []byte("encv1:")) {
+		t.Fatalf("cred %s session_token = %v, want encv1: prefix", exp.accessKey, row.SessionToken)
+	}
+	gotTok, err := codec.DecodeSessionToken(exp.accessKey, 1, *row.SessionToken)
+	if err != nil || string(gotTok) != exp.rawToken {
+		t.Fatalf("cred %s session_token decode failed: got=%q err=%v", exp.accessKey, string(gotTok), err)
+	}
+	clear(gotTok)
+}
+
+func assertRotateResult(t *testing.T, label string, got, want sse.RotateResult) {
+	t.Helper()
+	if got.RewrappedBlobs != want.RewrappedBlobs || got.RewrappedCredentials != want.RewrappedCredentials ||
+		got.RewrappedWebhooks != want.RewrappedWebhooks || got.SkippedCurrent != want.SkippedCurrent ||
+		got.FailedBlobs != want.FailedBlobs || got.FailedCredentials != want.FailedCredentials ||
+		got.FailedWebhooks != want.FailedWebhooks || !slices.Equal(got.FailedBlobIDs, want.FailedBlobIDs) ||
+		!slices.Equal(got.FailedCredentialIDs, want.FailedCredentialIDs) || !slices.Equal(got.FailedWebhookNames, want.FailedWebhookNames) {
+		t.Fatalf("%s: got %+v, want %+v", label, got, want)
 	}
 }
 
 func TestRotateDatabaseKeysGuards(t *testing.T) {
 	t.Parallel()
-	client := tests.New(t)
-	ctx := client.Context()
+	ctx := tests.New(t).Context()
 	gate := sqlitex.NewWriterGate()
 
-	k1 := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
-	persistRing, err := sse.NewKeyRing(true, k1)
-	if err != nil {
-		t.Fatalf("NewKeyRing: %v", err)
-	}
-	disabledRing, err := sse.NewKeyRing(false, "")
-	if err != nil {
-		t.Fatalf("NewKeyRing disabled: %v", err)
-	}
+	k1 := newB64Key(t)
+	persistRing, disabledRing := mustKeyRing(t, true, k1), mustKeyRing(t, false, "")
 	ephRing, err := sse.NewEphemeralKeyRing()
 	if err != nil {
 		t.Fatalf("NewEphemeralKeyRing: %v", err)
 	}
-
-	plainCodec, err := s3auth.NewSecretCodec(false, "")
-	if err != nil {
-		t.Fatalf("NewSecretCodec plain: %v", err)
-	}
-	persistCodec, err := s3auth.NewSecretCodec(true, k1)
-	if err != nil {
-		t.Fatalf("NewSecretCodec persist: %v", err)
-	}
-	goodRewrapper := persistCodec
-	nonPersistRewrapper := plainCodec
+	plainCodec, persistCodec := mustCredCodec(t, false, ""), mustCredCodec(t, true, k1)
 
 	for _, tc := range []struct {
 		name string
 		ring *sse.KeyRing
 		cred sse.CredentialRewrapper
 	}{
-		{name: "nil ring", ring: nil, cred: goodRewrapper},
-		{name: "disabled ring", ring: disabledRing, cred: goodRewrapper},
-		{name: "ephemeral ring", ring: ephRing, cred: goodRewrapper},
-		{name: "nil cred codec", ring: persistRing, cred: nil},
-		{name: "non-persistent cred codec", ring: persistRing, cred: nonPersistRewrapper},
+		{"nil ring", nil, persistCodec},
+		{"disabled ring", disabledRing, persistCodec},
+		{"ephemeral ring", ephRing, persistCodec},
+		{"nil cred codec", persistRing, nil},
+		{"non-persistent cred codec", persistRing, plainCodec},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := sse.RotateDatabaseKeys(ctx, gate, tc.ring, tc.cred, 10)
-			if !errors.Is(err, sse.ErrRotationRequiresPersistentKey) {
-				t.Fatalf("RotateDatabaseKeys(%s) err = %v, want ErrRotationRequiresPersistentKey", tc.name, err)
-			}
-		})
+		_, err := sse.RotateDatabaseKeys(ctx, gate, tc.ring, tc.cred, 10)
+		assertSSEErr(t, "RotateDatabaseKeys("+tc.name+")", err, sse.ErrRotationRequiresPersistentKey)
 	}
 
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := sse.RotateDatabaseKeys(canceledCtx, gate, persistRing, goodRewrapper, 10); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled RotateDatabaseKeys err = %v, want context.Canceled", err)
-	}
+	_, err = sse.RotateDatabaseKeys(canceledCtx, gate, persistRing, persistCodec, 10)
+	assertSSEErr(t, "canceled RotateDatabaseKeys", err, context.Canceled)
 }
 
 func TestRotateDatabaseKeysMultiBatchAndIdempotent(t *testing.T) {
 	t.Parallel()
-	client := tests.New(t)
-	ctx := client.Context()
-	ensureBlobEncryptionColumns(t, ctx)
+	ctx := tests.New(t).Context()
 	gate := sqlitex.NewWriterGate()
 
-	kOld1 := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
-	kOld2 := "hex:" + hex.EncodeToString(randomBytes(t, 32))
-	kCurrent := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
+	kOld1, kOld2, kCurrent := newB64Key(t), newHexKey(t), newB64Key(t)
+	ringOld1, ringOld2 := mustKeyRing(t, true, kOld1), mustKeyRing(t, true, kOld2)
+	ringCurrent, ringRotate := mustKeyRing(t, true, kCurrent), mustKeyRing(t, true, kCurrent, kOld2, kOld1)
 
-	ringOld1, _ := sse.NewKeyRing(true, kOld1)
-	ringOld2, _ := sse.NewKeyRing(true, kOld2)
-	ringCurrent, _ := sse.NewKeyRing(true, kCurrent)
-	ringRotate, err := sse.NewKeyRing(true, kCurrent, kOld2, kOld1)
-	if err != nil {
-		t.Fatalf("NewKeyRing rotate: %v", err)
-	}
-
-	credOld1, _ := s3auth.NewSecretCodec(true, kOld1)
-	credOld2, _ := s3auth.NewSecretCodec(true, kOld2)
-	credCurrent, _ := s3auth.NewSecretCodec(true, kCurrent)
-	credRotateAll, _ := s3auth.NewSecretCodec(true, kCurrent, kOld2, kOld1)
-	credPlain, _ := s3auth.NewSecretCodec(false, "")
-	credRewrapper := credRotateAll
+	credOld1, credOld2 := mustCredCodec(t, true, kOld1), mustCredCodec(t, true, kOld2)
+	credCurrent, credRotate := mustCredCodec(t, true, kCurrent), mustCredCodec(t, true, kCurrent, kOld2, kOld1)
+	credPlain := mustCredCodec(t, false, "")
 
 	now := time.Now().UTC()
+	seedUser(t, ctx, 1, "admin", now)
 
-	// Seed a user for s3_credentials FK.
-	if _, err := db.Exec(ctx, `
-		INSERT INTO users (id, username, kind, role, created_at, updated_at)
-		VALUES (1, 'admin', 'human', 'admin', ?, ?)
-	`, now, now); err != nil {
-		t.Fatalf("insert user: %v", err)
+	// 5 SSE-S3 blobs (2 old1, 2 old2, 1 current) + 1 raw blob + 1 SSE-C blob (both NULL wrapped_dek).
+	expectedBlobs := []blobExpect{
+		seedEncryptedBlob(t, ctx, 1, ringOld1, now, false),
+		seedEncryptedBlob(t, ctx, 3, ringOld2, now, false),
+		seedEncryptedBlob(t, ctx, 4, ringCurrent, now, false),
+		seedEncryptedBlob(t, ctx, 6, ringOld1, now, false),
+		seedEncryptedBlob(t, ctx, 7, ringOld2, now, false),
 	}
+	seedUnkeyedBlob(t, ctx, 2, false, now) // raw
+	seedUnkeyedBlob(t, ctx, 5, true, now)  // SSE-C
 
-	// Track expected plaintext DEKs for 5 SSE-S3 blobs (2 old1, 2 old2, 1 current)
-	// plus 1 raw blob and 1 SSE-C blob (both have NULL wrapped_dek and must be untouched).
-	type blobExpect struct {
-		id     int64
-		dek    []byte
-		prefix []byte
+	// 5 credentials (2 old1, 1 old2, 1 current, 1 plain:) + 1 current-secret row with legacy bare session_token.
+	expectedCreds := []credExpect{
+		seedEncryptedCred(t, ctx, 1, credOld1, "old1-session-token", now),
+		seedEncryptedCred(t, ctx, 2, credOld2, "", now),
+		seedEncryptedCred(t, ctx, 3, credCurrent, "current-session-token", now),
+		seedEncryptedCred(t, ctx, 4, credPlain, "legacy-plain-session-token", now),
+		seedEncryptedCred(t, ctx, 5, credOld1, "", now),
 	}
-	var expectedBlobs []blobExpect
-
-	insertBlob := func(id int64, ring *sse.KeyRing, isSSEC bool) {
-		sha := hex.EncodeToString(randomBytes(t, 32))
-		if ring == nil {
-			var enc, md5Val any = sse.EncodingRaw, nil
-			if isSSEC {
-				enc = sse.EncodingAES256GCMv1
-				md5Val = "dummyMD5=="
-			}
-			if _, err := db.Exec(ctx, `
-				INSERT INTO blobs (id, sha256, size, stored_size, encoding, storage_key, wrapped_dek, chunk_size, nonce_prefix, sse_customer_key_md5, created_at, updated_at)
-				VALUES (?, ?, 100, 100, ?, ?, NULL, 0, NULL, ?, ?, ?)
-			`, id, sha, enc, "cas/blobs/"+sha[:2]+"/"+sha, md5Val, now, now); err != nil {
-				t.Fatalf("insert unkeyed blob %d: %v", id, err)
-			}
-			return
-		}
-		dek, _ := sse.GenerateDEK()
-		prefix, _ := sse.GenerateNoncePrefix()
-		wrapped, err := ring.WrapDEK(dek, prefix)
-		if err != nil {
-			t.Fatalf("WrapDEK %d: %v", id, err)
-		}
-		encPrefix, _ := sse.EncodeNoncePrefix(prefix)
-		if _, err := db.Exec(ctx, `
-			INSERT INTO blobs (id, sha256, size, stored_size, encoding, storage_key, wrapped_dek, chunk_size, nonce_prefix, sse_customer_key_md5, created_at, updated_at)
-			VALUES (?, ?, 100, 116, ?, ?, ?, 65536, ?, NULL, ?, ?)
-		`, id, sha, sse.EncodingAES256GCMv1, "cas/blobs/"+sha[:2]+"/"+sha, wrapped, encPrefix, now, now); err != nil {
-			t.Fatalf("insert encrypted blob %d: %v", id, err)
-		}
-		expectedBlobs = append(expectedBlobs, blobExpect{id: id, dek: dek, prefix: prefix})
-	}
-
-	insertBlob(1, ringOld1, false)
-	insertBlob(2, nil, false) // raw
-	insertBlob(3, ringOld2, false)
-	insertBlob(4, ringCurrent, false) // already current
-	insertBlob(5, nil, true)          // SSE-C
-	insertBlob(6, ringOld1, false)
-	insertBlob(7, ringOld2, false)
-
-	// Seed 5 credentials: 2 old1, 1 old2, 1 current, 1 plain: (plus session tokens on several rows).
-	type credExpect struct {
-		accessKey string
-		rawSecret string
-		rawToken  string
-	}
-	var expectedCreds []credExpect
-	insertCred := func(id int64, codec *s3auth.SecretCodec, rawToken string) {
-		ak := fmt.Sprintf("SNOWYKEY%04d", id)
-		rawSec := fmt.Sprintf("secret-material-%04d", id)
-		stored, err := codec.EncodeSecret(ak, 1, rawSec)
-		if err != nil {
-			t.Fatalf("EncodeSecret %d: %v", id, err)
-		}
-		var storedTok *string
-		if rawToken != "" {
-			tok, tokErr := codec.EncodeSessionToken(ak, 1, rawToken)
-			if tokErr != nil {
-				t.Fatalf("EncodeSessionToken %d: %v", id, tokErr)
-			}
-			storedTok = &tok
-		}
-		if _, err := db.Exec(ctx, `
-			INSERT INTO s3_credentials (id, user_id, name, access_key_id, secret_access_key, session_token, grants, created_at, updated_at)
-			VALUES (?, 1, ?, ?, ?, ?, '[]', ?, ?)
-		`, id, fmt.Sprintf("cred-%d", id), ak, stored, storedTok, now, now); err != nil {
-			t.Fatalf("insert cred %d: %v", id, err)
-		}
-		expectedCreds = append(expectedCreds, credExpect{accessKey: ak, rawSecret: rawSec, rawToken: rawToken})
-	}
-
-	insertCred(1, credOld1, "old1-session-token")
-	insertCred(2, credOld2, "")
-	insertCred(3, credCurrent, "current-session-token")
-	insertCred(4, credPlain, "legacy-plain-session-token")
-	insertCred(5, credOld1, "")
-	// Also seed a legacy pre-v1 bare (unprefixed) session_token on a current-secret row.
 	bareSec, err := credCurrent.EncodeSecret("SNOWYKEY0006", 1, "secret-material-0006")
 	if err != nil {
 		t.Fatalf("EncodeSecret 6: %v", err)
 	}
-	if _, err := db.Exec(ctx, `
-		INSERT INTO s3_credentials (id, user_id, name, access_key_id, secret_access_key, session_token, grants, created_at, updated_at)
-		VALUES (6, 1, 'cred-6', 'SNOWYKEY0006', ?, 'legacy-bare-session-token', '[]', ?, ?)
-	`, bareSec, now, now); err != nil {
-		t.Fatalf("insert cred 6: %v", err)
-	}
-	expectedCreds = append(expectedCreds, credExpect{accessKey: "SNOWYKEY0006", rawSecret: "secret-material-0006", rawToken: "legacy-bare-session-token"})
+	bareTok := "legacy-bare-session-token"
+	seedRawCred(t, ctx, 6, "SNOWYKEY0006", bareSec, &bareTok, now)
+	expectedCreds = append(expectedCreds, credExpect{id: 6, accessKey: "SNOWYKEY0006", rawSecret: "secret-material-0006", rawToken: bareTok})
 
-	// Rotate with small batchSize=2 to exercise multi-batch pagination & WriterGate release.
-	// Cred 4 (legacy plain: secret + plain: session_token) and Cred 6 (legacy bare session_token)
-	// MUST both be upgraded to encv1: alongside old1/old2!
-	res, err := sse.RotateDatabaseKeys(ctx, gate, ringRotate, credRewrapper, 2)
+	// Small batchSize=2 exercises multi-batch pagination & WriterGate release; upgrades plain: & bare tokens.
+	res, err := sse.RotateDatabaseKeys(ctx, gate, ringRotate, credRotate, 2)
 	if err != nil {
 		t.Fatalf("RotateDatabaseKeys: %v", err)
 	}
-	if res.RewrappedBlobs != 4 || res.RewrappedCredentials != 5 || res.SkippedCurrent != 2 {
-		t.Fatalf("RotateResult = %+v, want {RewrappedBlobs:4 RewrappedCredentials:5 SkippedCurrent:2}", res)
-	}
+	assertRotateResult(t, "pass 1", res, sse.RotateResult{RewrappedBlobs: 4, RewrappedCredentials: 5, SkippedCurrent: 2})
 
-	// Second pass is completely idempotent: 0 rewrapped, all 11 encrypted rows (5 blobs + 6 creds) skipped.
-	res2, err := sse.RotateDatabaseKeys(ctx, gate, ringRotate, credRewrapper, 2)
+	// Second pass is completely idempotent: 0 rewrapped, all 11 encrypted rows skipped.
+	res2, err := sse.RotateDatabaseKeys(ctx, gate, ringRotate, credRotate, 2)
 	if err != nil {
 		t.Fatalf("RotateDatabaseKeys pass 2: %v", err)
 	}
-	if res2.RewrappedBlobs != 0 || res2.RewrappedCredentials != 0 || res2.SkippedCurrent != 11 {
-		t.Fatalf("RotateResult pass 2 = %+v, want {RewrappedBlobs:0 RewrappedCredentials:0 SkippedCurrent:11}", res2)
-	}
+	assertRotateResult(t, "pass 2", res2, sse.RotateResult{SkippedCurrent: 11})
 
-	// Verify EVERY blob DEK decrypts using ringCurrent ALONE (previous keys removed!).
 	for _, exp := range expectedBlobs {
-		row, err := db.SelectOne[struct {
-			WrappedDEK string `db:"wrapped_dek"`
-		}](ctx, `SELECT wrapped_dek FROM blobs WHERE id = ?`, exp.id)
-		if err != nil {
-			t.Fatalf("select blob %d: %v", exp.id, err)
-		}
-		gotDEK, usedPrev, err := ringCurrent.UnwrapDEK(row.WrappedDEK, exp.prefix)
-		if err != nil || usedPrev || !bytes.Equal(gotDEK, exp.dek) {
-			t.Fatalf("blob %d unwrap under current-only key failed: usedPrev=%v err=%v", exp.id, usedPrev, err)
-		}
-		clear(gotDEK)
-		clear(exp.dek)
+		assertBlobUnwrapsWith(t, ctx, ringCurrent, exp, time.Time{})
 	}
-
-	// Verify EVERY credential (and session_token) is encv1: and decrypts using credCurrent ALONE!
 	for _, exp := range expectedCreds {
-		row, err := db.SelectOne[struct {
-			Secret       string  `db:"secret_access_key"`
-			SessionToken *string `db:"session_token"`
-		}](ctx, `SELECT secret_access_key, session_token FROM s3_credentials WHERE access_key_id = ?`, exp.accessKey)
-		if err != nil {
-			t.Fatalf("select cred %s: %v", exp.accessKey, err)
-		}
-		if !bytes.HasPrefix([]byte(row.Secret), []byte("encv1:")) {
-			t.Fatalf("cred %s secret_access_key = %q, want encv1: prefix", exp.accessKey, row.Secret)
-		}
-		gotSec, err := credCurrent.DecodeSecret(exp.accessKey, 1, row.Secret)
-		if err != nil || string(gotSec) != exp.rawSecret {
-			t.Fatalf("cred %s decode under current-only key failed: got=%q err=%v", exp.accessKey, string(gotSec), err)
-		}
-		clear(gotSec)
-
-		if exp.rawToken != "" {
-			if row.SessionToken == nil || !bytes.HasPrefix([]byte(*row.SessionToken), []byte("encv1:")) {
-				t.Fatalf("cred %s session_token = %v, want encv1: prefix", exp.accessKey, row.SessionToken)
-			}
-			gotTok, err := credCurrent.DecodeSessionToken(exp.accessKey, 1, *row.SessionToken)
-			if err != nil || string(gotTok) != exp.rawToken {
-				t.Fatalf("cred %s session_token decode failed: got=%q err=%v", exp.accessKey, string(gotTok), err)
-			}
-			clear(gotTok)
-		}
+		assertCredDecryptsWith(t, ctx, credCurrent, exp)
 	}
 }
 
 func TestRotateDatabaseKeysContinuesPastUndecryptableRowsAndPreservesBlobUpdatedAt(t *testing.T) {
 	t.Parallel()
-	client := tests.New(t)
-	ctx := client.Context()
-	ensureBlobEncryptionColumns(t, ctx)
+	ctx := tests.New(t).Context()
 	gate := sqlitex.NewWriterGate()
 
-	kOld := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
-	kNew := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
-	kLost := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
+	kOld, kNew, kLost := newB64Key(t), newB64Key(t), newB64Key(t)
+	ringOld, ringLost := mustKeyRing(t, true, kOld), mustKeyRing(t, true, kLost)
+	ringRotate, ringNewOnly := mustKeyRing(t, true, kNew, kOld), mustKeyRing(t, true, kNew)
 
-	ringOld, _ := sse.NewKeyRing(true, kOld)
-	ringLost, _ := sse.NewKeyRing(true, kLost)
-	ringRotate, _ := sse.NewKeyRing(true, kNew, kOld)
-	ringNewOnly, _ := sse.NewKeyRing(true, kNew)
-
-	credOld, _ := s3auth.NewSecretCodec(true, kOld)
-	credLost, _ := s3auth.NewSecretCodec(true, kLost)
-	credRotate, _ := s3auth.NewSecretCodec(true, kNew, kOld)
-	credNewOnly, _ := s3auth.NewSecretCodec(true, kNew)
+	credOld, credLost := mustCredCodec(t, true, kOld), mustCredCodec(t, true, kLost)
+	credRotate, credNewOnly := mustCredCodec(t, true, kNew, kOld), mustCredCodec(t, true, kNew)
 
 	initialUpdatedAt := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	if _, err := db.Exec(ctx, `
-		INSERT INTO users (id, username, kind, role, created_at, updated_at)
-		VALUES (1, 'partial-admin', 'human', 'admin', ?, ?)
-	`, initialUpdatedAt, initialUpdatedAt); err != nil {
-		t.Fatalf("insert user: %v", err)
+	seedUser(t, ctx, 1, "partial-admin", initialUpdatedAt)
+
+	// Blob 1: missing nonce_prefix; Blob 2: old; Blob 3: lost key; Blob 4: old; Blob 5: current.
+	seedEncryptedBlob(t, ctx, 1, ringOld, initialUpdatedAt, true)
+	blob2 := seedEncryptedBlob(t, ctx, 2, ringOld, initialUpdatedAt, false)
+	seedEncryptedBlob(t, ctx, 3, ringLost, initialUpdatedAt, false)
+	blob4 := seedEncryptedBlob(t, ctx, 4, ringOld, initialUpdatedAt, false)
+	seedEncryptedBlob(t, ctx, 5, ringNewOnly, initialUpdatedAt, false)
+
+	// Cred 1: lost key; Cred 2: old key.
+	seedEncryptedCred(t, ctx, 1, credLost, "", initialUpdatedAt)
+	cred2 := seedEncryptedCred(t, ctx, 2, credOld, "", initialUpdatedAt)
+
+	wantPartial := sse.RotateResult{
+		RewrappedBlobs: 2, RewrappedCredentials: 1, SkippedCurrent: 1,
+		FailedBlobs: 2, FailedCredentials: 1,
+		FailedBlobIDs: []int64{1, 3}, FailedCredentialIDs: []int64{1},
 	}
 
-	insertBlob := func(id int64, ring *sse.KeyRing, malformedWrapped string, missingPrefix bool) ([]byte, []byte) {
-		dek, _ := sse.GenerateDEK()
-		prefix, _ := sse.GenerateNoncePrefix()
-		prefixB64, _ := sse.EncodeNoncePrefix(prefix)
-		wrapped := malformedWrapped
-		if wrapped == "" {
-			wrapped, _ = ring.WrapDEK(dek, prefix)
-		}
-		var prefixArg any = prefixB64
-		if missingPrefix {
-			prefixArg = nil
-		}
-		sha := fmt.Sprintf("%064x", id+200)
-		if _, err := db.Exec(ctx, `
-			INSERT INTO blobs (id, sha256, size, stored_size, encoding, storage_key, wrapped_dek, chunk_size, nonce_prefix, created_at, updated_at)
-			VALUES (?, ?, 128, 144, 'aes256gcm-v1', ?, ?, 65536, ?, ?, ?)
-		`, id, sha, sha[:2]+"/"+sha, wrapped, prefixArg, initialUpdatedAt, initialUpdatedAt); err != nil {
-			t.Fatalf("insert blob %d: %v", id, err)
-		}
-		return dek, prefix
-	}
+	dryRes, dryErr := sse.RotateDatabaseKeysWithOptions(ctx, gate, ringRotate, credRotate, sse.RotateOptions{BatchSize: 2, DryRun: true})
+	assertSSEErr(t, "dry-run", dryErr, sse.ErrPartialRotation)
+	assertRotateResult(t, "dry-run", dryRes, wantPartial)
 
-	// Blob 1: bad (missing nonce_prefix); Blob 2: good (old key); Blob 3: bad (lost key); Blob 4: good (old key); Blob 5: already current.
-	insertBlob(1, ringOld, "", true)
-	dek2, p2 := insertBlob(2, ringOld, "", false)
-	defer clear(dek2)
-	insertBlob(3, ringLost, "", false)
-	dek4, p4 := insertBlob(4, ringOld, "", false)
-	defer clear(dek4)
-	insertBlob(5, ringNewOnly, "", false)
-
-	// Cred 1: bad (lost key); Cred 2: good (old key).
-	badSecret, _ := credLost.EncodeSecret("SNOWYLOST0001", 1, "secret-lost")
-	goodSecret, _ := credOld.EncodeSecret("SNOWYGOOD0002", 1, "secret-good")
-	for _, row := range []struct {
-		id     int64
-		ak     string
-		stored string
-	}{
-		{1, "SNOWYLOST0001", badSecret},
-		{2, "SNOWYGOOD0002", goodSecret},
-	} {
-		if _, err := db.Exec(ctx, `
-			INSERT INTO s3_credentials (id, user_id, name, access_key_id, secret_access_key, grants, created_at, updated_at)
-			VALUES (?, 1, ?, ?, ?, '[]', ?, ?)
-		`, row.id, row.ak, row.ak, row.stored, initialUpdatedAt, initialUpdatedAt); err != nil {
-			t.Fatalf("insert cred %d: %v", row.id, err)
-		}
-	}
-
-	// Dry-run reports exact counts & failed IDs without mutating SQLite.
-	dryRes, dryErr := sse.RotateDatabaseKeysWithOptions(ctx, gate, ringRotate, credRotate, sse.RotateOptions{
-		BatchSize: 2,
-		DryRun:    true,
-	})
-	if !errors.Is(dryErr, sse.ErrPartialRotation) {
-		t.Fatalf("dry-run err = %v, want ErrPartialRotation", dryErr)
-	}
-	if dryRes.RewrappedBlobs != 2 || dryRes.RewrappedCredentials != 1 || dryRes.SkippedCurrent != 1 ||
-		dryRes.FailedBlobs != 2 || dryRes.FailedCredentials != 1 ||
-		len(dryRes.FailedBlobIDs) != 2 || dryRes.FailedBlobIDs[0] != 1 || dryRes.FailedBlobIDs[1] != 3 ||
-		len(dryRes.FailedCredentialIDs) != 1 || dryRes.FailedCredentialIDs[0] != 1 {
-		t.Fatalf("dry-run result = %+v, unexpected counts/IDs", dryRes)
-	}
-
-	// Live rotation commits all valid rows across batches despite failures and returns ErrPartialRotation + progress.
 	res, err := sse.RotateDatabaseKeys(ctx, gate, ringRotate, credRotate, 2)
-	if !errors.Is(err, sse.ErrPartialRotation) {
-		t.Fatalf("live rotate err = %v, want ErrPartialRotation", err)
-	}
-	if res.RewrappedBlobs != 2 || res.RewrappedCredentials != 1 || res.SkippedCurrent != 1 ||
-		res.FailedBlobs != 2 || res.FailedCredentials != 1 ||
-		len(res.FailedBlobIDs) != 2 || res.FailedBlobIDs[0] != 1 || res.FailedBlobIDs[1] != 3 ||
-		len(res.FailedCredentialIDs) != 1 || res.FailedCredentialIDs[0] != 1 {
-		t.Fatalf("live rotate result = %+v, unexpected counts/IDs", res)
-	}
+	assertSSEErr(t, "live rotate", err, sse.ErrPartialRotation)
+	assertRotateResult(t, "live rotate", res, wantPartial)
 
-	// Valid blobs 2 and 4 must decrypt under kNew ALONE AND keep their original blobs.updated_at (Finding #12)!
-	for _, tc := range []struct {
-		id     int64
-		dek    []byte
-		prefix []byte
-	}{{2, dek2, p2}, {4, dek4, p4}} {
-		row, err := db.SelectOne[struct {
-			WrappedDEK string    `db:"wrapped_dek"`
-			UpdatedAt  time.Time `db:"updated_at"`
-		}](ctx, `SELECT wrapped_dek, updated_at FROM blobs WHERE id = ?`, tc.id)
-		if err != nil {
-			t.Fatalf("select blob %d: %v", tc.id, err)
-		}
-		gotDEK, usedPrev, err := ringNewOnly.UnwrapDEK(row.WrappedDEK, tc.prefix)
-		if err != nil || usedPrev || !bytes.Equal(gotDEK, tc.dek) {
-			t.Fatalf("blob %d unwrap under kNew-only failed: usedPrev=%v err=%v", tc.id, usedPrev, err)
-		}
-		clear(gotDEK)
-		if !row.UpdatedAt.UTC().Equal(initialUpdatedAt) {
-			t.Fatalf("blob %d updated_at changed from %v to %v (must remain untouched for concurrent scrubber)", tc.id, initialUpdatedAt, row.UpdatedAt.UTC())
-		}
-	}
-
-	// Valid credential 2 must decrypt under kNew ALONE.
-	credRow, err := db.SelectOne[struct {
-		Secret string `db:"secret_access_key"`
-	}](ctx, `SELECT secret_access_key FROM s3_credentials WHERE id = 2`)
-	if err != nil {
-		t.Fatalf("select cred 2: %v", err)
-	}
-	gotSec, err := credNewOnly.DecodeSecret("SNOWYGOOD0002", 1, credRow.Secret)
-	if err != nil || string(gotSec) != "secret-good" {
-		t.Fatalf("cred 2 decode under kNew-only failed: got=%q err=%v", string(gotSec), err)
-	}
-	clear(gotSec)
+	// Valid blobs 2 and 4 must decrypt under kNew ALONE AND keep their original blobs.updated_at!
+	assertBlobUnwrapsWith(t, ctx, ringNewOnly, blob2, initialUpdatedAt)
+	assertBlobUnwrapsWith(t, ctx, ringNewOnly, blob4, initialUpdatedAt)
+	assertCredDecryptsWith(t, ctx, credNewOnly, cred2)
 }
 
 func TestRotateDatabaseKeysWorksOnPre0007SchemaWithoutWrappedDEK(t *testing.T) {
 	t.Parallel()
-	dataDir := t.TempDir()
-	dbPath := filepath.Join(dataDir, "v040.sqlite")
+	dbPath := filepath.Join(t.TempDir(), "v040.sqlite")
 	database, err := db.Open(db.Config{URL: "sqlite://" + filepath.ToSlash(dbPath), MaxConnections: 2}, sqlite.Driver)
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
@@ -449,40 +338,28 @@ func TestRotateDatabaseKeysWorksOnPre0007SchemaWithoutWrappedDEK(t *testing.T) {
 	ctx := database.Context(context.Background())
 
 	// Minimal pre-0007 tables: blobs has NO wrapped_dek column; s3_credentials has encv1: secret.
-	for _, stmt := range []string{
-		`CREATE TABLE blobs (id INTEGER PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER NOT NULL, encoding TEXT NOT NULL DEFAULT 'raw', storage_key TEXT NOT NULL, created_at DATETIME, updated_at DATETIME)`,
-		`CREATE TABLE s3_credentials (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, access_key_id TEXT NOT NULL, secret_access_key TEXT NOT NULL, updated_at DATETIME)`,
-	} {
-		if _, err := db.Exec(ctx, stmt); err != nil {
-			t.Fatalf("create pre-0007 table: %v", err)
-		}
-	}
+	mustExec(t, ctx, `CREATE TABLE blobs (id INTEGER PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER NOT NULL, encoding TEXT NOT NULL DEFAULT 'raw', storage_key TEXT NOT NULL, created_at DATETIME, updated_at DATETIME)`)
+	mustExec(t, ctx, `CREATE TABLE s3_credentials (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, access_key_id TEXT NOT NULL, secret_access_key TEXT NOT NULL, updated_at DATETIME)`)
 
-	kOld := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
-	kNew := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
-	credOld, _ := s3auth.NewSecretCodec(true, kOld)
-	credRotate, _ := s3auth.NewSecretCodec(true, kNew, kOld)
-	credNewOnly, _ := s3auth.NewSecretCodec(true, kNew)
-	ringRotate, _ := sse.NewKeyRing(true, kNew, kOld)
+	kOld, kNew := newB64Key(t), newB64Key(t)
+	credOld, credRotate, credNewOnly := mustCredCodec(t, true, kOld), mustCredCodec(t, true, kNew, kOld), mustCredCodec(t, true, kNew)
+	ringRotate := mustKeyRing(t, true, kNew, kOld)
 
-	stored, _ := credOld.EncodeSecret("SNOWYV040KEY1", 7, "v040-secret")
-	if _, err := db.Exec(ctx, `INSERT INTO s3_credentials (id, user_id, access_key_id, secret_access_key, updated_at) VALUES (1, 7, 'SNOWYV040KEY1', ?, CURRENT_TIMESTAMP)`, stored); err != nil {
-		t.Fatalf("insert v040 cred: %v", err)
+	stored, err := credOld.EncodeSecret("SNOWYV040KEY1", 7, "v040-secret")
+	if err != nil {
+		t.Fatalf("EncodeSecret: %v", err)
 	}
+	mustExec(t, ctx, `INSERT INTO s3_credentials (id, user_id, access_key_id, secret_access_key, updated_at) VALUES (1, 7, 'SNOWYV040KEY1', ?, CURRENT_TIMESTAMP)`, stored)
 
 	res, err := sse.RotateDatabaseKeys(ctx, sqlitex.NewWriterGate(), ringRotate, credRotate, 10)
 	if err != nil {
 		t.Fatalf("RotateDatabaseKeys on pre-0007 schema: %v", err)
 	}
-	if res.RewrappedBlobs != 0 || res.RewrappedCredentials != 1 {
-		t.Fatalf("pre-0007 RotateResult = %+v, want {RewrappedBlobs:0 RewrappedCredentials:1}", res)
-	}
-	updated, err := db.SelectOne[struct {
+	assertRotateResult(t, "pre-0007", res, sse.RotateResult{RewrappedCredentials: 1})
+
+	updated := mustSelectOne[struct {
 		Secret string `db:"secret_access_key"`
-	}](ctx, `SELECT secret_access_key FROM s3_credentials WHERE id = 1`)
-	if err != nil {
-		t.Fatalf("select cred: %v", err)
-	}
+	}](t, ctx, `SELECT secret_access_key FROM s3_credentials WHERE id = 1`)
 	dec, err := credNewOnly.DecodeSecret("SNOWYV040KEY1", 7, updated.Secret)
 	if err != nil || string(dec) != "v040-secret" {
 		t.Fatalf("decode rotated pre-0007 cred failed: %q err=%v", string(dec), err)
@@ -492,82 +369,40 @@ func TestRotateDatabaseKeysWorksOnPre0007SchemaWithoutWrappedDEK(t *testing.T) {
 
 func TestRotateDatabaseKeysWebhooksDryRunIdempotentAndPartial(t *testing.T) {
 	t.Parallel()
-	client := tests.New(t)
-	ctx := client.Context()
+	ctx := tests.New(t).Context()
 	gate := sqlitex.NewWriterGate()
 
-	kOld := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
-	kNew := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
-	kRogue := "base64:" + base64.StdEncoding.EncodeToString(randomBytes(t, 32))
-
-	ringRotate, _ := sse.NewKeyRing(true, kNew, kOld)
-	credRotate, _ := s3auth.NewSecretCodec(true, kNew, kOld)
-
-	whOld, _ := webhook.NewSecretCodec(true, kOld)
-	whNew, _ := webhook.NewSecretCodec(true, kNew)
-	whRogue, _ := webhook.NewSecretCodec(true, kRogue)
-	whRotate, _ := webhook.NewSecretCodec(true, kNew, kOld)
+	kOld, kNew, kRogue := newB64Key(t), newB64Key(t), newB64Key(t)
+	ringRotate, credRotate := mustKeyRing(t, true, kNew, kOld), mustCredCodec(t, true, kNew, kOld)
+	whOld, whNew := mustWebhookCodec(t, true, kOld), mustWebhookCodec(t, true, kNew)
+	whRogue, whRotate := mustWebhookCodec(t, true, kRogue), mustWebhookCodec(t, true, kNew, kOld)
 
 	now := time.Now().UTC().Truncate(time.Second)
-
-	// 1. Old key target (both secret and auth_token)
 	oldSec, _ := whOld.EncodeSecret("alpha", webhook.SecretFieldSigning, []byte("whsec_YWxwaGE="))
 	oldTok, _ := whOld.EncodeSecret("alpha", webhook.SecretFieldAuthToken, []byte("tok-alpha"))
-	// 2. Already-current key target
 	curSec, _ := whNew.EncodeSecret("bravo", webhook.SecretFieldSigning, []byte("whsec_YnJhdm8="))
-	// 3. No secrets target (should be ignored)
-	// 4. Undecryptable rogue target (should be counted in FailedWebhooks without blocking alpha)
 	rogueSec, _ := whRogue.EncodeSecret("charlie", webhook.SecretFieldSigning, []byte("whsec_cm9ndWU="))
 
-	for _, row := range []struct {
-		name, url, sec, tok string
-	}{
-		{"alpha", "https://hooks.example.com/a", oldSec, oldTok},
-		{"bravo", "https://hooks.example.com/b", curSec, ""},
-		{"empty", "https://hooks.example.com/e", "", ""},
-		{"charlie", "https://hooks.example.com/c", rogueSec, ""},
-	} {
-		if _, err := db.Exec(ctx, `
-			INSERT INTO webhooks (name, url, encrypted_secret, encrypted_auth_token, enabled, created_at, updated_at)
-			VALUES (?, ?, ?, ?, 1, ?, ?)
-		`, row.name, row.url, row.sec, row.tok, now, now); err != nil {
-			t.Fatalf("insert webhook %s: %v", row.name, err)
-		}
-	}
+	seedEncryptedWebhook(t, ctx, "alpha", "https://hooks.example.com/a", oldSec, oldTok, now)
+	seedEncryptedWebhook(t, ctx, "bravo", "https://hooks.example.com/b", curSec, "", now)
+	seedEncryptedWebhook(t, ctx, "empty", "https://hooks.example.com/e", "", "", now)
+	seedEncryptedWebhook(t, ctx, "charlie", "https://hooks.example.com/c", rogueSec, "", now)
 
-	// Dry-run counts without modifying rows.
-	dryRes, dryErr := sse.RotateDatabaseKeysWithOptions(ctx, gate, ringRotate, credRotate, sse.RotateOptions{
-		BatchSize:    2,
-		DryRun:       true,
-		WebhookCodec: whRotate,
-	})
-	if !errors.Is(dryErr, sse.ErrPartialRotation) {
-		t.Fatalf("dry-run err = %v, want ErrPartialRotation", dryErr)
-	}
-	if dryRes.RewrappedWebhooks != 1 || dryRes.SkippedCurrent != 1 || dryRes.FailedWebhooks != 1 || len(dryRes.FailedWebhookNames) != 1 || dryRes.FailedWebhookNames[0] != "charlie" {
-		t.Fatalf("dry-run res = %+v", dryRes)
-	}
+	wantPartial := sse.RotateResult{RewrappedWebhooks: 1, SkippedCurrent: 1, FailedWebhooks: 1, FailedWebhookNames: []string{"charlie"}}
 
-	// Real pass commits alpha and reports charlie failure.
-	res, err := sse.RotateDatabaseKeysWithOptions(ctx, gate, ringRotate, credRotate, sse.RotateOptions{
-		BatchSize:    2,
-		WebhookCodec: whRotate,
-	})
-	if !errors.Is(err, sse.ErrPartialRotation) {
-		t.Fatalf("real pass err = %v, want ErrPartialRotation", err)
-	}
-	if res.RewrappedWebhooks != 1 || res.SkippedCurrent != 1 || res.FailedWebhooks != 1 || len(res.FailedWebhookNames) != 1 || res.FailedWebhookNames[0] != "charlie" {
-		t.Fatalf("real pass res = %+v", res)
-	}
+	dryRes, dryErr := sse.RotateDatabaseKeysWithOptions(ctx, gate, ringRotate, credRotate, sse.RotateOptions{BatchSize: 2, DryRun: true, WebhookCodec: whRotate})
+	assertSSEErr(t, "webhook dry-run", dryErr, sse.ErrPartialRotation)
+	assertRotateResult(t, "webhook dry-run", dryRes, wantPartial)
+
+	res, err := sse.RotateDatabaseKeysWithOptions(ctx, gate, ringRotate, credRotate, sse.RotateOptions{BatchSize: 2, WebhookCodec: whRotate})
+	assertSSEErr(t, "webhook real pass", err, sse.ErrPartialRotation)
+	assertRotateResult(t, "webhook real pass", res, wantPartial)
 
 	// Verify alpha now decrypts with kNew ONLY.
-	alphaRow, err := db.SelectOne[struct {
+	alphaRow := mustSelectOne[struct {
 		Sec string `db:"encrypted_secret"`
 		Tok string `db:"encrypted_auth_token"`
-	}](ctx, `SELECT encrypted_secret, encrypted_auth_token FROM webhooks WHERE name = 'alpha'`)
-	if err != nil {
-		t.Fatalf("select alpha: %v", err)
-	}
+	}](t, ctx, `SELECT encrypted_secret, encrypted_auth_token FROM webhooks WHERE name = 'alpha'`)
 	decSec, err := whNew.DecodeSecret("alpha", webhook.SecretFieldSigning, alphaRow.Sec)
 	if err != nil || string(decSec) != "whsec_YWxwaGE=" {
 		t.Fatalf("alpha secret under kNew = (%q, %v)", decSec, err)
@@ -580,17 +415,10 @@ func TestRotateDatabaseKeysWebhooksDryRunIdempotentAndPartial(t *testing.T) {
 	clear(decTok)
 
 	// Delete rogue row and verify second pass is clean & idempotent.
-	if _, err := db.Exec(ctx, `DELETE FROM webhooks WHERE name = 'charlie'`); err != nil {
-		t.Fatalf("delete charlie: %v", err)
-	}
-	res2, err := sse.RotateDatabaseKeysWithOptions(ctx, gate, ringRotate, credRotate, sse.RotateOptions{
-		BatchSize:    2,
-		WebhookCodec: whRotate,
-	})
+	mustExec(t, ctx, `DELETE FROM webhooks WHERE name = 'charlie'`)
+	res2, err := sse.RotateDatabaseKeysWithOptions(ctx, gate, ringRotate, credRotate, sse.RotateOptions{BatchSize: 2, WebhookCodec: whRotate})
 	if err != nil {
 		t.Fatalf("second pass err = %v", err)
 	}
-	if res2.RewrappedWebhooks != 0 || res2.SkippedCurrent != 2 || res2.FailedWebhooks != 0 {
-		t.Fatalf("second pass res = %+v, want RewrappedWebhooks=0 SkippedCurrent=2", res2)
-	}
+	assertRotateResult(t, "webhook pass 2", res2, sse.RotateResult{SkippedCurrent: 2})
 }

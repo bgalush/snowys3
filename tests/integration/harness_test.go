@@ -24,6 +24,7 @@ import (
 	"hash/crc64"
 	"io"
 	"log/slog"
+	"maps"
 	"math/big"
 	"mime/multipart"
 	"net"
@@ -31,6 +32,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -67,30 +69,23 @@ type s3Cred struct {
 	SessionToken    string
 }
 
+type memberBundle struct {
+	Token  string
+	Cred   s3Cred
+	Client *s3.Client
+}
+
 type serverOptions struct {
 	cfg                 server.Config
 	useTLS              bool
 	persistentSecretKey bool
 	skipBootstrap       bool
-	useDefaultLogger    bool
 }
 
 type serverOpt func(*serverOptions)
 
-func withS3Domain(domain string) serverOpt {
-	return func(o *serverOptions) { o.cfg.HTTP.S3Domain = domain }
-}
-
-func withWebsiteDomain(domain string) serverOpt {
-	return func(o *serverOptions) { o.cfg.HTTP.WebsiteDomain = domain }
-}
-
-func withWebsiteCustomDomains(domains ...string) serverOpt {
-	return func(o *serverOptions) { o.cfg.HTTP.WebsiteCustomDomains = domains }
-}
-
-func withAllowedHosts(hosts ...string) serverOpt {
-	return func(o *serverOptions) { o.cfg.HTTP.AllowedHosts = hosts }
+func withConfig(fn func(*server.Config)) serverOpt {
+	return func(o *serverOptions) { fn(&o.cfg) }
 }
 
 func withTLS() serverOpt {
@@ -101,20 +96,8 @@ func withDevMode() serverOpt {
 	return func(o *serverOptions) { o.cfg.Dev = true }
 }
 
-func withDisableBackgroundWorkers() serverOpt {
-	return func(o *serverOptions) { o.cfg.Maintenance.DisableBackgroundWorkers = true }
-}
-
 func withDefaultBucketType(st storage.StorageType) serverOpt {
 	return func(o *serverOptions) { o.cfg.Storage.DefaultBucketType = st }
-}
-
-func withAllowMemberBucketCreate(allow bool) serverOpt {
-	return func(o *serverOptions) { o.cfg.Security.AllowMemberBucketCreate = allow }
-}
-
-func withDefaultBlockPublicAccess(enabled bool) serverOpt {
-	return func(o *serverOptions) { o.cfg.Security.DefaultBlockPublicAccess = enabled }
 }
 
 func withPersistentSecretKey() serverOpt {
@@ -132,50 +115,12 @@ func withDataDir(dir string) serverOpt {
 	return func(o *serverOptions) { o.cfg.Storage.DataDir = dir }
 }
 
-func withTrustedProxies(proxies []string) serverOpt {
-	return func(o *serverOptions) { o.cfg.HTTP.TrustedProxies = proxies }
-}
-
-func withPublicURL(publicURL string) serverOpt {
-	return func(o *serverOptions) { o.cfg.HTTP.PublicURL = publicURL }
-}
-
 func withSkipBootstrap() serverOpt {
 	return func(o *serverOptions) { o.skipBootstrap = true }
 }
 
-func withAuditLevel(level string) serverOpt {
-	return func(o *serverOptions) { o.cfg.Audit.Level = level }
-}
-
-func withAuditMode(mode string) serverOpt {
-	return func(o *serverOptions) { o.cfg.Audit.Mode = mode }
-}
-
-func withAuditRedactPII(mode string) serverOpt {
-	return func(o *serverOptions) { o.cfg.Audit.RedactPII = mode }
-}
-
-func withAuditStdoutWriter(w io.Writer) serverOpt {
-	return func(o *serverOptions) { o.cfg.Audit.StdoutWriter = w }
-}
-
 func withAuditSinks(sinks ...audit.Sink) serverOpt {
 	return func(o *serverOptions) { o.cfg.Audit.Sinks = sinks }
-}
-
-func withAuditLogPath(path string) serverOpt {
-	return func(o *serverOptions) { o.cfg.Audit.LogPath = path }
-}
-
-func withAuditWebhook(url, secret, token string, batchSize int, flushInterval time.Duration) serverOpt {
-	return func(o *serverOptions) {
-		o.cfg.Audit.WebhookURL = url
-		o.cfg.Audit.WebhookSecret = secret
-		o.cfg.Audit.WebhookToken = token
-		o.cfg.Audit.WebhookBatchSize = batchSize
-		o.cfg.Audit.WebhookFlushInterval = flushInterval
-	}
 }
 
 func withWebhookPolicy(allowHTTP bool, allowedCIDRs ...string) serverOpt {
@@ -183,28 +128,6 @@ func withWebhookPolicy(allowHTTP bool, allowedCIDRs ...string) serverOpt {
 		v := allowHTTP
 		o.cfg.Telemetry.WebhookAllowHTTP = &v
 		o.cfg.Telemetry.WebhookAllowedCIDRs = allowedCIDRs
-	}
-}
-
-func withWebhookBackoffs(backoffs ...time.Duration) serverOpt {
-	return func(o *serverOptions) {
-		o.cfg.Telemetry.WebhookBackoffs = backoffs
-	}
-}
-
-func withWebhookQueueConfig(queueSize, concurrency int) serverOpt {
-	return func(o *serverOptions) {
-		o.cfg.Telemetry.WebhookQueueSize = queueSize
-		o.cfg.Telemetry.WebhookConcurrency = concurrency
-	}
-}
-
-func withDiagnosticLog(level, format string, w io.Writer) serverOpt {
-	return func(o *serverOptions) {
-		o.cfg.Telemetry.LogLevel = level
-		o.cfg.Telemetry.LogFormat = format
-		o.cfg.Telemetry.LogWriter = w
-		o.useDefaultLogger = true
 	}
 }
 
@@ -245,7 +168,7 @@ func (e *testEnv) openDataVersionObserver(t *testing.T) func(context.Context) in
 	}
 }
 
-func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
+func buildServerConfig(t *testing.T, tmpDir string, opts []serverOpt) (serverOptions, string, *tls.Config) {
 	t.Helper()
 
 	cfgOpts := serverOptions{}
@@ -261,25 +184,31 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 		fn(&cfgOpts)
 	}
 
-	tmpDir := t.TempDir()
-	var clientTLS *tls.Config
 	scheme := "http"
+	var clientTLS *tls.Config
 	if cfgOpts.useTLS {
 		cfgOpts.cfg.HTTP.TLSCert, cfgOpts.cfg.HTTP.TLSKey, clientTLS = generateSelfSignedCert(t, tmpDir, cfgOpts.cfg.HTTP.S3Domain)
 		scheme = "https"
 	}
-
 	if cfgOpts.cfg.Security.SecretKey == "" && cfgOpts.persistentSecretKey {
-		raw := make([]byte, 32)
-		if _, err := rand.Read(raw); err != nil {
-			t.Fatalf("generate secret key: %v", err)
-		}
-		cfgOpts.cfg.Security.SecretKey = "base64:" + base64.StdEncoding.EncodeToString(raw)
+		cfgOpts.cfg.Security.SecretKey = randomMasterKey(t)
 	}
-
 	if cfgOpts.cfg.Storage.DataDir == "" {
 		cfgOpts.cfg.Storage.DataDir = filepath.Join(tmpDir, "data")
 	}
+	if cfgOpts.cfg.Audit.StdoutWriter == nil {
+		cfgOpts.cfg.Audit.StdoutWriter = io.Discard
+	}
+	if cfgOpts.cfg.Telemetry.Logger == nil && cfgOpts.cfg.Telemetry.LogWriter == nil {
+		cfgOpts.cfg.Telemetry.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	return cfgOpts, scheme, clientTLS
+}
+
+func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
+	t.Helper()
+
+	cfgOpts, scheme, clientTLS := buildServerConfig(t, t.TempDir(), opts)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -297,13 +226,6 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 	cfgOpts.cfg.BootstrapStderr = &bootstrapBuf
 	srvCtx, cancel := context.WithCancel(context.Background())
 
-	if cfgOpts.cfg.Audit.StdoutWriter == nil {
-		cfgOpts.cfg.Audit.StdoutWriter = io.Discard
-	}
-	if !cfgOpts.useDefaultLogger {
-		cfgOpts.cfg.Telemetry.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	}
-
 	srv, err := server.New(srvCtx, cfgOpts.cfg)
 	if err != nil {
 		cancel()
@@ -312,15 +234,10 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 	}
 
 	done := make(chan error, 1)
-	go func() {
-		done <- srv.ServeListener(srvCtx, ln)
-	}()
+	go func() { done <- srv.ServeListener(srvCtx, ln) }()
 
-	tr := &http.Transport{
-		TLSClientConfig: clientTLS,
-	}
 	httpClient := &http.Client{
-		Transport: tr,
+		Transport: &http.Transport{TLSClientConfig: clientTLS},
 		Timeout:   30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -353,34 +270,35 @@ func startTestServer(t *testing.T, opts ...serverOpt) *testEnv {
 	}
 
 	env.waitReady()
-
 	if !cfgOpts.skipBootstrap {
-		if cfgOpts.cfg.Dev {
-			devPass := extractDevAdminPassword(t, bootstrapBuf.String())
-			env.adminToken = env.login("admin", devPass)
-		} else {
-			setupToken := extractSetupToken(t, bootstrapBuf.String())
-			var bootResp struct {
-				Token string `json:"token"`
-			}
-			env.doControlJSON(http.MethodPost, "/snowy/api/v1/bootstrap", "", map[string]any{
-				"setup_token": setupToken,
-				"username":    "admin",
-				"password":    "admin-pass-12345",
-			}, http.StatusCreated, &bootResp)
-			if bootResp.Token == "" {
-				t.Fatal("bootstrap returned empty admin token")
-			}
-			env.adminToken = bootResp.Token
-		}
-
-		env.adminKey = env.createKey(env.adminToken, map[string]any{
-			"name":   "admin-root",
-			"grants": "inherit",
-		})
+		env.bootstrapAdmin(cfgOpts.cfg.Dev, bootstrapBuf.String())
 	}
-
 	return env
+}
+
+func (e *testEnv) bootstrapAdmin(devMode bool, stderrText string) {
+	e.t.Helper()
+	if devMode {
+		e.adminToken = e.login("admin", extractDevAdminPassword(e.t, stderrText))
+	} else {
+		setupToken := extractSetupToken(e.t, stderrText)
+		var bootResp struct {
+			Token string `json:"token"`
+		}
+		e.doControlJSON(http.MethodPost, "/snowy/api/v1/bootstrap", "", map[string]any{
+			"setup_token": setupToken,
+			"username":    "admin",
+			"password":    "admin-pass-12345",
+		}, http.StatusCreated, &bootResp)
+		if bootResp.Token == "" {
+			e.t.Fatal("bootstrap returned empty admin token")
+		}
+		e.adminToken = bootResp.Token
+	}
+	e.adminKey = e.createKey(e.adminToken, map[string]any{
+		"name":   "admin-root",
+		"grants": "inherit",
+	})
 }
 
 func (e *testEnv) waitReady() {
@@ -505,48 +423,219 @@ func generateSelfSignedCert(t *testing.T, dir, s3Domain string) (string, string,
 	}
 }
 
-func (e *testEnv) doControlJSON(method, path, token string, body any, wantStatus int, out any) {
+func (e *testEnv) doControlRawJSON(method, path, token string, payload any) (int, []byte) {
 	e.t.Helper()
 
-	var reader io.Reader
-	if body != nil {
-		encoded, err := json.Marshal(body)
+	var body []byte
+	headers := map[string]string{"Accept": "application/json"}
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
 		if err != nil {
 			e.t.Fatalf("marshal request body for %s %s: %v", method, path, err)
 		}
-		reader = bytes.NewReader(encoded)
+		body = encoded
+		headers["Content-Type"] = "application/json"
 	}
-
-	req, err := http.NewRequestWithContext(context.Background(), method, e.baseURL+path, reader)
-	if err != nil {
-		e.t.Fatalf("new request %s %s: %v", method, path, err)
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	req.Header.Set("Accept", "application/json")
 	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+		headers["Authorization"] = "Bearer " + token
 	}
+	resp, respBody := e.doRawHTTP(method, path, body, headers)
+	return resp.StatusCode, respBody
+}
 
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		e.t.Fatalf("%s %s failed: %v", method, path, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
+func (e *testEnv) doControlJSON(method, path, token string, body any, wantStatus int, out any) {
+	e.t.Helper()
 
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		e.t.Fatalf("read response body for %s %s: %v", method, path, err)
-	}
-	if resp.StatusCode != wantStatus {
-		e.t.Fatalf("%s %s status = %d, want %d (body=%s)", method, path, resp.StatusCode, wantStatus, string(respBody))
+	status, respBody := e.doControlRawJSON(method, path, token, body)
+	if status != wantStatus {
+		e.t.Fatalf("%s %s status = %d, want %d (body=%s)", method, path, status, wantStatus, string(respBody))
 	}
 	if out != nil && len(respBody) > 0 {
 		if err := json.Unmarshal(respBody, out); err != nil {
 			e.t.Fatalf("unmarshal response for %s %s: %v (body=%s)", method, path, err, string(respBody))
 		}
 	}
+}
+
+type rawHTTPResp struct {
+	StatusCode    int
+	Header        http.Header
+	ContentLength int64
+}
+
+func (e *testEnv) doRawHTTP(method, pathOrURL string, body []byte, headers map[string]string) (rawHTTPResp, []byte) {
+	e.t.Helper()
+
+	target := pathOrURL
+	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+		target = e.baseURL + pathOrURL
+	}
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(context.Background(), method, target, reader)
+	if err != nil {
+		e.t.Fatalf("new request %s %s: %v", method, target, err)
+	}
+	if body != nil {
+		req.ContentLength = int64(len(body))
+	}
+	for k, v := range headers {
+		if strings.EqualFold(k, "Host") {
+			req.Host = v
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	resp, err := e.httpClient.Do(req)
+	if err != nil {
+		e.t.Fatalf("%s %s failed: %v", method, target, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	respBytes := readAllClose(e.t, resp.Body)
+	return rawHTTPResp{
+		StatusCode:    resp.StatusCode,
+		Header:        resp.Header.Clone(),
+		ContentLength: resp.ContentLength,
+	}, respBytes
+}
+
+func (e *testEnv) doHostHTTP(method, host, path string, headers map[string]string) (rawHTTPResp, []byte) {
+	e.t.Helper()
+	merged := make(map[string]string, len(headers)+1)
+	maps.Copy(merged, headers)
+	merged["Host"] = host
+	return e.doRawHTTP(method, path, nil, merged)
+}
+
+func (e *testEnv) doSignedRawS3(cred s3Cred, method, pathAndQuery string, body []byte, headers map[string]string) (rawHTTPResp, []byte) {
+	e.t.Helper()
+
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(context.Background(), method, e.baseURL+pathAndQuery, reader)
+	if err != nil {
+		e.t.Fatalf("new signed request %s %s: %v", method, pathAndQuery, err)
+	}
+	req.ContentLength = int64(len(body))
+	for k, v := range headers {
+		if strings.EqualFold(k, "Host") {
+			req.Host = v
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+
+	payloadHash := req.Header.Get("X-Amz-Content-Sha256")
+	if payloadHash == "" {
+		sum := sha256.Sum256(body)
+		payloadHash = hex.EncodeToString(sum[:])
+		req.Header.Set("X-Amz-Content-Sha256", payloadHash)
+	}
+	signer := v4.NewSigner()
+	if err := signer.SignHTTP(
+		context.Background(),
+		aws.Credentials{
+			AccessKeyID:     cred.AccessKeyID,
+			SecretAccessKey: cred.SecretAccessKey,
+			SessionToken:    cred.SessionToken,
+		},
+		req,
+		payloadHash,
+		"s3",
+		testRegion,
+		time.Now().UTC(),
+		func(o *v4.SignerOptions) {
+			o.DisableURIPathEscaping = true
+		},
+	); err != nil {
+		e.t.Fatalf("SignHTTP %s %s: %v", method, pathAndQuery, err)
+	}
+
+	resp, err := e.httpClient.Do(req)
+	if err != nil {
+		e.t.Fatalf("do signed S3 %s %s: %v", method, pathAndQuery, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	respBytes := readAllClose(e.t, resp.Body)
+	return rawHTTPResp{
+		StatusCode:    resp.StatusCode,
+		Header:        resp.Header.Clone(),
+		ContentLength: resp.ContentLength,
+	}, respBytes
+}
+
+type browserPostOptions struct {
+	Fields          map[string]string
+	Conditions      []any
+	Filename        string
+	OmitAutoKeyCond bool
+	FileFirst       bool
+}
+
+func (e *testEnv) doBrowserPost(cred s3Cred, bucket, key string, payload []byte, opts browserPostOptions) (rawHTTPResp, []byte) {
+	e.t.Helper()
+
+	now := time.Now().UTC()
+	dateScope := now.Format("20060102")
+	amzDate := now.Format("20060102T150405Z")
+	credScope := fmt.Sprintf("%s/%s/%s/s3/aws4_request", cred.AccessKeyID, dateScope, testRegion)
+
+	conditions := []any{
+		map[string]string{"bucket": bucket},
+		map[string]string{"x-amz-algorithm": "AWS4-HMAC-SHA256"},
+		map[string]string{"x-amz-credential": credScope},
+		map[string]string{"x-amz-date": amzDate},
+	}
+	if !opts.OmitAutoKeyCond && key != "" {
+		conditions = append(conditions, map[string]string{"key": key})
+	}
+	fieldKeys := slices.Sorted(maps.Keys(opts.Fields))
+	for _, k := range fieldKeys {
+		conditions = append(conditions, map[string]string{k: opts.Fields[k]})
+	}
+	conditions = append(conditions, opts.Conditions...)
+
+	policyDoc := map[string]any{
+		"expiration": now.Add(15 * time.Minute).Format(time.RFC3339),
+		"conditions": conditions,
+	}
+	policyB64, sigHex := signPostPolicy(e.t, policyDoc, testRegion, dateScope, cred.SecretAccessKey)
+
+	filename := opts.Filename
+	if filename == "" {
+		filename = key
+	}
+	filePart := multipartField{name: "file", filename: filename, body: payload}
+
+	parts := make([]multipartField, 0, len(fieldKeys)+7)
+	if opts.FileFirst {
+		parts = append(parts, filePart)
+	}
+	if key != "" {
+		parts = append(parts, multipartField{name: "key", body: []byte(key)})
+	}
+	for _, k := range fieldKeys {
+		parts = append(parts, multipartField{name: k, body: []byte(opts.Fields[k])})
+	}
+	parts = append(parts,
+		multipartField{name: "X-Amz-Algorithm", body: []byte("AWS4-HMAC-SHA256")},
+		multipartField{name: "X-Amz-Credential", body: []byte(credScope)},
+		multipartField{name: "X-Amz-Date", body: []byte(amzDate)},
+		multipartField{name: "policy", body: []byte(policyB64)},
+		multipartField{name: "X-Amz-Signature", body: []byte(sigHex)},
+	)
+	if !opts.FileFirst {
+		parts = append(parts, filePart)
+	}
+
+	formBuf, formCT := buildMultipartForm(e.t, parts)
+	return e.doRawHTTP(http.MethodPost, "/"+bucket, formBuf.Bytes(), map[string]string{
+		"Content-Type": formCT,
+	})
 }
 
 func (e *testEnv) createUser(username, kind, role, password string) {
@@ -595,6 +684,28 @@ func (e *testEnv) createKey(token string, body map[string]any) s3Cred {
 	}
 }
 
+func (e *testEnv) createMember(username, role string, grants any, opts ...func(*s3.Options)) memberBundle {
+	e.t.Helper()
+	if role == "" {
+		role = "member"
+	}
+	if grants == nil {
+		grants = "inherit"
+	}
+	password := username + "-pass-12345"
+	e.createUser(username, "human", role, password)
+	tok := e.login(username, password)
+	cred := e.createKey(tok, map[string]any{
+		"name":   username + "-key",
+		"grants": grants,
+	})
+	return memberBundle{
+		Token:  tok,
+		Cred:   cred,
+		Client: e.s3Client(cred, opts...),
+	}
+}
+
 func (e *testEnv) createBucketCP(token, name string, st storage.StorageType) {
 	e.t.Helper()
 	e.doControlJSON(http.MethodPost, "/snowy/api/v1/buckets", token, map[string]any{
@@ -617,23 +728,11 @@ func (e *testEnv) upsertBucketGrant(token, bucket, username string, perms []stri
 
 func (e *testEnv) scrapeMetrics(token string) string {
 	e.t.Helper()
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, e.baseURL+"/snowy/metrics", nil)
-	if err != nil {
-		e.t.Fatalf("build metrics request: %v", err)
-	}
+	headers := map[string]string{}
 	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+		headers["Authorization"] = "Bearer " + token
 	}
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		e.t.Fatalf("GET /snowy/metrics: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		e.t.Fatalf("read metrics body: %v", err)
-	}
+	resp, body := e.doRawHTTP(http.MethodGet, "/snowy/metrics", nil, headers)
 	if resp.StatusCode != http.StatusOK {
 		e.t.Fatalf("GET /snowy/metrics status = %d, want 200 (body=%s)", resp.StatusCode, string(body))
 	}
@@ -687,7 +786,7 @@ func (e *testEnv) s3ClientWithTransport(cred s3Cred, rt http.RoundTripper, optFn
 func (e *testEnv) s3VirtualHostClient(cred s3Cred, optFns ...func(*s3.Options)) *s3.Client {
 	e.t.Helper()
 	if e.s3Domain == "" {
-		e.t.Fatal("s3VirtualHostClient requires server started with withS3Domain")
+		e.t.Fatal("s3VirtualHostClient requires server started with S3Domain configured")
 	}
 
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
@@ -817,6 +916,120 @@ func computeChecksumB64(alg storage.ChecksumAlgorithm, data []byte) string {
 	default:
 		return ""
 	}
+}
+
+func generateSSECKey(t *testing.T) (keyB64, keyMD5 string) {
+	t.Helper()
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatalf("generate SSE-C key: %v", err)
+	}
+	return base64.StdEncoding.EncodeToString(raw), computeMD5B64(raw)
+}
+
+func randomMasterKey(t *testing.T) string {
+	t.Helper()
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatalf("generate master key: %v", err)
+	}
+	return "base64:" + base64.StdEncoding.EncodeToString(raw)
+}
+
+func parseAuditLines(t *testing.T, raw string) []audit.Event {
+	t.Helper()
+	var events []audit.Event
+	for line := range strings.SplitSeq(strings.TrimSpace(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var ev audit.Event
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("unmarshal audit JSONL %q: %v", line, err)
+		}
+		events = append(events, ev)
+	}
+	return events
+}
+
+type recordingAuditSink struct {
+	name    string
+	mu      sync.Mutex
+	failErr error
+	buf     testutil.SyncBuffer
+}
+
+func (s *recordingAuditSink) Name() string {
+	if s.name != "" {
+		return s.name
+	}
+	return "file"
+}
+
+func (s *recordingAuditSink) Write(line []byte, _ bool) error {
+	s.mu.Lock()
+	err := s.failErr
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	_, writeErr := s.buf.Write(line)
+	return writeErr
+}
+
+func (s *recordingAuditSink) Reopen() error  { return nil }
+func (s *recordingAuditSink) Close() error   { return nil }
+func (s *recordingAuditSink) Reset()         { s.buf.Reset() }
+func (s *recordingAuditSink) String() string { return s.buf.String() }
+
+func (s *recordingAuditSink) SetError(err error) {
+	s.mu.Lock()
+	s.failErr = err
+	s.mu.Unlock()
+}
+
+func (s *recordingAuditSink) Events(t *testing.T) []audit.Event {
+	t.Helper()
+	return parseAuditLines(t, s.buf.String())
+}
+
+func (s *recordingAuditSink) HasAction(t *testing.T, action string, category audit.Category) bool {
+	t.Helper()
+	for _, ev := range s.Events(t) {
+		if ev.Action == action && ev.Category == category && ev.Stage == audit.StageOutcome {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *recordingAuditSink) WaitFor(t *testing.T, timeout time.Duration, pred func(audit.Event) bool) audit.Event {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		for _, ev := range s.Events(t) {
+			if pred(ev) {
+				return ev
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for matching audit event; captured:\n%s", s.buf.String())
+	return audit.Event{}
+}
+
+type headerInjectRoundTripper struct {
+	base    http.RoundTripper
+	headers map[string]string
+}
+
+func (rt *headerInjectRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	cloned := req.Clone(req.Context())
+	for k, v := range rt.headers {
+		cloned.Header.Set(k, v)
+	}
+	return rt.base.RoundTrip(cloned)
 }
 
 func signPostPolicy(t *testing.T, policyObj map[string]any, region, dateScope, secret string) (string, string) {
