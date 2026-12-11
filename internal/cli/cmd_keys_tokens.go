@@ -62,15 +62,17 @@ func newKeyCmd() *cobra.Command {
 func newKeyListCmd() *cobra.Command {
 	var user string
 	var all bool
+	var pageFlags paginationFlags
 
 	cmd := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls"},
 		Short:   "List S3 access keys",
-		Long:    "List S3 access keys belonging to the current principal (or another user / all users when called by an admin or auditor).",
+		Long: "List S3 access keys belonging to the current principal (or another user / all users when called by an admin or auditor).\n" +
+			"Auto-paginates all pages by default; pass --limit or --cursor to fetch a single page.",
 		Example: "  snowy key list\n" +
 			"  snowy key list --all\n" +
-			"  snowy key list --user deploy-bot -o json",
+			"  snowy key list --user deploy-bot --limit 25 -o json",
 		Args:              cobra.NoArgs,
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -88,30 +90,23 @@ func newKeyListCmd() *cobra.Command {
 			} else if trimmedUser != "" {
 				path += "?" + url.Values{"user": {trimmedUser}}.Encode()
 			}
-			keys, err := listAllPages[apiS3Credential](cmd.Context(), client, path)
+			page, singlePage, err := fetchControlPlaneList[apiS3Credential](cmd, client, path, &pageFlags)
 			if err != nil {
 				return err
 			}
-			if len(keys) == 0 {
-				return WriteEmptyList(cmd, cfg.Output, "keys")
-			}
-			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, keys)
-			}
-			if cfg.Quiet {
-				ids := make([]string, len(keys))
-				for i, k := range keys {
-					ids[i] = k.AccessKeyID
-				}
-				return WriteQuietList(cmd.OutOrStdout(), ids)
-			}
-			return renderKeyListTable(cmd, keys, all || hasMultipleKeyOwners(keys))
+			return renderControlPlaneList(cmd, cfg, page, singlePage, "keys",
+				func(k apiS3Credential) string { return k.AccessKeyID },
+				func(keys []apiS3Credential) error {
+					return renderKeyListTable(cmd, keys, all || hasMultipleKeyOwners(keys))
+				},
+			)
 		},
 	}
 
 	cmd.Flags().StringVar(&user, "user", "", "Filter keys by owning username (admin/auditor only for other users)")
 	cmd.Flags().BoolVar(&all, "all", false, "List keys across all users (admin/auditor only)")
 	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
+	pageFlags.bind(cmd, "keys")
 	return cmd
 }
 
@@ -137,7 +132,7 @@ func newKeyGetCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &cred); err != nil {
 				return err
 			}
-			return renderKeyDetail(cmd, cfg.Output, cred, true)
+			return renderKeyDetail(cmd, cfg.Output, cfg.Quiet, cred, true)
 		},
 	}
 
@@ -263,7 +258,7 @@ func newKeyUpdateCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPatch, path, payload, &cred); err != nil {
 				return err
 			}
-			return renderKeyDetail(cmd, cfg.Output, cred, false)
+			return renderKeyDetail(cmd, cfg.Output, cfg.Quiet, cred, false)
 		},
 	}
 
@@ -354,13 +349,16 @@ func tokenUserFlag(cmd *cobra.Command) string {
 }
 
 func newTokenListCmd() *cobra.Command {
+	var pageFlags paginationFlags
+
 	cmd := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls"},
 		Short:   "List Control-Plane API tokens",
-		Long:    "List Control-Plane Bearer API tokens belonging to the current principal (or another user for admins).",
+		Long: "List Control-Plane Bearer API tokens belonging to the current principal (or another user for admins).\n" +
+			"Auto-paginates all pages by default; pass --limit or --cursor to fetch a single page.",
 		Example: "  snowy token list\n" +
-			"  snowy token list --user deploy-bot -o json",
+			"  snowy token list --user deploy-bot --limit 25 -o json",
 		Args:              cobra.NoArgs,
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -372,37 +370,30 @@ func newTokenListCmd() *cobra.Command {
 			if u := strings.TrimSpace(tokenUserFlag(cmd)); u != "" {
 				path += "?" + url.Values{"user": {u}}.Encode()
 			}
-			tokens, err := listAllPages[apiToken](cmd.Context(), client, path)
+			page, singlePage, err := fetchControlPlaneList[apiToken](cmd, client, path, &pageFlags)
 			if err != nil {
 				return err
 			}
-			if len(tokens) == 0 {
-				return WriteEmptyList(cmd, cfg.Output, "tokens")
-			}
-			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, tokens)
-			}
-			if cfg.Quiet {
-				ids := make([]string, len(tokens))
-				for i, t := range tokens {
-					ids[i] = t.TokenID
-				}
-				return WriteQuietList(cmd.OutOrStdout(), ids)
-			}
-			rows := make([][]string, len(tokens))
-			for i, t := range tokens {
-				rows[i] = []string{
-					t.TokenID,
-					t.Name,
-					FormatOptionalTimestamp(t.ExpiresAt),
-					FormatOptionalTimestamp(t.LastUsedAt),
-					FormatTimestamp(t.CreatedAt),
-				}
-			}
-			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"TOKEN_ID", "NAME", "EXPIRES", "LAST_USED", "CREATED"}, rows)
+			return renderControlPlaneList(cmd, cfg, page, singlePage, "tokens",
+				func(t apiToken) string { return t.TokenID },
+				func(tokens []apiToken) error {
+					rows := make([][]string, len(tokens))
+					for i, t := range tokens {
+						rows[i] = []string{
+							t.TokenID,
+							t.Name,
+							FormatOptionalTimestamp(t.ExpiresAt),
+							FormatOptionalTimestamp(t.LastUsedAt),
+							FormatTimestamp(t.CreatedAt),
+						}
+					}
+					return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"TOKEN_ID", "NAME", "EXPIRES", "LAST_USED", "CREATED"}, rows)
+				},
+			)
 		},
 	}
 
+	pageFlags.bind(cmd, "tokens")
 	return cmd
 }
 
@@ -428,7 +419,7 @@ func newTokenGetCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &tok); err != nil {
 				return err
 			}
-			return renderTokenDetail(cmd, cfg.Output, tok, true)
+			return renderTokenDetail(cmd, cfg.Output, cfg.Quiet, tok, true)
 		},
 	}
 
@@ -531,7 +522,7 @@ func newTokenUpdateCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPatch, path, payload, &tok); err != nil {
 				return err
 			}
-			return renderTokenDetail(cmd, cfg.Output, tok, false)
+			return renderTokenDetail(cmd, cfg.Output, cfg.Quiet, tok, false)
 		},
 	}
 
@@ -585,11 +576,11 @@ func newTokenDeleteCmd() *cobra.Command {
 	return cmd
 }
 
-func renderTokenDetail(cmd *cobra.Command, format OutputFormat, tok apiToken, printIDOnQuiet bool) error {
+func renderTokenDetail(cmd *cobra.Command, format OutputFormat, quiet bool, tok apiToken, printIDOnQuiet bool) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, tok)
 	}
-	if isQuiet(cmd) {
+	if quiet {
 		if printIDOnQuiet {
 			_, err := fmt.Fprintln(cmd.OutOrStdout(), tok.TokenID)
 			return err
@@ -819,11 +810,11 @@ func renderKeyListTable(cmd *cobra.Command, keys []apiS3Credential, showUser boo
 	return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), headers, rows)
 }
 
-func renderKeyDetail(cmd *cobra.Command, format OutputFormat, cred apiS3Credential, printIDOnQuiet bool) error {
+func renderKeyDetail(cmd *cobra.Command, format OutputFormat, quiet bool, cred apiS3Credential, printIDOnQuiet bool) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, cred)
 	}
-	if isQuiet(cmd) {
+	if quiet {
 		if printIDOnQuiet {
 			_, err := fmt.Fprintln(cmd.OutOrStdout(), cred.AccessKeyID)
 			return err

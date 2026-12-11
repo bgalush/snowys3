@@ -9,6 +9,7 @@ import (
 
 	"go.laravel.com/db"
 
+	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/database/factories"
 	statushandler "github.com/bgalush/snowys3/handlers/status"
 	"github.com/bgalush/snowys3/internal/s3auth"
@@ -29,9 +30,17 @@ func TestEncryptionRotateAPIRBACAndUnkeyedRejection(t *testing.T) {
 	member := client.Create(factories.User, func(u *models.User) { u.Username = "rot-member" })
 
 	client.PostJSON("/snowy/api/v1/encryption/rotate", nil).AssertStatus(http.StatusUnauthorized)
+	client.PostJSON("/snowy/api/v1/encryption/rotate", map[string]any{"dry_run": "bad"}).AssertStatus(http.StatusUnauthorized)
 	client.ActingAs(&member).PostJSON("/snowy/api/v1/encryption/rotate", nil).AssertStatus(http.StatusForbidden)
+	client.ActingAs(&member).PostJSON("/snowy/api/v1/encryption/rotate", map[string]any{"dry_run": true}).AssertStatus(http.StatusForbidden)
 	client.ActingAs(&auditor).PostJSON("/snowy/api/v1/encryption/rotate", nil).AssertStatus(http.StatusForbidden)
-	client.ActingAs(&admin).PostJSON("/snowy/api/v1/encryption/rotate", nil).AssertStatus(http.StatusUnprocessableEntity)
+	client.ActingAs(&admin).Post("/snowy/api/v1/encryption/rotate", nil).AssertStatus(http.StatusUnprocessableEntity)
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/encryption/rotate", map[string]any{}).AssertStatus(http.StatusUnprocessableEntity)
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/encryption/rotate", map[string]any{"dry_run": true}).AssertStatus(http.StatusUnprocessableEntity)
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/encryption/rotate", map[string]any{"dry_run": "maybe"}).AssertStatus(http.StatusBadRequest)
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/encryption/rotate", map[string]any{"unknown": true}).AssertStatus(http.StatusBadRequest)
+	client.ActingAs(&admin).PostBody("/snowy/api/v1/encryption/rotate", "application/json", []byte(`null`)).AssertStatus(http.StatusBadRequest)
+	client.ActingAs(&admin).PostBody("/snowy/api/v1/encryption/rotate", "application/json", []byte(`{invalid`)).AssertStatus(http.StatusBadRequest)
 }
 
 type createdS3Cred struct {
@@ -314,5 +323,174 @@ func TestEncryptionRotateAPIUpgradesLegacyPlainCredentialsAndSessionTokens(t *te
 	clear(decSec)
 	if err := loaded.VerifySessionToken("legacy-bare-sts-tok"); err != nil {
 		t.Fatalf("VerifySessionToken after upgrade: %v", err)
+	}
+}
+
+func TestEncryptionRotateAPIDryRunPreservesDatabaseState(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	key1, _ := newTestMasterKey(t)
+	key2, _ := newTestMasterKey(t)
+
+	// Phase 1: Seed blob, credential, and webhook secret encrypted under key1.
+	srv1 := tests.StartServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithMasterKey(key1),
+		tests.WithBootstrapAdmin("dryadmin", "dryadmin-password-123"),
+	)
+	ctx1 := srv1.App.Context(t.Context())
+	svc1 := services.From(ctx1)
+	if _, err := svc1.Store.CreateBucket(ctx1, storage.CreateBucketInput{Name: "dry-vault", StorageType: storage.StorageCAS}); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	if _, err := svc1.Store.PutObject(ctx1, storage.PutObjectInput{
+		Bucket: "dry-vault", Key: "k1.txt", ContentLength: int64(len("secret-k1")), Body: strings.NewReader("secret-k1"), SSEAlgorithm: sse.AlgorithmAES256,
+	}); err != nil {
+		t.Fatalf("PutObject(k1): %v", err)
+	}
+	adminToken := tests.LoginAdmin(t, srv1, "dryadmin", "dryadmin-password-123")
+	var cred1 createdS3Cred
+	tests.DoServerJSON(t, srv1.Handler, http.MethodPost, "/snowy/api/v1/keys", adminToken, nil, map[string]any{
+		"name": "cred-k1", "grants": "inherit",
+	}).AssertStatus(t, http.StatusCreated).Decode(t, &cred1)
+	tests.DoServerJSON(t, srv1.Handler, http.MethodPost, "/snowy/api/v1/webhooks", adminToken, nil, map[string]any{
+		"name": "hook-k1", "url": "https://hooks.example.com/k1", "secret": "whsec-key1-secret",
+	}).AssertStatus(t, http.StatusCreated)
+	if err := srv1.Close(); err != nil {
+		t.Fatalf("srv1.Close: %v", err)
+	}
+
+	// Phase 2: Restart with key2 + previous=[key1], add already-current rows, and verify dry-run.
+	srv2 := tests.StartServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithMasterKey(key2),
+		tests.WithPreviousMasterKeys(key1),
+	)
+	ctx2 := srv2.App.Context(t.Context())
+	svc2 := services.From(ctx2)
+	if _, err := svc2.Store.PutObject(ctx2, storage.PutObjectInput{
+		Bucket: "dry-vault", Key: "k2.txt", ContentLength: int64(len("secret-k2")), Body: strings.NewReader("secret-k2"), SSEAlgorithm: sse.AlgorithmAES256,
+	}); err != nil {
+		t.Fatalf("PutObject(k2): %v", err)
+	}
+	tests.DoServerJSON(t, srv2.Handler, http.MethodPost, "/snowy/api/v1/keys", adminToken, nil, map[string]any{
+		"name": "cred-k2", "grants": "inherit",
+	}).AssertStatus(t, http.StatusCreated)
+	tests.DoServerJSON(t, srv2.Handler, http.MethodPost, "/snowy/api/v1/webhooks", adminToken, nil, map[string]any{
+		"name": "hook-k2", "url": "https://hooks.example.com/k2", "secret": "whsec-key2-secret",
+	}).AssertStatus(t, http.StatusCreated)
+
+	beforeCredSecret := fetchStoredSecretForTest(t, ctx2, cred1.Credential.AccessKeyID)
+	beforeWebhookSecret, err := db.SelectOne[string](ctx2, `SELECT encrypted_secret FROM webhooks WHERE name = ?`, "hook-k1")
+	if err != nil {
+		t.Fatalf("select hook-k1 secret: %v", err)
+	}
+
+	// Two consecutive dry-runs return identical candidate counts with dry_run: true.
+	for pass := 1; pass <= 2; pass++ {
+		var dryRes actions.EncryptionRotateResult
+		tests.DoServerJSON(t, srv2.Handler, http.MethodPost, "/snowy/api/v1/encryption/rotate", adminToken, nil, map[string]any{
+			"dry_run": true,
+		}).AssertStatus(t, http.StatusOK).Decode(t, &dryRes)
+		if !dryRes.DryRun || dryRes.RewrappedBlobs != 1 || dryRes.RewrappedCredentials != 1 ||
+			dryRes.RewrappedWebhooks != 1 || dryRes.SkippedCurrent != 3 {
+			t.Fatalf("dry-run pass %d = %+v, want {DryRun:true Blobs:1 Creds:1 Webhooks:1 Skipped:3}", pass, dryRes)
+		}
+	}
+
+	// Raw encrypted columns MUST remain byte-for-byte identical after dry-runs.
+	if got := fetchStoredSecretForTest(t, ctx2, cred1.Credential.AccessKeyID); got != beforeCredSecret {
+		t.Fatalf("dry-run mutated s3_credentials.secret_access_key")
+	}
+	if got, err := db.SelectOne[string](ctx2, `SELECT encrypted_secret FROM webhooks WHERE name = ?`, "hook-k1"); err != nil || got != beforeWebhookSecret {
+		t.Fatalf("dry-run mutated webhooks.encrypted_secret (err=%v)", err)
+	}
+
+	// Live rotation with empty body mutates the exact same candidate counts and reports dry_run: false.
+	var liveRes actions.EncryptionRotateResult
+	tests.DoServerJSON(t, srv2.Handler, http.MethodPost, "/snowy/api/v1/encryption/rotate", adminToken, nil, nil).
+		AssertStatus(t, http.StatusOK).Decode(t, &liveRes)
+	if liveRes.DryRun || liveRes.RewrappedBlobs != 1 || liveRes.RewrappedCredentials != 1 ||
+		liveRes.RewrappedWebhooks != 1 || liveRes.SkippedCurrent != 3 {
+		t.Fatalf("live rotate = %+v, want {DryRun:false Blobs:1 Creds:1 Webhooks:1 Skipped:3}", liveRes)
+	}
+
+	// Follow-up dry-run with {} or dry_run:true now reports all 6 rows already current.
+	var afterDry actions.EncryptionRotateResult
+	tests.DoServerJSON(t, srv2.Handler, http.MethodPost, "/snowy/api/v1/encryption/rotate", adminToken, nil, map[string]any{
+		"dry_run": true,
+	}).AssertStatus(t, http.StatusOK).Decode(t, &afterDry)
+	if !afterDry.DryRun || afterDry.RewrappedBlobs != 0 || afterDry.RewrappedCredentials != 0 ||
+		afterDry.RewrappedWebhooks != 0 || afterDry.SkippedCurrent != 6 {
+		t.Fatalf("post-rotate dry-run = %+v, want {DryRun:true Skipped:6}", afterDry)
+	}
+}
+
+func TestEncryptionRotateAPIDryRunPartial422DoesNotMutateValidRows(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	key1, _ := newTestMasterKey(t)
+	key2, _ := newTestMasterKey(t)
+
+	rotToken, cred1 := seedKeyedServerWithObject(t, dataDir, key1, "dry-bad-admin", "very-strong-password-123", "dry-partial", "valid.bin", "0123456789abcdef", false)
+
+	srv := tests.StartServer(t,
+		tests.WithDataDir(dataDir),
+		tests.WithMasterKey(key2),
+		tests.WithPreviousMasterKeys(key1),
+	)
+	appCtx := srv.App.Context(t.Context())
+	svc := services.From(appCtx)
+
+	const badSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if err := svc.WriterGate.Write(appCtx, func(txCtx context.Context) error {
+		_, execErr := db.Exec(txCtx, `
+			INSERT INTO blobs (sha256, size, stored_size, encoding, storage_key, wrapped_dek, chunk_size, nonce_prefix, created_at, updated_at)
+			VALUES (?, 16, 32, 'aes256gcm-v1', 'bb/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', ?, 65536, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+		`, badSHA, "malformed-wrapped-dek", "AAAAAAAAAAA=")
+		return execErr
+	}); err != nil {
+		t.Fatalf("insert malformed wrapped_dek blob: %v", err)
+	}
+
+	beforeCredSecret := fetchStoredSecretForTest(t, appCtx, cred1.Credential.AccessKeyID)
+
+	type partialResp struct {
+		DryRun               bool    `json:"dry_run"`
+		RewrappedBlobs       int64   `json:"rewrapped_blobs"`
+		RewrappedCredentials int64   `json:"rewrapped_credentials"`
+		SkippedCurrent       int64   `json:"skipped_current"`
+		FailedBlobs          int64   `json:"failed_blobs"`
+		FailedBlobIDs        []int64 `json:"failed_blob_ids"`
+	}
+
+	// Dry-run returns 422 with dry_run: true and candidate/failed counts without mutating valid rows.
+	for pass := 1; pass <= 2; pass++ {
+		var dryErr partialResp
+		tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/encryption/rotate", rotToken, nil, map[string]any{
+			"dry_run": true,
+		}).AssertStatus(t, http.StatusUnprocessableEntity).Decode(t, &dryErr)
+		if !dryErr.DryRun || dryErr.RewrappedBlobs != 1 || dryErr.RewrappedCredentials != 1 ||
+			dryErr.FailedBlobs != 1 || len(dryErr.FailedBlobIDs) != 1 {
+			t.Fatalf("dry-run 422 pass %d = %+v", pass, dryErr)
+		}
+	}
+
+	if got := fetchStoredSecretForTest(t, appCtx, cred1.Credential.AccessKeyID); got != beforeCredSecret {
+		t.Fatalf("dry-run partial failure mutated valid credential row")
+	}
+
+	// Subsequent live rotate still commits the valid rows and reports dry_run: false.
+	var liveErr partialResp
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/encryption/rotate", rotToken, nil, map[string]any{}).
+		AssertStatus(t, http.StatusUnprocessableEntity).Decode(t, &liveErr)
+	if liveErr.DryRun || liveErr.RewrappedBlobs != 1 || liveErr.RewrappedCredentials != 1 ||
+		liveErr.FailedBlobs != 1 || len(liveErr.FailedBlobIDs) != 1 {
+		t.Fatalf("live 422 after dry-run = %+v", liveErr)
+	}
+	if got := fetchStoredSecretForTest(t, appCtx, cred1.Credential.AccessKeyID); got == beforeCredSecret {
+		t.Fatalf("live rotate did not rewrap valid credential row")
 	}
 }

@@ -173,6 +173,8 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 	)
 	addGrouped(groupControl,
 		newStatusCmd(),
+		newMetricsCmd(),
+		newOpenAPICmd(),
 		newBucketCmd(),
 		newUserCmd(),
 		newKeyCmd(),
@@ -215,6 +217,10 @@ func newVersionCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			quiet, err := resolveCmdQuiet(cmd)
+			if err != nil {
+				return err
+			}
 			if format != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), format, versionOutput{
 					Version: build.Version,
@@ -222,7 +228,7 @@ func newVersionCmd() *cobra.Command {
 					Date:    build.Date,
 				})
 			}
-			if isQuiet(cmd) {
+			if quiet {
 				_, err = fmt.Fprintln(cmd.OutOrStdout(), build.Version)
 				return err
 			}
@@ -702,8 +708,12 @@ func buildOfflineAuditDispatcher(cmd *cobra.Command, auditLevel, auditLogPath st
 }
 
 func renderRestoreSummary(cmd *cobra.Command, cfg RestoreConfig, outFmt OutputFormat, auditToStdout bool, summary restore.Summary) error {
+	quiet, err := resolveCmdQuiet(cmd)
+	if err != nil {
+		return err
+	}
 	if auditToStdout {
-		if cfg.LogFormat == bootstrap.LogFormatJSON || isQuiet(cmd) {
+		if cfg.LogFormat == bootstrap.LogFormatJSON || quiet {
 			return nil
 		}
 		return renderRestoreTable(cmd.ErrOrStderr(), lookupEnv(cmd), summary)
@@ -711,7 +721,7 @@ func renderRestoreSummary(cmd *cobra.Command, cfg RestoreConfig, outFmt OutputFo
 	if outFmt != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), outFmt, summary)
 	}
-	if isQuiet(cmd) {
+	if quiet {
 		return nil
 	}
 	return renderRestoreTable(cmd.OutOrStdout(), lookupEnv(cmd), summary)

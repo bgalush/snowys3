@@ -61,7 +61,7 @@ func TestRootHelpGroupsAndCommandMetadataHygiene(t *testing.T) {
 	wantCmdGroup := map[string]string{
 		"serve": groupServer, "restore": groupServer, "healthcheck": groupServer, "encryption": groupServer, "audit": groupServer,
 		"init": groupAuth, "login": groupAuth, "logout": groupAuth, "whoami": groupAuth, "profile": groupAuth,
-		"status": groupControl, "bucket": groupControl, "user": groupControl, "key": groupControl, "token": groupControl, "backup": groupControl, "webhook": groupControl,
+		"status": groupControl, "metrics": groupControl, "openapi": groupControl, "bucket": groupControl, "user": groupControl, "key": groupControl, "token": groupControl, "backup": groupControl, "webhook": groupControl,
 		"s3":         groupS3,
 		"completion": groupUtilities, "version": groupUtilities,
 	}
@@ -82,7 +82,7 @@ func TestRootHelpGroupsAndCommandMetadataHygiene(t *testing.T) {
 		}
 	}
 	slices.Sort(s3Verbs)
-	if !slices.Equal(s3Verbs, []string{"cp", "lock", "ls", "mv", "presign", "rm", "stat", "tag"}) {
+	if !slices.Equal(s3Verbs, []string{"cat", "cp", "lock", "ls", "mb", "multipart", "mv", "presign", "rb", "rm", "stat", "sync", "tag"}) {
 		t.Fatalf("s3 verbs = %v", s3Verbs)
 	}
 

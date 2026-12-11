@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 
 	"github.com/bgalush/snowys3/tests"
 )
@@ -349,5 +350,138 @@ func TestBucketEncryptionDisableAuthOrderingAndDeleteJSON(t *testing.T) {
 	// 4. disable -y -q is silent.
 	if res := execCLI(nil, "bucket", "encryption", "disable", "vault", "-y", "-q"); res.Code != ExitOK || res.Stdout != "" {
 		t.Fatalf("disable -y -q = %+v", res)
+	}
+}
+
+func TestOnlineEncryptionRotateDryRunModesAndNonMutation(t *testing.T) {
+	isolateHome(t)
+
+	key1 := testPersistentKey(0x31)
+	key2 := testPersistentKey(0x32)
+	dataDir := t.TempDir()
+
+	// Phase 1: Start server with key1, seed an encrypted SSE-S3 object, S3 credential, and webhook secret.
+	env1 := startLiveCLIEnv(t, tests.WithDataDir(dataDir), tests.WithMasterKey(key1)).WithS3Key(t)
+	env1.SetEnv(t)
+	env1.CreateBucket(t, "rot-dry", "cas")
+	if res := execCLI(strings.NewReader("payload-k1"), "s3", "cp", "--sse", "AES256", "-", "s3://rot-dry/k1.txt"); res.Code != ExitOK {
+		t.Fatalf("seed SSE-S3 object = %+v", res)
+	}
+	if res := execCLI(nil, "webhook", "create", "rot-dry-hook", "--url", "https://hooks.example.com/rot", "--secret", "whsec-rot-k1"); res.Code != ExitOK {
+		t.Fatalf("seed webhook = %+v", res)
+	}
+	env1.Stop()
+
+	// Phase 2: Restart with key2 + previous=[key1] and re-authenticate admin.
+	env2 := startLiveCLIEnv(t, tests.WithDataDir(dataDir), tests.WithMasterKey(key2), tests.WithPreviousMasterKeys(key1))
+	env2.SetEnv(t)
+
+	// 1. Table output includes DRY_RUN true and exact candidate counts.
+	tblRes := execCLI(nil, "encryption", "rotate", "--dry-run")
+	if tblRes.Code != ExitOK ||
+		!strings.Contains(tblRes.Stdout, "REWRAPPED_BLOBS") ||
+		!strings.Contains(tblRes.Stdout, "REWRAPPED_CREDENTIALS") ||
+		!strings.Contains(tblRes.Stdout, "REWRAPPED_WEBHOOKS") ||
+		!strings.Contains(tblRes.Stdout, "DRY_RUN") ||
+		!strings.Contains(tblRes.Stdout, "true") {
+		t.Fatalf("online rotate --dry-run table = %+v", tblRes)
+	}
+
+	// 2. JSON output emits dry_run: true and identical counts (proving table dry-run did not mutate).
+	jsonRes := execCLI(nil, "encryption", "rotate", "--dry-run", "-o", "json")
+	var gotJSON encryptionRotateResult
+	if jsonRes.Code != ExitOK || json.Unmarshal([]byte(jsonRes.Stdout), &gotJSON) != nil ||
+		!gotJSON.DryRun || gotJSON.RewrappedBlobs != 1 || gotJSON.RewrappedCredentials != 1 || gotJSON.RewrappedWebhooks != 1 {
+		t.Fatalf("online rotate --dry-run -o json = (%+v, parsed=%+v)", jsonRes, gotJSON)
+	}
+
+	// 3. YAML output emits dry_run: true and identical counts.
+	yamlRes := execCLI(nil, "encryption", "rotate", "--dry-run", "-o", "yaml")
+	var gotYAML encryptionRotateResult
+	if yamlRes.Code != ExitOK || yaml.Unmarshal([]byte(yamlRes.Stdout), &gotYAML) != nil ||
+		!gotYAML.DryRun || gotYAML.RewrappedBlobs != 1 || gotYAML.RewrappedCredentials != 1 || gotYAML.RewrappedWebhooks != 1 {
+		t.Fatalf("online rotate --dry-run -o yaml = (%+v, parsed=%+v)", yamlRes, gotYAML)
+	}
+
+	// 4. Quiet mode succeeds silently without mutating.
+	quietRes := execCLI(nil, "encryption", "rotate", "--dry-run", "-q")
+	if quietRes.Code != ExitOK || quietRes.Stdout != "" {
+		t.Fatalf("online rotate --dry-run -q = %+v", quietRes)
+	}
+
+	// 5. Live rotation now rewraps the exact same counts and reports dry_run: false.
+	liveRes := execCLI(nil, "encryption", "rotate", "-o", "json")
+	var gotLive encryptionRotateResult
+	if liveRes.Code != ExitOK || json.Unmarshal([]byte(liveRes.Stdout), &gotLive) != nil ||
+		!strings.Contains(liveRes.Stdout, `"dry_run": false`) ||
+		gotLive.DryRun || gotLive.RewrappedBlobs != 1 || gotLive.RewrappedCredentials != 1 || gotLive.RewrappedWebhooks != 1 {
+		t.Fatalf("online live rotate -o json = (%+v, parsed=%+v)", liveRes, gotLive)
+	}
+
+	// 6. Post-rotation dry-run confirms 0 remaining candidates and 3 skipped_current.
+	afterRes := execCLI(nil, "encryption", "rotate", "--dry-run", "-o", "json")
+	var gotAfter encryptionRotateResult
+	if afterRes.Code != ExitOK || json.Unmarshal([]byte(afterRes.Stdout), &gotAfter) != nil ||
+		!gotAfter.DryRun || gotAfter.RewrappedBlobs != 0 || gotAfter.RewrappedCredentials != 0 ||
+		gotAfter.RewrappedWebhooks != 0 || gotAfter.SkippedCurrent != 3 {
+		t.Fatalf("post-rotate dry-run -o json = (%+v, parsed=%+v)", afterRes, gotAfter)
+	}
+}
+
+func TestOnlineEncryptionRotateDryRunPartial422AndFlagUsage(t *testing.T) {
+	t.Parallel()
+
+	// Verify --dry-run usage text reflects both online and offline support.
+	root := NewRootCmd(strings.NewReader(""), io.Discard, io.Discard)
+	rotCmd, _, err := root.Find([]string{"encryption", "rotate"})
+	if err != nil {
+		t.Fatalf("Find(encryption rotate): %v", err)
+	}
+	dryFlag := rotCmd.Flags().Lookup("dry-run")
+	if dryFlag == nil || strings.Contains(dryFlag.Usage, "--offline mode") {
+		t.Fatalf("unexpected --dry-run flag: %+v", dryFlag)
+	}
+
+	// Mock server verifying {"dry_run": true} request body and returning 422 partial details.
+	var sawDryRunBody int
+	partialSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/snowy/api/v1/encryption/rotate" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			DryRun bool `json:"dry_run"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.DryRun {
+			sawDryRunBody++
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"message":"1 blob failed","rewrapped_blobs":2,"rewrapped_credentials":1,"rewrapped_webhooks":0,"skipped_current":0,"failed_blobs":1,"failed_blob_ids":[9],"dry_run":true}`))
+	}))
+	defer partialSrv.Close()
+
+	_, lookup := isolatedEnv(t)
+	ctx := WithEnvLookup(t.Context(), lookup)
+
+	resJSON := execCLIWithCtx(ctx, nil, "encryption", "rotate", "--dry-run", "--addr", partialSrv.URL, "--token", "tok", "-o", "json")
+	var jsonErr struct {
+		Error struct {
+			Status  int                    `json:"status"`
+			Details encryptionRotateResult `json:"details"`
+		} `json:"error"`
+	}
+	if resJSON.Code != ExitUsage || resJSON.Stdout != "" || json.Unmarshal([]byte(resJSON.Stderr), &jsonErr) != nil ||
+		jsonErr.Error.Status != http.StatusUnprocessableEntity || !jsonErr.Error.Details.DryRun || jsonErr.Error.Details.FailedBlobs != 1 {
+		t.Fatalf("online partial --dry-run -o json = (%+v, parsed=%+v)", resJSON, jsonErr)
+	}
+
+	resTable := execCLIWithCtx(ctx, nil, "encryption", "rotate", "--dry-run", "--addr", partialSrv.URL, "--token", "tok")
+	if resTable.Code != ExitUsage || !strings.Contains(resTable.Stderr, "DRY_RUN") || !strings.Contains(resTable.Stderr, "FAILED_BLOBS") {
+		t.Fatalf("online partial --dry-run table = %+v", resTable)
+	}
+
+	if sawDryRunBody != 2 {
+		t.Fatalf("mock server saw dry_run=true body %d times, want 2", sawDryRunBody)
 	}
 }

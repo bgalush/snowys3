@@ -28,14 +28,15 @@ profiles:
 - `snowy init` and `snowy login` save `addr` and `token` to `--profile` (default `default`) and make it active (pass `--no-save` to skip). One-off `--insecure` or `--ca-cert` flags are not saved unless `--save-tls` is passed.
 - `snowy key create <name> --save` writes the new S3 key pair into the active profile.
 - `snowy profile create` fails with exit code `5` if the profile exists; `snowy profile update` fails with exit code `4` if missing and supports `--clear-*` flags to unset individual fields.
+- `snowy profile get [name]` defaults to the active profile, `snowy profile current` prints the active profile name, and `snowy profile env [name] [--format snowy|aws]` prints shell-safe `export` statements for external tools. Pass `--profile ""` to bypass the active profile explicitly, or set `SNOWY_PROFILES_FILE` to point to a custom `profiles.yaml`.
 
 ### Settings precedence
 
 Remote commands resolve settings in strict order:
 
 1. CLI flags (`--addr`, `--token`, `--profile`, `--ca-cert`, `--insecure`, `-o`, `-q`)
-2. Environment variables (`SNOWY_ADDR`, `SNOWY_TOKEN`, `SNOWY_PROFILE`, `SNOWY_CA_CERT`, `SNOWY_INSECURE`, `SNOWY_OUTPUT`)
-3. Active profile in `profiles.yaml`
+2. Environment variables (`SNOWY_ADDR`, `SNOWY_TOKEN`, `SNOWY_PROFILE`, `SNOWY_CA_CERT`, `SNOWY_INSECURE`, `SNOWY_OUTPUT`, `SNOWY_QUIET`)
+3. Active profile in `profiles.yaml` (skipped when `--profile ""` is passed)
 
 ---
 
@@ -44,7 +45,7 @@ Remote commands resolve settings in strict order:
 - **`-o table`** *(default)*: Aligned human-readable tables.
 - **`-o json` / `-o yaml`**: Structured `snake_case` output supported across all commands (including `version`, `restore`, `healthcheck`, `audit hash`, and `s3`).
 - **`-q` / `--quiet`**: In table mode, prints bare IDs one per line on list commands, created ID/token on `create` (`<access_key_id>\t<secret_access_key>` on `key create`), primary scalar/ID on `get`, and nothing on `update`/`set`/`delete` mutations while preserving exit codes.
-- **Confirmations & aliases:** Destructive commands (`* delete`/`rm`, `bucket vector delete`, `bucket encryption disable`, `bucket scan run --prune`, `s3 rm --recursive|--all-versions`, `s3 rm --version-id --bypass-governance`, `s3 tag rm`, irreversible `COMPLIANCE` Object Lock retention commands, and `restore`) prompt interactively unless `-y`/`--yes` is set (non-TTY runs fail with exit code `2`). All `delete` subcommands accept `rm` as an alias, all Control-Plane `list` commands accept `ls`, `s3 ls` accepts `list`, `s3 stat` accepts `head`, `s3 rm` / `s3 tag rm` accept `delete`, and `bucket public-access-block` accepts `pab`.
+- **Confirmations & aliases:** Destructive commands (`* delete`/`rm`, `bucket vector delete`, `bucket encryption disable`, `bucket scan run --prune`, `s3 rm --recursive|--all-versions`, `s3 rm --version-id --bypass-governance`, `s3 sync --delete`, `s3 rb`, `s3 multipart abort --all`, `s3 tag rm`, `bucket notification remove`, irreversible `COMPLIANCE` Object Lock retention commands, and `restore`) prompt interactively unless `-y`/`--yes` is set (non-TTY runs fail with exit code `2`). All `delete` subcommands accept `rm` as an alias, all Control-Plane `list` commands accept `ls`, `s3 ls` accepts `list`, `s3 stat` accepts `head`, `s3 rm` / `s3 tag rm` accept `delete`, and `bucket public-access-block` accepts `pab`.
 
 ### Exit codes
 
@@ -69,7 +70,7 @@ Host commands operate locally and never inherit remote client flags (`--addr`, `
 | :--- | :--- |
 | `snowy serve [flags]` | Start the single-port S3 and Control-Plane server (handles `SIGHUP` for audit log reopen and TLS reload). |
 | `snowy restore <snapshot-file> [flags]` | Offline SQLite snapshot restore and storage drift reconciliation while `snowy serve` is stopped. |
-| `snowy encryption rotate [--offline ...]` | Re-wrap DEKs, S3 credentials, and webhook secrets onto the active master key (online by default; `--offline` rotates SQLite directly). |
+| `snowy encryption rotate [--dry-run] [--offline ...]` | Re-wrap DEKs, S3 credentials, and webhook secrets onto the active master key (online by default; supports `--dry-run` in both online and `--offline` modes). |
 | `snowy healthcheck [--url ...] [--probe readyz\|healthz]` | Zero-dependency HTTP(S) probe helper for distroless containers. Exits `0` on HTTP `200`. |
 | `snowy audit hash [value] [--stdin]` | Offline utility computing `hmac-sha256:<hex>` digests matching `--audit-redact-pii=hmac`. |
 
@@ -83,13 +84,15 @@ All Control-Plane commands (including every `snowy bucket` subcommand) authentic
 
 | Command | Description |
 | :--- | :--- |
-| `snowy init [--setup-token ...] [--username ...] [--password ...]` | Redeem the first-boot setup token and create the initial admin account. |
-| `snowy login [--force] [--no-browser] [--username ...] [--password ...] [--expires ...]` | Authenticate a `human` principal and save a Bearer token to `profiles.yaml`. Uses browser device login by default, reusing a valid saved token unless `--force` is passed. |
+| `snowy init [--setup-token\|--setup-token-file ...] [--username ...] [--password\|--password-stdin\|--password-file ...]` | Redeem the first-boot setup token and create the initial admin account. |
+| `snowy login [--force] [--no-browser] [--username ...] [--password\|--password-stdin\|--password-file ...] [--expires ...]` | Authenticate a `human` principal and save a Bearer token to `profiles.yaml`. Uses browser device login by default, reusing a valid saved token unless `--force` is passed. |
 | `snowy logout` | Revoke the active Bearer token and clear it from the profile. |
-| `snowy whoami` | Show the authenticated principal and role. |
+| `snowy whoami` | Show the authenticated principal, role, active profile, and server address. |
 | `snowy status` | Show server version, bucket count, corruption counts, scrubber state, and audit summary. |
+| `snowy metrics` | Fetch Prometheus metrics from `/snowy/metrics` using profile/TLS/Bearer settings. |
+| `snowy openapi` | Fetch the Control-Plane OpenAPI specification (`-o json` or `-o yaml`). |
 | `snowy version` / `snowy -v` | Print binary version, commit, and build date. |
-| `snowy profile list\|get\|use\|create\|update\|delete` | Manage named client profiles in `profiles.yaml`. |
+| `snowy profile list\|get\|current\|env\|use\|create\|update\|delete` | Manage named client profiles and export shell credentials (`--format snowy\|aws`). |
 
 #### Browser login vs. direct credentials (`snowy login`)
 
@@ -114,18 +117,20 @@ snowy login --addr https://s3.example.com \
 
 ### Users, S3 keys, tokens, and backups
 
+All Control-Plane collection commands (`user list`, `key list`, `token list`, `bucket list`, `bucket grant list`, `backup list`, `webhook list`, `webhook deliveries`, `bucket vector list`) auto-paginate by default (bare JSON/YAML array) or fetch a single page (`{"items": [...], "next_cursor": ...}`) when `--limit` or `--cursor` is supplied.
+
 | Command | Description |
 | :--- | :--- |
-| `snowy user list\|get\|create\|update\|delete` | Manage `human` and `service` principals (`--kind`, `--role`, `--enabled`/`--disabled`). |
+| `snowy user list\|get\|create\|update\|delete` | Manage `human` and `service` principals (`--kind`, `--role`, `--enabled`/`--disabled`, `--password-stdin`, `--password-file`, or interactive TTY prompt). |
 | `snowy key list\|get\|create\|update\|delete` | Manage S3 SigV4 keys (`--user`, `--all`, `--grants`, `--expires`, `--clear-expires`, `--default-bucket-type`, `--clear-default-bucket-type`, `--save`; resolves by name or ID). |
 | `snowy token list\|get\|create\|update\|delete` | Manage Control-Plane Bearer tokens (`--user`, `--expires`, `--clear-expires`). |
-| `snowy backup list\|create\|download\|delete` | Manage online SQLite snapshots (`admin` only). |
+| `snowy backup list\|create\|download\|delete` | Manage online SQLite snapshots (`admin` only; `backup download <id> -` streams archive bytes to stdout). |
 
 ### Buckets (`snowy bucket`)
 
 | Command | Description |
 | :--- | :--- |
-| `snowy bucket list\|get\|create\|update\|delete` | Manage buckets (`--type`, `--access`, `--object-lock`, `--max-bytes`, `--max-objects`, `--clear-owner`, `--clear-cors`, `--force`, `--bypass-governance`). |
+| `snowy bucket list\|get\|create\|update\|delete` | Manage buckets (`--type`, `--access`, `--object-lock`, `--max-bytes`, `--max-objects`, `--cors <json\|@path\|@->`, `--clear-owner`, `--clear-cors`, `--force`, `--bypass-governance`). |
 | `snowy bucket grant list\|set\|delete` | Manage collaborator grants (`--permissions read,write,delete,list,manage`). |
 | `snowy bucket scan run <bucket> [--dry-run] [--prune] [--no-wait]` | Scan a `filetree` bucket for out-of-band disk changes (`scan status <bucket> <run-id>` checks progress). |
 | `snowy bucket versioning get\|enable\|suspend` | Manage Object Versioning on `cas` and `memory` buckets. |
@@ -133,7 +138,7 @@ snowy login --addr https://s3.example.com \
 | `snowy bucket encryption get\|enable\|disable` | Manage default `AES256` bucket encryption (`cas` and `memory`). |
 | `snowy bucket public-access-block get\|set\|delete` | Manage Public Access Block flags (`--all` or partial `--block-*` / `--restrict-*` flags via read-modify-write). |
 | `snowy bucket website get\|set\|delete` | Manage Static Website Hosting (`--index`, `--error`, `--redirect-all-host`, or `-f <file\|->`). |
-| `snowy bucket notification get\|set\|delete` | Manage bucket event notification rules (`--target`, `--event`, `--prefix`, `--suffix`, or `-f <file\|->`). |
+| `snowy bucket notification get\|set\|add\|remove\|delete` | Manage bucket event notification rules (`set` replaces all rules; `add`/`remove <id>` mutate rules incrementally via client-side read-modify-write, last-writer-wins). |
 | `snowy bucket lifecycle get\|set\|delete\|run` | Manage lifecycle rules (`-f <file\|->`) and run on-demand evaluation (`--dry-run`). |
 
 ### Vector indexes (`snowy bucket vector`, alias `vectors`)
@@ -143,9 +148,9 @@ All commands default `--index` to `default`:
 | Command | Description |
 | :--- | :--- |
 | `snowy bucket vector index create\|list\|get\|delete <bucket> [index]` | Manage named `float32` vector indexes (`--dimension`, `--metric cosine\|euclidean`, `--non-filterable-key`). |
-| `snowy bucket vector put <bucket>` | Upsert vectors inline (`--key`, `--vector`, `--metadata`, `--object-key`) or bulk from JSON/JSONL (`-f <path\|->`). |
-| `snowy bucket vector get\|list\|delete <bucket>` | Fetch by key, list by `--prefix`, or delete vector items (`-y` required non-interactively; auto-chunks batches). |
-| `snowy bucket vector query <bucket>` | Similarity search (`--vector` or `--vector-file`, `--top-k`, `--max-distance`, `--filter`, `--return-vector`). |
+| `snowy bucket vector put <bucket>` | Upsert vectors inline (`--key`, `--vector`, `--metadata <json\|@path\|@->`, `--object-key`) or bulk from JSON/JSONL (`-f <path\|->`). |
+| `snowy bucket vector get\|list\|delete <bucket>` | Fetch by key, list by `--prefix`, or delete vector items (`-f <path\|->` bulk keys, `-y` required non-interactively; auto-chunks batches). |
+| `snowy bucket vector query <bucket>` | Similarity search (`--vector` or `--vector-file`, `--top-k`, `--max-distance`, `--filter <json\|@path\|@->`, `--return-vector`). |
 
 ### Webhook targets (`snowy webhook`)
 
@@ -164,14 +169,19 @@ All commands default `--index` to `default`:
 
 | Command | Description |
 | :--- | :--- |
-| `snowy s3 ls [s3://bucket[/prefix]] [-r] [--versions]` | List buckets, objects/prefixes, or full version history. |
-| `snowy s3 cp <src> <dst> [flags]` | Copy local ↔ S3, S3 ↔ S3, or stream stdin/stdout (`-`). Supports `-r`, `--version-id`, `--tags`, `--checksum-algorithm`, `--lock-*`, `--sse AES256`, `--sse-c-key-file`, `--sse-c-copy-source-key-file`, and `--website-redirect`. |
-| `snowy s3 mv <src> <dst> [-r]` | Move objects. Uses zero-copy `RenameObject` within unversioned buckets and falls back to copy-then-delete on versioned buckets or across buckets. |
-| `snowy s3 stat s3://<bucket>/<key>` | Inspect size, ETag, version, tags, persisted checksum, part count, expiration, redirect, Object Lock, and SSE metadata (`--version-id`, `--sse-c-key-file`). |
-| `snowy s3 rm s3://<bucket>[/<key>] [flags]` | Delete objects (`-r`, `--version-id`, `--all-versions`, `--bypass-governance`, `-y`). |
-| `snowy s3 tag get\|set\|rm s3://<bucket>/<key>` | Read, replace, or delete object tags (`--version-id`). |
+| `snowy s3 ls [s3://bucket[/prefix]] [flags]` | List buckets (paginated), objects/prefixes, or version history (`-r`, `--versions`, `--limit`, `--start-after`, `--summarize`). |
+| `snowy s3 cp <src> <dst> [flags]` | Copy local ↔ S3, S3 ↔ S3, or stream stdin/stdout (`-`). Supports `-r`, `--concurrency`, `--dry-run`, `--include`/`--exclude`, auto MIME detection (`--no-guess-mime-type`), HTTP headers (`--content-type`, `--cache-control`, `--content-disposition`, `--content-encoding`, `--content-language`, `--expires`), `--metadata`/`--metadata-directive`, concurrent multipart upload for files `> 64 MiB`, `--range`, `--part-number`, `--if-match`/`--if-none-match`, `--verify-checksum`, `--version-id`, `--tags`, `--checksum-algorithm`, `--lock-*`, `--sse`/`--sse-c-*`, and `--website-redirect`. |
+| `snowy s3 mv <src> <dst> [flags]` | Move objects with full `cp` transfer flags (`-r`, `--concurrency`, `--dry-run`, `--include`/`--exclude`, headers, metadata, SSE/SSE-C). Uses atomic `RenameObject` when possible and falls back to copy-then-delete across buckets, on versioned buckets, or when destination modifiers are set. |
+| `snowy s3 sync <src> <dst> [flags]` | Incrementally synchronize directories and prefixes across local ↔ S3 or S3 ↔ S3 (`--delete`, `--dry-run`, `--size-only`, `--concurrency`, `--include`/`--exclude`, `-y`). |
+| `snowy s3 cat s3://<bucket>/<key>` | Stream raw object bytes to stdout (`--version-id`, `--range`, `--sse-c-key*`). |
+| `snowy s3 stat s3://<bucket>/<key>` | Inspect size, ETag, version, tags, persisted checksum, part count, HTTP headers, expiration, redirect, Object Lock, and SSE metadata (`--version-id`, `--part-number`, `--sse-c-key-file`). |
+| `snowy s3 rm s3://<bucket>[/<key>] [flags]` | Delete objects (`-r`, `--version-id`, `--all-versions`, `--bypass-governance`, `--dry-run`, `--include`/`--exclude`, `-y`). |
+| `snowy s3 mb s3://<bucket> [--type ...] [--object-lock]` | Create a bucket over S3 SigV4 (`--type cas\|filetree\|memory`, `--object-lock`). |
+| `snowy s3 rb s3://<bucket> [--force] [-y]` | Delete a bucket over S3 SigV4 (`--force` purges all object versions, delete markers, and multipart uploads first). |
+| `snowy s3 tag get\|set\|add\|unset\|rm s3://<bucket>[/<key>]` | Read, replace, incrementally add/unset (via client-side read-modify-write, last-writer-wins), or delete tags on objects (`--version-id`) or buckets (`s3://<bucket>`). |
 | `snowy s3 lock get\|set-retention\|set-legal-hold` | Inspect or update per-version Object Lock retention and legal hold (`--version-id`, `--bypass-governance`). |
-| `snowy s3 presign s3://<bucket>/<key>` | Generate a SigV4 presigned URL (`--ttl 15m`, `--method GET\|PUT`). |
+| `snowy s3 multipart list\|parts\|abort` | List active multipart uploads, inspect uploaded parts (`--upload-id`), or abort abandoned uploads (`--upload-id` or `--all -y`). |
+| `snowy s3 presign s3://<bucket>/<key>` | Generate a SigV4 presigned URL (`--ttl 15m`, `--method GET\|PUT\|HEAD\|DELETE`, `--version-id`, `--content-type`, `--response-*`). |
 
 ### Common `snowy s3` examples
 

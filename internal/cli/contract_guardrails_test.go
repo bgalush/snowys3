@@ -74,7 +74,7 @@ func TestExtendedHostBoundaryAndRotateFlagPartition(t *testing.T) {
 	if err != nil {
 		t.Fatalf("find encryption rotate: %v", err)
 	}
-	allowed := map[string]bool{"offline": true, "output": true, "quiet": true}
+	allowed := map[string]bool{"offline": true, "dry-run": true, "output": true, "quiet": true}
 	for _, f := range onlineRotateOnlyFlags {
 		allowed[f] = true
 	}

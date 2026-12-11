@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -88,21 +89,121 @@ type devicePollOutcome struct {
 }
 
 type loginOptions struct {
-	username    string
-	password    string
-	tokenName   string
-	expires     string
-	profileName string
-	noSave      bool
-	saveTLS     bool
-	force       bool
-	noBrowser   bool
+	username      string
+	password      string
+	passwordStdin bool
+	passwordFile  string
+	tokenName     string
+	expires       string
+	profileName   string
+	noSave        bool
+	saveTLS       bool
+	force         bool
+	noBrowser     bool
 }
 
 const (
 	defaultDevicePollSeconds = 2
 	maxDevicePollBackoffSec  = 30
+	maxCLISecretInputBytes   = 64 * 1024
 )
+
+// promptSecretFn allows tests to stub interactive TTY secret prompting without a PTY.
+var promptSecretFn = promptSecret
+
+func readSecretFromFile(flagName, path string, trimAllSpace bool) (string, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return "", usageErrorf("%s path must not be empty", flagName)
+	}
+	f, err := os.Open(filepath.Clean(trimmed)) //nolint:gosec // G304: operator-supplied CLI secret file path
+	if err != nil {
+		return "", usageErrorf("read %s (%s): %v", flagName, path, err)
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, maxCLISecretInputBytes+1))
+	_ = f.Close()
+	defer clear(data)
+	if readErr != nil {
+		return "", usageErrorf("read %s (%s): %v", flagName, path, readErr)
+	}
+	if len(data) > maxCLISecretInputBytes {
+		return "", usageErrorf("%s exceeds %s size limit", flagName, FormatIECBytes(maxCLISecretInputBytes))
+	}
+	val := strings.TrimRight(string(data), "\r\n")
+	if trimAllSpace {
+		val = strings.TrimSpace(val)
+	}
+	if val == "" {
+		return "", usageErrorf("%s (%s) is empty", flagName, path)
+	}
+	return val, nil
+}
+
+func readSecretFromStdin(in io.Reader, flagName string) (string, error) {
+	data, err := io.ReadAll(io.LimitReader(in, maxCLISecretInputBytes+1))
+	defer clear(data)
+	if err != nil {
+		return "", usageErrorf("read %s: %v", flagName, err)
+	}
+	if len(data) > maxCLISecretInputBytes {
+		return "", usageErrorf("%s exceeds %s size limit", flagName, FormatIECBytes(maxCLISecretInputBytes))
+	}
+	val := strings.TrimRight(string(data), "\r\n")
+	if val == "" {
+		return "", usageErrorf("%s received empty input", flagName)
+	}
+	return val, nil
+}
+
+func resolvePasswordInput(cmd *cobra.Command, password string, passwordStdin bool, passwordFile string) (string, bool, error) {
+	fs := cmd.Flags()
+	hasFlag := fs.Changed("password")
+	hasStdin := passwordStdin
+	hasFile := fs.Changed("password-file")
+
+	count := 0
+	if hasFlag {
+		count++
+	}
+	if hasStdin {
+		count++
+	}
+	if hasFile {
+		count++
+	}
+	if count > 1 {
+		return "", false, usageError("--password, --password-stdin, and --password-file are mutually exclusive")
+	}
+	if hasStdin {
+		v, err := readSecretFromStdin(cmd.InOrStdin(), "--password-stdin")
+		return v, err == nil, err
+	}
+	if hasFile {
+		v, err := readSecretFromFile("--password-file", passwordFile, false)
+		return v, err == nil, err
+	}
+	if hasFlag {
+		return password, true, nil
+	}
+	return "", false, nil
+}
+
+func resolveSetupTokenInput(cmd *cobra.Command, setupToken, setupTokenFile string) (string, bool, error) {
+	fs := cmd.Flags()
+	hasFlag := fs.Changed("setup-token")
+	hasFile := fs.Changed("setup-token-file")
+	if hasFlag && hasFile {
+		return "", false, usageError("--setup-token and --setup-token-file are mutually exclusive")
+	}
+	if hasFile {
+		v, err := readSecretFromFile("--setup-token-file", setupTokenFile, true)
+		return v, err == nil, err
+	}
+	if trimmed := strings.TrimSpace(setupToken); trimmed != "" {
+		return trimmed, true, nil
+	}
+	return "", false, nil
+}
 
 type apiScrubberSummary struct {
 	State             string  `json:"state" yaml:"state"`
@@ -133,9 +234,19 @@ type apiStatusResponse struct {
 	Audit            apiAuditSummary    `json:"audit" yaml:"audit"`
 }
 
+type initOptions struct {
+	setupToken     string
+	setupTokenFile string
+	username       string
+	password       string
+	passwordStdin  bool
+	passwordFile   string
+	noSave         bool
+	saveTLS        bool
+}
+
 func newInitCmd() *cobra.Command {
-	var setupToken, username, password string
-	var noSave, saveTLS bool
+	var opts initOptions
 
 	cmd := &cobra.Command{
 		Use:   "init",
@@ -147,79 +258,100 @@ func newInitCmd() *cobra.Command {
 			"unless --save-tls is also passed.",
 		Example: "  # Bootstrap a freshly started server interactively\n" +
 			"  snowy init --addr http://127.0.0.1:9000\n\n" +
-			"  # Non-interactive bootstrap storing into a named profile\n" +
+			"  # Non-interactive bootstrap using secret files\n" +
 			"  snowy init --addr https://s3.internal:9000 --profile prod --save-tls \\\n" +
-			"    --ca-cert ./ca.pem --setup-token snowy_setup_... --username admin --password secretpass",
+			"    --ca-cert ./ca.pem --setup-token-file ./setup.tok --username admin --password-file ./admin.pass",
 		Args:              cobra.NoArgs,
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := resolveClientConfigFromCmd(cmd, true)
-			if err != nil {
-				return err
-			}
-			profileName := cfg.ProfileName
-			if profileName == "" {
-				profileName = "default"
-			}
-			if !naming.ValidResourceSlug(profileName) {
-				return usageErrorf("invalid profile name %q", profileName)
-			}
-
-			if strings.TrimSpace(setupToken) == "" {
-				setupToken, err = promptSecret(cmd, "Setup token")
-				if err != nil {
-					return usageError("--setup-token is required in non-interactive mode")
-				}
-			}
-			if strings.TrimSpace(username) == "" {
-				username, err = promptLine(cmd, "Admin username")
-				if err != nil {
-					return usageError("--username is required in non-interactive mode")
-				}
-			}
-			if password == "" {
-				password, err = promptSecret(cmd, "Admin password")
-				if err != nil {
-					return usageError("--password is required in non-interactive mode")
-				}
-			}
-
-			cfg.Token = ""
-			client, err := NewControlPlaneClient(cfg)
-			if err != nil {
-				return err
-			}
-
-			payload := map[string]string{
-				"setup_token": strings.TrimSpace(setupToken),
-				"username":    strings.TrimSpace(username),
-				"password":    password,
-			}
-			var resp authSessionResponse
-			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/bootstrap", payload, &resp); err != nil {
-				return err
-			}
-
-			savedProfile := ""
-			if !noSave {
-				if err := saveSessionProfile(lookupEnv(cmd), profileName, cfg, resp.Token, saveTLS); err != nil {
-					return err
-				}
-				savedProfile = profileName
-			}
-
-			return renderAuthSession(cmd, cfg.Output, cfg.Quiet, resp, cfg.Addr, savedProfile)
+			return runInitCmd(cmd, opts)
 		},
 	}
 
 	bindClientFlagsWithoutToken(cmd, false)
-	cmd.Flags().StringVar(&setupToken, "setup-token", "", "One-time server bootstrap setup token")
-	cmd.Flags().StringVar(&username, "username", "", "Initial admin username")
-	cmd.Flags().StringVar(&password, "password", "", "Initial admin password")
-	cmd.Flags().BoolVar(&noSave, "no-save", false, "Do not save session token to profiles.yaml")
-	cmd.Flags().BoolVar(&saveTLS, "save-tls", false, "Persist --ca-cert and --insecure settings into profiles.yaml")
+	cmd.Flags().StringVar(&opts.setupToken, "setup-token", "", "One-time server bootstrap setup token")
+	cmd.Flags().StringVar(&opts.setupTokenFile, "setup-token-file", "", "Read bootstrap setup token from a file")
+	cmd.Flags().StringVar(&opts.username, "username", "", "Initial admin username")
+	cmd.Flags().StringVar(&opts.password, "password", "", "Initial admin password")
+	cmd.Flags().BoolVar(&opts.passwordStdin, "password-stdin", false, "Read initial admin password from stdin")
+	cmd.Flags().StringVar(&opts.passwordFile, "password-file", "", "Read initial admin password from a file")
+	cmd.Flags().BoolVar(&opts.noSave, "no-save", false, "Do not save session token to profiles.yaml")
+	cmd.Flags().BoolVar(&opts.saveTLS, "save-tls", false, "Persist --ca-cert and --insecure settings into profiles.yaml")
 	registerNoFileFlagCompletions(cmd, "setup-token", "username", "password")
+	_ = cmd.MarkFlagFilename("setup-token-file")
+	_ = cmd.MarkFlagFilename("password-file")
+	cmd.MarkFlagsMutuallyExclusive("setup-token", "setup-token-file")
+	cmd.MarkFlagsMutuallyExclusive("password", "password-stdin", "password-file")
 	return cmd
+}
+
+func runInitCmd(cmd *cobra.Command, opts initOptions) error {
+	cfg, err := resolveClientConfigFromCmd(cmd, true)
+	if err != nil {
+		return err
+	}
+	profileName := cfg.ProfileName
+	if profileName == "" {
+		profileName = "default"
+	}
+	if !naming.ValidResourceSlug(profileName) {
+		return usageErrorf("invalid profile name %q", profileName)
+	}
+
+	setupToken, hasSetupToken, err := resolveSetupTokenInput(cmd, opts.setupToken, opts.setupTokenFile)
+	if err != nil {
+		return err
+	}
+	if !hasSetupToken {
+		setupToken, err = promptSecretFn(cmd, "Setup token")
+		if err != nil {
+			return usageError("--setup-token is required in non-interactive mode")
+		}
+	}
+
+	username := strings.TrimSpace(opts.username)
+	if username == "" {
+		username, err = promptLine(cmd, "Admin username")
+		if err != nil {
+			return usageError("--username is required in non-interactive mode")
+		}
+	}
+
+	password, hasPassword, err := resolvePasswordInput(cmd, opts.password, opts.passwordStdin, opts.passwordFile)
+	if err != nil {
+		return err
+	}
+	if !hasPassword || password == "" {
+		password, err = promptSecretFn(cmd, "Admin password")
+		if err != nil {
+			return usageError("--password is required in non-interactive mode")
+		}
+	}
+
+	cfg.Token = ""
+	client, err := NewControlPlaneClient(cfg)
+	if err != nil {
+		return err
+	}
+
+	payload := map[string]string{
+		"setup_token": strings.TrimSpace(setupToken),
+		"username":    strings.TrimSpace(username),
+		"password":    password,
+	}
+	var resp authSessionResponse
+	if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/bootstrap", payload, &resp); err != nil {
+		return err
+	}
+
+	savedProfile := ""
+	if !opts.noSave {
+		if err := saveSessionProfile(lookupEnv(cmd), profileName, cfg, resp.Token, opts.saveTLS); err != nil {
+			return err
+		}
+		savedProfile = profileName
+	}
+	return renderAuthSession(cmd, cfg.Output, cfg.Quiet, resp, cfg.Addr, savedProfile)
 }
 
 func newLoginCmd() *cobra.Command {
@@ -258,6 +390,8 @@ func newLoginCmd() *cobra.Command {
 	bindClientFlagsWithoutToken(cmd, false)
 	cmd.Flags().StringVar(&opts.username, "username", "", "Account username (uses direct password login)")
 	cmd.Flags().StringVar(&opts.password, "password", "", "Account password (uses direct password login)")
+	cmd.Flags().BoolVar(&opts.passwordStdin, "password-stdin", false, "Read account password from stdin (uses direct password login)")
+	cmd.Flags().StringVar(&opts.passwordFile, "password-file", "", "Read account password from a file (uses direct password login)")
 	cmd.Flags().StringVar(&opts.tokenName, "token-name", "", "Optional label for the minted API token")
 	cmd.Flags().StringVar(&opts.expires, "expires", "", "Optional token expiration (RFC3339 or duration like 24h, 7d)")
 	cmd.Flags().BoolVar(&opts.noSave, "no-save", false, "Do not save session token to profiles.yaml")
@@ -265,6 +399,8 @@ func newLoginCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.force, "force", false, "Re-authenticate even when the profile already holds a valid token")
 	cmd.Flags().BoolVar(&opts.noBrowser, "no-browser", false, "Print verification URL and code without launching a browser")
 	registerNoFileFlagCompletions(cmd, "username", "password", "token-name", "expires")
+	_ = cmd.MarkFlagFilename("password-file")
+	cmd.MarkFlagsMutuallyExclusive("password", "password-stdin", "password-file")
 	return cmd
 }
 
@@ -295,6 +431,8 @@ func runLoginCmd(cmd *cobra.Command, opts loginOptions) error {
 
 	directPassword := cmd.Flags().Changed("username") ||
 		cmd.Flags().Changed("password") ||
+		opts.passwordStdin ||
+		cmd.Flags().Changed("password-file") ||
 		strings.TrimSpace(opts.username) != "" ||
 		opts.password != ""
 	if directPassword {
@@ -305,8 +443,10 @@ func runLoginCmd(cmd *cobra.Command, opts loginOptions) error {
 
 func runDirectPasswordLogin(cmd *cobra.Command, cfg ClientConfig, opts loginOptions, expAt *string) error {
 	username := opts.username
-	password := opts.password
-	var err error
+	password, hasPassword, err := resolvePasswordInput(cmd, opts.password, opts.passwordStdin, opts.passwordFile)
+	if err != nil {
+		return err
+	}
 
 	if strings.TrimSpace(username) == "" {
 		username, err = promptLine(cmd, "Username")
@@ -314,8 +454,8 @@ func runDirectPasswordLogin(cmd *cobra.Command, cfg ClientConfig, opts loginOpti
 			return usageError("--username is required in non-interactive mode")
 		}
 	}
-	if password == "" {
-		password, err = promptSecret(cmd, "Password")
+	if !hasPassword || password == "" {
+		password, err = promptSecretFn(cmd, "Password")
 		if err != nil {
 			return usageError("--password is required in non-interactive mode")
 		}

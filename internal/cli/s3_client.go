@@ -78,10 +78,11 @@ func ResolveS3ClientConfig(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(s
 		flags = &s3FlagValues{}
 	}
 
+	profileBypass := fs != nil && fs.Changed("profile") && strings.TrimSpace(flags.profile) == ""
 	profileName := resolveS3ProfileName(fs, flags, lookup)
 
 	var cfg S3ClientConfig
-	if s3ProfileLoader != nil {
+	if s3ProfileLoader != nil && !profileBypass {
 		loaded, err := s3ProfileLoader(profileName, profileLookup)
 		if err != nil {
 			return S3ClientConfig{}, err
@@ -215,6 +216,13 @@ func validateS3Addr(raw string) error {
 func resolveS3OutputFormat(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(string) (string, bool)) (OutputFormat, error) {
 	if lookup == nil {
 		lookup = os.LookupEnv
+	}
+	if fs == nil || !fs.Changed("quiet") {
+		if v, ok := lookup("SNOWY_QUIET"); ok && strings.TrimSpace(v) != "" {
+			if _, err := parseBoolValue("SNOWY_QUIET", v); err != nil {
+				return "", usageError(err.Error())
+			}
+		}
 	}
 	raw := string(OutputTable)
 	if v, ok := lookup("SNOWY_OUTPUT"); ok && strings.TrimSpace(v) != "" {

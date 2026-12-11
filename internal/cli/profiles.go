@@ -59,7 +59,7 @@ const (
 	flagDescCACert   = "Path to custom CA certificate PEM file (SNOWY_CA_CERT)"
 	flagDescInsecure = "Skip TLS certificate verification (SNOWY_INSECURE)"
 	flagDescOutput   = "Output format: table, json, or yaml (SNOWY_OUTPUT)"
-	flagDescQuiet    = "Suppress non-essential output"
+	flagDescQuiet    = "Suppress non-essential output (SNOWY_QUIET)"
 	flagDescToken    = "Control-Plane Bearer API token (SNOWY_TOKEN)"
 )
 
@@ -157,15 +157,19 @@ func resolveClientConfigFromCmdWithFormats(cmd *cobra.Command, allowMissingProfi
 	return resolveClientConfig(fs, &flags, lookupEnv(cmd), allowMissingProfile, extraFormats...)
 }
 
-// ProfilesPath resolves the path to profiles.yaml using XDG_CONFIG_HOME or HOME.
+// ProfilesPath resolves the path to profiles.yaml using SNOWY_PROFILES_FILE,
+// XDG_CONFIG_HOME, or HOME.
 // Passing lookup == nil selects the host process environment (os.LookupEnv) and
 // permits fallback to os.UserConfigDir(). Passing any non-nil lookup selects an
 // isolated environment that fails cleanly instead of falling back to the host
-// user's config directory when neither XDG_CONFIG_HOME nor HOME is set.
+// user's config directory when none of those env vars are set.
 func ProfilesPath(lookup envLookup) (string, error) {
 	allowHostFallback := lookup == nil
 	if lookup == nil {
 		lookup = os.LookupEnv
+	}
+	if custom, ok := lookup("SNOWY_PROFILES_FILE"); ok && strings.TrimSpace(custom) != "" {
+		return filepath.Clean(strings.TrimSpace(custom)), nil
 	}
 	if xdg, ok := lookup("XDG_CONFIG_HOME"); ok && strings.TrimSpace(xdg) != "" {
 		return filepath.Join(strings.TrimSpace(xdg), "snowy", "profiles.yaml"), nil
@@ -294,28 +298,30 @@ func ResolveClientConfig(fs *pflag.FlagSet, flags *clientFlagValues, lookup envL
 }
 
 func resolveClientConfig(fs *pflag.FlagSet, flags *clientFlagValues, lookup envLookup, allowMissingProfile bool, extraFormats ...OutputFormat) (ClientConfig, error) {
-	pf, err := LoadProfiles(lookup)
-	if err != nil {
-		return ClientConfig{}, err
-	}
+	profileLookup := lookup
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
 
 	profileName, profileExplicit := pickFlagOrEnv(fs, lookup, "profile", "SNOWY_PROFILE", flags.profile)
-	if profileName == "" {
-		profileName = pf.ActiveProfile
-	}
-	if profileName != "" && !naming.ValidResourceSlug(profileName) {
-		return ClientConfig{}, usageErrorf("invalid profile name %q", profileName)
-	}
-
 	var prof Profile
-	if profileName != "" {
-		var ok bool
-		prof, ok = pf.Profiles[profileName]
-		if !ok && profileExplicit && !allowMissingProfile {
-			return ClientConfig{}, profileNotFoundError(profileName, pf.Profiles)
+	if !profileExplicit || profileName != "" {
+		pf, err := LoadProfiles(profileLookup)
+		if err != nil {
+			return ClientConfig{}, err
+		}
+		if !profileExplicit {
+			profileName = pf.ActiveProfile
+		}
+		if profileName != "" && !naming.ValidResourceSlug(profileName) {
+			return ClientConfig{}, usageErrorf("invalid profile name %q", profileName)
+		}
+		if profileName != "" {
+			var ok bool
+			prof, ok = pf.Profiles[profileName]
+			if !ok && profileExplicit && !allowMissingProfile {
+				return ClientConfig{}, profileNotFoundError(profileName, pf.Profiles)
+			}
 		}
 	}
 
@@ -323,6 +329,10 @@ func resolveClientConfig(fs *pflag.FlagSet, flags *clientFlagValues, lookup envL
 	token := pickClientString(fs, lookup, "token", "SNOWY_TOKEN", flags.token, prof.Token)
 	caCert := pickClientString(fs, lookup, "ca-cert", "SNOWY_CA_CERT", flags.caCert, prof.CACert)
 	insecure, err := pickClientBool(fs, lookup, "insecure", "SNOWY_INSECURE", flags.insecure, prof.Insecure)
+	if err != nil {
+		return ClientConfig{}, usageError(err.Error())
+	}
+	quiet, err := pickClientBool(fs, lookup, "quiet", "SNOWY_QUIET", flags.quiet, false)
 	if err != nil {
 		return ClientConfig{}, usageError(err.Error())
 	}
@@ -340,8 +350,30 @@ func resolveClientConfig(fs *pflag.FlagSet, flags *clientFlagValues, lookup envL
 		CACert:      strings.TrimSpace(caCert),
 		Insecure:    insecure,
 		Output:      outFmt,
-		Quiet:       flags.quiet,
+		Quiet:       quiet,
 	}, nil
+}
+
+// resolveCmdQuiet resolves -q/--quiet with SNOWY_QUIET fallback for commands
+// that do not go through ResolveClientConfig.
+func resolveCmdQuiet(cmd *cobra.Command) (bool, error) {
+	if cmd != nil {
+		if f := lookupCmdFlagAny(cmd, "quiet"); f != nil && f.Changed {
+			return strings.EqualFold(f.Value.String(), "true"), nil
+		}
+	}
+	lookup := lookupEnv(cmd)
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	if v, ok := lookup("SNOWY_QUIET"); ok && strings.TrimSpace(v) != "" {
+		b, err := parseBoolValue("SNOWY_QUIET", v)
+		if err != nil {
+			return false, usageError(err.Error())
+		}
+		return b, nil
+	}
+	return false, nil
 }
 
 // loadProfileForS3 loads the explicit or active profile from profiles.yaml into S3ClientConfig.

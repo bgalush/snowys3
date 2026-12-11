@@ -148,12 +148,14 @@ Offline commands share `--data-dir`, `--db-dir`, `--cas-dir`, `--buckets-dir`, `
 | :--- | :--- | :--- | :--- |
 | `SNOWY_ADDR` | `--addr` | Control Plane & `s3` | Base URL of the SnowyS3 server |
 | `SNOWY_TOKEN` | `--token` | Control Plane | Bearer API token |
-| `SNOWY_PROFILE` | `--profile` | Control Plane & `s3` | Named profile from `profiles.yaml` |
+| `SNOWY_PROFILE` | `--profile` | Control Plane & `s3` | Named profile from `profiles.yaml` (pass `--profile ""` to bypass active profile) |
+| `SNOWY_PROFILES_FILE` | — | Profiles | Custom path to `profiles.yaml` (overrides `XDG_CONFIG_HOME` / `HOME`) |
 | `SNOWY_CA_CERT` | `--ca-cert` | Control Plane, `s3`, `healthcheck` | Custom CA certificate PEM file |
 | `SNOWY_INSECURE` | `--insecure` | Control Plane, `s3`, `healthcheck` | Skip TLS verification (`true`/`false`) |
 | `SNOWY_OUTPUT` | `-o`, `--output` | All output commands | Output format (`table`, `json`, `yaml`) |
+| `SNOWY_QUIET` | `-q`, `--quiet` | All output commands | Default quiet mode (`true`/`false`; overridden by explicit `--quiet=false`) |
 | `SNOWY_ACCESS_KEY_ID` | `--access-key` | `snowy s3` | S3 Access Key ID (overrides profile; `AWS_ACCESS_KEY_ID` used only as fallback after profiles) |
 | `SNOWY_SECRET_ACCESS_KEY` | `--secret-key` | `snowy s3` | S3 Secret Access Key (overrides profile; `AWS_SECRET_ACCESS_KEY` used only as fallback after profiles) |
 | `SNOWY_SESSION_TOKEN` | `--session-token` | `snowy s3` | Optional session token (overrides profile; `AWS_SESSION_TOKEN` used only as fallback after profiles) |
 | `XDG_CONFIG_HOME` | — | Profiles | Config root (`$XDG_CONFIG_HOME/snowy/profiles.yaml`; default `~/.config`) |
-| `NO_COLOR` / `TERM=dumb` | — | Terminal output | Disables ANSI color capability detection on interactive TTYs |
+| `NO_COLOR` / `TERM=dumb` | — | Terminal output | Disables ANSI escape sequences in color detection and interactive TTY progress |
