@@ -6,12 +6,18 @@ on:
   push:
     branches:
       - main
+  workflow_call:
+    inputs:
+      force_full:
+        description: "Force full lint, race test, and conformance suite regardless of changed files"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  group: ci-${{ inputs.force_full && 'release-' || '' }}${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -21,7 +27,7 @@ env:
 jobs:
   pr-title:
     name: Conventional PR Title
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && !inputs.force_full
     runs-on: alvo-gvisor
     permissions:
       pull-requests: read
@@ -61,16 +67,17 @@ jobs:
         id: scope
         env:
           EVENT_NAME: ${{ github.event_name }}
+          FORCE_FULL: ${{ inputs.force_full }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ "$EVENT_NAME" != "pull_request" ]; then
+          if [ "$EVENT_NAME" != "pull_request" ] || [ "$FORCE_FULL" = "true" ]; then
             echo "run_go=true" >> "$GITHUB_OUTPUT"
             echo "run_spec=true" >> "$GITHUB_OUTPUT"
             echo "run_conformance=true" >> "$GITHUB_OUTPUT"
-            echo "Non-PR event (${EVENT_NAME}): running full CI."
+            echo "Non-PR or forced-full run (event=${EVENT_NAME}, force_full=${FORCE_FULL}): running full CI."
             exit 0
           fi
 

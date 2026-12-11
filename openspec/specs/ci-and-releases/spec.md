@@ -25,6 +25,21 @@ Defines SnowyS3's public GitHub pull request workflow, Conventional Commit and `
 - **WHEN** a pull request adds a new Go package and triggers `.github/workflows/ci.yml`
 - **THEN** the `test` job runs `go test -race ./...` so every unit, property, feature, integration, and CLI package is compiled and tested under the race detector without manual package lists
 
+### Requirement: Label-Gated Full Release Verification
+`main` SHALL require the `Release Gate` check (`.github/workflows/release-gate.yml`), which passes immediately on non-release PRs and blocks merging `release-please--branches--main` PRs without running heavy suites until labeled `run-release-tests`, at which point it executes full CI (lint, vet, vulncheck, OpenSpec, Go race tests, Tigris ratchet, Litestream E2E) and Ceph `s3-tests` (`cas` and `filetree`) in parallel and unlocks merge only when all suites succeed.
+
+#### Scenario: Unlabeled release PR fails Release Gate fast without burning CI
+- **WHEN** a `release-please--branches--main` pull request runs checks without the `run-release-tests` label
+- **THEN** `.github/workflows/release-gate.yml` skips the heavy test suites and fails `Release Gate` immediately so the release PR cannot be merged while routine updates or OpenCode audits run
+
+#### Scenario: Labeling a release PR runs full CI and Ceph s3-tests to unlock merge
+- **WHEN** a maintainer adds the `run-release-tests` label to a `release-please--branches--main` pull request
+- **THEN** `.github/workflows/release-gate.yml` runs full `.github/workflows/ci.yml` and `.github/workflows/s3-tests.yml` (`cas` and `filetree`) in parallel and passes `Release Gate` only when every suite succeeds (re-locking immediately if the label is removed)
+
+#### Scenario: Non-release PRs pass Release Gate immediately
+- **WHEN** a non-release pull request opens, updates, or changes labels
+- **THEN** `.github/workflows/release-gate.yml` skips all heavy suites and passes `Release Gate` immediately without triggering or masking `.github/workflows/ci.yml` checks
+
 ### Requirement: Dual-Model OpenCode PR Review and Pre-Release Audits
 Pull request review automation (`.github/workflows/opencode-review.yml`) SHALL enforce headless read-only permissions (`external_directory: deny` and file edits denied), isolate job-level concurrency per event type, configure a bot git identity on clean runners, and route reviews using `opencode-go/muse-ember-1.1-free` for standard PRs and `opencode-go/glm-5.3` for `deep-review`, `/oc-deep`, and `release-please--branches--main` audits.
 

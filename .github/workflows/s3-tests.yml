@@ -3,6 +3,7 @@ name: Ceph s3-tests Conformance
 on:
   schedule:
     - cron: "0 4 * * 0"
+  workflow_call:
   workflow_dispatch:
     inputs:
       backend:
@@ -19,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ceph-s3-tests-${{ github.ref }}
+  group: ceph-s3-tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: true
 
 jobs:
