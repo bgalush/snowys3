@@ -10,7 +10,7 @@ SnowyS3 uses a unified principal model for both the Control-Plane REST API (`/sn
 Every account in SnowyS3 is stored in `users` with a `kind` discriminator:
 
 - **`human`**: Interactive operator or user account with a password (`snowy login` supported).
-- **`service`**: Non-interactive account for CI pipelines, backup jobs, or agents (`password = NULL`; interactive password login is always rejected).
+- **`service`**: Non-interactive account for CI pipelines, backup jobs, or agents (`password = NULL`; interactive password and browser login are always rejected).
 
 ### Resource Slug Naming
 
@@ -24,7 +24,7 @@ Invalid names are rejected with `422 Unprocessable Entity`.
 
 ### Disabling Principals & Lockout Protection
 
-- Disabling a principal (`snowy user update <user> --disabled=true`) immediately invalidates all of their Control-Plane Bearer tokens and S3 SigV4 credentials.
+- Disabling a principal (`snowy user update <user> --disabled=true`) immediately invalidates all of their Control-Plane Bearer tokens, ephemeral browser sessions, and S3 SigV4 credentials.
 - **Last-human-admin protection:** Once initialized, SnowyS3 enforces atomically that at least one enabled `human` `admin` remains active—even if `service` admins exist. Attempts to demote, disable, or delete the last enabled `human` `admin` fail with `409 Conflict`.
 
 ---
@@ -58,6 +58,33 @@ Control-Plane endpoints authenticate via `Authorization: Bearer snowy_tok_<id>_<
 # Mint a 30-day Control-Plane token for a service account (admin)
 snowy token create ci-deploy --user ci-bot --expires 30d
 ```
+
+---
+
+## Ephemeral Browser Sessions & CLI Device Login
+
+SnowyS3 remains headless in v1—there is **no browser Admin UI or SPA dashboard**. Instead, the Control Plane serves minimal, server-rendered HTML pages solely for interactive CLI device-code authorization (`/snowy/login`, `/snowy/logout`, and `/snowy/login/device`), allowing operators to use browser password managers and 1-click returning-user approvals without opening a localhost callback port. Virtual-hosted S3 domains (`<bucket>.<s3-domain>`) and Static Website Hosting hosts (`--website-domain`, `--website-custom-domains`) never expose `/snowy*` routes.
+
+### Ephemeral Human-Only Browser Sessions
+
+- **Memory-backed & Ephemeral:** Browser sessions live strictly in RAM using the embedded framework's `memory` session driver with its default `120m` idle timeout (no SQLite `sessions` table and no persistent "Remember me" cookies). Restarting `snowy serve` drops active browser sessions.
+- **Strict `/snowy` Cookie Isolation:** Sign-in sets the `snowy_session` cookie scoped strictly to `Path=/snowy` with `HttpOnly`, `SameSite=Lax`, and `Secure` over HTTPS (`SecureAuto`), ensuring browsers never attach session cookies to `/` S3 Data-Plane requests on the same host.
+- **Human-Only & Shared Login Hardening:** Only enabled `human` principals may sign in via `/snowy/login`; `service` principals are rejected with `401 Unauthorized` without establishing a session. Browser sign-in shares the exact constant-time bcrypt verification, transparent password rehashing, and dual-key `(username+ip, username, ip)` rate limiting used by `POST /snowy/api/v1/login`.
+- **Immediate Invalidation & Fixation Protection:** Session IDs regenerate automatically on sign-in (preventing session fixation). Active browser sessions invalidate immediately upon `POST /snowy/logout` (including "Switch account"), principal disablement, password change (via password-hash session fingerprinting), or server restart.
+- **Strict Security Headers & CSRF:** All `/snowy/login`, `/snowy/logout`, and `/snowy/login/device` routes enforce CSRF tokens (`419` on mismatch), restrict `?next=` redirect targets strictly to relative `/snowy` paths (blocking external URLs, schemes, or `//` open redirects), and emit `Cache-Control: no-store`, `Pragma: no-cache`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`.
+
+### CLI Device-Code Authorization Flow
+
+1. **Start Challenge (`POST /snowy/api/v1/auth/device`):** Rate-limited per IP (`20/min`) and backed by a bounded, TTL-swept in-memory store (`1024` active challenges max, returning `429 Too Many Requests` when full; `5m` default TTL, `2s` default poll interval; raw `device_code` stored exclusively as a SHA-256 hash). Accepts optional `token_name`, `expires_at`, and `client_label`, returning `201 Created` with `{device_code, user_code, verification_uri, verification_uri_complete, expires_in, interval}`. `user_code` is an unambiguous 8-character uppercase code (`XXXX-XXXX`, normalized by uppercasing and stripping spaces/hyphens on lookup).
+2. **Browser Sign-In & Approval (`/snowy/login/device`):** Guests redirect to `/snowy/login?next=...` to sign in; returning users with an active `snowy_session` skip password entry and land directly on a 1-click **Approve / Deny** page (with a **Switch account** button posting to `/snowy/logout`). Code lookups are per-IP rate-limited (`30/min`), and approval always requires an explicit CSRF-protected `POST` displaying the matching `user_code`, `client_label`, and requested token options—never auto-approving on `GET`. If a requested `token_name` collides with an existing token for that principal, approval returns `409 Conflict` without minting a duplicate.
+3. **Single-Use Token Pickup (`POST /snowy/api/v1/auth/device/token`):** The CLI polls with `{device_code}`:
+   - `202 Accepted` (`{"status": "pending", "interval": ...}`) while awaiting browser approval.
+   - `429 Too Many Requests` (`Retry-After`, `{"status": "slow_down", "interval": ...}`) when polling faster than allowed or exceeding per-IP limits.
+   - `200 OK` (`{user, token, token_info}`) once approved, returning a newly minted `snowy_tok_<id>_<secret>` Bearer token **once** and immediately deleting the challenge from memory (subsequent polls return `410 Gone`).
+   - `403 Forbidden` (`{"status": "denied", ...}`) when explicitly denied in the browser (single-use).
+   - `410 Gone` (`{"status": "expired", ...}`) when expired, already picked up, or given an unknown `device_code`.
+
+Device login mints only a Control-Plane Bearer token and never creates or rotates S3 SigV4 keys.
 
 ---
 

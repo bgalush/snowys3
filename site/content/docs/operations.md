@@ -24,7 +24,7 @@ SnowyS3 separates operational diagnostics from the security and data-plane audit
 | Level | Categories Recorded | Notes |
 | :--- | :--- | :--- |
 | `off` | None | Default in `--dev` mode; keeps local terminal output clean. |
-| `control` | `control` | Authentication (`bootstrap`, `login`, `logout`, failures), users, tokens, S3 keys, grants/RBAC, bucket configuration/encryption/lock/lifecycle/policy/CORS, master key rotation, and backup APIs. |
+| `control` | `control` | Authentication (`bootstrap`, `login`, `logout`, browser/device login, failures), users, tokens, S3 keys, grants/RBAC, bucket configuration/encryption/lock/lifecycle/policy/CORS, master key rotation, and backup APIs. |
 | `mutations` | `control`, `data_mutation`, `system_mutation` | **Production default.** Captures 100% of Control-Plane changes, client S3 writes/deletes/multipart/tagging/lock mutations, and server-initiated mutations (orphan sweeper unlinks, scrubber corruption flags, lifecycle expirations, `filetree --watch` syncs/prunes, and `snowy restore`) without read-volume noise. |
 | `all` | `control`, `data_mutation`, `system_mutation`, `data_read` | Adds every S3 read/list operation (`GetObject`, `HeadObject`, `ListObjects*`, `ListObjectVersions`, `ListBuckets`, `GetObjectAttributes`, `GetObjectTagging`), including anonymous and presigned URL traffic (`actor.auth_type`), with zero SQLite writes. |
 
@@ -40,7 +40,7 @@ SnowyS3 separates operational diagnostics from the security and data-plane audit
 
 ### Always-On Secret Denylist & PII Redaction (`hmac` / `omit`)
 
-SnowyS3 enforces an **always-on, non-disableable secret denylist** across both diagnostic and audit logs: `Authorization`, SigV4 signatures, `X-Amz-Signature`, `X-Amz-Security-Token`, `x-amz-server-side-encryption-customer-key` (`SSE-C`), Bearer tokens, session cookies, passwords, `--master-key`, `--previous-master-keys`, and request/response bodies are never logged.
+SnowyS3 enforces an **always-on, non-disableable secret denylist** across both diagnostic and audit logs: `Authorization`, SigV4 signatures, `X-Amz-Signature`, `X-Amz-Security-Token`, `x-amz-server-side-encryption-customer-key` (`SSE-C`), Bearer tokens, `device_code` values, session cookies, passwords, `--master-key`, `--previous-master-keys`, and request/response bodies are never logged.
 
 For privacy/compliance environments where object keys or client IPs are considered PII, configure `--audit-redact-pii`:
 
@@ -434,7 +434,16 @@ ReadWritePaths=/mnt/nvme/snowy-db /mnt/nas/snowy-cas /mnt/nas/snowy-buckets /mnt
 
 - **Direct TLS:** Pass `--tls-cert /path/to/cert.pem --tls-key /path/to/key.pem` to serve HTTPS directly with TLS 1.2+. Send `SIGHUP` (or `systemctl reload snowy.service`) after renewing certificates on disk to hot-reload atomically without dropping active listeners (if the new files fail to load, SnowyS3 logs an error and keeps serving the previous valid certificate). Native TLS emits `Strict-Transport-Security: max-age=31536000` by default (override or disable with `--hsts-max-age=0`; never emitted over plain HTTP).
 - **Behind Caddy / Nginx / Traefik:**
-  - Set `--public-url https://s3.example.com` (and optionally `--s3-domain s3.example.com` for virtual-hosted-style S3 buckets, plus `--website-domain sites.example.com` and/or `--website-custom-domains www.example.com` for single-port Static Website Hosting).
-  - Set `--trusted-proxies` to your reverse proxy CIDR/IP (defaults to `127.0.0.1/8,::1/128`) so `X-Forwarded-For` and `X-Forwarded-Proto` are trusted only from your proxy.
-  - Set `--allowed-hosts` if accessing the Control Plane via additional hostnames or LAN IPs (e.g., `nas.local,192.168.1.50`). Website hosts (`<bucket>.<website-domain>` and `--website-custom-domains`) never expose `/snowy*` Control-Plane routes.
+  - Set `--public-url https://s3.example.com` (and optionally `--s3-domain s3.example.com` for virtual-hosted-style S3 buckets, plus `--website-domain sites.example.com` and/or `--website-custom-domains www.example.com` for single-port Static Website Hosting). `--public-url` also pins the external origin used for CLI browser login `verification_uri` links.
+  - Set `--trusted-proxies` to your reverse proxy CIDR/IP (defaults to `127.0.0.1/8,::1/128`) so `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` are trusted only from your proxy (ensuring `verification_uri` and `snowy_session` `Secure` cookie detection work safely behind TLS termination).
+  - Set `--allowed-hosts` if accessing the Control Plane via additional hostnames or LAN IPs (e.g., `nas.local,192.168.1.50`). Website hosts (`<bucket>.<website-domain>` and `--website-custom-domains`) and virtual-hosted S3 hosts never expose `/snowy*` Control-Plane routes.
   - Preserve the raw `Host` header and disable request path normalization in your proxy so S3 SigV4 signatures and keys containing `//` remain valid.
+
+### Browser Login & Device Auth Operations
+
+- **Reverse Proxy `verification_uri` Resolution:** `POST /snowy/api/v1/auth/device` constructs `verification_uri` and `verification_uri_complete` using strict precedence: `--public-url` > unambiguous `X-Forwarded-*` headers from `--trusted-proxies` > request `Host` + TLS. Untrusted `X-Forwarded-*` headers are ignored so callers cannot spoof browser approval origins. (When running direct TLS with a private self-signed CA passed only to the CLI via `--ca-cert`, browsers rely on the OS/browser trust store; install the CA locally or use `snowy login --username ... --password ...` as a direct fallback.)
+- **Audit Logging & `--audit-mode=strict`:**
+  - Browser and device auth actions emit `control`-category audit events: `ControlPlane.StartDeviceLogin` (`POST /snowy/api/v1/auth/device`), `ControlPlane.WebLogin` (`POST /snowy/login`), `ControlPlane.WebLogout` (`POST /snowy/logout`), `ControlPlane.ApproveDeviceLogin` and `ControlPlane.DenyDeviceLogin` (`POST /snowy/login/device`), and `ControlPlane.ExchangeDeviceToken` (`POST /snowy/api/v1/auth/device/token`). Authenticated browser actions record `actor.auth_type: "session"`, and approval/pickup record `resource_type: "token"` with the minted `token_id`.
+  - **Zero Pending-Poll Audit Noise:** Normal `202 Accepted` pending polls on `POST /snowy/api/v1/auth/device/token` are excluded from audit logging (and avoid inflating `4xx` HTTP metrics); `ControlPlane.ExchangeDeviceToken` fires only on terminal outcomes (`200` pickup, `403` denied, or `410` expired/unknown).
+  - **Strict Fail-Closed (`503`):** Under `--audit-mode=strict`, browser auth mutations (`POST /snowy/login`, `POST /snowy/logout`, `POST /snowy/login/device`) and audited device endpoints enforce pre-execution `intent` quorum checks and abort with `503 Service Unavailable` before establishing a session or minting a token if all configured audit sinks fail.
+- **Ephemeral Restart Semantics:** Both browser sessions (`memory` driver, `120m` idle timeout) and pending device challenges (`1024` max entries, `5m` TTL) are held exclusively in RAM with no SQLite tables or disk persistence. Restarting `snowy serve` clears active browser sessions and drops in-flight device codes—operators simply sign in again in the browser or re-run `snowy login` (previously minted Control-Plane Bearer tokens stored in SQLite remain unaffected).
