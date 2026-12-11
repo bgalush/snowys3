@@ -29,6 +29,7 @@ import (
 	"github.com/bgalush/snowys3/internal/storage/layout"
 	"github.com/bgalush/snowys3/internal/storage/memory"
 	"github.com/bgalush/snowys3/internal/storage/quota"
+	"github.com/bgalush/snowys3/internal/vectors"
 	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/internal/webhook"
 )
@@ -59,6 +60,8 @@ type Options struct {
 	Backups            *backups.Manager
 	Watcher            *watch.Watcher
 	Audit              *audit.Dispatcher
+	Vectors            *vectors.Manager
+	VectorCleaner      *vectors.Cleaner
 }
 
 type Services struct {
@@ -92,6 +95,8 @@ type Services struct {
 	Logger             *slog.Logger
 	WebhookClient      *webhook.Client
 	Notifications      *notifications.Dispatcher
+	Vectors            *vectors.Manager
+	VectorCleaner      *vectors.Cleaner
 
 	app *atomic.Pointer[laravel.App]
 }
@@ -196,6 +201,10 @@ func Build(opts Options) (Services, error) {
 	if notifDisp == nil {
 		notifDisp = initNotificationsDispatcher(opts, appPtr, webhookClient, webhookCodec, reg, logger)
 	}
+	vecMgr, vecCleaner, err := initVectors(opts, dirs, qm, memB, reg, logger)
+	if err != nil {
+		return Services{}, err
+	}
 
 	storageCfg := opts.Storage
 	storageCfg.DataDir = dirs.DataDir
@@ -203,6 +212,7 @@ func Build(opts Options) (Services, error) {
 	storageCfg.CASDir = dirs.CASDir
 	storageCfg.BucketsDir = dirs.BucketsDir
 	storageCfg.BackupDir = dirs.BackupDir
+	storageCfg.VectorsDir = dirs.VectorsDir
 	storageCfg.DefaultBucketType = resolveDefaultBucketType(opts)
 	storageCfg.MultipartTTL = ttl
 	storageCfg.TemplateDB = nil
@@ -245,6 +255,8 @@ func Build(opts Options) (Services, error) {
 		Logger:             logger,
 		WebhookClient:      webhookClient,
 		Notifications:      notifDisp,
+		Vectors:            vecMgr,
+		VectorCleaner:      vecCleaner,
 		app:                appPtr,
 	}, nil
 }
@@ -295,8 +307,76 @@ func initQuotaManager(opts Options, dirs layout.Dirs, logger *slog.Logger) *quot
 		DBDir:            dirs.DBDir,
 		CASDir:           dirs.CASDir,
 		BucketsDir:       dirs.BucketsDir,
+		VectorsDir:       dirs.VectorsDir,
 		Logger:           logger,
 	})
+}
+
+type vectorMemoryQuotaAdapter struct {
+	qm   *quota.Manager
+	memB *memory.Backend
+}
+
+func (a vectorMemoryQuotaAdapter) ReserveVectorMemory(deltaBytes int64) error {
+	if a.qm == nil {
+		return nil
+	}
+	var currentObjMem func() int64
+	if a.memB != nil {
+		currentObjMem = a.memB.CommittedMemoryBytes
+	}
+	return a.qm.ReserveVectorMemory(deltaBytes, currentObjMem)
+}
+
+func (a vectorMemoryQuotaAdapter) ReleaseVectorMemory(bytes int64) {
+	if a.qm == nil {
+		return
+	}
+	a.qm.ReleaseVectorMemory(bytes)
+}
+
+func initVectors(
+	opts Options,
+	dirs layout.Dirs,
+	qm *quota.Manager,
+	memB *memory.Backend,
+	reg *metrics.Registry,
+	logger *slog.Logger,
+) (*vectors.Manager, *vectors.Cleaner, error) {
+	var vecMetrics vectors.MetricsObserver
+	if obs, ok := any(reg).(vectors.MetricsObserver); ok {
+		vecMetrics = obs
+	}
+
+	mgr := opts.Vectors
+	if mgr == nil {
+		var diskCheck vectors.DiskFloorChecker
+		if qm != nil {
+			diskCheck = qm.CheckVectorsDiskFloor
+		}
+		var err error
+		mgr, err = vectors.NewManager(vectors.Config{
+			VectorsDBPath:    dirs.VectorsDBPath(),
+			EnsureVectorsDir: dirs.EnsureVectorsDir,
+			DiskFloorChecker: diskCheck,
+			MemoryQuota:      vectorMemoryQuotaAdapter{qm: qm, memB: memB},
+			Metrics:          vecMetrics,
+			Logger:           logger,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("services: init vectors manager: %w", err)
+		}
+	}
+
+	cleaner := opts.VectorCleaner
+	if cleaner == nil {
+		cleaner = vectors.NewCleaner(vectors.CleanerConfig{
+			Manager: mgr,
+			Metrics: vecMetrics,
+			Logger:  logger,
+		})
+	}
+	return mgr, cleaner, nil
 }
 
 func initStorage(
