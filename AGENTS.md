@@ -39,3 +39,4 @@ Load the relevant skill under `.agents/skills/` before starting work:
 
 - Consult the relevant spec in `openspec/specs/` before changing behavior, and sync spec updates in the same PR (Conventional Commit PR titles; `release-please` owns `CHANGELOG.md` and release tags).
 - Never smoke-test `snowy` CLI profile/login commands against the real home directory—always isolate `HOME` and `XDG_CONFIG_HOME` to a temp directory.
+- Keep `README.md` and `site/content/docs/` concise and readable: write prose in plain English (reserve backticks for literal commands, flags, env vars, paths, and endpoints), avoid parenthetical flag dumps or internal Go symbol names in user guides, and put exhaustive flag/API catalogs in `site/content/docs/reference/`.
