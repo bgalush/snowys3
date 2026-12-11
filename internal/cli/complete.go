@@ -21,20 +21,30 @@ var controlPlaneCompletionTimeout = time.Second
 
 const controlPlaneCompletionPageLimit = "100"
 
-var completionControlReplacer = strings.NewReplacer("\t", "", "\r", "", "\n", "")
+// hasControlChars reports whether s contains any C0, DEL, or C1 control character
+// (including ESC, tab, CR, and LF) that could inject terminal escapes or corrupt
+// Cobra's tab-delimited __complete protocol.
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
+}
 
 // formatCompletion formats a shell completion candidate with an optional Cobra tab description,
-// stripping tab/CR/LF control characters so Cobra's __complete protocol cannot be corrupted.
+// rejecting values with control/escape characters and sanitizing descriptions so untrusted
+// remote strings cannot inject terminal escapes or corrupt Cobra's __complete protocol.
 func formatCompletion(value, desc string) string {
-	val := completionControlReplacer.Replace(value)
-	if val == "" {
+	if value == "" || hasControlChars(value) {
 		return ""
 	}
-	cleanDesc := strings.TrimSpace(completionControlReplacer.Replace(desc))
+	cleanDesc := strings.TrimSpace(sanitizeTableCell(desc))
 	if cleanDesc == "" {
-		return val
+		return value
 	}
-	return val + "\t" + cleanDesc
+	return value + "\t" + cleanDesc
 }
 
 type completionEntry struct {
@@ -210,7 +220,7 @@ func listCompletionPage[T any](ctx context.Context, client *ControlPlaneClient, 
 func filterSortedCompletions(items []completionEntry, prefix string) ([]string, cobra.ShellCompDirective) {
 	matched := make([]completionEntry, 0, len(items))
 	for _, item := range items {
-		if item.value == "" || strings.ContainsAny(item.value, "\t\r\n") {
+		if item.value == "" || hasControlChars(item.value) {
 			continue
 		}
 		if strings.HasPrefix(item.value, prefix) {

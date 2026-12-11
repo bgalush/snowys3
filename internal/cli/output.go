@@ -165,6 +165,9 @@ func newTTYProgressWithWriter(errOut io.Writer, lookup envLookup, format OutputF
 	if v, ok := lookup("TERM"); ok && strings.EqualFold(strings.TrimSpace(v), "dumb") {
 		dumb = true
 	}
+	if v, ok := lookup("NO_COLOR"); ok && v != "" {
+		dumb = true
+	}
 	return &ttyProgress{
 		w:        errOut,
 		enabled:  true,

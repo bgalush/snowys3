@@ -103,7 +103,7 @@ func completeS3Buckets(ctx context.Context, client *s3.Client, bucketPrefix stri
 	matches := make([]string, 0, len(resp.Buckets))
 	for _, b := range resp.Buckets {
 		name := aws.ToString(b.Name)
-		if name == "" || strings.ContainsAny(name, "\t\r\n") {
+		if name == "" || hasControlChars(name) {
 			continue
 		}
 		if strings.HasPrefix(name, bucketPrefix) {
@@ -134,7 +134,7 @@ func completeS3Objects(ctx context.Context, client *s3.Client, bucket, prefix st
 
 	for _, cp := range resp.CommonPrefixes {
 		p := aws.ToString(cp.Prefix)
-		if p == "" || strings.ContainsAny(p, "\t\r\n") {
+		if p == "" || hasControlChars(p) {
 			continue
 		}
 		if _, dup := seen[p]; dup {
@@ -146,7 +146,7 @@ func completeS3Objects(ctx context.Context, client *s3.Client, bucket, prefix st
 	}
 	for _, obj := range resp.Contents {
 		k := aws.ToString(obj.Key)
-		if k == "" || strings.ContainsAny(k, "\t\r\n") {
+		if k == "" || hasControlChars(k) {
 			continue
 		}
 		if k == prefix && strings.HasSuffix(k, "/") {
@@ -185,7 +185,7 @@ func completeS3Objects(ctx context.Context, client *s3.Client, bucket, prefix st
 }
 
 func appendS3VersionCandidate(matches []string, seen map[string]struct{}, key, wantKey, vid, toComplete, desc string) []string {
-	if key != wantKey || vid == "" || strings.ContainsAny(vid, "\t\r\n") || !strings.HasPrefix(vid, toComplete) {
+	if key != wantKey || vid == "" || hasControlChars(vid) || !strings.HasPrefix(vid, toComplete) {
 		return matches
 	}
 	if _, dup := seen[vid]; dup {
@@ -281,7 +281,7 @@ func (rt *s3Runtime) completeS3TagKeys(cmd *cobra.Command, args []string, toComp
 	entries := make([]completionEntry, 0, len(resp.TagSet))
 	for _, tag := range resp.TagSet {
 		k := aws.ToString(tag.Key)
-		if k == "" || strings.ContainsAny(k, "\t\r\n") {
+		if k == "" || hasControlChars(k) {
 			continue
 		}
 		if _, dup := used[k]; dup {

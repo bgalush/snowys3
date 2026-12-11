@@ -843,18 +843,11 @@ func newWhoamiCmd() *cobra.Command {
 			if profileDisplay == "" {
 				profileDisplay = "-"
 			}
-			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
-				{"NAME", user.Username},
-				{"ID", strconv.FormatInt(user.ID, 10)},
-				{"KIND", user.Kind},
-				{"ROLE", user.Role},
-				{"STATUS", userStatusString(user)},
-				{"DISABLED_AT", FormatOptionalTimestamp(user.DisabledAt)},
-				{"CREATED", FormatTimestamp(user.CreatedAt)},
-				{"UPDATED", FormatTimestamp(user.UpdatedAt)},
-				{"PROFILE", profileDisplay},
-				{"ADDR", cfg.Addr},
-			})
+			rows := append(userDetailRows(user),
+				[2]string{"PROFILE", profileDisplay},
+				[2]string{"ADDR", cfg.Addr},
+			)
+			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), rows)
 		},
 	}
 

@@ -47,11 +47,34 @@ func TestFormatCompletionSanitization(t *testing.T) {
 	if got := formatCompletion("alpha", ""); got != "alpha" {
 		t.Fatalf("formatCompletion without desc = %q", got)
 	}
-	if got := formatCompletion("a\tb\nc\rd", "line1\tline2\r\n"); got != "abcd\tline1line2" {
-		t.Fatalf("formatCompletion control strip = %q", got)
+	if got := formatCompletion("alpha", "\x1b[31mred\x1b[0m\tline2\r\n"); got != "alpha\tred line2" {
+		t.Fatalf("formatCompletion desc sanitize = %q", got)
 	}
-	if got := formatCompletion("\t\n\r", "desc"); got != "" {
-		t.Fatalf("formatCompletion empty value = %q, want empty", got)
+	for _, bad := range []string{"a\tb", "a\nb", "a\rb", "vec\x1b[31mkey", "del\x7fkey", "c1\u009bkey", "\t\n\r"} {
+		if got := formatCompletion(bad, "desc"); got != "" {
+			t.Fatalf("formatCompletion(%q) = %q, want empty", bad, got)
+		}
+	}
+	// Verify filterSortedCompletions drops ESC/control-bearing keys (e.g. vector/object keys)
+	// and sanitizes ANSI escapes in descriptions.
+	cands, _ := filterSortedCompletions([]completionEntry{
+		{value: "safe-key", desc: "\x1b[31mdanger\x1b[0m"},
+		{value: "evil\x1b]52;c;abc\x07key", desc: "ignored"},
+		{value: "tab\tkey", desc: "ignored"},
+	}, "")
+	if !slices.Equal(cands, []string{"safe-key\tdanger"}) {
+		t.Fatalf("filterSortedCompletions = %v, want [safe-key\\tdanger]", cands)
+	}
+}
+
+func TestMutuallyExclusiveCobraFlagExitCode(t *testing.T) {
+	isolateHome(t)
+	res := execCLI(nil, "user", "update", "alice", "--enabled", "--disabled")
+	if res.Code != ExitUsage {
+		t.Fatalf("user update --enabled --disabled exit = %d, want %d; stderr=%q", res.Code, ExitUsage, res.Stderr)
+	}
+	if !strings.Contains(res.Stderr, "if any flags in the group") {
+		t.Fatalf("stderr = %q, want Cobra mutually-exclusive group error", res.Stderr)
 	}
 }
 

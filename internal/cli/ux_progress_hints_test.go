@@ -72,17 +72,22 @@ func TestTTYProgressGatingThrottlingAndClearing(t *testing.T) {
 		t.Fatalf("second Done() should be a no-op, got extra bytes")
 	}
 
-	// 2. TERM=dumb uses plain newline lines without ANSI escapes and deduplicates identical lines.
-	var dumbBuf bytes.Buffer
-	dumbP := newTTYProgressWithWriter(&dumbBuf, mapEnvLookup(map[string]string{"TERM": "dumb"}), OutputTable, false, true)
-	dumbP.Update("Step 1")
-	now = now.Add(200 * time.Millisecond)
-	dumbP.Update("Step 1") // duplicate suppressed
-	now = now.Add(200 * time.Millisecond)
-	dumbP.Update("Step 2")
-	dumbP.Done()
-	if strings.Contains(dumbBuf.String(), "\033[") || dumbBuf.String() != "Step 1\nStep 2\n" {
-		t.Fatalf("TERM=dumb output = %q, want %q", dumbBuf.String(), "Step 1\nStep 2\n")
+	// 2. TERM=dumb and NO_COLOR=1 use plain newline lines without ANSI escapes and deduplicate identical lines.
+	for _, env := range []map[string]string{
+		{"TERM": "dumb"},
+		{"TERM": "xterm-256color", "NO_COLOR": "1"},
+	} {
+		var dumbBuf bytes.Buffer
+		dumbP := newTTYProgressWithWriter(&dumbBuf, mapEnvLookup(env), OutputTable, false, true)
+		dumbP.Update("Step 1")
+		now = now.Add(200 * time.Millisecond)
+		dumbP.Update("Step 1") // duplicate suppressed
+		now = now.Add(200 * time.Millisecond)
+		dumbP.Update("Step 2")
+		dumbP.Done()
+		if strings.Contains(dumbBuf.String(), "\033[") || dumbBuf.String() != "Step 1\nStep 2\n" {
+			t.Fatalf("env=%v output = %q, want %q", env, dumbBuf.String(), "Step 1\nStep 2\n")
+		}
 	}
 
 	// 3. Non-TTY, quiet, and json/yaml emit 0 bytes.

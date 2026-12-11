@@ -204,6 +204,7 @@ func newUserUpdateCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&disabled, "disabled", false, "Disable (true) or re-enable (false) the principal")
 	_ = cmd.RegisterFlagCompletionFunc("role", completeUserRoles)
 	_ = cmd.RegisterFlagCompletionFunc("password", cobra.NoFileCompletions)
+	cmd.MarkFlagsMutuallyExclusive("enabled", "disabled")
 	return cmd
 }
 
@@ -268,14 +269,8 @@ func userStatusString(u apiUser) string {
 	return "active"
 }
 
-func renderUserDetail(cmd *cobra.Command, format OutputFormat, u apiUser) error {
-	if format != OutputTable {
-		return WriteStructured(cmd.OutOrStdout(), format, u)
-	}
-	if isQuiet(cmd) {
-		return nil
-	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
+func userDetailRows(u apiUser) [][2]string {
+	return [][2]string{
 		{"NAME", u.Username},
 		{"ID", strconv.FormatInt(u.ID, 10)},
 		{"KIND", u.Kind},
@@ -284,5 +279,15 @@ func renderUserDetail(cmd *cobra.Command, format OutputFormat, u apiUser) error 
 		{"DISABLED_AT", FormatOptionalTimestamp(u.DisabledAt)},
 		{"CREATED", FormatTimestamp(u.CreatedAt)},
 		{"UPDATED", FormatTimestamp(u.UpdatedAt)},
-	})
+	}
+}
+
+func renderUserDetail(cmd *cobra.Command, format OutputFormat, u apiUser) error {
+	if format != OutputTable {
+		return WriteStructured(cmd.OutOrStdout(), format, u)
+	}
+	if isQuiet(cmd) {
+		return nil
+	}
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), userDetailRows(u))
 }
