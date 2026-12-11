@@ -1,0 +1,66 @@
+name: Release Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: release-gate-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  release-ci:
+    name: Release Full CI
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'release-please--branches--main' &&
+      contains(github.event.pull_request.labels.*.name, 'run-release-tests')
+    uses: ./.github/workflows/ci.yml
+    with:
+      force_full: true
+
+  release-ceph-s3-tests:
+    name: Release Ceph s3-tests
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'release-please--branches--main' &&
+      contains(github.event.pull_request.labels.*.name, 'run-release-tests')
+    uses: ./.github/workflows/s3-tests.yml
+
+  release-gate:
+    name: Release Gate
+    needs: [release-ci, release-ceph-s3-tests]
+    if: ${{ !cancelled() }}
+    runs-on: alvo-gvisor
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate release merge gate
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          CI_RESULT: ${{ needs.release-ci.result }}
+          CEPH_RESULT: ${{ needs.release-ceph-s3-tests.result }}
+        run: |
+          if [ "$HEAD_REPO" != "$BASE_REPO" ] || [ "$HEAD_REF" != "release-please--branches--main" ]; then
+            echo "Not a release PR (${HEAD_REPO}:${HEAD_REF}); Release Gate passed."
+            exit 0
+          fi
+
+          if ! jq -e 'type == "array" and index("run-release-tests") != null' <<< "$LABELS_JSON" >/dev/null; then
+            echo "::error::Release PRs require the 'run-release-tests' label to execute the full test and conformance suite (Lint/Vet/Vulncheck/OpenSpec, Go Race, Tigris + Litestream E2E, and Ceph s3-tests) before merging."
+            exit 1
+          fi
+
+          echo "Release suite results: release-ci=${CI_RESULT}, release-ceph-s3-tests=${CEPH_RESULT}"
+          if [ "$CI_RESULT" != "success" ] || [ "$CEPH_RESULT" != "success" ]; then
+            echo "::error::Full release test and conformance suite did not pass (release-ci=${CI_RESULT}, release-ceph-s3-tests=${CEPH_RESULT})."
+            exit 1
+          fi
+
+          echo "Full release test and conformance suite passed; Release Gate unlocked."
