@@ -88,7 +88,16 @@ stdout 'cli-key'
 snowy profile get default
 stdout 'ACCESS_KEY_ID\s+SNOWY'
 
-# 9. API token lifecycle.
+# 8b. S3 key update and delete lifecycle (including -y guard).
+capture TEMP_KEY key create temp-key -q
+snowy key update $TEMP_KEY --name=renamed-key --grants='docs/:read,list'
+stdout 'NAME\s+renamed-key'
+! snowy key delete $TEMP_KEY
+stderr '-y'
+snowy key delete $TEMP_KEY -y
+stdout 'Deleted key SNOWY'
+
+# 9. API token lifecycle (create, list, get, update, delete with -y guard).
 snowy token create deploy-token
 stdout 'TOKEN_ID\s+'
 stdout 'TOKEN\s+snowy_tok_'
@@ -99,6 +108,14 @@ stdout 'deploy-token'
 
 snowy token get deploy-token
 stdout 'NAME\s+deploy-token'
+
+snowy token update deploy-token --name=release-token --expires=30d
+stdout 'NAME\s+release-token'
+
+! snowy token delete release-token
+stderr '-y'
+snowy token delete release-token -y
+stdout 'Deleted token release-token\.'
 
 # 9b. Profile create / update / clear CRUD.
 snowy profile create scratch --addr=http://127.0.0.1:$PORT --access-key=AK_TEST --secret-key=SK_TEST

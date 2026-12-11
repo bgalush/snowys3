@@ -11,25 +11,10 @@ import (
 	"github.com/bgalush/snowys3/internal/sqlitex"
 )
 
-func TestSeedDBIfEmptyAtomicAndPreservesExisting(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "nested", "snowy.sqlite")
-	tpl := []byte("SQLite format 3\x00template-bytes")
-
-	// Empty template is a no-op.
-	if seeded, err := sqlitex.SeedDBIfEmpty(dbPath, nil); err != nil || seeded {
-		t.Fatalf("SeedDBIfEmpty(nil) = (%v, %v), want (false, nil)", seeded, err)
-	}
-
-	// Missing DB is atomically seeded with 0600 permissions and no leftover temp files.
-	seeded, err := sqlitex.SeedDBIfEmpty(dbPath, tpl)
-	if err != nil || !seeded {
-		t.Fatalf("SeedDBIfEmpty(missing) = (%v, %v), want (true, nil)", seeded, err)
-	}
+func assertSeededFile(t *testing.T, dbPath string, want []byte) {
+	t.Helper()
 	got, err := os.ReadFile(dbPath)
-	if err != nil || !bytes.Equal(got, tpl) {
+	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("seeded DB mismatch: got=%q err=%v", got, err)
 	}
 	if runtime.GOOS != "windows" {
@@ -50,19 +35,36 @@ func TestSeedDBIfEmptyAtomicAndPreservesExisting(t *testing.T) {
 			t.Fatalf("leaked temp seed file: %s", e.Name())
 		}
 	}
+}
 
-	// Existing non-empty DB is preserved (returns seeded=false).
+func TestSeedDBIfEmptyAtomicAndPreservesExisting(t *testing.T) {
+	t.Parallel()
+	tpl := []byte("SQLite format 3\x00template-bytes")
 	other := []byte("SQLite format 3\x00other-template")
-	seeded, err = sqlitex.SeedDBIfEmpty(dbPath, other)
-	if err != nil || seeded {
+	dbPath := filepath.Join(t.TempDir(), "nested", "snowy.sqlite")
+
+	// Empty template is a no-op.
+	if seeded, err := sqlitex.SeedDBIfEmpty(dbPath, nil); err != nil || seeded {
+		t.Fatalf("SeedDBIfEmpty(nil) = (%v, %v), want (false, nil)", seeded, err)
+	}
+	// Missing DB is atomically seeded with 0600 permissions and no leftover temp files.
+	if seeded, err := sqlitex.SeedDBIfEmpty(dbPath, tpl); err != nil || !seeded {
+		t.Fatalf("SeedDBIfEmpty(missing) = (%v, %v), want (true, nil)", seeded, err)
+	}
+	assertSeededFile(t, dbPath, tpl)
+
+	// Existing non-empty DB is preserved.
+	if seeded, err := sqlitex.SeedDBIfEmpty(dbPath, other); err != nil || seeded {
 		t.Fatalf("SeedDBIfEmpty(existing) = (%v, %v), want (false, nil)", seeded, err)
 	}
-	got, err = os.ReadFile(dbPath)
-	if err != nil || !bytes.Equal(got, tpl) {
-		t.Fatalf("existing DB was modified: got=%q err=%v", got, err)
-	}
+	assertSeededFile(t, dbPath, tpl)
+}
 
-	// Zero-byte DB + stale sidecars get re-seeded cleanly.
+func TestSeedDBIfEmptyReseedsZeroByteAndCleansStaleSidecars(t *testing.T) {
+	t.Parallel()
+	other := []byte("SQLite format 3\x00other-template")
+	dbPath := filepath.Join(t.TempDir(), "snowy.sqlite")
+
 	if err := os.WriteFile(dbPath, nil, 0o600); err != nil {
 		t.Fatalf("truncate db: %v", err)
 	}
@@ -71,10 +73,10 @@ func TestSeedDBIfEmptyAtomicAndPreservesExisting(t *testing.T) {
 			t.Fatalf("write sidecar: %v", err)
 		}
 	}
-	seeded, err = sqlitex.SeedDBIfEmpty(dbPath, other)
-	if err != nil || !seeded {
+	if seeded, err := sqlitex.SeedDBIfEmpty(dbPath, other); err != nil || !seeded {
 		t.Fatalf("SeedDBIfEmpty(zero-byte) = (%v, %v), want (true, nil)", seeded, err)
 	}
+	assertSeededFile(t, dbPath, other)
 	for _, sidecar := range []string{dbPath + "-wal", dbPath + "-shm"} {
 		if _, err := os.Stat(sidecar); !os.IsNotExist(err) {
 			t.Fatalf("expected stale sidecar %s removed, stat err=%v", sidecar, err)

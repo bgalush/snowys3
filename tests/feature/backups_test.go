@@ -10,39 +10,23 @@ import (
 	"testing"
 	"time"
 
-	laravel "go.laravel.com"
-	"go.laravel.com/config"
-	"go.laravel.com/crypt"
 	"go.laravel.com/laraveltest"
-	"go.laravel.com/web"
 
 	"github.com/bgalush/snowys3/actions"
-	"github.com/bgalush/snowys3/bootstrap"
 	"github.com/bgalush/snowys3/database/factories"
 	"github.com/bgalush/snowys3/internal/backups"
-	"github.com/bgalush/snowys3/internal/storage/layout"
-	"github.com/bgalush/snowys3/internal/testutil"
 	"github.com/bgalush/snowys3/jobs"
 	"github.com/bgalush/snowys3/models"
+	"github.com/bgalush/snowys3/services"
+	"github.com/bgalush/snowys3/tests"
 )
 
-func newBackupsTestClient(t testing.TB, customizeCfg func(*backups.Config)) (*laraveltest.Client, *backups.Manager, layout.Dirs) {
+func newBackupsTestClient(t testing.TB, customizeCfg func(*backups.Config)) (*laraveltest.Client, *backups.Manager) {
 	t.Helper()
 
-	dataDir := t.TempDir()
-	dirs, err := layout.Resolve(layout.Options{DataDir: dataDir})
-	if err != nil {
-		t.Fatalf("layout.Resolve: %v", err)
-	}
-	if err := dirs.Ensure(); err != nil {
-		t.Fatalf("dirs.Ensure: %v", err)
-	}
-
-	mgrCfg := backups.Config{
-		Dirs:      dirs,
-		Retention: 0,
-		DevMode:   true,
-	}
+	client := tests.New(t)
+	svc := services.From(client.Context())
+	mgrCfg := backups.Config{Dirs: svc.Dirs, Retention: 0, DevMode: true}
 	if customizeCfg != nil {
 		customizeCfg(&mgrCfg)
 	}
@@ -50,50 +34,20 @@ func newBackupsTestClient(t testing.TB, customizeCfg func(*backups.Config)) (*la
 	if err != nil {
 		t.Fatalf("backups.New: %v", err)
 	}
-
-	opts := bootstrap.OptionsForTesting(dataDir)
-	baseMW := opts.Middleware
-	opts.Middleware = func(m *laravel.Middleware, cfg *config.Config) {
-		if baseMW != nil {
-			baseMW(m, cfg)
-		}
-		m.API.Append(web.MiddlewareFunc(func(r *web.Request, next web.Next) *web.Response {
-			return next(r.WithContext(backups.WithManager(r.Context(), mgr)))
-		}))
-	}
-
-	// Use an isolated file-backed SQLite database seeded from the pre-migrated template
-	// so SQLite VACUUM INTO executes cleanly against real committed tables.
-	testutil.SeedSQLiteDB(t, dirs.DBPath())
-	client := laraveltest.New(t, opts, laraveltest.Env(map[string]string{
-		"APP_ENV":           "testing",
-		"APP_DEBUG":         "true",
-		"APP_KEY":           crypt.GenerateKey(crypt.AES256CBC),
-		"BCRYPT_ROUNDS":     "4",
-		"CACHE_STORE":       "memory",
-		"DATABASE_URL":      testutil.SQLiteURL(dirs.DBPath()),
-		"MAIL_MAILER":       "log",
-		"OTEL_SDK_DISABLED": "true",
-		"QUEUE_CONNECTION":  "sync",
-		"SESSION_DRIVER":    "memory",
-		"WORKFLOW_STORE":    "memory",
-	}))
-	return client, mgr, dirs
+	svc.Backups = mgr
+	return client, mgr
 }
 
 func TestBackupsAPIAdminOnlyRBACAndCRUDLifecycle(t *testing.T) {
 	t.Parallel()
 
-	client, _, _ := newBackupsTestClient(t, nil)
+	client, _ := newBackupsTestClient(t, nil)
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "backup-admin" })
 	auditor := client.Create(factories.Auditor, func(u *models.User) { u.Username = "backup-auditor" })
 	member := client.Create(factories.User, func(u *models.User) { u.Username = "backup-member" })
 
-	// Create a real bucket so we can verify downloaded snapshots contain live rows.
-	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{
-		"name": "snapshot-check",
-	}).AssertCreated()
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{"name": "snapshot-check"}).AssertCreated()
 
 	// Unauthenticated requests receive 401 across all backup endpoints.
 	client.GetJSON("/snowy/api/v1/backups").AssertUnauthorized()
@@ -102,10 +56,8 @@ func TestBackupsAPIAdminOnlyRBACAndCRUDLifecycle(t *testing.T) {
 	client.DeleteJSON("/snowy/api/v1/backups/snowy-20261206T120000Z.sqlite").AssertUnauthorized()
 
 	// Members and auditors receive 403 Forbidden across all backup endpoints (including via Bearer tokens).
-	memberTok := client.ActingAs(&member).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
-		"name": "member-cli",
-	}).AssertCreated().JSON[actions.CreateTokenResult]()
-
+	memberTok := client.ActingAs(&member).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{"name": "member-cli"}).
+		AssertCreated().JSON[actions.CreateTokenResult]()
 	for _, actor := range []*models.User{&member, &auditor} {
 		client.ActingAs(actor).GetJSON("/snowy/api/v1/backups").AssertForbidden()
 		client.ActingAs(actor).PostJSON("/snowy/api/v1/backups", nil).AssertForbidden()
@@ -115,37 +67,25 @@ func TestBackupsAPIAdminOnlyRBACAndCRUDLifecycle(t *testing.T) {
 	client.WithToken(memberTok.Token).GetJSON("/snowy/api/v1/backups").AssertForbidden()
 	client.WithToken(memberTok.Token).PostJSON("/snowy/api/v1/backups", nil).AssertForbidden()
 
-	// Empty list returns 200 {"items":[]}.
-	client.ActingAs(&admin).GetJSON("/snowy/api/v1/backups").
-		AssertOK().
-		AssertJSONCount("items", 0)
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/backups").AssertOK().AssertJSONCount("items", 0)
 
-	// Admin Bearer token creates first backup snapshot.
-	adminTok := client.ActingAs(&admin).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{
-		"name": "admin-cli",
-	}).AssertCreated().JSON[actions.CreateTokenResult]()
+	// Admin Bearer token creates two snapshots separated by 2h; GET /backups sorts newest-first.
+	adminTok := client.ActingAs(&admin).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{"name": "admin-cli"}).
+		AssertCreated().JSON[actions.CreateTokenResult]()
 
-	first := client.WithToken(adminTok.Token).PostJSON("/snowy/api/v1/backups", nil).
-		AssertCreated().
-		JSON[backups.BackupInfo]()
+	first := client.WithToken(adminTok.Token).PostJSON("/snowy/api/v1/backups", nil).AssertCreated().JSON[backups.BackupInfo]()
 	if !backups.ValidFilename(first.Name) || first.Size <= 0 {
 		t.Fatalf("unexpected first backup info: %+v", first)
 	}
 
-	// Advance application clock and create second backup; GET /backups sorts newest-first.
 	client.Travel(2 * time.Hour)
-	second := client.WithToken(adminTok.Token).PostJSON("/snowy/api/v1/backups", nil).
-		AssertCreated().
-		JSON[backups.BackupInfo]()
+	second := client.WithToken(adminTok.Token).PostJSON("/snowy/api/v1/backups", nil).AssertCreated().JSON[backups.BackupInfo]()
 	if !second.CreatedAt.After(first.CreatedAt) {
 		t.Fatalf("expected second backup (%v) after first (%v)", second.CreatedAt, first.CreatedAt)
 	}
 
-	listedPage := client.WithToken(adminTok.Token).GetJSON("/snowy/api/v1/backups").
-		AssertOK().
-		AssertJSONCount("items", 2).
-		JSON[actions.Page[backups.BackupInfo]]()
-	listed := listedPage.Items
+	listed := client.WithToken(adminTok.Token).GetJSON("/snowy/api/v1/backups").
+		AssertOK().AssertJSONCount("items", 2).JSON[actions.Page[backups.BackupInfo]]().Items
 	if listed[0].Name != second.Name || listed[1].Name != first.Name {
 		t.Fatalf("unexpected backup sort order: got [%s, %s], want [%s, %s]", listed[0].Name, listed[1].Name, second.Name, first.Name)
 	}
@@ -179,7 +119,7 @@ func TestBackupsAPIAdminOnlyRBACAndCRUDLifecycle(t *testing.T) {
 		t.Fatalf("downloaded snapshot bucket count = (%d, %v), want 1", bktCount, err)
 	}
 
-	// Invalid filenames (including traversal attempts) fail with 400; missing valid names return 404.
+	// Invalid filenames fail with 400; missing valid names return 404.
 	for _, invalid := range []string{"not-a-backup.sqlite", "snowy-20261206T120000Z.sqlite.tmp", "..%2Fsecret.sqlite"} {
 		client.WithToken(adminTok.Token).Get("/snowy/api/v1/backups/" + invalid).AssertStatus(http.StatusBadRequest)
 		client.WithToken(adminTok.Token).DeleteJSON("/snowy/api/v1/backups/" + invalid).AssertStatus(http.StatusBadRequest)
@@ -191,68 +131,42 @@ func TestBackupsAPIAdminOnlyRBACAndCRUDLifecycle(t *testing.T) {
 	client.WithToken(adminTok.Token).DeleteJSON("/snowy/api/v1/backups/" + first.Name).AssertNoContent()
 	client.WithToken(adminTok.Token).Get("/snowy/api/v1/backups/" + first.Name).AssertNotFound()
 	client.WithToken(adminTok.Token).GetJSON("/snowy/api/v1/backups").
-		AssertOK().
-		AssertJSONCount("items", 1).
-		AssertJSONPath("items.0.name", second.Name)
+		AssertOK().AssertJSONCount("items", 1).AssertJSONPath("items.0.name", second.Name)
 }
 
 func TestBackupsAPIInsufficientStorageReturns507(t *testing.T) {
 	t.Parallel()
 
-	client, _, _ := newBackupsTestClient(t, func(cfg *backups.Config) {
+	client, _ := newBackupsTestClient(t, func(cfg *backups.Config) {
 		cfg.DiskMinFreeBytes = 1 << 30 // 1 GiB
-		cfg.FreeSpaceFunc = func(string) (int64, error) {
-			return 256 << 20, nil // 256 MiB <= floor
-		}
+		cfg.FreeSpaceFunc = func(string) (int64, error) { return 256 << 20, nil }
 	})
 
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "floor-admin" })
-	client.ActingAs(&admin).PostJSON("/snowy/api/v1/backups", nil).
-		AssertStatus(http.StatusInsufficientStorage)
-	client.ActingAs(&admin).GetJSON("/snowy/api/v1/backups").
-		AssertOK().
-		AssertJSONCount("items", 0)
+	client.ActingAs(&admin).PostJSON("/snowy/api/v1/backups", nil).AssertStatus(http.StatusInsufficientStorage)
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/backups").AssertOK().AssertJSONCount("items", 0)
 }
 
 func TestCreateSQLiteBackupJobAndRetentionWithTravel(t *testing.T) {
 	t.Parallel()
 
-	client, mgr, _ := newBackupsTestClient(t, func(cfg *backups.Config) {
+	client, mgr := newBackupsTestClient(t, func(cfg *backups.Config) {
 		cfg.Retention = 2
 	})
 
-	// Run the job with the default context (no-op before BackupManager is wired on Services,
-	// or creates an initial snapshot at T+0 once Services wires BackupManager).
-	if err := (jobs.CreateSQLiteBackup{}).Handle(client.Context()); err != nil {
-		t.Fatalf("CreateSQLiteBackup default context failed: %v", err)
-	}
-
 	// Run scheduled backup job 3 times separated by 24h via client.Travel and verify retention=2.
-	runJob := func() error {
-		return (jobs.CreateSQLiteBackup{}).Handle(backups.WithManager(client.Context(), mgr))
-	}
-
-	client.Travel(1 * time.Hour)
-	if err := runJob(); err != nil {
-		t.Fatalf("scheduled backup #1: %v", err)
-	}
-	client.Travel(24 * time.Hour)
-	if err := runJob(); err != nil {
-		t.Fatalf("scheduled backup #2: %v", err)
-	}
-	client.Travel(24 * time.Hour)
-	if err := runJob(); err != nil {
-		t.Fatalf("scheduled backup #3: %v", err)
+	for i, step := range []time.Duration{time.Hour, 24 * time.Hour, 24 * time.Hour} {
+		client.Travel(step)
+		if err := (jobs.CreateSQLiteBackup{}).Handle(client.Context()); err != nil {
+			t.Fatalf("scheduled backup #%d: %v", i+1, err)
+		}
 	}
 
 	snaps, err := mgr.List(client.Context())
 	if err != nil {
 		t.Fatalf("mgr.List: %v", err)
 	}
-	if len(snaps) != 2 {
-		t.Fatalf("expected 2 retained snapshots after 3 scheduled runs, got %d: %+v", len(snaps), snaps)
-	}
-	if !snaps[0].CreatedAt.After(snaps[1].CreatedAt) {
-		t.Fatalf("expected newest-first order after retention pruning: %+v", snaps)
+	if len(snaps) != 2 || !snaps[0].CreatedAt.After(snaps[1].CreatedAt) {
+		t.Fatalf("expected 2 newest-first retained snapshots, got %+v", snaps)
 	}
 }
