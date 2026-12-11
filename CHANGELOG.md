@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.10.0](https://github.com/bgalush/snowys3/compare/v0.9.0...v0.10.0) (2026-12-11)
+
+
+### Features
+
+* **auth,cli:** add interactive CLI browser device login flow ([#73](https://github.com/bgalush/snowys3/issues/73)) ([58f6398](https://github.com/bgalush/snowys3/commit/58f63985077f2e8f1edd36416e02d295ea205a62a96f8fe49a16f2e72d834e93))
+
+
+### Bug Fixes
+
+* **ci:** prevent template injection in runner-image workflow ([#78](https://github.com/bgalush/snowys3/issues/78)) ([a502c21](https://github.com/bgalush/snowys3/commit/a502c218b9021fb1579aa6f7ad9b34350dd4ed2b1219c373d90cc5e77217e1e5))
+* **sqlite,docs,ci:** bound shutdown WAL checkpoints for Litestream, add E2E suite and docs ([#79](https://github.com/bgalush/snowys3/issues/79)) ([36d8345](https://github.com/bgalush/snowys3/commit/36d8345798224835077744b3f1928de5a7f13e480f4f44bab096b527b737ff84))
+
+
+### Documentation
+
+* refresh README highlights and prepare v0.10.0 ([#81](https://github.com/bgalush/snowys3/issues/81)) ([58c439a](https://github.com/bgalush/snowys3/commit/58c439a6edd209fc52a1f2684d9a38bca7718677e7886e19d1ea6af3281a0393))
+
 ## [0.9.0](https://github.com/bgalush/snowys3/compare/v0.8.0...v0.9.0) (2026-12-11)
 
 
