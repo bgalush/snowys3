@@ -24,7 +24,7 @@
 
 ## 5. End-to-End Verification
 
-- [ ] 5.1 Run full repository validation (`mise run check` and `mise run docs:build`) and confirm formatting, `go vet`, `golangci-lint` (including cognitive complexity), strict OpenSpec validation, full race test suite, binary build, and Hugo docs site all pass cleanly.
+- [x] 5.1 Run full repository validation (`mise run check` and `mise run docs:build`) and confirm formatting, `go vet`, `golangci-lint` (including cognitive complexity), strict OpenSpec validation, full race test suite, binary build, and Hugo docs site all pass cleanly.
 
 ## Workflow follow-up
 
