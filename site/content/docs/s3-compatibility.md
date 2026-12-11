@@ -81,9 +81,9 @@ SnowyS3 verifies S3 protocol correctness continuously with three layers of autom
 
 ---
 
-## Documented `v0.8.0` Non-Goals
+## Documented `v0.9.0` Non-Goals
 
-The following AWS S3 features remain intentionally out of scope for `v0.8.0`:
+The following AWS S3 features remain intentionally out of scope for `v0.9.0`:
 
 - Object Versioning, Object Lock / WORM, and Server-Side Encryption (`SSE-S3` / `SSE-C`) on `filetree` buckets (`PutBucketVersioning`, `CreateBucket` with `x-amz-bucket-object-lock-enabled: true`, `PutObjectLockConfiguration`, `PutBucketEncryption`, and `x-amz-server-side-encryption*` upload headers return `400 InvalidBucketState` to preserve pure human-readable POSIX paths; use `cas` or `memory` for versioned, WORM, or encrypted buckets)
 - `SSE-KMS` (`aws:kms` / `aws:kms:dsse`) and external KMS/HSM/Vault Transit integrations (`PutBucketEncryption` and object headers specifying `aws:kms` or `aws:kms:dsse` return `501 NotImplemented`; use `SSE-S3` (`AES256`) or `SSE-C`)
