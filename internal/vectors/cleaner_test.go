@@ -3,6 +3,7 @@ package vectors
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -161,19 +162,81 @@ func TestCleanerOverflowDropsAndWarns(t *testing.T) {
 		closeDone <- c.Close(shortCtx)
 	}()
 
-	// Release write sem once Close has timed out and canceled workCtx.
-	time.Sleep(40 * time.Millisecond)
-	releaseWrite()
-
-	if closeErr := <-closeDone; closeErr == nil {
-		t.Fatal("expected Close to return deadline error while worker was blocked")
+	// Close must return deadline error promptly BEFORE releaseWrite is called.
+	select {
+	case closeErr := <-closeDone:
+		if !errors.Is(closeErr, context.DeadlineExceeded) {
+			releaseWrite()
+			t.Fatalf("Close err = %v, want context.DeadlineExceeded", closeErr)
+		}
+	case <-time.After(time.Second):
+		releaseWrite()
+		t.Fatal("Close blocked indefinitely instead of honoring ctx deadline")
 	}
+
+	// Release write sem and wait for background worker to finish draining abandoned items.
+	releaseWrite()
+	c.wg.Wait()
 
 	// Enqueue after Close increments drop counter safely without panicking.
 	before := met.cleanupDropped.Load()
 	c.EnqueueObjectDeleted(bkt, "after-close", "")
 	if met.cleanupDropped.Load() != before+1 {
 		t.Fatalf("drop count after Close = %d, want %d", met.cleanupDropped.Load(), before+1)
+	}
+}
+
+func TestCleanerCloseCountsAbandonedQueuedItemsOnTimeout(t *testing.T) {
+	t.Parallel()
+
+	m := newTestManager(t, Config{
+		VectorsDBPath: filepath.Join(t.TempDir(), "vectors", "vectors.sqlite"),
+	})
+	ctx := context.Background()
+	bkt := BucketRef{ID: 1, Name: "timeout-drop", StorageType: storage.StorageCAS}
+	if _, err := m.CreateIndex(ctx, bkt, CreateIndexInput{Name: "default", Dimension: 2, DistanceMetric: MetricCosine}); err != nil {
+		t.Fatalf("CreateIndex: %v", err)
+	}
+
+	releaseWrite, err := m.persistent.acquireWriteSem(ctx)
+	if err != nil {
+		t.Fatalf("acquireWriteSem: %v", err)
+	}
+
+	met := newFakeMetrics()
+	c := NewCleaner(CleanerConfig{
+		Manager:   m,
+		QueueSize: 16,
+		Metrics:   met,
+	})
+
+	// Enqueue 5 events with ample queue capacity (zero overflow drops).
+	const totalEvents = 5
+	for i := range totalEvents {
+		c.EnqueueObjectDeleted(bkt, fmt.Sprintf("obj-%d", i), "")
+	}
+	if met.cleanupDropped.Load() != 0 {
+		releaseWrite()
+		t.Fatalf("unexpected overflow drops = %d, want 0", met.cleanupDropped.Load())
+	}
+
+	shortCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	closeErr := c.Close(shortCtx)
+	elapsed := time.Since(start)
+	releaseWrite()
+	c.wg.Wait()
+
+	if !errors.Is(closeErr, context.DeadlineExceeded) {
+		t.Fatalf("Close err = %v, want context.DeadlineExceeded", closeErr)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("Close exceeded ctx deadline: %v", elapsed)
+	}
+	if got := met.cleanupDropped.Load(); got != totalEvents {
+		t.Fatalf("abandoned drop count = %d, want %d", got, totalEvents)
 	}
 }
 

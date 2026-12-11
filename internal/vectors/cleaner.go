@@ -130,7 +130,6 @@ func (c *Cleaner) Close(ctx context.Context) error {
 				"error", closeErr,
 			)
 			c.workCancel()
-			<-done
 		}
 
 		c.workCancel()
@@ -141,16 +140,19 @@ func (c *Cleaner) Close(ctx context.Context) error {
 func (c *Cleaner) worker() {
 	for ev := range c.queue {
 		if c.workCtx.Err() != nil {
-			return
+			c.recordDrop(ev.bucket, "shutdown_timeout")
+			continue
 		}
 		if _, err := c.manager.DeleteByObject(c.workCtx, ev.bucket, ev.objectKey, ev.versionID); err != nil {
-			if !errors.Is(err, context.Canceled) {
-				c.logger.Warn("async vector object cleanup failed",
-					"bucket_id", ev.bucket.ID,
-					"storage_type", string(ev.bucket.StorageType),
-					"error", err,
-				)
+			if errors.Is(err, context.Canceled) || c.workCtx.Err() != nil {
+				c.recordDrop(ev.bucket, "shutdown_timeout")
+				continue
 			}
+			c.logger.Warn("async vector object cleanup failed",
+				"bucket_id", ev.bucket.ID,
+				"storage_type", string(ev.bucket.StorageType),
+				"error", err,
+			)
 		}
 	}
 }

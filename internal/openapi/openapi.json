@@ -4290,6 +4290,16 @@
                 }
               }
             }
+          },
+          "507": {
+            "description": "Insufficient storage space available (vectors volume at or below disk_min_free_bytes)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }

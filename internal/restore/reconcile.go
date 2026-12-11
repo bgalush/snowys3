@@ -136,61 +136,143 @@ func reconcileStagedDB(ctx context.Context, stagedPath string, dirs layout.Dirs,
 	return validPersistentBuckets, nil
 }
 
-func reconcileVectorsDB(
+type stagedVectorsRestore struct {
+	root        *os.Root
+	dir         string
+	dbName      string
+	tmpName     string
+	stats       vectors.ReconcileStats
+	cleanupTemp bool
+}
+
+func (s *stagedVectorsRestore) cleanup() {
+	if s == nil {
+		return
+	}
+	if s.cleanupTemp && s.root != nil && s.tmpName != "" {
+		removeStagedFiles(s.root, s.tmpName)
+	}
+	if s.root != nil {
+		_ = s.root.Close()
+		s.root = nil
+	}
+}
+
+func stageAndReconcileVectorsDB(
 	ctx context.Context,
 	dirs layout.Dirs,
 	validBuckets map[int64]string,
-	summary *Summary,
 	logger *slog.Logger,
-	runID string,
-) error {
+) (*stagedVectorsRestore, error) {
 	if strings.TrimSpace(dirs.VectorsDir) == "" {
-		return nil
+		return nil, nil
 	}
-	vecDBPath := dirs.VectorsDBPath()
-	if _, err := os.Lstat(vecDBPath); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+	vecRoot, err := openOptionalRoot(dirs.VectorsDir, "vectors")
+	if err != nil {
+		return nil, err
+	}
+	if vecRoot == nil {
+		return nil, nil
+	}
+
+	closeRoot := true
+	defer func() {
+		if closeRoot {
+			_ = vecRoot.Close()
 		}
-		return fmt.Errorf("stat vectors database %s: %w", vecDBPath, err)
+	}()
+
+	vecDBPath := dirs.VectorsDBPath()
+	vecDBName := filepath.Base(vecDBPath)
+	info, err := vecRoot.Lstat(vecDBName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat vectors database %s: %w", vecDBPath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("vectors database path %s is not a regular file", vecDBPath)
+	}
+
+	tmpName, err := stageSnapshotIntoRoot(vecDBPath, vecRoot, dirs.VectorsDir, vecDBName)
+	if err != nil {
+		return nil, fmt.Errorf("stage vectors database: %w", err)
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			removeStagedFiles(vecRoot, tmpName)
+		}
+	}()
+
+	// Stage any existing WAL file alongside the staged copy (omitting -shm so
+	// SQLite rebuilds the wal-index cleanly) without touching live vectors.sqlite.
+	if _, err := copyOptionalSidecarIntoRoot(vecRoot, dirs.VectorsDir, vecDBName+"-wal", tmpName+"-wal"); err != nil {
+		return nil, fmt.Errorf("stage vectors database wal: %w", err)
+	}
+
+	stagedPath := filepath.Join(dirs.VectorsDir, tmpName)
+	if err := verifyStagedVectorsIntegrity(ctx, stagedPath); err != nil {
+		return nil, err
 	}
 
 	mgr, err := vectors.NewManager(vectors.Config{
-		VectorsDBPath: vecDBPath,
+		VectorsDBPath: stagedPath,
 		Logger:        logger,
 	})
 	if err != nil {
-		return fmt.Errorf("open vectors database for reconciliation: %w", err)
+		return nil, fmt.Errorf("open staged vectors database for reconciliation: %w", err)
 	}
 
 	stats, recErr := mgr.ReconcileBuckets(ctx, validBuckets)
 	closeErr := mgr.Close(ctx)
 	if err := errors.Join(recErr, closeErr); err != nil {
-		return fmt.Errorf("reconcile vectors database: %w", err)
+		return nil, fmt.Errorf("reconcile staged vectors database: %w", err)
 	}
+	removeStagedSidecars(vecRoot, tmpName)
 
+	cleanupTmp = false
+	closeRoot = false
+	return &stagedVectorsRestore{
+		root:        vecRoot,
+		dir:         dirs.VectorsDir,
+		dbName:      vecDBName,
+		tmpName:     tmpName,
+		stats:       stats,
+		cleanupTemp: true,
+	}, nil
+}
+
+func recordVectorsReconcileSummary(
+	ctx context.Context,
+	stats vectors.ReconcileStats,
+	summary *Summary,
+	logger *slog.Logger,
+	runID string,
+) {
 	summary.PrunedVectorIndexes = int64(stats.DroppedIndexes)
 	summary.PreservedVectorIndexes = int64(stats.PreservedIndexes)
 
-	if logger != nil {
-		if stats.DroppedIndexes > 0 {
-			logger.WarnContext(ctx, "offline restore pruned orphaned vector indexes",
-				"run_id", runID,
-				"checked_indexes", stats.CheckedIndexes,
-				"pruned_vector_indexes", stats.DroppedIndexes,
-				"dropped_buckets", stats.DroppedBuckets,
-				"preserved_vector_indexes", stats.PreservedIndexes,
-			)
-		} else {
-			logger.InfoContext(ctx, "offline restore reconciled vector indexes",
-				"run_id", runID,
-				"checked_indexes", stats.CheckedIndexes,
-				"pruned_vector_indexes", stats.DroppedIndexes,
-				"preserved_vector_indexes", stats.PreservedIndexes,
-			)
-		}
+	if logger == nil {
+		return
 	}
-	return nil
+	if stats.DroppedIndexes > 0 {
+		logger.WarnContext(ctx, "offline restore pruned orphaned vector indexes",
+			"run_id", runID,
+			"checked_indexes", stats.CheckedIndexes,
+			"pruned_vector_indexes", stats.DroppedIndexes,
+			"dropped_buckets", stats.DroppedBuckets,
+			"preserved_vector_indexes", stats.PreservedIndexes,
+		)
+		return
+	}
+	logger.InfoContext(ctx, "offline restore reconciled vector indexes",
+		"run_id", runID,
+		"checked_indexes", stats.CheckedIndexes,
+		"pruned_vector_indexes", stats.DroppedIndexes,
+		"preserved_vector_indexes", stats.PreservedIndexes,
+	)
 }
 
 func verifyReconciledForeignKeys(ctx context.Context) error {

@@ -396,14 +396,15 @@ func dropBucketVectorIndexes(ctx context.Context, svc *services.Services, bkt st
 	if svc == nil || svc.Vectors == nil {
 		return
 	}
-	if err := svc.Vectors.DropBucketIndexes(context.WithoutCancel(ctx), bucketVectorRef(bkt)); err != nil {
+	if err := svc.Vectors.CleanupDeletedBucket(ctx, bucketVectorRef(bkt)); err != nil {
 		logger := svc.Logger
 		if logger == nil {
 			logger = slog.Default()
 		}
-		logger.WarnContext(ctx, "drop bucket vector indexes after bucket deletion failed",
+		logger.ErrorContext(ctx, "drop bucket vector indexes after bucket deletion failed; orphaned persistent indexes will be pruned on restore reconciliation",
 			"bucket", bkt.Name,
 			"bucket_id", bkt.ID,
+			"storage_type", string(bkt.StorageType),
 			"error", err,
 		)
 	}

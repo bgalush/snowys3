@@ -30,12 +30,14 @@ type Manager struct {
 	closed     bool
 	persistent *sqliteStore
 	ephemeral  *sqliteStore
+	opWG       sync.WaitGroup
 
 	idxMu          sync.RWMutex
 	indexedBuckets map[bucketKey]int
 
-	memMu       sync.Mutex
-	memReserved int64
+	memMu               sync.Mutex
+	memReserved         int64
+	memReservedByBucket map[int64]int64
 }
 
 // NewManager constructs a vector Manager. If cfg.VectorsDBPath already exists
@@ -53,10 +55,11 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 
 	m := &Manager{
-		cfg:            cfg,
-		logger:         logger,
-		nowFn:          nowFn,
-		indexedBuckets: make(map[bucketKey]int),
+		cfg:                 cfg,
+		logger:              logger,
+		nowFn:               nowFn,
+		indexedBuckets:      make(map[bucketKey]int),
+		memReservedByBucket: make(map[int64]int64),
 	}
 
 	if cfg.VectorsDBPath != "" {
@@ -131,59 +134,89 @@ func (m *Manager) clearIndexedBucket(bucketRef BucketRef) {
 	m.idxMu.Unlock()
 }
 
-func (m *Manager) getStore(storageType storage.StorageType) (*sqliteStore, error) {
+var errManagerClosed = errors.New("vector manager is closed")
+
+func (m *Manager) acquireStore(storageType storage.StorageType) (*sqliteStore, func(), error) {
 	m.storeMu.RLock()
-	defer m.storeMu.RUnlock()
 	if m.closed {
-		return nil, errors.New("vector manager is closed")
+		m.storeMu.RUnlock()
+		return nil, nil, errManagerClosed
 	}
+	var s *sqliteStore
 	if storageType == storage.StorageMemory {
-		return m.ephemeral, nil
+		s = m.ephemeral
+	} else {
+		s = m.persistent
 	}
-	return m.persistent, nil
+	if s == nil {
+		m.storeMu.RUnlock()
+		return nil, nil, nil
+	}
+	m.opWG.Add(1)
+	m.storeMu.RUnlock()
+	return s, m.opWG.Done, nil
 }
 
-func (m *Manager) ensureStore(ctx context.Context, storageType storage.StorageType) (*sqliteStore, error) {
-	if s, err := m.getStore(storageType); err != nil || s != nil {
-		return s, err
+func (m *Manager) acquireOrCreateStore(ctx context.Context, storageType storage.StorageType) (*sqliteStore, func(), error) {
+	if s, release, err := m.acquireStore(storageType); err != nil || s != nil {
+		return s, release, err
 	}
 
 	m.storeMu.Lock()
 	defer m.storeMu.Unlock()
 
 	if m.closed {
-		return nil, errors.New("vector manager is closed")
+		return nil, nil, errManagerClosed
 	}
 	if storageType == storage.StorageMemory {
 		if m.ephemeral == nil {
 			store, err := openEphemeralStore(ctx, m.logger, m.nowFn)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			m.ephemeral = store
 		}
-		return m.ephemeral, nil
+		m.opWG.Add(1)
+		return m.ephemeral, m.opWG.Done, nil
 	}
 
 	if m.persistent == nil {
 		if m.cfg.VectorsDBPath == "" {
-			return nil, errors.New("persistent vectors database path is not configured")
+			return nil, nil, errors.New("persistent vectors database path is not configured")
 		}
 		if m.cfg.EnsureVectorsDir != nil {
 			if err := m.cfg.EnsureVectorsDir(); err != nil {
-				return nil, fmt.Errorf("ensure vectors directory: %w", err)
+				return nil, nil, fmt.Errorf("ensure vectors directory: %w", err)
 			}
 		}
 		store, err := openPersistentStore(ctx, m.cfg.VectorsDBPath, m.logger, m.nowFn)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		m.persistent = store
 	}
-	return m.persistent, nil
+	m.opWG.Add(1)
+	return m.persistent, m.opWG.Done, nil
 }
 
-func (m *Manager) reserveMemory(delta int64) error {
+func (m *Manager) acquireAllStores() (p, e *sqliteStore, release func(), err error) {
+	m.storeMu.RLock()
+	if m.closed {
+		m.storeMu.RUnlock()
+		return nil, nil, nil, errManagerClosed
+	}
+	p = m.persistent
+	e = m.ephemeral
+	if p == nil && e == nil {
+		m.storeMu.RUnlock()
+		return nil, nil, nil, nil
+	}
+	m.opWG.Add(1)
+	m.storeMu.RUnlock()
+	return p, e, m.opWG.Done, nil
+}
+
+func (m *Manager) reserveBucketMemory(bucketID, delta int64) error {
 	if delta <= 0 || m.cfg.MemoryQuota == nil {
 		return nil
 	}
@@ -193,15 +226,36 @@ func (m *Manager) reserveMemory(delta int64) error {
 		return err
 	}
 	m.memReserved += delta
+	m.memReservedByBucket[bucketID] += delta
 	return nil
 }
 
-func (m *Manager) releaseMemory(bytes int64) {
+func (m *Manager) releaseBucketMemory(bucketID, bytes int64) {
 	if bytes <= 0 || m.cfg.MemoryQuota == nil {
 		return
 	}
 	m.memMu.Lock()
 	release := min(bytes, m.memReserved)
+	m.memReserved -= release
+	if cur := m.memReservedByBucket[bucketID]; cur <= release {
+		delete(m.memReservedByBucket, bucketID)
+	} else {
+		m.memReservedByBucket[bucketID] = cur - release
+	}
+	m.memMu.Unlock()
+	if release > 0 {
+		m.cfg.MemoryQuota.ReleaseVectorMemory(release)
+	}
+}
+
+func (m *Manager) releaseAllBucketMemory(bucketID int64) {
+	if m.cfg.MemoryQuota == nil {
+		return
+	}
+	m.memMu.Lock()
+	tracked := m.memReservedByBucket[bucketID]
+	delete(m.memReservedByBucket, bucketID)
+	release := min(tracked, m.memReserved)
 	m.memReserved -= release
 	m.memMu.Unlock()
 	if release > 0 {
@@ -233,11 +287,17 @@ func (m *Manager) CreateIndex(ctx context.Context, bucketRef BucketRef, in Creat
 	if err != nil {
 		return Index{}, err
 	}
+	if bucketRef.StorageType != storage.StorageMemory && m.cfg.DiskFloorChecker != nil {
+		if err := m.cfg.DiskFloorChecker(minIndexCreationDiskBytes); err != nil {
+			return Index{}, err
+		}
+	}
 
-	store, err := m.ensureStore(ctx, bucketRef.StorageType)
+	store, release, err := m.acquireOrCreateStore(ctx, bucketRef.StorageType)
 	if err != nil {
 		return Index{}, err
 	}
+	defer release()
 
 	idx, err := store.createIndex(ctx, bucketRef, validated, func() {
 		m.adjustIndexedBucket(bucketRef, 1)
@@ -259,13 +319,14 @@ func (m *Manager) GetIndex(ctx context.Context, bucketRef BucketRef, indexName s
 		return Index{}, ErrIndexNotFound
 	}
 
-	store, err := m.getStore(bucketRef.StorageType)
+	store, release, err := m.acquireStore(bucketRef.StorageType)
 	if err != nil {
 		return Index{}, err
 	}
 	if store == nil {
 		return Index{}, ErrIndexNotFound
 	}
+	defer release()
 	return store.getIndex(ctx, bucketRef.ID, indexName)
 }
 
@@ -288,13 +349,14 @@ func (m *Manager) ListIndexes(ctx context.Context, bucketRef BucketRef, in ListI
 		}
 	}
 
-	store, err := m.getStore(bucketRef.StorageType)
+	store, release, err := m.acquireStore(bucketRef.StorageType)
 	if err != nil {
 		return ListIndexesResult{}, err
 	}
 	if store == nil {
 		return ListIndexesResult{Items: []Index{}}, nil
 	}
+	defer release()
 	return store.listIndexes(ctx, bucketRef.ID, limit, afterName)
 }
 
@@ -309,18 +371,19 @@ func (m *Manager) DeleteIndex(ctx context.Context, bucketRef BucketRef, indexNam
 		return ErrIndexNotFound
 	}
 
-	store, err := m.getStore(bucketRef.StorageType)
+	store, release, err := m.acquireStore(bucketRef.StorageType)
 	if err != nil {
 		return err
 	}
 	if store == nil {
 		return ErrIndexNotFound
 	}
+	defer release()
 
 	if err := store.deleteIndex(ctx, bucketRef.ID, indexName, func(freedBytes int64) {
 		m.adjustIndexedBucket(bucketRef, -1)
 		if bucketRef.StorageType == storage.StorageMemory && freedBytes > 0 {
-			m.releaseMemory(freedBytes)
+			m.releaseBucketMemory(bucketRef.ID, freedBytes)
 		}
 	}); err != nil {
 		return err
@@ -341,13 +404,14 @@ func (m *Manager) PutVectors(ctx context.Context, bucketRef BucketRef, indexName
 		return 0, ErrIndexNotFound
 	}
 
-	store, err := m.getStore(bucketRef.StorageType)
+	store, release, err := m.acquireStore(bucketRef.StorageType)
 	if err != nil {
 		return 0, err
 	}
 	if store == nil {
 		return 0, ErrIndexNotFound
 	}
+	defer release()
 
 	upserted, err := store.putVectors(
 		ctx,
@@ -355,8 +419,8 @@ func (m *Manager) PutVectors(ctx context.Context, bucketRef BucketRef, indexName
 		indexName,
 		items,
 		m.cfg.DiskFloorChecker,
-		m.reserveMemory,
-		m.releaseMemory,
+		func(delta int64) error { return m.reserveBucketMemory(bucketRef.ID, delta) },
+		func(bytes int64) { m.releaseBucketMemory(bucketRef.ID, bytes) },
 	)
 	if err != nil {
 		return 0, err
@@ -376,13 +440,14 @@ func (m *Manager) GetVectors(ctx context.Context, bucketRef BucketRef, indexName
 		return nil, ErrIndexNotFound
 	}
 
-	store, err := m.getStore(bucketRef.StorageType)
+	store, release, err := m.acquireStore(bucketRef.StorageType)
 	if err != nil {
 		return nil, err
 	}
 	if store == nil {
 		return nil, ErrIndexNotFound
 	}
+	defer release()
 
 	uniqueKeys, err := validateKeyBatch(in.Keys, MaxBatchGet)
 	if err != nil {
@@ -403,13 +468,14 @@ func (m *Manager) ListItems(ctx context.Context, bucketRef BucketRef, indexName 
 		return ListItemsResult{}, ErrIndexNotFound
 	}
 
-	store, err := m.getStore(bucketRef.StorageType)
+	store, release, err := m.acquireStore(bucketRef.StorageType)
 	if err != nil {
 		return ListItemsResult{}, err
 	}
 	if store == nil {
 		return ListItemsResult{}, ErrIndexNotFound
 	}
+	defer release()
 
 	limit, err := validatePageLimit(in.Limit)
 	if err != nil {
@@ -444,13 +510,14 @@ func (m *Manager) DeleteVectors(ctx context.Context, bucketRef BucketRef, indexN
 		return 0, ErrIndexNotFound
 	}
 
-	store, err := m.getStore(bucketRef.StorageType)
+	store, release, err := m.acquireStore(bucketRef.StorageType)
 	if err != nil {
 		return 0, err
 	}
 	if store == nil {
 		return 0, ErrIndexNotFound
 	}
+	defer release()
 
 	uniqueKeys, err := validateKeyBatch(keys, MaxBatchDelete)
 	if err != nil {
@@ -459,7 +526,7 @@ func (m *Manager) DeleteVectors(ctx context.Context, bucketRef BucketRef, indexN
 
 	deleted, err := store.deleteVectors(ctx, bucketRef.ID, indexName, uniqueKeys, func(freedBytes int64) {
 		if bucketRef.StorageType == storage.StorageMemory && freedBytes > 0 {
-			m.releaseMemory(freedBytes)
+			m.releaseBucketMemory(bucketRef.ID, freedBytes)
 		}
 	})
 	if err != nil {
@@ -480,13 +547,14 @@ func (m *Manager) QueryVectors(ctx context.Context, bucketRef BucketRef, indexNa
 		return nil, ErrIndexNotFound
 	}
 
-	store, err := m.getStore(bucketRef.StorageType)
+	store, release, err := m.acquireStore(bucketRef.StorageType)
 	if err != nil {
 		return nil, err
 	}
 	if store == nil {
 		return nil, ErrIndexNotFound
 	}
+	defer release()
 
 	hits, metric, err := store.queryVectors(ctx, bucketRef.ID, indexName, in)
 	if err != nil {
@@ -507,13 +575,14 @@ func (m *Manager) BucketHasVectors(ctx context.Context, bucketRef BucketRef) (bo
 		return false, nil
 	}
 
-	store, err := m.getStore(bucketRef.StorageType)
+	store, release, err := m.acquireStore(bucketRef.StorageType)
 	if err != nil {
 		return false, err
 	}
 	if store == nil {
 		return false, nil
 	}
+	defer release()
 	return store.bucketHasVectors(ctx, bucketRef.ID)
 }
 
@@ -528,20 +597,69 @@ func (m *Manager) DropBucketIndexes(ctx context.Context, bucketRef BucketRef) er
 		return nil
 	}
 
-	store, err := m.getStore(bucketRef.StorageType)
+	store, release, err := m.acquireStore(bucketRef.StorageType)
 	if err != nil {
 		return err
 	}
 	if store == nil {
 		return nil
 	}
+	defer release()
 
-	return store.dropBucketIndexes(ctx, bucketRef.ID, func(freedBytes int64) {
+	return store.dropBucketIndexes(ctx, bucketRef.ID, func(_ int64) {
 		m.clearIndexedBucket(bucketRef)
-		if bucketRef.StorageType == storage.StorageMemory && freedBytes > 0 {
-			m.releaseMemory(freedBytes)
+		if bucketRef.StorageType == storage.StorageMemory {
+			m.releaseAllBucketMemory(bucketRef.ID)
 		}
 	})
+}
+
+const (
+	postDeleteDropTimeout = 5 * time.Second
+	postDeleteDropRetries = 3
+)
+
+// CleanupDeletedBucket drops all vector indexes for a bucket whose row has
+// already been deleted from snowy.sqlite. It runs with a detached bounded
+// timeout and retries transient failures; if dropping still fails, it clears
+// stale indexed-bucket tracking and releases any tracked memory-bucket vector
+// quota so deleted buckets cannot leak quota or leave stale fast-path state.
+func (m *Manager) CleanupDeletedBucket(ctx context.Context, bucketRef BucketRef) error {
+	if m == nil {
+		return nil
+	}
+	dropCtx, cancel := context.WithTimeout(context.WithoutCancel(normalizeCtx(ctx)), postDeleteDropTimeout)
+	defer cancel()
+
+	backoffs := []time.Duration{25 * time.Millisecond, 75 * time.Millisecond}
+	var lastErr error
+	for attempt := range postDeleteDropRetries {
+		lastErr = m.DropBucketIndexes(dropCtx, bucketRef)
+		if lastErr == nil || errors.Is(lastErr, errManagerClosed) {
+			break
+		}
+		if attempt < len(backoffs) {
+			timer := time.NewTimer(backoffs[attempt])
+			select {
+			case <-timer.C:
+			case <-dropCtx.Done():
+				timer.Stop()
+				lastErr = dropCtx.Err()
+			}
+			if dropCtx.Err() != nil {
+				break
+			}
+		}
+	}
+	if lastErr == nil {
+		return nil
+	}
+
+	m.clearIndexedBucket(bucketRef)
+	if bucketRef.StorageType == storage.StorageMemory {
+		m.releaseAllBucketMemory(bucketRef.ID)
+	}
+	return lastErr
 }
 
 // DeleteByObject removes vectors linked to objectKey across all vector indexes
@@ -560,17 +678,18 @@ func (m *Manager) DeleteByObject(ctx context.Context, bucketRef BucketRef, objec
 		return 0, nil
 	}
 
-	store, err := m.getStore(bucketRef.StorageType)
+	store, release, err := m.acquireStore(bucketRef.StorageType)
 	if err != nil {
 		return 0, err
 	}
 	if store == nil {
 		return 0, nil
 	}
+	defer release()
 
 	return store.deleteByObject(ctx, bucketRef.ID, objectKey, versionID, func(freedBytes int64) {
 		if bucketRef.StorageType == storage.StorageMemory && freedBytes > 0 {
-			m.releaseMemory(freedBytes)
+			m.releaseBucketMemory(bucketRef.ID, freedBytes)
 		}
 	})
 }
@@ -580,13 +699,14 @@ func (m *Manager) DeleteByObject(ctx context.Context, bucketRef BucketRef, objec
 // If persistent vectors.sqlite has not been created/opened, it is a no-op.
 func (m *Manager) ReconcileBuckets(ctx context.Context, validBuckets map[int64]string) (ReconcileStats, error) {
 	ctx = normalizeCtx(ctx)
-	store, err := m.getStore(storage.StorageCAS)
+	store, release, err := m.acquireStore(storage.StorageCAS)
 	if err != nil {
 		return ReconcileStats{}, err
 	}
 	if store == nil {
 		return ReconcileStats{}, nil
 	}
+	defer release()
 
 	return store.reconcileBuckets(ctx, validBuckets, func(droppedCounts map[int64]int) {
 		m.idxMu.Lock()
@@ -608,16 +728,19 @@ func (m *Manager) ReconcileBuckets(ctx context.Context, validBuckets map[int64]s
 func (m *Manager) Ping(ctx context.Context) error {
 	ctx = normalizeCtx(ctx)
 	m.storeMu.RLock()
-	closed := m.closed
 	p := m.persistent
-	m.storeMu.RUnlock()
-
 	if p == nil {
+		m.storeMu.RUnlock()
 		return nil
 	}
-	if closed {
-		return errors.New("vector manager is closed")
+	if m.closed {
+		m.storeMu.RUnlock()
+		return errManagerClosed
 	}
+	m.opWG.Add(1)
+	m.storeMu.RUnlock()
+	defer m.opWG.Done()
+
 	return p.ping(ctx)
 }
 
@@ -625,14 +748,14 @@ func (m *Manager) Ping(ctx context.Context) error {
 // ephemeral vector stores without lazily creating unopened databases.
 func (m *Manager) Stats(ctx context.Context) (GlobalStats, error) {
 	ctx = normalizeCtx(ctx)
-	m.storeMu.RLock()
-	if m.closed {
-		m.storeMu.RUnlock()
-		return GlobalStats{}, errors.New("vector manager is closed")
+	p, e, release, err := m.acquireAllStores()
+	if err != nil {
+		return GlobalStats{}, err
 	}
-	p := m.persistent
-	e := m.ephemeral
-	m.storeMu.RUnlock()
+	if p == nil && e == nil {
+		return GlobalStats{}, nil
+	}
+	defer release()
 
 	var total GlobalStats
 	if p != nil {
@@ -654,9 +777,10 @@ func (m *Manager) Stats(ctx context.Context) (GlobalStats, error) {
 	return total, nil
 }
 
-// Close runs PRAGMA wal_checkpoint(TRUNCATE) on persistent vectors.sqlite (if
-// opened), closes both persistent and ephemeral handles, and releases any
-// remaining memory quota reservations.
+// Close waits for in-flight operations (bounded by ctx), runs
+// PRAGMA wal_checkpoint(TRUNCATE) on persistent vectors.sqlite (if opened),
+// closes both persistent and ephemeral handles, and releases any remaining
+// memory quota reservations.
 func (m *Manager) Close(ctx context.Context) error {
 	if m == nil {
 		return nil
@@ -673,7 +797,22 @@ func (m *Manager) Close(ctx context.Context) error {
 	e := m.ephemeral
 	m.storeMu.Unlock()
 
+	waitDone := make(chan struct{})
+	go func() {
+		m.opWG.Wait()
+		close(waitDone)
+	}()
+
 	var errs []error
+	select {
+	case <-waitDone:
+	case <-ctx.Done():
+		m.logger.WarnContext(ctx, "vector manager close timed out waiting for in-flight operations",
+			"error", ctx.Err(),
+		)
+		errs = append(errs, fmt.Errorf("wait for in-flight vector operations: %w", ctx.Err()))
+	}
+
 	if p != nil {
 		if err := p.close(ctx); err != nil {
 			errs = append(errs, err)
@@ -688,6 +827,7 @@ func (m *Manager) Close(ctx context.Context) error {
 	m.memMu.Lock()
 	rem := m.memReserved
 	m.memReserved = 0
+	clear(m.memReservedByBucket)
 	m.memMu.Unlock()
 	if rem > 0 && m.cfg.MemoryQuota != nil {
 		m.cfg.MemoryQuota.ReleaseVectorMemory(rem)

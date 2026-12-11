@@ -38,6 +38,7 @@ var (
 	knownMigrationNames  = defaultKnownMigrationNames
 	migrateStagedDB      = bootstrap.MigrateSQLiteFile
 	installSnapshotFn    = installSnapshot
+	installVectorsFn     = installSnapshot
 	renameDBFn           = func(dbRoot *os.Root, oldname, newname string) error { return dbRoot.Rename(oldname, newname) }
 )
 
@@ -202,6 +203,12 @@ func executeLockedRestore(ctx context.Context, opts Options, logger *slog.Logger
 	}
 	removeStagedSidecars(dbRoot, tmpName)
 
+	stagedVec, err := stageAndReconcileVectorsDB(ctx, opts.Dirs, validPersistentBuckets, logger)
+	if err != nil {
+		return *summary, err
+	}
+	defer stagedVec.cleanup()
+
 	bakPath, err := backupExistingDB(ctx, dbRoot, opts.Dirs.DBDir, dbName)
 	if err != nil {
 		return *summary, err
@@ -216,8 +223,15 @@ func executeLockedRestore(ctx context.Context, opts Options, logger *slog.Logger
 	}
 	cleanupTmp = false
 
-	if err := reconcileVectorsDB(ctx, opts.Dirs, validPersistentBuckets, summary, logger, summary.RunID); err != nil {
-		return *summary, err
+	if stagedVec != nil {
+		if err := installVectorsFn(stagedVec.root, stagedVec.tmpName, stagedVec.dbName, stagedVec.dir); err != nil {
+			if summary.BackupPath != "" {
+				return *summary, fmt.Errorf("install reconciled vectors database: %w (live snowy.sqlite was updated; pre-restore backup preserved at %s)", err, summary.BackupPath)
+			}
+			return *summary, fmt.Errorf("install reconciled vectors database: %w", err)
+		}
+		stagedVec.cleanupTemp = false
+		recordVectorsReconcileSummary(ctx, stagedVec.stats, summary, logger, summary.RunID)
 	}
 	return *summary, nil
 }

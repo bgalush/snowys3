@@ -21,11 +21,12 @@ import (
 )
 
 const (
-	persistentPageSize      = 16384
-	selectiveCandidateLimit = 2000
-	selectiveRatioDenom     = 5 // candidateCount <= 20% of totalCount
-	maxPoolConns            = 8
-	writeRetryBaseBackoff   = 25 * time.Millisecond
+	persistentPageSize        = 16384
+	minIndexCreationDiskBytes = 4 * persistentPageSize
+	selectiveCandidateLimit   = 2000
+	selectiveRatioDenom       = 5 // candidateCount <= 20% of totalCount
+	maxPoolConns              = 8
+	writeRetryBaseBackoff     = 25 * time.Millisecond
 
 	indexListCursorResource = "vector_indexes"
 	itemListCursorResource  = "vector_items"
@@ -774,21 +775,21 @@ func (s *sqliteStore) guardPutCapacity(
 	reserveMem func(delta int64) error,
 ) (map[string]int64, int64, error) {
 	newTotalBytes := sumValidatedMemoryBytes(idx.Dimension, items)
-	if !s.ephemeral && diskFloor != nil {
-		if err := diskFloor(newTotalBytes); err != nil {
-			return nil, 0, err
-		}
-	}
-
 	existingIDs, oldTotalBytes, err := loadExistingForPut(ctx, conn, idx, items)
 	if err != nil {
 		return nil, 0, err
 	}
+
+	delta := newTotalBytes - oldTotalBytes
 	if !s.ephemeral {
+		if diskFloor != nil {
+			if err := diskFloor(max(delta, 0)); err != nil {
+				return nil, 0, err
+			}
+		}
 		return existingIDs, 0, nil
 	}
 
-	delta := newTotalBytes - oldTotalBytes
 	if delta > 0 && reserveMem != nil {
 		if err := reserveMem(delta); err != nil {
 			return nil, 0, err

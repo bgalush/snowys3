@@ -92,10 +92,30 @@ func validateStagedSnapshot(ctx context.Context, stagedPath string) (int, error)
 	return snapVersion, nil
 }
 
+func verifyStagedVectorsIntegrity(ctx context.Context, stagedPath string) error {
+	conn, err := sql.Open("sqlite", sqliteLiveBackupDSN(stagedPath))
+	if err != nil {
+		return fmt.Errorf("validate vectors database: open sqlite: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if err := verifyIntegrityCheckForPhase(ctx, conn, "validate vectors database"); err != nil {
+		return err
+	}
+	if err := conn.Close(); err != nil {
+		return fmt.Errorf("validate vectors database: close sqlite: %w", err)
+	}
+	return nil
+}
+
 func verifyIntegrityCheck(ctx context.Context, conn *sql.DB) error {
+	return verifyIntegrityCheckForPhase(ctx, conn, "validate snapshot")
+}
+
+func verifyIntegrityCheckForPhase(ctx context.Context, conn *sql.DB, phase string) error {
 	rows, err := conn.QueryContext(ctx, "PRAGMA integrity_check")
 	if err != nil {
-		return fmt.Errorf("validate snapshot: integrity check failed: %w", err)
+		return fmt.Errorf("%s: integrity check failed: %w", phase, err)
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -103,15 +123,15 @@ func verifyIntegrityCheck(ctx context.Context, conn *sql.DB) error {
 	for rows.Next() {
 		var line string
 		if err := rows.Scan(&line); err != nil {
-			return fmt.Errorf("validate snapshot: read integrity check result: %w", err)
+			return fmt.Errorf("%s: read integrity check result: %w", phase, err)
 		}
 		results = append(results, line)
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("validate snapshot: integrity check failed: %w", err)
+		return fmt.Errorf("%s: integrity check failed: %w", phase, err)
 	}
 	if len(results) != 1 || results[0] != "ok" {
-		return fmt.Errorf("validate snapshot: PRAGMA integrity_check failed: %s", strings.Join(results, "; "))
+		return fmt.Errorf("%s: PRAGMA integrity_check failed: %s", phase, strings.Join(results, "; "))
 	}
 	return nil
 }

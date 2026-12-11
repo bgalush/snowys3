@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bgalush/snowys3/internal/storage"
 )
@@ -1151,6 +1152,344 @@ func TestManagerEdgeCasesEmptyQueriesBoundsStatsAndDeleteIndex(t *testing.T) {
 	}
 	if err := m.DeleteIndex(ctx, casBkt, "default"); !errors.Is(err, ErrIndexNotFound) {
 		t.Fatalf("second DeleteIndex = %v, want ErrIndexNotFound", err)
+	}
+}
+
+func TestManagerDiskFloorNetDeltaAndCreateIndex(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	vectorsDir := filepath.Join(dir, "vectors")
+	dbPath := filepath.Join(vectorsDir, "vectors.sqlite")
+
+	var mu sync.Mutex
+	floor := int64(1000)
+	free := int64(1000 + minIndexCreationDiskBytes - 1) // 1 byte short for CreateIndex
+	var requested []int64
+
+	diskFloor := func(additionalBytes int64) error {
+		mu.Lock()
+		defer mu.Unlock()
+		requested = append(requested, additionalBytes)
+		if free <= floor || (additionalBytes > 0 && additionalBytes > free-floor) {
+			return storage.ErrInsufficientStorage
+		}
+		return nil
+	}
+
+	m := newTestManager(t, Config{
+		VectorsDBPath: dbPath,
+		EnsureVectorsDir: func() error {
+			return os.MkdirAll(vectorsDir, 0o700)
+		},
+		DiskFloorChecker: diskFloor,
+	})
+
+	ctx := context.Background()
+	casBkt := BucketRef{ID: 1, Name: "docs", StorageType: storage.StorageCAS}
+	memBkt := BucketRef{ID: 2, Name: "mem", StorageType: storage.StorageMemory}
+
+	// Persistent CreateIndex fails with 507 when headroom < minIndexCreationDiskBytes
+	// AND must not lazily create vectors/ or vectors.sqlite.
+	if _, err := m.CreateIndex(ctx, casBkt, CreateIndexInput{
+		Name:           "default",
+		Dimension:      4,
+		DistanceMetric: MetricCosine,
+	}); !errors.Is(err, storage.ErrInsufficientStorage) {
+		t.Fatalf("CreateIndex below floor err = %v, want ErrInsufficientStorage", err)
+	}
+	if _, err := os.Stat(vectorsDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("CreateIndex below floor must not create vectorsDir, stat err = %v", err)
+	}
+
+	// Memory CreateIndex ignores DiskFloorChecker.
+	if _, err := m.CreateIndex(ctx, memBkt, CreateIndexInput{
+		Name:           "default",
+		Dimension:      4,
+		DistanceMetric: MetricCosine,
+	}); err != nil {
+		t.Fatalf("memory CreateIndex should not check disk floor: %v", err)
+	}
+
+	// Raise free space so CreateIndex and initial PutVectors succeed.
+	mu.Lock()
+	free = floor + minIndexCreationDiskBytes + 10000
+	requested = nil
+	mu.Unlock()
+
+	if _, err := m.CreateIndex(ctx, casBkt, CreateIndexInput{
+		Name:           "default",
+		Dimension:      4,
+		DistanceMetric: MetricCosine,
+	}); err != nil {
+		t.Fatalf("CreateIndex above floor: %v", err)
+	}
+
+	initialMeta := json.RawMessage(`{"pad":"0123456789012345678901234567890123456789"}`)
+	if _, err := m.PutVectors(ctx, casBkt, "default", []VectorInput{{
+		Key:      "k1",
+		Vector:   []float32{1, 0, 0, 0},
+		Metadata: initialMeta,
+	}}); err != nil {
+		t.Fatalf("initial PutVectors: %v", err)
+	}
+
+	// Tighten headroom to just 16 bytes above floor (far smaller than item's total size).
+	mu.Lock()
+	free = floor + 16
+	requested = nil
+	mu.Unlock()
+
+	// Same-size overwrite has net delta 0 -> succeeds!
+	if _, err := m.PutVectors(ctx, casBkt, "default", []VectorInput{{
+		Key:      "k1",
+		Vector:   []float32{0, 1, 0, 0},
+		Metadata: initialMeta,
+	}}); err != nil {
+		t.Fatalf("same-size overwrite near floor should succeed: %v", err)
+	}
+	// Shrinking overwrite has net delta < 0 (clamped to 0) -> succeeds!
+	if _, err := m.PutVectors(ctx, casBkt, "default", []VectorInput{{
+		Key:      "k1",
+		Vector:   []float32{0, 0, 1, 0},
+		Metadata: json.RawMessage(`{}`),
+	}}); err != nil {
+		t.Fatalf("shrinking overwrite near floor should succeed: %v", err)
+	}
+
+	mu.Lock()
+	if len(requested) != 2 || requested[0] != 0 || requested[1] != 0 {
+		t.Fatalf("expected diskFloor(0) for non-growing overwrites, got %v", requested)
+	}
+	requested = nil
+	mu.Unlock()
+
+	// Growing overwrite by > 16 bytes -> rejected with 507!
+	if _, err := m.PutVectors(ctx, casBkt, "default", []VectorInput{{
+		Key:      "k1",
+		Vector:   []float32{1, 0, 0, 0},
+		Metadata: json.RawMessage(`{"big":"0123456789012345678901234567890123456789"}`),
+	}}); !errors.Is(err, storage.ErrInsufficientStorage) {
+		t.Fatalf("growing overwrite beyond headroom err = %v, want ErrInsufficientStorage", err)
+	}
+	mu.Lock()
+	if len(requested) != 1 || requested[0] <= 16 {
+		t.Fatalf("expected net positive delta > 16, got %v", requested)
+	}
+	// Once free <= floor, even a 0-delta overwrite is rejected with 507.
+	free = floor
+	mu.Unlock()
+
+	if _, err := m.PutVectors(ctx, casBkt, "default", []VectorInput{{
+		Key:      "k1",
+		Vector:   []float32{0, 0, 1, 0},
+		Metadata: json.RawMessage(`{}`),
+	}}); !errors.Is(err, storage.ErrInsufficientStorage) {
+		t.Fatalf("overwrite at/below floor err = %v, want ErrInsufficientStorage", err)
+	}
+}
+
+func TestManagerCloseWaitsForInFlightOperations(t *testing.T) {
+	t.Parallel()
+
+	m, err := NewManager(Config{
+		VectorsDBPath: filepath.Join(t.TempDir(), "vectors", "vectors.sqlite"),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	ctx := context.Background()
+	casBkt := BucketRef{ID: 1, Name: "cas", StorageType: storage.StorageCAS}
+	memBkt := BucketRef{ID: 2, Name: "mem", StorageType: storage.StorageMemory}
+	for _, bkt := range []BucketRef{casBkt, memBkt} {
+		if _, err := m.CreateIndex(ctx, bkt, CreateIndexInput{
+			Name:           "default",
+			Dimension:      4,
+			DistanceMetric: MetricCosine,
+		}); err != nil {
+			t.Fatalf("CreateIndex(%s): %v", bkt.Name, err)
+		}
+		if _, err := m.PutVectors(ctx, bkt, "default", []VectorInput{
+			{Key: "k1", Vector: []float32{1, 0, 0, 0}, Metadata: json.RawMessage(`{"tag":"a"}`)},
+			{Key: "k2", Vector: []float32{0, 1, 0, 0}, Metadata: json.RawMessage(`{"tag":"b"}`)},
+		}); err != nil {
+			t.Fatalf("PutVectors(%s): %v", bkt.Name, err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	stop := make(chan struct{})
+
+	checkOpErr := func(op string, err error) bool {
+		if err == nil || errors.Is(err, errManagerClosed) {
+			return err == nil
+		}
+		errCh <- fmt.Errorf("%s unexpected error during Close: %w", op, err)
+		return false
+	}
+
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if !checkOpErr("QueryVectors", func() error {
+					_, err := m.QueryVectors(ctx, casBkt, "default", QueryInput{Vector: []float32{1, 0, 0, 0}, TopK: 2})
+					return err
+				}()) {
+					return
+				}
+				if !checkOpErr("GetIndex", func() error {
+					_, err := m.GetIndex(ctx, memBkt, "default")
+					return err
+				}()) {
+					return
+				}
+				if !checkOpErr("Ping", m.Ping(ctx)) {
+					return
+				}
+				if !checkOpErr("Stats", func() error {
+					_, err := m.Stats(ctx)
+					return err
+				}()) {
+					return
+				}
+			}
+		})
+	}
+
+	for w := range 2 {
+		wg.Go(func() {
+			for i := range 200 {
+				if !checkOpErr("PutVectors", func() error {
+					_, err := m.PutVectors(ctx, casBkt, "default", []VectorInput{
+						{Key: fmt.Sprintf("w%d-%d", w, i%5), Vector: []float32{1, 0, 0, 0}},
+					})
+					return err
+				}()) {
+					return
+				}
+			}
+		})
+	}
+
+	time.Sleep(15 * time.Millisecond)
+	closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	closeErr := m.Close(closeCtx)
+	close(stop)
+	wg.Wait()
+	close(errCh)
+
+	if closeErr != nil {
+		t.Fatalf("Manager.Close with concurrent ops failed: %v", closeErr)
+	}
+	for opErr := range errCh {
+		t.Fatalf("%v", opErr)
+	}
+}
+
+func TestManagerCloseRespectsContextTimeoutOnStuckOp(t *testing.T) {
+	t.Parallel()
+
+	m, err := NewManager(Config{
+		VectorsDBPath: filepath.Join(t.TempDir(), "vectors", "vectors.sqlite"),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Simulate an in-flight operation that refuses to finish before Close deadline.
+	m.opWG.Add(1)
+	defer m.opWG.Done()
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	closeErr := m.Close(shortCtx)
+	elapsed := time.Since(start)
+	if !errors.Is(closeErr, context.DeadlineExceeded) {
+		t.Fatalf("Close err = %v, want context.DeadlineExceeded", closeErr)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("Close blocked too long on stuck op: %v", elapsed)
+	}
+}
+
+func TestManagerCleanupDeletedBucketRetryAndMemoryQuotaSafety(t *testing.T) {
+	t.Parallel()
+
+	quota := &fakeMemoryQuota{limit: 1 << 20}
+	m, err := NewManager(Config{
+		VectorsDBPath: filepath.Join(t.TempDir(), "vectors", "vectors.sqlite"),
+		MemoryQuota:   quota,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close(context.Background()) })
+
+	ctx := context.Background()
+	casBkt := BucketRef{ID: 1, Name: "cas-del", StorageType: storage.StorageCAS}
+	memA := BucketRef{ID: 10, Name: "mem-a", StorageType: storage.StorageMemory}
+	memB := BucketRef{ID: 11, Name: "mem-b", StorageType: storage.StorageMemory}
+
+	for _, bkt := range []BucketRef{casBkt, memA, memB} {
+		if _, err := m.CreateIndex(ctx, bkt, CreateIndexInput{Name: "default", Dimension: 4, DistanceMetric: MetricCosine}); err != nil {
+			t.Fatalf("CreateIndex(%s): %v", bkt.Name, err)
+		}
+		if _, err := m.PutVectors(ctx, bkt, "default", []VectorInput{
+			{Key: "k1", Vector: []float32{1, 0, 0, 0}, Metadata: json.RawMessage(`{"b":1}`)},
+		}); err != nil {
+			t.Fatalf("PutVectors(%s): %v", bkt.Name, err)
+		}
+	}
+
+	// CleanupDeletedBucket uses a detached context so already-canceled caller ctx still drops persistent indexes.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := m.CleanupDeletedBucket(canceledCtx, casBkt); err != nil {
+		t.Fatalf("CleanupDeletedBucket(cas, canceledCtx): %v", err)
+	}
+	if m.HasIndexedBucket(casBkt) {
+		t.Fatal("casBkt still marked indexed after CleanupDeletedBucket")
+	}
+
+	// Dropping memA releases only memA's tracked memory, leaving memB's exact reservation intact.
+	expectedOne := estimateItemMemoryBytes(4, "k1", "", "", "", `{"b":1}`)
+	if quota.Used() != expectedOne*2 {
+		t.Fatalf("quota used before drop = %d, want %d", quota.Used(), expectedOne*2)
+	}
+	if err := m.CleanupDeletedBucket(ctx, memA); err != nil {
+		t.Fatalf("CleanupDeletedBucket(memA): %v", err)
+	}
+	if m.HasIndexedBucket(memA) || !m.HasIndexedBucket(memB) {
+		t.Fatalf("unexpected indexed state after dropping memA: memA=%v memB=%v",
+			m.HasIndexedBucket(memA), m.HasIndexedBucket(memB))
+	}
+	if quota.Used() != expectedOne {
+		t.Fatalf("quota used after dropping memA = %d, want %d", quota.Used(), expectedOne)
+	}
+
+	// Even if ephemeral SQLite errors during drop, CleanupDeletedBucket clears indexed state
+	// and releases memB's tracked memory quota so quota never leaks.
+	if err := m.ephemeral.db.Close(); err != nil {
+		t.Fatalf("force-close ephemeral db: %v", err)
+	}
+	if err := m.CleanupDeletedBucket(ctx, memB); err == nil {
+		t.Fatal("expected CleanupDeletedBucket(memB) to surface DB error after force-close")
+	}
+	if m.HasIndexedBucket(memB) {
+		t.Fatal("memB should be cleared from indexedBuckets even when DB drop fails")
+	}
+	if quota.Used() != 0 {
+		t.Fatalf("quota leaked after failed drop of memB: got %d, want 0", quota.Used())
 	}
 }
 

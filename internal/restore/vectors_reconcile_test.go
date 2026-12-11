@@ -277,4 +277,81 @@ func TestRestoreRejectsFutureVectorsLayoutVersionAndPreservesLazyAbsence(t *test
 			t.Fatalf("expected lazy VectorsDir %s not to be created during restore, err=%v", dirs.VectorsDir, err)
 		}
 	})
+
+	t.Run("corrupt vectors.sqlite fails before modifying live snowy.sqlite and cleans staged files", func(t *testing.T) {
+		t.Parallel()
+		dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("layout.Resolve: %v", err)
+		}
+		app, ctx, store := setupMigratedStore(t, dirs)
+		if _, err := store.CreateBucket(ctx, storage.CreateBucketInput{Name: "snap-bkt", StorageType: storage.StorageCAS}); err != nil {
+			t.Fatalf("CreateBucket(snap-bkt): %v", err)
+		}
+		backupMgr, err := backups.New(backups.Config{Dirs: dirs, DevMode: true})
+		if err != nil {
+			t.Fatalf("backups.New: %v", err)
+		}
+		snap, err := backupMgr.Create(ctx)
+		if err != nil {
+			t.Fatalf("backupMgr.Create: %v", err)
+		}
+		if _, err := store.CreateBucket(ctx, storage.CreateBucketInput{Name: "live-only", StorageType: storage.StorageCAS}); err != nil {
+			t.Fatalf("CreateBucket(live-only): %v", err)
+		}
+		if err := app.Close(); err != nil {
+			t.Fatalf("app.Close: %v", err)
+		}
+
+		// Plant a corrupted vectors.sqlite file.
+		if err := os.MkdirAll(dirs.VectorsDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll(VectorsDir): %v", err)
+		}
+		corruptBytes := []byte("this is definitely not a valid sqlite database file!")
+		if err := os.WriteFile(dirs.VectorsDBPath(), corruptBytes, 0o600); err != nil {
+			t.Fatalf("WriteFile(corrupt vectors.sqlite): %v", err)
+		}
+
+		summary, err := restore.Run(context.Background(), restore.Options{
+			SnapshotFile: filepath.Join(dirs.BackupDir, snap.Name),
+			Dirs:         dirs,
+		})
+		if err == nil {
+			t.Fatal("expected restore.Run to fail on corrupt vectors.sqlite")
+		}
+		if summary.BackupPath != "" {
+			t.Fatalf("expected no pre-restore backup before vectors validation, got %q", summary.BackupPath)
+		}
+
+		// Live vectors.sqlite must remain untouched and no staged temp files should linger.
+		gotCorrupt, readErr := os.ReadFile(dirs.VectorsDBPath())
+		if readErr != nil || !bytes.Equal(gotCorrupt, corruptBytes) {
+			t.Fatalf("live vectors.sqlite modified unexpectedly: len=%d, err=%v", len(gotCorrupt), readErr)
+		}
+		for _, dir := range []string{dirs.DBDir, dirs.VectorsDir} {
+			entries, readDirErr := os.ReadDir(dir)
+			if readDirErr != nil {
+				t.Fatalf("ReadDir(%s): %v", dir, readDirErr)
+			}
+			for _, e := range entries {
+				if strings.Contains(e.Name(), ".restore.") {
+					t.Fatalf("stale staged temp file left in %s: %s", dir, e.Name())
+				}
+			}
+		}
+
+		// Live snowy.sqlite must still contain live-only bucket completely untouched.
+		reApp, reCtx, reStore := setupMigratedStore(t, layout.Dirs{
+			DataDir:    dirs.DataDir,
+			DBDir:      dirs.DBDir,
+			CASDir:     dirs.CASDir,
+			BucketsDir: dirs.BucketsDir,
+			BackupDir:  dirs.BackupDir,
+			VectorsDir: filepath.Join(t.TempDir(), "unused-vectors"),
+		})
+		defer func() { _ = reApp.Close() }()
+		if _, err := reStore.GetBucket(reCtx, "live-only"); err != nil {
+			t.Fatalf("live-only bucket should remain untouched after failed restore: %v", err)
+		}
+	})
 }

@@ -3,7 +3,6 @@ package s3
 import (
 	"bytes"
 	"cmp"
-	"context"
 	"encoding/xml"
 	"log/slog"
 	"net/http"
@@ -195,7 +194,7 @@ func (rc *requestContext) handleDeleteBucket() error {
 		return err
 	}
 	if rc.svc.Vectors != nil {
-		if dropErr := rc.svc.Vectors.DropBucketIndexes(context.WithoutCancel(rc.ctx()), vecRef); dropErr != nil {
+		if dropErr := rc.svc.Vectors.CleanupDeletedBucket(rc.ctx(), vecRef); dropErr != nil {
 			logger := rc.h.cfg.Logger
 			if logger == nil && rc.svc != nil {
 				logger = rc.svc.Logger
@@ -203,10 +202,11 @@ func (rc *requestContext) handleDeleteBucket() error {
 			if logger == nil {
 				logger = slog.Default()
 			}
-			logger.WarnContext(rc.ctx(), "drop bucket vector indexes after bucket deletion failed",
+			logger.ErrorContext(rc.ctx(), "drop bucket vector indexes after bucket deletion failed; orphaned persistent indexes will be pruned on restore reconciliation",
 				"request_id", rc.reqID,
 				"bucket", bkt.Name,
 				"bucket_id", bkt.ID,
+				"storage_type", string(bkt.StorageType),
 				"error", dropErr,
 			)
 		}

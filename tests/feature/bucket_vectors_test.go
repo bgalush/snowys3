@@ -717,27 +717,56 @@ func TestBucketVectorsQuotaMemory403AndDiskFloor507(t *testing.T) {
 		}).assertStatus(t, http.StatusOK)
 	})
 
-	t.Run("disk_min_free_bytes floor returns 507 on persistent put while query and delete succeed", func(t *testing.T) {
+	t.Run("disk_min_free_bytes floor returns 507 on persistent create and put while query and delete succeed", func(t *testing.T) {
 		t.Parallel()
 
-		srv := tests.StartServer(t,
-			tests.WithDev(true),
+		dataDir := t.TempDir()
+		masterKey := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+		// Bootstrap bucket, index, and initial vector before disk pressure hits.
+		setupSrv, err := tests.TryNewServer(t,
+			tests.WithDataDir(dataDir),
+			tests.WithMasterKey(masterKey),
 			tests.WithBootstrapAdmin("admin", "disk-admin-password-123"),
+		)
+		if err != nil {
+			t.Fatalf("TryNewServer(setup): %v", err)
+		}
+		setupToken := tests.LoginAdmin(t, setupSrv, "admin", "disk-admin-password-123")
+		doControlJSON(t, setupSrv, http.MethodPost, "/snowy/api/v1/buckets", setupToken, map[string]any{
+			"name":         "disk-vec",
+			"storage_type": "cas",
+		}).assertStatus(t, http.StatusCreated)
+		doControlJSON(t, setupSrv, http.MethodPost, "/snowy/api/v1/buckets/disk-vec/vectors/indexes", setupToken, map[string]any{
+			"name":            "default",
+			"dimension":       3,
+			"distance_metric": "cosine",
+		}).assertStatus(t, http.StatusCreated)
+		doControlJSON(t, setupSrv, http.MethodPost, "/snowy/api/v1/buckets/disk-vec/vectors/indexes/default/put", setupToken, map[string]any{
+			"items": []map[string]any{
+				{"key": "k0", "vector": []float32{1, 0, 0}},
+			},
+		}).assertStatus(t, http.StatusOK)
+		if err := setupSrv.Close(); err != nil {
+			t.Fatalf("setupSrv.Close: %v", err)
+		}
+
+		// Restart on the same data directory with disk_min_free_bytes above available space.
+		srv := tests.StartServer(t,
+			tests.WithDataDir(dataDir),
+			tests.WithMasterKey(masterKey),
 			tests.WithConfig(func(cfg *server.Config) {
 				cfg.Storage.DiskMinFreeBytes = math.MaxInt64 / 2
 			}),
 		)
 		token := tests.LoginAdmin(t, srv, "admin", "disk-admin-password-123")
 
-		doControlJSON(t, srv, http.MethodPost, "/snowy/api/v1/buckets", token, map[string]any{
-			"name":         "disk-vec",
-			"storage_type": "cas",
-		}).assertStatus(t, http.StatusCreated)
+		// Creating a new persistent index fails with 507 Insufficient Storage.
 		doControlJSON(t, srv, http.MethodPost, "/snowy/api/v1/buckets/disk-vec/vectors/indexes", token, map[string]any{
-			"name":            "default",
+			"name":            "second",
 			"dimension":       3,
 			"distance_metric": "cosine",
-		}).assertStatus(t, http.StatusCreated)
+		}).assertStatus(t, http.StatusInsufficientStorage)
 
 		// Persistent /put fails with 507 Insufficient Storage.
 		doControlJSON(t, srv, http.MethodPost, "/snowy/api/v1/buckets/disk-vec/vectors/indexes/default/put", token, map[string]any{
@@ -746,13 +775,14 @@ func TestBucketVectorsQuotaMemory403AndDiskFloor507(t *testing.T) {
 			},
 		}).assertStatus(t, http.StatusInsufficientStorage)
 
-		// Queries and deletes continue working under disk floor pressure.
+		// Queries, item deletes, and index deletes continue working under disk floor pressure.
 		doControlJSON(t, srv, http.MethodPost, "/snowy/api/v1/buckets/disk-vec/vectors/indexes/default/query", token, map[string]any{
 			"vector": []float32{1, 0, 0},
 		}).assertStatus(t, http.StatusOK)
 		doControlJSON(t, srv, http.MethodPost, "/snowy/api/v1/buckets/disk-vec/vectors/indexes/default/delete", token, map[string]any{
-			"keys": []string{"k1"},
+			"keys": []string{"k0"},
 		}).assertStatus(t, http.StatusOK)
+		doControlJSON(t, srv, http.MethodDelete, "/snowy/api/v1/buckets/disk-vec/vectors/indexes/default", token, nil).assertStatus(t, http.StatusNoContent)
 	})
 }
 
