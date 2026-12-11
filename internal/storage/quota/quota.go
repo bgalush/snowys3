@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/bgalush/snowys3/internal/sqlitex"
@@ -21,6 +24,7 @@ type Config struct {
 	DBDir            string
 	CASDir           string
 	BucketsDir       string
+	VectorsDir       string
 	FreeSpaceFunc    func(dir string) (int64, error) // defaults to layout.FreeSpace
 	Logger           *slog.Logger
 }
@@ -54,6 +58,7 @@ type Manager struct {
 	inFlightCASBytes      int64
 	inFlightBucketsBytes  int64
 	inFlightMemBytes      int64
+	vectorMemBytes        int64
 	inFlightBucketBytes   map[int64]int64
 	inFlightBucketObjects map[int64]int64
 }
@@ -78,6 +83,121 @@ func (m *Manager) logWarn(ctx context.Context, msg string, args ...any) {
 
 func (m *Manager) inFlightDiskBytesLocked() int64 {
 	return m.inFlightCASBytes + m.inFlightBucketsBytes
+}
+
+func (m *Manager) exceedsMemoryCapLocked(objMemUsed, additionalBytes int64) bool {
+	if m.cfg.MemoryMaxBytes <= 0 {
+		return false
+	}
+	rem := m.cfg.MemoryMaxBytes
+	for _, used := range []int64{max(objMemUsed, 0), m.vectorMemBytes, m.inFlightMemBytes} {
+		if used > rem {
+			return true
+		}
+		rem -= used
+	}
+	return additionalBytes > rem
+}
+
+// CheckVectorsDiskFloor verifies that the filesystem backing VectorsDir has enough
+// free space above DiskMinFreeBytes for an additionalBytes write. When VectorsDir
+// does not yet exist on disk (lazy layout), it walks up to the nearest existing
+// ancestor directory before checking free space.
+func (m *Manager) CheckVectorsDiskFloor(additionalBytes int64) error {
+	if m == nil || m.cfg.DiskMinFreeBytes <= 0 {
+		return nil
+	}
+	vectorsDir := strings.TrimSpace(m.cfg.VectorsDir)
+	if vectorsDir == "" {
+		return nil
+	}
+
+	targetDir := resolveFreeSpaceDir(vectorsDir)
+	freeTarget, err := m.cfg.FreeSpaceFunc(targetDir)
+	if err != nil {
+		return fmt.Errorf("check vectors volume free space: %w", err)
+	}
+	if freeTarget <= m.cfg.DiskMinFreeBytes ||
+		(additionalBytes > 0 && additionalBytes > freeTarget-m.cfg.DiskMinFreeBytes) {
+		m.logWarn(context.Background(), "vector write rejected: disk free-space floor reached",
+			"vectors_dir", targetDir,
+			"requested_bytes", max(additionalBytes, 0),
+			"free_bytes", freeTarget,
+			"min_free_bytes", m.cfg.DiskMinFreeBytes,
+		)
+		return storage.ErrInsufficientStorage
+	}
+	return nil
+}
+
+func resolveFreeSpaceDir(dir string) string {
+	cur := filepath.Clean(dir)
+	for {
+		info, err := os.Stat(cur)
+		if err == nil && info.IsDir() {
+			return cur
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cur
+		}
+		cur = parent
+	}
+}
+
+// ReserveVectorMemory checks and commits deltaBytes of ephemeral vector memory against
+// the shared MemoryMaxBytes pool alongside committed S3 memory objects and in-flight
+// memory reservations. Returns storage.ErrQuotaExceeded without mutating state if exceeded.
+func (m *Manager) ReserveVectorMemory(deltaBytes int64, currentObjMemBytes func() int64) error {
+	if m == nil || deltaBytes <= 0 {
+		return nil
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.cfg.MemoryMaxBytes > 0 {
+		var objMem int64
+		if currentObjMemBytes != nil {
+			objMem = currentObjMemBytes()
+		}
+		if m.exceedsMemoryCapLocked(objMem, deltaBytes) {
+			m.logWarn(context.Background(), "vector write rejected: global memory quota exceeded",
+				"requested_bytes", deltaBytes,
+				"limit_bytes", m.cfg.MemoryMaxBytes,
+			)
+			return storage.ErrQuotaExceeded
+		}
+	}
+
+	m.vectorMemBytes += deltaBytes
+	return nil
+}
+
+// ReleaseVectorMemory subtracts bytes from tracked ephemeral vector memory, clamped at zero.
+func (m *Manager) ReleaseVectorMemory(bytes int64) {
+	if m == nil || bytes <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.vectorMemBytes -= bytes
+	if m.vectorMemBytes < 0 {
+		m.vectorMemBytes = 0
+	}
+}
+
+// VectorMemoryBytes returns currently tracked committed ephemeral vector memory in bytes.
+func (m *Manager) VectorMemoryBytes() int64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.vectorMemBytes
 }
 
 // InFlightBytes returns current in-flight reserved bytes for cas, filetree buckets, and memory.
@@ -162,7 +282,7 @@ func (m *Manager) Reserve(ctx context.Context, req ReserveRequest, snapFn func(c
 
 	// 2. Global Cap (physical bytes coexist during staging before old payload is released).
 	if req.StorageType == storage.StorageMemory {
-		if m.cfg.MemoryMaxBytes > 0 && knownPhysical > m.cfg.MemoryMaxBytes-snap.GlobalMemUsed-m.inFlightMemBytes {
+		if m.exceedsMemoryCapLocked(snap.GlobalMemUsed, knownPhysical) {
 			m.logWarn(ctx, "storage write rejected: global memory quota exceeded",
 				"bucket_id", req.BucketID,
 				"requested_bytes", knownPhysical,
@@ -415,7 +535,7 @@ func (r *Reservation) Consume(n int64) error {
 	}
 
 	if r.storageType == storage.StorageMemory {
-		if m.cfg.MemoryMaxBytes > 0 && n > m.cfg.MemoryMaxBytes-r.snapshot.GlobalMemUsed-m.inFlightMemBytes {
+		if m.exceedsMemoryCapLocked(r.snapshot.GlobalMemUsed, n) {
 			return storage.ErrQuotaExceeded
 		}
 	} else {
@@ -486,7 +606,7 @@ func (r *Reservation) ConsumePhysical(n int64) error {
 	}
 
 	if r.storageType == storage.StorageMemory {
-		if m.cfg.MemoryMaxBytes > 0 && n > m.cfg.MemoryMaxBytes-r.snapshot.GlobalMemUsed-m.inFlightMemBytes {
+		if m.exceedsMemoryCapLocked(r.snapshot.GlobalMemUsed, n) {
 			return storage.ErrQuotaExceeded
 		}
 	} else {
