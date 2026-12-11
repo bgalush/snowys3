@@ -740,17 +740,24 @@ type walCheckpointResult struct {
 
 // CheckpointWAL executes PRAGMA wal_checkpoint(TRUNCATE) on app's SQLite database
 // so offline copies of snowy.sqlite taken after clean shutdown do not depend on
-// uncheckpointed -wal/-shm sidecars.
+// uncheckpointed -wal/-shm sidecars. A short busy timeout bounds how long shutdown
+// waits when an external WAL reader (such as Litestream) holds a read lock.
 func CheckpointWAL(ctx context.Context, app *laravel.App) error {
 	if app == nil {
 		return nil
 	}
-	res, err := db.SelectOne[walCheckpointResult](app.Context(ctx), "PRAGMA wal_checkpoint(TRUNCATE)")
+	appCtx := app.Context(ctx)
+	if connDB := db.From(appCtx); connDB != nil {
+		if pool := connDB.Pool(); pool != nil {
+			return sqlitex.CheckpointWALTruncate(ctx, pool, sqlitex.ShutdownWALCheckpointBusyTimeout)
+		}
+	}
+	res, err := db.SelectOne[walCheckpointResult](appCtx, "PRAGMA wal_checkpoint(TRUNCATE)")
 	if err != nil {
 		return err
 	}
 	if res.Busy != 0 {
-		return fmt.Errorf("wal_checkpoint(TRUNCATE) busy (%d/%d frames checkpointed)", res.Checkpointed, res.Log)
+		return fmt.Errorf("%w (%d/%d frames checkpointed)", sqlitex.ErrWALCheckpointBusy, res.Checkpointed, res.Log)
 	}
 	return nil
 }

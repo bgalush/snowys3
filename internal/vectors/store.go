@@ -338,7 +338,15 @@ func (s *sqliteStore) close(ctx context.Context) error {
 	var cpErr error
 	if !s.ephemeral {
 		s.db.SetMaxIdleConns(0)
-		cpErr = s.checkpointWALTruncate(ctx)
+		if err := s.checkpointWALTruncate(ctx); err != nil {
+			if errors.Is(err, sqlitex.ErrWALCheckpointBusy) || isSQLiteBusyErr(err) {
+				if s.logger != nil {
+					s.logger.WarnContext(ctx, "vectors.sqlite shutdown wal_checkpoint(TRUNCATE) skipped; external WAL reader active", "error", err)
+				}
+			} else {
+				cpErr = err
+			}
+		}
 	}
 	closeErr := s.db.Close()
 	var permErr error
@@ -349,12 +357,8 @@ func (s *sqliteStore) close(ctx context.Context) error {
 }
 
 func (s *sqliteStore) checkpointWALTruncate(ctx context.Context) error {
-	var busy, logFrames, checkpointed int
-	if err := s.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
-		return fmt.Errorf("vectors wal_checkpoint(TRUNCATE): %w", err)
-	}
-	if busy != 0 {
-		return fmt.Errorf("vectors wal_checkpoint(TRUNCATE) busy (%d/%d frames checkpointed)", checkpointed, logFrames)
+	if err := sqlitex.CheckpointWALTruncate(ctx, s.db, sqlitex.ShutdownWALCheckpointBusyTimeout); err != nil {
+		return fmt.Errorf("vectors %w", err)
 	}
 	return nil
 }

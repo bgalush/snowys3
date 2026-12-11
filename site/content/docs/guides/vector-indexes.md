@@ -112,7 +112,7 @@ When vectors include `object_key` (and optionally `version_id`), SnowyS3 automat
 
 - **Bucket deletion:** Non-force bucket deletion fails with `409` if any vector index still holds vectors (empty indexes drop automatically). Force delete drops all indexes after Object Lock checks succeed.
 - **Quotas:** Persistent vectors do not count against S3 bucket byte/object quotas, but `/put` enforces `--disk-min-free-bytes` on `--vectors-dir` (`507 InsufficientStorage` when low).
-- **Backups and restore:** `snowy backup` snapshots `snowy.sqlite` only so large embeddings don't bloat metadata backups—back up `--vectors-dir` separately or re-embed from S3 objects. Both startup and `snowy restore` reconcile `vectors.sqlite` against surviving buckets and drop orphaned indexes.
+- **Backups and restore:** `snowy backup` snapshots `snowy.sqlite` only so large embeddings don't bloat metadata backups—back up `--vectors-dir` separately, replicate `vectors.sqlite` continuously with [Litestream](../../operations/backups-and-restore/#continuous-sqlite-replication-with-litestream), or re-embed from S3 objects. Both startup and `snowy restore` reconcile `vectors.sqlite` against surviving buckets and drop orphaned indexes.
 
 ### Homelab scale expectations
 

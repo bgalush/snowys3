@@ -1,13 +1,18 @@
 # S3 Conformance Suites
 
-SnowyS3 verifies S3 protocol compatibility through two automated conformance gates:
+SnowyS3 verifies S3 protocol compatibility through three automated conformance gates:
 
 1. **Tigris S3 API Compatibility Ratchet (PR CI — `.github/workflows/ci.yml`)**
    - Runner: `tests/conformance/run_tigris.sh`
    - Ratchet manifest: `tests/conformance/tigris_passlist.txt` (`98 / 98` pass-listed operations passing out of `124` upstream tests, covering all in-scope S3 operations including `SSE-S3` & Bucket Default Encryption `?encryption`, Object Versioning, Object Lock / WORM retention & Legal Hold, Object & Bucket Tagging, Bucket Lifecycle, Bucket Notifications `?notification`, Bucket Ownership Controls `?ownershipControls`, `RenameObject` literal keys, and SHA-256 checksums; the remaining 26 upstream tests cover out-of-scope features such as storage classes, Glacier restore, Deny bucket policies, accelerate, request payment, and STS federation)
    - Runs on every pull request against `snowy serve --dev` with `SNOWY_SERVER_DEFAULT_BUCKET_TYPE=cas`. Any regression in a pass-listed operation fails CI.
 
-2. **Ceph `s3-tests` Conformance Suite (Weekly + Manual — `.github/workflows/s3-tests.yml`)**
+2. **Litestream Replication & Restore E2E Suite (PR CI — `.github/workflows/ci.yml`)**
+   - Runner: `tests/conformance/run_litestream.sh` (`mise run conformance:litestream`)
+   - Replicates a persistent `snowy serve` node (`cas` with `SSE-S3` and versioning, `filetree`, and `vectors/vectors.sqlite`) via pinned `litestream` (`mise.toml`) to a second ephemeral `snowy serve --dev` S3 target using a least-privilege scoped S3 key (`read,write,delete,list`).
+   - Verifies live replication alongside `snowy backup create` (`VACUUM INTO`), clean exit-0 server shutdown under active Litestream WAL read locks, total DB/vectors wipe and `filetree` drift recovery via `litestream restore -integrity-check full` → `snowy restore`, TXID point-in-time rollback and post-restore replication resume, and lazy `vectors/vectors.sqlite` pickup.
+
+3. **Ceph `s3-tests` Conformance Suite (Weekly + Manual — `.github/workflows/s3-tests.yml`)**
    - Runner: `tests/conformance/run_ceph_s3tests.sh`
    - Teardown plugin: `tests/conformance/snowy_s3tests_plugin.py` (version- and Object Lock-aware `snowy_nuke_bucket` aborting active multipart uploads, paginating `ListObjectVersions` to remove all versions and delete markers with zero extra round-trips on non-locked/`filetree` buckets, and on `AccessDenied` retrying with `BypassGovernanceRetention=True`, clearing active `LegalHold: ON`, and waiting out short `<= 60s` `COMPLIANCE` locks before deleting buckets)
    - Exclusion manifest: `tests/conformance/ceph_s3_tests_exclusions.txt`
@@ -30,6 +35,14 @@ CGO_ENABLED=0 go build -ldflags="-s -w" -o target/snowy ./cmd/snowy
 
 ```bash
 ./tests/conformance/run_tigris.sh
+```
+
+### Litestream Replication & Restore E2E Suite
+
+```bash
+mise run conformance:litestream
+# or directly against an already-built binary:
+./tests/conformance/run_litestream.sh
 ```
 
 ### Ceph `s3-tests` Suite

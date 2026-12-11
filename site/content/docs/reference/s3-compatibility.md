@@ -5,7 +5,7 @@ aliases:
   - /docs/s3-compatibility/
 ---
 
-SnowyS3 implements a practical, conformance-tested S3 HTTP surface built for standard SDKs and tools—including `aws-sdk-go-v2`, `boto3`, `rclone`, `restic`, `xet-core`, and SigV4 browser uploads.
+SnowyS3 implements a practical, conformance-tested S3 HTTP surface built for standard SDKs and tools—including `aws-sdk-go-v2`, `boto3`, `rclone`, `restic`, `litestream`, `xet-core`, and SigV4 browser uploads.
 
 ## Addressing and path handling
 
@@ -58,9 +58,10 @@ To prevent an unimplemented query parameter from falling through to a destructiv
 
 ## Automated conformance and fuzzing
 
-S3 behavior is verified continuously across three test layers:
+S3 behavior is verified continuously across four test layers:
 
 - **Tigris S3 API Compatibility Suite (every PR):** Runs against `snowy serve --dev` (`cas`) and enforces a committed monotonic pass-list ratchet (`98 / 98` pass-listed operations passing out of `124` upstream tests).
+- **Litestream replication & restore E2E suite (every PR):** Runs `tests/conformance/run_litestream.sh` (`mise run conformance:litestream`), replicating a persistent `snowy serve` node (`cas` with `SSE-S3` and versioning, `filetree`, and `vectors/vectors.sqlite`) via Litestream `v0.5+` to a second `snowy serve --dev` S3 target and verifying LTX compaction, clean exit-0 shutdown under WAL locks, `litestream restore` → `snowy restore` drift recovery, TXID point-in-time rollback/resume, and lazy `vectors.sqlite` pickup.
 - **Ceph `s3-tests` (weekly & on demand):** Runs pinned upstream `ceph/s3-tests` against both `cas` (`362` executed tests) and `filetree` (`240` executed tests), using a committed exclusion manifest for documented non-goals and failing on any unexcluded regression.
 - **Go native fuzzing:** Committed fuzz targets cover path safety, SigV4, `aws-chunked`, browser `POST` policies, `Range`, copy/rename headers, S3 XML parsers, encryption headers, `GetObjectAttributes`, `ListBuckets` tokens, and trusted proxies.
 

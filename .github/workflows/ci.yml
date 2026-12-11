@@ -267,3 +267,28 @@ jobs:
           name: tigris-conformance-${{ github.run_id }}
           path: target/tigris-results.json
           if-no-files-found: ignore
+
+      - name: Ensure litestream matches mise.toml
+        run: |
+          want_ls=$(awk -F'"' '/^litestream[[:space:]]*=/ { print $2; exit }' mise.toml)
+          if [ -z "$want_ls" ]; then
+            echo "ERROR: failed to parse litestream version from mise.toml" >&2
+            exit 1
+          fi
+          want_re=$(printf '%s' "$want_ls" | sed 's/\./\\./g')
+          if command -v litestream >/dev/null 2>&1 && litestream version 2>/dev/null | grep -Eq "(^|[^0-9])v?${want_re}([^0-9]|$)"; then
+            echo "Using pre-baked litestream ${want_ls}"
+          elif command -v mise >/dev/null 2>&1; then
+            echo "Installing litestream@${want_ls} via mise..."
+            mise install "litestream@${want_ls}"
+            ls_bin=$(mise x "litestream@${want_ls}" -- which litestream)
+            echo "$(dirname "$ls_bin")" >> "$GITHUB_PATH"
+          else
+            echo "ERROR: litestream ${want_ls} not found and mise is unavailable" >&2
+            exit 1
+          fi
+
+      - name: Run Litestream replication and restore E2E suite
+        env:
+          SNOWY_BIN: ./target/snowy
+        run: ./tests/conformance/run_litestream.sh

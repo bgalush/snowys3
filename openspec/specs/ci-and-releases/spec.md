@@ -7,7 +7,7 @@ Defines SnowyS3's public GitHub pull request workflow, Conventional Commit and `
 ## Requirements
 
 ### Requirement: Squash-Merged Conventional PRs and Synced Specs
-`main` SHALL require pull requests with Conventional Commit titles (`feat:`, `fix:`, `perf:`, `docs:`, `chore:`, `test:`, `ci:`), linear squash-merge history, synced `openspec/specs/` updates, and green parallel CI gates (`lint-and-spec`, unified `test` running `go test -race ./...` across every package, and `s3-conformance` with static `CGO_ENABLED=0` build and Tigris ratchet).
+`main` SHALL require pull requests with Conventional Commit titles (`feat:`, `fix:`, `perf:`, `docs:`, `chore:`, `test:`, `ci:`), linear squash-merge history, synced `openspec/specs/` updates, and green parallel CI gates (`lint-and-spec`, unified `test` running `go test -race ./...` across every package, and `s3-conformance` with static `CGO_ENABLED=0` build, Tigris ratchet, and Litestream replication/restore E2E verification).
 
 #### Scenario: Non-conventional PR title or unsynced spec fails PR validation
 - **WHEN** a pull request has an unstructured title or introduces a malformed OpenSpec file
