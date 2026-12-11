@@ -39,26 +39,26 @@ Pull request CI SHALL boot `snowy serve --dev` with `SNOWY_SERVER_DEFAULT_BUCKET
 - **THEN** the PR compatibility gate exits non-zero and names the regressed test
 
 ### Requirement: Mandatory Fuzz Targets and Scheduled Fuzzing
-Security-critical parsers and recovery entrypoints—naming, `SafePath`, SigV4/`aws-chunked`, `Range`, copy/rename sources, `X-Forwarded-*`, S3 XML/POST policies, `internal/restore` snapshot validation, `internal/filetreescan` paths, and `internal/webhook` SSRF/HMAC verification—MUST have native Go `FuzzXxx(f *testing.F)` targets whose seeds run on `go test ./...` and execute under scheduled CI fuzzing (`set -o pipefail` and crasher artifact upload).
+Security-critical parsers and recovery entrypoints—naming, `SafePath`, SigV4/`aws-chunked`, `Range`, copy/rename sources, `X-Forwarded-*`, S3 XML/POST policies, `internal/restore`, `internal/filetreescan`, `internal/webhook`, and `internal/vectors` filter SQL compilation—MUST have native Go `FuzzXxx(f *testing.F)` targets whose seeds run on `go test ./...` and execute under scheduled CI fuzzing (`set -o pipefail` with crasher upload).
 
 #### Scenario: Seed corpus runs on every PR while nightly CI explores new inputs
 - **WHEN** `go test ./...` runs on a pull request versus the scheduled fuzz workflow
 - **THEN** the PR replays deterministic `testdata/fuzz/` seeds in milliseconds and the scheduled workflow fuzzes each target without masking package compile errors
 
-#### Scenario: Restore, filetreescan, and webhook fuzz targets never panic or bypass safety invariants
-- **WHEN** native Go fuzzers feed arbitrary bytes, crafted paths, malformed URLs, or malformed HMAC signatures into `internal/restore`, `internal/filetreescan`, and `internal/webhook`
-- **THEN** no target panics, `internal/filetreescan` never escapes the bucket root, and `internal/webhook` never bypasses SSRF IP blocking or accepts invalid signatures
+#### Scenario: Restore, filetreescan, webhook, and vector-filter fuzz targets never panic or bypass safety invariants
+- **WHEN** native Go fuzzers feed arbitrary bytes, crafted paths, malformed URLs, malformed HMAC signatures, or adversarial filter JSON into `internal/restore`, `internal/filetreescan`, `internal/webhook`, and `internal/vectors`
+- **THEN** no target panics, `internal/filetreescan` never escapes the bucket root, `internal/webhook` never bypasses SSRF IP blocking or accepts invalid signatures, and `internal/vectors` compiles valid filters into parameterized SQL without unparameterized user string interpolation
 
 ### Requirement: Static Analysis and Vulnerability Scanning
-Pull request and scheduled CI workflows SHALL enforce `golangci-lint` v2 (including `gosec`, `exhaustive`, `errorlint`, `bodyclose`, `sqlclosecheck`, and a blocking `gocognit` ceiling of `35` on production functions alongside an advisory `.golangci-complexity.yml` threshold of `25`), `govulncheck ./...` call-graph CVE checks, and GitHub CodeQL + Secret Scanning.
+Pull request and scheduled CI workflows SHALL enforce `golangci-lint` v2 (including `gosec`, `exhaustive`, `errorlint`, `bodyclose`, `sqlclosecheck`, and a blocking `gocognit` ceiling of `35` across both production and test Go functions alongside an advisory `.golangci-complexity.yml` threshold of `25`), `govulncheck ./...` call-graph CVE checks, and GitHub CodeQL + Secret Scanning.
 
 #### Scenario: Vulnerable dependency call path or gosec violation blocks merge
 - **WHEN** code introduces a reachable vulnerability flagged by `govulncheck` or an unchecked security lint in `golangci-lint`
 - **THEN** the pull request check fails before merge
 
-#### Scenario: Production function exceeding cognitive complexity 35 fails lint
-- **WHEN** a non-test Go function has cognitive complexity greater than `35`
-- **THEN** `golangci-lint run` fails the check and blocks merge while `.golangci-complexity.yml` reports advisory warnings above `25`
+#### Scenario: Production or test function exceeding cognitive complexity 35 fails lint
+- **WHEN** any production or test Go function has cognitive complexity greater than `35`
+- **THEN** `golangci-lint run` fails the check and blocks merge while `.golangci-complexity.yml` reports advisory warnings above `25` across both production and test files
 
 ### Requirement: Subprocess SIGKILL Crash-Durability Verification
 Storage staging, SQLite backup, and offline restore MUST be verified by real subprocess `SIGKILL` crash-recovery tests (`TestHelperProcess` pattern, compiling cleanly on all supported OS targets) covering mid-write CAS staging, mid-write filetree staging, and mid-backup/mid-restore atomic staging.

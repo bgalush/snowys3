@@ -20,7 +20,6 @@ pre-commit:
 
     - name: complexity-warn
       glob: "*.go"
-      exclude: "*_test.go"
       run: |
         pkgs=$(for f in {staged_files}; do echo "./$(dirname "$f")"; done | sort -u)
         golangci-lint run --allow-parallel-runners --config .golangci-complexity.yml --issues-exit-code 0 $pkgs

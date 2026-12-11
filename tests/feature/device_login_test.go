@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -287,13 +288,13 @@ func TestWebLoginSecurityHeadersCSRFAndSafeRedirects(t *testing.T) {
 		t.Fatalf("safe next = %q, want %q", got, safeNext)
 	}
 
-	// Missing or invalid CSRF token on POST /snowy/login, POST /snowy/login/device, and POST /snowy/logout -> 419.
+	// Missing or invalid CSRF token on POST /snowy/login, POST /snowy/login/device, and POST /snowy/logout -> 403 with X-CSRF-Error: token-mismatch.
 	csrfLoginRes := client.NewBrowser().
 		WithHeader("Sec-Fetch-Site", "cross-site").
 		Post("/snowy/login", url.Values{
 			"username": {alice.Username},
 			"password": {"password"},
-		}).AssertStatus(419)
+		}).AssertStatus(http.StatusForbidden).AssertHeader("X-CSRF-Error", "token-mismatch")
 	assertWebAuthSecurityHeaders(t, csrfLoginRes.Header)
 
 	signedIn := client.NewBrowser()
@@ -307,12 +308,12 @@ func TestWebLoginSecurityHeadersCSRFAndSafeRedirects(t *testing.T) {
 		Post("/snowy/login/device", url.Values{
 			"code":     {"WDJB-MJHT"},
 			"decision": {"approve"},
-		}).AssertStatus(419)
+		}).AssertStatus(http.StatusForbidden).AssertHeader("X-CSRF-Error", "token-mismatch")
 	assertWebAuthSecurityHeaders(t, csrfDeviceRes.Header)
 
 	csrfLogoutRes := signedIn.
 		WithHeader("Sec-Fetch-Site", "cross-site").
-		Post("/snowy/logout", nil).AssertStatus(419)
+		Post("/snowy/logout", nil).AssertStatus(http.StatusForbidden).AssertHeader("X-CSRF-Error", "token-mismatch")
 	assertWebAuthSecurityHeaders(t, csrfLogoutRes.Header)
 }
 
@@ -639,6 +640,132 @@ func TestDeviceLoginVerificationURITrustedProxyPublicURLAndHostIsolation(t *test
 	}
 }
 
+func mustStartDeviceChallenge(t *testing.T, h http.Handler, remoteAddr string) deviceStartPayload {
+	t.Helper()
+	rec := doDeviceStartReq(t, h, "http://localhost/snowy/api/v1/auth/device", remoteAddr, "localhost", nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("start device = %d %s", rec.Code, rec.Body.String())
+	}
+	var started deviceStartPayload
+	if err := json.Unmarshal(rec.Body.Bytes(), &started); err != nil {
+		t.Fatalf("decode start: %v", err)
+	}
+	return started
+}
+
+func mustBrowserLogin(t *testing.T, h http.Handler, username, password, next string) []*http.Cookie {
+	t.Helper()
+	getLogin := doRawWebReq(h, http.MethodGet, "http://localhost/snowy/login", nil, nil)
+	if getLogin.Code != http.StatusOK {
+		t.Fatalf("GET /snowy/login = %d", getLogin.Code)
+	}
+	jar := (&http.Response{Header: getLogin.Header()}).Cookies()
+	csrf := extractHiddenInput(t, getLogin.Body.String(), csrfInputRe, "_token")
+	vals := url.Values{"_token": {csrf}, "username": {username}, "password": {password}}
+	if next != "" {
+		vals.Set("next", next)
+	}
+	postLogin := doRawWebReq(h, http.MethodPost, "http://localhost/snowy/login", jar, vals)
+	if postLogin.Code != http.StatusFound {
+		t.Fatalf("POST /snowy/login = %d %s", postLogin.Code, postLogin.Body.String())
+	}
+	return mergeCookies(jar, (&http.Response{Header: postLogin.Header()}).Cookies())
+}
+
+func fetchDeviceConfirmCSRF(t *testing.T, h http.Handler, userCode string, jar []*http.Cookie) ([]*http.Cookie, string) {
+	t.Helper()
+	rec := doRawWebReq(h, http.MethodGet, "http://localhost/snowy/login/device?code="+url.QueryEscape(userCode), jar, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /snowy/login/device = %d %s", rec.Code, rec.Body.String())
+	}
+	return mergeCookies(jar, (&http.Response{Header: rec.Header()}).Cookies()), extractHiddenInput(t, rec.Body.String(), csrfInputRe, "_token")
+}
+
+func assertHealthyDeviceAuditEvents(t *testing.T, sink *toggleAuditSink, loginRes actions.LoginResult, adminPassword, deviceCode string) {
+	t.Helper()
+	wantUID := strconv.FormatInt(loginRes.User.ID, 10)
+	wantTokenID := loginRes.TokenInfo.TokenID
+	checks := map[string]func(audit.Event) bool{
+		"start": func(ev audit.Event) bool {
+			return ev.Action == "ControlPlane.StartDeviceLogin" && ev.Stage == audit.StageOutcome && ev.StatusCode == http.StatusCreated
+		},
+		"webLogin": func(ev audit.Event) bool {
+			return ev.Action == "ControlPlane.WebLogin" && ev.Stage == audit.StageOutcome && ev.Actor.AuthType == audit.AuthTypeSession && ev.Actor.UserID == wantUID
+		},
+		"approve": func(ev audit.Event) bool {
+			return ev.Action == "ControlPlane.ApproveDeviceLogin" && ev.Stage == audit.StageOutcome && ev.Actor.AuthType == audit.AuthTypeSession && ev.ResourceType == "token" && ev.ResourceID == wantTokenID
+		},
+		"exIntent": func(ev audit.Event) bool {
+			return ev.Action == "ControlPlane.ExchangeDeviceToken" && ev.Stage == audit.StageIntent && ev.ResourceType == "token" && ev.ResourceID == wantTokenID
+		},
+		"exOutcome": func(ev audit.Event) bool {
+			return ev.Action == "ControlPlane.ExchangeDeviceToken" && ev.Stage == audit.StageOutcome && ev.StatusCode == http.StatusOK && ev.Actor.UserID == wantUID && ev.ResourceType == "token" && ev.ResourceID == wantTokenID
+		},
+		"webLogout": func(ev audit.Event) bool {
+			return ev.Action == "ControlPlane.WebLogout" && ev.Stage == audit.StageOutcome && ev.Actor.AuthType == audit.AuthTypeSession && ev.Actor.UserID == wantUID
+		},
+	}
+	events := sink.Events(t)
+	for name, pred := range checks {
+		if !slices.ContainsFunc(events, pred) {
+			t.Fatalf("missing expected strict audit event %q (events=%+v)", name, events)
+		}
+	}
+	assertNoSecretsLeaked(t, sink.Raw(), adminPassword, deviceCode, loginRes.Token)
+}
+
+func verifyDeviceLoginStrictFailClosed(t *testing.T, h http.Handler, sink *toggleAuditSink, adminPassword string) {
+	t.Helper()
+	jar2 := mustBrowserLogin(t, h, "audit-admin", adminPassword, "")
+
+	chalA := mustStartDeviceChallenge(t, h, "127.0.0.1:4101")
+	jar2, csrfConfA := fetchDeviceConfirmCSRF(t, h, chalA.UserCode, jar2)
+	if rec := doRawWebReq(h, http.MethodPost, "http://localhost/snowy/login/device", jar2, url.Values{
+		"_token": {csrfConfA}, "code": {chalA.UserCode}, "decision": {"approve"},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("approve chalA = %d", rec.Code)
+	}
+
+	chalB := mustStartDeviceChallenge(t, h, "127.0.0.1:4102")
+	jar2, csrfConfB := fetchDeviceConfirmCSRF(t, h, chalB.UserCode, jar2)
+
+	getGuest := doRawWebReq(h, http.MethodGet, "http://localhost/snowy/login", nil, nil)
+	guestJar := (&http.Response{Header: getGuest.Header()}).Cookies()
+	guestCSRF := extractHiddenInput(t, getGuest.Body.String(), csrfInputRe, "_token")
+
+	sink.fail.Store(true)
+	if rec := doDeviceStartReq(t, h, "http://localhost/snowy/api/v1/auth/device", "127.0.0.1:4103", "localhost", nil); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("strict fail-closed /auth/device = %d, want 503", rec.Code)
+	}
+	if rec := doRawWebReq(h, http.MethodPost, "http://localhost/snowy/login", guestJar, url.Values{
+		"_token": {guestCSRF}, "username": {"audit-admin"}, "password": {adminPassword},
+	}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("strict fail-closed POST /snowy/login = %d, want 503", rec.Code)
+	}
+	if rec := doRawWebReq(h, http.MethodPost, "http://localhost/snowy/login/device", jar2, url.Values{
+		"_token": {csrfConfB}, "code": {chalB.UserCode}, "decision": {"approve"},
+	}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("strict fail-closed approve = %d, want 503", rec.Code)
+	}
+	if rec := doRawWebReq(h, http.MethodPost, "http://localhost/snowy/logout", jar2, url.Values{
+		"_token": {csrfConfB},
+	}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("strict fail-closed logout = %d, want 503", rec.Code)
+	}
+	tests.DoServerJSON(t, h, http.MethodPost, "/snowy/api/v1/auth/device/token", "", nil, map[string]any{
+		"device_code": chalA.DeviceCode,
+	}).AssertStatus(t, http.StatusServiceUnavailable)
+
+	// Recover sink: chalA can still be picked up once, and chalB was never approved.
+	sink.fail.Store(false)
+	tests.DoServerJSON(t, h, http.MethodPost, "/snowy/api/v1/auth/device/token", "", nil, map[string]any{
+		"device_code": chalA.DeviceCode,
+	}).AssertStatus(t, http.StatusOK)
+	tests.DoServerJSON(t, h, http.MethodPost, "/snowy/api/v1/auth/device/token", "", nil, map[string]any{
+		"device_code": chalB.DeviceCode,
+	}).AssertStatus(t, http.StatusAccepted)
+}
+
 func TestDeviceLoginStrictAuditHealthyAndFailClosedZeroSecretLeakage(t *testing.T) {
 	t.Parallel()
 
@@ -653,210 +780,49 @@ func TestDeviceLoginStrictAuditHealthyAndFailClosedZeroSecretLeakage(t *testing.
 	}
 	t.Cleanup(func() { _ = disp.Close() })
 
-	adminPassword := "StrictAuditPass-987654!"
+	const adminPassword = "StrictAuditPass-987654!"
 	srv := tests.StartServer(t,
 		tests.WithBootstrapAdmin("audit-admin", adminPassword),
 		tests.WithAudit(snowycfg.AuditConfig{Dispatcher: disp}),
 	)
 
 	// 1. Healthy strict audit: full flow records control events with zero secret leakage & zero pending-poll spam.
-	startRec := doDeviceStartReq(t, srv.Handler, "http://localhost/snowy/api/v1/auth/device", "127.0.0.1:4100", "localhost", nil)
-	if startRec.Code != http.StatusCreated {
-		t.Fatalf("start device = %d %s", startRec.Code, startRec.Body.String())
-	}
-	var started deviceStartPayload
-	if err := json.Unmarshal(startRec.Body.Bytes(), &started); err != nil {
-		t.Fatalf("decode start: %v", err)
-	}
-
+	started := mustStartDeviceChallenge(t, srv.Handler, "127.0.0.1:4100")
 	eventsBeforePending := len(sink.Events(t))
-
-	// Pending 202 poll MUST NOT emit any audit record.
-	pollPending := tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/auth/device/token", "", nil, map[string]any{
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/auth/device/token", "", nil, map[string]any{
 		"device_code": started.DeviceCode,
-	})
-	if pollPending.Code != http.StatusAccepted {
-		t.Fatalf("pending poll = %d %s, want 202", pollPending.Code, pollPending.Body.String())
-	}
+	}).AssertStatus(t, http.StatusAccepted)
 	if got := len(sink.Events(t)); got != eventsBeforePending {
 		t.Fatalf("pending 202 poll emitted %d audit events, want 0", got-eventsBeforePending)
 	}
 
-	// Browser GET /snowy/login -> POST /snowy/login (carry cookies + CSRF).
-	getLogin := doRawWebReq(srv.Handler, http.MethodGet, "http://localhost/snowy/login", nil, nil)
-	if getLogin.Code != http.StatusOK {
-		t.Fatalf("GET /snowy/login = %d", getLogin.Code)
-	}
-	jarCookies := (&http.Response{Header: getLogin.Header()}).Cookies()
-	csrf := extractHiddenInput(t, getLogin.Body.String(), csrfInputRe, "_token")
-
-	postLogin := doRawWebReq(srv.Handler, http.MethodPost, "http://localhost/snowy/login", jarCookies, url.Values{
-		"_token":   {csrf},
-		"username": {"audit-admin"},
-		"password": {adminPassword},
-		"next":     {"/snowy/login/device?code=" + started.UserCode},
-	})
-	if postLogin.Code != http.StatusFound {
-		t.Fatalf("POST /snowy/login = %d %s", postLogin.Code, postLogin.Body.String())
-	}
-	jarCookies = mergeCookies(jarCookies, (&http.Response{Header: postLogin.Header()}).Cookies())
-
-	// Browser GET /snowy/login/device?code=... -> POST /snowy/login/device (approve).
-	getConfirm := doRawWebReq(srv.Handler, http.MethodGet, "http://localhost/snowy/login/device?code="+url.QueryEscape(started.UserCode), jarCookies, nil)
-	if getConfirm.Code != http.StatusOK {
-		t.Fatalf("GET /snowy/login/device = %d %s", getConfirm.Code, getConfirm.Body.String())
-	}
-	jarCookies = mergeCookies(jarCookies, (&http.Response{Header: getConfirm.Header()}).Cookies())
-	confirmCSRF := extractHiddenInput(t, getConfirm.Body.String(), csrfInputRe, "_token")
-
+	jarCookies := mustBrowserLogin(t, srv.Handler, "audit-admin", adminPassword, "/snowy/login/device?code="+started.UserCode)
+	jarCookies, confirmCSRF := fetchDeviceConfirmCSRF(t, srv.Handler, started.UserCode, jarCookies)
 	postApprove := doRawWebReq(srv.Handler, http.MethodPost, "http://localhost/snowy/login/device", jarCookies, url.Values{
-		"_token":   {confirmCSRF},
-		"code":     {started.UserCode},
-		"decision": {"approve"},
+		"_token": {confirmCSRF}, "code": {started.UserCode}, "decision": {"approve"},
 	})
 	if postApprove.Code != http.StatusOK {
 		t.Fatalf("POST /snowy/login/device approve = %d %s", postApprove.Code, postApprove.Body.String())
 	}
 	jarCookies = mergeCookies(jarCookies, (&http.Response{Header: postApprove.Header()}).Cookies())
 
-	// CLI picks up token (200 OK).
-	pickupRec := tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/auth/device/token", "", nil, map[string]any{
-		"device_code": started.DeviceCode,
-	})
-	if pickupRec.Code != http.StatusOK {
-		t.Fatalf("pickup poll = %d %s, want 200", pickupRec.Code, pickupRec.Body.String())
-	}
 	var loginRes actions.LoginResult
-	if err := json.Unmarshal(pickupRec.Body.Bytes(), &loginRes); err != nil {
-		t.Fatalf("decode pickup result: %v", err)
-	}
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/auth/device/token", "", nil, map[string]any{
+		"device_code": started.DeviceCode,
+	}).AssertStatus(t, http.StatusOK).Decode(t, &loginRes)
 
-	// Browser logout.
 	getAfter := doRawWebReq(srv.Handler, http.MethodGet, "http://localhost/snowy/login/device", jarCookies, nil)
 	logoutCSRF := extractHiddenInput(t, getAfter.Body.String(), csrfInputRe, "_token")
-	postLogout := doRawWebReq(srv.Handler, http.MethodPost, "http://localhost/snowy/logout", jarCookies, url.Values{
+	if postLogout := doRawWebReq(srv.Handler, http.MethodPost, "http://localhost/snowy/logout", jarCookies, url.Values{
 		"_token": {logoutCSRF},
-	})
-	if postLogout.Code != http.StatusFound {
+	}); postLogout.Code != http.StatusFound {
 		t.Fatalf("POST /snowy/logout = %d", postLogout.Code)
 	}
 
-	// Inspect recorded audit events and assert zero secret leakage.
-	events := sink.Events(t)
-	var sawStart, sawWebLogin, sawApprove, sawExchangeIntent, sawExchangeOutcome, sawWebLogout bool
-	wantUID := strconv.FormatInt(loginRes.User.ID, 10)
-	for _, ev := range events {
-		switch {
-		case ev.Action == "ControlPlane.StartDeviceLogin" && ev.Stage == audit.StageOutcome && ev.StatusCode == http.StatusCreated:
-			sawStart = true
-		case ev.Action == "ControlPlane.WebLogin" && ev.Stage == audit.StageOutcome && ev.Actor.AuthType == audit.AuthTypeSession && ev.Actor.UserID == wantUID:
-			sawWebLogin = true
-		case ev.Action == "ControlPlane.ApproveDeviceLogin" && ev.Stage == audit.StageOutcome && ev.Actor.AuthType == audit.AuthTypeSession && ev.ResourceType == "token" && ev.ResourceID == loginRes.TokenInfo.TokenID:
-			sawApprove = true
-		case ev.Action == "ControlPlane.ExchangeDeviceToken" && ev.Stage == audit.StageIntent && ev.ResourceType == "token" && ev.ResourceID == loginRes.TokenInfo.TokenID:
-			sawExchangeIntent = true
-		case ev.Action == "ControlPlane.ExchangeDeviceToken" && ev.Stage == audit.StageOutcome && ev.StatusCode == http.StatusOK && ev.Actor.UserID == wantUID && ev.ResourceType == "token" && ev.ResourceID == loginRes.TokenInfo.TokenID:
-			sawExchangeOutcome = true
-		case ev.Action == "ControlPlane.WebLogout" && ev.Stage == audit.StageOutcome && ev.Actor.AuthType == audit.AuthTypeSession && ev.Actor.UserID == wantUID:
-			sawWebLogout = true
-		}
-	}
-	if !sawStart || !sawWebLogin || !sawApprove || !sawExchangeIntent || !sawExchangeOutcome || !sawWebLogout {
-		t.Fatalf("missing expected strict audit events: start=%v webLogin=%v approve=%v exIntent=%v exOutcome=%v webLogout=%v (events=%+v)",
-			sawStart, sawWebLogin, sawApprove, sawExchangeIntent, sawExchangeOutcome, sawWebLogout, events)
-	}
+	assertHealthyDeviceAuditEvents(t, sink, loginRes, adminPassword, started.DeviceCode)
 
-	rawAudit := sink.Raw()
-	for label, secret := range map[string]string{
-		"password":    adminPassword,
-		"device_code": started.DeviceCode,
-		"token":       loginRes.Token,
-	} {
-		if strings.Contains(rawAudit, secret) {
-			t.Fatalf("audit log leaked raw %s!", label)
-		}
-	}
-
-	// 2. Failing strict audit sink aborts pre-execution with 503 across login, start, approve, logout, and pickup!
-	// First start & approve a challenge while healthy, then fail sink right before pickup.
-	// Also prepare a second signed-in session to test fail-closed approve & logout.
-	getLogin2 := doRawWebReq(srv.Handler, http.MethodGet, "http://localhost/snowy/login", nil, nil)
-	jar2 := (&http.Response{Header: getLogin2.Header()}).Cookies()
-	csrf2 := extractHiddenInput(t, getLogin2.Body.String(), csrfInputRe, "_token")
-	postLogin2 := doRawWebReq(srv.Handler, http.MethodPost, "http://localhost/snowy/login", jar2, url.Values{
-		"_token":   {csrf2},
-		"username": {"audit-admin"},
-		"password": {adminPassword},
-	})
-	if postLogin2.Code != http.StatusFound {
-		t.Fatalf("second login = %d", postLogin2.Code)
-	}
-	jar2 = mergeCookies(jar2, (&http.Response{Header: postLogin2.Header()}).Cookies())
-
-	startA := doDeviceStartReq(t, srv.Handler, "http://localhost/snowy/api/v1/auth/device", "127.0.0.1:4101", "localhost", nil)
-	var chalA deviceStartPayload
-	_ = json.Unmarshal(startA.Body.Bytes(), &chalA)
-	getConfA := doRawWebReq(srv.Handler, http.MethodGet, "http://localhost/snowy/login/device?code="+url.QueryEscape(chalA.UserCode), jar2, nil)
-	jar2 = mergeCookies(jar2, (&http.Response{Header: getConfA.Header()}).Cookies())
-	csrfConfA := extractHiddenInput(t, getConfA.Body.String(), csrfInputRe, "_token")
-	if rec := doRawWebReq(srv.Handler, http.MethodPost, "http://localhost/snowy/login/device", jar2, url.Values{
-		"_token": {csrfConfA}, "code": {chalA.UserCode}, "decision": {"approve"},
-	}); rec.Code != http.StatusOK {
-		t.Fatalf("approve chalA = %d", rec.Code)
-	}
-
-	startB := doDeviceStartReq(t, srv.Handler, "http://localhost/snowy/api/v1/auth/device", "127.0.0.1:4102", "localhost", nil)
-	var chalB deviceStartPayload
-	_ = json.Unmarshal(startB.Body.Bytes(), &chalB)
-	getConfB := doRawWebReq(srv.Handler, http.MethodGet, "http://localhost/snowy/login/device?code="+url.QueryEscape(chalB.UserCode), jar2, nil)
-	jar2 = mergeCookies(jar2, (&http.Response{Header: getConfB.Header()}).Cookies())
-	csrfConfB := extractHiddenInput(t, getConfB.Body.String(), csrfInputRe, "_token")
-
-	// Prepare guest login CSRF before failing sink.
-	getGuest := doRawWebReq(srv.Handler, http.MethodGet, "http://localhost/snowy/login", nil, nil)
-	guestJar := (&http.Response{Header: getGuest.Header()}).Cookies()
-	guestCSRF := extractHiddenInput(t, getGuest.Body.String(), csrfInputRe, "_token")
-
-	// Break all audit sinks.
-	sink.fail.Store(true)
-
-	if rec := doDeviceStartReq(t, srv.Handler, "http://localhost/snowy/api/v1/auth/device", "127.0.0.1:4103", "localhost", nil); rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("strict fail-closed /auth/device = %d, want 503", rec.Code)
-	}
-	if rec := doRawWebReq(srv.Handler, http.MethodPost, "http://localhost/snowy/login", guestJar, url.Values{
-		"_token": {guestCSRF}, "username": {"audit-admin"}, "password": {adminPassword},
-	}); rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("strict fail-closed POST /snowy/login = %d, want 503", rec.Code)
-	}
-	if rec := doRawWebReq(srv.Handler, http.MethodPost, "http://localhost/snowy/login/device", jar2, url.Values{
-		"_token": {csrfConfB}, "code": {chalB.UserCode}, "decision": {"approve"},
-	}); rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("strict fail-closed approve = %d, want 503", rec.Code)
-	}
-	if rec := doRawWebReq(srv.Handler, http.MethodPost, "http://localhost/snowy/logout", jar2, url.Values{
-		"_token": {csrfConfB},
-	}); rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("strict fail-closed logout = %d, want 503", rec.Code)
-	}
-	// Pickup of already-approved chalA fails closed with 503 WITHOUT consuming the token!
-	if rec := tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/auth/device/token", "", nil, map[string]any{
-		"device_code": chalA.DeviceCode,
-	}); rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("strict fail-closed pickup = %d, want 503", rec.Code)
-	}
-
-	// Recover sink: chalA can still be picked up once, and chalB was never approved!
-	sink.fail.Store(false)
-	if rec := tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/auth/device/token", "", nil, map[string]any{
-		"device_code": chalA.DeviceCode,
-	}); rec.Code != http.StatusOK {
-		t.Fatalf("recovered pickup of chalA = %d %s, want 200", rec.Code, rec.Body.String())
-	}
-	if rec := tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/auth/device/token", "", nil, map[string]any{
-		"device_code": chalB.DeviceCode,
-	}); rec.Code != http.StatusAccepted {
-		t.Fatalf("unapproved chalB after fail-closed 503 = %d %s, want 202 pending", rec.Code, rec.Body.String())
-	}
+	// 2. Failing strict audit sink aborts pre-execution with 503 across login, start, approve, logout, and pickup.
+	verifyDeviceLoginStrictFailClosed(t, srv.Handler, sink, adminPassword)
 }
 
 func TestDeviceLoginPostDecideRateLimitedBeforeAudit(t *testing.T) {

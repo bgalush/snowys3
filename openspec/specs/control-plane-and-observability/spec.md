@@ -336,7 +336,7 @@ The Control Plane SHALL serve minimal, server-rendered, CSRF-protected HTML rout
 
 #### Scenario: Browser auth routes enforce security headers, CSRF, and safe relative redirects
 - **WHEN** a browser requests `GET /snowy/login?next=https://evil.example`, submits `POST /snowy/login` or `POST /snowy/login/device` without a valid CSRF token, or signs in and clicks "Switch account" via `POST /snowy/logout`
-- **THEN** responses carry `Cache-Control: no-store`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and strict CSP headers, unsafe external `next` URLs fall back to `/snowy`, invalid CSRF posts fail with `419`, and `POST /snowy/logout` clears the browser session
+- **THEN** responses carry `Cache-Control: no-store`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and strict CSP headers, unsafe external `next` URLs fall back to `/snowy`, invalid CSRF posts fail with `403` and `X-CSRF-Error: token-mismatch`, and `POST /snowy/logout` clears the browser session
 
 #### Scenario: Static Website and virtual-hosted S3 hosts never expose browser login routes
 - **WHEN** an HTTP client requests `GET /snowy/login` or `GET /snowy/login/device` against a configured `--website-domain`, `--website-custom-domains` host, or virtual-hosted `<bucket>.<s3-domain>` host
