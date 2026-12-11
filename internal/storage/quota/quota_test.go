@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -640,5 +642,314 @@ func TestOverwriteAtBucketByteCeiling(t *testing.T) {
 	}
 	if err := resChunked.Consume(1); !errors.Is(err, storage.ErrQuotaExceeded) {
 		t.Fatalf("Consume 101st byte on chunked overwrite err = %v, want ErrQuotaExceeded", err)
+	}
+}
+
+func TestCheckVectorsDiskFloor(t *testing.T) {
+	t.Parallel()
+
+	// Nil manager and disabled floor (DiskMinFreeBytes <= 0) are safe no-ops.
+	var nilMgr *quota.Manager
+	if err := nilMgr.CheckVectorsDiskFloor(1024); err != nil {
+		t.Fatalf("nil CheckVectorsDiskFloor err = %v, want nil", err)
+	}
+
+	called := false
+	disabledMgr := quota.NewManager(quota.Config{
+		DiskMinFreeBytes: 0,
+		VectorsDir:       t.TempDir(),
+		FreeSpaceFunc: func(string) (int64, error) {
+			called = true
+			return 0, nil
+		},
+	})
+	if err := disabledMgr.CheckVectorsDiskFloor(1024); err != nil {
+		t.Fatalf("disabled floor err = %v, want nil", err)
+	}
+	if called {
+		t.Fatal("FreeSpaceFunc should not be called when DiskMinFreeBytes <= 0")
+	}
+
+	emptyDirMgr := quota.NewManager(quota.Config{
+		DiskMinFreeBytes: 1000,
+		VectorsDir:       "   ",
+		FreeSpaceFunc: func(string) (int64, error) {
+			called = true
+			return 0, nil
+		},
+	})
+	if err := emptyDirMgr.CheckVectorsDiskFloor(1024); err != nil {
+		t.Fatalf("empty VectorsDir err = %v, want nil", err)
+	}
+	if called {
+		t.Fatal("FreeSpaceFunc should not be called when VectorsDir is empty")
+	}
+
+	// Existing VectorsDir checks directly against VectorsDir.
+	existingDir := filepath.Join(t.TempDir(), "vectors")
+	if err := os.MkdirAll(existingDir, 0o700); err != nil {
+		t.Fatalf("mkdir existingDir: %v", err)
+	}
+	var gotDir string
+	freeAvail := int64(1600)
+	mgr := quota.NewManager(quota.Config{
+		DiskMinFreeBytes: 1000,
+		VectorsDir:       existingDir,
+		FreeSpaceFunc: func(dir string) (int64, error) {
+			gotDir = dir
+			return freeAvail, nil
+		},
+	})
+
+	if err := mgr.CheckVectorsDiskFloor(600); err != nil {
+		t.Fatalf("CheckVectorsDiskFloor(600) with 600 headroom err = %v, want nil", err)
+	}
+	if gotDir != existingDir {
+		t.Fatalf("checked dir = %q, want %q", gotDir, existingDir)
+	}
+	if err := mgr.CheckVectorsDiskFloor(601); !errors.Is(err, storage.ErrInsufficientStorage) {
+		t.Fatalf("CheckVectorsDiskFloor(601) err = %v, want ErrInsufficientStorage", err)
+	}
+
+	freeAvail = 1000 // at floor -> rejects even 0-byte write
+	if err := mgr.CheckVectorsDiskFloor(0); !errors.Is(err, storage.ErrInsufficientStorage) {
+		t.Fatalf("CheckVectorsDiskFloor(0) at floor err = %v, want ErrInsufficientStorage", err)
+	}
+	freeAvail = 500 // below floor
+	if err := mgr.CheckVectorsDiskFloor(10); !errors.Is(err, storage.ErrInsufficientStorage) {
+		t.Fatalf("CheckVectorsDiskFloor(10) below floor err = %v, want ErrInsufficientStorage", err)
+	}
+
+	// Non-existent lazy VectorsDir walks up to nearest existing ancestor directory.
+	base := t.TempDir()
+	lazyNested := filepath.Join(base, "sub", "vectors")
+	var lazyCheckedDir string
+	lazyFree := int64(2000)
+	lazyMgr := quota.NewManager(quota.Config{
+		DiskMinFreeBytes: 1000,
+		VectorsDir:       lazyNested,
+		FreeSpaceFunc: func(dir string) (int64, error) {
+			lazyCheckedDir = dir
+			return lazyFree, nil
+		},
+	})
+	if err := lazyMgr.CheckVectorsDiskFloor(1000); err != nil {
+		t.Fatalf("lazy CheckVectorsDiskFloor(1000) err = %v, want nil", err)
+	}
+	if lazyCheckedDir != base {
+		t.Fatalf("lazy checked dir = %q, want ancestor %q", lazyCheckedDir, base)
+	}
+	if _, err := os.Stat(filepath.Join(base, "sub")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("CheckVectorsDiskFloor must not create lazy VectorsDir, stat err = %v", err)
+	}
+
+	lazyFree = 999
+	if err := lazyMgr.CheckVectorsDiskFloor(0); !errors.Is(err, storage.ErrInsufficientStorage) {
+		t.Fatalf("lazy CheckVectorsDiskFloor under floor err = %v, want ErrInsufficientStorage", err)
+	}
+
+	// Real layout.FreeSpace works on a non-existent lazy VectorsDir by falling back to existing parent.
+	realMgr := quota.NewManager(quota.Config{
+		DiskMinFreeBytes: 1,
+		VectorsDir:       filepath.Join(t.TempDir(), "vectors"),
+	})
+	if err := realMgr.CheckVectorsDiskFloor(1); err != nil {
+		t.Fatalf("real lazy CheckVectorsDiskFloor(1) err = %v, want nil", err)
+	}
+	if err := realMgr.CheckVectorsDiskFloor(math.MaxInt64); !errors.Is(err, storage.ErrInsufficientStorage) {
+		t.Fatalf("real lazy CheckVectorsDiskFloor(MaxInt64) err = %v, want ErrInsufficientStorage", err)
+	}
+
+	// FreeSpaceFunc errors are wrapped and propagated.
+	fsErr := errors.New("statfs failed")
+	errMgr := quota.NewManager(quota.Config{
+		DiskMinFreeBytes: 1000,
+		VectorsDir:       base,
+		FreeSpaceFunc: func(string) (int64, error) {
+			return 0, fsErr
+		},
+	})
+	if err := errMgr.CheckVectorsDiskFloor(10); !errors.Is(err, fsErr) {
+		t.Fatalf("CheckVectorsDiskFloor error propagation = %v, want %v", err, fsErr)
+	}
+}
+
+func TestVectorMemoryQuotaAndSharedPoolInteraction(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Nil manager safety.
+	var nilMgr *quota.Manager
+	if err := nilMgr.ReserveVectorMemory(100, nil); err != nil {
+		t.Fatalf("nil ReserveVectorMemory err = %v, want nil", err)
+	}
+	nilMgr.ReleaseVectorMemory(100)
+	if got := nilMgr.VectorMemoryBytes(); got != 0 {
+		t.Fatalf("nil VectorMemoryBytes = %d, want 0", got)
+	}
+
+	// Unlimited MemoryMaxBytes still tracks vector memory accurately and clamps releases at 0.
+	unlimited := quota.NewManager(quota.Config{})
+	if err := unlimited.ReserveVectorMemory(250, nil); err != nil {
+		t.Fatalf("unlimited ReserveVectorMemory err = %v", err)
+	}
+	if err := unlimited.ReserveVectorMemory(0, nil); err != nil {
+		t.Fatalf("unlimited ReserveVectorMemory(0) err = %v", err)
+	}
+	if err := unlimited.ReserveVectorMemory(-10, nil); err != nil {
+		t.Fatalf("unlimited ReserveVectorMemory(-10) err = %v", err)
+	}
+	if got := unlimited.VectorMemoryBytes(); got != 250 {
+		t.Fatalf("unlimited VectorMemoryBytes = %d, want 250", got)
+	}
+	unlimited.ReleaseVectorMemory(-5) // no-op
+	if got := unlimited.VectorMemoryBytes(); got != 250 {
+		t.Fatalf("VectorMemoryBytes after negative release = %d, want 250", got)
+	}
+	unlimited.ReleaseVectorMemory(400) // clamps to 0
+	if got := unlimited.VectorMemoryBytes(); got != 0 {
+		t.Fatalf("VectorMemoryBytes after over-release = %d, want 0", got)
+	}
+
+	// Shared MemoryMaxBytes pool between S3 memory uploads and ephemeral vector indexes.
+	const capBytes = int64(1000)
+	var committedObjMem atomic.Int64
+	committedObjMem.Store(300)
+	objMemFn := func() int64 { return committedObjMem.Load() }
+
+	mgr := quota.NewManager(quota.Config{
+		MemoryMaxBytes: capBytes,
+	})
+	memSnap := func(context.Context) (quota.Snapshot, error) {
+		return quota.Snapshot{GlobalMemUsed: committedObjMem.Load()}, nil
+	}
+
+	// Reserve 400B for vectors -> total committed = 300 obj + 400 vec = 700 / 1000.
+	if err := mgr.ReserveVectorMemory(400, objMemFn); err != nil {
+		t.Fatalf("ReserveVectorMemory(400) err = %v", err)
+	}
+	if got := mgr.VectorMemoryBytes(); got != 400 {
+		t.Fatalf("VectorMemoryBytes = %d, want 400", got)
+	}
+
+	// S3 memory Reserve sees committed vector memory: 301B fails, 250B succeeds.
+	if _, err := mgr.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      1,
+		StorageType:   storage.StorageMemory,
+		ContentLength: 301,
+	}, memSnap); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("S3 memory Reserve(301) with 300 obj + 400 vec err = %v, want ErrQuotaExceeded", err)
+	}
+	inFlightRes, err := mgr.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      1,
+		StorageType:   storage.StorageMemory,
+		ContentLength: 250,
+	}, memSnap)
+	if err != nil {
+		t.Fatalf("S3 memory Reserve(250) err = %v", err)
+	}
+	defer inFlightRes.Release()
+
+	// While 250B S3 upload is in-flight (300 + 400 + 250 = 950 / 1000):
+	// 51B vector reservation fails without mutating VectorMemoryBytes (no eviction).
+	if err := mgr.ReserveVectorMemory(51, objMemFn); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("ReserveVectorMemory(51) over cap err = %v, want ErrQuotaExceeded", err)
+	}
+	if got := mgr.VectorMemoryBytes(); got != 400 {
+		t.Fatalf("VectorMemoryBytes mutated on rejection = %d, want 400", got)
+	}
+
+	// Exact ceiling (50B) succeeds -> 300 + 450 + 250 = 1000 / 1000.
+	if err := mgr.ReserveVectorMemory(50, objMemFn); err != nil {
+		t.Fatalf("ReserveVectorMemory(50) at exact ceiling err = %v", err)
+	}
+	if got := mgr.VectorMemoryBytes(); got != 450 {
+		t.Fatalf("VectorMemoryBytes = %d, want 450", got)
+	}
+
+	// Unknown-length S3 memory Consume and ConsumePhysical must also see vectorMemBytes.
+	chunkedRes, err := mgr.Reserve(ctx, quota.ReserveRequest{
+		BucketID:      1,
+		StorageType:   storage.StorageMemory,
+		ContentLength: -1,
+	}, memSnap)
+	if err != nil {
+		t.Fatalf("Reserve unknown-length memory err = %v", err)
+	}
+	defer chunkedRes.Release()
+	if err := chunkedRes.Consume(1); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("chunked Consume(1) at ceiling err = %v, want ErrQuotaExceeded", err)
+	}
+	if err := chunkedRes.ConsumePhysical(1); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("chunked ConsumePhysical(1) at ceiling err = %v, want ErrQuotaExceeded", err)
+	}
+
+	// Releasing 200B of vector memory frees headroom for both S3 uploads and new vectors.
+	mgr.ReleaseVectorMemory(200)
+	if got := mgr.VectorMemoryBytes(); got != 250 {
+		t.Fatalf("VectorMemoryBytes after Release(200) = %d, want 250", got)
+	}
+	if err := chunkedRes.Consume(150); err != nil {
+		t.Fatalf("chunked Consume(150) after vector release err = %v", err)
+	}
+	if err := chunkedRes.ConsumePhysical(50); err != nil {
+		t.Fatalf("chunked ConsumePhysical(50) after vector release err = %v", err)
+	}
+	if err := chunkedRes.Consume(1); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("chunked Consume(1) back at ceiling err = %v, want ErrQuotaExceeded", err)
+	}
+
+	// Concurrent race between vector memory reservations and S3 memory reservations under a shared cap.
+	raceMgr := quota.NewManager(quota.Config{MemoryMaxBytes: 100})
+	emptyMemSnap := func(context.Context) (quota.Snapshot, error) {
+		return quota.Snapshot{}, nil
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var vecWins atomic.Int32
+	var objWins atomic.Int32
+	var objHeld []*quota.Reservation
+	var objMu sync.Mutex
+
+	for range 10 {
+		wg.Go(func() {
+			<-start
+			if err := raceMgr.ReserveVectorMemory(25, func() int64 { return 0 }); err == nil {
+				vecWins.Add(1)
+			}
+		})
+		wg.Go(func() {
+			<-start
+			res, err := raceMgr.Reserve(ctx, quota.ReserveRequest{
+				BucketID:      2,
+				StorageType:   storage.StorageMemory,
+				ContentLength: 25,
+			}, emptyMemSnap)
+			if err == nil {
+				objWins.Add(1)
+				objMu.Lock()
+				objHeld = append(objHeld, res)
+				objMu.Unlock()
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	totalWins := vecWins.Load() + objWins.Load()
+	if totalWins != 4 {
+		t.Fatalf("concurrent shared-cap total wins = %d (vec=%d obj=%d), want 4", totalWins, vecWins.Load(), objWins.Load())
+	}
+	_, _, memInFlight := raceMgr.InFlightBytes()
+	if raceMgr.VectorMemoryBytes()+memInFlight != 100 {
+		t.Fatalf("VectorMemoryBytes(%d) + inFlightMem(%d) = %d, want 100",
+			raceMgr.VectorMemoryBytes(), memInFlight, raceMgr.VectorMemoryBytes()+memInFlight)
+	}
+	for _, r := range objHeld {
+		r.Release()
+	}
+	raceMgr.ReleaseVectorMemory(raceMgr.VectorMemoryBytes())
+	if raceMgr.VectorMemoryBytes() != 0 {
+		t.Fatalf("VectorMemoryBytes after cleanup = %d, want 0", raceMgr.VectorMemoryBytes())
 	}
 }

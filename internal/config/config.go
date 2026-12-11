@@ -22,6 +22,7 @@ type StorageConfig struct {
 	CASDir                  string
 	BucketsDir              string
 	BackupDir               string
+	VectorsDir              string
 	DefaultBucketType       storage.StorageType
 	MemoryMaxBytes          int64
 	DiskMaxBytes            int64

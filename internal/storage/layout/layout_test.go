@@ -29,8 +29,15 @@ func TestResolveRelativeAndSplitVolumes(t *testing.T) {
 	if dirs.LockPath() != filepath.Join(wantData, "db", "snowy.lock") {
 		t.Fatalf("LockPath = %q, want %q", dirs.LockPath(), filepath.Join(wantData, "db", "snowy.lock"))
 	}
+	if dirs.VectorsDir != filepath.Join(wantData, "vectors") {
+		t.Fatalf("VectorsDir = %q, want %q", dirs.VectorsDir, filepath.Join(wantData, "vectors"))
+	}
+	if dirs.VectorsDBPath() != filepath.Join(wantData, "vectors", "vectors.sqlite") {
+		t.Fatalf("VectorsDBPath = %q, want %q", dirs.VectorsDBPath(), filepath.Join(wantData, "vectors", "vectors.sqlite"))
+	}
 
 	nvmeDB := filepath.Join(base, "nvme", "db")
+	nvmeVectors := filepath.Join(base, "nvme", "vectors")
 	nasCAS := filepath.Join(base, "nas", "cas")
 	nasBuckets := filepath.Join(base, "nas", "buckets")
 	nasBackups := filepath.Join(base, "nas", "backups")
@@ -41,6 +48,7 @@ func TestResolveRelativeAndSplitVolumes(t *testing.T) {
 		CASDir:     nasCAS,
 		BucketsDir: nasBuckets,
 		BackupDir:  nasBackups,
+		VectorsDir: "./nvme/vectors",
 	})
 	if err != nil {
 		t.Fatalf("Resolve split: %v", err)
@@ -49,12 +57,21 @@ func TestResolveRelativeAndSplitVolumes(t *testing.T) {
 	if split.DBDir != nvmeDB {
 		t.Fatalf("DBDir = %q, want %q", split.DBDir, nvmeDB)
 	}
+	if split.VectorsDir != nvmeVectors {
+		t.Fatalf("VectorsDir = %q, want %q", split.VectorsDir, nvmeVectors)
+	}
+	if split.VectorsDBPath() != filepath.Join(nvmeVectors, "vectors.sqlite") {
+		t.Fatalf("split VectorsDBPath = %q, want %q", split.VectorsDBPath(), filepath.Join(nvmeVectors, "vectors.sqlite"))
+	}
 	if split.CASDir != nasCAS || split.BucketsDir != nasBuckets || split.BackupDir != nasBackups {
 		t.Fatalf("unexpected split dirs: %+v", split)
 	}
 
 	if err := split.Ensure(); err != nil {
 		t.Fatalf("Ensure: %v", err)
+	}
+	if _, err := os.Stat(split.VectorsDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Ensure must keep VectorsDir lazy, stat err = %v", err)
 	}
 	for _, dir := range []string{split.DBDir, split.CASBlobsDir(), split.CASStagingDir(), split.BucketsDir, split.BackupDir} {
 		info, err := os.Stat(dir)
@@ -287,5 +304,152 @@ func TestLayoutVersionMarkerInitValidateAndDowngradeGuard(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, layout.VersionMarkerFile)); err != nil {
 			t.Fatalf("expected version marker in %s: %v", dir, err)
 		}
+	}
+}
+
+func TestVectorsDirLazyInitAndVersionValidation(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	dirs, err := layout.Resolve(layout.Options{DataDir: base})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+
+	wantVectorsDir := filepath.Join(base, "vectors")
+	if dirs.VectorsDir != wantVectorsDir {
+		t.Fatalf("VectorsDir = %q, want %q", dirs.VectorsDir, wantVectorsDir)
+	}
+	if dirs.VectorsDBPath() != filepath.Join(wantVectorsDir, "vectors.sqlite") {
+		t.Fatalf("VectorsDBPath = %q, want %q", dirs.VectorsDBPath(), filepath.Join(wantVectorsDir, "vectors.sqlite"))
+	}
+
+	// ValidateVersion and Ensure must succeed without creating vectors/.
+	if err := dirs.ValidateVersion(); err != nil {
+		t.Fatalf("ValidateVersion before Ensure: %v", err)
+	}
+	if err := dirs.Ensure(); err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	if _, err := os.Stat(dirs.VectorsDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Ensure created VectorsDir eagerly, stat err = %v", err)
+	}
+	for _, dir := range dirs.VersionMarkerDirs() {
+		if dir == dirs.VectorsDir {
+			t.Fatalf("VersionMarkerDirs() unexpectedly included nonexistent VectorsDir %q", dir)
+		}
+	}
+
+	// EnsureVectorsDir lazily creates vectors/ (0700) and stamps 0600 {"version":1}\n.
+	if err := dirs.EnsureVectorsDir(); err != nil {
+		t.Fatalf("EnsureVectorsDir: %v", err)
+	}
+	dirInfo, err := os.Stat(dirs.VectorsDir)
+	if err != nil {
+		t.Fatalf("stat VectorsDir: %v", err)
+	}
+	if !dirInfo.IsDir() {
+		t.Fatalf("VectorsDir is not a directory")
+	}
+	if runtime.GOOS != "windows" && dirInfo.Mode().Perm() != layout.DirMode {
+		t.Fatalf("VectorsDir perm = %#o, want %#o", dirInfo.Mode().Perm(), layout.DirMode)
+	}
+
+	markerPath := filepath.Join(dirs.VectorsDir, layout.VersionMarkerFile)
+	raw, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatalf("read vectors marker: %v", err)
+	}
+	if string(raw) != "{\"version\":1}\n" {
+		t.Fatalf("vectors marker = %q, want %q", string(raw), "{\"version\":1}\n")
+	}
+	if runtime.GOOS != "windows" {
+		markerInfo, err := os.Stat(markerPath)
+		if err != nil {
+			t.Fatalf("stat vectors marker: %v", err)
+		}
+		if markerInfo.Mode().Perm() != layout.FileMode {
+			t.Fatalf("vectors marker perm = %#o, want %#o", markerInfo.Mode().Perm(), layout.FileMode)
+		}
+	}
+
+	// Once VectorsDir exists, VersionMarkerDirs() includes it and repeated calls stay idempotent.
+	var foundVectors bool
+	for _, dir := range dirs.VersionMarkerDirs() {
+		if dir == dirs.VectorsDir {
+			foundVectors = true
+		}
+	}
+	if !foundVectors {
+		t.Fatalf("VersionMarkerDirs() = %v, want to include existing VectorsDir %q", dirs.VersionMarkerDirs(), dirs.VectorsDir)
+	}
+	if err := dirs.EnsureVectorsDir(); err != nil {
+		t.Fatalf("second EnsureVectorsDir: %v", err)
+	}
+	if err := dirs.ValidateVersion(); err != nil {
+		t.Fatalf("ValidateVersion with v1 vectors marker: %v", err)
+	}
+
+	// Future layout version in vectors/.snowy-layout-version fails fast everywhere.
+	if err := os.WriteFile(markerPath, []byte("{\"version\":2}\n"), 0o600); err != nil {
+		t.Fatalf("write v2 vectors marker: %v", err)
+	}
+	if err := dirs.ValidateVersion(); !errors.Is(err, layout.ErrUnsupportedLayoutVersion) {
+		t.Fatalf("ValidateVersion(vectors v2) err = %v, want ErrUnsupportedLayoutVersion", err)
+	}
+	if err := dirs.Ensure(); !errors.Is(err, layout.ErrUnsupportedLayoutVersion) {
+		t.Fatalf("Ensure(vectors v2) err = %v, want ErrUnsupportedLayoutVersion", err)
+	}
+	if err := dirs.EnsureVectorsDir(); !errors.Is(err, layout.ErrUnsupportedLayoutVersion) {
+		t.Fatalf("EnsureVectorsDir(vectors v2) err = %v, want ErrUnsupportedLayoutVersion", err)
+	}
+
+	// Malformed marker in vectors/ fails with ErrInvalidLayoutVersion.
+	if err := os.WriteFile(markerPath, []byte("{bad"), 0o600); err != nil {
+		t.Fatalf("write bad vectors marker: %v", err)
+	}
+	if err := dirs.ValidateVersion(); !errors.Is(err, layout.ErrInvalidLayoutVersion) {
+		t.Fatalf("ValidateVersion(vectors bad) err = %v, want ErrInvalidLayoutVersion", err)
+	}
+
+	// Empty VectorsDir is rejected cleanly by EnsureVectorsDir.
+	if err := (layout.Dirs{}).EnsureVectorsDir(); err == nil {
+		t.Fatal("EnsureVectorsDir on empty Dirs = nil, want error")
+	}
+
+	// Explicit override on a split volume: EnsureVectorsDir creates and stamps the override path,
+	// and if parent DataDir holds v2, EnsureVectorsDir fails fast before creating nested vectors/.
+	v2Data := t.TempDir()
+	if err := os.WriteFile(filepath.Join(v2Data, layout.VersionMarkerFile), []byte("{\"version\":2}\n"), 0o600); err != nil {
+		t.Fatalf("write v2 data marker: %v", err)
+	}
+	nestedDirs, err := layout.Resolve(layout.Options{DataDir: v2Data})
+	if err != nil {
+		t.Fatalf("Resolve v2Data: %v", err)
+	}
+	if err := nestedDirs.EnsureVectorsDir(); !errors.Is(err, layout.ErrUnsupportedLayoutVersion) {
+		t.Fatalf("EnsureVectorsDir under v2 DataDir err = %v, want ErrUnsupportedLayoutVersion", err)
+	}
+	if _, err := os.Stat(nestedDirs.VectorsDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("EnsureVectorsDir should not create VectorsDir under v2 DataDir, stat err = %v", err)
+	}
+
+	// Explicit split override independent of v2Data succeeds cleanly.
+	splitOverride := filepath.Join(t.TempDir(), "nvme-vectors")
+	splitDirs, err := layout.Resolve(layout.Options{
+		DataDir:    v2Data,
+		VectorsDir: splitOverride,
+	})
+	if err != nil {
+		t.Fatalf("Resolve splitOverride: %v", err)
+	}
+	if splitDirs.VectorsDir != splitOverride {
+		t.Fatalf("splitDirs.VectorsDir = %q, want %q", splitDirs.VectorsDir, splitOverride)
+	}
+	if err := splitDirs.EnsureVectorsDir(); err != nil {
+		t.Fatalf("EnsureVectorsDir(splitOverride): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(splitOverride, layout.VersionMarkerFile)); err != nil {
+		t.Fatalf("expected marker in splitOverride: %v", err)
 	}
 }
