@@ -2,11 +2,14 @@ package server_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/bgalush/snowys3/internal/server"
 	"github.com/bgalush/snowys3/internal/storage"
@@ -113,5 +116,114 @@ func TestServerStartupRejectsUnsupportedVectorsLayoutVersion(t *testing.T) {
 	)
 	if !errors.Is(err, layout.ErrUnsupportedLayoutVersion) {
 		t.Fatalf("server.New with vectors layout v2 err = %v, want layout.ErrUnsupportedLayoutVersion", err)
+	}
+}
+
+func pinExternalSQLiteReadLock(t *testing.T, dbPath, query string) func() {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath)+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open external reader %s: %v", dbPath, err)
+	}
+	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("begin read tx %s: %v", dbPath, err)
+	}
+	var n int
+	if err := tx.QueryRowContext(context.Background(), query).Scan(&n); err != nil {
+		_ = tx.Rollback()
+		_ = db.Close()
+		t.Fatalf("pin read mark %s: %v", dbPath, err)
+	}
+	return func() {
+		_ = tx.Rollback()
+		_ = db.Close()
+	}
+}
+
+func TestServerCleanShutdownSucceedsWithExternalWALReaders(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	srv := tests.StartServer(t,
+		tests.WithDev(true),
+		tests.WithDataDir(filepath.Join(base, "data")),
+		tests.WithConfig(func(cfg *server.Config) {
+			cfg.Storage.VectorsDir = filepath.Join(base, "vectors")
+			cfg.HTTP.ShutdownTimeout = 5 * time.Second
+			cfg.Maintenance.DisableBackgroundWorkers = true
+		}),
+	)
+
+	appCtx := srv.App.Context(context.Background())
+	svc := services.From(appCtx)
+	bkt, err := svc.Store.CreateBucket(appCtx, storage.CreateBucketInput{
+		Name:        "litestream-docs",
+		StorageType: storage.StorageCAS,
+	})
+	if err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	bktRef := vectors.BucketRef{ID: bkt.ID, Name: bkt.Name, StorageType: storage.StorageCAS}
+	seedVectorIndexWithTwoItems(t, appCtx, svc.Vectors, bktRef)
+
+	// Hold external read-only SQLite transactions on both databases to simulate
+	// a WAL-tailing sidecar like Litestream holding read marks during shutdown.
+	releaseMain := pinExternalSQLiteReadLock(t, srv.Dirs.DBPath(), "SELECT COUNT(*) FROM buckets")
+	defer releaseMain()
+	releaseVec := pinExternalSQLiteReadLock(t, srv.Dirs.VectorsDBPath(), "SELECT COUNT(*) FROM vector_indexes")
+	defer releaseVec()
+
+	// Commit additional writes while external readers hold older WAL snapshots.
+	if _, err := svc.Store.CreateBucket(appCtx, storage.CreateBucketInput{
+		Name:        "litestream-docs-2",
+		StorageType: storage.StorageCAS,
+	}); err != nil {
+		t.Fatalf("CreateBucket(2): %v", err)
+	}
+	if _, err := svc.Vectors.PutVectors(appCtx, bktRef, "default", []vectors.VectorInput{
+		{Key: "extra-item", Vector: []float32{0, 0, 1}},
+	}); err != nil {
+		t.Fatalf("PutVectors(extra): %v", err)
+	}
+
+	start := time.Now()
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close with active external WAL readers failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("srv.Close stalled for %v behind external WAL readers", elapsed)
+	}
+
+	// Release external readers and confirm reopening sees all committed main-DB and vector writes intact.
+	releaseMain()
+	releaseVec()
+
+	mainCheckDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(srv.Dirs.DBPath())+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("reopen snowy.sqlite: %v", err)
+	}
+	var bucketCount int
+	err = mainCheckDB.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM buckets WHERE name IN ('litestream-docs', 'litestream-docs-2')").Scan(&bucketCount)
+	_ = mainCheckDB.Close()
+	if err != nil {
+		t.Fatalf("query recovered buckets: %v", err)
+	}
+	if bucketCount != 2 {
+		t.Fatalf("recovered buckets count = %d, want 2 (litestream-docs, litestream-docs-2)", bucketCount)
+	}
+
+	checkMgr, err := vectors.NewManager(vectors.Config{VectorsDBPath: srv.Dirs.VectorsDBPath()})
+	if err != nil {
+		t.Fatalf("reopen vectors.sqlite: %v", err)
+	}
+	items, err := checkMgr.ListItems(context.Background(), bktRef, "default", vectors.ListItemsInput{})
+	_ = checkMgr.Close(context.Background())
+	if err != nil {
+		t.Fatalf("ListItems after shutdown: %v", err)
+	}
+	if len(items.Items) != 3 {
+		t.Fatalf("recovered vectors count = %d, want 3", len(items.Items))
 	}
 }

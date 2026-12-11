@@ -5,6 +5,7 @@ golangci-lint = "2.15.0"
 hugo-extended = "0.166.0"
 jq = "1.8.2"
 lefthook = "2.3.1"
+litestream = "0.5.20"
 node = "24"
 "npm:@fission-ai/openspec" = "2.3.0"
 python = "3.12"
@@ -73,6 +74,11 @@ run = "govulncheck ./..."
 description = "Run Tigris S3 API compatibility ratchet suite (cas)"
 depends = ["build"]
 run = "./tests/conformance/run_tigris.sh"
+
+[tasks."conformance:litestream"]
+description = "Run Litestream SQLite replication and snowy restore E2E suite (SnowyS3 -> Litestream -> SnowyS3)"
+depends = ["build"]
+run = "./tests/conformance/run_litestream.sh"
 
 [tasks."conformance:ceph:cas"]
 description = "Run Ceph s3-tests conformance suite against cas backend"

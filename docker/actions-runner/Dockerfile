@@ -64,4 +64,5 @@ RUN cd /tmp \
     && node --version \
     && python3 --version \
     && hugo version \
+    && litestream version \
     && test -x /home/runner/.local/bin/tigris-s3-compat

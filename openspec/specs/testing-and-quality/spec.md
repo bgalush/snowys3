@@ -38,6 +38,13 @@ Pull request CI SHALL boot `snowy serve --dev` with `SNOWY_SERVER_DEFAULT_BUCKET
 - **WHEN** a change breaks an S3 operation listed in the committed conformance pass-list on `cas`
 - **THEN** the PR compatibility gate exits non-zero and names the regressed test
 
+### Requirement: Litestream SQLite Replication and Restore End-to-End Verification
+Pull request CI SHALL run `tests/conformance/run_litestream.sh` (`mise run conformance:litestream`) against the compiled `snowy` binary with pinned `litestream` (`mise.toml`) and a second `snowy serve --dev` S3 target, verifying live `snowy.sqlite`/`vectors.sqlite` replication, `VACUUM INTO` coexistence, exit-0 shutdown under WAL locks, `litestream restore` → `snowy restore` reconciliation, TXID PITR rollback/resume, and lazy `vectors.sqlite` pickup.
+
+#### Scenario: Litestream replicates SnowyS3 to SnowyS3 and restores through snowy restore
+- **WHEN** `tests/conformance/run_litestream.sh` replicates a persistent `snowy serve` node (`cas` with `SSE-S3` and versioning, `filetree`, and `vectors`) to a second `snowy serve --dev` target, wipes the primary SQLite databases with simulated `filetree` drift, restores via `litestream restore -integrity-check full` into `snowy restore`, and verifies TXID PITR rollback plus lazy `vectors/vectors.sqlite` pickup
+- **THEN** all three end-to-end scenarios pass with isolated `HOME`/`XDG_CONFIG_HOME` directories and clean exit-0 server shutdowns under active Litestream WAL locks
+
 ### Requirement: Mandatory Fuzz Targets and Scheduled Fuzzing
 Security-critical parsers and recovery entrypoints—naming, `SafePath`, SigV4/`aws-chunked`, `Range`, copy/rename sources, `X-Forwarded-*`, S3 XML/POST policies, `internal/restore`, `internal/filetreescan`, `internal/webhook`, and `internal/vectors` filter SQL compilation—MUST have native Go `FuzzXxx(f *testing.F)` targets whose seeds run on `go test ./...` and execute under scheduled CI fuzzing (`set -o pipefail` with crasher upload).
 
