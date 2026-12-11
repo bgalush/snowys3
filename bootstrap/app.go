@@ -732,12 +732,6 @@ func MigrateSQLiteFile(ctx context.Context, dbPath string) error {
 	return tightenSQLiteSidecars(cleanPath)
 }
 
-type walCheckpointResult struct {
-	Busy         int `db:"busy"`
-	Log          int `db:"log"`
-	Checkpointed int `db:"checkpointed"`
-}
-
 // CheckpointWAL executes PRAGMA wal_checkpoint(TRUNCATE) on app's SQLite database
 // so offline copies of snowy.sqlite taken after clean shutdown do not depend on
 // uncheckpointed -wal/-shm sidecars. A short busy timeout bounds how long shutdown
@@ -746,20 +740,11 @@ func CheckpointWAL(ctx context.Context, app *laravel.App) error {
 	if app == nil {
 		return nil
 	}
-	appCtx := app.Context(ctx)
-	if connDB := db.From(appCtx); connDB != nil {
-		if pool := connDB.Pool(); pool != nil {
-			return sqlitex.CheckpointWALTruncate(ctx, pool, sqlitex.ShutdownWALCheckpointBusyTimeout)
-		}
+	connDB := db.From(app.Context(ctx))
+	if connDB == nil || connDB.Pool() == nil {
+		return errors.New("wal_checkpoint(TRUNCATE): sqlite connection pool unavailable")
 	}
-	res, err := db.SelectOne[walCheckpointResult](appCtx, "PRAGMA wal_checkpoint(TRUNCATE)")
-	if err != nil {
-		return err
-	}
-	if res.Busy != 0 {
-		return fmt.Errorf("%w (%d/%d frames checkpointed)", sqlitex.ErrWALCheckpointBusy, res.Checkpointed, res.Log)
-	}
-	return nil
+	return sqlitex.CheckpointWALTruncate(ctx, connDB.Pool(), sqlitex.ShutdownWALCheckpointBusyTimeout)
 }
 
 func RunWorker(ctx context.Context, app *laravel.App, concurrency int) error {

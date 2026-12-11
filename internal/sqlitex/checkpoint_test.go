@@ -24,6 +24,10 @@ func TestCheckpointWALTruncate_IdleAndBusyExternalReader(t *testing.T) {
 		t.Fatalf("open writer db: %v", err)
 	}
 	defer func() { _ = writerDB.Close() }()
+	// Pin to a single connection so the post-checkpoint PRAGMA busy_timeout check
+	// inspects the exact connection returned to the pool by CheckpointWALTruncate.
+	writerDB.SetMaxOpenConns(1)
+	writerDB.SetMaxIdleConns(1)
 
 	ctx := context.Background()
 	if _, err := writerDB.ExecContext(ctx, "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)"); err != nil {

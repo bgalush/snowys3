@@ -196,9 +196,23 @@ func TestServerCleanShutdownSucceedsWithExternalWALReaders(t *testing.T) {
 		t.Fatalf("srv.Close stalled for %v behind external WAL readers", elapsed)
 	}
 
-	// Release external readers and confirm reopening sees all committed vector writes intact.
+	// Release external readers and confirm reopening sees all committed main-DB and vector writes intact.
 	releaseMain()
 	releaseVec()
+
+	mainCheckDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(srv.Dirs.DBPath())+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("reopen snowy.sqlite: %v", err)
+	}
+	var bucketCount int
+	err = mainCheckDB.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM buckets WHERE name IN ('litestream-docs', 'litestream-docs-2')").Scan(&bucketCount)
+	_ = mainCheckDB.Close()
+	if err != nil {
+		t.Fatalf("query recovered buckets: %v", err)
+	}
+	if bucketCount != 2 {
+		t.Fatalf("recovered buckets count = %d, want 2 (litestream-docs, litestream-docs-2)", bucketCount)
+	}
 
 	checkMgr, err := vectors.NewManager(vectors.Config{VectorsDBPath: srv.Dirs.VectorsDBPath()})
 	if err != nil {

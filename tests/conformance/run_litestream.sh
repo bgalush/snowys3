@@ -81,11 +81,30 @@ LITESTREAM_PID=""
 LAZY_PRIMARY_PID=""
 LAZY_LS_PID=""
 
+wait_pid_exit() {
+	local pid="$1"
+	local timeout_secs="${2:-15}"
+	local deadline=$(( $(date +%s) + timeout_secs ))
+	while kill -0 "$pid" 2>/dev/null; do
+		if (( $(date +%s) >= deadline )); then
+			echo "ERROR: process ${pid} did not exit within ${timeout_secs}s; sending SIGKILL" >&2
+			kill -KILL "$pid" 2>/dev/null || true
+			wait "$pid" 2>/dev/null || true
+			return 124
+		fi
+		sleep 0.1
+	done
+	local rc=0
+	wait "$pid" || rc=$?
+	return "$rc"
+}
+
 stop_pid() {
 	local pid="$1"
+	local timeout_secs="${2:-15}"
 	if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
 		kill -TERM "$pid" 2>/dev/null || true
-		wait "$pid" 2>/dev/null || true
+		wait_pid_exit "$pid" "$timeout_secs" || true
 	fi
 }
 
@@ -110,12 +129,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
-pick_free_port() {
-	"$PYTHON_BIN" - <<'PY'
-import socket
-with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-    s.bind(("127.0.0.1", 0))
-    print(s.getsockname()[1])
+pick_free_ports() {
+	"$PYTHON_BIN" - "$1" <<'PY'
+import socket, sys
+count = int(sys.argv[1])
+socks = []
+try:
+    for _ in range(count):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        socks.append(s)
+    print(" ".join(str(s.getsockname()[1]) for s in socks))
+finally:
+    for s in socks:
+        s.close()
 PY
 }
 
@@ -188,9 +215,17 @@ sync_wait_txid() {
 	local sock="$1"
 	local cfg="$2"
 	local db_path="$3"
+	local wall_timeout="${4:-30}"
+	local deadline=$(( $(date +%s) + wall_timeout ))
 	local out txid=0
-	for _ in $(seq 1 120); do
-		if out="$("$LITESTREAM_BIN" sync -wait -timeout 30 -json -socket "$sock" "$db_path" 2>/dev/null)"; then
+	while true; do
+		local now remaining
+		now="$(date +%s)"
+		remaining=$(( deadline - now ))
+		if (( remaining <= 0 )); then
+			break
+		fi
+		if out="$("$LITESTREAM_BIN" sync -wait -timeout "$remaining" -json -socket "$sock" "$db_path" 2>/dev/null)"; then
 			txid="$("$PYTHON_BIN" - "$out" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
@@ -212,15 +247,13 @@ PY
 		fi
 		sleep 0.1
 	done
-	echo "ERROR: timed out waiting for synchronous litestream sync of ${db_path} (last txid=${txid})" >&2
+	echo "ERROR: timed out after ${wall_timeout}s waiting for synchronous litestream sync of ${db_path} (last txid=${txid})" >&2
 	return 1
 }
 
 echo "Using snowy=${SNOWY_BIN}, litestream=${LITESTREAM_BIN} ($("$LITESTREAM_BIN" version))"
 
-TARGET_PORT="$(pick_free_port)"
-PRIMARY_PORT="$(pick_free_port)"
-LAZY_PORT="$(pick_free_port)"
+read -r TARGET_PORT PRIMARY_PORT LAZY_PORT <<< "$(pick_free_ports 3)"
 TARGET_ADDR="127.0.0.1:${TARGET_PORT}"
 PRIMARY_ADDR="127.0.0.1:${PRIMARY_PORT}"
 LAZY_ADDR="127.0.0.1:${LAZY_PORT}"
@@ -272,7 +305,7 @@ stop_primary_expect_clean() {
 	PRIMARY_PID=""
 	kill -TERM "$pid"
 	local rc=0
-	wait "$pid" || rc=$?
+	wait_pid_exit "$pid" 15 || rc=$?
 	if [[ $rc -ne 0 ]]; then
 		echo "ERROR: primary snowy serve exited with non-zero status ${rc} under active Litestream!" >&2
 		return 1
@@ -448,16 +481,25 @@ if "$SNOWY_BIN" --addr "$PRIMARY_URL" --token "$PRIMARY_TOKEN3" bucket get accid
 	exit 1
 fi
 
-# Resume Litestream with .snowy.sqlite-litestream left intact; flush startup
-# sync, upload post-resume.txt, and synchronously flush it to S3.
+# Resume Litestream with .snowy.sqlite-litestream left intact; verify startup
+# sync advances the replica TXID past the pre-rollback TXID, then upload
+# post-resume.txt and synchronously flush it to S3.
 "$LITESTREAM_BIN" replicate -config "$PRIMARY_CFG" >"${WORK_DIR}/litestream-3.log" 2>&1 &
 LITESTREAM_PID=$!
 wait_socket "$PRIMARY_SOCK" "$LITESTREAM_PID"
 
-sync_wait_txid "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite" >/dev/null
+TX_RESUME_BASE="$(sync_wait_txid "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite")"
+if (( TX_RESUME_BASE <= TX_AFTER_PITR )); then
+	echo "ERROR: expected post-restore resume baseline txid (${TX_RESUME_BASE}) > pre-rollback txid (${TX_AFTER_PITR})" >&2
+	exit 1
+fi
 printf 'post-resume-write\n' | "$SNOWY_BIN" s3 --addr "$PRIMARY_URL" --access-key "$PRIMARY_AK" --secret-key "$PRIMARY_SK" \
 	cp - s3://app-data/post-resume.txt >/dev/null
 TX_POST_RESUME="$(sync_wait_txid "$PRIMARY_SOCK" "$PRIMARY_CFG" "${PRIMARY_DATA}/db/snowy.sqlite")"
+if (( TX_POST_RESUME <= TX_RESUME_BASE )); then
+	echo "ERROR: expected post-resume write txid (${TX_POST_RESUME}) > resume baseline txid (${TX_RESUME_BASE})" >&2
+	exit 1
+fi
 
 # Confirm the latest Litestream restore captures post-resume.txt and both versions of secret.txt.
 "$LITESTREAM_BIN" restore -config "$PRIMARY_CFG" -o "${WORK_DIR}/recovered-post-resume.sqlite" -integrity-check full "${PRIMARY_DATA}/db/snowy.sqlite"
@@ -559,8 +601,13 @@ assert items == [("lazy#1",)], f"unexpected vector items: {items}"
 PY
 
 kill -TERM "$LAZY_PRIMARY_PID"
-wait "$LAZY_PRIMARY_PID"
+lazy_rc=0
+wait_pid_exit "$LAZY_PRIMARY_PID" 15 || lazy_rc=$?
 LAZY_PRIMARY_PID=""
+if [[ $lazy_rc -ne 0 ]]; then
+	echo "ERROR: lazy primary snowy serve exited with non-zero status ${lazy_rc} under active Litestream!" >&2
+	exit 1
+fi
 stop_pid "$LAZY_LS_PID"
 LAZY_LS_PID=""
 
