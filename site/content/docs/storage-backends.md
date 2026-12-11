@@ -123,19 +123,25 @@ By default, all persistent state lives under `--data-dir`:
 │   └── <bucket>/
 │       ├── .snowy-staging/
 │       └── <key>
-└── backups/
-    └── snowy-YYYYMMDDTHHMMSSZ.sqlite
+├── backups/
+│   └── snowy-YYYYMMDDTHHMMSSZ.sqlite
+└── vectors/               # Lazily created on first persistent vector index
+    ├── .snowy-layout-version
+    └── vectors.sqlite
 ```
 
-For homelab or production nodes with tiered storage (e.g., NVMe for SQLite and HDD/NAS for bulk data), override any directory independently:
+For homelab or production nodes with tiered storage (e.g., NVMe for SQLite/vectors and HDD/NAS for bulk data), override any directory independently:
 
 ```sh
 snowy serve \
   --db-dir /mnt/nvme/snowy-db \
+  --vectors-dir /mnt/nvme/snowy-vectors \
   --cas-dir /mnt/hdd/snowy-cas \
   --buckets-dir /mnt/hdd/snowy-buckets \
   --backup-dir /mnt/backup/snowy-backups
 ```
+
+All three backends (`cas`, `filetree`, and `memory`) also support per-bucket pure-Go `sqlite-vec` vector indexes—see [Vector Indexes](../vector-indexes/).
 
 ---
 

@@ -72,6 +72,7 @@ var (
 	completeGrantPermissions       = completeCSVEnum("read", "write", "delete", "list", "manage")
 	completeHealthcheckProbes      = completeEnum("readyz", "healthz")
 	completeRedirectProtocols      = completeEnum("http", "https")
+	completeVectorMetrics          = completeEnum("cosine", "euclidean")
 )
 
 func completeProfileNames(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
@@ -262,4 +263,38 @@ func completeBackupThenLocalFile(cmd *cobra.Command, args []string, toComplete s
 	default:
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
+}
+
+func completeBucketVectorIndexes(cmd *cobra.Command, bucket, toComplete string) ([]string, cobra.ShellCompDirective) {
+	if strings.TrimSpace(bucket) == "" {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	ctx, cancel, client, ok := completionClient(cmd)
+	if !ok {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	defer cancel()
+	names, err := listBucketVectorIndexNames(ctx, client, bucket)
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	return filterSortedPrefix(names, toComplete)
+}
+
+func completeBucketThenVectorIndex(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	switch len(args) {
+	case 0:
+		return completeBuckets(cmd, args, toComplete)
+	case 1:
+		return completeBucketVectorIndexes(cmd, args[0], toComplete)
+	default:
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+}
+
+func completeBucketVectorIndexFlag(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	if len(args) == 0 {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	return completeBucketVectorIndexes(cmd, args[0], toComplete)
 }
