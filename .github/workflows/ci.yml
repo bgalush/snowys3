@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
       - main
@@ -25,19 +26,135 @@ jobs:
     permissions:
       pull-requests: read
     steps:
-      - uses: amannn/action-semantic-pull-request@v6
+      - name: Check for trusted automation bot PR author
+        id: bot-check
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          case "$PR_AUTHOR" in
+            "aikido-autofix[bot]"|"dependabot[bot]"|"renovate[bot]")
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Skipping Conventional PR Title validation for automation bot: ${PR_AUTHOR}"
+              ;;
+            *)
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - if: steps.bot-check.outputs.skip != 'true'
+        uses: amannn/action-semantic-pull-request@v6
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  changes:
+    name: Detect Changed Scope
+    runs-on: alvo-gvisor
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run_go: ${{ steps.scope.outputs.run_go }}
+      run_spec: ${{ steps.scope.outputs.run_spec }}
+      run_conformance: ${{ steps.scope.outputs.run_conformance }}
+    steps:
+      - name: Classify changed files (fail-safe to full CI)
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "run_go=true" >> "$GITHUB_OUTPUT"
+            echo "run_spec=true" >> "$GITHUB_OUTPUT"
+            echo "run_conformance=true" >> "$GITHUB_OUTPUT"
+            echo "Non-PR event (${EVENT_NAME}): running full CI."
+            exit 0
+          fi
+
+          files_tmp=$(mktemp)
+          trap 'rm -f "$files_tmp"' EXIT
+
+          full_fallback() {
+            echo "run_go=true" >> "$GITHUB_OUTPUT"
+            echo "run_spec=true" >> "$GITHUB_OUTPUT"
+            echo "run_conformance=true" >> "$GITHUB_OUTPUT"
+            echo "Falling back to full CI: $1"
+            exit 0
+          }
+
+          if [ -z "$PR_NUMBER" ]; then
+            full_fallback "missing PR number"
+          fi
+
+          total_entries=0
+          for page in 1 2 3; do
+            resp=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100&page=${page}") || full_fallback "GitHub API request failed"
+            count=$(jq 'length' <<<"$resp") || full_fallback "invalid JSON from GitHub API"
+            total_entries=$((total_entries + count))
+            jq -r '.[] | .filename, (.previous_filename // empty)' <<<"$resp" >> "$files_tmp" || full_fallback "failed to parse changed file paths"
+            if [ "$count" -lt 100 ]; then
+              break
+            fi
+            if [ "$page" -eq 3 ]; then
+              full_fallback "PR touches 300+ files"
+            fi
+          done
+
+          if [ "$total_entries" -eq 0 ]; then
+            full_fallback "no changed files reported"
+          fi
+
+          run_go="false"
+          run_spec="false"
+          run_conformance="false"
+
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              .github/workflows/ci.yml)
+                run_go="true"
+                run_spec="true"
+                run_conformance="true"
+                ;;
+              openspec/*)
+                run_spec="true"
+                ;;
+              README.md|CHANGELOG.md|LICENSE|LICENSE.*|CONTRIBUTING.md|AGENTS.md|CLAUDE.md|.release-please-manifest.json|release-please-config.json|site/*|devlog/*|.github/*)
+                ;;
+              *)
+                run_go="true"
+                run_spec="true"
+                run_conformance="true"
+                ;;
+            esac
+          done < "$files_tmp"
+
+          echo "run_go=${run_go}" >> "$GITHUB_OUTPUT"
+          echo "run_spec=${run_spec}" >> "$GITHUB_OUTPUT"
+          echo "run_conformance=${run_conformance}" >> "$GITHUB_OUTPUT"
+          echo "Changed files (${total_entries}): run_go=${run_go} run_spec=${run_spec} run_conformance=${run_conformance}"
+
   lint-and-spec:
     name: Lint, Vet, Vulncheck & OpenSpec
+    needs: changes
     runs-on: alvo-gvisor
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - name: Skip when no Go or OpenSpec files changed
+        if: needs.changes.outputs.run_go != 'true' && needs.changes.outputs.run_spec != 'true'
+        run: echo "No Go or OpenSpec files changed; skipping Go lint and OpenSpec checks."
+
+      - if: needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_spec == 'true'
+        uses: actions/checkout@v7
 
       - name: Detect pre-baked tools
         id: tools
+        if: needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_spec == 'true'
         run: |
           want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
           want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
@@ -71,14 +188,14 @@ jobs:
           echo "prebaked_openspec=${prebaked_openspec}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go (fallback)
-        if: steps.tools.outputs.prebaked_go != 'true'
+        if: needs.changes.outputs.run_go == 'true' && steps.tools.outputs.prebaked_go != 'true'
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Restore Go build cache (pre-baked Go)
-        if: steps.tools.outputs.prebaked_go == 'true'
+        if: needs.changes.outputs.run_go == 'true' && steps.tools.outputs.prebaked_go == 'true'
         uses: actions/cache@v4
         with:
           path: ${{ steps.tools.outputs.gocache }}
@@ -87,12 +204,13 @@ jobs:
             gocache-lint-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.goversion }}-
 
       - name: Setup Node (fallback for OpenSpec)
-        if: steps.tools.outputs.prebaked_openspec != 'true'
+        if: (needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_spec == 'true') && steps.tools.outputs.prebaked_openspec != 'true'
         uses: actions/setup-node@v7
         with:
           node-version: "24"
 
       - name: Check Go formatting
+        if: needs.changes.outputs.run_go == 'true'
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
@@ -102,30 +220,32 @@ jobs:
           fi
 
       - name: Run go vet
+        if: needs.changes.outputs.run_go == 'true'
         run: go vet ./...
 
       - name: Run golangci-lint (pre-baked)
-        if: steps.tools.outputs.prebaked_lint == 'true'
+        if: needs.changes.outputs.run_go == 'true' && steps.tools.outputs.prebaked_lint == 'true'
         run: golangci-lint run
 
       - name: Run golangci-lint (fallback)
-        if: steps.tools.outputs.prebaked_lint != 'true'
+        if: needs.changes.outputs.run_go == 'true' && steps.tools.outputs.prebaked_lint != 'true'
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15.0
 
       - name: Report high cognitive complexity (>35) (pre-baked)
-        if: steps.tools.outputs.prebaked_lint == 'true'
+        if: needs.changes.outputs.run_go == 'true' && steps.tools.outputs.prebaked_lint == 'true'
         run: golangci-lint run --config .golangci-complexity.yml --issues-exit-code 0
 
       - name: Report high cognitive complexity (>35) (fallback)
-        if: steps.tools.outputs.prebaked_lint != 'true'
+        if: needs.changes.outputs.run_go == 'true' && steps.tools.outputs.prebaked_lint != 'true'
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15.0
           args: --config .golangci-complexity.yml --issues-exit-code 0
 
       - name: Run govulncheck
+        if: needs.changes.outputs.run_go == 'true'
         run: |
           if command -v govulncheck >/dev/null 2>&1 && govulncheck -version 2>/dev/null | grep -Eq '(^|[^0-9])v?1\.10\.0([^0-9]|$)'; then
             govulncheck ./...
@@ -134,6 +254,7 @@ jobs:
           fi
 
       - name: Validate OpenSpec specifications
+        if: needs.changes.outputs.run_go == 'true' || needs.changes.outputs.run_spec == 'true'
         run: |
           if command -v openspec >/dev/null 2>&1 && openspec --version 2>/dev/null | grep -Eq '(^|[^0-9])2\.3\.0([^0-9]|$)'; then
             openspec validate --all --strict
@@ -143,13 +264,20 @@ jobs:
 
   test:
     name: Test (Go Race)
+    needs: changes
     runs-on: alvo-gvisor
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - name: Skip when no Go files changed
+        if: needs.changes.outputs.run_go != 'true'
+        run: echo "No Go files changed; skipping Go race test suite."
+
+      - if: needs.changes.outputs.run_go == 'true'
+        uses: actions/checkout@v7
 
       - name: Detect pre-baked Go toolchain
         id: go-env
+        if: needs.changes.outputs.run_go == 'true'
         run: |
           want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
           want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
@@ -169,14 +297,14 @@ jobs:
           echo "prebaked_go=${prebaked_go}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go (fallback)
-        if: steps.go-env.outputs.prebaked_go != 'true'
+        if: needs.changes.outputs.run_go == 'true' && steps.go-env.outputs.prebaked_go != 'true'
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Restore Go build cache (pre-baked Go)
-        if: steps.go-env.outputs.prebaked_go == 'true'
+        if: needs.changes.outputs.run_go == 'true' && steps.go-env.outputs.prebaked_go == 'true'
         uses: actions/cache@v4
         with:
           path: ${{ steps.go-env.outputs.gocache }}
@@ -185,17 +313,25 @@ jobs:
             gocache-race-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-env.outputs.goversion }}-
 
       - name: Run full test suite with race detector
+        if: needs.changes.outputs.run_go == 'true'
         run: go test -race -timeout 15m ./...
 
   s3-conformance:
     name: S3 Compatibility Ratchet (Tigris)
+    needs: changes
     runs-on: alvo-gvisor
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - name: Skip when no Go or conformance files changed
+        if: needs.changes.outputs.run_conformance != 'true'
+        run: echo "No Go or conformance files changed; skipping S3 conformance and Litestream E2E."
+
+      - if: needs.changes.outputs.run_conformance == 'true'
+        uses: actions/checkout@v7
 
       - name: Detect pre-baked Go and Python toolchains
         id: tools
+        if: needs.changes.outputs.run_conformance == 'true'
         run: |
           want_go=$(awk '/^go[[:space:]]+/ { print $2; exit }' go.mod)
           want_mm=$(printf '%s' "$want_go" | cut -d. -f1,2)
@@ -222,14 +358,14 @@ jobs:
           echo "prebaked_python=${prebaked_python}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go (fallback)
-        if: steps.tools.outputs.prebaked_go != 'true'
+        if: needs.changes.outputs.run_conformance == 'true' && steps.tools.outputs.prebaked_go != 'true'
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Restore Go build cache (pre-baked Go)
-        if: steps.tools.outputs.prebaked_go == 'true'
+        if: needs.changes.outputs.run_conformance == 'true' && steps.tools.outputs.prebaked_go == 'true'
         uses: actions/cache@v4
         with:
           path: ${{ steps.tools.outputs.gocache }}
@@ -238,12 +374,13 @@ jobs:
             gocache-build-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.goversion }}-
 
       - name: Setup Python (fallback)
-        if: steps.tools.outputs.prebaked_python != 'true'
+        if: needs.changes.outputs.run_conformance == 'true' && steps.tools.outputs.prebaked_python != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Build static binary
+        if: needs.changes.outputs.run_conformance == 'true'
         env:
           CGO_ENABLED: "0"
         run: |
@@ -251,6 +388,7 @@ jobs:
           ./target/snowy version
 
       - name: Run Tigris S3 compatibility suite and enforce pass-list ratchet
+        if: needs.changes.outputs.run_conformance == 'true'
         env:
           SNOWY_BIN: ./target/snowy
           PASSLIST_FILE: tests/conformance/tigris_passlist.txt
@@ -261,7 +399,7 @@ jobs:
         run: ./tests/conformance/run_tigris.sh
 
       - name: Upload Tigris compatibility report
-        if: always()
+        if: always() && needs.changes.outputs.run_conformance == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: tigris-conformance-${{ github.run_id }}
@@ -269,6 +407,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Ensure litestream matches mise.toml
+        if: needs.changes.outputs.run_conformance == 'true'
         run: |
           want_ls=$(awk -F'"' '/^litestream[[:space:]]*=/ { print $2; exit }' mise.toml)
           if [ -z "$want_ls" ]; then
@@ -289,6 +428,7 @@ jobs:
           fi
 
       - name: Run Litestream replication and restore E2E suite
+        if: needs.changes.outputs.run_conformance == 'true'
         env:
           SNOWY_BIN: ./target/snowy
         run: ./tests/conformance/run_litestream.sh
