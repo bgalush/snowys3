@@ -1,0 +1,62 @@
+# End-to-end interactive CLI browser device login flow against a live SnowyS3 server
+# with isolated HOME and XDG_CONFIG_HOME (configured by tests/cli/cli_test.go).
+
+# 1. Start a live SnowyS3 server with declarative admin bootstrap.
+exec snowy-bin serve --data-dir=$WORK/server --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+waitready http://127.0.0.1:$PORT
+
+# 2. Bare non-TTY snowy login without --no-browser or credentials fails fast with exit code 2.
+snowy-exit 2 login --addr=http://127.0.0.1:$PORT
+stderr 'interactive browser login requires a TTY'
+! exists $XDG_CONFIG_HOME/snowy/profiles.yaml
+
+# 3. Headless --no-browser device login signs in via /snowy/login, approves /snowy/login/device,
+#    saves the minted token to profiles.yaml, and keeps prompts on stderr only.
+device-login approve 0 admin supersecretpass -- login --addr=http://127.0.0.1:$PORT --no-browser
+stdout 'USER\s+admin'
+stdout 'ROLE\s+admin'
+stdout 'PROFILE\s+default'
+stderr 'Verification URL: http://127\.0\.0\.1:'$PORT'/snowy/login/device\?code='
+stderr 'One-time code:\s+[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}'
+exists $XDG_CONFIG_HOME/snowy/profiles.yaml
+
+# Saved profile token works immediately for Control-Plane requests.
+snowy whoami
+stdout 'NAME\s+admin'
+stdout 'ROLE\s+admin'
+
+# 4. Subsequent bare snowy login short-circuits via /whoami (table, json, yaml, quiet) without polling.
+snowy login
+stdout 'STATUS\s+already_logged_in'
+stdout 'USER\s+admin'
+stdout 'PROFILE\s+default'
+stderr 'Pass --force to re-authenticate'
+
+snowy login -o json
+stdout '"status": "already_logged_in"'
+stdout '"username": "admin"'
+! stderr 'Verification URL'
+
+snowy login -q
+stdout '^snowy_tok_'
+! stderr .
+
+# 5. --force bypasses short-circuit and reuses the returning browser session (1-click approval,
+#    no password form), emitting pure JSON on stdout while prompts stay on stderr.
+device-login approve-reuse 0 -- login --force --no-browser -o json
+stdout '"token": "snowy_tok_'
+stdout '"username": "admin"'
+! stdout 'Verification URL'
+stderr 'Verification URL:'
+
+# 6. Explicit denial in browser returns exit code 3 and leaves target profile untouched.
+device-login deny-reuse 3 -- login --addr=http://127.0.0.1:$PORT --profile=denied --no-browser
+stderr 'denied'
+! snowy profile get denied
+
+# 7. Direct --username/--password scripted login remains backwards-compatible.
+snowy login --addr=http://127.0.0.1:$PORT --profile=direct --username=admin --password=supersecretpass -o json
+stdout '"token": "snowy_tok_'
+stdout '"username": "admin"'
+snowy whoami --profile=direct
+stdout 'NAME\s+admin'

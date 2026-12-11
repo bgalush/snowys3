@@ -1,13 +1,19 @@
 package cli_test
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,7 +33,12 @@ import (
 
 const testscriptTemplateDBEnv = "_SNOWY_TESTSCRIPT_TEMPLATE_DB"
 
-type initialEnvKeysKey struct{}
+type (
+	initialEnvKeysKey struct{}
+	browserJarKey     struct{}
+)
+
+var csrfInputPattern = regexp.MustCompile(`name="_token"\s+value="([^"]+)"`)
 
 func TestMain(m *testing.M) {
 	testscript.Main(m, map[string]func(){
@@ -290,6 +301,218 @@ func snowyCmd(ts *testscript.TestScript, neg bool, args []string) {
 	}
 }
 
+func snowyExitCmd(ts *testscript.TestScript, neg bool, args []string) {
+	if neg {
+		ts.Fatalf("snowy-exit does not support negation")
+	}
+	if len(args) < 2 {
+		ts.Fatalf("usage: snowy-exit <expected-code> <snowy args...>")
+	}
+	wantCode, err := strconv.Atoi(args[0])
+	if err != nil {
+		ts.Fatalf("snowy-exit invalid exit code %q: %v", args[0], err)
+	}
+	resolved := resolveWorkArgs(ts.MkAbs("."), args[1:])
+	ctx := cli.WithEnvLookup(context.Background(), buildScriptEnvLookup(ts))
+	gotCode := cli.ExecuteContext(ctx, resolved, strings.NewReader(""), ts.Stdout(), ts.Stderr())
+	if gotCode != wantCode {
+		ts.Fatalf("snowy %s exited %d, want %d", strings.Join(args[1:], " "), gotCode, wantCode)
+	}
+}
+
+func deviceLoginCmd(ts *testscript.TestScript, neg bool, args []string) {
+	if neg {
+		ts.Fatalf("device-login does not support negation; pass expected exit code as second argument")
+	}
+	// Usage:
+	//   device-login approve <want-exit> <username> <password> -- <snowy login args...>
+	//   device-login approve-reuse <want-exit> -- <snowy login args...>
+	//   device-login deny-reuse <want-exit> -- <snowy login args...>
+	sepIdx := slices.Index(args, "--")
+	if sepIdx < 2 || sepIdx+1 >= len(args) {
+		ts.Fatalf("usage: device-login <approve|approve-reuse|deny-reuse> <want-exit> [user pass] -- <snowy args...>")
+	}
+	mode := args[0]
+	wantCode, err := strconv.Atoi(args[1])
+	if err != nil {
+		ts.Fatalf("device-login invalid want-exit %q: %v", args[1], err)
+	}
+	var username, password, decision string
+	var requireReuse bool
+	switch mode {
+	case "approve":
+		if sepIdx != 4 {
+			ts.Fatalf("device-login approve requires <want-exit> <username> <password> -- <args...>")
+		}
+		username, password, decision = args[2], args[3], "approve"
+	case "approve-reuse":
+		if sepIdx != 2 {
+			ts.Fatalf("device-login approve-reuse takes only <want-exit> -- <args...>")
+		}
+		decision, requireReuse = "approve", true
+	case "deny-reuse":
+		if sepIdx != 2 {
+			ts.Fatalf("device-login deny-reuse takes only <want-exit> -- <args...>")
+		}
+		decision, requireReuse = "deny", true
+	default:
+		ts.Fatalf("device-login unknown mode %q", mode)
+	}
+
+	jar, _ := ts.Value(browserJarKey{}).(*cookiejar.Jar)
+	if jar == nil {
+		ts.Fatalf("device-login missing testscript browser cookie jar")
+	}
+
+	cliArgs := resolveWorkArgs(ts.MkAbs("."), args[sepIdx+1:])
+	pr, pw := io.Pipe()
+	stderrTee := io.MultiWriter(ts.Stderr(), pw)
+
+	browserErrCh := make(chan error, 1)
+	go func() {
+		defer func() { _ = pr.Close() }()
+		targetURL, userCode, scanErr := scanDevicePrompt(pr)
+		// Drain remaining stderr so cli never blocks writing to pw.
+		go func() { _, _ = io.Copy(io.Discard, pr) }()
+		if scanErr != nil {
+			browserErrCh <- scanErr
+			return
+		}
+		browserErrCh <- completeBrowserDeviceAuth(jar, targetURL, userCode, username, password, decision, requireReuse)
+	}()
+
+	ctx, cancel := context.WithTimeout(cli.WithEnvLookup(context.Background(), buildScriptEnvLookup(ts)), 20*time.Second)
+	defer cancel()
+	gotCode := cli.ExecuteContext(ctx, cliArgs, strings.NewReader(""), ts.Stdout(), stderrTee)
+	_ = pw.Close()
+
+	if bErr := <-browserErrCh; bErr != nil {
+		ts.Fatalf("device-login browser simulation failed: %v", bErr)
+	}
+	if gotCode != wantCode {
+		ts.Fatalf("device-login snowy %s exited %d, want %d", strings.Join(args[sepIdx+1:], " "), gotCode, wantCode)
+	}
+}
+
+func scanDevicePrompt(r io.Reader) (targetURL, userCode string, err error) {
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if v, ok := strings.CutPrefix(line, "Verification URL:"); ok {
+			targetURL = strings.TrimSpace(v)
+		}
+		if v, ok := strings.CutPrefix(line, "One-time code:"); ok {
+			userCode = strings.TrimSpace(v)
+		}
+		if targetURL != "" && userCode != "" {
+			return targetURL, userCode, nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", "", err
+	}
+	return "", "", fmt.Errorf("missing device verification prompt (url=%q code=%q)", targetURL, userCode)
+}
+
+func completeBrowserDeviceAuth(jar http.CookieJar, targetURL, userCode, username, password, decision string, requireReuse bool) error {
+	httpClient := &http.Client{Jar: jar, Timeout: 10 * time.Second}
+
+	body, finalURL, err := browserGet(httpClient, targetURL)
+	if err != nil {
+		return fmt.Errorf("GET %s: %w", targetURL, err)
+	}
+	if strings.HasPrefix(finalURL.Path, "/snowy/login") && !strings.HasPrefix(finalURL.Path, "/snowy/login/device") {
+		if requireReuse {
+			return fmt.Errorf("expected returning browser session without password redirect, landed on %s", finalURL.String())
+		}
+		csrf, ok := extractHiddenCSRF(body)
+		if !ok {
+			return errors.New("missing CSRF token on /snowy/login")
+		}
+		loginVals := url.Values{
+			"_token":   {csrf},
+			"username": {username},
+			"password": {password},
+			"next":     {finalURL.Query().Get("next")},
+		}
+		loginURL := finalURL.Scheme + "://" + finalURL.Host + "/snowy/login"
+		body, finalURL, err = browserPostForm(httpClient, loginURL, loginVals)
+		if err != nil {
+			return fmt.Errorf("POST %s: %w", loginURL, err)
+		}
+	}
+	if finalURL.Path != "/snowy/login/device" {
+		return fmt.Errorf("expected /snowy/login/device confirm page, got %s", finalURL.String())
+	}
+	if !strings.Contains(body, userCode) {
+		return fmt.Errorf("confirm page missing user code %q", userCode)
+	}
+	csrf, ok := extractHiddenCSRF(body)
+	if !ok {
+		return errors.New("missing CSRF token on /snowy/login/device")
+	}
+	decideVals := url.Values{
+		"_token":   {csrf},
+		"code":     {userCode},
+		"decision": {decision},
+	}
+	decideURL := finalURL.Scheme + "://" + finalURL.Host + "/snowy/login/device"
+	_, _, err = browserPostForm(httpClient, decideURL, decideVals)
+	if err != nil {
+		return fmt.Errorf("POST %s: %w", decideURL, err)
+	}
+	return nil
+}
+
+func browserGet(client *http.Client, rawURL string) (string, *url.URL, error) {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", resp.Request.URL, fmt.Errorf("status %d: %s", resp.StatusCode, string(raw))
+	}
+	return string(raw), resp.Request.URL, nil
+}
+
+func browserPostForm(client *http.Client, rawURL string, vals url.Values) (string, *url.URL, error) {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, rawURL, bytes.NewBufferString(vals.Encode()))
+	if err != nil {
+		return "", nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", resp.Request.URL, fmt.Errorf("status %d: %s", resp.StatusCode, string(raw))
+	}
+	return string(raw), resp.Request.URL, nil
+}
+
+func extractHiddenCSRF(htmlBody string) (string, bool) {
+	matches := csrfInputPattern.FindStringSubmatch(htmlBody)
+	if len(matches) < 2 {
+		return "", false
+	}
+	return matches[1], true
+}
+
 // testPortAllocator hands out distinct free loopback TCP ports to parallel
 // .txtar scripts. It probes ports below 16384 first so dynamically allocated
 // CLI test ports stay completely outside gVisor's ephemeral port range
@@ -358,10 +581,17 @@ func TestCLI(t *testing.T) {
 	testscript.Run(t, testscript.Params{
 		Dir: "testdata/script",
 		Cmds: map[string]func(ts *testscript.TestScript, neg bool, args []string){
-			"waitready": waitReadyCmd,
-			"snowy":     snowyCmd,
+			"waitready":    waitReadyCmd,
+			"snowy":        snowyCmd,
+			"snowy-exit":   snowyExitCmd,
+			"device-login": deviceLoginCmd,
 		},
 		Setup: func(env *testscript.Env) error {
+			jar, err := cookiejar.New(nil)
+			if err != nil {
+				return err
+			}
+			env.Values[browserJarKey{}] = jar
 			home := filepath.Join(env.WorkDir, "home")
 			xdg := filepath.Join(env.WorkDir, "xdg-config")
 			if err := os.MkdirAll(home, 0o700); err != nil {
