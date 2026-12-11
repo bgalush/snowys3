@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -1076,54 +1075,6 @@ func sanitizeDisplayText(s string) string {
 	return b.String()
 }
 
-type s3RmGlobFilter struct {
-	includes []string
-	excludes []string
-}
-
-func parseS3RmGlobFilter(includes, excludes []string) (s3RmGlobFilter, error) {
-	for _, pat := range includes {
-		if err := validateS3RmGlob(pat); err != nil {
-			return s3RmGlobFilter{}, usageErrorf("invalid --include pattern %q: %v", pat, err)
-		}
-	}
-	for _, pat := range excludes {
-		if err := validateS3RmGlob(pat); err != nil {
-			return s3RmGlobFilter{}, usageErrorf("invalid --exclude pattern %q: %v", pat, err)
-		}
-	}
-	return s3RmGlobFilter{includes: includes, excludes: excludes}, nil
-}
-
-func (f s3RmGlobFilter) active() bool {
-	return len(f.includes) > 0 || len(f.excludes) > 0
-}
-
-func (f s3RmGlobFilter) matches(prefix, key string) bool {
-	if !f.active() {
-		return true
-	}
-	rel := s3RmRelativeKey(prefix, key)
-	if len(f.includes) > 0 {
-		matched := false
-		for _, pat := range f.includes {
-			if matchS3RmGlob(pat, rel) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
-	}
-	for _, pat := range f.excludes {
-		if matchS3RmGlob(pat, rel) {
-			return false
-		}
-	}
-	return true
-}
-
 func s3RmRelativeKey(prefix, key string) string {
 	if prefix == "" {
 		return key
@@ -1137,60 +1088,6 @@ func s3RmRelativeKey(prefix, key string) string {
 	return key
 }
 
-func validateS3RmGlob(pattern string) error {
-	if pattern == "" {
-		return fmt.Errorf("pattern must not be empty")
-	}
-	for seg := range strings.SplitSeq(pattern, "/") {
-		if seg == "**" {
-			continue
-		}
-		if _, err := path.Match(seg, ""); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func matchS3RmGlob(pattern, relKey string) bool {
-	if pattern == "**" {
-		return true
-	}
-	if !strings.Contains(pattern, "/") {
-		if ok, _ := path.Match(pattern, relKey); ok {
-			return true
-		}
-		ok, _ := path.Match(pattern, path.Base(relKey))
-		return ok
-	}
-	return matchS3RmGlobSegments(strings.Split(pattern, "/"), strings.Split(relKey, "/"))
-}
-
-func matchS3RmGlobSegments(patSegs, keySegs []string) bool {
-	pLen, kLen := len(patSegs), len(keySegs)
-	prev := make([]bool, kLen+1)
-	prev[0] = true
-	for i := 1; i <= pLen; i++ {
-		cur := make([]bool, kLen+1)
-		pat := patSegs[i-1]
-		if pat == "**" {
-			cur[0] = prev[0]
-			for j := 1; j <= kLen; j++ {
-				cur[j] = prev[j] || cur[j-1]
-			}
-		} else {
-			for j := 1; j <= kLen; j++ {
-				if prev[j-1] {
-					ok, _ := path.Match(pat, keySegs[j-1])
-					cur[j] = ok
-				}
-			}
-		}
-		prev = cur
-	}
-	return prev[kLen]
-}
-
 type s3RmOptions struct {
 	recursive        bool
 	allVersions      bool
@@ -1198,7 +1095,7 @@ type s3RmOptions struct {
 	bypassGovernance bool
 	dryRun           bool
 	yes              bool
-	filter           s3RmGlobFilter
+	filter           *s3PathFilter
 }
 
 func newS3RmCmd(rt *s3Runtime) *cobra.Command {
@@ -1227,7 +1124,7 @@ func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			filter, err := parseS3RmGlobFilter(includes, excludes)
+			filter, err := newS3PathFilter(includes, excludes)
 			if err != nil {
 				return err
 			}
@@ -1264,7 +1161,7 @@ func runS3RmCmd(cmd *cobra.Command, rt *s3Runtime, rawURI string, opts s3RmOptio
 	if opts.versionID != "" && (opts.recursive || opts.allVersions) {
 		return usageError("--version-id cannot be combined with --recursive or --all-versions")
 	}
-	if opts.filter.active() && !opts.recursive && !opts.allVersions {
+	if opts.filter.Active() && !opts.recursive && !opts.allVersions {
 		return usageError("--include and --exclude require --recursive or --all-versions")
 	}
 	if opts.allVersions {
@@ -1406,7 +1303,7 @@ func runS3RmAllVersions(cmd *cobra.Command, client *s3.Client, uri S3URI, recurs
 }
 
 func runS3RmAllVersionsWithOptions(cmd *cobra.Command, client *s3.Client, uri S3URI, opts s3RmOptions, format OutputFormat, quiet bool) error {
-	if opts.dryRun || opts.filter.active() {
+	if opts.dryRun || opts.filter.Active() {
 		return runS3RmAllVersionsFiltered(cmd, client, uri, opts, format, quiet)
 	}
 
@@ -1512,17 +1409,17 @@ func writeS3RmLine(out io.Writer, verb, bucket, key, vid string) {
 	_, _ = fmt.Fprintf(out, "%s s3://%s/%s.\n", verb, sanitizeDisplayText(bucket), sanitizeDisplayText(key))
 }
 
-func collectMatchingVersionIDs(page *s3.ListObjectVersionsOutput, targetKey string, recursive bool, filter s3RmGlobFilter) []types.ObjectIdentifier {
+func collectMatchingVersionIDs(page *s3.ListObjectVersionsOutput, targetKey string, recursive bool, filter *s3PathFilter) []types.ObjectIdentifier {
 	matches := make([]types.ObjectIdentifier, 0, len(page.Versions)+len(page.DeleteMarkers))
 	for _, v := range page.Versions {
 		k := aws.ToString(v.Key)
-		if (recursive || k == targetKey) && filter.matches(targetKey, k) {
+		if (recursive || k == targetKey) && filter.Match(s3RmRelativeKey(targetKey, k)) {
 			matches = append(matches, types.ObjectIdentifier{Key: v.Key, VersionId: v.VersionId})
 		}
 	}
 	for _, dm := range page.DeleteMarkers {
 		k := aws.ToString(dm.Key)
-		if (recursive || k == targetKey) && filter.matches(targetKey, k) {
+		if (recursive || k == targetKey) && filter.Match(s3RmRelativeKey(targetKey, k)) {
 			matches = append(matches, types.ObjectIdentifier{Key: dm.Key, VersionId: dm.VersionId})
 		}
 	}
@@ -1585,7 +1482,7 @@ func runS3RmRecursiveDryRun(cmd *cobra.Command, client *s3.Client, uri S3URI, op
 		}
 		for _, obj := range page.Contents {
 			key := aws.ToString(obj.Key)
-			if !opts.filter.matches(uri.Key, key) {
+			if !opts.filter.Match(s3RmRelativeKey(uri.Key, key)) {
 				continue
 			}
 			items = append(items, s3DeletedItem{Key: key})
@@ -1626,7 +1523,7 @@ func runS3RmRecursive(cmd *cobra.Command, client *s3.Client, uri S3URI, opts s3R
 			return formatS3ErrorValue(err)
 		}
 		for _, obj := range page.Contents {
-			if !opts.filter.matches(uri.Key, aws.ToString(obj.Key)) {
+			if !opts.filter.Match(s3RmRelativeKey(uri.Key, aws.ToString(obj.Key))) {
 				continue
 			}
 			batch = append(batch, types.ObjectIdentifier{Key: obj.Key})
@@ -2066,7 +1963,7 @@ func purgeS3BucketContents(cmd *cobra.Command, client *s3.Client, bucket string)
 		if err != nil {
 			return deletedObjects, abortedUploads, formatS3ErrorValue(err)
 		}
-		matches := collectMatchingVersionIDs(page, "", true, s3RmGlobFilter{})
+		matches := collectMatchingVersionIDs(page, "", true, nil)
 		if len(matches) == 0 {
 			break
 		}

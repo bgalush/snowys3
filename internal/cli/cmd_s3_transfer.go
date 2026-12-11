@@ -386,6 +386,7 @@ type s3TransferContext struct {
 	ifNoneMatch        string
 	verifyChecksum     bool
 	filter             *s3PathFilter
+	ioSem              chan struct{}
 	requirePutChecksum atomic.Bool
 	renameUnsupported  atomic.Bool
 	recursive          bool
@@ -454,6 +455,35 @@ func (tc *s3TransferContext) recordTransfer(src, dst string, size int64, hasSize
 	if tc.recursive && tc.prog.Enabled() {
 		tc.prog.Updatef("%s %d files (%s): %s", tc.transferVerb(), files, FormatIECBytes(totalBytes), dst)
 	}
+}
+
+func (tc *s3TransferContext) acquireIO(ctx context.Context) error {
+	if tc.ioSem == nil {
+		return nil
+	}
+	select {
+	case tc.ioSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (tc *s3TransferContext) releaseIO() {
+	if tc.ioSem == nil {
+		return
+	}
+	<-tc.ioSem
+}
+
+func (tc *s3TransferContext) effectiveUploadChecksumAlgorithm() types.ChecksumAlgorithm {
+	if tc.checksumAlgorithm != "" {
+		return tc.checksumAlgorithm
+	}
+	if tc.hasObjectLock() || tc.requirePutChecksum.Load() {
+		return types.ChecksumAlgorithmCrc32
+	}
+	return ""
 }
 
 func (tc *s3TransferContext) hasObjectLock() bool {
@@ -549,15 +579,12 @@ func (tc *s3TransferContext) applyPutObjectSecurityAndLockOptions(input *s3.PutO
 	if tc.websiteRedirect != "" {
 		input.WebsiteRedirectLocation = aws.String(tc.websiteRedirect)
 	}
-	switch {
-	case tc.checksumAlgorithm != "":
-		input.ChecksumAlgorithm = tc.checksumAlgorithm
-	case tc.hasObjectLock() || tc.requirePutChecksum.Load():
-		input.ChecksumAlgorithm = types.ChecksumAlgorithmCrc32
+	if alg := tc.effectiveUploadChecksumAlgorithm(); alg != "" {
+		input.ChecksumAlgorithm = alg
 	}
 }
 
-func (tc *s3TransferContext) buildCreateMultipartUploadInput(dst S3URI, contentType string) *s3.CreateMultipartUploadInput {
+func (tc *s3TransferContext) buildCreateMultipartUploadInput(dst S3URI, contentType string, checksumAlg types.ChecksumAlgorithm) *s3.CreateMultipartUploadInput {
 	input := &s3.CreateMultipartUploadInput{
 		Bucket: aws.String(dst.Bucket),
 		Key:    aws.String(dst.Key),
@@ -583,11 +610,11 @@ func (tc *s3TransferContext) buildCreateMultipartUploadInput(dst S3URI, contentT
 	if len(tc.meta.metadata) > 0 {
 		input.Metadata = tc.meta.metadata
 	}
-	tc.applyCreateMultipartSecurityOptions(input)
+	tc.applyCreateMultipartSecurityOptions(input, checksumAlg)
 	return input
 }
 
-func (tc *s3TransferContext) applyCreateMultipartSecurityOptions(input *s3.CreateMultipartUploadInput) {
+func (tc *s3TransferContext) applyCreateMultipartSecurityOptions(input *s3.CreateMultipartUploadInput, checksumAlg types.ChecksumAlgorithm) {
 	if tc.hasTags {
 		input.Tagging = aws.String(tc.tagging)
 	}
@@ -611,9 +638,9 @@ func (tc *s3TransferContext) applyCreateMultipartSecurityOptions(input *s3.Creat
 	if tc.websiteRedirect != "" {
 		input.WebsiteRedirectLocation = aws.String(tc.websiteRedirect)
 	}
-	if tc.checksumAlgorithm != "" {
-		input.ChecksumAlgorithm = tc.checksumAlgorithm
-		if tc.checksumAlgorithm == types.ChecksumAlgorithmCrc64nvme {
+	if checksumAlg != "" {
+		input.ChecksumAlgorithm = checksumAlg
+		if checksumAlg == types.ChecksumAlgorithmCrc64nvme {
 			input.ChecksumType = types.ChecksumTypeFullObject
 		}
 	}
@@ -1137,6 +1164,10 @@ func validateGlobPattern(flagName, raw string) (string, error) {
 	return norm, nil
 }
 
+func (f *s3PathFilter) Active() bool {
+	return f != nil && (len(f.includes) > 0 || len(f.excludes) > 0)
+}
+
 func (f *s3PathFilter) Match(rel string) bool {
 	if f == nil {
 		return true
@@ -1173,6 +1204,9 @@ func (f *s3PathFilter) Match(rel string) bool {
 }
 
 func matchGlobPattern(pattern, rel string) bool {
+	if pattern == "**" {
+		return true
+	}
 	if !strings.Contains(pattern, "/") {
 		if ok, _ := path.Match(pattern, path.Base(rel)); ok {
 			return true
@@ -1180,38 +1214,32 @@ func matchGlobPattern(pattern, rel string) bool {
 		ok, _ := path.Match(pattern, rel)
 		return ok
 	}
-	if !strings.Contains(pattern, "**") {
-		ok, _ := path.Match(pattern, rel)
-		return ok
-	}
-	return matchDoublestarSegments(strings.Split(pattern, "/"), strings.Split(rel, "/"))
+	return matchGlobSegmentsDP(strings.Split(pattern, "/"), strings.Split(rel, "/"))
 }
 
-func matchDoublestarSegments(patSegs, pathSegs []string) bool {
-	for len(patSegs) > 0 {
-		if patSegs[0] == "**" {
-			rest := patSegs[1:]
-			if len(rest) == 0 {
-				return true
+func matchGlobSegmentsDP(patSegs, pathSegs []string) bool {
+	pLen, kLen := len(patSegs), len(pathSegs)
+	prev := make([]bool, kLen+1)
+	prev[0] = true
+	for i := 1; i <= pLen; i++ {
+		cur := make([]bool, kLen+1)
+		pat := patSegs[i-1]
+		if pat == "**" {
+			cur[0] = prev[0]
+			for j := 1; j <= kLen; j++ {
+				cur[j] = prev[j] || cur[j-1]
 			}
-			for i := 0; i <= len(pathSegs); i++ {
-				if matchDoublestarSegments(rest, pathSegs[i:]) {
-					return true
+		} else {
+			for j := 1; j <= kLen; j++ {
+				if prev[j-1] {
+					ok, _ := path.Match(pat, pathSegs[j-1])
+					cur[j] = ok
 				}
 			}
-			return false
 		}
-		if len(pathSegs) == 0 {
-			return false
-		}
-		ok, _ := path.Match(patSegs[0], pathSegs[0])
-		if !ok {
-			return false
-		}
-		patSegs = patSegs[1:]
-		pathSegs = pathSegs[1:]
+		prev = cur
 	}
-	return len(pathSegs) == 0
+	return prev[kLen]
 }
 
 func runSequentialTasks(ctx context.Context, count int, fn func(context.Context, int) error) error {
@@ -1323,6 +1351,7 @@ func newS3TransferContext(
 		ifNoneMatch:       params.ifNoneMatch,
 		verifyChecksum:    opts.verifyChecksum,
 		filter:            params.filter,
+		ioSem:             make(chan struct{}, max(1, params.concurrency)),
 	}
 }
 
@@ -1586,6 +1615,11 @@ func (tc *s3TransferContext) uploadOpenedFileCtx(ctx context.Context, f *os.File
 		}
 	}
 
+	if err := tc.acquireIO(ctx); err != nil {
+		return err
+	}
+	defer tc.releaseIO()
+
 	input := &s3.PutObjectInput{
 		Bucket:        aws.String(dst.Bucket),
 		Key:           aws.String(dst.Key),
@@ -1636,7 +1670,8 @@ func computeMultipartPartSize(totalSize int64) int64 {
 }
 
 func (tc *s3TransferContext) uploadLocalMultipart(ctx context.Context, f *os.File, displayPath string, dst S3URI, size int64, contentType string) error {
-	createInput := tc.buildCreateMultipartUploadInput(dst, contentType)
+	checksumAlg := tc.effectiveUploadChecksumAlgorithm()
+	createInput := tc.buildCreateMultipartUploadInput(dst, contentType, checksumAlg)
 	createResp, err := tc.client.CreateMultipartUpload(ctx, createInput)
 	if err != nil {
 		return formatS3ErrorValue(err)
@@ -1652,7 +1687,7 @@ func (tc *s3TransferContext) uploadLocalMultipart(ctx context.Context, f *os.Fil
 		offset := int64(idx) * partSize
 		partLen := min(partSize, size-offset)
 		partNum := int32(idx + 1) //nolint:gosec // G115: bounded by s3MaxPartNumber (10000)
-		cp, err := tc.uploadLocalMultipartPart(partCtx, f, dst, uploadID, partNum, offset, partLen, size, &uploadedBytes)
+		cp, err := tc.uploadLocalMultipartPart(partCtx, f, dst, uploadID, partNum, offset, partLen, size, checksumAlg, &uploadedBytes)
 		if err != nil {
 			return err
 		}
@@ -1672,7 +1707,7 @@ func (tc *s3TransferContext) uploadLocalMultipart(ctx context.Context, f *os.Fil
 			Parts: completed,
 		},
 	}
-	if tc.checksumAlgorithm != "" && createResp.ChecksumType != "" {
+	if checksumAlg != "" && createResp.ChecksumType != "" {
 		completeInput.ChecksumType = createResp.ChecksumType
 	}
 	if tc.ifMatch != "" {
@@ -1697,8 +1732,14 @@ func (tc *s3TransferContext) uploadLocalMultipartPart(
 	uploadID string,
 	partNum int32,
 	offset, partLen, totalSize int64,
+	checksumAlg types.ChecksumAlgorithm,
 	uploadedBytes *atomic.Int64,
 ) (types.CompletedPart, error) {
+	if err := tc.acquireIO(ctx); err != nil {
+		return types.CompletedPart{}, err
+	}
+	defer tc.releaseIO()
+
 	section := io.NewSectionReader(f, offset, partLen)
 	var body io.ReadSeeker = section
 	if tc.prog.Enabled() {
@@ -1722,8 +1763,8 @@ func (tc *s3TransferContext) uploadLocalMultipartPart(
 		Body:          body,
 		ContentLength: aws.Int64(partLen),
 	}
-	if tc.checksumAlgorithm != "" {
-		partInput.ChecksumAlgorithm = tc.checksumAlgorithm
+	if checksumAlg != "" {
+		partInput.ChecksumAlgorithm = checksumAlg
 	}
 	if tc.sseCustomerKey != nil {
 		partInput.SSECustomerAlgorithm = aws.String(sse.AlgorithmAES256)
@@ -1803,7 +1844,8 @@ func (tc *s3TransferContext) putBytes(dst S3URI, data []byte) error {
 }
 
 func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk, pending []byte) error {
-	createInput := tc.buildCreateMultipartUploadInput(dst, tc.meta.contentType)
+	checksumAlg := tc.effectiveUploadChecksumAlgorithm()
+	createInput := tc.buildCreateMultipartUploadInput(dst, tc.meta.contentType, checksumAlg)
 	createResp, err := tc.client.CreateMultipartUpload(tc.ctx, createInput)
 	if err != nil {
 		return formatS3ErrorValue(err)
@@ -1823,8 +1865,8 @@ func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk
 			Body:          bytes.NewReader(payload),
 			ContentLength: aws.Int64(int64(len(payload))),
 		}
-		if tc.checksumAlgorithm != "" {
-			partInput.ChecksumAlgorithm = tc.checksumAlgorithm
+		if checksumAlg != "" {
+			partInput.ChecksumAlgorithm = checksumAlg
 		}
 		if tc.sseCustomerKey != nil {
 			partInput.SSECustomerAlgorithm = aws.String(sse.AlgorithmAES256)
@@ -1885,7 +1927,7 @@ func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk
 			Parts: completed,
 		},
 	}
-	if tc.checksumAlgorithm != "" && createResp.ChecksumType != "" {
+	if checksumAlg != "" && createResp.ChecksumType != "" {
 		completeInput.ChecksumType = createResp.ChecksumType
 	}
 	if tc.ifMatch != "" {

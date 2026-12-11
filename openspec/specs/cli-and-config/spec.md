@@ -123,7 +123,7 @@ Positional args MUST name target resources while flags supply attributes. Top-le
 
 #### Scenario: Operator inspects and aborts abandoned multipart uploads and manages bucket tags
 - **WHEN** an operator runs `snowy s3 multipart list s3://uploads/`, `snowy s3 multipart parts s3://uploads/big.bin --upload-id <id>`, `snowy s3 multipart abort s3://uploads/big.bin --upload-id <id>`, and `snowy s3 tag set s3://uploads team=infra` / `snowy s3 tag add s3://uploads/a.txt tier=hot`
-- **THEN** multipart commands call `ListMultipartUploads`, `ListParts`, and `AbortMultipartUpload` (with `--all -y` cleanup), bucket-only `s3 tag` URIs call `Get/Put/DeleteBucketTagging`, and `s3 tag add`/`unset` mutate tags incrementally
+- **THEN** multipart commands call `ListMultipartUploads`, `ListParts`, and `AbortMultipartUpload` (with `--all -y` cleanup), bucket-only `s3 tag` URIs call `Get/Put/DeleteBucketTagging`, and `s3 tag add`/`unset` mutate tags incrementally via client-side read-modify-write (last-writer-wins)
 
 #### Scenario: Operator syncs directories, streams via cat, and manages buckets with S3-only credentials
 - **WHEN** an S3-only credential holder runs `snowy s3 mb s3://scratch --type cas`, `snowy s3 sync ./local s3://scratch/ --delete --dry-run`, `snowy s3 cat s3://scratch/notes.txt --range bytes=0-63`, `snowy s3 presign s3://scratch/notes.txt --method HEAD --response-content-disposition attachment`, and `snowy s3 rb s3://scratch -y`
@@ -343,7 +343,7 @@ The CLI SHALL provide `snowy metrics` (`/snowy/metrics`) and `snowy openapi` (`/
 
 #### Scenario: Operator exports profile credentials for external tools and inspects Prometheus metrics
 - **WHEN** an operator runs `snowy profile get`, `snowy profile current`, `snowy profile env --format aws`, `snowy metrics`, and `snowy bucket notification add uploads --id on-put --target alerts --event s3:ObjectCreated:*`
-- **THEN** `profile get`/`current` resolve the active profile cleanly, `profile env` outputs shell-safe `AWS_*` exports, `snowy metrics` authenticates via Bearer token and custom CA settings, and `bucket notification add` updates rule `on-put` without wiping existing rules
+- **THEN** `profile get`/`current` resolve the active profile cleanly, `profile env` outputs shell-safe `AWS_*` exports, `snowy metrics` authenticates via Bearer token and custom CA settings, and `bucket notification add` updates rule `on-put` without wiping existing rules via client-side read-modify-write (last-writer-wins)
 
 ### Requirement: Non-Argv Secret Input Parity and Online Encryption Rotate Dry Run
 Human password commands (`user create|update`, `init`, `login`) SHALL support `--password-stdin` and `--password-file` (plus TTY `promptSecret` on `user create --kind human` and `--setup-token-file` on `init`). Inline JSON flags (`--cors`, `--filter`, `--metadata`) SHALL accept `@<path>`/`@-`, `backup download` SHALL accept `-` (stdout), `bucket vector delete` SHALL accept `-f/--file`, and online `snowy encryption rotate` SHALL support `--dry-run`.

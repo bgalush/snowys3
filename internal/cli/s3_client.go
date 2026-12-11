@@ -217,6 +217,13 @@ func resolveS3OutputFormat(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(s
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
+	if fs == nil || !fs.Changed("quiet") {
+		if v, ok := lookup("SNOWY_QUIET"); ok && strings.TrimSpace(v) != "" {
+			if _, err := parseBoolValue("SNOWY_QUIET", v); err != nil {
+				return "", usageError(err.Error())
+			}
+		}
+	}
 	raw := string(OutputTable)
 	if v, ok := lookup("SNOWY_OUTPUT"); ok && strings.TrimSpace(v) != "" {
 		raw = strings.TrimSpace(v)

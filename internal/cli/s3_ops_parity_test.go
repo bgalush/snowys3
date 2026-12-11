@@ -42,15 +42,15 @@ func TestS3RmGlobMatcherUnit(t *testing.T) {
 		{"sub/**/*.log", "other/nested/b.log", false},
 		{"**", "anything/at/all.bin", true},
 	} {
-		if got := matchS3RmGlob(tc.pattern, tc.relKey); got != tc.want {
-			t.Errorf("matchS3RmGlob(%q, %q) = %v, want %v", tc.pattern, tc.relKey, got, tc.want)
+		if got := matchGlobPattern(tc.pattern, tc.relKey); got != tc.want {
+			t.Errorf("matchGlobPattern(%q, %q) = %v, want %v", tc.pattern, tc.relKey, got, tc.want)
 		}
 	}
 
-	if _, err := parseS3RmGlobFilter([]string{"[bad"}, nil); err == nil {
+	if _, err := newS3PathFilter([]string{"[bad"}, nil); err == nil {
 		t.Fatal("expected error for malformed --include glob")
 	}
-	if _, err := parseS3RmGlobFilter(nil, []string{""}); err == nil {
+	if _, err := newS3PathFilter(nil, []string{""}); err == nil {
 		t.Fatal("expected error for empty --exclude glob")
 	}
 }

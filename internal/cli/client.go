@@ -349,7 +349,7 @@ func renderControlPlaneList[T any](
 		return err
 	}
 	if singlePage && page.NextCursor != "" {
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Next cursor: %s\n", page.NextCursor)
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Next cursor: %s\n", sanitizeTableCell(page.NextCursor))
 	}
 	return nil
 }

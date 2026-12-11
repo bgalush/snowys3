@@ -1447,7 +1447,7 @@ func renderVectorIndexTable(cmd *cobra.Command, quiet bool, indexes []apiVectorI
 		return err
 	}
 	if nextCursor != "" {
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Next cursor: %s\n", nextCursor)
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Next cursor: %s\n", sanitizeTableCell(nextCursor))
 	}
 	return nil
 }
@@ -1467,7 +1467,7 @@ func renderVectorItemsListTable(cmd *cobra.Command, quiet bool, items []apiVecto
 		return err
 	}
 	if nextCursor != "" {
-		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Next cursor: %s\n", nextCursor)
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Next cursor: %s\n", sanitizeTableCell(nextCursor))
 	}
 	return nil
 }

@@ -773,6 +773,46 @@ func TestS3TransferAndSyncHelpAndCompletionsContract(t *testing.T) {
 	}
 }
 
+func TestSharedGlobFilterLinearDPAndMultipartLockChecksum(t *testing.T) {
+	t.Parallel()
+
+	// 1. Shared filter matches AWS-style --exclude "*" --include "*.json" and linear-DP "**".
+	f, err := newS3PathFilter([]string{"*.json"}, []string{"*"})
+	if err != nil {
+		t.Fatalf("newS3PathFilter: %v", err)
+	}
+	if !f.Match("a/b/data.json") || f.Match("a/b/data.txt") {
+		t.Fatalf("AWS-style exclude * + include *.json mismatch")
+	}
+	// Pathological multi-doublestar pattern must complete instantaneously in linear DP.
+	deep, err := newS3PathFilter([]string{"**/**/**/**/**/target.txt"}, nil)
+	if err != nil {
+		t.Fatalf("newS3PathFilter deep: %v", err)
+	}
+	longPath := strings.Repeat("a/", 30) + "other.txt"
+	if deep.Match(longPath) {
+		t.Fatalf("unexpected match on %s", longPath)
+	}
+	if !deep.Match(strings.Repeat("a/", 30) + "target.txt") {
+		t.Fatalf("expected match on deep target.txt")
+	}
+
+	// 2. Multipart upload inherits forced CRC32 checksum when Object Lock or requirePutChecksum is set.
+	tc := &s3TransferContext{lockLegalHold: types.ObjectLockLegalHoldStatusOn}
+	if got := tc.effectiveUploadChecksumAlgorithm(); got != types.ChecksumAlgorithmCrc32 {
+		t.Fatalf("lock effective checksum = %q, want CRC32", got)
+	}
+	tc2 := &s3TransferContext{}
+	tc2.requirePutChecksum.Store(true)
+	if got := tc2.effectiveUploadChecksumAlgorithm(); got != types.ChecksumAlgorithmCrc32 {
+		t.Fatalf("requirePutChecksum effective checksum = %q, want CRC32", got)
+	}
+	createIn := tc.buildCreateMultipartUploadInput(S3URI{Bucket: "b", Key: "k"}, "application/octet-stream", tc.effectiveUploadChecksumAlgorithm())
+	if createIn.ChecksumAlgorithm != types.ChecksumAlgorithmCrc32 {
+		t.Fatalf("CreateMultipartUpload ChecksumAlgorithm = %q, want CRC32", createIn.ChecksumAlgorithm)
+	}
+}
+
 func mustStatS3Object(t *testing.T, uri string) s3StatResult {
 	t.Helper()
 	out, _, err := execS3Cmd(nil, "stat", uri, "-o", "json")

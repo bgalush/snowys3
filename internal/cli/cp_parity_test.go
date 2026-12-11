@@ -788,3 +788,36 @@ func TestControlPlaneParityHelpAndCompletions(t *testing.T) {
 		assertExamplesResolve(t, root, cmd)
 	}
 }
+
+func TestPR87ReviewGuardrails(t *testing.T) {
+	isolateHome(t)
+
+	// 1. Invalid SNOWY_QUIET fails fast with ExitUsage on the S3 path too.
+	t.Setenv("SNOWY_QUIET", "banana")
+	if res := execCLI(nil, "s3", "ls"); res.Code != ExitUsage {
+		t.Fatalf("SNOWY_QUIET=banana s3 ls = %+v, want ExitUsage (2)", res)
+	}
+	t.Setenv("SNOWY_QUIET", "")
+
+	// 2. Pagination stderr hint sanitizes ANSI escapes in server-returned next_cursor.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{
+				{"id": 1, "username": "alice", "kind": "human", "role": "admin", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"},
+			},
+			"next_cursor": "cur\x1b[31mevil\x1b[0m",
+		})
+	}))
+	defer srv.Close()
+	t.Setenv("SNOWY_ADDR", srv.URL)
+	t.Setenv("SNOWY_TOKEN", "snowy_tok_test")
+
+	res := execCLI(nil, "user", "list", "--limit", "1")
+	if res.Code != ExitOK {
+		t.Fatalf("user list --limit 1 = %+v", res)
+	}
+	if strings.Contains(res.Stderr, "\x1b") || !strings.Contains(res.Stderr, "Next cursor: curevil") {
+		t.Fatalf("expected sanitized Next cursor on stderr, got %q", res.Stderr)
+	}
+}

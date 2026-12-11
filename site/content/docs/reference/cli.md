@@ -138,7 +138,7 @@ All Control-Plane collection commands (`user list`, `key list`, `token list`, `b
 | `snowy bucket encryption get\|enable\|disable` | Manage default `AES256` bucket encryption (`cas` and `memory`). |
 | `snowy bucket public-access-block get\|set\|delete` | Manage Public Access Block flags (`--all` or partial `--block-*` / `--restrict-*` flags via read-modify-write). |
 | `snowy bucket website get\|set\|delete` | Manage Static Website Hosting (`--index`, `--error`, `--redirect-all-host`, or `-f <file\|->`). |
-| `snowy bucket notification get\|set\|add\|remove\|delete` | Manage bucket event notification rules (`set` replaces all rules; `add`/`remove <id>` mutate rules incrementally). |
+| `snowy bucket notification get\|set\|add\|remove\|delete` | Manage bucket event notification rules (`set` replaces all rules; `add`/`remove <id>` mutate rules incrementally via client-side read-modify-write, last-writer-wins). |
 | `snowy bucket lifecycle get\|set\|delete\|run` | Manage lifecycle rules (`-f <file\|->`) and run on-demand evaluation (`--dry-run`). |
 
 ### Vector indexes (`snowy bucket vector`, alias `vectors`)
@@ -178,7 +178,7 @@ All commands default `--index` to `default`:
 | `snowy s3 rm s3://<bucket>[/<key>] [flags]` | Delete objects (`-r`, `--version-id`, `--all-versions`, `--bypass-governance`, `--dry-run`, `--include`/`--exclude`, `-y`). |
 | `snowy s3 mb s3://<bucket> [--type ...] [--object-lock]` | Create a bucket over S3 SigV4 (`--type cas\|filetree\|memory`, `--object-lock`). |
 | `snowy s3 rb s3://<bucket> [--force] [-y]` | Delete a bucket over S3 SigV4 (`--force` purges all object versions, delete markers, and multipart uploads first). |
-| `snowy s3 tag get\|set\|add\|unset\|rm s3://<bucket>[/<key>]` | Read, replace, incrementally add/unset, or delete tags on objects (`--version-id`) or buckets (`s3://<bucket>`). |
+| `snowy s3 tag get\|set\|add\|unset\|rm s3://<bucket>[/<key>]` | Read, replace, incrementally add/unset (via client-side read-modify-write, last-writer-wins), or delete tags on objects (`--version-id`) or buckets (`s3://<bucket>`). |
 | `snowy s3 lock get\|set-retention\|set-legal-hold` | Inspect or update per-version Object Lock retention and legal hold (`--version-id`, `--bypass-governance`). |
 | `snowy s3 multipart list\|parts\|abort` | List active multipart uploads, inspect uploaded parts (`--upload-id`), or abort abandoned uploads (`--upload-id` or `--all -y`). |
 | `snowy s3 presign s3://<bucket>/<key>` | Generate a SigV4 presigned URL (`--ttl 15m`, `--method GET\|PUT\|HEAD\|DELETE`, `--version-id`, `--content-type`, `--response-*`). |
