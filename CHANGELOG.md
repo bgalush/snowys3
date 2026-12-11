@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.11.0](https://github.com/bgalush/snowys3/compare/v0.10.0...v0.11.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** enforce pre-v1 CLI output, safety, and key parity contracts ([#85](https://github.com/bgalush/snowys3/issues/85))
+
+### Features
+
+* **cli:** add S3 transfer, multipart, sync, and Control-Plane parity ([#87](https://github.com/bgalush/snowys3/issues/87)) ([408e3ac](https://github.com/bgalush/snowys3/commit/408e3acc4c0c8ccf0f79203608d60d7d90b21ef97078b748754a2948c91b5f5c))
+* **cli:** enforce pre-v1 CLI output, safety, and key parity contracts ([#85](https://github.com/bgalush/snowys3/issues/85)) ([5e9e7f5](https://github.com/bgalush/snowys3/commit/5e9e7f5c4b02020934e7f7ad19d1902ff7e8cdbd91e38da59fb77296b438be46))
+* **cli:** overhaul shell completions, grouped help, and TTY UX ([#86](https://github.com/bgalush/snowys3/issues/86)) ([0afd380](https://github.com/bgalush/snowys3/commit/0afd380135948229a429456295ea2378958438875770612e007fd61c62f637a1))
+
+
+### Bug Fixes
+
+* **vectors,test:** lift JSON field limits on vector endpoints and unify Python conformance suite ([#83](https://github.com/bgalush/snowys3/issues/83)) ([fcaae8f](https://github.com/bgalush/snowys3/commit/fcaae8f35366724f85dba446f26637d47341065998fae3a05cb339c077cef7f2))
+
 ## [0.10.0](https://github.com/bgalush/snowys3/compare/v0.9.0...v0.10.0) (2026-12-11)
 
 
