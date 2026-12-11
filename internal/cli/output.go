@@ -25,22 +25,43 @@ const (
 	OutputTable OutputFormat = "table"
 	OutputJSON  OutputFormat = "json"
 	OutputYAML  OutputFormat = "yaml"
+	OutputXML   OutputFormat = "xml"
 )
 
-var ansiRegexp = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+var ansiRegexp = regexp.MustCompile("\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)|(?:\x1b\\[|\u009b)[0-?]*[ -/]*[@-~]|\x1b[@-Z\\\\-_]")
 
 // ParseOutputFormat validates and normalizes -o/--output / SNOWY_OUTPUT values.
 func ParseOutputFormat(raw string) (OutputFormat, error) {
-	switch OutputFormat(strings.ToLower(strings.TrimSpace(raw))) {
+	return ParseOutputFormatWithExtras(raw)
+}
+
+// ParseOutputFormatWithExtras validates -o/--output / SNOWY_OUTPUT values allowing
+// table, json, yaml, plus any command-specific extraFormats (e.g. OutputXML).
+func ParseOutputFormatWithExtras(raw string, extraFormats ...OutputFormat) (OutputFormat, error) {
+	norm := OutputFormat(strings.ToLower(strings.TrimSpace(raw)))
+	switch norm {
 	case "", OutputTable:
 		return OutputTable, nil
 	case OutputJSON:
 		return OutputJSON, nil
 	case OutputYAML:
 		return OutputYAML, nil
-	default:
-		return "", usageErrorf("invalid output format %q: expected table, json, or yaml", raw)
+	case OutputXML:
+		// Allowed only when explicitly listed in extraFormats below.
 	}
+	for _, extra := range extraFormats {
+		if norm == OutputFormat(strings.ToLower(strings.TrimSpace(string(extra)))) && norm != "" {
+			return norm, nil
+		}
+	}
+	allowed := []string{string(OutputTable), string(OutputJSON), string(OutputYAML)}
+	for _, extra := range extraFormats {
+		if s := strings.ToLower(strings.TrimSpace(string(extra))); s != "" {
+			allowed = append(allowed, s)
+		}
+	}
+	expected := strings.Join(allowed[:len(allowed)-1], ", ") + ", or " + allowed[len(allowed)-1]
+	return "", usageErrorf("invalid output format %q: expected %s", raw, expected)
 }
 
 // WriteQuietList writes one primary identifier per line for -q/--quiet list mode.
@@ -106,9 +127,28 @@ func SupportsColor(out io.Writer, lookup envLookup) bool {
 	return isTerminalWriter(out)
 }
 
-// StripANSI removes ANSI CSI escape sequences from s.
+// StripANSI removes ANSI CSI, OSC, and 2-byte ESC sequences from s.
 func StripANSI(s string) string {
 	return ansiRegexp.ReplaceAllString(s, "")
+}
+
+// sanitizeTableCell strips ANSI escape sequences and neutralizes control characters
+// so untrusted remote strings can never inject terminal escapes or break table alignment.
+func sanitizeTableCell(s string) string {
+	cleaned := StripANSI(s)
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	for _, r := range cleaned {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			// Drop remaining C0/DEL/C1 control characters.
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // WriteStructured encodes v as JSON or YAML to out.
@@ -128,23 +168,22 @@ func WriteStructured(out io.Writer, format OutputFormat, v any) error {
 		return err
 	case OutputTable:
 		return errors.New("WriteStructured called with table format")
+	case OutputXML:
+		return fmt.Errorf("unsupported output format %q", format)
 	default:
 		return fmt.Errorf("unsupported output format %q", format)
 	}
 }
 
-// WriteTable writes borderless tab-aligned columns with ANSI stripped unless color is supported.
-func WriteTable(out io.Writer, lookup envLookup, headers []string, rows [][]string) error {
-	color := SupportsColor(out, lookup)
+// WriteTable writes borderless tab-aligned columns with ANSI escape sequences and
+// control characters unconditionally sanitized on headers and data cells.
+func WriteTable(out io.Writer, _ envLookup, headers []string, rows [][]string) error {
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 
 	if len(headers) > 0 {
 		h := make([]string, len(headers))
 		for i, cell := range headers {
-			if !color {
-				cell = StripANSI(cell)
-			}
-			h[i] = cell
+			h[i] = sanitizeTableCell(cell)
 		}
 		if _, err := fmt.Fprintln(tw, strings.Join(h, "\t")); err != nil {
 			return err
@@ -154,10 +193,7 @@ func WriteTable(out io.Writer, lookup envLookup, headers []string, rows [][]stri
 	for _, row := range rows {
 		r := make([]string, len(row))
 		for i, cell := range row {
-			if !color {
-				cell = StripANSI(cell)
-			}
-			r[i] = cell
+			r[i] = sanitizeTableCell(cell)
 		}
 		if _, err := fmt.Fprintln(tw, strings.Join(r, "\t")); err != nil {
 			return err
@@ -189,6 +225,8 @@ func WriteEmptyList(cmd *cobra.Command, format OutputFormat, resourcePlural stri
 		}
 		_, err := fmt.Fprintf(cmd.ErrOrStderr(), "No %s found.\n", resourcePlural)
 		return err
+	case OutputXML:
+		return usageErrorf("unsupported output format %q", format)
 	default:
 		return usageErrorf("unsupported output format %q", format)
 	}

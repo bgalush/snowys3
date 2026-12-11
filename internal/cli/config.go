@@ -145,6 +145,7 @@ type serveFlagValues struct {
 	otelServiceName            string
 	otelSampleRatio            string
 	otelHeaders                string
+	otelHeadersFile            string
 	auditLevel                 string
 	auditMode                  string
 	auditLogPath               string
@@ -218,7 +219,8 @@ func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.otelEndpoint, "otel-endpoint", "", "Opt-in OpenTelemetry OTLP/HTTP trace endpoint URL (SNOWY_SERVER_OTEL_ENDPOINT)")
 	fs.StringVar(&f.otelServiceName, "otel-service-name", "", "OpenTelemetry service.name attribute when tracing is enabled (SNOWY_SERVER_OTEL_SERVICE_NAME)")
 	fs.StringVar(&f.otelSampleRatio, "otel-sample-ratio", "", "OpenTelemetry trace sampling ratio in [0.0, 1.0] (SNOWY_SERVER_OTEL_SAMPLE_RATIO)")
-	fs.StringVar(&f.otelHeaders, "otel-headers", "", "Comma-separated OTLP trace export headers key=value (SNOWY_SERVER_OTEL_HEADERS / *_FILE)")
+	fs.StringVar(&f.otelHeaders, "otel-headers", "", "Comma-separated OTLP trace export headers key=value (prefer --otel-headers-file or SNOWY_SERVER_OTEL_HEADERS_FILE)")
+	fs.StringVar(&f.otelHeadersFile, "otel-headers-file", "", "Path to file containing comma-separated OTLP trace export headers key=value (SNOWY_SERVER_OTEL_HEADERS_FILE)")
 	fs.StringVar(&f.auditLevel, "audit-level", "", "Audit log scope: off, control, mutations, or all; defaults to mutations in prod, off in --dev (SNOWY_SERVER_AUDIT_LEVEL)")
 	fs.StringVar(&f.auditMode, "audit-mode", DefaultAuditMode, "Audit delivery mode: best-effort or strict (SNOWY_SERVER_AUDIT_MODE)")
 	fs.StringVar(&f.auditLogPath, "audit-log-path", "", "Dedicated JSONL audit log file path; switches away from stdout unless --audit-stdout=true (SNOWY_SERVER_AUDIT_LOG_PATH)")
@@ -315,6 +317,7 @@ func ResolveServeConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (string,
 		otelServiceName:            str("otel-service-name"),
 		otelSampleRatio:            str("otel-sample-ratio"),
 		otelHeaders:                str("otel-headers"),
+		otelHeadersFile:            str("otel-headers-file"),
 		auditLevel:                 str("audit-level"),
 		auditMode:                  str("audit-mode"),
 		auditLogPath:               str("audit-log-path"),
@@ -871,8 +874,14 @@ func (r *serveFlagResolver) resolveOTELFlags(flags *serveFlagValues) {
 		cfg.Telemetry.OTELSampleRatio = &ratio
 	}
 
-	rawHeaders, _ := r.stringVal("otel-headers", "SNOWY_SERVER_OTEL_HEADERS", flags.otelHeaders, "", true)
-	if r.err != nil {
+	rawHeaders, err := resolveOptionalSecretFlag(
+		r.fs, r.lookup,
+		"otel-headers", "otel-headers-file",
+		"SNOWY_SERVER_OTEL_HEADERS",
+		flags.otelHeaders, flags.otelHeadersFile,
+	)
+	if err != nil {
+		r.err = err
 		return
 	}
 	if strings.TrimSpace(rawHeaders) != "" {
@@ -1064,7 +1073,7 @@ func (f *restoreFlagValues) bind(fs *pflag.FlagSet) {
 	fs.BoolVarP(&f.yes, "yes", "y", false, "Confirm restore without interactive prompt")
 	fs.StringVar(&f.logLevel, "log-level", DefaultLogLevel, "Diagnostic stderr log level: debug, info, warn, or error (SNOWY_SERVER_LOG_LEVEL)")
 	fs.StringVar(&f.logFormat, "log-format", bootstrap.LogFormatJSON, "Diagnostic stderr log format: json or text (SNOWY_SERVER_LOG_FORMAT)")
-	fs.StringVar(&f.auditLevel, "audit-level", string(audit.LevelMutations), "Audit log scope: off, control, mutations, or all (SNOWY_SERVER_AUDIT_LEVEL)")
+	fs.StringVar(&f.auditLevel, "audit-level", "", "Audit log scope: off, control, mutations, or all (SNOWY_SERVER_AUDIT_LEVEL)")
 	fs.StringVar(&f.auditLogPath, "audit-log-path", "", "Dedicated JSONL audit log file path for recording the restore system_mutation event (SNOWY_SERVER_AUDIT_LOG_PATH)")
 	fs.BoolVar(&f.auditStdout, "audit-stdout", false, "Emit restore system_mutation audit JSONL event to stdout (SNOWY_SERVER_AUDIT_STDOUT)")
 }
@@ -1133,12 +1142,16 @@ func ResolveRestoreConfig(fs *pflag.FlagSet, flags *restoreFlagValues, snapshotF
 	if err != nil {
 		return RestoreConfig{}, err
 	}
-	auditLevel, err := audit.ParseLevel(pick("audit-level", "SNOWY_SERVER_AUDIT_LEVEL", flags.auditLevel, string(audit.LevelMutations)))
+	auditLogPath := strings.TrimSpace(pick("audit-log-path", "SNOWY_SERVER_AUDIT_LOG_PATH", flags.auditLogPath, ""))
+	auditStdout, _, err := resolveBoolFlag(fs, lookup, "audit-stdout", "SNOWY_SERVER_AUDIT_STDOUT", flags.auditStdout, false)
 	if err != nil {
 		return RestoreConfig{}, err
 	}
-	auditLogPath := strings.TrimSpace(pick("audit-log-path", "SNOWY_SERVER_AUDIT_LOG_PATH", flags.auditLogPath, ""))
-	auditStdout, _, err := resolveBoolFlag(fs, lookup, "audit-stdout", "SNOWY_SERVER_AUDIT_STDOUT", flags.auditStdout, false)
+	defaultAuditLevel := string(audit.LevelOff)
+	if auditLogPath != "" || auditStdout {
+		defaultAuditLevel = string(audit.LevelMutations)
+	}
+	auditLevel, err := audit.ParseLevel(pick("audit-level", "SNOWY_SERVER_AUDIT_LEVEL", flags.auditLevel, defaultAuditLevel))
 	if err != nil {
 		return RestoreConfig{}, err
 	}

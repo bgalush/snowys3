@@ -15,6 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+
+	"github.com/bgalush/snowys3/internal/audit"
+	"github.com/bgalush/snowys3/internal/restore"
 	"github.com/bgalush/snowys3/internal/webhook"
 )
 
@@ -325,5 +329,68 @@ func TestServeAuditWebhookLiveDeliveryAndGracefulFlush(t *testing.T) {
 		}
 	default:
 		t.Fatal("expected graceful shutdown to flush audit webhook batch")
+	}
+}
+
+func TestRestoreAuditDefaultsStructuredRejectionAndEnvOptions(t *testing.T) {
+	t.Parallel()
+
+	// 1. Default audit-level is off unless --audit-log-path, --audit-stdout, or SNOWY_SERVER_AUDIT_LEVEL is set.
+	if cfg, err := parseRestoreFlags(t, nil, nil); err != nil || cfg.AuditLevel != string(audit.LevelOff) {
+		t.Fatalf("default restore AuditLevel = (%q, %v), want off", cfg.AuditLevel, err)
+	}
+	if cfg, err := parseRestoreFlags(t, []string{"--audit-log-path=/tmp/audit.jsonl"}, nil); err != nil || cfg.AuditLevel != string(audit.LevelMutations) {
+		t.Fatalf("restore with --audit-log-path AuditLevel = (%q, %v), want mutations", cfg.AuditLevel, err)
+	}
+	if cfg, err := parseRestoreFlags(t, []string{"--audit-stdout"}, nil); err != nil || cfg.AuditLevel != string(audit.LevelMutations) {
+		t.Fatalf("restore with --audit-stdout AuditLevel = (%q, %v), want mutations", cfg.AuditLevel, err)
+	}
+	if cfg, err := parseRestoreFlags(t, nil, map[string]string{"SNOWY_SERVER_AUDIT_LEVEL": "all"}); err != nil || cfg.AuditLevel != string(audit.LevelAll) {
+		t.Fatalf("restore with SNOWY_SERVER_AUDIT_LEVEL=all = (%q, %v)", cfg.AuditLevel, err)
+	}
+
+	// 2. Combining -o json or -o yaml with stdout audit logging exits 2 directing to --audit-log-path.
+	for _, outFmt := range []string{"json", "yaml"} {
+		res := execCLIWithCtx(isolatedEmptyEnvCtx(), nil, "restore", "/tmp/snap.sqlite", "-y", "--audit-level=mutations", "-o", outFmt)
+		if res.Code != ExitUsage || !strings.Contains(res.Stderr, "--audit-log-path") {
+			t.Fatalf("restore --audit-level=mutations -o %s = %+v, want exit 2 mentioning --audit-log-path", outFmt, res)
+		}
+	}
+
+	// 3. buildOfflineAuditDispatcher honors SNOWY_SERVER_AUDIT_LOG_* / MODE / REDACT_PII.
+	auditFile := filepath.Join(t.TempDir(), "offline-audit.jsonl")
+	cmd := &cobra.Command{Use: "restore"}
+	cmd.SetOut(io.Discard)
+	cmd.SetContext(WithEnvLookup(t.Context(), mapEnvLookup(map[string]string{
+		"SNOWY_SERVER_AUDIT_MODE":            "strict",
+		"SNOWY_SERVER_AUDIT_REDACT_PII":      "omit",
+		"SNOWY_SERVER_AUDIT_LOG_MAX_SIZE":    "1MiB",
+		"SNOWY_SERVER_AUDIT_LOG_MAX_BACKUPS": "3",
+		"SNOWY_SERVER_AUDIT_LOG_MAX_AGE":     "7d",
+		"SNOWY_SERVER_AUDIT_LOG_COMPRESS":    "false",
+	})))
+	disp, toStdout, err := buildOfflineAuditDispatcher(cmd, "mutations", auditFile, false, "", nil)
+	if err != nil || toStdout || disp == nil || !disp.IsStrict() {
+		t.Fatalf("buildOfflineAuditDispatcher = (%v, toStdout=%v, err=%v)", disp, toStdout, err)
+	}
+	_ = disp.Close()
+
+	// Rejects hmac without master key.
+	cmdBad := &cobra.Command{Use: "restore"}
+	cmdBad.SetOut(io.Discard)
+	cmdBad.SetContext(WithEnvLookup(t.Context(), mapEnvLookup(map[string]string{
+		"SNOWY_SERVER_AUDIT_REDACT_PII": "hmac",
+	})))
+	if _, _, err := buildOfflineAuditDispatcher(cmdBad, "mutations", auditFile, false, "", nil); err == nil {
+		t.Fatal("expected error for SNOWY_SERVER_AUDIT_REDACT_PII=hmac without master key")
+	}
+
+	// 4. renderRestoreTable outputs KV table including RUN_ID.
+	var tbl bytes.Buffer
+	if err := renderRestoreTable(&tbl, nil, restore.Summary{RunID: "restore-abc", BackupPath: "/tmp/bak.sqlite", ReconciledBuckets: 2}); err != nil {
+		t.Fatalf("renderRestoreTable: %v", err)
+	}
+	if !strings.Contains(tbl.String(), "RUN_ID") || !strings.Contains(tbl.String(), "restore-abc") || !strings.Contains(tbl.String(), "BACKUP_PATH") {
+		t.Fatalf("renderRestoreTable output = %q", tbl.String())
 	}
 }

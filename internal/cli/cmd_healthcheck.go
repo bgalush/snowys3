@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -181,15 +182,24 @@ func newHealthcheckCmd() *cobra.Command {
 			if err := runHealthcheck(cmd.Context(), cfg); err != nil {
 				return err
 			}
-			if format != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), format, healthcheckOutput{
-					Status:     "ok",
-					Probe:      cfg.Probe,
-					URL:        cfg.URL,
-					StatusCode: http.StatusOK,
-				})
+			out := healthcheckOutput{
+				Status:     "ok",
+				Probe:      cfg.Probe,
+				URL:        cfg.URL,
+				StatusCode: http.StatusOK,
 			}
-			return nil
+			if format != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), format, out)
+			}
+			if isQuiet(cmd) {
+				return nil
+			}
+			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
+				{"STATUS", out.Status},
+				{"PROBE", out.Probe},
+				{"URL", out.URL},
+				{"STATUS_CODE", strconv.Itoa(out.StatusCode)},
+			})
 		},
 	}
 

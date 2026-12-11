@@ -8,8 +8,11 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -18,6 +21,7 @@ import (
 	"github.com/bgalush/snowys3/internal/build"
 	"github.com/bgalush/snowys3/internal/restore"
 	"github.com/bgalush/snowys3/internal/server"
+	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage/layout"
 )
 
@@ -106,8 +110,8 @@ func ExecuteContext(ctx context.Context, args []string, in io.Reader, out, errOu
 	root.SetArgs(args)
 	executed, err := root.ExecuteContextC(ctx)
 	if err != nil {
-		jsonMode := isJSONOutputRequested(executed, args, lookupEnvFromContext(ctx))
-		return writeErrorOutput(errOut, jsonMode, err)
+		errFmt := requestedErrorOutputFormat(executed, args, lookupEnvFromContext(ctx))
+		return writeErrorOutput(errOut, errFmt, err)
 	}
 	return ExitOK
 }
@@ -345,6 +349,9 @@ func runRestoreCmd(cmd *cobra.Command, flags *restoreFlagValues, snapshotFile st
 	if err != nil {
 		return usageError(err.Error())
 	}
+	if err := validateOfflineStructuredAuditOutput(outFmt, cfg.AuditLevel, cfg.AuditLogPath, cfg.AuditStdout); err != nil {
+		return err
+	}
 	if err := validateRestoreSnapshotFile(cfg.SnapshotFile); err != nil {
 		return err
 	}
@@ -372,7 +379,7 @@ func runRestoreCmd(cmd *cobra.Command, flags *restoreFlagValues, snapshotFile st
 		return err
 	}
 
-	auditDisp, auditToStdout, err := buildOfflineAuditDispatcher(cmd, cfg.AuditLevel, cfg.AuditLogPath, cfg.AuditStdout, logger)
+	auditDisp, auditToStdout, err := buildOfflineAuditDispatcher(cmd, cfg.AuditLevel, cfg.AuditLogPath, cfg.AuditStdout, "", logger)
 	if err != nil {
 		return err
 	}
@@ -404,14 +411,145 @@ func validateRestoreSnapshotFile(path string) error {
 	return nil
 }
 
-func buildOfflineAuditDispatcher(cmd *cobra.Command, auditLevel, auditLogPath string, auditStdout bool, logger *slog.Logger) (*audit.Dispatcher, bool, error) {
+func validateOfflineStructuredAuditOutput(outFmt OutputFormat, auditLevel, auditLogPath string, auditStdout bool) error {
+	auditToStdout := auditLevel != string(audit.LevelOff) && (auditLogPath == "" || auditStdout)
+	if auditToStdout && outFmt != OutputTable {
+		return usageErrorf("cannot combine -o %s with stdout audit logging; pass --audit-log-path to write audit events to a file instead", outFmt)
+	}
+	return nil
+}
+
+type offlineAuditEnvOptions struct {
+	mode       audit.Mode
+	redactPII  audit.RedactPII
+	masterKey  []byte
+	maxSize    int64
+	maxBackups int
+	maxAge     time.Duration
+	compress   bool
+}
+
+func resolveOfflineAuditEnvOptions(lookup envLookup, masterKeyRaw string) (offlineAuditEnvOptions, error) {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	opts := offlineAuditEnvOptions{
+		mode:       audit.ModeBestEffort,
+		redactPII:  audit.RedactNone,
+		maxSize:    audit.DefaultMaxSizeBytes,
+		maxBackups: audit.DefaultMaxBackups,
+		maxAge:     audit.DefaultMaxAge,
+		compress:   DefaultAuditLogCompress,
+	}
+	if err := applyOfflineAuditRotationEnv(&opts, lookup); err != nil {
+		return offlineAuditEnvOptions{}, err
+	}
+	if err := applyOfflineAuditPolicyEnv(&opts, lookup, masterKeyRaw); err != nil {
+		return offlineAuditEnvOptions{}, err
+	}
+	return opts, nil
+}
+
+func applyOfflineAuditRotationEnv(opts *offlineAuditEnvOptions, lookup envLookup) error {
+	if v, ok := lookup("SNOWY_SERVER_AUDIT_LOG_MAX_SIZE"); ok && strings.TrimSpace(v) != "" {
+		parsed, err := ParseByteSize(v)
+		if err != nil {
+			return usageErrorf("invalid SNOWY_SERVER_AUDIT_LOG_MAX_SIZE %q: %v", v, err)
+		}
+		opts.maxSize = parsed
+	}
+	if v, ok := lookup("SNOWY_SERVER_AUDIT_LOG_MAX_BACKUPS"); ok && strings.TrimSpace(v) != "" {
+		parsed, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || parsed < 0 {
+			return usageErrorf("invalid SNOWY_SERVER_AUDIT_LOG_MAX_BACKUPS %q: must be >= 0", v)
+		}
+		opts.maxBackups = parsed
+	}
+	if v, ok := lookup("SNOWY_SERVER_AUDIT_LOG_MAX_AGE"); ok && strings.TrimSpace(v) != "" {
+		parsed, err := ParseDuration(v)
+		if err != nil {
+			return usageErrorf("invalid SNOWY_SERVER_AUDIT_LOG_MAX_AGE %q: %v", v, err)
+		}
+		opts.maxAge = parsed
+	}
+	if v, ok := lookup("SNOWY_SERVER_AUDIT_LOG_COMPRESS"); ok && strings.TrimSpace(v) != "" {
+		parsed, err := parseBoolValue("SNOWY_SERVER_AUDIT_LOG_COMPRESS", v)
+		if err != nil {
+			return usageError(err.Error())
+		}
+		opts.compress = parsed
+	}
+	return nil
+}
+
+func applyOfflineAuditPolicyEnv(opts *offlineAuditEnvOptions, lookup envLookup, masterKeyRaw string) error {
+	if v, ok := lookup("SNOWY_SERVER_AUDIT_MODE"); ok && strings.TrimSpace(v) != "" {
+		parsed, err := audit.ParseMode(v)
+		if err != nil {
+			return usageError(err.Error())
+		}
+		opts.mode = parsed
+	}
+	if v, ok := lookup("SNOWY_SERVER_AUDIT_REDACT_PII"); ok && strings.TrimSpace(v) != "" {
+		parsed, err := audit.ParseRedactPII(v)
+		if err != nil {
+			return usageError(err.Error())
+		}
+		opts.redactPII = parsed
+	}
+	if opts.redactPII == audit.RedactHMAC {
+		decoded, err := resolveOfflineAuditMasterKey(lookup, masterKeyRaw)
+		if err != nil {
+			return err
+		}
+		opts.masterKey = decoded
+	}
+	return nil
+}
+
+func resolveOfflineAuditMasterKey(lookup envLookup, masterKeyRaw string) ([]byte, error) {
+	raw := strings.TrimSpace(masterKeyRaw)
+	if raw == "" {
+		if v, ok := lookup("SNOWY_SERVER_MASTER_KEY"); ok && strings.TrimSpace(v) != "" {
+			raw = strings.TrimSpace(v)
+		} else if path, ok := lookup("SNOWY_SERVER_MASTER_KEY_FILE"); ok && strings.TrimSpace(path) != "" {
+			loaded, err := readSecretKeyFile("SNOWY_SERVER_MASTER_KEY_FILE", path)
+			if err != nil {
+				return nil, err
+			}
+			raw = loaded
+		}
+	}
+	if raw == "" {
+		return nil, usageErrorf("SNOWY_SERVER_AUDIT_REDACT_PII=hmac requires SNOWY_SERVER_MASTER_KEY or SNOWY_SERVER_MASTER_KEY_FILE: %v", audit.ErrMissingMasterKey)
+	}
+	decoded, err := sse.ParseSecretKey(raw)
+	if err != nil {
+		clear(decoded)
+		return nil, usageErrorf("invalid master key for SNOWY_SERVER_AUDIT_REDACT_PII=hmac: %v", err)
+	}
+	return decoded, nil
+}
+
+func buildOfflineAuditDispatcher(cmd *cobra.Command, auditLevel, auditLogPath string, auditStdout bool, masterKeyRaw string, logger *slog.Logger) (*audit.Dispatcher, bool, error) {
 	if auditLevel == string(audit.LevelOff) {
 		return nil, false, nil
 	}
+	envOpts, err := resolveOfflineAuditEnvOptions(lookupEnv(cmd), masterKeyRaw)
+	if err != nil {
+		return nil, false, err
+	}
+	defer clear(envOpts.masterKey)
+
 	var sinks []audit.Sink
 	auditToStdout := false
 	if auditLogPath != "" {
-		fileSink, sinkErr := audit.NewRotatingFileSink(audit.DefaultFileSinkOptions(auditLogPath))
+		fileOpts := audit.DefaultFileSinkOptions(auditLogPath)
+		fileOpts.MaxSizeBytes = envOpts.maxSize
+		fileOpts.MaxBackups = envOpts.maxBackups
+		fileOpts.MaxAge = envOpts.maxAge
+		fileOpts.Compress = envOpts.compress
+		fileSink, sinkErr := audit.NewRotatingFileSink(fileOpts)
 		if sinkErr != nil {
 			return nil, false, fmt.Errorf("init audit file sink: %w", sinkErr)
 		}
@@ -425,10 +563,12 @@ func buildOfflineAuditDispatcher(cmd *cobra.Command, auditLevel, auditLogPath st
 		auditToStdout = true
 	}
 	disp, err := audit.NewDispatcher(audit.Config{
-		Level:  audit.Level(auditLevel),
-		Mode:   audit.ModeBestEffort,
-		Sinks:  sinks,
-		Logger: logger,
+		Level:     audit.Level(auditLevel),
+		Mode:      envOpts.mode,
+		RedactPII: envOpts.redactPII,
+		MasterKey: envOpts.masterKey,
+		Sinks:     sinks,
+		Logger:    logger,
 	})
 	if err != nil {
 		for _, s := range sinks {
@@ -444,11 +584,7 @@ func renderRestoreSummary(cmd *cobra.Command, cfg RestoreConfig, outFmt OutputFo
 		if cfg.LogFormat == bootstrap.LogFormatJSON || isQuiet(cmd) {
 			return nil
 		}
-		if outFmt != OutputTable {
-			return WriteStructured(cmd.ErrOrStderr(), outFmt, summary)
-		}
-		_, err := fmt.Fprintln(cmd.ErrOrStderr(), summary.String())
-		return err
+		return renderRestoreTable(cmd.ErrOrStderr(), lookupEnv(cmd), summary)
 	}
 	if outFmt != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), outFmt, summary)
@@ -456,8 +592,38 @@ func renderRestoreSummary(cmd *cobra.Command, cfg RestoreConfig, outFmt OutputFo
 	if isQuiet(cmd) {
 		return nil
 	}
-	_, err := fmt.Fprintln(cmd.OutOrStdout(), summary.String())
-	return err
+	return renderRestoreTable(cmd.OutOrStdout(), lookupEnv(cmd), summary)
+}
+
+func renderRestoreTable(w io.Writer, lookup envLookup, summary restore.Summary) error {
+	runID := summary.RunID
+	if runID == "" {
+		runID = "-"
+	}
+	backupPath := summary.BackupPath
+	if backupPath == "" {
+		backupPath = "-"
+	}
+	rows := [][2]string{
+		{"RUN_ID", runID},
+		{"BACKUP_PATH", backupPath},
+		{"RECONCILED_BUCKETS", strconv.FormatInt(summary.ReconciledBuckets, 10)},
+		{"RESET_MEMORY_BUCKETS", strconv.FormatInt(summary.ResetMemoryBuckets, 10)},
+		{"PRUNED_BLOBS", strconv.FormatInt(summary.PrunedBlobs, 10)},
+		{"PRUNED_OBJECTS", strconv.FormatInt(summary.PrunedObjects, 10)},
+		{"PRUNED_UPLOADS", strconv.FormatInt(summary.PrunedUploads, 10)},
+		{"INDEXED_FILETREE_OBJECTS", strconv.FormatInt(summary.IndexedFiletreeObjects, 10)},
+		{"UPDATED_FILETREE_OBJECTS", strconv.FormatInt(summary.UpdatedFiletreeObjects, 10)},
+		{"CLEARED_JOBS", strconv.FormatInt(summary.ClearedJobs, 10)},
+		{"CLEARED_WORKFLOW_RUNS", strconv.FormatInt(summary.ClearedWorkflowRuns, 10)},
+	}
+	if summary.PrunedVectorIndexes > 0 || summary.PreservedVectorIndexes > 0 {
+		rows = append(rows,
+			[2]string{"PRUNED_VECTOR_INDEXES", strconv.FormatInt(summary.PrunedVectorIndexes, 10)},
+			[2]string{"PRESERVED_VECTOR_INDEXES", strconv.FormatInt(summary.PreservedVectorIndexes, 10)},
+		)
+	}
+	return WriteKeyValueTable(w, lookup, rows)
 }
 
 func newCompletionCmd() *cobra.Command {

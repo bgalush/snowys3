@@ -67,7 +67,7 @@ func (f *s3FlagValues) bind(fs *pflag.FlagSet) {
 }
 
 // ResolveS3ClientConfig resolves `snowy s3` connection and credential settings in strict precedence:
-// CLI flags > environment variables > active/selected profile.
+// CLI flags > SNOWY_* env vars > explicit/active profile > AWS_* env fallback.
 // It never reads ~/.aws/* files or EC2 IMDS.
 func ResolveS3ClientConfig(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(string) (string, bool)) (S3ClientConfig, error) {
 	profileLookup := lookup
@@ -89,10 +89,11 @@ func ResolveS3ClientConfig(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(s
 		cfg = loaded
 	}
 
-	if err := overlayS3Env(&cfg, lookup); err != nil {
+	if err := overlaySnowyS3Env(&cfg, lookup); err != nil {
 		return S3ClientConfig{}, err
 	}
 	overlayS3Flags(&cfg, fs, flags)
+	overlayAWSS3EnvFallback(&cfg, fs, lookup)
 
 	cfg.Addr = strings.TrimRight(strings.TrimSpace(cfg.Addr), "/")
 	if cfg.Addr == "" {
@@ -117,7 +118,7 @@ func resolveS3ProfileName(fs *pflag.FlagSet, flags *s3FlagValues, lookup func(st
 	return ""
 }
 
-func overlayS3Env(cfg *S3ClientConfig, lookup func(string) (string, bool)) error {
+func overlaySnowyS3Env(cfg *S3ClientConfig, lookup func(string) (string, bool)) error {
 	if v, ok := lookup("SNOWY_ADDR"); ok && strings.TrimSpace(v) != "" {
 		cfg.Addr = strings.TrimSpace(v)
 	}
@@ -132,16 +133,39 @@ func overlayS3Env(cfg *S3ClientConfig, lookup func(string) (string, bool)) error
 		cfg.Insecure = parsed
 	}
 
-	if v := lookupFirstNonEmpty(lookup, "SNOWY_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"); v != "" {
+	if v := lookupFirstNonEmpty(lookup, "SNOWY_ACCESS_KEY_ID"); v != "" {
 		cfg.AccessKeyID = v
 	}
-	if v := lookupFirstNonEmpty(lookup, "SNOWY_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"); v != "" {
+	if v := lookupFirstNonEmpty(lookup, "SNOWY_SECRET_ACCESS_KEY"); v != "" {
 		cfg.SecretAccessKey = v
 	}
-	if v := lookupFirstNonEmpty(lookup, "SNOWY_SESSION_TOKEN", "AWS_SESSION_TOKEN"); v != "" {
+	if v := lookupFirstNonEmpty(lookup, "SNOWY_SESSION_TOKEN"); v != "" {
 		cfg.SessionToken = v
 	}
 	return nil
+}
+
+// overlayAWSS3EnvFallback fills S3 credential fields from ambient AWS_* env vars strictly
+// as a final fallback when neither flags, SNOWY_* env vars, nor profiles.yaml supplied them.
+func overlayAWSS3EnvFallback(cfg *S3ClientConfig, fs *pflag.FlagSet, lookup func(string) (string, bool)) {
+	usedAWSKey := false
+	if strings.TrimSpace(cfg.AccessKeyID) == "" && (fs == nil || !fs.Changed("access-key")) {
+		if v := lookupFirstNonEmpty(lookup, "AWS_ACCESS_KEY_ID"); v != "" {
+			cfg.AccessKeyID = v
+			usedAWSKey = true
+		}
+	}
+	if strings.TrimSpace(cfg.SecretAccessKey) == "" && (fs == nil || !fs.Changed("secret-key")) {
+		if v := lookupFirstNonEmpty(lookup, "AWS_SECRET_ACCESS_KEY"); v != "" {
+			cfg.SecretAccessKey = v
+			usedAWSKey = true
+		}
+	}
+	if usedAWSKey && strings.TrimSpace(cfg.SessionToken) == "" && (fs == nil || !fs.Changed("session-token")) {
+		if v := lookupFirstNonEmpty(lookup, "AWS_SESSION_TOKEN"); v != "" {
+			cfg.SessionToken = v
+		}
+	}
 }
 
 func overlayS3Flags(cfg *S3ClientConfig, fs *pflag.FlagSet, flags *s3FlagValues) {
