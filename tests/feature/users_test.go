@@ -2,7 +2,6 @@ package feature_test
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"slices"
 	"sync"
@@ -242,30 +241,24 @@ func TestConcurrentLastHumanAdminDemotionAndDeletionRace(t *testing.T) {
 	// Log in as admin-one, create service admin + second human admin, and mint a bearer token for svc-admin.
 	adminBearer := tests.LoginAdmin(t, srv, "admin-one", "admin-password-123")
 
-	if rec := doServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/users", adminBearer, map[string]any{
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/users", adminBearer, nil, map[string]any{
 		"username": "svc-admin",
 		"kind":     "service",
 		"role":     "admin",
-	}); rec.Code != http.StatusCreated {
-		t.Fatalf("create svc-admin = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
-	}
-	if rec := doServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/users", adminBearer, map[string]any{
+	}).AssertStatus(t, http.StatusCreated)
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/users", adminBearer, nil, map[string]any{
 		"username": "admin-two",
 		"kind":     "human",
 		"role":     "admin",
 		"password": "admin-password-456",
-	}); rec.Code != http.StatusCreated {
-		t.Fatalf("create admin-two = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
-	}
+	}).AssertStatus(t, http.StatusCreated)
 
-	svcTokRec := doServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/auth/tokens", adminBearer, map[string]any{
+	var svcTok actions.CreateTokenResult
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/auth/tokens", adminBearer, nil, map[string]any{
 		"name": "svc-runner",
 		"user": "svc-admin",
-	})
-	if svcTokRec.Code != http.StatusCreated {
-		t.Fatalf("create svc-admin token = %d, want 201 (body=%s)", svcTokRec.Code, svcTokRec.Body.String())
-	}
-	svcBearer := decodeJSON[actions.CreateTokenResult](t, svcTokRec.Body.Bytes()).Token
+	}).AssertStatus(t, http.StatusCreated).Decode(t, &svcTok)
+	svcBearer := svcTok.Token
 
 	// Race 1: Concurrent demotion of admin-one and admin-two leaves 1 enabled human admin.
 	demoteStatuses := runTwoConcurrentRequests(t, srv.Handler,
@@ -285,9 +278,8 @@ func TestConcurrentLastHumanAdminDemotionAndDeletionRace(t *testing.T) {
 
 	// Restore both to admin so we can race concurrent deletion.
 	for _, u := range []string{"admin-one", "admin-two"} {
-		if rec := doServerJSON(t, srv.Handler, http.MethodPatch, "/snowy/api/v1/users/"+u, svcBearer, map[string]any{"role": "admin"}); rec.Code != http.StatusOK {
-			t.Fatalf("restore %s to admin = %d, want 200 (body=%s)", u, rec.Code, rec.Body.String())
-		}
+		tests.DoServerJSON(t, srv.Handler, http.MethodPatch, "/snowy/api/v1/users/"+u, svcBearer, nil, map[string]any{"role": "admin"}).
+			AssertStatus(t, http.StatusOK)
 	}
 
 	// Race 2: Concurrent deletion of admin-one and admin-two leaves 1 enabled human admin.
@@ -322,7 +314,7 @@ func runTwoConcurrentRequests(t *testing.T, handler http.Handler, r1, r2 concurr
 	for _, r := range []concurrentReq{r1, r2} {
 		wg.Go(func() {
 			<-ready
-			rec := doServerJSON(t, handler, r.method, r.target, r.bearer, r.body)
+			rec := tests.DoServerJSON(t, handler, r.method, r.target, r.bearer, nil, r.body)
 			statuses <- rec.Code
 		})
 	}
@@ -335,13 +327,4 @@ func runTwoConcurrentRequests(t *testing.T, handler http.Handler, r1, r2 concurr
 		out = append(out, code)
 	}
 	return out
-}
-
-func decodeJSON[T any](t *testing.T, raw []byte) T {
-	t.Helper()
-	var v T
-	if err := json.Unmarshal(raw, &v); err != nil {
-		t.Fatalf("json.Unmarshal: %v (body=%s)", err, string(raw))
-	}
-	return v
 }

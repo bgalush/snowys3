@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -30,94 +29,64 @@ func TestProductionBootstrapTokenRedemptionAndRejection(t *testing.T) {
 		tests.WithBootstrapStderr(&stderr),
 	)
 
-	setupToken := extractPrefixedLineValue(t, stderr.String(), "First-boot setup token (single-use): ")
+	setupToken := tests.ExtractSetupToken(t, stderr.String())
 	if !strings.HasPrefix(setupToken, "snowy_setup_") {
 		t.Fatalf("unexpected setup token %q", setupToken)
 	}
 
 	appCtx := srv.App.Context(context.Background())
-	userCount, err := db.Table("users").Count(appCtx)
-	if err != nil || userCount != 0 {
+	if userCount, err := db.Table("users").Count(appCtx); err != nil || userCount != 0 {
 		t.Fatalf("initial users count = (%d, %v), want (0, nil)", userCount, err)
 	}
-	bootCount, err := db.Table("server_bootstrap").WhereNull("consumed_at").Count(appCtx)
-	if err != nil || bootCount != 1 {
+	if bootCount, err := db.Table("server_bootstrap").WhereNull("consumed_at").Count(appCtx); err != nil || bootCount != 1 {
 		t.Fatalf("initial unconsumed server_bootstrap count = (%d, %v), want (1, nil)", bootCount, err)
 	}
 
-	// Invalid setup token returns 401 Unauthorized.
-	rec := doServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/bootstrap", "", map[string]any{
-		"setup_token": "snowy_setup_wrong_token",
-		"username":    "root-admin",
-		"password":    "super-secret-pass",
-	})
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("invalid setup token status = %d, want 401 (body=%s)", rec.Code, rec.Body.String())
+	// Invalid setup token -> 401; invalid username slug -> 422.
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/bootstrap", "", nil, map[string]any{
+		"setup_token": "snowy_setup_wrong_token", "username": "root-admin", "password": "super-secret-pass",
+	}).AssertStatus(t, http.StatusUnauthorized)
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/bootstrap", "", nil, map[string]any{
+		"setup_token": setupToken, "username": "Admin_User", "password": "super-secret-pass",
+	}).AssertStatus(t, http.StatusUnprocessableEntity)
+
+	// Valid setup token redeems once with 201 Created without leaking secret hash fields.
+	rec := tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/bootstrap", "", nil, map[string]any{
+		"setup_token": setupToken, "username": "root-admin", "password": "super-secret-pass",
+	}).AssertStatus(t, http.StatusCreated)
+	assertBootstrapResponseClean(t, rec.Body.Bytes())
+
+	var redeemed actions.BootstrapRedeemResult
+	rec.Decode(t, &redeemed)
+	if redeemed.User.Username != "root-admin" || redeemed.User.Kind != models.KindHuman || redeemed.User.Role != models.RoleAdmin ||
+		!strings.HasPrefix(redeemed.Token, "snowy_tok_") ||
+		redeemed.TokenInfo.Name != "bootstrap" || redeemed.TokenInfo.UserID != redeemed.User.ID {
+		t.Fatalf("unexpected redeemed bootstrap result: %+v", redeemed)
 	}
 
-	// Invalid username slug returns 422 Unprocessable Entity.
-	rec = doServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/bootstrap", "", map[string]any{
-		"setup_token": setupToken,
-		"username":    "Admin_User",
-		"password":    "super-secret-pass",
-	})
-	if rec.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("invalid username status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
-	}
+	// Returned bearer token works immediately; second /bootstrap returns 409 Conflict.
+	tests.DoServerJSON(t, srv.Handler, http.MethodGet, "/snowy/api/v1/whoami", redeemed.Token, nil, nil).
+		AssertStatus(t, http.StatusOK)
+	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/bootstrap", "", nil, map[string]any{
+		"setup_token": setupToken, "username": "second-admin", "password": "another-secret-pass",
+	}).AssertStatus(t, http.StatusConflict)
+}
 
-	// Valid setup token redeems once with 201 Created and returns user + bearer token.
-	rec = doServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/bootstrap", "", map[string]any{
-		"setup_token": setupToken,
-		"username":    "root-admin",
-		"password":    "super-secret-pass",
-	})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("valid bootstrap status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
-	}
-
-	var rawBody map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &rawBody); err != nil {
+func assertBootstrapResponseClean(t *testing.T, raw []byte) {
+	t.Helper()
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
 		t.Fatalf("unmarshal raw bootstrap response: %v", err)
 	}
-	if userMap, ok := rawBody["user"].(map[string]any); ok {
+	if userMap, ok := body["user"].(map[string]any); ok {
 		if _, hasPass := userMap["password"]; hasPass {
 			t.Fatalf("bootstrap response leaked password field: %v", userMap)
 		}
 	}
-	if tokMap, ok := rawBody["token_info"].(map[string]any); ok {
+	if tokMap, ok := body["token_info"].(map[string]any); ok {
 		if _, hasHash := tokMap["token_hash"]; hasHash {
 			t.Fatalf("bootstrap response leaked token_hash field: %v", tokMap)
 		}
-	}
-
-	var redeemed actions.BootstrapRedeemResult
-	if err := json.Unmarshal(rec.Body.Bytes(), &redeemed); err != nil {
-		t.Fatalf("unmarshal bootstrap result: %v", err)
-	}
-	if redeemed.User.Username != "root-admin" || redeemed.User.Kind != models.KindHuman || redeemed.User.Role != models.RoleAdmin {
-		t.Fatalf("unexpected redeemed user: %+v", redeemed.User)
-	}
-	if !strings.HasPrefix(redeemed.Token, "snowy_tok_") {
-		t.Fatalf("unexpected redeemed bearer token: %q", redeemed.Token)
-	}
-	if redeemed.TokenInfo.Name != "bootstrap" || redeemed.TokenInfo.UserID != redeemed.User.ID {
-		t.Fatalf("unexpected redeemed token_info: %+v", redeemed.TokenInfo)
-	}
-
-	// Returned bearer token works immediately against /whoami.
-	whoamiRec := doServerJSON(t, srv.Handler, http.MethodGet, "/snowy/api/v1/whoami", redeemed.Token, nil)
-	if whoamiRec.Code != http.StatusOK {
-		t.Fatalf("whoami with bootstrap token = %d, want 200 (body=%s)", whoamiRec.Code, whoamiRec.Body.String())
-	}
-
-	// Second call to /bootstrap fails with 409 Conflict.
-	rec2 := doServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/bootstrap", "", map[string]any{
-		"setup_token": setupToken,
-		"username":    "second-admin",
-		"password":    "another-secret-pass",
-	})
-	if rec2.Code != http.StatusConflict {
-		t.Fatalf("second bootstrap status = %d, want 409 (body=%s)", rec2.Code, rec2.Body.String())
 	}
 }
 
@@ -129,14 +98,12 @@ func TestConcurrentBootstrapRace(t *testing.T) {
 		tests.WithWorkerConcurrency(1),
 		tests.WithBootstrapStderr(&stderr),
 	)
-
-	setupToken := extractPrefixedLineValue(t, stderr.String(), "First-boot setup token (single-use): ")
+	setupToken := tests.ExtractSetupToken(t, stderr.String())
 
 	type result struct {
 		status int
 		body   string
 	}
-
 	ready := make(chan struct{})
 	results := make(chan result, 2)
 	var wg sync.WaitGroup
@@ -145,9 +112,7 @@ func TestConcurrentBootstrapRace(t *testing.T) {
 		wg.Go(func() {
 			<-ready
 			payload, _ := json.Marshal(map[string]any{
-				"setup_token": setupToken,
-				"username":    username,
-				"password":    "super-secret-pass",
+				"setup_token": setupToken, "username": username, "password": "super-secret-pass",
 			})
 			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9000/snowy/api/v1/bootstrap", bytes.NewReader(payload))
 			req.Header.Set("Content-Type", "application/json")
@@ -157,7 +122,6 @@ func TestConcurrentBootstrapRace(t *testing.T) {
 			results <- result{status: rec.Code, body: rec.Body.String()}
 		})
 	}
-
 	close(ready)
 	wg.Wait()
 	close(results)
@@ -169,17 +133,15 @@ func TestConcurrentBootstrapRace(t *testing.T) {
 		bodies = append(bodies, res.body)
 	}
 	slices.Sort(statuses)
-	if len(statuses) != 2 || statuses[0] != http.StatusCreated || statuses[1] != http.StatusConflict {
+	if !slices.Equal(statuses, []int{http.StatusCreated, http.StatusConflict}) {
 		t.Fatalf("concurrent bootstrap statuses = %v (bodies=%v), want [201, 409]", statuses, bodies)
 	}
 
 	appCtx := srv.App.Context(context.Background())
-	userCount, err := db.Table("users").Count(appCtx)
-	if err != nil || userCount != 1 {
+	if userCount, err := db.Table("users").Count(appCtx); err != nil || userCount != 1 {
 		t.Fatalf("users count after concurrent bootstrap = (%d, %v), want (1, nil)", userCount, err)
 	}
-	unconsumed, err := db.Table("server_bootstrap").WhereNull("consumed_at").Count(appCtx)
-	if err != nil || unconsumed != 0 {
+	if unconsumed, err := db.Table("server_bootstrap").WhereNull("consumed_at").Count(appCtx); err != nil || unconsumed != 0 {
 		t.Fatalf("unconsumed server_bootstrap count = (%d, %v), want (0, nil)", unconsumed, err)
 	}
 }
@@ -188,24 +150,12 @@ func TestDeclarativeBootstrapAdminIdempotentOnRestart(t *testing.T) {
 	t.Parallel()
 
 	dataDir := t.TempDir()
-
-	srv1, err := tests.TryNewServer(t,
+	srv1 := tests.StartServer(t,
 		tests.WithDataDir(dataDir),
 		tests.WithBootstrapAdmin("ops-admin", "initial-password-123"),
 		tests.WithWorkerConcurrency(1),
 	)
-	if err != nil {
-		t.Fatalf("first server.New: %v", err)
-	}
-
-	login1 := doServerJSON(t, srv1.Handler, http.MethodPost, "/snowy/api/v1/login", "", map[string]any{
-		"username": "ops-admin",
-		"password": "initial-password-123",
-	})
-	if login1.Code != http.StatusOK {
-		_ = srv1.Close()
-		t.Fatalf("initial login status = %d, want 200 (body=%s)", login1.Code, login1.Body.String())
-	}
+	tests.LoginAdmin(t, srv1, "ops-admin", "initial-password-123")
 	if err := srv1.Close(); err != nil {
 		t.Fatalf("srv1.Close: %v", err)
 	}
@@ -216,25 +166,12 @@ func TestDeclarativeBootstrapAdminIdempotentOnRestart(t *testing.T) {
 		tests.WithBootstrapAdmin("ops-admin", "overwritten-password-999"),
 		tests.WithWorkerConcurrency(1),
 	)
+	tests.DoServerJSON(t, srv2.Handler, http.MethodPost, "/snowy/api/v1/login", "", nil, map[string]any{
+		"username": "ops-admin", "password": "overwritten-password-999",
+	}).AssertStatus(t, http.StatusUnauthorized)
+	tests.LoginAdmin(t, srv2, "ops-admin", "initial-password-123")
 
-	badLogin := doServerJSON(t, srv2.Handler, http.MethodPost, "/snowy/api/v1/login", "", map[string]any{
-		"username": "ops-admin",
-		"password": "overwritten-password-999",
-	})
-	if badLogin.Code != http.StatusUnauthorized {
-		t.Fatalf("login with restarted bootstrap password = %d, want 401", badLogin.Code)
-	}
-
-	goodLogin := doServerJSON(t, srv2.Handler, http.MethodPost, "/snowy/api/v1/login", "", map[string]any{
-		"username": "ops-admin",
-		"password": "initial-password-123",
-	})
-	if goodLogin.Code != http.StatusOK {
-		t.Fatalf("login with original password after restart = %d, want 200 (body=%s)", goodLogin.Code, goodLogin.Body.String())
-	}
-
-	count, err := db.Table("users").Count(srv2.App.Context(context.Background()))
-	if err != nil || count != 1 {
+	if count, err := db.Table("users").Count(srv2.App.Context(context.Background())); err != nil || count != 1 {
 		t.Fatalf("users count after restart = (%d, %v), want (1, nil)", count, err)
 	}
 }
@@ -248,42 +185,23 @@ func TestDevBootstrapAdminStderrSeeding(t *testing.T) {
 		tests.WithWorkerConcurrency(1),
 		tests.WithBootstrapStderr(&stderr),
 	)
-
-	password := extractPrefixedLineValue(t, stderr.String(), "Dev admin credentials: username=admin password=")
-	if password == "" {
-		t.Fatalf("expected non-empty dev admin password in stderr: %q", stderr.String())
-	}
-
-	loginRec := doServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/login", "", map[string]any{
-		"username": "admin",
-		"password": password,
-	})
-	if loginRec.Code != http.StatusOK {
-		t.Fatalf("dev admin login status = %d, want 200 (body=%s)", loginRec.Code, loginRec.Body.String())
-	}
+	password := extractDevAdminPassword(t, stderr.String())
+	tests.LoginAdmin(t, srv, "admin", password)
 
 	// Also verify EnsureStartupBootstrap directly in isolated feature test context and idempotency.
 	client := tests.New(t)
 	var directErr bytes.Buffer
 	if err := actions.EnsureStartupBootstrap(client.Context(), actions.StartupBootstrapConfig{
-		Dev:    true,
-		Stderr: &directErr,
+		Dev: true, Stderr: &directErr,
 	}); err != nil {
 		t.Fatalf("EnsureStartupBootstrap(Dev: true): %v", err)
 	}
-	directPass := extractPrefixedLineValue(t, directErr.String(), "Dev admin credentials: username=admin password=")
-	if directPass == "" {
-		t.Fatalf("expected direct dev admin password, got %q", directErr.String())
-	}
-	client.PostJSON("/snowy/api/v1/login", map[string]any{
-		"username": "admin",
-		"password": directPass,
-	}).AssertOK()
+	directPass := extractDevAdminPassword(t, directErr.String())
+	client.PostJSON("/snowy/api/v1/login", map[string]any{"username": "admin", "password": directPass}).AssertOK()
 
 	directErr.Reset()
 	if err := actions.EnsureStartupBootstrap(client.Context(), actions.StartupBootstrapConfig{
-		Dev:    true,
-		Stderr: &directErr,
+		Dev: true, Stderr: &directErr,
 	}); err != nil {
 		t.Fatalf("second EnsureStartupBootstrap: %v", err)
 	}
@@ -295,41 +213,26 @@ func TestDevBootstrapAdminStderrSeeding(t *testing.T) {
 func TestBootstrapValidatesSetupTokenBeforeBcryptAndEnforcesDeclarativePasswordLength(t *testing.T) {
 	t.Parallel()
 
-	// 1. Declarative bootstrap MUST reject passwords shorter than 8 characters (including 4 multibyte runes = 8 bytes).
+	// 1. Declarative bootstrap MUST reject passwords shorter than 8 runes (including 4 multibyte runes = 8 bytes).
 	for _, shortPass := range []string{"short77", "éééé"} {
-		_, err := tests.TryNewServer(t,
-			tests.WithBootstrapAdmin("ops-admin", shortPass),
-			tests.WithWorkerConcurrency(1),
-		)
+		_, err := tests.TryNewServer(t, tests.WithBootstrapAdmin("ops-admin", shortPass), tests.WithWorkerConcurrency(1))
 		if err == nil || !strings.Contains(err.Error(), "at least 8 characters") {
 			t.Fatalf("server.New with declarative password %q err = %v, want min-length error", shortPass, err)
 		}
 	}
-	// An 8-rune multibyte password succeeds.
-	unicodeSrv := tests.StartServer(t,
-		tests.WithBootstrapAdmin("ops-admin", "éééééééé"),
-		tests.WithWorkerConcurrency(1),
-	)
+	unicodeSrv := tests.StartServer(t, tests.WithBootstrapAdmin("ops-admin", "éééééééé"), tests.WithWorkerConcurrency(1))
 	_ = unicodeSrv.Close()
 
-	// 2. Startup setup-token log MUST use the configured scoped logger (respecting format/level),
-	// and RedeemBootstrapToken MUST validate setup_token before password validation / bcrypt.
-	var logBuf bytes.Buffer
-	var stderr bytes.Buffer
+	// 2. Startup setup-token log uses configured scoped logger; invalid setup_token fails before password validation/bcrypt.
+	var logBuf, stderr bytes.Buffer
 	srv := tests.StartServer(t,
 		tests.WithWorkerConcurrency(1),
 		tests.WithLogger(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))),
 		tests.WithBootstrapStderr(&stderr),
 	)
+	assertBodyContains(t, logBuf.String(), `"msg":"server awaiting initial bootstrap via POST /snowy/api/v1/bootstrap"`)
 
-	if !strings.Contains(logBuf.String(), `"msg":"server awaiting initial bootstrap via POST /snowy/api/v1/bootstrap"`) {
-		t.Fatalf("expected bootstrap awaiting log in configured JSON logger, got: %s", logBuf.String())
-	}
-
-	// Calling RedeemBootstrapToken directly with an invalid setup token and a password > hash.MaxBytes
-	// MUST return 401 Unauthorized (never reaching password validation or bcrypt hashing).
-	appCtx := srv.App.Context(context.Background())
-	_, redeemErr := actions.RedeemBootstrapToken(appCtx, actions.BootstrapRedeemInput{
+	_, redeemErr := actions.RedeemBootstrapToken(srv.App.Context(context.Background()), actions.BootstrapRedeemInput{
 		SetupToken: "snowy_setup_invalid_token",
 		Username:   "root-admin",
 		Password:   strings.Repeat("a", hash.MaxBytes+10),
@@ -339,53 +242,23 @@ func TestBootstrapValidatesSetupTokenBeforeBcryptAndEnforcesDeclarativePasswordL
 	}
 }
 
-func extractPrefixedLineValue(t *testing.T, output, prefix string) string {
+func extractDevAdminPassword(t *testing.T, output string) string {
 	t.Helper()
+	const prefix = "Dev admin credentials: username=admin password="
 	for line := range strings.SplitSeq(output, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if val, ok := strings.CutPrefix(trimmed, prefix); ok {
+		if val, ok := strings.CutPrefix(trimmed, prefix); ok && val != "" {
 			return strings.TrimSpace(val)
 		}
 		if strings.HasPrefix(trimmed, "{") {
 			var notice struct {
-				SetupToken string `json:"setup_token"`
-				Password   string `json:"password"`
+				Password string `json:"password"`
 			}
-			if err := json.Unmarshal([]byte(trimmed), &notice); err == nil {
-				if strings.Contains(prefix, "setup token") && notice.SetupToken != "" {
-					return notice.SetupToken
-				}
-				if strings.Contains(prefix, "password=") && notice.Password != "" {
-					return notice.Password
-				}
+			if json.Unmarshal([]byte(trimmed), &notice) == nil && notice.Password != "" {
+				return notice.Password
 			}
 		}
 	}
-	t.Fatalf("prefix %q not found in output %q", prefix, output)
+	t.Fatalf("dev admin password not found in output %q", output)
 	return ""
-}
-
-func doServerJSON(t *testing.T, handler http.Handler, method, target, bearer string, body any) *httptest.ResponseRecorder {
-	t.Helper()
-
-	var reader io.Reader
-	if body != nil {
-		encoded, err := json.Marshal(body)
-		if err != nil {
-			t.Fatalf("json.Marshal: %v", err)
-		}
-		reader = bytes.NewReader(encoded)
-	}
-	req := httptest.NewRequest(method, "http://127.0.0.1:9000"+target, reader)
-	req.Header.Set("Accept", "application/json")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+bearer)
-	}
-
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	return rec
 }
