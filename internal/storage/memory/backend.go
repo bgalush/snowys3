@@ -21,10 +21,11 @@ const defaultMultipartTTL = 7 * 24 * time.Hour
 // Backend implements the composed storage backend capability interfaces purely in RAM,
 // optionally persisting only bucket definitions to SQLite when constructed with a non-nil WriterGate.
 type Backend struct {
-	gate         *sqlitex.WriterGate
-	qm           *quota.Manager
-	keyRing      *sse.KeyRing
-	multipartTTL time.Duration
+	gate                 *sqlitex.WriterGate
+	qm                   *quota.Manager
+	keyRing              *sse.KeyRing
+	multipartTTL         time.Duration
+	minMultipartPartSize int64
 
 	mu            sync.Mutex
 	nextBucketID  int64
@@ -117,13 +118,25 @@ func NewWithOptions(gate *sqlitex.WriterGate, qm *quota.Manager, multipartTTL ti
 		keyRing, _ = sse.NewKeyRing(false, "")
 	}
 	return &Backend{
-		gate:         gate,
-		qm:           qm,
-		keyRing:      keyRing,
-		multipartTTL: multipartTTL,
-		buckets:      make(map[string]*memBucket),
-		blobs:        make(map[string]*memBlob),
+		gate:                 gate,
+		qm:                   qm,
+		keyRing:              keyRing,
+		multipartTTL:         multipartTTL,
+		minMultipartPartSize: storage.MinMultipartPartSize,
+		buckets:              make(map[string]*memBucket),
+		blobs:                make(map[string]*memBlob),
 	}
+}
+
+// WithMinMultipartPartSize overrides storage.MinMultipartPartSize when n > 0
+// (test-only; never expose via CLI flags or env vars).
+func (b *Backend) WithMinMultipartPartSize(n int64) *Backend {
+	if n > 0 {
+		b.mu.Lock()
+		b.minMultipartPartSize = n
+		b.mu.Unlock()
+	}
+	return b
 }
 
 // Kind returns storage.StorageMemory.
