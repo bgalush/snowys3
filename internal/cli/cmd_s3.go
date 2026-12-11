@@ -101,8 +101,8 @@ func newS3Cmd() *cobra.Command {
 		Short: "S3 data-plane operations (ls, cp, mv, stat, rm, tag, lock, presign)",
 		Long: "Run S3 object operations against SnowyS3 using S3 SigV4 access keys.\n\n" +
 			"Credentials resolve in precedence: --access-key/--secret-key/--session-token flags,\n" +
-			"SNOWY_* or AWS_* environment variables, then the active profile in profiles.yaml.\n" +
-			"~/.aws/* files and EC2 IMDS are always disabled.",
+			"SNOWY_* environment variables, explicit/active profile in profiles.yaml, then AWS_*\n" +
+			"environment variables as a final fallback. ~/.aws/* files and EC2 IMDS are always disabled.",
 		Example: "  snowy s3 ls s3://backups/\n" +
 			"  snowy s3 cp ./archive.tar.gz s3://backups/archive.tar.gz\n" +
 			"  snowy s3 stat s3://backups/archive.tar.gz -o json\n" +
@@ -131,22 +131,26 @@ type s3BucketListItem struct {
 }
 
 type s3ObjectListItem struct {
-	Key      string `json:"key" yaml:"key"`
-	Type     string `json:"type" yaml:"type"`
-	Size     int64  `json:"size" yaml:"size"`
-	Modified string `json:"modified,omitempty" yaml:"modified,omitempty"`
-	ETag     string `json:"etag,omitempty" yaml:"etag,omitempty"`
+	Key               string `json:"key" yaml:"key"`
+	Type              string `json:"type" yaml:"type"`
+	Size              int64  `json:"size" yaml:"size"`
+	Modified          string `json:"modified,omitempty" yaml:"modified,omitempty"`
+	ETag              string `json:"etag,omitempty" yaml:"etag,omitempty"`
+	ChecksumAlgorithm string `json:"checksum_algorithm,omitempty" yaml:"checksum_algorithm,omitempty"`
+	ChecksumType      string `json:"checksum_type,omitempty" yaml:"checksum_type,omitempty"`
 }
 
 type s3VersionListItem struct {
-	Key            string `json:"key" yaml:"key"`
-	Type           string `json:"type" yaml:"type"`
-	VersionID      string `json:"version_id,omitempty" yaml:"version_id,omitempty"`
-	IsLatest       bool   `json:"is_latest,omitempty" yaml:"is_latest,omitempty"`
-	IsDeleteMarker bool   `json:"is_delete_marker,omitempty" yaml:"is_delete_marker,omitempty"`
-	Size           int64  `json:"size,omitempty" yaml:"size,omitempty"`
-	Modified       string `json:"modified,omitempty" yaml:"modified,omitempty"`
-	ETag           string `json:"etag,omitempty" yaml:"etag,omitempty"`
+	Key               string `json:"key" yaml:"key"`
+	Type              string `json:"type" yaml:"type"`
+	VersionID         string `json:"version_id,omitempty" yaml:"version_id,omitempty"`
+	IsLatest          bool   `json:"is_latest,omitempty" yaml:"is_latest,omitempty"`
+	IsDeleteMarker    bool   `json:"is_delete_marker,omitempty" yaml:"is_delete_marker,omitempty"`
+	Size              int64  `json:"size,omitempty" yaml:"size,omitempty"`
+	Modified          string `json:"modified,omitempty" yaml:"modified,omitempty"`
+	ETag              string `json:"etag,omitempty" yaml:"etag,omitempty"`
+	ChecksumAlgorithm string `json:"checksum_algorithm,omitempty" yaml:"checksum_algorithm,omitempty"`
+	ChecksumType      string `json:"checksum_type,omitempty" yaml:"checksum_type,omitempty"`
 }
 
 type s3StatResult struct {
@@ -156,6 +160,11 @@ type s3StatResult struct {
 	Size                      int64             `json:"size" yaml:"size"`
 	ETag                      string            `json:"etag" yaml:"etag"`
 	ContentType               string            `json:"content_type" yaml:"content_type"`
+	CacheControl              string            `json:"cache_control,omitempty" yaml:"cache_control,omitempty"`
+	ContentDisposition        string            `json:"content_disposition,omitempty" yaml:"content_disposition,omitempty"`
+	ContentEncoding           string            `json:"content_encoding,omitempty" yaml:"content_encoding,omitempty"`
+	ContentLanguage           string            `json:"content_language,omitempty" yaml:"content_language,omitempty"`
+	Expires                   string            `json:"expires,omitempty" yaml:"expires,omitempty"`
 	LastModified              string            `json:"last_modified" yaml:"last_modified"`
 	Expiration                string            `json:"expiration,omitempty" yaml:"expiration,omitempty"`
 	WebsiteRedirectLocation   string            `json:"website_redirect_location,omitempty" yaml:"website_redirect_location,omitempty"`
@@ -179,10 +188,11 @@ type s3DeletedItem struct {
 }
 
 type s3RmBatchResult struct {
+	Deleted bool            `json:"deleted" yaml:"deleted"`
 	Bucket  string          `json:"bucket" yaml:"bucket"`
 	Prefix  string          `json:"prefix,omitempty" yaml:"prefix,omitempty"`
-	Deleted []s3DeletedItem `json:"deleted" yaml:"deleted"`
 	Count   int             `json:"count" yaml:"count"`
+	Items   []s3DeletedItem `json:"items" yaml:"items"`
 }
 
 type s3PresignResult struct {
@@ -275,7 +285,7 @@ func runS3LsBuckets(cmd *cobra.Command, client *s3.Client, format OutputFormat) 
 
 	rows := make([][]string, len(items))
 	for i, item := range items {
-		rows[i] = []string{item.Name, item.Created}
+		rows[i] = []string{item.Name, FormatTimestamp(item.Created)}
 	}
 	return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "CREATED"}, rows)
 }
@@ -310,11 +320,13 @@ func runS3LsObjects(cmd *cobra.Command, client *s3.Client, uri S3URI, recursive 
 				modified = obj.LastModified.UTC().Format(time.RFC3339)
 			}
 			items = append(items, s3ObjectListItem{
-				Key:      aws.ToString(obj.Key),
-				Type:     "object",
-				Size:     aws.ToInt64(obj.Size),
-				Modified: modified,
-				ETag:     strings.Trim(aws.ToString(obj.ETag), "\""),
+				Key:               aws.ToString(obj.Key),
+				Type:              "object",
+				Size:              aws.ToInt64(obj.Size),
+				Modified:          modified,
+				ETag:              strings.Trim(aws.ToString(obj.ETag), "\""),
+				ChecksumAlgorithm: joinChecksumAlgorithms(obj.ChecksumAlgorithm),
+				ChecksumType:      string(obj.ChecksumType),
 			})
 		}
 	}
@@ -343,10 +355,10 @@ func runS3LsObjects(cmd *cobra.Command, client *s3.Client, uri S3URI, recursive 
 	for i, item := range items {
 		displayKey := sanitizeDisplayText(item.Key)
 		if item.Type == "prefix" {
-			rows[i] = []string{displayKey, "PRE", ""}
+			rows[i] = []string{displayKey, "PRE", "-"}
 			continue
 		}
-		rows[i] = []string{displayKey, FormatIECBytes(item.Size), item.Modified}
+		rows[i] = []string{displayKey, FormatIECBytes(item.Size), FormatTimestamp(item.Modified)}
 	}
 	return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"KEY", "SIZE", "MODIFIED"}, rows)
 }
@@ -393,13 +405,15 @@ func appendS3VersionPage(items []s3VersionListItem, page *s3.ListObjectVersionsO
 			modified = v.LastModified.UTC().Format(time.RFC3339)
 		}
 		items = append(items, s3VersionListItem{
-			Key:       aws.ToString(v.Key),
-			Type:      "version",
-			VersionID: aws.ToString(v.VersionId),
-			IsLatest:  aws.ToBool(v.IsLatest),
-			Size:      aws.ToInt64(v.Size),
-			Modified:  modified,
-			ETag:      strings.Trim(aws.ToString(v.ETag), "\""),
+			Key:               aws.ToString(v.Key),
+			Type:              "version",
+			VersionID:         aws.ToString(v.VersionId),
+			IsLatest:          aws.ToBool(v.IsLatest),
+			Size:              aws.ToInt64(v.Size),
+			Modified:          modified,
+			ETag:              strings.Trim(aws.ToString(v.ETag), "\""),
+			ChecksumAlgorithm: joinChecksumAlgorithms(v.ChecksumAlgorithm),
+			ChecksumType:      string(v.ChecksumType),
 		})
 	}
 	for _, dm := range page.DeleteMarkers {
@@ -460,17 +474,33 @@ func renderS3VersionItems(cmd *cobra.Command, format OutputFormat, items []s3Ver
 	for i, item := range items {
 		displayKey := sanitizeDisplayText(item.Key)
 		if item.Type == "prefix" {
-			rows[i] = []string{displayKey, "", "", "PRE", ""}
+			rows[i] = []string{displayKey, "-", "-", "PRE", "-"}
 			continue
 		}
-		displayVID := sanitizeDisplayText(item.VersionID)
+		displayVID := displayOrDash(item.VersionID)
 		if item.IsDeleteMarker {
-			rows[i] = []string{displayKey, displayVID, strconv.FormatBool(item.IsLatest), "[DELETE MARKER]", item.Modified}
+			rows[i] = []string{displayKey, displayVID, strconv.FormatBool(item.IsLatest), "[DELETE MARKER]", FormatTimestamp(item.Modified)}
 			continue
 		}
-		rows[i] = []string{displayKey, displayVID, strconv.FormatBool(item.IsLatest), FormatIECBytes(item.Size), item.Modified}
+		rows[i] = []string{displayKey, displayVID, strconv.FormatBool(item.IsLatest), FormatIECBytes(item.Size), FormatTimestamp(item.Modified)}
 	}
 	return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"KEY", "VERSION_ID", "LATEST", "SIZE", "MODIFIED"}, rows)
+}
+
+func joinChecksumAlgorithms(algs []types.ChecksumAlgorithm) string {
+	if len(algs) == 0 {
+		return ""
+	}
+	if len(algs) == 1 {
+		return string(algs[0])
+	}
+	parts := make([]string, 0, len(algs))
+	for _, a := range algs {
+		if s := string(a); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 func newS3StatCmd(rt *s3Runtime) *cobra.Command {
@@ -484,8 +514,8 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 		Use:   "stat s3://<bucket>/<key>",
 		Short: "Show metadata for an S3 object",
 		Long: "Issue HeadObject (with x-amz-checksum-mode: ENABLED) and print size, ETag,\n" +
-			"content type, lifecycle expiration, website redirect, checksums, Object Lock,\n" +
-			"SSE metadata, and custom user metadata.",
+			"content type, HTTP metadata headers, lifecycle expiration, website redirect,\n" +
+			"checksums, Object Lock, SSE metadata, and custom user metadata.",
 		Example: "  snowy s3 stat s3://docs/guide.pdf\n" +
 			"  snowy s3 stat s3://docs/guide.pdf --version-id <id> -o json\n" +
 			"  snowy s3 stat s3://vault/secret.bin --sse-c-key-file ./key.bin",
@@ -550,6 +580,11 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 				Size:                      aws.ToInt64(resp.ContentLength),
 				ETag:                      etag,
 				ContentType:               aws.ToString(resp.ContentType),
+				CacheControl:              aws.ToString(resp.CacheControl),
+				ContentDisposition:        aws.ToString(resp.ContentDisposition),
+				ContentEncoding:           aws.ToString(resp.ContentEncoding),
+				ContentLanguage:           aws.ToString(resp.ContentLanguage),
+				Expires:                   aws.ToString(resp.ExpiresString),
 				LastModified:              lastMod,
 				Expiration:                aws.ToString(resp.Expiration),
 				WebsiteRedirectLocation:   aws.ToString(resp.WebsiteRedirectLocation),
@@ -571,7 +606,8 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 				return WriteStructured(cmd.OutOrStdout(), format, res)
 			}
 			if isQuiet(cmd) {
-				return nil
+				_, err := fmt.Fprintln(cmd.OutOrStdout(), sanitizeDisplayText(uri.String()))
+				return err
 			}
 			return writeS3StatTable(cmd, res)
 		},
@@ -650,6 +686,22 @@ func resolveStatPartsCount(
 	return aws.ToInt32(partResp.PartsCount)
 }
 
+func displayOrDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return sanitizeDisplayText(s)
+}
+
+func appendOptionalDisplayPairs(pairs [][2]string, fields [][2]string) [][2]string {
+	for _, f := range fields {
+		if f[1] != "" {
+			pairs = append(pairs, [2]string{f[0], sanitizeDisplayText(f[1])})
+		}
+	}
+	return pairs
+}
+
 func writeS3StatTable(cmd *cobra.Command, res s3StatResult) error {
 	pairs := [][2]string{
 		{"BUCKET", sanitizeDisplayText(res.Bucket)},
@@ -660,49 +712,36 @@ func writeS3StatTable(cmd *cobra.Command, res s3StatResult) error {
 	}
 	pairs = append(pairs,
 		[2]string{"SIZE", FormatIECBytes(res.Size)},
-		[2]string{"ETAG", sanitizeDisplayText(res.ETag)},
-		[2]string{"CONTENT_TYPE", sanitizeDisplayText(res.ContentType)},
-		[2]string{"LAST_MODIFIED", sanitizeDisplayText(res.LastModified)},
+		[2]string{"ETAG", displayOrDash(res.ETag)},
+		[2]string{"CONTENT_TYPE", displayOrDash(res.ContentType)},
+		[2]string{"LAST_MODIFIED", sanitizeDisplayText(FormatTimestamp(res.LastModified))},
 	)
-	if res.Expiration != "" {
-		pairs = append(pairs, [2]string{"EXPIRATION", sanitizeDisplayText(res.Expiration)})
-	}
-	if res.WebsiteRedirectLocation != "" {
-		pairs = append(pairs, [2]string{"WEBSITE_REDIRECT_LOCATION", sanitizeDisplayText(res.WebsiteRedirectLocation)})
-	}
-	if res.ChecksumAlgorithm != "" {
-		pairs = append(pairs, [2]string{"CHECKSUM_ALGORITHM", sanitizeDisplayText(res.ChecksumAlgorithm)})
-	}
-	if res.ChecksumType != "" {
-		pairs = append(pairs, [2]string{"CHECKSUM_TYPE", sanitizeDisplayText(res.ChecksumType)})
-	}
-	if res.ChecksumValue != "" {
-		pairs = append(pairs, [2]string{"CHECKSUM_VALUE", sanitizeDisplayText(res.ChecksumValue)})
-	}
+	pairs = appendOptionalDisplayPairs(pairs, [][2]string{
+		{"CACHE_CONTROL", res.CacheControl},
+		{"CONTENT_DISPOSITION", res.ContentDisposition},
+		{"CONTENT_ENCODING", res.ContentEncoding},
+		{"CONTENT_LANGUAGE", res.ContentLanguage},
+		{"EXPIRES", res.Expires},
+		{"EXPIRATION", res.Expiration},
+		{"WEBSITE_REDIRECT_LOCATION", res.WebsiteRedirectLocation},
+		{"CHECKSUM_ALGORITHM", res.ChecksumAlgorithm},
+		{"CHECKSUM_TYPE", res.ChecksumType},
+		{"CHECKSUM_VALUE", res.ChecksumValue},
+	})
 	if res.PartsCount > 0 {
 		pairs = append(pairs, [2]string{"PARTS_COUNT", strconv.FormatInt(int64(res.PartsCount), 10)})
 	}
 	if res.TagCount > 0 {
 		pairs = append(pairs, [2]string{"TAG_COUNT", strconv.FormatInt(int64(res.TagCount), 10)})
 	}
-	if res.ObjectLockMode != "" {
-		pairs = append(pairs, [2]string{"OBJECT_LOCK_MODE", sanitizeDisplayText(res.ObjectLockMode)})
-	}
-	if res.ObjectLockRetainUntilDate != "" {
-		pairs = append(pairs, [2]string{"OBJECT_LOCK_RETAIN_UNTIL", sanitizeDisplayText(res.ObjectLockRetainUntilDate)})
-	}
-	if res.ObjectLockLegalHoldStatus != "" {
-		pairs = append(pairs, [2]string{"OBJECT_LOCK_LEGAL_HOLD", sanitizeDisplayText(res.ObjectLockLegalHoldStatus)})
-	}
-	if res.SSEAlgorithm != "" {
-		pairs = append(pairs, [2]string{"SSE_ALGORITHM", sanitizeDisplayText(res.SSEAlgorithm)})
-	}
-	if res.SSECustomerAlgorithm != "" {
-		pairs = append(pairs, [2]string{"SSE_CUSTOMER_ALGORITHM", sanitizeDisplayText(res.SSECustomerAlgorithm)})
-	}
-	if res.SSECustomerKeyMD5 != "" {
-		pairs = append(pairs, [2]string{"SSE_CUSTOMER_KEY_MD5", sanitizeDisplayText(res.SSECustomerKeyMD5)})
-	}
+	pairs = appendOptionalDisplayPairs(pairs, [][2]string{
+		{"OBJECT_LOCK_MODE", res.ObjectLockMode},
+		{"OBJECT_LOCK_RETAIN_UNTIL", res.ObjectLockRetainUntilDate},
+		{"OBJECT_LOCK_LEGAL_HOLD", res.ObjectLockLegalHoldStatus},
+		{"SSE_ALGORITHM", res.SSEAlgorithm},
+		{"SSE_CUSTOMER_ALGORITHM", res.SSECustomerAlgorithm},
+		{"SSE_CUSTOMER_KEY_MD5", res.SSECustomerKeyMD5},
+	})
 	if len(res.Metadata) > 0 {
 		keys := make([]string, 0, len(res.Metadata))
 		for k := range res.Metadata {
@@ -781,14 +820,18 @@ func runS3RmCmd(cmd *cobra.Command, rt *s3Runtime, rawURI string, recursive, all
 		return runS3RmAllVersionsCmd(cmd, rt, rawURI, recursive, bypassGovernance, yes, format, quiet)
 	}
 	if !recursive {
-		return runS3RmSingleObject(cmd, rt, rawURI, vid, bypassGovernance, format, quiet)
+		return runS3RmSingleObject(cmd, rt, rawURI, vid, bypassGovernance, yes, format, quiet)
 	}
 
 	uri, err := ParseS3URI(rawURI)
 	if err != nil {
 		return err
 	}
-	if err := ConfirmDestructive(cmd, yes, fmt.Sprintf("Delete all objects under %s?", uri.String())); err != nil {
+	prompt := fmt.Sprintf("Delete all objects under %s?", uri.String())
+	if bypassGovernance {
+		prompt = fmt.Sprintf("Delete all objects under %s (bypassing GOVERNANCE retention)?", uri.String())
+	}
+	if err := ConfirmDestructive(cmd, yes, prompt); err != nil {
 		return err
 	}
 	_, client, cleanup, err := rt.connect(cmd)
@@ -800,10 +843,16 @@ func runS3RmCmd(cmd *cobra.Command, rt *s3Runtime, rawURI string, recursive, all
 	return runS3RmRecursive(cmd, client, uri, bypassGovernance, format, quiet)
 }
 
-func runS3RmSingleObject(cmd *cobra.Command, rt *s3Runtime, rawURI, vid string, bypassGovernance bool, format OutputFormat, quiet bool) error {
+func runS3RmSingleObject(cmd *cobra.Command, rt *s3Runtime, rawURI, vid string, bypassGovernance, yes bool, format OutputFormat, quiet bool) error {
 	uri, err := ParseS3ObjectURI(rawURI)
 	if err != nil {
 		return err
+	}
+	if vid != "" && bypassGovernance {
+		prompt := fmt.Sprintf("Permanently delete %s (version %s) bypassing GOVERNANCE retention?", uri.String(), vid)
+		if err := ConfirmDestructive(cmd, yes, prompt); err != nil {
+			return err
+		}
 	}
 	_, client, cleanup, err := rt.connect(cmd)
 	if err != nil {
@@ -826,9 +875,9 @@ func runS3RmSingleObject(cmd *cobra.Command, rt *s3Runtime, rawURI, vid string, 
 	}
 	if format != OutputTable {
 		payload := map[string]any{
+			"deleted": true,
 			"bucket":  uri.Bucket,
 			"key":     uri.Key,
-			"deleted": true,
 		}
 		if vid != "" {
 			payload["version_id"] = vid
@@ -839,10 +888,10 @@ func runS3RmSingleObject(cmd *cobra.Command, rt *s3Runtime, rawURI, vid string, 
 		return nil
 	}
 	if vid != "" {
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s (version %s)\n", sanitizeDisplayText(uri.String()), sanitizeDisplayText(vid))
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Deleted %s (version %s).\n", sanitizeDisplayText(uri.String()), sanitizeDisplayText(vid))
 		return nil
 	}
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted %s\n", sanitizeDisplayText(uri.String()))
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Deleted %s.\n", sanitizeDisplayText(uri.String()))
 	return nil
 }
 
@@ -919,14 +968,15 @@ func runS3RmAllVersions(cmd *cobra.Command, client *s3.Client, uri S3URI, recurs
 
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, s3RmBatchResult{
+			Deleted: true,
 			Bucket:  uri.Bucket,
 			Prefix:  uri.Key,
-			Deleted: deleted,
 			Count:   len(deleted),
+			Items:   deleted,
 		})
 	}
 	if len(deleted) == 0 && !quiet {
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted 0 object versions for %s\n", sanitizeDisplayText(uri.String()))
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "No matching objects found.")
 	}
 	return nil
 }
@@ -971,9 +1021,9 @@ func deleteS3VersionBatches(cmd *cobra.Command, client *s3.Client, bucket string
 			deleted = append(deleted, s3DeletedItem{Key: key, VersionID: vid})
 			if format == OutputTable && !quiet {
 				if vid != "" {
-					_, _ = fmt.Fprintf(out, "deleted s3://%s/%s (version %s)\n", sanitizeDisplayText(bucket), sanitizeDisplayText(key), sanitizeDisplayText(vid))
+					_, _ = fmt.Fprintf(out, "Deleted s3://%s/%s (version %s).\n", sanitizeDisplayText(bucket), sanitizeDisplayText(key), sanitizeDisplayText(vid))
 				} else {
-					_, _ = fmt.Fprintf(out, "deleted s3://%s/%s\n", sanitizeDisplayText(bucket), sanitizeDisplayText(key))
+					_, _ = fmt.Fprintf(out, "Deleted s3://%s/%s.\n", sanitizeDisplayText(bucket), sanitizeDisplayText(key))
 				}
 			}
 		}
@@ -1025,7 +1075,7 @@ func runS3RmRecursive(cmd *cobra.Command, client *s3.Client, uri S3URI, bypassGo
 			key := aws.ToString(del.Key)
 			deleted = append(deleted, s3DeletedItem{Key: key})
 			if format == OutputTable && !quiet {
-				_, _ = fmt.Fprintf(out, "deleted s3://%s/%s\n", sanitizeDisplayText(uri.Bucket), sanitizeDisplayText(key))
+				_, _ = fmt.Fprintf(out, "Deleted s3://%s/%s.\n", sanitizeDisplayText(uri.Bucket), sanitizeDisplayText(key))
 			}
 		}
 		if len(resp.Errors) > 0 {
@@ -1063,14 +1113,15 @@ func runS3RmRecursive(cmd *cobra.Command, client *s3.Client, uri S3URI, bypassGo
 	}
 	if format != OutputTable {
 		return WriteStructured(out, format, s3RmBatchResult{
+			Deleted: true,
 			Bucket:  uri.Bucket,
 			Prefix:  uri.Key,
-			Deleted: deleted,
 			Count:   len(deleted),
+			Items:   deleted,
 		})
 	}
 	if len(deleted) == 0 && !quiet {
-		_, _ = fmt.Fprintf(out, "deleted 0 objects under %s\n", sanitizeDisplayText(uri.String()))
+		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "No matching objects found.")
 	}
 	return nil
 }

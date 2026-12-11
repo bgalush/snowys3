@@ -540,3 +540,260 @@ func TestS3OutputControlCharSanitization(t *testing.T) {
 		t.Fatalf("rm ctrl = (%q, %v)", rmOut, err)
 	}
 }
+
+func TestS3StatHTTPHeadersQuietAndEmptyCells(t *testing.T) {
+	env := startLiveCLIEnv(t).WithS3Key(t)
+	env.SetEnv(t)
+	env.CreateBucket(t, "meta-bkt", "cas")
+
+	s3Cli, hc, err := newS3Client(context.Background(), S3ClientConfig{
+		Addr: env.BaseURL, AccessKeyID: env.AccessKey, SecretAccessKey: env.SecretKey,
+	})
+	if err != nil {
+		t.Fatalf("newS3Client: %v", err)
+	}
+	defer hc.CloseIdleConnections()
+
+	expTime := time.Date(2030, 10, 21, 7, 28, 0, 0, time.UTC)
+	if _, err := s3Cli.PutObject(context.Background(), &s3.PutObjectInput{
+		Bucket:             aws.String("meta-bkt"),
+		Key:                aws.String("dir/report.txt"),
+		Body:               strings.NewReader("header-body"),
+		ContentType:        aws.String("text/plain; charset=utf-8"),
+		CacheControl:       aws.String("max-age=3600, public"),
+		ContentDisposition: aws.String(`attachment; filename="report.txt"`),
+		ContentEncoding:    aws.String("gzip"),
+		ContentLanguage:    aws.String("en-US"),
+		Expires:            aws.Time(expTime),
+	}); err != nil {
+		t.Fatalf("PutObject with HTTP headers: %v", err)
+	}
+
+	assertS3StatHTTPHeadersOutput(t, "s3://meta-bkt/dir/report.txt")
+	assertS3LsPrefixAndQuiet(t)
+
+	// Empty cells in writeS3StatTable render "-" rather than blank values.
+	var emptyBuf bytes.Buffer
+	emptyCmd := &cobra.Command{}
+	emptyCmd.SetOut(&emptyBuf)
+	if err := writeS3StatTable(emptyCmd, s3StatResult{Bucket: "meta-bkt", Key: "empty.txt"}); err != nil {
+		t.Fatalf("writeS3StatTable empty: %v", err)
+	}
+	for _, want := range []string{"ETAG           -", "CONTENT_TYPE   -", "LAST_MODIFIED  -"} {
+		if !strings.Contains(emptyBuf.String(), want) {
+			t.Fatalf("empty stat table missing %q:\n%s", want, emptyBuf.String())
+		}
+	}
+}
+
+func assertS3StatHTTPHeadersOutput(t *testing.T, uri string) {
+	t.Helper()
+
+	tableOut, _, err := execS3Cmd(nil, "stat", uri)
+	if err != nil {
+		t.Fatalf("s3 stat table: %v", err)
+	}
+	for _, want := range []string{
+		"CACHE_CONTROL", "max-age=3600, public",
+		"CONTENT_DISPOSITION", `attachment; filename="report.txt"`,
+		"CONTENT_ENCODING", "gzip",
+		"CONTENT_LANGUAGE", "en-US",
+		"EXPIRES", "Mon, 21 Oct 2030 07:28:00 GMT",
+	} {
+		if !strings.Contains(tableOut, want) {
+			t.Fatalf("s3 stat table missing %q:\n%s", want, tableOut)
+		}
+	}
+
+	jsonOut, _, err := execS3Cmd(nil, "stat", uri, "-o", "json")
+	var stJSON s3StatResult
+	if err != nil || json.Unmarshal([]byte(jsonOut), &stJSON) != nil {
+		t.Fatalf("s3 stat json = (%q, %v)", jsonOut, err)
+	}
+	if stJSON.CacheControl != "max-age=3600, public" ||
+		stJSON.ContentDisposition != `attachment; filename="report.txt"` ||
+		stJSON.ContentEncoding != "gzip" ||
+		stJSON.ContentLanguage != "en-US" ||
+		stJSON.Expires != "Mon, 21 Oct 2030 07:28:00 GMT" {
+		t.Fatalf("s3 stat json HTTP headers = %+v", stJSON)
+	}
+
+	yamlOut, _, err := execS3Cmd(nil, "stat", uri, "-o", "yaml")
+	var stYAML s3StatResult
+	if err != nil || yaml.Unmarshal([]byte(yamlOut), &stYAML) != nil ||
+		stYAML.CacheControl != stJSON.CacheControl ||
+		stYAML.ContentDisposition != stJSON.ContentDisposition ||
+		stYAML.ContentEncoding != stJSON.ContentEncoding ||
+		stYAML.ContentLanguage != stJSON.ContentLanguage ||
+		stYAML.Expires != stJSON.Expires {
+		t.Fatalf("s3 stat yaml = (%+v, err=%v), want %+v", stYAML, err, stJSON)
+	}
+
+	qRes := execCLI(nil, "s3", "stat", uri, "-q")
+	if qRes.Code != 0 || strings.TrimSpace(qRes.Stdout) != uri || qRes.Stderr != "" {
+		t.Fatalf("s3 stat -q = %+v, want stdout=%q", qRes, uri)
+	}
+	if missRes := execCLI(nil, "s3", "stat", "s3://meta-bkt/missing.txt", "-q"); missRes.Code != ExitNotFound {
+		t.Fatalf("s3 stat -q missing = %d, want %d", missRes.Code, ExitNotFound)
+	}
+}
+
+func assertS3LsPrefixAndQuiet(t *testing.T) {
+	t.Helper()
+
+	lsOut, _, err := execS3Cmd(nil, "ls", "s3://meta-bkt/")
+	if err != nil {
+		t.Fatalf("s3 ls prefix: %v", err)
+	}
+	for line := range strings.SplitSeq(strings.TrimSuffix(lsOut, "\n"), "\n") {
+		if strings.HasSuffix(line, " ") || strings.HasSuffix(line, "\t") {
+			t.Fatalf("s3 ls line has trailing whitespace: %q", line)
+		}
+	}
+	if !strings.Contains(lsOut, "dir/") || !strings.Contains(lsOut, "PRE") || !strings.Contains(lsOut, "-") {
+		t.Fatalf("s3 ls prefix row missing PRE or '-':\n%s", lsOut)
+	}
+
+	verOut, _, err := execS3Cmd(nil, "ls", "--versions", "s3://meta-bkt/")
+	if err != nil {
+		t.Fatalf("s3 ls --versions prefix: %v", err)
+	}
+	if !strings.Contains(verOut, "dir/") || !strings.Contains(verOut, "PRE") {
+		t.Fatalf("s3 ls --versions prefix row:\n%s", verOut)
+	}
+	for line := range strings.SplitSeq(strings.TrimSuffix(verOut, "\n"), "\n") {
+		if strings.Contains(line, "dir/") && strings.Count(line, "-") < 3 {
+			t.Fatalf("s3 ls --versions PRE row should use '-' for empty cells: %q", line)
+		}
+	}
+}
+
+func TestS3TransferOutputMetadataAndExitCodes(t *testing.T) {
+	env := startLiveCLIEnv(t).WithS3Key(t)
+	env.SetEnv(t)
+	env.CreateBucket(t, "xfer-src", "cas")
+	env.CreateBucket(t, "xfer-dst", "cas")
+	if res := execCLI(nil, "bucket", "versioning", "enable", "xfer-dst"); res.Code != 0 {
+		t.Fatalf("enable versioning on xfer-dst: %s", res.Stderr)
+	}
+
+	localFile := filepath.Join(t.TempDir(), "sample.txt")
+	if err := os.WriteFile(localFile, []byte("transfer-payload"), 0o600); err != nil {
+		t.Fatalf("write localFile: %v", err)
+	}
+
+	// 1. Default table mode emits concise transfer line; -q suppresses it.
+	upRes := execCLI(nil, "s3", "cp", localFile, "s3://xfer-src/a.txt")
+	if upRes.Code != 0 || !strings.Contains(upRes.Stdout, "Copied ") || !strings.Contains(upRes.Stdout, "s3://xfer-src/a.txt (16 B)") || upRes.Stderr != "" {
+		t.Fatalf("s3 cp default table = %+v", upRes)
+	}
+	upQuiet := execCLI(nil, "s3", "cp", localFile, "s3://xfer-src/q.txt", "-q")
+	if upQuiet.Code != 0 || upQuiet.Stdout != "" || upQuiet.Stderr != "" {
+		t.Fatalf("s3 cp -q = %+v, want silent", upQuiet)
+	}
+
+	// 2. Streaming download to stdout (`-`) keeps stdout pure and writes notice to stderr (suppressed by -q).
+	dlStdout := execCLI(nil, "s3", "cp", "s3://xfer-src/a.txt", "-")
+	if dlStdout.Code != 0 || dlStdout.Stdout != "transfer-payload" || !strings.Contains(dlStdout.Stderr, "Copied s3://xfer-src/a.txt -> - (16 B)") {
+		t.Fatalf("s3 cp to '-' = %+v", dlStdout)
+	}
+	dlQuiet := execCLI(nil, "s3", "cp", "s3://xfer-src/a.txt", "-", "-q")
+	if dlQuiet.Code != 0 || dlQuiet.Stdout != "transfer-payload" || dlQuiet.Stderr != "" {
+		t.Fatalf("s3 cp to '-' -q = %+v", dlQuiet)
+	}
+
+	// 3. Structured JSON output populates bytes, etag, and version_id on upload, S3->S3 copy, and S3->S3 mv.
+	assertS3TransferJSONMetadata(t, localFile)
+	assertS3TransferAndSSECUsageExitCodes(t, localFile)
+}
+
+func assertS3TransferJSONMetadata(t *testing.T, localFile string) {
+	t.Helper()
+
+	var rec s3TransferRecord
+	res := execCLI(nil, "s3", "cp", localFile, "s3://xfer-dst/uploaded.txt", "-o", "json")
+	if res.Code != 0 || json.Unmarshal([]byte(res.Stdout), &rec) != nil || rec.Bytes != 16 || rec.ETag == "" || rec.VersionID == "" {
+		t.Fatalf("upload -o json = (%+v, parsed=%+v)", res, rec)
+	}
+
+	rec = s3TransferRecord{}
+	res = execCLI(nil, "s3", "cp", "s3://xfer-src/a.txt", "s3://xfer-dst/copied.txt", "-o", "json")
+	if res.Code != 0 || json.Unmarshal([]byte(res.Stdout), &rec) != nil || rec.Bytes != 16 || rec.ETag == "" || rec.VersionID == "" {
+		t.Fatalf("s3->s3 cp -o json = (%+v, parsed=%+v)", res, rec)
+	}
+
+	rec = s3TransferRecord{}
+	res = execCLI(nil, "s3", "mv", "s3://xfer-src/a.txt", "s3://xfer-src/renamed.txt", "-o", "json")
+	if res.Code != 0 || json.Unmarshal([]byte(res.Stdout), &rec) != nil || rec.Action != "mv" || rec.Bytes != 16 || rec.ETag == "" {
+		t.Fatalf("s3->s3 rename mv -o json = (%+v, parsed=%+v)", res, rec)
+	}
+
+	mvTable := execCLI(nil, "s3", "mv", "s3://xfer-src/renamed.txt", "s3://xfer-src/final.txt")
+	if mvTable.Code != 0 || !strings.Contains(mvTable.Stdout, "Moved s3://xfer-src/renamed.txt -> s3://xfer-src/final.txt (16 B)") {
+		t.Fatalf("s3 mv table = %+v", mvTable)
+	}
+}
+
+func assertS3TransferAndSSECUsageExitCodes(t *testing.T, localFile string) {
+	t.Helper()
+
+	dir := t.TempDir()
+	oversizedKeyFile := filepath.Join(dir, "huge.key")
+	_ = os.WriteFile(oversizedKeyFile, bytes.Repeat([]byte("A"), maxSSECKeyFileBytes+10), 0o600)
+	invalidKeyFile := filepath.Join(dir, "bad.key")
+	_ = os.WriteFile(invalidKeyFile, []byte("not-a-valid-key"), 0o600)
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"stdin missing key", []string{"s3", "cp", "-", "s3://xfer-src/"}},
+		{"dir without recursive", []string{"s3", "cp", dir, "s3://xfer-src/x"}},
+		{"non-dir with recursive", []string{"s3", "cp", "--recursive", localFile, "s3://xfer-src/x"}},
+		{"overlapping recursive cp", []string{"s3", "cp", "--recursive", "s3://xfer-src/tree", "s3://xfer-src/tree/sub"}},
+		{"overlapping recursive mv", []string{"s3", "mv", "--recursive", "s3://xfer-src/tree", "s3://xfer-src/tree/sub"}},
+		{"empty sse-c-key-file", []string{"s3", "stat", "--sse-c-key-file", "", "s3://xfer-src/final.txt"}},
+		{"oversized sse-c-key-file", []string{"s3", "stat", "--sse-c-key-file", oversizedKeyFile, "s3://xfer-src/final.txt"}},
+		{"invalid sse-c-key-file", []string{"s3", "stat", "--sse-c-key-file", invalidKeyFile, "s3://xfer-src/final.txt"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := execCLI(strings.NewReader("x"), tc.args...)
+			if res.Code != ExitUsage {
+				t.Fatalf("%s exited %d, want ExitUsage (%d) (stderr=%q)", tc.name, res.Code, ExitUsage, res.Stderr)
+			}
+		})
+	}
+}
+
+func TestS3RmUniformDeleteJSONProseAndEmptyStderr(t *testing.T) {
+	env := startLiveCLIEnv(t).WithS3Key(t)
+	env.SetEnv(t)
+	env.CreateBucket(t, "rm-bkt", "cas")
+
+	_, _, _ = execS3Cmd(strings.NewReader("one"), "cp", "-", "s3://rm-bkt/single.txt")
+	_, _, _ = execS3Cmd(strings.NewReader("two"), "cp", "-", "s3://rm-bkt/batch/a.txt")
+	_, _, _ = execS3Cmd(strings.NewReader("three"), "cp", "-", "s3://rm-bkt/batch/b.txt")
+
+	// Single rm table prose: Title Case + period.
+	singleRes := execCLI(nil, "s3", "rm", "s3://rm-bkt/single.txt")
+	if singleRes.Code != 0 || singleRes.Stdout != "Deleted s3://rm-bkt/single.txt.\n" {
+		t.Fatalf("single s3 rm table = %+v", singleRes)
+	}
+
+	// Recursive rm JSON: boolean `"deleted": true` + `"items": [...]`.
+	batchRes := execCLI(nil, "s3", "rm", "--recursive", "-y", "s3://rm-bkt/batch/", "-o", "json")
+	var batch s3RmBatchResult
+	if batchRes.Code != 0 || json.Unmarshal([]byte(batchRes.Stdout), &batch) != nil || !batch.Deleted || batch.Count != 2 || len(batch.Items) != 2 {
+		t.Fatalf("recursive s3 rm json = (%+v, parsed=%+v)", batchRes, batch)
+	}
+
+	// Empty recursive rm writes notice to stderr (not stdout), and -q suppresses it.
+	emptyRes := execCLI(nil, "s3", "rm", "--recursive", "-y", "s3://rm-bkt/nothing/")
+	if emptyRes.Code != 0 || emptyRes.Stdout != "" || !strings.Contains(emptyRes.Stderr, "No matching objects found.") {
+		t.Fatalf("empty recursive s3 rm = %+v", emptyRes)
+	}
+	emptyQuiet := execCLI(nil, "s3", "rm", "--recursive", "-y", "s3://rm-bkt/nothing/", "-q")
+	if emptyQuiet.Code != 0 || emptyQuiet.Stdout != "" || emptyQuiet.Stderr != "" {
+		t.Fatalf("empty recursive s3 rm -q = %+v", emptyQuiet)
+	}
+}
