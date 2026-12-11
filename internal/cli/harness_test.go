@@ -133,6 +133,9 @@ func pollUntil(t testing.TB, timeout time.Duration, desc string, cond func() boo
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+	if cond() {
+		return
+	}
 	t.Fatalf("timed out after %v waiting for %s", timeout, desc)
 }
 

@@ -88,7 +88,7 @@ The test pyramid inverted in the desired direction: black-box `tests/integration
 
 ### 4. Methodology Bugs, Spec/ADR Violations & Genuine Testing Gaps Fixed
 
-- **Silent coverage bug in `memory` rapid suite:** `internal/storage/memory/rapid_test.go` previously enforced the 5 MiB `storage.MinMultipartPartSize` while generating payloads ≤ 4 KiB, so multi-part (`> 1` part) completion never succeeded on `memory`. Fixed by adding test-only `(*memory.Backend).WithMinMultipartPartSize` (matching `cas` and `filetree`) and running unified 64 KiB multipart rapid tests across all three backends.
+- **Silent coverage bug in `memory` rapid suite:** `internal/storage/memory/rapid_test.go` previously enforced the 5 MiB `storage.MinMultipartPartSize` while generating payloads ≤ 4 KiB, so multi-part (`> 1` part) completion never succeeded on `memory`. Fixed by adding construction-time test-only `memory.WithMinMultipartPartSize` option on `memory.NewWithOptions` (matching `cas` and `filetree`) and running unified 64 KiB multipart rapid tests across all three backends.
 - **OpenSpec & ADR violations corrected:**
   - Eliminated `time.Sleep(10ms)` (replaced with stack-frame-filtered `assertNoWatchGoroutines`) and removed `t.Parallel()` on two live `fsnotify` tests in `internal/watch/watcher_test.go`.
   - Removed the stray `SKIP_RAPID=1` env gate in CAS versioning rapid tests.

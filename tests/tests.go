@@ -68,19 +68,26 @@ func NewWithEnv(t testing.TB, overrides map[string]string, with ...laraveltest.O
 		if svc == nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
 		if svc.Notifications != nil {
-			_ = svc.Notifications.Close(ctx)
+			closeTestService(t, "notifications", svc.Notifications.Close)
 		}
 		if svc.VectorCleaner != nil {
-			_ = svc.VectorCleaner.Close(ctx)
+			closeTestService(t, "vector cleaner", svc.VectorCleaner.Close)
 		}
 		if svc.Vectors != nil {
-			_ = svc.Vectors.Close(ctx)
+			closeTestService(t, "vectors", svc.Vectors.Close)
 		}
 	})
 	return client
+}
+
+func closeTestService(t testing.TB, name string, closeFn func(context.Context) error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := closeFn(ctx); err != nil {
+		t.Errorf("close %s: %v", name, err)
+	}
 }
 
 // ServerOption mutates a server.Config before constructing a test *server.Server.

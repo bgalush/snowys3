@@ -27,6 +27,7 @@ import (
 // DBEnv holds a pre-migrated SQLite environment, resolved storage layout,
 // serialized WriterGate, and QuotaManager shared across storage tests.
 type DBEnv struct {
+	t      *testing.T
 	App    *laravel.App
 	Client *laraveltest.Client // populated when WithVirtualClock is set
 	Ctx    context.Context
@@ -47,12 +48,20 @@ func (e *DBEnv) Context() context.Context {
 
 // Travel advances the virtual clock by d and refreshes e.Ctx.
 func (e *DBEnv) Travel(d time.Duration) {
+	e.t.Helper()
+	if e.Client == nil {
+		e.t.Fatal("storagetest.DBEnv.Travel requires WithVirtualClock()")
+	}
 	e.Client.Travel(d)
 	e.Ctx = e.Client.Context()
 }
 
 // TravelTo moves the virtual clock to ts (UTC) and refreshes e.Ctx.
 func (e *DBEnv) TravelTo(ts time.Time) {
+	e.t.Helper()
+	if e.Client == nil {
+		e.t.Fatal("storagetest.DBEnv.TravelTo requires WithVirtualClock()")
+	}
 	e.Client.TravelTo(ts.UTC())
 	e.Ctx = e.Client.Context()
 }
@@ -129,6 +138,7 @@ func NewDBEnv(t *testing.T, opts ...EnvOption) *DBEnv {
 	kr := resolveEnvKeyRing(t, cfg)
 
 	return &DBEnv{
+		t:      t,
 		App:    app,
 		Client: client,
 		Ctx:    ctx,

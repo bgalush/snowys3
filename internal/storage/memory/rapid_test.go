@@ -147,7 +147,7 @@ func TestMemoryBackendStateMachine(t *testing.T) {
 				initMaxObjs = rapid.Int64Range(0, 12).Draw(rt, "initMaxObjects")
 			}
 			qm := quota.NewManager(quota.Config{MemoryMaxBytes: memMax})
-			be := New(nil, qm).WithMinMultipartPartSize(storagetest.RapidMinMultipartPartSize)
+			be := New(nil, qm, WithMinMultipartPartSize(storagetest.RapidMinMultipartPartSize))
 			return storagetest.CoreInstance{
 				Ctx:           context.Background(),
 				Backend:       be,

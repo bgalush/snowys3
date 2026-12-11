@@ -51,10 +51,7 @@ func newStoreHarnessWithPartFloor(t *testing.T, minPartSize int64, opts ...stora
 	if err != nil {
 		t.Fatalf("filetree.New: %v", err)
 	}
-	memB := memory.New(env.Gate, env.Quota)
-	if minPartSize > 0 {
-		memB.WithMinMultipartPartSize(minPartSize)
-	}
+	memB := memory.New(env.Gate, env.Quota, memory.WithMinMultipartPartSize(minPartSize))
 	store := storage.NewStore(casB, ftB, memB)
 	return &storeHarness{
 		env:   env,

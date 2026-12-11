@@ -282,26 +282,37 @@ func (h *s3Helper) mustPutMultipart(bucket, key string, parts [][]byte, opts ...
 
 func (h *s3Helper) mustListV2Keys(bucket string, mutate ...func(*s3.ListObjectsV2Input)) []string {
 	h.t.Helper()
+	const maxPages = 1000
 	var keys []string
 	var token *string
-	for {
+	seenTokens := make(map[string]struct{})
+	for page := range maxPages {
 		in := &s3.ListObjectsV2Input{Bucket: aws.String(bucket), ContinuationToken: token}
 		for _, fn := range mutate {
 			fn(in)
 		}
 		out, err := h.client.ListObjectsV2(h.ctx, in)
 		if err != nil {
-			h.t.Fatalf("ListObjectsV2(%s): %v", bucket, err)
+			h.t.Fatalf("ListObjectsV2(%s) page %d: %v", bucket, page, err)
 		}
 		for _, obj := range out.Contents {
 			keys = append(keys, aws.ToString(obj.Key))
 		}
 		if !aws.ToBool(out.IsTruncated) {
-			break
+			return keys
 		}
+		next := aws.ToString(out.NextContinuationToken)
+		if next == "" {
+			h.t.Fatalf("ListObjectsV2(%s) page %d returned IsTruncated=true with empty NextContinuationToken", bucket, page)
+		}
+		if _, dup := seenTokens[next]; dup {
+			h.t.Fatalf("ListObjectsV2(%s) page %d repeated NextContinuationToken %q", bucket, page, next)
+		}
+		seenTokens[next] = struct{}{}
 		token = out.NextContinuationToken
 	}
-	return keys
+	h.t.Fatalf("ListObjectsV2(%s) exceeded %d pages without terminating", bucket, maxPages)
+	return nil
 }
 
 func (h *s3Helper) mustListVersions(bucket string, mutate ...func(*s3.ListObjectVersionsInput)) *s3.ListObjectVersionsOutput {
