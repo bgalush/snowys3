@@ -16,9 +16,9 @@ SnowyS3 stores and searches precomputed `float32` embeddings supplied by your ap
 Every `snowy bucket vectors` command targets `--index default` unless specified otherwise:
 
 ```sh
-# Create a 768-dimension cosine index on bucket "docs"
+# Create a 3-dimension cosine index on bucket "docs" (match your embedding model's dimension in production, e.g. 768)
 snowy bucket vectors index create docs \
-  --dimension 768 \
+  --dimension 3 \
   --metric cosine \
   --non-filterable-key excerpt
 
@@ -29,15 +29,15 @@ snowy bucket vectors put docs \
   --object-key "2026/report.pdf" \
   --metadata '{"category":"tax","year":2026,"excerpt":"Schedule C summary..."}'
 
-# Bulk-upsert from JSONL or stdin (auto-chunks into 500-item batches)
-snowy bucket vectors put docs -f embeddings.jsonl
-
-# Run a pre-filtered similarity search
+# Run a pre-filtered similarity search (or pass --vector-file query.json)
 snowy bucket vectors query docs \
-  --vector-file query.json \
+  --vector '[0.12, 0.19, 0.31]' \
   --top-k 5 \
   --max-distance 0.35 \
   --filter '{"category":"tax"}'
+
+# Bulk-upsert from JSONL or stdin (auto-chunks into 500-item batches)
+snowy bucket vectors put docs -f embeddings.jsonl
 ```
 
 ---
