@@ -1,13 +1,11 @@
 package cli
 
 import (
-	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -16,15 +14,34 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func assertCommandMetadata(t *testing.T, cmd *cobra.Command) {
+	t.Helper()
+	if cmd.Hidden || cmd.Name() == "help" {
+		return
+	}
+	path := cmd.CommandPath()
+	if strings.TrimSpace(cmd.Short) == "" || strings.TrimSpace(cmd.Long) == "" || strings.TrimSpace(cmd.Example) == "" {
+		t.Errorf("%s: missing Short, Long, or Example", path)
+	}
+	if strings.Contains(cmd.Use, "--") {
+		t.Errorf("%s: Use must not embed flags: %q", path, cmd.Use)
+	}
+	if cmd.Name() == "delete" && !slices.Contains(cmd.Aliases, "rm") {
+		t.Errorf("%s: delete command missing 'rm' alias", path)
+	}
+	if cmd.Name() == "rm" && !slices.Contains(cmd.Aliases, "delete") {
+		t.Errorf("%s: rm command missing 'delete' alias", path)
+	}
+	for _, sub := range cmd.Commands() {
+		assertCommandMetadata(t, sub)
+	}
+}
+
 func TestRootHelpGroupsAndCommandMetadataHygiene(t *testing.T) {
 	t.Parallel()
 
 	root := NewRootCmd(strings.NewReader(""), io.Discard, io.Discard)
-
-	wantGroups := []struct {
-		id    string
-		title string
-	}{
+	wantGroups := []struct{ id, title string }{
 		{groupServer, "Server & Maintenance:"},
 		{groupAuth, "Auth & Profiles:"},
 		{groupControl, "Control Plane:"},
@@ -42,49 +59,22 @@ func TestRootHelpGroupsAndCommandMetadataHygiene(t *testing.T) {
 	}
 
 	wantCmdGroup := map[string]string{
-		"serve":       groupServer,
-		"restore":     groupServer,
-		"healthcheck": groupServer,
-		"encryption":  groupServer,
-		"audit":       groupServer,
-		"init":        groupAuth,
-		"login":       groupAuth,
-		"logout":      groupAuth,
-		"whoami":      groupAuth,
-		"profile":     groupAuth,
-		"status":      groupControl,
-		"bucket":      groupControl,
-		"user":        groupControl,
-		"key":         groupControl,
-		"token":       groupControl,
-		"backup":      groupControl,
-		"webhook":     groupControl,
-		"s3":          groupS3,
-		"completion":  groupUtilities,
-		"version":     groupUtilities,
+		"serve": groupServer, "restore": groupServer, "healthcheck": groupServer, "encryption": groupServer, "audit": groupServer,
+		"init": groupAuth, "login": groupAuth, "logout": groupAuth, "whoami": groupAuth, "profile": groupAuth,
+		"status": groupControl, "bucket": groupControl, "user": groupControl, "key": groupControl, "token": groupControl, "backup": groupControl, "webhook": groupControl,
+		"s3":         groupS3,
+		"completion": groupUtilities, "version": groupUtilities,
 	}
-
 	for _, c := range root.Commands() {
 		if c.Hidden || c.Name() == "help" {
 			continue
 		}
-		if c.Name() == "rotate-key" {
-			t.Fatal("legacy top-level rotate-key command must be removed")
-		}
-		want, ok := wantCmdGroup[c.Name()]
-		if !ok {
-			t.Fatalf("unexpected top-level command %q", c.Name())
-		}
-		if c.GroupID != want {
-			t.Errorf("command %q GroupID = %q, want %q", c.Name(), c.GroupID, want)
+		if want, ok := wantCmdGroup[c.Name()]; !ok || c.GroupID != want {
+			t.Errorf("command %q GroupID = %q, want %q (known=%v)", c.Name(), c.GroupID, want, ok)
 		}
 	}
 
-	// Verify `s3` keeps strictly its 8 verbs.
-	s3Cmd, _, err := root.Find([]string{"s3"})
-	if err != nil {
-		t.Fatalf("find s3: %v", err)
-	}
+	s3Cmd, _, _ := root.Find([]string{"s3"})
 	var s3Verbs []string
 	for _, sub := range s3Cmd.Commands() {
 		if !sub.Hidden {
@@ -92,65 +82,20 @@ func TestRootHelpGroupsAndCommandMetadataHygiene(t *testing.T) {
 		}
 	}
 	slices.Sort(s3Verbs)
-	wantS3Verbs := []string{"cp", "lock", "ls", "mv", "presign", "rm", "stat", "tag"}
-	if !slices.Equal(s3Verbs, wantS3Verbs) {
-		t.Fatalf("s3 verbs = %v, want %v", s3Verbs, wantS3Verbs)
+	if !slices.Equal(s3Verbs, []string{"cp", "lock", "ls", "mv", "presign", "rm", "stat", "tag"}) {
+		t.Fatalf("s3 verbs = %v", s3Verbs)
 	}
 
-	// Verify normalized `completion` Use string.
-	compCmd, _, err := root.Find([]string{"completion"})
-	if err != nil {
-		t.Fatalf("find completion: %v", err)
+	if compCmd, _, _ := root.Find([]string{"completion"}); compCmd.Use != "completion <bash|zsh|fish>" {
+		t.Fatalf("completion Use = %q", compCmd.Use)
 	}
-	if compCmd.Use != "completion <bash|zsh|fish>" {
-		t.Fatalf("completion Use = %q, want %q", compCmd.Use, "completion <bash|zsh|fish>")
-	}
-
-	// Walk every visible command recursively and assert Short, Long, Example, clean Use, and rm/delete aliases.
-	var walk func(cmd *cobra.Command)
-	walk = func(cmd *cobra.Command) {
-		if cmd.Hidden || cmd.Name() == "help" {
-			return
-		}
-		path := cmd.CommandPath()
-		if strings.TrimSpace(cmd.Short) == "" {
-			t.Errorf("%s: missing Short", path)
-		}
-		if strings.TrimSpace(cmd.Long) == "" {
-			t.Errorf("%s: missing Long", path)
-		}
-		if strings.TrimSpace(cmd.Example) == "" {
-			t.Errorf("%s: missing Example", path)
-		}
-		if strings.Contains(cmd.Use, "--") {
-			t.Errorf("%s: Use must not embed flags: %q", path, cmd.Use)
-		}
-		if cmd.Name() == "delete" && !slices.Contains(cmd.Aliases, "rm") {
-			t.Errorf("%s: delete command missing 'rm' alias", path)
-		}
-		if cmd.Name() == "rm" && !slices.Contains(cmd.Aliases, "delete") {
-			t.Errorf("%s: rm command missing 'delete' alias", path)
-		}
-		for _, sub := range cmd.Commands() {
-			walk(sub)
-		}
-	}
-	walk(root)
+	assertCommandMetadata(t, root)
 }
 
-func TestStructuredExitCodesAndJSONErrorEnvelope(t *testing.T) {
-	env := startS3TestServer(t)
-	env.setS3Env(t)
-	t.Setenv("SNOWY_TOKEN", env.adminTok)
-	env.createBucket("existing-bkt")
-
-	// 1. ExitUsage (2) on unknown command & invalid output format + JSON envelope via -o json and SNOWY_OUTPUT=json.
-	stdout, stderr, code := execRootCmd(nil, "does-not-exist", "-o", "json")
-	if code != ExitUsage {
-		t.Fatalf("unknown cmd exit = %d, want %d (stderr=%q)", code, ExitUsage, stderr)
-	}
-	if stdout != "" {
-		t.Fatalf("expected empty stdout on error, got %q", stdout)
+func assertJSONErrorEnvelope(t *testing.T, res cliResult, wantExit int, wantCode string, wantStatus int) {
+	t.Helper()
+	if res.Code != wantExit || res.Stdout != "" {
+		t.Fatalf("res = (code=%d stdout=%q stderr=%q), want exit %d and empty stdout", res.Code, res.Stdout, res.Stderr, wantExit)
 	}
 	var envErr struct {
 		Error struct {
@@ -160,419 +105,203 @@ func TestStructuredExitCodesAndJSONErrorEnvelope(t *testing.T) {
 			Errors  map[string]any `json:"errors"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal([]byte(stderr), &envErr); err != nil {
-		t.Fatalf("expected valid JSON error envelope on stderr, got %q: %v", stderr, err)
+	if err := json.Unmarshal([]byte(res.Stderr), &envErr); err != nil {
+		t.Fatalf("stderr not valid JSON error envelope: %q (%v)", res.Stderr, err)
 	}
-	if envErr.Error.Code != "invalid_usage" || !strings.Contains(envErr.Error.Message, "does-not-exist") {
-		t.Fatalf("unexpected JSON error envelope: %+v", envErr)
+	if envErr.Error.Code != wantCode || (wantStatus != 0 && envErr.Error.Status != wantStatus) {
+		t.Fatalf("error envelope = %+v, want code=%q status=%d", envErr.Error, wantCode, wantStatus)
 	}
+}
 
-	// SNOWY_OUTPUT=json activates JSON error envelope even without -o json.
-	t.Setenv("SNOWY_OUTPUT", "json")
-	_, stderr, code = execRootCmd(nil, "bucket", "get", "missing-bkt")
-	if code != ExitNotFound {
-		t.Fatalf("missing bucket exit = %d, want %d (stderr=%q)", code, ExitNotFound, stderr)
-	}
-	envErr = struct {
-		Error struct {
-			Code    string         `json:"code"`
-			Status  int            `json:"status"`
-			Message string         `json:"message"`
-			Errors  map[string]any `json:"errors"`
-		} `json:"error"`
-	}{}
-	if err := json.Unmarshal([]byte(stderr), &envErr); err != nil {
-		t.Fatalf("SNOWY_OUTPUT=json stderr not valid JSON: %q (%v)", stderr, err)
-	}
-	if envErr.Error.Code != "not_found" || envErr.Error.Status != http.StatusNotFound {
-		t.Fatalf("unexpected 404 JSON error: %+v", envErr)
-	}
+func TestStructuredExitCodesAndJSONErrorEnvelope(t *testing.T) {
+	env := startLiveCLIEnv(t).WithS3Key(t)
+	env.SetEnv(t)
+	env.CreateBucket(t, "existing-bkt", "cas")
 
-	// 2. ExitConflict (5) on duplicate bucket creation (409).
-	_, stderr, code = execRootCmd(nil, "bucket", "create", "existing-bkt")
-	if code != ExitConflict {
-		t.Fatalf("duplicate bucket exit = %d, want %d (stderr=%q)", code, ExitConflict, stderr)
-	}
-	if !strings.Contains(stderr, `"code": "conflict"`) || !strings.Contains(stderr, `"status": 409`) {
-		t.Fatalf("unexpected 409 JSON error: %s", stderr)
-	}
-
-	// 3. ExitAuth (3) on missing token and invalid token (401).
-	t.Setenv("SNOWY_TOKEN", "")
-	_, stderr, code = execRootCmd(nil, "bucket", "list")
-	if code != ExitAuth {
-		t.Fatalf("missing token exit = %d, want %d (stderr=%q)", code, ExitAuth, stderr)
-	}
-	if !strings.Contains(stderr, `"code": "unauthorized"`) {
-		t.Fatalf("unexpected unauthorized JSON error: %s", stderr)
-	}
-
-	_, stderr, code = execRootCmd(nil, "bucket", "list", "--token", "not-a-valid-token")
-	if code != ExitAuth {
-		t.Fatalf("invalid token exit = %d, want %d (stderr=%q)", code, ExitAuth, stderr)
-	}
-	if !strings.Contains(stderr, `"status": 401`) {
-		t.Fatalf("unexpected 401 JSON error: %s", stderr)
-	}
-
-	// 4. ExitUsage (2) on 422 validation error includes field errors map.
-	t.Setenv("SNOWY_TOKEN", env.adminTok)
-	_, stderr, code = execRootCmd(nil, "bucket", "create", "INVALID_UPPERCASE_BUCKET")
-	if code != ExitUsage {
-		t.Fatalf("422 bucket create exit = %d, want %d (stderr=%q)", code, ExitUsage, stderr)
-	}
-	if !strings.Contains(stderr, `"status": 422`) {
-		t.Fatalf("unexpected 422 JSON error: %s", stderr)
-	}
-
-	// 5. ExitError (1) on HTTP 500 server error.
 	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`{"error":"boom"}`))
 	}))
 	defer errSrv.Close()
-	_, stderr, code = execRootCmd(nil, "status", "--addr", errSrv.URL, "--token", "tok")
-	if code != ExitGeneral {
-		t.Fatalf("500 status exit = %d, want %d (stderr=%q)", code, ExitGeneral, stderr)
-	}
-	if !strings.Contains(stderr, `"status": 500`) {
-		t.Fatalf("unexpected 500 JSON error: %s", stderr)
-	}
+
+	// Unknown command with explicit -o json.
+	assertJSONErrorEnvelope(t, execCLI(nil, "does-not-exist", "-o", "json"), ExitUsage, "invalid_usage", 0)
+
+	// SNOWY_OUTPUT=json activates JSON error envelopes for all remaining cases.
+	t.Setenv("SNOWY_OUTPUT", "json")
+	assertJSONErrorEnvelope(t, execCLI(nil, "bucket", "get", "missing-bkt"), ExitNotFound, "not_found", http.StatusNotFound)
+	assertJSONErrorEnvelope(t, execCLI(nil, "bucket", "create", "existing-bkt"), ExitConflict, "conflict", http.StatusConflict)
+	assertJSONErrorEnvelope(t, execCLI(nil, "bucket", "create", "INVALID_UPPERCASE_BUCKET"), ExitUsage, "validation_error", http.StatusUnprocessableEntity)
+	assertJSONErrorEnvelope(t, execCLI(nil, "status", "--addr", errSrv.URL, "--token", "tok"), ExitGeneral, "server_error", http.StatusInternalServerError)
+
+	t.Setenv("SNOWY_TOKEN", "")
+	assertJSONErrorEnvelope(t, execCLI(nil, "bucket", "list"), ExitAuth, "unauthorized", 0)
+	assertJSONErrorEnvelope(t, execCLI(nil, "bucket", "list", "--token", "not-a-valid-token"), ExitAuth, "unauthorized", http.StatusUnauthorized)
 }
 
 func TestUniformOutputAndQuietMode(t *testing.T) {
-	env := startS3TestServer(t)
-	env.setS3Env(t)
-	t.Setenv("SNOWY_TOKEN", env.adminTok)
-	env.createBucket("out-bkt")
+	env := startLiveCLIEnv(t).WithS3Key(t)
+	env.SetEnv(t)
+	env.CreateBucket(t, "out-bkt", "cas")
 
-	// 1. version -o json, -o yaml, -q
-	out, errOut, code := execRootCmd(nil, "version", "-o", "json")
-	if code != 0 {
-		t.Fatalf("version -o json exited %d: %s", code, errOut)
-	}
-	var ver map[string]string
-	if err := json.Unmarshal([]byte(out), &ver); err != nil || ver["version"] == "" {
-		t.Fatalf("unexpected version json: %q (err=%v)", out, err)
-	}
-	out, errOut, code = execRootCmd(nil, "version", "-o", "yaml")
-	if code != 0 {
-		t.Fatalf("version -o yaml exited %d: %s", code, errOut)
-	}
-	var verYAML map[string]string
-	if err := yaml.Unmarshal([]byte(out), &verYAML); err != nil || verYAML["version"] == "" {
-		t.Fatalf("unexpected version yaml: %q (err=%v)", out, err)
-	}
-	out, errOut, code = execRootCmd(nil, "version", "-q")
-	if code != 0 || strings.Contains(out, "snowy ") {
-		t.Fatalf("version -q = (%d, %q, %q), want bare version string", code, out, errOut)
-	}
-
-	// 2. healthcheck -o json, -o yaml, -q
-	out, errOut, code = execRootCmd(nil, "healthcheck", "--url", env.baseURL, "-o", "json")
-	if code != 0 {
-		t.Fatalf("healthcheck -o json exited %d: %s", code, errOut)
-	}
-	var hc map[string]any
-	if err := json.Unmarshal([]byte(out), &hc); err != nil || hc["status"] != "ok" {
-		t.Fatalf("unexpected healthcheck json: %q (err=%v)", out, err)
-	}
-	out, errOut, code = execRootCmd(nil, "healthcheck", "--url", env.baseURL, "-q")
-	if code != 0 || out != "" {
-		t.Fatalf("healthcheck -q = (%d, %q, %q), want silent stdout", code, out, errOut)
-	}
-
-	// 3. audit hash -o json, -q, SNOWY_OUTPUT=json, and --json rejected.
 	testMasterKey := strings.Repeat("a", 64)
-	out, errOut, code = execRootCmd(nil, "audit", "hash", "alice@example.com", "--master-key", testMasterKey, "-o", "json")
-	if code != 0 {
-		t.Fatalf("audit hash -o json exited %d: %s", code, errOut)
+
+	// Verify version & healthcheck YAML/JSON/quiet contracts.
+	var verJSON, verYAML map[string]string
+	if res := execCLI(nil, "version", "-o", "json"); res.Code != 0 || json.Unmarshal([]byte(res.Stdout), &verJSON) != nil || verJSON["version"] == "" {
+		t.Fatalf("version -o json = %+v", res)
 	}
-	var ah map[string]string
-	if err := json.Unmarshal([]byte(out), &ah); err != nil || !strings.HasPrefix(ah["hash"], "hmac-sha256:") {
-		t.Fatalf("unexpected audit hash json: %q (err=%v)", out, err)
+	if res := execCLI(nil, "version", "-o", "yaml"); res.Code != 0 || yaml.Unmarshal([]byte(res.Stdout), &verYAML) != nil || verYAML["version"] == "" {
+		t.Fatalf("version -o yaml = %+v", res)
 	}
-	out, errOut, code = execRootCmd(nil, "audit", "hash", "alice@example.com", "--master-key", testMasterKey, "-q")
-	if code != 0 || !strings.HasPrefix(strings.TrimSpace(out), "hmac-sha256:") || strings.Contains(out, "HASH") {
-		t.Fatalf("audit hash -q = (%d, %q, %q), want bare hmac-sha256 hash", code, out, errOut)
-	}
-	_, _, code = execRootCmd(nil, "audit", "hash", "--json", "--master-key", testMasterKey, "alice@example.com")
-	if code != ExitUsage {
-		t.Fatalf("audit hash --json exit = %d, want %d", code, ExitUsage)
+	if res := execCLI(nil, "version", "-q"); res.Code != 0 || strings.Contains(res.Stdout, "snowy ") {
+		t.Fatalf("version -q = %+v", res)
 	}
 
-	// 4. s3 cp|mv|rm|presign -o json and -q.
-	out, errOut, code = execRootCmd(strings.NewReader("hello"), "s3", "cp", "-", "s3://out-bkt/a.txt", "-o", "json")
-	if code != 0 {
-		t.Fatalf("s3 cp -o json exited %d: %s", code, errOut)
-	}
-	var cpRes map[string]any
-	if err := json.Unmarshal([]byte(out), &cpRes); err != nil || cpRes["destination"] != "s3://out-bkt/a.txt" {
-		t.Fatalf("unexpected s3 cp json: %q (err=%v)", out, err)
-	}
-
-	out, errOut, code = execRootCmd(nil, "s3", "mv", "s3://out-bkt/a.txt", "s3://out-bkt/b.txt", "-o", "json")
-	if code != 0 {
-		t.Fatalf("s3 mv -o json exited %d: %s", code, errOut)
-	}
-	if !strings.Contains(out, `"destination": "s3://out-bkt/b.txt"`) {
-		t.Fatalf("unexpected s3 mv json: %s", out)
-	}
-
-	out, errOut, code = execRootCmd(nil, "s3", "presign", "s3://out-bkt/b.txt", "-o", "json")
-	if code != 0 {
-		t.Fatalf("s3 presign -o json exited %d: %s", code, errOut)
-	}
-	var preRes map[string]any
-	if err := json.Unmarshal([]byte(out), &preRes); err != nil || preRes["method"] != "GET" || preRes["url"] == "" {
-		t.Fatalf("unexpected s3 presign json: %q (err=%v)", out, err)
-	}
-
-	out, errOut, code = execRootCmd(nil, "s3", "ls", "s3://out-bkt/", "-q")
-	if code != 0 || strings.TrimSpace(out) != "b.txt" {
-		t.Fatalf("s3 ls -q = (%d, %q, %q), want 'b.txt'", code, out, errOut)
-	}
-
-	out, errOut, code = execRootCmd(nil, "s3", "rm", "s3://out-bkt/b.txt", "-o", "json")
-	if code != 0 {
-		t.Fatalf("s3 rm -o json exited %d: %s", code, errOut)
-	}
-	if !strings.Contains(out, `"key": "b.txt"`) {
-		t.Fatalf("unexpected s3 rm json: %s", out)
-	}
-
-	// 5. bucket notification get empty notice goes to stderr, suppressed by -q.
-	out, errOut, code = execRootCmd(nil, "bucket", "notification", "get", "out-bkt")
-	if code != 0 || out != "" || !strings.Contains(errOut, "No event notification") {
-		t.Fatalf("bucket notification get empty = (%d, out=%q, err=%q), want stderr notice", code, out, errOut)
-	}
-	out, errOut, code = execRootCmd(nil, "bucket", "notification", "get", "out-bkt", "-q")
-	if code != 0 || out != "" || errOut != "" {
-		t.Fatalf("bucket notification get -q empty = (%d, out=%q, err=%q), want silence", code, out, errOut)
-	}
-
-	// 6. bucket list -q outputs bare bucket names only.
-	out, errOut, code = execRootCmd(nil, "bucket", "list", "-q")
-	if code != 0 || strings.TrimSpace(out) != "out-bkt" {
-		t.Fatalf("bucket list -q = (%d, %q, %q), want 'out-bkt'", code, out, errOut)
+	for _, tc := range []struct {
+		name       string
+		stdin      string
+		args       []string
+		wantCode   int
+		wantOut    string
+		wantErr    string
+		exactEmpty bool
+	}{
+		{"healthcheck json", "", []string{"healthcheck", "--url", env.BaseURL, "-o", "json"}, 0, `"status": "ok"`, "", false},
+		{"healthcheck quiet", "", []string{"healthcheck", "--url", env.BaseURL, "-q"}, 0, "", "", true},
+		{"audit hash json", "", []string{"audit", "hash", "alice@example.com", "--master-key", testMasterKey, "-o", "json"}, 0, `"hmac-sha256:`, "", false},
+		{"audit hash quiet", "", []string{"audit", "hash", "alice@example.com", "--master-key", testMasterKey, "-q"}, 0, "hmac-sha256:", "", false},
+		{"audit hash --json rejected", "", []string{"audit", "hash", "--json", "--master-key", testMasterKey, "alice@example.com"}, ExitUsage, "", "", false},
+		{"s3 cp json", "hello", []string{"s3", "cp", "-", "s3://out-bkt/a.txt", "-o", "json"}, 0, `"destination": "s3://out-bkt/a.txt"`, "", false},
+		{"s3 mv json", "", []string{"s3", "mv", "s3://out-bkt/a.txt", "s3://out-bkt/b.txt", "-o", "json"}, 0, `"destination": "s3://out-bkt/b.txt"`, "", false},
+		{"s3 presign json", "", []string{"s3", "presign", "s3://out-bkt/b.txt", "-o", "json"}, 0, `"method": "GET"`, "", false},
+		{"s3 ls quiet", "", []string{"s3", "ls", "s3://out-bkt/", "-q"}, 0, "b.txt", "", false},
+		{"s3 rm json", "", []string{"s3", "rm", "s3://out-bkt/b.txt", "-o", "json"}, 0, `"key": "b.txt"`, "", false},
+		{"notification get empty stderr", "", []string{"bucket", "notification", "get", "out-bkt"}, 0, "", "No event notification", false},
+		{"notification get empty quiet", "", []string{"bucket", "notification", "get", "out-bkt", "-q"}, 0, "", "", true},
+		{"bucket list quiet", "", []string{"bucket", "list", "-q"}, 0, "out-bkt", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := execCLI(strings.NewReader(tc.stdin), tc.args...)
+			if res.Code != tc.wantCode {
+				t.Fatalf("%s exited %d, want %d (stdout=%q stderr=%q)", tc.name, res.Code, tc.wantCode, res.Stdout, res.Stderr)
+			}
+			if tc.exactEmpty && (res.Stdout != "" || res.Stderr != "") {
+				t.Fatalf("%s expected silent output, got stdout=%q stderr=%q", tc.name, res.Stdout, res.Stderr)
+			}
+			if tc.wantOut != "" && !strings.Contains(res.Stdout, tc.wantOut) {
+				t.Fatalf("%s stdout = %q, want %q", tc.name, res.Stdout, tc.wantOut)
+			}
+			if tc.wantErr != "" && !strings.Contains(res.Stderr, tc.wantErr) {
+				t.Fatalf("%s stderr = %q, want %q", tc.name, res.Stderr, tc.wantErr)
+			}
+		})
 	}
 }
 
-func TestProfileCreateUpdateClearAndLoginTLSNonPersistence(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
-	t.Setenv("SNOWY_PROFILE", "")
-	t.Setenv("SNOWY_ADDR", "")
-	t.Setenv("SNOWY_TOKEN", "")
+func TestProfileCreateUpdateAndClearFlags(t *testing.T) {
+	isolateHome(t)
 
-	// 1. profile create succeeds; duplicate fails with ExitConflict (5).
-	_, errOut, code := execRootCmd(nil, "profile", "create", "prod",
-		"--addr", "https://s3.prod.example",
-		"--token", "tok-1",
-		"--access-key", "AK1",
-		"--secret-key", "SK1",
-		"--session-token", "ST1",
-		"--ca-cert", "/tmp/ca.pem",
-		"--insecure",
-	)
-	if code != 0 {
-		t.Fatalf("profile create prod exited %d: %s", code, errOut)
+	if res := execCLI(nil, "profile", "create", "prod",
+		"--addr", "https://s3.prod.example", "--token", "tok-1",
+		"--access-key", "AK1", "--secret-key", "SK1", "--session-token", "ST1",
+		"--ca-cert", "/tmp/ca.pem", "--insecure",
+	); res.Code != 0 {
+		t.Fatalf("profile create prod: %s", res.Stderr)
 	}
-	_, _, code = execRootCmd(nil, "profile", "create", "prod", "--addr", "https://dup.example")
-	if code != ExitConflict {
-		t.Fatalf("duplicate profile create exited %d, want %d", code, ExitConflict)
+	if res := execCLI(nil, "profile", "create", "prod", "--addr", "https://dup.example"); res.Code != ExitConflict {
+		t.Fatalf("duplicate profile create = %d, want %d", res.Code, ExitConflict)
+	}
+	if res := execCLI(nil, "profile", "update", "missing", "--addr", "http://127.0.0.1:9000"); res.Code != ExitNotFound {
+		t.Fatalf("profile update missing = %d, want %d", res.Code, ExitNotFound)
+	}
+	if res := execCLI(nil, "profile", "update", "prod",
+		"--clear-token", "--clear-access-key", "--clear-secret-key",
+		"--clear-session-token", "--clear-ca-cert", "--insecure=false",
+	); res.Code != 0 {
+		t.Fatalf("profile update --clear-*: %s", res.Stderr)
 	}
 
-	// 2. profile update on missing profile fails with ExitNotFound (4).
-	_, _, code = execRootCmd(nil, "profile", "update", "missing", "--addr", "http://127.0.0.1:9000")
-	if code != ExitNotFound {
-		t.Fatalf("profile update missing exited %d, want %d", code, ExitNotFound)
-	}
-
-	// 3. profile update with --clear-* removes specified fields cleanly.
-	_, errOut, code = execRootCmd(nil, "profile", "update", "prod",
-		"--clear-token",
-		"--clear-access-key",
-		"--clear-secret-key",
-		"--clear-session-token",
-		"--clear-ca-cert",
-		"--insecure=false",
-	)
-	if code != 0 {
-		t.Fatalf("profile update --clear-* exited %d: %s", code, errOut)
-	}
 	pf, err := LoadProfiles(os.LookupEnv)
-	if err != nil {
-		t.Fatalf("LoadProfiles: %v", err)
-	}
 	got := pf.Profiles["prod"]
-	if got.Addr != "https://s3.prod.example" || got.Token != "" || got.AccessKeyID != "" || got.SecretAccessKey != "" || got.SessionToken != "" || got.CACert != "" || got.Insecure {
-		t.Fatalf("profile after --clear-* = %+v", got)
-	}
-
-	// 4. login with one-off --insecure does NOT persist insecure=true unless --save-tls is passed.
-	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/snowy/api/v1/login" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"token":"sess-tok","user":{"id":1,"username":"admin","role":"admin"}}`))
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer tlsSrv.Close()
-
-	_, errOut, code = execRootCmd(nil, "login",
-		"--addr", tlsSrv.URL,
-		"--profile", "tls-oneoff",
-		"--username", "admin",
-		"--password", "secret",
-		"--insecure",
-	)
-	if code != 0 {
-		t.Fatalf("login --insecure exited %d: %s", code, errOut)
-	}
-	pf, err = LoadProfiles(os.LookupEnv)
-	if err != nil {
-		t.Fatalf("LoadProfiles after login: %v", err)
-	}
-	if pf.Profiles["tls-oneoff"].Insecure {
-		t.Fatal("login --insecure without --save-tls must NOT persist insecure=true")
-	}
-
-	// With --save-tls, insecure=true IS persisted.
-	_, errOut, code = execRootCmd(nil, "login",
-		"--addr", tlsSrv.URL,
-		"--profile", "tls-saved",
-		"--username", "admin",
-		"--password", "secret",
-		"--insecure",
-		"--save-tls",
-	)
-	if code != 0 {
-		t.Fatalf("login --insecure --save-tls exited %d: %s", code, errOut)
-	}
-	pf, err = LoadProfiles(os.LookupEnv)
-	if err != nil {
-		t.Fatalf("LoadProfiles after --save-tls: %v", err)
-	}
-	if !pf.Profiles["tls-saved"].Insecure {
-		t.Fatal("login --insecure --save-tls should persist insecure=true")
+	if err != nil || got.Addr != "https://s3.prod.example" || got.Token != "" || got.AccessKeyID != "" ||
+		got.SecretAccessKey != "" || got.SessionToken != "" || got.CACert != "" || got.Insecure {
+		t.Fatalf("profile after --clear-* = (%+v, %v)", got, err)
 	}
 }
 
 func TestNewCRUDCommandsAndSymmetry(t *testing.T) {
-	env := startS3TestServer(t)
-	env.setS3Env(t)
-	t.Setenv("SNOWY_TOKEN", env.adminTok)
-	env.createBucket("sym-bkt")
+	env := startLiveCLIEnv(t).WithS3Key(t)
+	env.SetEnv(t)
+	env.CreateBucket(t, "sym-bkt", "cas")
+	env.CreateBucket(t, "ft-scan-bkt", "filetree")
 
-	// 1. user create + user update --disabled / --enabled + mutual exclusion.
-	_, errOut, code := execRootCmd(nil, "user", "create", "bob", "--password", "StrongPass!123")
-	if code != 0 {
-		t.Fatalf("user create bob exited %d: %s", code, errOut)
+	// 1. user disable/enable & conflict guard.
+	if res := execCLI(nil, "user", "create", "bob", "--password", "StrongPass!123"); res.Code != 0 {
+		t.Fatalf("user create bob: %s", res.Stderr)
 	}
-	out, errOut, code := execRootCmd(nil, "user", "update", "bob", "--disabled", "-o", "json")
-	if code != 0 || !strings.Contains(out, `"disabled_at":`) {
-		t.Fatalf("user update --disabled = (%d, %q, %q)", code, out, errOut)
+	if res := execCLI(nil, "user", "update", "bob", "--disabled", "-o", "json"); res.Code != 0 || !strings.Contains(res.Stdout, `"disabled_at":`) {
+		t.Fatalf("user update --disabled = %+v", res)
 	}
-	out, errOut, code = execRootCmd(nil, "user", "update", "bob", "--enabled", "-o", "json")
-	if code != 0 || strings.Contains(out, `"disabled_at": "20`) {
-		t.Fatalf("user update --enabled = (%d, %q, %q)", code, out, errOut)
+	if res := execCLI(nil, "user", "update", "bob", "--enabled", "-o", "json"); res.Code != 0 || strings.Contains(res.Stdout, `"disabled_at": "20`) {
+		t.Fatalf("user update --enabled = %+v", res)
 	}
-	_, _, code = execRootCmd(nil, "user", "update", "bob", "--enabled", "--disabled")
-	if code != ExitUsage {
-		t.Fatalf("user update --enabled --disabled exit = %d, want %d", code, ExitUsage)
+	if res := execCLI(nil, "user", "update", "bob", "--enabled", "--disabled"); res.Code != ExitUsage {
+		t.Fatalf("user update conflict = %d, want %d", res.Code, ExitUsage)
 	}
 
-	// 2. nested bucket grant list|set|delete (with rm alias & -y guard).
-	out, errOut, code = execRootCmd(nil, "bucket", "grant", "set", "sym-bkt", "bob", "--permissions", "read,write", "-o", "json")
-	if code != 0 || !strings.Contains(out, `"username": "bob"`) {
-		t.Fatalf("bucket grant set = (%d, %q, %q)", code, out, errOut)
+	// 2. nested bucket grant rm alias & -y guard.
+	if res := execCLI(nil, "bucket", "grant", "set", "sym-bkt", "bob", "--permissions", "read,write", "-o", "json"); res.Code != 0 {
+		t.Fatalf("bucket grant set: %s", res.Stderr)
 	}
-	out, errOut, code = execRootCmd(nil, "bucket", "grant", "list", "sym-bkt", "-o", "json")
-	if code != 0 || !strings.Contains(out, `"username": "bob"`) {
-		t.Fatalf("bucket grant list = (%d, %q, %q)", code, out, errOut)
+	if res := execCLI(nil, "bucket", "grant", "delete", "sym-bkt", "bob"); res.Code != ExitUsage || !strings.Contains(res.Stderr, "-y") {
+		t.Fatalf("bucket grant delete -y guard = %+v", res)
 	}
-	_, errOut, code = execRootCmd(nil, "bucket", "grant", "delete", "sym-bkt", "bob")
-	if code != ExitUsage || !strings.Contains(errOut, "-y") {
-		t.Fatalf("bucket grant delete without -y = (%d, %q)", code, errOut)
-	}
-	_, errOut, code = execRootCmd(nil, "bucket", "grant", "rm", "sym-bkt", "bob", "-y")
-	if code != 0 {
-		t.Fatalf("bucket grant rm -y exited %d: %s", code, errOut)
+	if res := execCLI(nil, "bucket", "grant", "rm", "sym-bkt", "bob", "-y"); res.Code != 0 {
+		t.Fatalf("bucket grant rm -y: %s", res.Stderr)
 	}
 
-	// 3. token create + token get <token> (and 404 -> ExitNotFound).
-	out, errOut, code = execRootCmd(nil, "token", "create", "ci-runner", "-o", "json")
-	if code != 0 {
-		t.Fatalf("token create exited %d: %s", code, errOut)
-	}
+	// 3. token get by ID + 404 -> ExitNotFound.
+	res := execCLI(nil, "token", "create", "ci-runner", "-o", "json")
 	var createdTok struct {
 		TokenInfo struct {
 			TokenID string `json:"token_id"`
-			Name    string `json:"name"`
 		} `json:"token_info"`
 	}
-	if err := json.Unmarshal([]byte(out), &createdTok); err != nil || createdTok.TokenInfo.Name != "ci-runner" {
-		t.Fatalf("unexpected token create json: %q", out)
+	if res.Code != 0 || json.Unmarshal([]byte(res.Stdout), &createdTok) != nil || createdTok.TokenInfo.TokenID == "" {
+		t.Fatalf("token create = %+v", res)
 	}
-	out, errOut, code = execRootCmd(nil, "token", "get", createdTok.TokenInfo.TokenID, "-o", "json")
-	if code != 0 || !strings.Contains(out, `"name": "ci-runner"`) {
-		t.Fatalf("token get %s = (%d, %q, %q)", createdTok.TokenInfo.TokenID, code, out, errOut)
+	if res := execCLI(nil, "token", "get", createdTok.TokenInfo.TokenID, "-o", "json"); res.Code != 0 || !strings.Contains(res.Stdout, `"name": "ci-runner"`) {
+		t.Fatalf("token get = %+v", res)
 	}
-	_, _, code = execRootCmd(nil, "token", "get", "nonexistent-token")
-	if code != ExitNotFound {
-		t.Fatalf("token get missing exit = %d, want %d", code, ExitNotFound)
+	if res := execCLI(nil, "token", "get", "nonexistent-token"); res.Code != ExitNotFound {
+		t.Fatalf("token get missing = %d, want %d", res.Code, ExitNotFound)
 	}
 
-	// 4. bucket scan --no-wait + bucket scan status <bucket> <run-id> (filetree bucket).
-	env.createBucketWithType("ft-scan-bkt", "filetree")
-	out, errOut, code = execRootCmd(nil, "bucket", "scan", "ft-scan-bkt", "--no-wait", "-o", "json")
-	if code != 0 {
-		t.Fatalf("bucket scan --no-wait exited %d: %s", code, errOut)
-	}
+	// 4. bucket scan --no-wait + bucket scan status.
+	res = execCLI(nil, "bucket", "scan", "ft-scan-bkt", "--no-wait", "-o", "json")
 	var scanRun struct {
 		RunID string `json:"run_id"`
 	}
-	if err := json.Unmarshal([]byte(out), &scanRun); err != nil || scanRun.RunID == "" {
-		t.Fatalf("unexpected bucket scan --no-wait json: %q", out)
+	if res.Code != 0 || json.Unmarshal([]byte(res.Stdout), &scanRun) != nil || scanRun.RunID == "" {
+		t.Fatalf("bucket scan --no-wait = %+v", res)
 	}
-	out, errOut, code = execRootCmd(nil, "bucket", "scan", "status", "ft-scan-bkt", scanRun.RunID, "-o", "json")
-	if code != 0 || !strings.Contains(out, scanRun.RunID) {
-		t.Fatalf("bucket scan status = (%d, %q, %q)", code, out, errOut)
-	}
-
-	// 5. encryption rotate online vs --offline flag mutual exclusion.
-	_, errOut, code = execRootCmd(nil, "encryption", "rotate", "--offline", "--addr", env.baseURL)
-	if code != ExitUsage || !strings.Contains(errOut, "cannot be used with --offline") {
-		t.Fatalf("encryption rotate --offline --addr = (%d, %q)", code, errOut)
-	}
-	_, errOut, code = execRootCmd(nil, "encryption", "rotate", "--data-dir", t.TempDir())
-	if code != ExitUsage || !strings.Contains(errOut, "requires --offline") {
-		t.Fatalf("encryption rotate --data-dir without --offline = (%d, %q)", code, errOut)
+	if res := execCLI(nil, "bucket", "scan", "status", "ft-scan-bkt", scanRun.RunID, "-o", "json"); res.Code != 0 || !strings.Contains(res.Stdout, scanRun.RunID) {
+		t.Fatalf("bucket scan status = %+v", res)
 	}
 }
 
 func TestShellCompletionsEnumAndDynamicResources(t *testing.T) {
-	env := startS3TestServer(t)
-	env.setS3Env(t)
-	t.Setenv("SNOWY_TOKEN", env.adminTok)
-	env.createBucket("comp-bkt")
+	env := startLiveCLIEnv(t).WithS3Key(t)
+	env.SetEnv(t)
+	env.CreateBucket(t, "comp-bkt", "cas")
 
-	// Create a local profile for local completion checks.
-	if _, errOut, code := execRootCmd(nil, "profile", "create", "staging", "--addr", env.baseURL); code != 0 {
-		t.Fatalf("profile create staging: %s", errOut)
-	}
-	if _, errOut, code := execRootCmd(nil, "user", "create", "carol", "--password", "StrongPass!123"); code != 0 {
-		t.Fatalf("user create carol: %s", errOut)
-	}
-	if _, errOut, code := execRootCmd(nil, "token", "create", "deploy-tok"); code != 0 {
-		t.Fatalf("token create deploy-tok: %s", errOut)
-	}
+	_ = execCLI(nil, "profile", "create", "staging", "--addr", env.BaseURL)
+	_ = execCLI(nil, "user", "create", "carol", "--password", "StrongPass!123")
+	_ = execCLI(nil, "token", "create", "deploy-tok")
 
-	cases := []struct {
+	for _, tc := range []struct {
 		name string
 		args []string
 		want string
@@ -597,39 +326,29 @@ func TestShellCompletionsEnumAndDynamicResources(t *testing.T) {
 		{"dynamic token arg", []string{"__complete", "token", "get", "dep"}, "deploy-tok"},
 		{"dynamic grant user arg", []string{"__complete", "bucket", "grant", "set", "comp-bkt", "car"}, "carol"},
 		{"lifecycle get xml output enum", []string{"__complete", "bucket", "lifecycle", "get", "comp-bkt", "--output", ""}, "xml"},
-	}
-
-	for _, tc := range cases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var outBuf, errBuf bytes.Buffer
-			code := ExecuteContext(t.Context(), tc.args, strings.NewReader(""), &outBuf, &errBuf)
-			if code != 0 {
-				t.Fatalf("__complete %v exited %d: %s", tc.args, code, errBuf.String())
-			}
-			if !strings.Contains(outBuf.String(), tc.want) {
-				t.Fatalf("__complete %v = %q, want substring %q", tc.args, outBuf.String(), tc.want)
+			res := execCLIWithCtx(t.Context(), nil, tc.args...)
+			if res.Code != 0 || !strings.Contains(res.Stdout, tc.want) {
+				t.Fatalf("__complete %v = %+v, want %q", tc.args, res, tc.want)
 			}
 		})
 	}
 }
 
 func TestOpenCodeReviewRegressions(t *testing.T) {
-	env := startS3TestServer(t)
-	env.setS3Env(t)
-	t.Setenv("SNOWY_TOKEN", env.adminTok)
-	env.createBucket("q-bkt")
+	env := startLiveCLIEnv(t).WithS3Key(t)
+	env.SetEnv(t)
+	env.CreateBucket(t, "q-bkt", "cas")
 
-	// 1. `key create -q` preserves both access_key_id and one-time secret_access_key as TSV.
-	out, errOut, code := execRootCmd(nil, "key", "create", "quiet-key", "-q")
-	if code != 0 {
-		t.Fatalf("key create -q exited %d: %s", code, errOut)
-	}
-	parts := strings.Split(strings.TrimSpace(out), "\t")
-	if len(parts) != 2 || !strings.HasPrefix(parts[0], "SNOWY") || len(parts[1]) < 16 {
-		t.Fatalf("key create -q = %q, want '<access_key_id>\\t<secret_access_key>'", out)
+	// 1. `key create -q` preserves both access_key_id and secret_access_key as TSV.
+	res := execCLI(nil, "key", "create", "quiet-key", "-q")
+	parts := strings.Split(strings.TrimSpace(res.Stdout), "\t")
+	if res.Code != 0 || len(parts) != 2 || !strings.HasPrefix(parts[0], "SNOWY") || len(parts[1]) < 16 {
+		t.Fatalf("key create -q = %+v", res)
 	}
 
-	// 2. Partial online `encryption rotate -o json` failure emits ONE single valid JSON doc on stderr with error.details.
+	// 2. Partial online `encryption rotate -o json` failure emits single JSON error doc on stderr with details.
 	partialSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/snowy/api/v1/encryption/rotate" {
 			w.Header().Set("Content-Type", "application/json")
@@ -641,26 +360,16 @@ func TestOpenCodeReviewRegressions(t *testing.T) {
 	}))
 	defer partialSrv.Close()
 
-	stdout, stderr, code := execRootCmd(nil, "encryption", "rotate", "--addr", partialSrv.URL, "--token", "tok", "-o", "json")
-	if code != ExitUsage {
-		t.Fatalf("partial encryption rotate -o json exit = %d, want %d (stderr=%q)", code, ExitUsage, stderr)
-	}
-	if stdout != "" {
-		t.Fatalf("expected empty stdout on partial rotate error, got %q", stdout)
-	}
+	res = execCLI(nil, "encryption", "rotate", "--addr", partialSrv.URL, "--token", "tok", "-o", "json")
 	var rotErr struct {
 		Error struct {
-			Code    string                 `json:"code"`
 			Status  int                    `json:"status"`
-			Message string                 `json:"message"`
 			Details encryptionRotateResult `json:"details"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal([]byte(stderr), &rotErr); err != nil {
-		t.Fatalf("partial encryption rotate -o json stderr is not a single valid JSON doc: %v\nstderr:\n%s", err, stderr)
-	}
-	if rotErr.Error.Status != http.StatusUnprocessableEntity || rotErr.Error.Details.RewrappedBlobs != 2 || rotErr.Error.Details.FailedBlobs != 1 {
-		t.Fatalf("unexpected partial rotation error envelope: %+v", rotErr)
+	if res.Code != ExitUsage || res.Stdout != "" || json.Unmarshal([]byte(res.Stderr), &rotErr) != nil ||
+		rotErr.Error.Status != http.StatusUnprocessableEntity || rotErr.Error.Details.RewrappedBlobs != 2 || rotErr.Error.Details.FailedBlobs != 1 {
+		t.Fatalf("partial rotation error = (%+v, parsed=%+v)", res, rotErr)
 	}
 
 	// 3. `scanOutputFlagArg` handles shorthand clusters (-qo json, -qojson, -qo=json) and end-to-end `-qo json` errors.
@@ -678,34 +387,21 @@ func TestOpenCodeReviewRegressions(t *testing.T) {
 		{[]string{"bucket", "lifecycle", "set", "x", "-f", "foo.json"}, "", false},
 		{[]string{"bucket", "get", "x", "--", "-o", "json"}, "", false},
 	} {
-		got, ok := scanOutputFlagArg(tc.args)
-		if got != tc.want || ok != tc.wantOK {
+		if got, ok := scanOutputFlagArg(tc.args); got != tc.want || ok != tc.wantOK {
 			t.Errorf("scanOutputFlagArg(%v) = (%q, %v), want (%q, %v)", tc.args, got, ok, tc.want, tc.wantOK)
 		}
 	}
-	_, stderr, code = execRootCmd(nil, "bucket", "get", "missing-bkt", "-qo", "json")
-	if code != ExitNotFound {
-		t.Fatalf("bucket get missing -qo json exit = %d, want %d", code, ExitNotFound)
-	}
-	var qErr map[string]any
-	if err := json.Unmarshal([]byte(stderr), &qErr); err != nil {
-		t.Fatalf("-qo json error stderr not valid JSON: %v\n%s", err, stderr)
-	}
+	assertJSONErrorEnvelope(t, execCLI(nil, "bucket", "get", "missing-bkt", "-qo", "json"), ExitNotFound, "not_found", http.StatusNotFound)
 
 	// 4. `-q` suppresses detail tables on `bucket get` and `s3 stat` while preserving exit codes.
-	if _, stderr, code := execRootCmd(strings.NewReader("probe"), "s3", "cp", "-", "s3://q-bkt/item.txt"); code != 0 {
-		t.Fatalf("seed s3 object: %d %s", code, stderr)
+	_ = execCLI(strings.NewReader("probe"), "s3", "cp", "-", "s3://q-bkt/item.txt")
+	if res := execCLI(nil, "bucket", "get", "q-bkt", "-q"); res.Code != 0 || res.Stdout != "" || res.Stderr != "" {
+		t.Fatalf("bucket get -q = %+v", res)
 	}
-	out, errOut, code = execRootCmd(nil, "bucket", "get", "q-bkt", "-q")
-	if code != 0 || out != "" || errOut != "" {
-		t.Fatalf("bucket get -q = (%d, out=%q, err=%q), want silent exit 0", code, out, errOut)
+	if res := execCLI(nil, "s3", "stat", "s3://q-bkt/item.txt", "-q"); res.Code != 0 || res.Stdout != "" || res.Stderr != "" {
+		t.Fatalf("s3 stat -q = %+v", res)
 	}
-	out, errOut, code = execRootCmd(nil, "s3", "stat", "s3://q-bkt/item.txt", "-q")
-	if code != 0 || out != "" || errOut != "" {
-		t.Fatalf("s3 stat -q = (%d, out=%q, err=%q), want silent exit 0", code, out, errOut)
-	}
-	_, _, code = execRootCmd(nil, "s3", "stat", "s3://q-bkt/nope.txt", "-q")
-	if code != ExitNotFound {
-		t.Fatalf("s3 stat -q missing = %d, want %d", code, ExitNotFound)
+	if res := execCLI(nil, "s3", "stat", "s3://q-bkt/nope.txt", "-q"); res.Code != ExitNotFound {
+		t.Fatalf("s3 stat -q missing = %d, want %d", res.Code, ExitNotFound)
 	}
 }

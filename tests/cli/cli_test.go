@@ -1,11 +1,14 @@
 package cli_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,7 +28,10 @@ import (
 	"github.com/bgalush/snowys3/internal/testutil"
 )
 
-const testscriptTemplateDBEnv = "_SNOWY_TESTSCRIPT_TEMPLATE_DB"
+const (
+	testscriptTemplateDBEnv    = "_SNOWY_TESTSCRIPT_TEMPLATE_DB"
+	testscriptEnableWorkersEnv = "_SNOWY_TESTSCRIPT_ENABLE_WORKERS"
+)
 
 type initialEnvKeysKey struct{}
 
@@ -42,6 +48,7 @@ func TestMain(m *testing.M) {
 					_, _ = fmt.Fprintf(os.Stderr, "snowy-bin test harness: %s (%s) is empty\n", testscriptTemplateDBEnv, tplPath)
 					os.Exit(2)
 				}
+				enableWorkers := os.Getenv(testscriptEnableWorkersEnv) == "1"
 				cli.SetTestServerDefaults(func(cfg *server.Config) {
 					if cfg.Security.HashingRounds == 0 {
 						cfg.Security.HashingRounds = hash.MinRounds
@@ -51,7 +58,9 @@ func TestMain(m *testing.M) {
 					}
 					cfg.Storage.SQLiteSyncOff = true
 					cfg.Maintenance.DisableShutdownBackup = true
-					cfg.Maintenance.DisableBackgroundWorkers = true
+					if !enableWorkers {
+						cfg.Maintenance.DisableBackgroundWorkers = true
+					}
 				})
 			}
 			os.Exit(cli.Execute(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -60,14 +69,10 @@ func TestMain(m *testing.M) {
 }
 
 func waitReadyCmd(ts *testscript.TestScript, neg bool, args []string) {
-	if neg {
-		ts.Fatalf("waitready does not support negation")
-	}
-	if len(args) != 1 {
+	if neg || len(args) != 1 {
 		ts.Fatalf("usage: waitready <base-url>")
 	}
-	baseURL := strings.TrimRight(args[0], "/")
-	readyURL := baseURL + "/snowy/readyz"
+	readyURL := strings.TrimRight(args[0], "/") + "/snowy/readyz"
 	client := &http.Client{Timeout: 2 * time.Second}
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
@@ -88,13 +93,103 @@ func waitReadyCmd(ts *testscript.TestScript, neg bool, args []string) {
 	ts.Fatalf("server at %s did not become ready in time", readyURL)
 }
 
+func startSinkCmd(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 0 {
+		ts.Fatalf("usage: startsink")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	ts.Defer(srv.Close)
+	ts.Setenv("SINK_URL", srv.URL)
+}
+
+func waitDeliveryCmd(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 2 {
+		ts.Fatalf("usage: waitdelivery <webhook-name> <substring>")
+	}
+	ctx := cli.WithEnvLookup(context.Background(), buildScriptEnvLookup(ts))
+	deadline := time.Now().Add(15 * time.Second)
+	var lastOut, lastErr string
+	for time.Now().Before(deadline) {
+		var outBuf, errBuf bytes.Buffer
+		code := cli.ExecuteContext(ctx, []string{"webhook", "deliveries", args[0], "-o", "json"}, strings.NewReader(""), &outBuf, &errBuf)
+		lastOut, lastErr = outBuf.String(), errBuf.String()
+		if code == 0 && strings.Contains(lastOut, args[1]) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	ts.Fatalf("timed out waiting for webhook %q delivery containing %q (stdout=%q stderr=%q)", args[0], args[1], lastOut, lastErr)
+}
+
+func captureCmd(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) < 2 {
+		ts.Fatalf("usage: capture <ENV_VAR> <snowy-args...>")
+	}
+	envVar := args[0]
+	resolved := resolveWorkArgs(ts.MkAbs("."), args[1:])
+	ctx := cli.WithEnvLookup(context.Background(), buildScriptEnvLookup(ts))
+	var outBuf, errBuf bytes.Buffer
+	code := cli.ExecuteContext(ctx, resolved, strings.NewReader(""), &outBuf, &errBuf)
+	if code != 0 {
+		ts.Fatalf("capture %s failed (exit %d): %s", envVar, code, errBuf.String())
+	}
+	fields := strings.Fields(outBuf.String())
+	if len(fields) == 0 {
+		ts.Fatalf("capture %s got empty stdout", envVar)
+	}
+	ts.Setenv(envVar, fields[0])
+}
+
+func parseSetupTokenFromText(raw string) string {
+	const prefix = "First-boot setup token (single-use): "
+	for line := range strings.SplitSeq(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if tok, ok := strings.CutPrefix(trimmed, prefix); ok && tok != "" {
+			return strings.TrimSpace(tok)
+		}
+		if strings.HasPrefix(trimmed, "{") {
+			var notice struct {
+				SetupToken string `json:"setup_token"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &notice); err == nil && notice.SetupToken != "" {
+				return notice.SetupToken
+			}
+		}
+	}
+	return ""
+}
+
+func extractSetupTokenCmd(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 2 {
+		ts.Fatalf("usage: extract-setup-token <stderr-file> <ENV_VAR>")
+	}
+	filePath := resolveRelPath(ts.MkAbs("."), args[0])
+	deadline := time.Now().Add(10 * time.Second)
+	var lastRaw string
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(filePath) //nolint:gosec // G304: testscript-controlled work file
+		if err == nil {
+			lastRaw = string(raw)
+			if tok := parseSetupTokenFromText(lastRaw); tok != "" {
+				ts.Setenv(args[1], tok)
+				return
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	ts.Fatalf("setup token missing from %s (contents=%q)", filePath, lastRaw)
+}
+
 func isPathFlag(name string) bool {
 	if name == "file" || strings.HasSuffix(name, "-file") {
 		return true
 	}
 	switch name {
 	case "ca-cert", "tls-cert", "tls-key",
-		"data-dir", "db-dir", "cas-dir", "buckets-dir", "backup-dir",
+		"data-dir", "db-dir", "cas-dir", "buckets-dir", "backup-dir", "vectors-dir",
 		"audit-log-path":
 		return true
 	default:
@@ -154,119 +249,113 @@ func findChildCommand(cmd *cobra.Command, token string) *cobra.Command {
 	return nil
 }
 
+type workArgRewriter struct {
+	baseDir         string
+	curCmd          *cobra.Command
+	subPath         []string
+	posIdx          int
+	afterDoubleDash bool
+	out             []string
+}
+
+func (r *workArgRewriter) rewriteLongFlag(i int) int {
+	name, val, hasEq := strings.Cut(r.out[i][2:], "=")
+	if hasEq {
+		if isPathFlag(name) {
+			r.out[i] = "--" + name + "=" + resolveRelPath(r.baseDir, val)
+		}
+		return i
+	}
+	flag := lookupCmdFlag(r.curCmd, name)
+	takesVal := isPathFlag(name)
+	if flag != nil {
+		takesVal = flag.NoOptDefVal == ""
+	}
+	if takesVal && i+1 < len(r.out) {
+		i++
+		if isPathFlag(name) {
+			r.out[i] = resolveRelPath(r.baseDir, r.out[i])
+		}
+	}
+	return i
+}
+
+func (r *workArgRewriter) rewriteShortFlagCluster(i int) int {
+	rest := r.out[i][1:]
+	for j := range len(rest) {
+		flag := lookupCmdShorthand(r.curCmd, rest[j:j+1])
+		if flag == nil {
+			return i
+		}
+		if flag.NoOptDefVal != "" {
+			continue
+		}
+		tail := rest[j+1:]
+		if tail != "" {
+			if isPathFlag(flag.Name) {
+				if eqVal, ok := strings.CutPrefix(tail, "="); ok {
+					r.out[i] = "-" + rest[:j+1] + "=" + resolveRelPath(r.baseDir, eqVal)
+				} else {
+					r.out[i] = "-" + rest[:j+1] + resolveRelPath(r.baseDir, tail)
+				}
+			}
+			return i
+		}
+		if i+1 < len(r.out) {
+			i++
+			if isPathFlag(flag.Name) {
+				r.out[i] = resolveRelPath(r.baseDir, r.out[i])
+			}
+		}
+		return i
+	}
+	return i
+}
+
+func (r *workArgRewriter) rewritePositional(i int) {
+	arg := r.out[i]
+	if !r.afterDoubleDash && r.posIdx == 0 {
+		if sub := findChildCommand(r.curCmd, arg); sub != nil {
+			r.curCmd = sub
+			r.subPath = append(r.subPath, sub.Name())
+			return
+		}
+	}
+	if isPathPositional(strings.Join(r.subPath, " "), r.posIdx) {
+		r.out[i] = resolveRelPath(r.baseDir, arg)
+	}
+	r.posIdx++
+}
+
 // resolveWorkArgs rewrites only explicitly known path-valued flags and
 // positional arguments relative to baseDir (the testscript cwd / $WORK),
-// without probing the filesystem via os.Stat. This ensures non-existent
-// relative paths (e.g. `snowy restore missing.sqlite` or download destinations)
-// stay inside $WORK and non-path args (like bucket or user names) never collide
-// with files present in $WORK.
+// without probing the filesystem via os.Stat.
 func resolveWorkArgs(baseDir string, args []string) []string {
-	root := cli.NewRootCmd(strings.NewReader(""), io.Discard, io.Discard)
-	curCmd := root
-	var subPath []string
-	posIdx := 0
-	afterDoubleDash := false
-
-	out := make([]string, len(args))
-	copy(out, args)
-
-	for i := 0; i < len(out); i++ {
-		arg := out[i]
-		if afterDoubleDash {
-			if isPathPositional(strings.Join(subPath, " "), posIdx) {
-				out[i] = resolveRelPath(baseDir, arg)
-			}
-			posIdx++
-			continue
-		}
-
-		if arg == "--" {
-			afterDoubleDash = true
-			continue
-		}
-
-		if strings.HasPrefix(arg, "--") {
-			name, val, hasEq := strings.Cut(arg[2:], "=")
-			if hasEq {
-				if isPathFlag(name) {
-					out[i] = "--" + name + "=" + resolveRelPath(baseDir, val)
-				}
-				continue
-			}
-
-			flag := lookupCmdFlag(curCmd, name)
-			takesVal := isPathFlag(name)
-			if flag != nil {
-				takesVal = flag.NoOptDefVal == ""
-			}
-			if takesVal && i+1 < len(out) {
-				i++
-				if isPathFlag(name) {
-					out[i] = resolveRelPath(baseDir, out[i])
-				}
-			}
-			continue
-		}
-
-		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
-			rest := arg[1:]
-			for j := 0; j < len(rest); j++ {
-				sh := rest[j : j+1]
-				flag := lookupCmdShorthand(curCmd, sh)
-				if flag == nil {
-					break
-				}
-				if flag.NoOptDefVal != "" {
-					// Boolean/optional-value shorthand flag; continue inspecting combined cluster (e.g. -ry).
-					continue
-				}
-				// Shorthand flag consumes either the remainder of this token or the next argv element.
-				tail := rest[j+1:]
-				if tail != "" {
-					if isPathFlag(flag.Name) {
-						if eqVal, ok := strings.CutPrefix(tail, "="); ok {
-							out[i] = "-" + rest[:j+1] + "=" + resolveRelPath(baseDir, eqVal)
-						} else {
-							out[i] = "-" + rest[:j+1] + resolveRelPath(baseDir, tail)
-						}
-					}
-				} else if i+1 < len(out) {
-					i++
-					if isPathFlag(flag.Name) {
-						out[i] = resolveRelPath(baseDir, out[i])
-					}
-				}
-				break
-			}
-			continue
-		}
-
-		if posIdx == 0 {
-			if sub := findChildCommand(curCmd, arg); sub != nil {
-				curCmd = sub
-				subPath = append(subPath, sub.Name())
-				continue
-			}
-		}
-
-		if isPathPositional(strings.Join(subPath, " "), posIdx) {
-			out[i] = resolveRelPath(baseDir, arg)
-		}
-		posIdx++
+	r := workArgRewriter{
+		baseDir: baseDir,
+		curCmd:  cli.NewRootCmd(strings.NewReader(""), io.Discard, io.Discard),
+		out:     slices.Clone(args),
 	}
-
-	return out
+	for i := 0; i < len(r.out); i++ {
+		arg := r.out[i]
+		switch {
+		case r.afterDoubleDash:
+			r.rewritePositional(i)
+		case arg == "--":
+			r.afterDoubleDash = true
+		case strings.HasPrefix(arg, "--"):
+			i = r.rewriteLongFlag(i)
+		case strings.HasPrefix(arg, "-") && len(arg) > 1:
+			i = r.rewriteShortFlagCluster(i)
+		default:
+			r.rewritePositional(i)
+		}
+	}
+	return r.out
 }
 
 func buildScriptEnvLookup(ts *testscript.TestScript) func(string) (string, bool) {
 	initialKeys, _ := ts.Value(initialEnvKeysKey{}).(map[string]struct{})
-	// Note: rogpeppe/go-internal/testscript v1.14.1 only exposes ts.Getenv (not
-	// Environ/LookupEnv). initialKeys only captures variables present in Setup's
-	// env.Vars, so a variable newly introduced and then cleared mid-script via
-	// `env FOO=` returns ("", false) — matching testscript's idiom for unsetting
-	// variables. Tests that specifically need set-but-empty semantics for
-	// mid-script overrides (e.g. SNOWY_SERVER_TRUSTED_PROXIES=) should invoke
-	// `snowy-bin` or unit-test with cli.WithEnvLookup directly.
 	return func(key string) (string, bool) {
 		if v := ts.Getenv(key); v != "" {
 			return v, true
@@ -290,11 +379,6 @@ func snowyCmd(ts *testscript.TestScript, neg bool, args []string) {
 	}
 }
 
-// testPortAllocator hands out distinct free loopback TCP ports to parallel
-// .txtar scripts. It probes ports below 16384 first so dynamically allocated
-// CLI test ports stay completely outside gVisor's ephemeral port range
-// (16384..65535) as well as Linux/macOS/Windows ephemeral ranges, preventing
-// collisions with concurrent 127.0.0.1:0 listeners from other test packages.
 type testPortAllocator struct {
 	mu   sync.Mutex
 	next int
@@ -339,7 +423,6 @@ func (a *testPortAllocator) pickFreePort() (int, error) {
 		return port, nil
 	}
 
-	// Fallback if all ports in 12000..15999 are occupied on the host.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, fmt.Errorf("allocate free test port: %w", err)
@@ -358,8 +441,12 @@ func TestCLI(t *testing.T) {
 	testscript.Run(t, testscript.Params{
 		Dir: "testdata/script",
 		Cmds: map[string]func(ts *testscript.TestScript, neg bool, args []string){
-			"waitready": waitReadyCmd,
-			"snowy":     snowyCmd,
+			"waitready":           waitReadyCmd,
+			"snowy":               snowyCmd,
+			"startsink":           startSinkCmd,
+			"waitdelivery":        waitDeliveryCmd,
+			"capture":             captureCmd,
+			"extract-setup-token": extractSetupTokenCmd,
 		},
 		Setup: func(env *testscript.Env) error {
 			home := filepath.Join(env.WorkDir, "home")
@@ -395,13 +482,12 @@ func TestResolveWorkArgs(t *testing.T) {
 	t.Parallel()
 
 	work := t.TempDir()
-	// Create a file in work named "docs" to ensure non-path args like bucket names never collide.
 	if err := os.WriteFile(filepath.Join(work, "docs"), []byte("collision"), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
 	absFile := filepath.Join(work, "already-abs.txt")
-	tests := []struct {
+	cases := []struct {
 		name string
 		args []string
 		want []string
@@ -463,7 +549,7 @@ func TestResolveWorkArgs(t *testing.T) {
 		},
 	}
 
-	for _, tc := range tests {
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got := resolveWorkArgs(work, tc.args)

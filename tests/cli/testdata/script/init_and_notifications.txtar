@@ -1,0 +1,97 @@
+# End-to-end testscript for:
+# - Production-mode `snowy serve` first-boot setup token emission and `snowy init` redemption
+# - `snowy bucket notification get|set|delete` (inline flags, --file, 409 webhook guard, -y guard)
+# - Live S3 PutObject webhook dispatch and `snowy webhook deliveries` inspection
+
+[!exec:sh] skip 'requires POSIX sh to capture background server stderr for first-boot setup token'
+
+# 1. Boot a real production-mode SnowyS3 server (no --dev, no declarative admin) capturing stderr.
+exec sh -c 'exec snowy-bin serve --data-dir="$WORK/prod" --listen="127.0.0.1:$PORT" --log-format=text --audit-level=off --webhook-allowed-cidrs=127.0.0.0/8,::1/128 --webhook-allow-http=true 2>"$WORK/serve.err"' &
+waitready http://127.0.0.1:$PORT
+
+# 2. Extract the single-use setup token from stderr and redeem it via `snowy init`.
+extract-setup-token $WORK/serve.err SETUP_TOKEN
+
+snowy init --addr=http://127.0.0.1:$PORT --setup-token=$SETUP_TOKEN --username=admin --password=supersecretpass
+stdout 'USER\s+admin'
+stdout 'PROFILE\s+default'
+
+snowy whoami
+stdout 'NAME\s+admin'
+stdout 'ROLE\s+admin'
+
+# Re-using the single-use setup token must fail.
+! snowy init --addr=http://127.0.0.1:$PORT --setup-token=$SETUP_TOKEN --username=admin2 --password=supersecretpass --no-save
+stderr '409|401|403|already|invalid|bootstrapped'
+
+# 3. Start local webhook receiver, create bucket + S3 key + webhook target, and test notification CRUD.
+startsink
+snowy key create notif-key --grants=inherit --save
+snowy bucket create uploads --type=cas
+snowy webhook create indexer --url=$SINK_URL/events
+
+snowy bucket notification get uploads
+! stdout .
+stderr 'No event notification'
+
+snowy bucket notification set uploads --id=inline-rule --target=indexer --event=s3:ObjectCreated:* --prefix=in/ --suffix=.txt -o json
+stdout '"id": "inline-rule"'
+stdout '"target_name": "indexer"'
+
+snowy bucket notification get uploads
+stdout 'inline-rule'
+stdout 'indexer'
+
+snowy bucket notification get uploads -q
+stdout '^inline-rule$'
+
+# Referenced webhook target cannot be deleted while referenced by a notification rule.
+! snowy webhook delete indexer -y
+stderr '409|conflict|referenced|in use|notification'
+
+# Replace notification rules via --file.
+snowy bucket notification set uploads --file=notif.json
+stdout 'file-rule'
+
+# 4. Upload a matching S3 object and verify live delivery via `snowy webhook deliveries`.
+snowy s3 cp sample.txt s3://uploads/in/sample.txt
+
+waitdelivery indexer '"status": "succeeded"'
+
+snowy webhook deliveries indexer
+stdout 'in/sample\.txt'
+stdout 'succeeded'
+
+snowy webhook deliveries indexer -o json
+stdout '"object_key": "in/sample\.txt"'
+stdout '"status": "succeeded"'
+
+snowy webhook deliveries indexer -q
+stdout .
+
+# 5. Clearing notification rules requires -y, after which webhook target deletion succeeds.
+! snowy bucket notification delete uploads
+stderr '-y'
+
+snowy bucket notification delete uploads -y
+stdout 'Deleted event notification configuration for bucket uploads\.'
+
+snowy webhook delete indexer -y
+stdout 'Deleted webhook indexer\.'
+
+kill -INT
+wait
+
+-- notif.json --
+{
+  "rules": [
+    {
+      "id": "file-rule",
+      "target_name": "indexer",
+      "events": ["s3:ObjectCreated:Put"],
+      "prefix": "in/"
+    }
+  ]
+}
+-- sample.txt --
+hello notification delivery
