@@ -102,7 +102,7 @@ func newWebhookListCmd() *cobra.Command {
 					rows[i] = []string{
 						w.Name,
 						w.ARN,
-						derefString(w.URL),
+						sanitizeDisplayText(derefString(w.URL)),
 						strconv.FormatBool(w.Enabled),
 						formatOptionalBool(w.HasSecret),
 						formatOptionalBool(w.HasAuthToken),
@@ -112,7 +112,7 @@ func newWebhookListCmd() *cobra.Command {
 				return WriteTable(
 					cmd.OutOrStdout(),
 					lookupEnv(cmd),
-					[]string{"NAME", "ARN", "URL", "ENABLED", "SECRET", "AUTH_TOKEN", "CREATED"},
+					[]string{"NAME", "ARN", "URL", "ENABLED", "HAS_SECRET", "HAS_AUTH_TOKEN", "CREATED"},
 					rows,
 				)
 			}
@@ -148,6 +148,10 @@ func newWebhookGetCmd() *cobra.Command {
 			var target apiWebhook
 			path := "/snowy/api/v1/webhooks/" + url.PathEscape(args[0])
 			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &target); err != nil {
+				return err
+			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), target.Name)
 				return err
 			}
 			return renderWebhookDetail(cmd, cfg.Output, target)
@@ -207,6 +211,10 @@ func newWebhookCreateCmd() *cobra.Command {
 
 			var target apiWebhook
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/webhooks", payload, &target); err != nil {
+				return err
+			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), target.Name)
 				return err
 			}
 			return renderWebhookDetail(cmd, cfg.Output, target)
@@ -332,7 +340,7 @@ func newWebhookDeleteCmd() *cobra.Command {
 				return err
 			}
 			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": args[0]})
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": true, "name": args[0]})
 			}
 			if cfg.Quiet {
 				return nil
@@ -365,30 +373,28 @@ func newWebhookTestCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, path, nil, &res); err != nil {
 				return err
 			}
-			var renderErr error
-			if cfg.Output != OutputTable {
-				renderErr = WriteStructured(cmd.OutOrStdout(), cfg.Output, res)
-			} else if !cfg.Quiet {
-				rows := [][2]string{
-					{"DELIVERED", strconv.FormatBool(res.Delivered)},
-					{"STATUS_CODE", strconv.Itoa(res.StatusCode)},
-					{"LATENCY_MS", strconv.FormatInt(res.LatencyMS, 10)},
-				}
-				if res.Error != "" {
-					rows = append(rows, [2]string{"ERROR", res.Error})
-				}
-				renderErr = WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), rows)
-			}
-			if renderErr != nil {
-				return renderErr
-			}
 			if !res.Delivered {
+				failErr := fmt.Errorf("webhook test delivery failed (HTTP %d)", res.StatusCode)
 				if res.Error != "" {
-					return fmt.Errorf("webhook test delivery failed: %s", res.Error)
+					failErr = fmt.Errorf("webhook test delivery failed: %s", sanitizeDisplayText(res.Error))
 				}
-				return fmt.Errorf("webhook test delivery failed (HTTP %d)", res.StatusCode)
+				if cfg.Output != OutputTable {
+					return withErrorDetails(failErr, res)
+				}
+				if !cfg.Quiet {
+					if renderErr := renderWebhookTestTable(cmd, res); renderErr != nil {
+						return renderErr
+					}
+				}
+				return failErr
 			}
-			return nil
+			if cfg.Output != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, res)
+			}
+			if cfg.Quiet {
+				return nil
+			}
+			return renderWebhookTestTable(cmd, res)
 		},
 	}
 }
@@ -444,6 +450,7 @@ func newWebhookDeliveriesCmd() *cobra.Command {
 					sanitizeDisplayText(d.Status),
 					strconv.Itoa(d.Attempts),
 					httpStatus,
+					FormatTimestamp(d.CreatedAt),
 					FormatTimestamp(d.LastAttemptAt),
 					errText,
 				}
@@ -451,7 +458,7 @@ func newWebhookDeliveriesCmd() *cobra.Command {
 			return WriteTable(
 				cmd.OutOrStdout(),
 				lookupEnv(cmd),
-				[]string{"DELIVERY_ID", "BUCKET", "EVENT", "KEY", "STATUS", "ATTEMPTS", "HTTP_STATUS", "LAST_ATTEMPT", "ERROR"},
+				[]string{"DELIVERY_ID", "BUCKET", "EVENT", "KEY", "STATUS", "ATTEMPTS", "HTTP_STATUS", "CREATED", "LAST_ATTEMPT", "ERROR"},
 				rows,
 			)
 		},
@@ -477,6 +484,18 @@ func resolveWebhookCredentialFlag(cmd *cobra.Command, valFlag, fileFlag, valRaw,
 	return "", false, nil
 }
 
+func renderWebhookTestTable(cmd *cobra.Command, res apiWebhookTestResult) error {
+	rows := [][2]string{
+		{"DELIVERED", strconv.FormatBool(res.Delivered)},
+		{"STATUS_CODE", strconv.Itoa(res.StatusCode)},
+		{"LATENCY_MS", strconv.FormatInt(res.LatencyMS, 10)},
+	}
+	if res.Error != "" {
+		rows = append(rows, [2]string{"ERROR", sanitizeDisplayText(res.Error)})
+	}
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), rows)
+}
+
 func renderWebhookDetail(cmd *cobra.Command, format OutputFormat, w apiWebhook) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, w)
@@ -489,7 +508,7 @@ func renderWebhookDetail(cmd *cobra.Command, format OutputFormat, w apiWebhook) 
 		{"ARN", w.ARN},
 	}
 	if w.URL != nil {
-		rows = append(rows, [2]string{"URL", *w.URL})
+		rows = append(rows, [2]string{"URL", sanitizeDisplayText(*w.URL)})
 	}
 	rows = append(rows, [2]string{"ENABLED", strconv.FormatBool(w.Enabled)})
 	if w.HasSecret != nil {

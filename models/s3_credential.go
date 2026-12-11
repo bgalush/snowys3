@@ -242,6 +242,7 @@ func validateCredentialGrants(g CredentialGrants) (CredentialGrants, error) {
 type S3Credential struct {
 	ID                int64                `json:"-"`
 	UserID            int64                `json:"user_id"`
+	Username          string               `json:"username" db:"-"`
 	Name              string               `json:"name"`
 	AccessKeyID       string               `json:"access_key_id"`
 	SecretAccessKey   string               `json:"-"`

@@ -82,7 +82,7 @@ stdout 'ACCESS_KEY\s+SNOWY'
 stdout 'SECRET_ACCESS_KEY\s+'
 
 snowy key list
-stdout 'ACCESS_KEY\s+NAME\s+GRANTS\s+EXPIRES\s+CREATED'
+stdout 'ACCESS_KEY\s+NAME\s+GRANTS\s+EXPIRES\s+LAST_USED\s+CREATED'
 stdout 'cli-key'
 
 snowy profile get default

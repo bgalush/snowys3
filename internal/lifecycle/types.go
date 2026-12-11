@@ -70,51 +70,51 @@ var lifecycleRuleIDNamespace = uuid.MustParse("6f8d4e12-9b34-4a7c-8e21-5c9a7b3d1
 
 // Configuration represents a canonical S3 bucket lifecycle configuration.
 type Configuration struct {
-	Rules []Rule `json:"rules"`
+	Rules []Rule `json:"rules" yaml:"rules"`
 }
 
 // Rule represents a canonical S3 Lifecycle v2 rule.
 type Rule struct {
-	ID                             string                          `json:"id"`
-	Status                         Status                          `json:"status"`
-	Filter                         Filter                          `json:"filter"`
-	Expiration                     *Expiration                     `json:"expiration,omitempty"`
-	NoncurrentVersionExpiration    *NoncurrentVersionExpiration    `json:"noncurrent_version_expiration,omitempty"`
-	AbortIncompleteMultipartUpload *AbortIncompleteMultipartUpload `json:"abort_incomplete_multipart_upload,omitempty"`
+	ID                             string                          `json:"id" yaml:"id"`
+	Status                         Status                          `json:"status" yaml:"status"`
+	Filter                         Filter                          `json:"filter" yaml:"filter"`
+	Expiration                     *Expiration                     `json:"expiration,omitempty" yaml:"expiration,omitempty"`
+	NoncurrentVersionExpiration    *NoncurrentVersionExpiration    `json:"noncurrent_version_expiration,omitempty" yaml:"noncurrent_version_expiration,omitempty"`
+	AbortIncompleteMultipartUpload *AbortIncompleteMultipartUpload `json:"abort_incomplete_multipart_upload,omitempty" yaml:"abort_incomplete_multipart_upload,omitempty"`
 }
 
 // Filter scopes a lifecycle rule to matching objects or multipart uploads.
 type Filter struct {
-	Prefix                string `json:"prefix,omitempty"`
-	Tags                  []Tag  `json:"tags,omitempty"`
-	ObjectSizeGreaterThan *int64 `json:"object_size_greater_than,omitempty"`
-	ObjectSizeLessThan    *int64 `json:"object_size_less_than,omitempty"`
+	Prefix                string `json:"prefix,omitempty" yaml:"prefix,omitempty"`
+	Tags                  []Tag  `json:"tags,omitempty" yaml:"tags,omitempty"`
+	ObjectSizeGreaterThan *int64 `json:"object_size_greater_than,omitempty" yaml:"object_size_greater_than,omitempty"`
+	ObjectSizeLessThan    *int64 `json:"object_size_less_than,omitempty" yaml:"object_size_less_than,omitempty"`
 }
 
 // Tag represents a single key/value tag predicate in a lifecycle filter.
 type Tag struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
+	Key   string `json:"key" yaml:"key"`
+	Value string `json:"value" yaml:"value"`
 }
 
 // Expiration defines current-version expiration (Days or UTC-midnight Date)
 // or expired delete marker cleanup (ExpiredObjectDeleteMarker).
 type Expiration struct {
-	Days                      *int       `json:"days,omitempty"`
-	Date                      *time.Time `json:"date,omitempty"`
-	ExpiredObjectDeleteMarker *bool      `json:"expired_object_delete_marker,omitempty"`
+	Days                      *int       `json:"days,omitempty" yaml:"days,omitempty"`
+	Date                      *time.Time `json:"date,omitempty" yaml:"date,omitempty"`
+	ExpiredObjectDeleteMarker *bool      `json:"expired_object_delete_marker,omitempty" yaml:"expired_object_delete_marker,omitempty"`
 }
 
 // NoncurrentVersionExpiration expires noncurrent object versions after NoncurrentDays,
 // optionally retaining the NewerNoncurrentVersions most recent noncurrent versions.
 type NoncurrentVersionExpiration struct {
-	NoncurrentDays          int  `json:"noncurrent_days"`
-	NewerNoncurrentVersions *int `json:"newer_noncurrent_versions,omitempty"`
+	NoncurrentDays          int  `json:"noncurrent_days" yaml:"noncurrent_days"`
+	NewerNoncurrentVersions *int `json:"newer_noncurrent_versions,omitempty" yaml:"newer_noncurrent_versions,omitempty"`
 }
 
 // AbortIncompleteMultipartUpload aborts incomplete multipart uploads after DaysAfterInitiation.
 type AbortIncompleteMultipartUpload struct {
-	DaysAfterInitiation int `json:"days_after_initiation"`
+	DaysAfterInitiation int `json:"days_after_initiation" yaml:"days_after_initiation"`
 }
 
 // IsEnabled reports whether the rule status is Enabled.

@@ -103,8 +103,11 @@ func TestHealthcheckTLSAndDrainingEdgeCases(t *testing.T) {
 	if res.Code == 0 || !strings.Contains(res.Stderr, "503") || !strings.Contains(res.Stderr, "draining") {
 		t.Fatalf("503 readyz = (%d, %q), want non-zero with 503 draining", res.Code, res.Stderr)
 	}
-	if res := run(nil, "healthcheck", "--url", drainSrv.URL, "--probe", "healthz", "--timeout", "2s"); res.Code != 0 {
-		t.Fatalf("healthz probe failed (%d): %s", res.Code, res.Stderr)
+	if res := run(nil, "healthcheck", "--url", drainSrv.URL, "--probe", "healthz", "--timeout", "2s"); res.Code != 0 || !strings.Contains(res.Stdout, "STATUS") || !strings.Contains(res.Stdout, "ok") {
+		t.Fatalf("healthz probe failed (%d): stdout=%q stderr=%q", res.Code, res.Stdout, res.Stderr)
+	}
+	if res := run(nil, "healthcheck", "--url", drainSrv.URL, "--probe", "healthz", "-q"); res.Code != 0 || res.Stdout != "" || res.Stderr != "" {
+		t.Fatalf("healthz -q expected silent output: %+v", res)
 	}
 	if res := run(nil, "healthcheck", "--url", drainSrv.URL+"/snowy/redirect", "--timeout", "2s"); res.Code == 0 {
 		t.Fatal("expected healthcheck to reject 302 redirect response")

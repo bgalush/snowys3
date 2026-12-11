@@ -265,7 +265,7 @@ func buildOfflineRotateLoggerAndAudit(cmd *cobra.Command, cfg RotateKeyConfig) (
 	if err != nil {
 		return nil, nil, err
 	}
-	disp, _, err := buildOfflineAuditDispatcher(cmd, cfg.AuditLevel, cfg.AuditLogPath, cfg.AuditStdout, logger)
+	disp, _, err := buildOfflineAuditDispatcher(cmd, cfg.AuditLevel, cfg.AuditLogPath, cfg.AuditStdout, cfg.SecretKey, logger)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -367,10 +367,15 @@ func wrapOfflineRotateError(rotateErr error, out encryptionRotateResult) error {
 		errors.Is(rotateErr, s3auth.ErrInvalidSecretFormat),
 		errors.Is(rotateErr, webhook.ErrSecretDecrypt),
 		errors.Is(rotateErr, webhook.ErrInvalidSecretFormat):
-		return fmt.Errorf(
-			"unable to decrypt one or more stored keys with the configured --master-key and --previous-master-keys (%s)",
-			formatPartialRotationSummary(out),
-		)
+		return &CLIError{
+			ExitCode: ExitUsage,
+			Code:     "validation_error",
+			Message: fmt.Sprintf(
+				"unable to decrypt one or more stored keys with the configured --master-key and --previous-master-keys (%s)",
+				formatPartialRotationSummary(out),
+			),
+			Err: rotateErr,
+		}
 	default:
 		return rotateErr
 	}

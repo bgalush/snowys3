@@ -7,7 +7,7 @@ Defines the Vault-style boundary between host commands (`snowy serve`, `snowy re
 ## Requirements
 
 ### Requirement: Strict Host versus Client Command Boundary
-`snowy serve` and `snowy restore` SHALL be strictly host-only commands accepting `--data-dir` (or `SNOWY_SERVER_*_DIR`) without client connection flags. `snowy encryption rotate` SHALL run online by default and locally only with `--offline`, rejecting mixed flags. `snowy audit hash` SHALL stay offline-only without `--data-dir` or client flags. All other commands (including `snowy healthcheck`) SHALL act strictly as remote HTTP/S3 clients.
+`snowy serve` and `snowy restore` SHALL be strictly host-only commands accepting `--data-dir` (or `SNOWY_SERVER_*_DIR`) without client flags. `snowy encryption rotate` SHALL run online by default and locally only with `--offline`, rejecting mixed flags. `snowy audit hash` SHALL stay offline-only without `--data-dir` or client flags. All other commands (including `snowy healthcheck`) SHALL act as remote HTTP/S3 clients. `snowy init` and `snowy login` MUST NOT advertise or forward `--token`.
 
 #### Scenario: Client command runs without touching local server files
 - **WHEN** a user runs `snowy bucket list` or `snowy user list` in a directory containing server data
@@ -21,6 +21,10 @@ Defines the Vault-style boundary between host commands (`snowy serve`, `snowy re
 - **WHEN** an operator runs `snowy audit hash hr/alice-passport.pdf --master-key <key>`
 - **THEN** the CLI computes and prints the deterministic `hmac-sha256:<hex>` digest locally without contacting `SNOWY_ADDR` or opening any local SQLite database
 
+#### Scenario: Bootstrap init and login omit Bearer token flags
+- **WHEN** a user runs `snowy init --help` or `snowy login --help`, or invokes `snowy init` in a shell where `SNOWY_TOKEN` is exported
+- **THEN** neither command advertises `--token`, and `snowy init` never sends `Authorization: Bearer` on `POST /snowy/api/v1/bootstrap`
+
 ### Requirement: YAML-Free 1:1 Server Flag and Environment Configuration
 `snowy serve` SHALL NOT load a `server.yaml` file; every server flag `--<flag-name>` MUST map 1:1 to `SNOWY_SERVER_<FLAG_NAME>` (flag overrides env var, which overrides defaults), and secret-bearing server variables MUST also accept symmetric `--<flag-name>-file` flags and `*_FILE` path variants for mounted secrets.
 
@@ -29,46 +33,50 @@ Defines the Vault-style boundary between host commands (`snowy serve`, `snowy re
 - **THEN** `snowy serve` reads and trims the secret from that file without requiring plaintext credentials in process env vars or argv
 
 ### Requirement: Distinct Client Profile and Environment Variables
-Remote client commands SHALL resolve target server and credentials in precedence: (1) CLI flags (`--addr`, `--token`, `--profile`, `--ca-cert`, `--insecure`, plus `--access-key`/`--secret-key`/`--session-token` on `s3`), (2) `SNOWY_*` (and `AWS_*` for `s3`) env vars, (3) active profile in `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`0700`/`0600`, `ValidResourceSlug`). `snowy init` and `snowy login` MUST NOT persist one-off `--insecure` or `--ca-cert` flags unless `--save-tls` is passed.
+Remote client commands SHALL resolve connection and credentials in precedence: (1) CLI flags, (2) `SNOWY_*` env vars, (3) explicit `--profile` or active profile in `$XDG_CONFIG_HOME/snowy/profiles.yaml` (`0700`/`0600`), and (4) `AWS_*` env vars strictly as final fallback for `snowy s3`. `snowy init` and `snowy login` MUST NOT persist `--insecure`/`--ca-cert` unless `--save-tls` is passed, and MUST print the minted `TOKEN` in `table` output when `--no-save` is used.
 
 #### Scenario: Server and client env vars coexist in one shell without collision
 - **WHEN** a shell exports both `SNOWY_SERVER_LISTEN=127.0.0.1:9000` and `SNOWY_ADDR=http://127.0.0.1:9000`
 - **THEN** `snowy serve` reads only `SNOWY_SERVER_*` and `snowy status` reads only `SNOWY_ADDR` / `SNOWY_TOKEN` / `SNOWY_PROFILE`
 
 #### Scenario: One-off login TLS flags do not silently persist into profiles.yaml
-- **WHEN** a user runs `snowy login --addr https://127.0.0.1:9443 --insecure --username admin --password secret` without `--save-tls` versus with `--save-tls`
-- **THEN** without `--save-tls`, `profiles.yaml` records `addr` and `token` without persisting `insecure: true` (preserving any pre-existing TLS settings); with `--save-tls`, `insecure` and `ca_cert` are explicitly persisted
+- **WHEN** a user runs `snowy login --addr https://127.0.0.1:9443 --insecure --username admin --password secret` without `--save-tls`, versus with `--save-tls` (including when already logged in), versus with `--no-save` in default `table` mode
+- **THEN** without `--save-tls`, `profiles.yaml` records `addr` and `token` without persisting `insecure: true`; with `--save-tls`, `insecure` and `ca_cert` are persisted even on login short-circuit; and with `--no-save` in default `table` mode, stdout prints the minted `TOKEN` value
+
+#### Scenario: Ambient AWS credentials do not override an explicit or active SnowyS3 profile
+- **WHEN** a shell exports `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` and the user runs `snowy s3 ls --profile prod` where `prod` configures SnowyS3 keys
+- **THEN** `snowy s3 ls` authenticates with profile `prod`'s credentials rather than ambient `AWS_*` env vars, falling back to `AWS_*` only when no flags, `SNOWY_*` vars, or profile keys exist
 
 ### Requirement: Positional Target Grammar and Resource CRUD Surface
-Positional args MUST name target resources while flags supply attributes. Top-level commands SHALL use Cobra help groups (`Server & Maintenance`, `Auth & Profiles`, `Control Plane`, `S3 Data Plane`, `Utilities`), with every `snowy bucket` subcommand using Control-Plane Bearer auth. Every `delete` command SHALL alias `rm` (`bucket encryption disable` aliases `delete`/`rm`; `s3 rm` and `s3 tag rm` alias `delete`). Every command MUST provide `Long`/`Example` help text and normalized `Use` strings.
+Positional args MUST name target resources while flags supply attributes. Top-level commands SHALL use Cobra help groups, with every `delete` aliasing `rm` (`bucket encryption disable` aliases `delete`/`rm`; `s3 rm` and `s3 tag rm` alias `delete`). Bucket scans SHALL use `snowy bucket scan run <bucket>` and `status <bucket> <run-id>`. Clearing optional fields on `update` commands MUST use `--clear-<field>`. Every command MUST provide `Long`/`Example` help text and normalized `Use` strings.
 
 #### Scenario: Resource updates use uniform positional subject and attribute flags
-- **WHEN** an admin runs `snowy user update alice --role admin --enabled`, `snowy token get <token>`, `snowy bucket scan status <bucket> <run-id>`, `snowy bucket grant list|set|delete <bucket> ...`, and `snowy key delete SNOWYABC123 -y`
-- **THEN** each resource command operates via uniform positional subjects, attribute flags, nested subresource groups, and `rm` delete aliases
+- **WHEN** an admin runs `snowy user update alice --role admin --enabled`, `snowy token get <token-id>`, `snowy bucket scan run status`, `snowy bucket scan status status <run-id>`, `snowy bucket update docs --clear-owner --clear-cors`, `snowy bucket grant list|set|delete <bucket> ...`, and `snowy key delete ci-key -y`
+- **THEN** each resource command operates via uniform positional subjects, attribute/`--clear-*` flags, nested subresource groups, `rm` delete aliases, and non-shadowed `bucket scan run`
 
 #### Scenario: S3 key saved into active profile or updated manually
-- **WHEN** a user runs `snowy key create ci-key --grants=inherit --save`, `snowy profile create prod --addr https://s3.example --access-key AKIA... --secret-key SECRET...`, or `snowy profile update prod --ca-cert /path/to/ca.pem --clear-session-token`
-- **THEN** `profiles.yaml` is atomically updated (`0600`), `profile create` fails with exit `5` if already present, `profile update` fails with exit `4` if missing, and `--clear-*` flags unset targeted fields cleanly
+- **WHEN** a user runs `snowy key create ci-key --grants=inherit --save`, `snowy key list` / `snowy key list --all` / `snowy key get ci-key`, `snowy profile create prod --addr https://s3.example --access-key AKIA... --secret-key SECRET...`, or `snowy profile update prod --ca-cert /path/to/ca.pem --clear-session-token`
+- **THEN** `profiles.yaml` is atomically updated (`0600`), `key list` defaults to caller keys (`--all` shows `USER` and `LAST_USED`), `key get`/`update`/`delete` resolve by name or ID, `profile create` fails with exit `5` if present, `profile update` fails with exit `4` if missing, and `--clear-*` flags unset targeted fields
 
 #### Scenario: Global --version flag and bucket versioning/lifecycle subcommands
-- **WHEN** a user runs `snowy --version`, `snowy bucket versioning enable artifacts`, `snowy bucket lifecycle set artifacts -f rules.json`, and `snowy bucket lifecycle run artifacts --dry-run` using a Control-Plane Bearer token
-- **THEN** `snowy --version` matches `snowy version`, `bucket versioning` and `bucket lifecycle` call `/snowy/api/v1/buckets/{bucket}/{versioning,lifecycle}` (`lifecycle set -f` accepts JSON or S3 XML; `lifecycle get` supports `table|json|yaml|xml`), and `lifecycle run --dry-run` reports candidate expirations without mutating data
+- **WHEN** a user runs `snowy --version`, `snowy bucket versioning enable artifacts`, `snowy bucket lifecycle get artifacts --ca-cert=""`, `snowy bucket lifecycle set artifacts -f rules.json`, and `snowy bucket lifecycle run artifacts --dry-run` using a Control-Plane Bearer token
+- **THEN** `snowy --version` matches `snowy version`, `bucket lifecycle get` honors explicit empty CLI flag overrides alongside `-o table|json|yaml|xml`, `lifecycle set -f` accepts JSON or S3 XML, and `lifecycle run --dry-run` reports candidate expirations without mutating data
 
 #### Scenario: Bucket Object Lock creation, enablement, default retention, and governance-bypass delete
-- **WHEN** an operator runs `snowy bucket create backups --object-lock`, `snowy bucket lock set-default backups --mode GOVERNANCE --days 30`, `snowy bucket lock get backups`, `snowy bucket lock enable existing-versioned`, and `snowy bucket delete backups --force --bypass-governance -y` with a Control-Plane Bearer token
-- **THEN** `create --object-lock` provisions an Object Lock-enabled bucket, `lock get|enable|set-default` call `/snowy/api/v1/buckets/{bucket}/lock`, and `delete --force --bypass-governance` sends `?force=true&bypass_governance=true`
+- **WHEN** an operator runs `snowy bucket create backups --object-lock`, `snowy bucket lock set-default backups --mode GOVERNANCE --days 30`, `snowy bucket lock get backups`, `snowy bucket lock enable backups`, `snowy bucket lock clear-default backups`, and `snowy bucket delete backups --force --bypass-governance -y`
+- **THEN** `lock enable` preserves any existing `default_retention` instead of silently wiping it, `lock clear-default` explicitly clears `default_retention`, and `delete --force --bypass-governance` sends `?force=true&bypass_governance=true`
 
 #### Scenario: Online encryption rotate and bucket encryption subcommands manage SSE
-- **WHEN** an admin runs `snowy bucket encryption enable vault`, `snowy bucket encryption get vault`, `snowy bucket encryption disable vault -y` (or `delete`/`rm` alias), and `snowy encryption rotate -o json`
-- **THEN** `bucket encryption` calls `/snowy/api/v1/buckets/{bucket}/encryption` (`disable` requires confirmation or `-y`), and `snowy encryption rotate` invokes `POST /snowy/api/v1/encryption/rotate` printing `{rewrapped_blobs, rewrapped_credentials, rewrapped_webhooks, skipped_current}` (and partial progress/`failed_*` details on stderr for `422`)
+- **WHEN** an admin runs `snowy bucket encryption enable vault`, `snowy bucket encryption get vault`, `snowy bucket encryption disable vault -y` (and unauthenticated without `-y`), and `snowy encryption rotate -o json`
+- **THEN** `bucket encryption disable` verifies authentication before prompting for confirmation, calls `/snowy/api/v1/buckets/{bucket}/encryption`, and `snowy encryption rotate` invokes `POST /snowy/api/v1/encryption/rotate` reporting `{rewrapped_blobs, rewrapped_credentials, rewrapped_webhooks, skipped_current}`
 
 #### Scenario: snowy status renders audit configuration and health across table, json, and yaml
 - **WHEN** an operator runs `snowy status` and `snowy status -o json` against a running server
-- **THEN** `table`, `json`, and `yaml` outputs display the server's audit level, mode, PII redaction setting, active sink names, health boolean, and drop/error counters
+- **THEN** `table`, `json`, and `yaml` outputs display `AUDIT_ENABLED`, `LARAVEL_VERSION`, audit level, mode, PII redaction setting, active sink names, health boolean, and drop/error counters
 
 #### Scenario: Bucket public-access-block CLI subcommands manage PAB flags via Control Plane
-- **WHEN** an operator runs `snowy bucket public-access-block set <bucket> --all`, `snowy bucket public-access-block set <bucket> --block-public-policy=false --restrict-public-buckets=true`, `snowy bucket public-access-block get <bucket> -o json`, and `snowy bucket public-access-block delete <bucket> -y`
-- **THEN** `set` and `get` manage the four flags across `table`/`json`/`yaml` via `/snowy/api/v1/buckets/{bucket}/public-access-block`, and `delete` requires confirmation or `-y` before removing the configuration
+- **WHEN** an operator runs `snowy bucket public-access-block set <bucket> --all`, `snowy bucket public-access-block set <bucket> --block-public-policy=false`, `snowy bucket public-access-block get <bucket> -o json`, and `snowy bucket public-access-block delete <bucket> -y`
+- **THEN** partial `set` without `--all` performs read-modify-write preserving unspecified flags instead of resetting them to `false`, and `delete` requires confirmation or `-y`
 
 #### Scenario: Bucket website CLI subcommands manage static website configuration via Control Plane
 - **WHEN** an operator runs `snowy bucket website set <bucket> --index index.html --error 404.html`, `snowy bucket website set <bucket> --redirect-all-host docs.example --redirect-all-protocol https`, `snowy bucket website set <bucket> -f website.json`, `snowy bucket website get <bucket> -o json|yaml`, and `snowy bucket website delete <bucket> -y`
@@ -110,22 +118,30 @@ The `snowy` CLI SHALL group S3 commands under `snowy s3`—strictly scoped to `l
 - **THEN** `cp` validates that `--sse` requires an `s3://` destination, `--sse` and `--sse-c-key*` are mutually exclusive, and `--sse-c-copy-source-key*` requires S3→S3 URIs, sends the corresponding `SSE-S3` or `SSE-C` headers (computing base64 key and MD5 automatically without logging raw key material), downloads decrypt cleanly when matching `--sse-c-key*` is supplied, and `stat` prints `UPPER_SNAKE_CASE` SSE labels (`SSE_ALGORITHM`, `SSE_CUSTOMER_ALGORITHM`, `SSE_CUSTOMER_KEY_MD5`) in `table` and `snake_case` SSE fields in `json`/`yaml`
 
 ### Requirement: Deterministic Table Columns and Explicit Structured Output
-Output format SHALL default to `table` (`text/tabwriter`, no borders; ANSI stripped when `!isatty` or `NO_COLOR`), switching to `json` or `yaml` via `-o/--output` or `SNOWY_OUTPUT`. `-q/--quiet` SHALL suppress empty notices, headers, and detail/mutation tables (emitting bare IDs on `list`, bare values on scalar/secret outputs, and `<access_key_id>\t<secret_access_key>` on `key create`). `list` tables MUST order identifier, state/kind, IEC bytes, and UTC `RFC3339` `CREATED`.
+Output SHALL default to `table` (`text/tabwriter`, no borders, ANSI escapes sanitized unconditionally) with `true`/`false` booleans, `-` empty cells, UTC `RFC3339` timestamps, and complete server fields. `-q` SHALL emit IDs on `list`, created ID/token on `create`, primary value on `get`, and nothing on mutations. `-o json|yaml` MUST emit matching `snake_case`, uniform `{"deleted": true, ...}`, and unified `login` envelopes.
 
 #### Scenario: Piped list stays grep-friendly while empty list keeps stdout clean
 - **WHEN** `snowy bucket list | grep backups` runs on a populated server and `snowy bucket list` or `snowy bucket notification get empty-bucket` runs on an empty resource
 - **THEN** piped output remains plain tab-aligned `table` lines (not auto-JSON), empty `table` lists write `No <resources> found.` to stderr with empty stdout (`-o json` emits `[]` or `{"bucket":...,"rules":[]}` on stdout), and `-q` suppresses stderr notices and prints bare primary IDs on non-empty lists
 
 #### Scenario: Version, restore, healthcheck, and s3 mutations honor -o json and -q
-- **WHEN** an operator runs `snowy version -o json`, `snowy version -q`, `snowy healthcheck -o json`, `snowy restore <snap> -y -o json`, and `snowy s3 cp -q` / `-o json`
-- **THEN** `-o json` emits valid `snake_case` JSON on stdout (preserving audit-to-stdout purity on `restore`), and `-q` suppresses human progress/summary chatter
+- **WHEN** an operator runs `snowy version -o json`, `snowy version -q`, `snowy healthcheck` / `-q` / `-o json`, `snowy restore <snap> -y -o json` / `-o yaml`, `snowy s3 cp ./a.txt s3://docs/a.txt` / `-q`, `snowy s3 lock get s3://docs/a.txt -q`, `snowy webhook create hook --url https://example.com -q`, and `snowy user update alice --role admin -q`
+- **THEN** default `s3 cp`/`mv` emits concise transfer output (stderr when `dst` is `-`) suppressed by `-q`, default `healthcheck` emits status output suppressed by `-q`, `s3 lock get -q` honors `-q`, `webhook create -q` prints `hook`, `user update -q` prints nothing, and `-o json`/`-o yaml` emit matching `snake_case` keys
+
+#### Scenario: Structured YAML matches JSON snake_case and delete/login JSON envelopes are uniform
+- **WHEN** an operator runs `snowy restore <snap> -y -o yaml`, `snowy bucket lifecycle get <bucket> -o yaml`, `snowy bucket get <bucket> -o yaml`, `snowy bucket delete <bucket> -y -o json`, `snowy s3 rm s3://b/k -o json`, and `snowy login -o json` (fresh and cached)
+- **THEN** YAML keys match JSON keys without `null` noise for omitted fields (`snake_case` across CLI responses, with nested S3-schema `cors_rules` preserving their identical JSON field names across both JSON and YAML), every delete emits boolean `"deleted": true`, and both fresh and cached `login -o json` responses share `status`, `user`, `profile`, and `addr`
+
+#### Scenario: Complete table fields and unconditional TTY ANSI sanitization
+- **WHEN** an operator inspects `s3 stat`, `bucket scan status`, `bucket get`, `restore`, `user get`, and a `webhook test` returning ANSI escape sequences on a TTY
+- **THEN** `s3 stat` displays all 5 persisted HTTP headers in table/JSON/YAML, `bucket scan status` displays `PROGRESS`/`ERROR`/`DISK_FILES`/`UPDATED`, `bucket get` displays `CORS_RULES`, `restore` renders a KV table with `RUN_ID`, and `WriteTable` strips all ANSI/control escapes unconditionally
 
 ### Requirement: Prompt versus Destructive Flag Separation
-`-y`/`--yes` SHALL answer stderr confirmation prompts (`* delete`, `bucket scan --prune`, `s3 rm --recursive|--all-versions`, `restore`; non-TTY without `-y` exits non-zero), whereas `--force` and `--bypass-governance` enable explicit destructive overrides (`bucket delete --force --bypass-governance`, `s3 rm`/`s3 lock set-retention --bypass-governance`). `snowy s3` MUST format SDK errors as single sentences while disabling `~/.aws/*` and EC2 IMDS.
+`-y`/`--yes` SHALL answer stderr confirmation prompts (`* delete`, `bucket vector delete`, `bucket scan run --prune`, `s3 rm --recursive|--all-versions`, `s3 rm --version-id --bypass-governance`, `s3 tag rm`, `COMPLIANCE` Object Lock retention mutations, and `restore`; non-TTY without `-y` exits `2`), whereas `--force` and `--bypass-governance` enable destructive overrides. `snowy s3` MUST format SDK errors as single sentences while disabling `~/.aws/*` and EC2 IMDS.
 
 #### Scenario: Non-TTY delete without -y fails immediately without hanging
-- **WHEN** a non-interactive script runs `snowy bucket delete logs` or `snowy s3 rm --all-versions s3://versioned/a.txt` without `-y`
-- **THEN** `snowy` writes an error naming `-y` to stderr and exits non-zero without reading stdin
+- **WHEN** a non-interactive script runs `snowy bucket delete logs`, `snowy bucket vector delete docs key-1`, `snowy s3 tag rm s3://docs/a.txt`, `snowy s3 rm --all-versions s3://versioned/a.txt`, `snowy s3 rm --version-id <id> --bypass-governance s3://backups/a.txt`, or `snowy bucket lock set-default backups --mode COMPLIANCE --days 30` without `-y`
+- **THEN** `snowy` writes an error naming `-y` to stderr and exits with code `2` without reading stdin
 
 #### Scenario: snowy s3 ignores local AWS credentials and IMDS
 - **WHEN** `~/.aws/credentials` exists with unrelated keys and `SNOWY_ACCESS_KEY_ID` is unset
@@ -180,22 +196,22 @@ Output format SHALL default to `table` (`text/tabwriter`, no borders; ANSI strip
 - **THEN** valid values resolve with CLI flag > env > default (`31536000`, `10s`, `10s`), and invalid values fail startup before binding the listener
 
 ### Requirement: Offline Restore Flag Surface and Client Output Schemas
-`snowy restore <snapshot-file>` MUST accept `--data-dir`, split-dir `--*-dir` (including `--vectors-dir`), `-y`, `--log-*`, `--audit-*`, `-o`, and `-q`. `snowy encryption rotate --offline` MUST accept `--data-dir`, `--db-dir`, `--master-key{,-file}`, `--previous-master-keys{,-file}`, `--dry-run`, `--log-*`, `--audit-*`, `-o`, and `-q`. When audit targets `stdout`, summaries MUST NOT mix into `stdout`. `profiles.yaml` (`0700`/`0600`) MUST store profiles and `-o json|yaml` MUST emit `snake_case`.
+`snowy restore <snapshot-file>` MUST accept `--data-dir`, split-dir flags, `-y`, `--log-*`, `--audit-*`, `-o`, and `-q`, defaulting `--audit-level` to `off` unless explicitly configured. `snowy encryption rotate --offline` MUST accept key, dir, `--dry-run`, `--log-*`, `--audit-*`, `-o`, and `-q` flags. Both MUST honor `SNOWY_SERVER_AUDIT_LOG_*` settings and reject combining `-o json|yaml` with stdout audit logs (`exit 2`).
 
 #### Scenario: Profile creation writes restricted permissions and snake_case JSON
 - **WHEN** `snowy login` stores a profile and `snowy bucket list -o json` runs against an empty server
 - **THEN** `profiles.yaml` is created with `0600` permissions inside a `0700` directory and `snowy bucket list -o json` prints `[]` to stdout
 
 #### Scenario: snowy restore keeps stdout pure JSONL when audit targets stdout
-- **WHEN** an operator runs `snowy restore <snapshot> -y --audit-level=mutations` without `--audit-log-path` (audit JSONL targeting `stdout`, in `text` vs `json` log format) versus with `--audit-log-path <file>`
-- **THEN** when audit JSONL targets `stdout`, `stdout` contains only valid audit JSONL records, while `stderr` receives the human-readable summary in `--log-format=text` mode and structured JSON `slog` records only in `--log-format=json` mode (keeping `stderr` pure JSON); when audit writes exclusively to a file (or is `off`), the summary (in `table`, `json`, or `yaml`) is written to `stdout`
+- **WHEN** an operator runs `snowy restore <snapshot> -y -o json` with default flags, versus `--audit-level=mutations` without `--audit-log-path` (text vs `-o json`), versus with `--audit-log-path <file>`
+- **THEN** default `restore -y -o json` writes the complete `snake_case` restore summary (with `run_id`) to `stdout`; `--audit-level=mutations` without `--audit-log-path` keeps `stdout` pure JSONL in table/text mode and rejects explicit `-o json|yaml` with exit code `2` directing the caller to `--audit-log-path`
 
 #### Scenario: Offline snowy rotate-key requires persistent keys, pre-flight checks, and exclusive DB lock
-- **WHEN** an operator invokes `snowy encryption rotate --offline` without `--master-key`/`--master-key-file`, without `--previous-master-keys`/`--previous-master-keys-file`, with `--master-key` matching a previous key, or against a symlink SQLite file/sidecar, versus with valid distinct keys and optional `--log-*`/`--audit-*` flags
-- **THEN** invalid invocations fail validation in pre-flight without modifying SQLite, whereas valid invocations support `--dry-run` (executing SQLite in `query_only` mode with no row updates or file-mode changes), re-wrap decryptable envelopes onto `--master-key`, emit structured `slog` logs and `system_mutation` audit events when enabled, warn rather than failing on post-commit permission/close errors after a committed rotation, and print a deterministic rotation summary (including partial progress, exact failure totals, and up to 100 failed row IDs per category on stderr if any row cannot be decrypted)
+- **WHEN** an operator invokes `snowy encryption rotate --offline` with invalid keys or symlink SQLite files versus valid distinct keys (including undecryptable rows)
+- **THEN** invalid invocations fail pre-flight with exit code `2` without modifying SQLite, valid runs support `--dry-run` (`query_only`) and re-wrap decryptable envelopes, and partial undecryptable rotations exit with code `2` and structured partial failure details (matching online rotation)
 
 ### Requirement: Server Diagnostic Logging and Audit Configuration Knobs
-`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` variables for `--log-{level,format}`, `--access-log`, `--otel-{endpoint,service-name,sample-ratio,headers}` (`*_FILE`), `--audit-{level,mode,log-path,stdout,log-max-*,log-compress,redact-pii,webhook-*}`, and `--webhook-{allowed-cidrs,allow-http,timeout}` (`SIGHUP` reloads audit sinks and TLS certs; `--dev` auto-allows HTTP/loopback; JSON mode suppresses stderr banners).
+`snowy serve` MUST wire 1:1 flags and `SNOWY_SERVER_*` vars for `--log-{level,format}`, `--access-log`, `--otel-{endpoint,service-name,sample-ratio,headers}` (with symmetric `--otel-headers-file` / `*_FILE` mutual-exclusion and non-empty validation), `--audit-{level,mode,log-path,stdout,log-max-*,log-compress,redact-pii,webhook-*}`, and `--webhook-{allowed-cidrs,allow-http,timeout}` (`SIGHUP` reloads sinks/TLS).
 
 #### Scenario: Logging and audit environment variables map 1:1 with CLI flag precedence
 - **WHEN** `SNOWY_SERVER_LOG_LEVEL=debug`, `SNOWY_SERVER_ACCESS_LOG=true`, `SNOWY_SERVER_OTEL_ENDPOINT=http://127.0.0.1:4318`, `SNOWY_SERVER_OTEL_SERVICE_NAME=snowy-prod`, `SNOWY_SERVER_OTEL_SAMPLE_RATIO=0.25`, `SNOWY_SERVER_AUDIT_LEVEL=all`, `SNOWY_SERVER_AUDIT_MODE=strict`, and `SNOWY_SERVER_AUDIT_LOG_PATH=/var/log/snowy/audit.jsonl` are set and `--audit-stdout=true` is passed as a CLI flag
@@ -206,8 +222,8 @@ Output format SHALL default to `table` (`text/tabwriter`, no borders; ANSI strip
 - **THEN** `snowy serve` reopens audit sinks and atomically reloads the TLS certificate without dropping listeners (retaining the previous valid certificate if TLS reload fails)
 
 #### Scenario: Invalid logging/audit options or unkeyed hmac mode fail startup
-- **WHEN** `snowy serve` receives an invalid enum/size/duration value, invalid `--otel-endpoint` URL, out-of-range `--otel-sample-ratio` (`< 0` or `> 1`), malformed `--otel-headers`, or `--audit-redact-pii=hmac` without a persistent `--master-key`
-- **THEN** startup fails fast with a non-zero exit code before binding the listener
+- **WHEN** `snowy serve` receives an invalid enum/size/duration value, invalid `--otel-endpoint` URL, out-of-range `--otel-sample-ratio` (`< 0` or `> 1`), malformed `--otel-headers`, empty `--otel-headers-file`, both `--otel-headers` and `--otel-headers-file`, or `--audit-redact-pii=hmac` without a persistent `--master-key`
+- **THEN** startup fails fast with exit code `2` before binding the listener
 
 #### Scenario: Audit webhook and outbound webhook policy flags resolve secrets from files and fail fast on unsafe URLs
 - **WHEN** `snowy serve` runs with `--audit-webhook-url` plus `--audit-webhook-secret-file` / `--audit-webhook-token-file` (or `SNOWY_SERVER_AUDIT_WEBHOOK_*_FILE`), versus an `http://` URL in production without `--webhook-allow-http`, invalid `--webhook-allowed-cidrs`, or a missing secret/token file
@@ -246,11 +262,11 @@ The CLI MUST provide `snowy webhook list|get|create|update|delete|test` with `--
 - **THEN** valid flags probe `/snowy/healthz` with the configured CA and timeout returning exit `0` on HTTP `200`, while invalid flags fail fast with exit code `2`
 
 ### Requirement: Structured Exit Codes and JSON Error Envelope
-`snowy` SHALL return deterministic exit codes: `0` (ok), `1` (runtime/server 5xx), `2` (usage/validation/400/422), `3` (auth/forbidden/401/403), `4` (not-found/404), and `5` (conflict/precondition/409/412). When `-o json` (including combined shorthands like `-qo json` / `-qojson`) or `SNOWY_OUTPUT=json` is active, errors MUST emit a single JSON document `{"error": {"code", "status", "message", "errors", "details"}}` to stderr.
+`snowy` SHALL return deterministic exit codes: `0` (ok), `1` (5xx/runtime), `2` (usage/validation/400/422, including S3 arg validation, `--sse-c-key-file`, partial rotate), `3` (auth/401/403), `4` (404), and `5` (conflict/409/412). Under `-o json|yaml` or `SNOWY_OUTPUT=json|yaml`, errors MUST emit one structured `{"error": ...}` document to stderr without duplicated 422 text or dual streams.
 
 #### Scenario: CLI returns distinct structured exit codes and JSON error envelopes
-- **WHEN** a user invokes commands that trigger validation errors (missing required flag or `422`), auth failures (`401`/`403`), missing resources (`404`), conflicts (`409` or duplicate `profile create`), and server errors (`500`) with and without `-o json`
-- **THEN** the CLI exits with codes `2`, `3`, `4`, `5`, and `1` respectively, emitting plain `Error: ...` on stderr by default and valid `{"error": {"code": ..., "status": ..., "message": ...}}` JSON on stderr when `-o json` or `SNOWY_OUTPUT=json` is set
+- **WHEN** a user triggers `422` validation, `401`/`403` (including S3 `SignatureDoesNotMatch`), `404`, `409` scan conflict, invalid `--sse-c-key-file`, failed `webhook test`, and `500` errors with `-o json` and `-o yaml`
+- **THEN** the CLI exits with codes `2`, `3`, `4`, `5`, `2`, `1`, and `1` respectively, emits a single valid JSON or YAML error envelope on stderr (with `run_id` / `s3_code` in `error.details`, S3 auth errors coded `"unauthorized"`, and non-duplicated 422 `message`), and never writes a competing document to stdout
 
 ### Requirement: Dynamic Resource and Enum Flag Shell Completions
 The CLI SHALL register timeout-bounded `ValidArgsFunction` completions for profiles, buckets, users, keys, tokens, webhooks, backups, and bucket vector indexes (failing silently without hanging the shell) and `RegisterFlagCompletionFunc` for all enum and profile flags (`-o/--output`, `--profile`, `--type`, `--default-bucket-type`, `--access`, `--kind`, `--role`, `--method`, `--log-*`, `--audit-*`, `--permissions`, `--probe`, `--metric`, and lock/SSE/checksum flags).
@@ -260,11 +276,11 @@ The CLI SHALL register timeout-bounded `ValidArgsFunction` completions for profi
 - **THEN** `snowy` returns matching local profiles, remote Control-Plane resource names (when authenticated and reachable within the completion timeout), and valid enum flag candidates with `ShellCompDirectiveNoFileComp`
 
 ### Requirement: Bucket Vector Index and Query CLI Subcommands
-The CLI MUST provide `snowy bucket vectors` (Control-Plane Bearer auth) with `index create|list|get|delete` (`rm` alias, `-y` confirmation) and data commands `put` (`-f` JSON/JSONL or `-`), `get`, `list`, `delete` (`rm`), and `query` (`--vector`, `--top-k`, `--max-distance`, `--filter`) targeting `<bucket>` with `--index` defaulting to `default`, supporting `-o` (`table|json|yaml`), `-q`, and structured exit codes.
+The CLI MUST provide `snowy bucket vector` (alias `vectors`, Bearer auth) with `index create|list|get|delete <bucket> [index]` (`rm`, `-y`) and data commands `put` (`-f` JSON/JSONL or `-`), `get`, `list`, `delete` (`rm`, `-y`), and `query` (`--vector`, `--vector-file`, `--top-k`, `--max-distance`, `--filter`, `--return-*`). Tables MUST omit disabled `DISTANCE`/`METADATA` columns and render `VERSION_ID`/`CONTENT_HASH`.
 
 #### Scenario: Operator manages vector indexes and queries vectors via snowy bucket vectors
-- **WHEN** an operator runs `snowy bucket vectors index create docs --dimension 768 --metric cosine`, `snowy bucket vectors index list docs`, `snowy bucket vectors put docs -f vectors.jsonl`, `snowy bucket vectors query docs --vector '[...]' --top-k 5 --max-distance 0.5 --filter '{"category":"tax"}' -o json`, `snowy bucket vectors delete docs --key doc-1#0`, and `snowy bucket vectors index delete docs -y`
-- **THEN** each command targets `/snowy/api/v1/buckets/docs/vectors/indexes/default*`, prints deterministic `table`, `json`, or `yaml` output (`-q` printing bare names/keys on lists), requires `-y` on non-TTY index deletion, and maps API errors to SnowyS3's structured exit codes
+- **WHEN** an operator runs `snowy bucket vector index create docs images --dimension 768 --metric cosine`, `snowy bucket vectors index list docs`, `snowy bucket vector put docs -f vectors.jsonl`, `snowy bucket vector query docs --vector '[...]' --return-metadata=false --return-distance=false`, `snowy bucket vector delete docs doc-1 -y`, and `snowy bucket vector index delete docs images -y`
+- **THEN** both `bucket vector` and the `bucket vectors` alias work identically, `index create` accepts positional `[index]`, `query` omits disabled `DISTANCE`/`METADATA` columns, and `delete` enforces `-y` confirmation on non-TTY stdin
 
 ### Requirement: Interactive Browser Device Login and Profile Short-Circuiting
 `snowy login` without `--username`/`--password` SHALL default to browser device polling, short-circuiting via `/whoami` when the target profile already holds a valid token for the same `--addr` unless `--force`, `--no-save`, `--token-name`, or `--expires` is set. It MUST support `--force` and `--no-browser`, fail with exit `2` on non-TTY without `--no-browser` or credentials, write interactive prompts only to stderr, and preserve direct password login.

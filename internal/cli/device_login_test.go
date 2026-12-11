@@ -591,9 +591,9 @@ func TestLoginInteractiveBrowserFlowOutputPurityAndProfileTLS(t *testing.T) {
 	if !strings.Contains(stderr, wantURL) || !strings.Contains(stderr, "WXYZ-2345") {
 		t.Fatalf("stderr missing verification URL/code:\n%s", stderr)
 	}
-	var sess authSessionResponse
-	if err := json.Unmarshal([]byte(stdout), &sess); err != nil || sess.Token != "snowy_tok_tls_1" || sess.User.Username != "alice" {
-		t.Fatalf("unexpected JSON stdout: %q (err=%v)", stdout, err)
+	var sess authSessionOutput
+	if err := json.Unmarshal([]byte(stdout), &sess); err != nil || sess.Status != "logged_in" || sess.Profile != "default" || sess.Addr != srv.URL || sess.Token != "snowy_tok_tls_1" || sess.User.Username != "alice" || sess.TokenInfo == nil {
+		t.Fatalf("unexpected JSON stdout: %q (err=%v, parsed=%+v)", stdout, err, sess)
 	}
 	if gotDeviceCode != "secret-device-code" || len(gotClientLabel) > maxDeviceClientLabelBytes {
 		t.Fatalf("device_code=%q client_label_len=%d", gotDeviceCode, len(gotClientLabel))
@@ -613,10 +613,10 @@ func TestLoginInteractiveBrowserFlowOutputPurityAndProfileTLS(t *testing.T) {
 		t.Fatalf("saved ca_cert = %q, want %q", got, caPath)
 	}
 
-	// 3. --no-save prints (not saved) in table mode.
+	// 3. --no-save prints (not saved) AND the minted TOKEN in default table mode.
 	pollCount.Store(0)
 	stdout, stderr, code = h.exec(context.Background(), "login", "--addr", srv.URL, "--ca-cert", caPath, "--no-save")
-	if code != ExitOK || !strings.Contains(stdout, "(not saved)") {
+	if code != ExitOK || !strings.Contains(stdout, "(not saved)") || !strings.Contains(stdout, "TOKEN") || !strings.Contains(stdout, "snowy_tok_tls_1") {
 		t.Fatalf("--no-save exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }
@@ -1100,5 +1100,75 @@ func TestDeviceLoginSkipsAutoOpenOnSuspiciousVerificationURL(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "Skipping automatic browser launch") {
 		t.Fatalf("expected skip notice on stderr, got %q", stderr)
+	}
+}
+
+func TestInitAndLoginOmitTokenFlagAndSaveTLSOnShortCircuit(t *testing.T) {
+	t.Parallel()
+
+	// 1. Neither `init` nor `login` advertises --token.
+	root := NewRootCmd(strings.NewReader(""), nil, nil)
+	for _, name := range []string{"init", "login"} {
+		cmd := findSubcommand(t, root, name)
+		if cmd.Flags().Lookup("token") != nil {
+			t.Fatalf("%s must not bind --token", name)
+		}
+	}
+
+	// 2. `init` clears ambient SNOWY_TOKEN before POST /bootstrap and prints TOKEN on --no-save.
+	var gotAuthHeader string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/snowy/api/v1/bootstrap":
+			gotAuthHeader = r.Header.Get("Authorization")
+			_ = json.NewEncoder(w).Encode(testFixtureSession("snowy_tok_boot_1", "bootstrap"))
+		case "/snowy/api/v1/whoami":
+			_ = json.NewEncoder(w).Encode(testFixtureUser())
+		case "/snowy/api/v1/status":
+			_ = json.NewEncoder(w).Encode(apiStatusResponse{
+				Status:         "ok",
+				Version:        "0.10.0",
+				LaravelVersion: "0.3.0",
+				Audit:          apiAuditSummary{Enabled: true, Level: "mutations", Mode: "best-effort", RedactPII: "none", Healthy: true},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
+		t.Fatalf("write ca.pem: %v", err)
+	}
+
+	h := newDeviceLoginHarness(t)
+	h.env["SNOWY_TOKEN"] = "stale-ambient-token"
+	stdout, stderr, code := h.exec(context.Background(), "init",
+		"--addr", srv.URL, "--ca-cert", caPath,
+		"--setup-token", "setup-1", "--username", "alice", "--password", "StrongPass!123", "--no-save")
+	if code != ExitOK || gotAuthHeader != "" || !strings.Contains(stdout, "TOKEN") || !strings.Contains(stdout, "snowy_tok_boot_1") {
+		t.Fatalf("init --no-save: code=%d auth=%q stdout=%q stderr=%q", code, gotAuthHeader, stdout, stderr)
+	}
+
+	// 3. `login --ca-cert ... --save-tls` persists TLS even on short-circuit via /whoami.
+	h.mustSaveProfile(srv.URL, "snowy_tok_saved_tls")
+	stdout, stderr, code = h.exec(context.Background(), "login", "--addr", srv.URL, "--ca-cert", caPath, "--save-tls", "-o", "yaml")
+	if code != ExitOK || stderr != "" {
+		t.Fatalf("short-circuit --save-tls code=%d stderr=%q", code, stderr)
+	}
+	if prof := h.mustLoadDefaultProfile(); prof.CACert != caPath {
+		t.Fatalf("expected ca_cert=%q persisted on short-circuit, got %+v", caPath, prof)
+	}
+	var yamlOut authSessionOutput
+	if err := yaml.Unmarshal([]byte(stdout), &yamlOut); err != nil || yamlOut.Status != "already_logged_in" || yamlOut.Token != "" {
+		t.Fatalf("short-circuit yaml = (%q, %+v, %v)", stdout, yamlOut, err)
+	}
+
+	// 4. `status` table includes LARAVEL_VERSION and AUDIT_ENABLED.
+	stdout, stderr, code = h.exec(context.Background(), "status", "--addr", srv.URL, "--ca-cert", caPath)
+	if code != ExitOK || !strings.Contains(stdout, "LARAVEL_VERSION") || !strings.Contains(stdout, "0.3.0") || !strings.Contains(stdout, "AUDIT_ENABLED") {
+		t.Fatalf("status table missing fields: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }

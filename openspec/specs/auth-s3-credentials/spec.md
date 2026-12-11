@@ -7,7 +7,7 @@ Defines user-owned S3 SigV4 credentials, STS/encryption-ready secret seams, stru
 ## Requirements
 
 ### Requirement: User-Owned S3 Credentials with STS and Encryption Seams
-Every S3 credential SHALL belong to a `users` principal (`user_id`), enforce per-user unique key names (`409 Conflict` on duplicate create/rename), store secrets and non-null `session_token` via `encv1:` (persistent `--master-key`) or `plain:` (`--dev`/unkeyed, failing closed if `encv1:` lacks a persistent key), support `expires_at` and `default_bucket_type`, and verify `X-Amz-Security-Token` in constant time when set.
+Every S3 credential SHALL belong to a `users` principal (`user_id`), enforce per-user unique key names (`409 Conflict`), expose owning `username` on Control-Plane responses, default `GET /snowy/api/v1/keys` to caller keys unless `?user=` or `?all=true` (admin/auditor) is passed, resolve `/keys/{key}` by `access_key_id` then per-user `name` (`?user=`), store secrets via `encv1:` or `plain:`, and verify `X-Amz-Security-Token` in constant time.
 
 #### Scenario: Expired S3 credential rejected
 - **WHEN** an S3 request authenticates via SigV4 or presigned URL using a credential whose `expires_at` is in the past
@@ -20,6 +20,10 @@ Every S3 credential SHALL belong to a `users` principal (`user_id`), enforce per
 #### Scenario: Duplicate S3 key name rejected with 409 Conflict
 - **WHEN** an authorized caller calls `POST /snowy/api/v1/keys` or `PATCH /snowy/api/v1/keys/{key}` with a key `name` already owned by the same user
 - **THEN** the Control Plane rejects the request with `409 Conflict`
+
+#### Scenario: Control-Plane key listing defaults to caller keys and supports lookup by name or access key ID
+- **WHEN** an `admin` creates S3 keys for both `admin` and `alice`, then calls `GET /snowy/api/v1/keys`, `GET /snowy/api/v1/keys?all=true`, `GET /snowy/api/v1/keys?user=alice`, and `GET /snowy/api/v1/keys/alice-key?user=alice`
+- **THEN** bare `GET /keys` returns only `admin`'s own keys, `?all=true` returns keys across all users with each item's `username`, `?user=alice` returns only `alice`'s keys, and `GET /keys/alice-key?user=alice` resolves `alice`'s key by name while still supporting lookup by `access_key_id`
 
 ### Requirement: Fail-Closed Encrypted S3 Secret Storage
 When `--master-key` is persistent, both `secret_access_key` and non-null `session_token` SHALL be encrypted at rest (`encv1:`) using distinct HKDF-SHA256 subkeys and row-bound AAD `(user_id, access_key_id)`; without a persistent key, new values use `plain:` and decoding `encv1:` MUST fail closed. Key rotation MUST upgrade legacy `plain:` (and legacy unprefixed `session_token`) rows to `encv1:`.

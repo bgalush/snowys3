@@ -181,6 +181,9 @@ type s3TransferRecord struct {
 	Source      string `json:"source" yaml:"source"`
 	Destination string `json:"destination" yaml:"destination"`
 	Bytes       int64  `json:"bytes,omitempty" yaml:"bytes,omitempty"`
+	ETag        string `json:"etag,omitempty" yaml:"etag,omitempty"`
+	VersionID   string `json:"version_id,omitempty" yaml:"version_id,omitempty"`
+	hasSize     bool
 }
 
 type s3TransferContext struct {
@@ -207,7 +210,7 @@ type s3TransferContext struct {
 	records            []s3TransferRecord
 }
 
-func (tc *s3TransferContext) recordTransfer(src, dst string, size int64) {
+func (tc *s3TransferContext) recordTransfer(src, dst string, size int64, hasSize bool, etag, versionID string) {
 	action := "cp"
 	if tc.deleteSrc {
 		action = "mv"
@@ -217,6 +220,9 @@ func (tc *s3TransferContext) recordTransfer(src, dst string, size int64) {
 		Source:      src,
 		Destination: dst,
 		Bytes:       size,
+		ETag:        strings.Trim(etag, "\""),
+		VersionID:   versionID,
+		hasSize:     hasSize,
 	})
 }
 
@@ -431,6 +437,9 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 	if err != nil {
 		return err
 	}
+	if dst == "-" && format != OutputTable {
+		return usageError("cannot combine stdout destination '-' with -o json or -o yaml")
+	}
 	params, err := validateS3TransferParams(src, dst, opts, format)
 	if err != nil {
 		return err
@@ -475,15 +484,40 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 	if err != nil {
 		return err
 	}
+	return renderS3TransferOutput(cmd, format, dst, opts.recursive, tc.records)
+}
+
+func renderS3TransferOutput(cmd *cobra.Command, format OutputFormat, dst string, recursive bool, records []s3TransferRecord) error {
 	if format != OutputTable {
-		if !opts.recursive && len(tc.records) == 1 {
-			return WriteStructured(cmd.OutOrStdout(), format, tc.records[0])
+		if !recursive && len(records) == 1 {
+			return WriteStructured(cmd.OutOrStdout(), format, records[0])
 		}
-		records := tc.records
 		if records == nil {
 			records = []s3TransferRecord{}
 		}
 		return WriteStructured(cmd.OutOrStdout(), format, records)
+	}
+	if isQuiet(cmd) {
+		return nil
+	}
+	out := cmd.OutOrStdout()
+	if dst == "-" {
+		out = cmd.ErrOrStderr()
+	}
+	for _, rec := range records {
+		verb := "Copied"
+		if rec.Action == "mv" {
+			verb = "Moved"
+		}
+		if rec.hasSize {
+			if _, err := fmt.Fprintf(out, "%s %s -> %s (%s)\n", verb, sanitizeDisplayText(rec.Source), sanitizeDisplayText(rec.Destination), FormatIECBytes(rec.Bytes)); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := fmt.Fprintf(out, "%s %s -> %s\n", verb, sanitizeDisplayText(rec.Source), sanitizeDisplayText(rec.Destination)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -496,7 +530,7 @@ func (tc *s3TransferContext) transferLocalToS3(src, dst string, recursive bool) 
 
 	if src == "-" {
 		if dstURI.Key == "" || strings.HasSuffix(dstURI.Key, "/") {
-			return fmt.Errorf("destination %q must specify a full object key when reading from stdin", dst)
+			return usageErrorf("destination %q must specify a full object key when reading from stdin", dst)
 		}
 		return tc.uploadStdinStream(dstURI)
 	}
@@ -511,7 +545,7 @@ func (tc *s3TransferContext) transferLocalToS3(src, dst string, recursive bool) 
 		return fmt.Errorf("stat %s: %w", src, err)
 	}
 	if info.IsDir() {
-		return fmt.Errorf("%s is a directory; pass --recursive to transfer directories", src)
+		return usageErrorf("%s is a directory; pass --recursive to transfer directories", src)
 	}
 
 	targetURI := resolveDstKeyForFile(dstURI, filepath.Base(cleanSrc))
@@ -533,7 +567,7 @@ func (tc *s3TransferContext) transferLocalDirToS3(srcDir string, dstURI S3URI) e
 		return fmt.Errorf("stat %s: %w", srcDir, err)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("%s is not a directory", srcDir)
+		return usageErrorf("%s is not a directory", srcDir)
 	}
 
 	srcRoot, err := os.OpenRoot(cleanRoot)
@@ -607,21 +641,23 @@ func (tc *s3TransferContext) uploadOpenedFile(f *os.File, displayPath string, ds
 		ContentLength: aws.Int64(size),
 	}
 	tc.applyPutObjectOptions(input)
-	if _, err := tc.client.PutObject(tc.ctx, input); err != nil {
+	resp, err := tc.client.PutObject(tc.ctx, input)
+	if err != nil {
 		if input.ChecksumAlgorithm == "" && isMissingObjectLockChecksumError(err) {
 			if _, seekErr := f.Seek(0, io.SeekStart); seekErr == nil {
 				tc.requirePutChecksum = true
 				input.ChecksumAlgorithm = types.ChecksumAlgorithmCrc32
-				if _, retryErr := tc.client.PutObject(tc.ctx, input); retryErr != nil {
+				retryResp, retryErr := tc.client.PutObject(tc.ctx, input)
+				if retryErr != nil {
 					return formatS3ErrorValue(retryErr)
 				}
-				tc.recordTransfer(displayPath, dst.String(), size)
+				tc.recordTransfer(displayPath, dst.String(), size, true, aws.ToString(retryResp.ETag), aws.ToString(retryResp.VersionId))
 				return nil
 			}
 		}
 		return formatS3ErrorValue(err)
 	}
-	tc.recordTransfer(displayPath, dst.String(), size)
+	tc.recordTransfer(displayPath, dst.String(), size, true, aws.ToString(resp.ETag), aws.ToString(resp.VersionId))
 	return nil
 }
 
@@ -663,20 +699,22 @@ func (tc *s3TransferContext) putBytes(dst S3URI, data []byte) error {
 		ContentLength: aws.Int64(int64(len(data))),
 	}
 	tc.applyPutObjectOptions(input)
-	if _, err := tc.client.PutObject(tc.ctx, input); err != nil {
+	resp, err := tc.client.PutObject(tc.ctx, input)
+	if err != nil {
 		if input.ChecksumAlgorithm == "" && isMissingObjectLockChecksumError(err) {
 			tc.requirePutChecksum = true
 			input.Body = bytes.NewReader(data)
 			input.ChecksumAlgorithm = types.ChecksumAlgorithmCrc32
-			if _, retryErr := tc.client.PutObject(tc.ctx, input); retryErr != nil {
+			retryResp, retryErr := tc.client.PutObject(tc.ctx, input)
+			if retryErr != nil {
 				return formatS3ErrorValue(retryErr)
 			}
-			tc.recordTransfer("-", dst.String(), int64(len(data)))
+			tc.recordTransfer("-", dst.String(), int64(len(data)), true, aws.ToString(retryResp.ETag), aws.ToString(retryResp.VersionId))
 			return nil
 		}
 		return formatS3ErrorValue(err)
 	}
-	tc.recordTransfer("-", dst.String(), int64(len(data)))
+	tc.recordTransfer("-", dst.String(), int64(len(data)), true, aws.ToString(resp.ETag), aws.ToString(resp.VersionId))
 	return nil
 }
 
@@ -807,11 +845,12 @@ func (tc *s3TransferContext) uploadMultipartFromFirstChunk(dst S3URI, firstChunk
 	if tc.checksumAlgorithm != "" && createResp.ChecksumType != "" {
 		completeInput.ChecksumType = createResp.ChecksumType
 	}
-	if _, err := tc.client.CompleteMultipartUpload(tc.ctx, completeInput); err != nil {
+	completeResp, err := tc.client.CompleteMultipartUpload(tc.ctx, completeInput)
+	if err != nil {
 		abort()
 		return formatS3ErrorValue(err)
 	}
-	tc.recordTransfer("-", dst.String(), totalBytes)
+	tc.recordTransfer("-", dst.String(), totalBytes, true, aws.ToString(completeResp.ETag), aws.ToString(completeResp.VersionId))
 	return nil
 }
 
@@ -821,7 +860,13 @@ func (tc *s3TransferContext) transferS3ToLocal(src, dst string, recursive bool) 
 		if err != nil {
 			return err
 		}
-		return tc.downloadToWriter(srcURI, tc.out)
+		if err := tc.downloadToWriter(srcURI, tc.out); err != nil {
+			return err
+		}
+		if tc.deleteSrc {
+			return tc.deleteS3Object(srcURI)
+		}
+		return nil
 	}
 
 	if recursive {
@@ -952,7 +997,7 @@ func (tc *s3TransferContext) downloadToRootFile(root *os.Root, src S3URI, relPat
 		return fmt.Errorf("move downloaded file to %s: %w", displayPath, err)
 	}
 	cleanupTmp = false
-	tc.recordTransfer(src.String(), displayPath, n)
+	tc.recordTransfer(src.String(), displayPath, n, true, aws.ToString(resp.ETag), aws.ToString(resp.VersionId))
 	return nil
 }
 
@@ -994,9 +1039,11 @@ func (tc *s3TransferContext) downloadToWriter(src S3URI, w io.Writer) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if _, err := io.Copy(w, resp.Body); err != nil {
+	n, err := io.Copy(w, resp.Body)
+	if err != nil {
 		return fmt.Errorf("stream %s: %w", src.String(), err)
 	}
+	tc.recordTransfer(src.String(), "-", n, true, aws.ToString(resp.ETag), aws.ToString(resp.VersionId))
 	return nil
 }
 
@@ -1044,7 +1091,7 @@ func (tc *s3TransferContext) downloadToLocalFile(src S3URI, dstPath string) erro
 		return fmt.Errorf("move downloaded file to %s: %w", dstPath, err)
 	}
 	cleanupTmp = false
-	tc.recordTransfer(src.String(), dstPath, n)
+	tc.recordTransfer(src.String(), dstPath, n, true, aws.ToString(resp.ETag), aws.ToString(resp.VersionId))
 	return nil
 }
 
@@ -1070,7 +1117,7 @@ func (tc *s3TransferContext) transferS3ToS3(src, dst string, recursive bool) err
 		return err
 	}
 	targetURI := resolveDstKeyForFile(dstURI, path.Base(srcURI.Key))
-	return tc.transferSingleS3Object(srcURI, targetURI)
+	return tc.transferSingleS3Object(srcURI, targetURI, 0, false)
 }
 
 func (tc *s3TransferContext) transferS3PrefixToS3(srcURI, dstURI S3URI) error {
@@ -1081,7 +1128,7 @@ func (tc *s3TransferContext) transferS3PrefixToS3(srcURI, dstURI S3URI) error {
 	}
 	if srcURI.Bucket == dstURI.Bucket &&
 		(srcBase == "" || dstPrefix == srcBase || strings.HasPrefix(dstPrefix, srcBase)) {
-		return fmt.Errorf("cannot recursively transfer %s into overlapping destination %s", srcURI.String(), dstURI.String())
+		return usageErrorf("cannot recursively transfer %s into overlapping destination %s", srcURI.String(), dstURI.String())
 	}
 
 	input := &s3.ListObjectsV2Input{Bucket: aws.String(srcURI.Bucket)}
@@ -1110,7 +1157,7 @@ func (tc *s3TransferContext) transferS3PrefixToS3(srcURI, dstURI S3URI) error {
 			}
 			from := S3URI{Bucket: srcURI.Bucket, Key: key}
 			to := S3URI{Bucket: dstURI.Bucket, Key: dstKey}
-			if err := tc.transferSingleS3Object(from, to); err != nil {
+			if err := tc.transferSingleS3Object(from, to, aws.ToInt64(obj.Size), obj.Size != nil); err != nil {
 				return err
 			}
 		}
@@ -1118,11 +1165,32 @@ func (tc *s3TransferContext) transferS3PrefixToS3(srcURI, dstURI S3URI) error {
 	return nil
 }
 
-func (tc *s3TransferContext) transferSingleS3Object(src, dst S3URI) error {
+func (tc *s3TransferContext) probeS3ObjectMeta(dst S3URI, versionID string) (size int64, hasSize bool, etag, vid string) {
+	input := &s3.HeadObjectInput{
+		Bucket: aws.String(dst.Bucket),
+		Key:    aws.String(dst.Key),
+	}
+	if versionID != "" {
+		input.VersionId = aws.String(versionID)
+	}
+	applyHeadObjectSSEC(input, tc.sseCustomerKey)
+	resp, err := tc.client.HeadObject(tc.ctx, input)
+	if err != nil {
+		return 0, false, "", ""
+	}
+	if resp.ContentLength != nil {
+		size = *resp.ContentLength
+		hasSize = true
+	}
+	return size, hasSize, strings.Trim(aws.ToString(resp.ETag), "\""), aws.ToString(resp.VersionId)
+}
+
+func (tc *s3TransferContext) transferSingleS3Object(src, dst S3URI, knownSize int64, hasKnownSize bool) error {
 	if tc.deleteSrc && src.Bucket == dst.Bucket && !tc.renameUnsupported {
-		err := tc.renameS3Object(src.Bucket, src.Key, dst.Key)
+		etag, err := tc.renameS3Object(src.Bucket, src.Key, dst.Key)
 		if err == nil {
-			tc.recordTransfer(src.String(), dst.String(), 0)
+			size, hasSize, resolvedETag, vid := tc.resolveTransferredS3Meta(dst, knownSize, hasKnownSize, etag, "")
+			tc.recordTransfer(src.String(), dst.String(), size, hasSize, resolvedETag, vid)
 			return nil
 		}
 		if !isInvalidBucketStateError(err) {
@@ -1130,7 +1198,8 @@ func (tc *s3TransferContext) transferSingleS3Object(src, dst S3URI) error {
 		}
 		tc.renameUnsupported = true
 	}
-	if err := tc.copyS3Object(src, dst); err != nil {
+	etag, vid, err := tc.copyS3Object(src, dst)
+	if err != nil {
 		return err
 	}
 	if tc.deleteSrc {
@@ -1138,11 +1207,29 @@ func (tc *s3TransferContext) transferSingleS3Object(src, dst S3URI) error {
 			return err
 		}
 	}
-	tc.recordTransfer(src.String(), dst.String(), 0)
+	size, hasSize, resolvedETag, resolvedVID := tc.resolveTransferredS3Meta(dst, knownSize, hasKnownSize, etag, vid)
+	tc.recordTransfer(src.String(), dst.String(), size, hasSize, resolvedETag, resolvedVID)
 	return nil
 }
 
-func (tc *s3TransferContext) copyS3Object(src, dst S3URI) error {
+func (tc *s3TransferContext) resolveTransferredS3Meta(dst S3URI, knownSize int64, hasKnownSize bool, etag, vid string) (int64, bool, string, string) {
+	size, hasSize := knownSize, hasKnownSize
+	if !hasSize || etag == "" {
+		pSize, pHasSize, pETag, pVID := tc.probeS3ObjectMeta(dst, vid)
+		if pHasSize {
+			size, hasSize = pSize, true
+		}
+		if etag == "" {
+			etag = pETag
+		}
+		if vid == "" {
+			vid = pVID
+		}
+	}
+	return size, hasSize, etag, vid
+}
+
+func (tc *s3TransferContext) copyS3Object(src, dst S3URI) (string, string, error) {
 	copySrc := encodeCopySource(src.Bucket, src.Key)
 	if tc.versionID != "" {
 		copySrc += "?versionId=" + encodeS3Segment(tc.versionID)
@@ -1184,10 +1271,15 @@ func (tc *s3TransferContext) copyS3Object(src, dst S3URI) error {
 	if tc.websiteRedirect != "" {
 		input.WebsiteRedirectLocation = aws.String(tc.websiteRedirect)
 	}
-	if _, err := tc.client.CopyObject(tc.ctx, input); err != nil {
-		return formatS3ErrorValue(err)
+	resp, err := tc.client.CopyObject(tc.ctx, input)
+	if err != nil {
+		return "", "", formatS3ErrorValue(err)
 	}
-	return nil
+	var etag string
+	if resp.CopyObjectResult != nil {
+		etag = strings.Trim(aws.ToString(resp.CopyObjectResult.ETag), "\"")
+	}
+	return etag, aws.ToString(resp.VersionId), nil
 }
 
 func (tc *s3TransferContext) deleteS3Object(target S3URI) error {
@@ -1203,34 +1295,34 @@ func (tc *s3TransferContext) deleteS3Object(target S3URI) error {
 
 // renameS3Object invokes SnowyS3's atomic same-bucket RenameObject operation:
 // `PUT /{bucket}/{dstKey}?renameObject` with `x-amz-rename-source` signed with SigV4.
-func (tc *s3TransferContext) renameS3Object(bucket, srcKey, dstKey string) error {
+func (tc *s3TransferContext) renameS3Object(bucket, srcKey, dstKey string) (string, error) {
 	encodedDstPath := "/" + encodeS3Segment(bucket) + "/" + encodeS3Path(dstKey)
 	rawURL := tc.cfg.Addr + encodedDstPath + "?renameObject"
 
 	req, err := http.NewRequestWithContext(tc.ctx, http.MethodPut, rawURL, http.NoBody)
 	if err != nil {
-		return fmt.Errorf("build rename request: %w", err)
+		return "", fmt.Errorf("build rename request: %w", err)
 	}
 	req.URL.RawPath = encodedDstPath
 	req.Header.Set("x-amz-rename-source", encodeS3Path(srcKey))
 	req.Header.Set("x-amz-content-sha256", emptyPayloadSHA256)
 
 	if err := signS3HTTPRequest(tc.ctx, tc.cfg, req, emptyPayloadSHA256); err != nil {
-		return fmt.Errorf("sign rename request: %w", err)
+		return "", fmt.Errorf("sign rename request: %w", err)
 	}
 
 	resp, err := tc.httpCli.Do(req) //nolint:gosec // G704: user-configured SnowyS3 endpoint
 	if err != nil {
-		return formatS3ErrorValue(err)
+		return "", formatS3ErrorValue(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		_, _ = io.Copy(io.Discard, resp.Body)
-		return nil
+		return strings.Trim(resp.Header.Get("ETag"), "\""), nil
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	return formatRawS3HTTPError(resp.StatusCode, body)
+	return "", formatRawS3HTTPError(resp.StatusCode, body)
 }
 
 func resolveDstKeyForFile(dst S3URI, baseName string) S3URI {
@@ -1263,13 +1355,13 @@ func resolveLocalTargetPath(dst, srcKey string) (string, error) {
 
 func validateLocalBaseName(srcKey string) (string, error) {
 	if strings.HasSuffix(srcKey, "/") {
-		return "", fmt.Errorf("refusing to derive local filename from directory-like object key %q", srcKey)
+		return "", usageErrorf("refusing to derive local filename from directory-like object key %q", srcKey)
 	}
 	baseName := path.Base(srcKey)
 	if baseName == "" || baseName == "." || baseName == ".." ||
 		strings.ContainsAny(baseName, "/\\\x00") ||
 		hasDrivePrefix(baseName) {
-		return "", fmt.Errorf("refusing to derive unsafe local filename %q from object key %q", baseName, srcKey)
+		return "", usageErrorf("refusing to derive unsafe local filename %q from object key %q", baseName, srcKey)
 	}
 	return baseName, nil
 }

@@ -156,11 +156,7 @@ func newBucketLifecycleGetCmd() *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveLifecycleGetOutputFormat(cmd)
-			if err != nil {
-				return err
-			}
-			cfg, err := resolveClientConfigWithoutOutputCheck(cmd)
+			cfg, err := ResolveClientConfigWithFormats(cmd, OutputXML)
 			if err != nil {
 				return err
 			}
@@ -178,7 +174,7 @@ func newBucketLifecycleGetCmd() *cobra.Command {
 				return err
 			}
 
-			if format == "xml" {
+			if cfg.Output == OutputXML {
 				rawXML, err := s3proto.MarshalLifecycleConfigurationXML(lifecycle.Configuration{Rules: res.Rules})
 				if err != nil {
 					return err
@@ -193,36 +189,26 @@ func newBucketLifecycleGetCmd() *cobra.Command {
 				return nil
 			}
 
-			outFmt := OutputFormat(format)
-			if outFmt != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), outFmt, res)
+			if res.Rules == nil {
+				res.Rules = []lifecycle.Rule{}
+			}
+			if cfg.Output != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, res)
 			}
 			if len(res.Rules) == 0 {
 				return WriteEmptyList(cmd, OutputTable, "lifecycle rules")
 			}
-			if isQuiet(cmd) {
+			if cfg.Quiet {
 				ids := make([]string, len(res.Rules))
 				for i, r := range res.Rules {
 					ids[i] = r.ID
 				}
 				return WriteQuietList(cmd.OutOrStdout(), ids)
 			}
-
-			rows := make([][]string, len(res.Rules))
-			for i, r := range res.Rules {
-				rows[i] = []string{
-					sanitizeDisplayText(r.ID),
-					string(r.Status),
-					sanitizeDisplayText(formatLifecycleFilterSummary(r.Filter)),
-					sanitizeDisplayText(formatLifecycleActionsSummary(r)),
-				}
-			}
-			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"ID", "STATUS", "FILTER", "ACTIONS"}, rows)
+			return renderBucketLifecycleRules(cmd, res.Rules)
 		},
 	}
 
-	cmd.Flags().StringP("output", "o", "", "Output format: table, json, yaml, or xml (overrides SNOWY_OUTPUT)")
-	_ = cmd.RegisterFlagCompletionFunc("output", completeLifecycleOutputFormats)
 	return cmd
 }
 
@@ -260,14 +246,19 @@ func newBucketLifecycleSetCmd() *cobra.Command {
 				return err
 			}
 
+			if res.Rules == nil {
+				res.Rules = []lifecycle.Rule{}
+			}
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, res)
 			}
 			if cfg.Quiet {
 				return nil
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Updated lifecycle configuration for bucket %s.\n", sanitizeDisplayText(args[0]))
-			return err
+			if len(res.Rules) == 0 {
+				return WriteEmptyList(cmd, OutputTable, "lifecycle rules")
+			}
+			return renderBucketLifecycleRules(cmd, res.Rules)
 		},
 	}
 
@@ -367,54 +358,6 @@ func newBucketLifecycleRunCmd() *cobra.Command {
 	return cmd
 }
 
-func resolveLifecycleGetOutputFormat(cmd *cobra.Command) (string, error) {
-	raw := "table"
-	if v, ok := lookupEnvKey(cmd, "SNOWY_OUTPUT"); ok && strings.TrimSpace(v) != "" {
-		raw = strings.TrimSpace(v)
-	}
-	if f := lookupCmdFlagAny(cmd, "output"); f != nil && f.Changed {
-		raw = strings.TrimSpace(f.Value.String())
-	}
-	format := strings.ToLower(raw)
-	switch format {
-	case "table", "json", "yaml", "xml":
-		return format, nil
-	default:
-		return "", usageErrorf("invalid output format %q: expected table, json, yaml, or xml", raw)
-	}
-}
-
-func resolveClientConfigWithoutOutputCheck(cmd *cobra.Command) (ClientConfig, error) {
-	baseLookup := lookupEnv(cmd)
-	if baseLookup == nil {
-		baseLookup = os.LookupEnv
-	}
-	overrideLookup := func(k string) (string, bool) {
-		if k == "SNOWY_OUTPUT" {
-			return "", false
-		}
-		if flagName, ok := clientEnvToFlagName[k]; ok {
-			if f := lookupCmdFlagAny(cmd, flagName); f != nil && f.Changed {
-				return f.Value.String(), true
-			}
-		}
-		return baseLookup(k)
-	}
-	flags := clientFlagValues{
-		output: string(OutputTable),
-		quiet:  isQuiet(cmd),
-	}
-	return ResolveClientConfig(nil, &flags, overrideLookup, false)
-}
-
-var clientEnvToFlagName = map[string]string{
-	"SNOWY_ADDR":     "addr",
-	"SNOWY_TOKEN":    "token",
-	"SNOWY_PROFILE":  "profile",
-	"SNOWY_CA_CERT":  "ca-cert",
-	"SNOWY_INSECURE": "insecure",
-}
-
 func readLifecycleConfigInput(cmd *cobra.Command, filePath string) (lifecycle.Configuration, error) {
 	var r io.Reader
 	if strings.TrimSpace(filePath) == "-" {
@@ -464,9 +407,22 @@ func readLifecycleConfigInput(cmd *cobra.Command, filePath string) (lifecycle.Co
 	return norm, nil
 }
 
+func renderBucketLifecycleRules(cmd *cobra.Command, rules []lifecycle.Rule) error {
+	rows := make([][]string, len(rules))
+	for i, r := range rules {
+		rows[i] = []string{
+			sanitizeDisplayText(r.ID),
+			string(r.Status),
+			sanitizeDisplayText(formatLifecycleFilterSummary(r.Filter)),
+			sanitizeDisplayText(formatLifecycleActionsSummary(r)),
+		}
+	}
+	return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"ID", "STATUS", "FILTER", "ACTIONS"}, rows)
+}
+
 func formatLifecycleFilterSummary(f lifecycle.Filter) string {
 	if f.IsEmpty() {
-		return "(all)"
+		return "-"
 	}
 	var parts []string
 	if f.Prefix != "" {
@@ -482,7 +438,7 @@ func formatLifecycleFilterSummary(f lifecycle.Filter) string {
 		parts = append(parts, fmt.Sprintf("size<%d", *f.ObjectSizeLessThan))
 	}
 	if len(parts) == 0 {
-		return "(all)"
+		return "-"
 	}
 	return strings.Join(parts, ", ")
 }

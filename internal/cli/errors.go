@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 
 	"github.com/bgalush/snowys3/internal/storage/layout"
 )
@@ -57,15 +58,15 @@ func (e *CLIError) Unwrap() error {
 }
 
 type jsonErrorEnvelope struct {
-	Error jsonErrorDetail `json:"error"`
+	Error jsonErrorDetail `json:"error" yaml:"error"`
 }
 
 type jsonErrorDetail struct {
-	Code    string              `json:"code"`
-	Status  int                 `json:"status,omitempty"`
-	Message string              `json:"message"`
-	Errors  map[string][]string `json:"errors,omitempty"`
-	Details any                 `json:"details,omitempty"`
+	Code    string              `json:"code" yaml:"code"`
+	Status  int                 `json:"status,omitempty" yaml:"status,omitempty"`
+	Message string              `json:"message" yaml:"message"`
+	Errors  map[string][]string `json:"errors,omitempty" yaml:"errors,omitempty"`
+	Details any                 `json:"details,omitempty" yaml:"details,omitempty"`
 }
 
 func withErrorDetails(err error, details any) error {
@@ -130,12 +131,21 @@ func classifyError(err error) CLIError {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		exitCode, code := classifyHTTPStatus(apiErr.StatusCode)
+		msg := apiErr.Error()
+		if len(apiErr.Errors) > 0 || apiErr.RunID != "" {
+			msg = apiErr.baseMessage()
+		}
+		var details any
+		if apiErr.RunID != "" {
+			details = map[string]any{"run_id": apiErr.RunID}
+		}
 		return CLIError{
 			ExitCode: exitCode,
 			Code:     code,
 			Status:   apiErr.StatusCode,
-			Message:  apiErr.Error(),
+			Message:  msg,
 			Errors:   apiErr.Errors,
+			Details:  details,
 			Err:      err,
 		}
 	}
@@ -143,11 +153,16 @@ func classifyError(err error) CLIError {
 	var s3Err *s3CLIError
 	if errors.As(err, &s3Err) {
 		exitCode, code := classifyS3Error(s3Err.StatusCode, s3Err.Code)
+		var details any
+		if s3Err.Code != "" {
+			details = map[string]any{"s3_code": s3Err.Code}
+		}
 		return CLIError{
 			ExitCode: exitCode,
 			Code:     code,
 			Status:   s3Err.StatusCode,
 			Message:  s3Err.Error(),
+			Details:  details,
 			Err:      err,
 		}
 	}
@@ -155,11 +170,16 @@ func classifyError(err error) CLIError {
 	var rawS3Err *s3RawHTTPError
 	if errors.As(err, &rawS3Err) {
 		exitCode, code := classifyS3Error(rawS3Err.StatusCode, rawS3Err.Code)
+		var details any
+		if rawS3Err.Code != "" {
+			details = map[string]any{"s3_code": rawS3Err.Code}
+		}
 		return CLIError{
 			ExitCode: exitCode,
 			Code:     code,
 			Status:   rawS3Err.StatusCode,
 			Message:  rawS3Err.Error(),
+			Details:  details,
 			Err:      err,
 		}
 	}
@@ -232,8 +252,10 @@ func classifyHTTPStatus(status int) (int, string) {
 
 func classifyS3Error(status int, s3Code string) (int, string) {
 	switch s3Code {
-	case "AccessDenied", "SignatureDoesNotMatch", "InvalidAccessKeyId", "ExpiredToken", "InvalidToken", "AuthorizationHeaderMalformed":
+	case "AccessDenied":
 		return ExitAuth, "forbidden"
+	case "SignatureDoesNotMatch", "InvalidAccessKeyId", "ExpiredToken", "InvalidToken", "AuthorizationHeaderMalformed":
+		return ExitAuth, "unauthorized"
 	case "NoSuchBucket", "NoSuchKey", "NoSuchVersion", "NoSuchUpload", "NotFound",
 		"NoSuchTagSet", "NoSuchLifecycleConfiguration",
 		"ServerSideEncryptionConfigurationNotFoundError", "NoSuchObjectLockConfiguration",
@@ -289,11 +311,11 @@ func isCobraUsageError(msg string) bool {
 	return strings.Contains(lower, "invalid argument") && strings.Contains(lower, "for \"--")
 }
 
-// writeErrorOutput renders err to errOut (as a JSON error envelope when jsonMode is true,
-// or plain "Error: ...\n" otherwise) and returns its structured exit code.
-func writeErrorOutput(errOut io.Writer, jsonMode bool, err error) int {
+// writeErrorOutput renders err to errOut (as a JSON or YAML error envelope when structured
+// output is requested, or plain "Error: ...\n" otherwise) and returns its structured exit code.
+func writeErrorOutput(errOut io.Writer, format OutputFormat, err error) int {
 	ce := classifyError(err)
-	if jsonMode {
+	if format == OutputJSON || format == OutputYAML {
 		env := jsonErrorEnvelope{
 			Error: jsonErrorDetail{
 				Code:    ce.Code,
@@ -303,34 +325,51 @@ func writeErrorOutput(errOut io.Writer, jsonMode bool, err error) int {
 				Details: ce.Details,
 			},
 		}
-		enc := json.NewEncoder(errOut)
-		enc.SetEscapeHTML(false)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(env)
-		return ce.ExitCode
+		if format == OutputJSON {
+			enc := json.NewEncoder(errOut)
+			enc.SetEscapeHTML(false)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(env)
+			return ce.ExitCode
+		}
+		if raw, mErr := yaml.Marshal(env); mErr == nil {
+			_, _ = errOut.Write(raw)
+			return ce.ExitCode
+		}
 	}
 	_, _ = fmt.Fprintf(errOut, "Error: %v\n", err)
 	return ce.ExitCode
 }
 
-// isJSONOutputRequested determines whether JSON output (and thus JSON stderr errors)
+// requestedErrorOutputFormat determines whether structured JSON or YAML error output
 // was requested via -o/--output on cmd, raw CLI args, or SNOWY_OUTPUT.
-func isJSONOutputRequested(cmd *cobra.Command, args []string, lookup envLookup) bool {
-	if cmd != nil {
-		if f := lookupCmdFlagAny(cmd, "output"); f != nil && f.Changed {
-			return strings.EqualFold(strings.TrimSpace(f.Value.String()), string(OutputJSON))
+func requestedErrorOutputFormat(cmd *cobra.Command, args []string, lookup envLookup) OutputFormat {
+	raw := ""
+	switch {
+	case cmd != nil && lookupCmdFlagAny(cmd, "output") != nil && lookupCmdFlagAny(cmd, "output").Changed:
+		raw = lookupCmdFlagAny(cmd, "output").Value.String()
+	default:
+		if argVal, ok := scanOutputFlagArg(args); ok {
+			raw = argVal
+		} else {
+			if lookup == nil {
+				lookup = os.LookupEnv
+			}
+			if v, ok := lookup("SNOWY_OUTPUT"); ok {
+				raw = v
+			}
 		}
 	}
-	if raw, ok := scanOutputFlagArg(args); ok {
-		return strings.EqualFold(strings.TrimSpace(raw), string(OutputJSON))
+	switch OutputFormat(strings.ToLower(strings.TrimSpace(raw))) {
+	case OutputJSON:
+		return OutputJSON
+	case OutputYAML:
+		return OutputYAML
+	case OutputTable, OutputXML:
+		return OutputTable
+	default:
+		return OutputTable
 	}
-	if lookup == nil {
-		lookup = os.LookupEnv
-	}
-	if v, ok := lookup("SNOWY_OUTPUT"); ok {
-		return strings.EqualFold(strings.TrimSpace(v), string(OutputJSON))
-	}
-	return false
 }
 
 func scanOutputFlagArg(args []string) (string, bool) {

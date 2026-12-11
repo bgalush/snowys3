@@ -315,6 +315,16 @@ func TestOpenAPILiveResponsesMatchDocumentedSchemas(t *testing.T) {
 	assertMatches("POST /auth/tokens 409", "/snowy/api/v1/auth/tokens", "post", "409",
 		client.ActingAs(&admin).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{"name": "oapi-tok"}).AssertStatus(http.StatusConflict).Body)
 
+	// S3 key CRUD (including username & name lookup).
+	assertMatches("POST /keys", "/snowy/api/v1/keys", "post", "201",
+		client.ActingAs(&admin).PostJSON("/snowy/api/v1/keys", map[string]any{"name": "oapi-key", "grants": "inherit"}).AssertCreated().Body)
+	assertMatches("GET /keys?all=true", "/snowy/api/v1/keys", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/keys?all=true").AssertOK().Body)
+	assertMatches("GET /keys/{key}", "/snowy/api/v1/keys/{key}", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/keys/oapi-key").AssertOK().Body)
+	assertMatches("PATCH /keys/{key}", "/snowy/api/v1/keys/{key}", "patch", "200",
+		client.ActingAs(&admin).PatchJSON("/snowy/api/v1/keys/oapi-key", map[string]any{"name": "oapi-key-renamed"}).AssertOK().Body)
+
 	// Bucket + subresources + error envelopes.
 	assertMatches("POST /buckets", "/snowy/api/v1/buckets", "post", "201",
 		client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{

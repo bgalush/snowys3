@@ -99,7 +99,7 @@ func decodeBase64SSECKey(raw string) ([]byte, error) {
 func loadSSECKeyFile(fileFlag, filePath string) (*cliSSECustomerKey, error) {
 	trimmedPath := strings.TrimSpace(filePath)
 	if trimmedPath == "" {
-		return nil, fmt.Errorf("%s requires a file path", fileFlag)
+		return nil, usageErrorf("%s requires a file path", fileFlag)
 	}
 	cleanPath := filepath.Clean(trimmedPath)
 	f, err := os.Open(cleanPath) //nolint:gosec // G304: user-specified SSE-C key file path
@@ -116,7 +116,7 @@ func loadSSECKeyFile(fileFlag, filePath string) (*cliSSECustomerKey, error) {
 	defer clear(data)
 
 	if len(data) > maxSSECKeyFileBytes {
-		return nil, fmt.Errorf("invalid %s %s: key file is too large (expected 32 raw bytes or base64-encoded 32-byte key)", fileFlag, filePath)
+		return nil, usageErrorf("invalid %s %s: key file is too large (expected 32 raw bytes or base64-encoded 32-byte key)", fileFlag, filePath)
 	}
 	if len(data) == sse.KeySize {
 		raw := make([]byte, sse.KeySize)
@@ -128,7 +128,7 @@ func loadSSECKeyFile(fileFlag, filePath string) (*cliSSECustomerKey, error) {
 	decoded, err := base64.StdEncoding.DecodeString(string(trimmed))
 	if err != nil || len(decoded) != sse.KeySize {
 		clear(decoded)
-		return nil, fmt.Errorf("invalid %s %s: expected 32 raw bytes or base64-encoded 32-byte AES-256 key", fileFlag, filePath)
+		return nil, usageErrorf("invalid %s %s: expected 32 raw bytes or base64-encoded 32-byte AES-256 key", fileFlag, filePath)
 	}
 	return newCLISSECustomerKey(decoded), nil
 }

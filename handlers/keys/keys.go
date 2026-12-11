@@ -2,13 +2,10 @@ package keys
 
 import (
 	"context"
-	"net/http"
 	"time"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/date"
-	"go.laravel.com/db"
-	"go.laravel.com/model"
 	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
@@ -30,6 +27,28 @@ func queryTargetUser(r *web.Request) (string, error) {
 		return "", err
 	}
 	return q.User, nil
+}
+
+func parseBoolQueryParam(r *web.Request, name, errMsg string) (bool, error) {
+	vals, ok := r.URL.Query()[name]
+	if !ok {
+		return false, nil
+	}
+	if len(vals) != 1 {
+		return false, &web.InputError{
+			Fields: validation.Errors{{Field: name, Messages: []string{errMsg}}},
+		}
+	}
+	switch vals[0] {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, &web.InputError{
+			Fields: validation.Errors{{Field: name, Messages: []string{errMsg}}},
+		}
+	}
 }
 
 type StoreKey struct {
@@ -71,19 +90,11 @@ type UpdateKey struct {
 }
 
 func (UpdateKey) Authorize(r *web.Request) error {
-	if err := auth.Authenticated(r); err != nil {
-		return err
-	}
-	cred, err := model.Query[models.S3Credential]().
-		WhereEq("access_key_id", r.PathValue("key")).
-		First(r)
+	targetUser, err := queryTargetUser(r)
 	if err != nil {
-		if db.IsNotFound(err) {
-			return web.Errorf(http.StatusNotFound, "S3 credential not found.")
-		}
 		return err
 	}
-	return auth.Authorize(r, models.ManageKey(&cred))
+	return actions.AuthorizeKeyManage(r, r.PathValue("key"), targetUser)
 }
 
 func (f *UpdateKey) Rules(r *web.Request) (validation.Rules, error) {
@@ -119,8 +130,12 @@ func Index(r *web.Request) *web.Response {
 	if err != nil {
 		return web.Fail(err)
 	}
+	all, err := parseBoolQueryParam(r, "all", "The all query parameter must be true or false.")
+	if err != nil {
+		return web.Fail(err)
+	}
 
-	page, err := actions.ListKeysPage(r, targetUser, actions.ExtractPageQuery(r.URL.Query()))
+	page, err := actions.ListKeysPage(r, targetUser, all, actions.ExtractPageQuery(r.URL.Query()))
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -152,7 +167,12 @@ func Store(r *web.Request) *web.Response {
 
 // Show handles GET /snowy/api/v1/keys/{key}.
 func Show(r *web.Request) *web.Response {
-	cred, err := actions.GetKey(r, r.PathValue("key"))
+	targetUser, err := queryTargetUser(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	cred, err := actions.GetKey(r, r.PathValue("key"), targetUser)
 	if err != nil {
 		return web.Fail(err)
 	}
@@ -167,7 +187,12 @@ func Update(r *web.Request) *web.Response {
 		return web.Fail(err)
 	}
 
-	cred, err := actions.UpdateKey(r, r.PathValue("key"), actions.UpdateKeyInput{
+	targetUser, err := queryTargetUser(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	cred, err := actions.UpdateKey(r, r.PathValue("key"), targetUser, actions.UpdateKeyInput{
 		SetName:              form.Name.Present,
 		Name:                 form.Name.Value,
 		SetGrants:            form.Grants.Present,
@@ -186,7 +211,12 @@ func Update(r *web.Request) *web.Response {
 
 // Destroy handles DELETE /snowy/api/v1/keys/{key}.
 func Destroy(r *web.Request) *web.Response {
-	if err := actions.DeleteKey(r, r.PathValue("key")); err != nil {
+	targetUser, err := queryTargetUser(r)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	if err := actions.DeleteKey(r, r.PathValue("key"), targetUser); err != nil {
 		return web.Fail(err)
 	}
 

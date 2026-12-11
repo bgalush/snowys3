@@ -13,31 +13,31 @@ SnowyS3 stores and searches precomputed `float32` embeddings supplied by your ap
 
 ## Quickstart with the CLI
 
-Every `snowy bucket vectors` command targets `--index default` unless specified otherwise:
+Every `snowy bucket vector` (alias `vectors`) command targets `--index default` unless specified otherwise:
 
 ```sh
 # Create a 3-dimension cosine index on bucket "docs" (match your embedding model's dimension in production, e.g. 768)
-snowy bucket vectors index create docs \
+snowy bucket vector index create docs \
   --dimension 3 \
   --metric cosine \
   --non-filterable-key excerpt
 
 # Upsert a single vector linked to an S3 object
-snowy bucket vectors put docs \
+snowy bucket vector put docs \
   --key "2026/report.pdf#0" \
   --vector '[0.1, 0.2, 0.3]' \
   --object-key "2026/report.pdf" \
   --metadata '{"category":"tax","year":2026,"excerpt":"Schedule C summary..."}'
 
 # Run a pre-filtered similarity search (or pass --vector-file query.json)
-snowy bucket vectors query docs \
+snowy bucket vector query docs \
   --vector '[0.12, 0.19, 0.31]' \
   --top-k 5 \
   --max-distance 0.35 \
   --filter '{"category":"tax"}'
 
 # Bulk-upsert from JSONL or stdin (auto-chunks into 500-item batches)
-snowy bucket vectors put docs -f embeddings.jsonl
+snowy bucket vector put docs -f embeddings.jsonl
 ```
 
 ---
@@ -176,7 +176,7 @@ volumes:
 
 ```sh
 snowy bucket create docs --type cas
-snowy bucket vectors index create docs --dimension 768 --metric cosine
+snowy bucket vector index create docs --dimension 768 --metric cosine
 
 snowy user create embedder-bot --kind service --role member
 snowy bucket grant set docs embedder-bot --permissions read,write

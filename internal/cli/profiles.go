@@ -53,14 +53,18 @@ type clientFlagValues struct {
 	quiet    bool
 }
 
-func (f *clientFlagValues) bind(fs *pflag.FlagSet) {
+func (f *clientFlagValues) bindConnectionAndOutput(fs *pflag.FlagSet) {
 	fs.StringVar(&f.addr, "addr", "", "SnowyS3 server base URL (SNOWY_ADDR)")
-	fs.StringVar(&f.token, "token", "", "Control-Plane Bearer API token (SNOWY_TOKEN)")
 	fs.StringVar(&f.profile, "profile", "", "Named profile from profiles.yaml (SNOWY_PROFILE)")
 	fs.StringVar(&f.caCert, "ca-cert", "", "Path to custom CA certificate PEM file (SNOWY_CA_CERT)")
 	fs.BoolVar(&f.insecure, "insecure", false, "Skip TLS certificate verification (SNOWY_INSECURE)")
 	fs.StringVarP(&f.output, "output", "o", "", "Output format: table, json, or yaml (SNOWY_OUTPUT)")
 	fs.BoolVarP(&f.quiet, "quiet", "q", false, "Suppress non-essential output")
+}
+
+func (f *clientFlagValues) bind(fs *pflag.FlagSet) {
+	f.bindConnectionAndOutput(fs)
+	fs.StringVar(&f.token, "token", "", "Control-Plane Bearer API token (SNOWY_TOKEN)")
 }
 
 func bindClientFlags(cmd *cobra.Command, persistent bool) {
@@ -70,6 +74,17 @@ func bindClientFlags(cmd *cobra.Command, persistent bool) {
 		fs = cmd.PersistentFlags()
 	}
 	flags.bind(fs)
+	_ = cmd.RegisterFlagCompletionFunc("profile", completeProfileNames)
+	_ = cmd.RegisterFlagCompletionFunc("output", completeOutputFormats)
+}
+
+func bindClientFlagsWithoutToken(cmd *cobra.Command, persistent bool) {
+	var flags clientFlagValues
+	fs := cmd.Flags()
+	if persistent {
+		fs = cmd.PersistentFlags()
+	}
+	flags.bindConnectionAndOutput(fs)
 	_ = cmd.RegisterFlagCompletionFunc("profile", completeProfileNames)
 	_ = cmd.RegisterFlagCompletionFunc("output", completeOutputFormats)
 }
@@ -85,6 +100,16 @@ func lookupCmdFlagAny(cmd *cobra.Command, name string) *pflag.Flag {
 }
 
 func resolveClientConfigFromCmd(cmd *cobra.Command, allowMissingProfile bool) (ClientConfig, error) {
+	return resolveClientConfigFromCmdWithFormats(cmd, allowMissingProfile)
+}
+
+// ResolveClientConfigWithFormats resolves remote client settings from cmd while permitting
+// additional output formats beyond table/json/yaml (e.g. OutputXML) without bypassing FlagSet.Changed.
+func ResolveClientConfigWithFormats(cmd *cobra.Command, extraFormats ...OutputFormat) (ClientConfig, error) {
+	return resolveClientConfigFromCmdWithFormats(cmd, false, extraFormats...)
+}
+
+func resolveClientConfigFromCmdWithFormats(cmd *cobra.Command, allowMissingProfile bool, extraFormats ...OutputFormat) (ClientConfig, error) {
 	fs := cmd.Flags()
 	str := func(name string) string {
 		if f := lookupCmdFlagAny(cmd, name); f != nil {
@@ -107,7 +132,7 @@ func resolveClientConfigFromCmd(cmd *cobra.Command, allowMissingProfile bool) (C
 		output:   str("output"),
 		quiet:    boolVal("quiet"),
 	}
-	return ResolveClientConfig(fs, &flags, lookupEnv(cmd), allowMissingProfile)
+	return resolveClientConfig(fs, &flags, lookupEnv(cmd), allowMissingProfile, extraFormats...)
 }
 
 // ProfilesPath resolves the path to profiles.yaml using XDG_CONFIG_HOME or HOME.
@@ -243,6 +268,10 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 // ResolveClientConfig resolves remote client settings in strict precedence:
 // (1) CLI flags, (2) SNOWY_* env vars, (3) active profile in profiles.yaml.
 func ResolveClientConfig(fs *pflag.FlagSet, flags *clientFlagValues, lookup envLookup, allowMissingProfile bool) (ClientConfig, error) {
+	return resolveClientConfig(fs, flags, lookup, allowMissingProfile)
+}
+
+func resolveClientConfig(fs *pflag.FlagSet, flags *clientFlagValues, lookup envLookup, allowMissingProfile bool, extraFormats ...OutputFormat) (ClientConfig, error) {
 	pf, err := LoadProfiles(lookup)
 	if err != nil {
 		return ClientConfig{}, err
@@ -277,7 +306,7 @@ func ResolveClientConfig(fs *pflag.FlagSet, flags *clientFlagValues, lookup envL
 	}
 
 	rawOut := pickClientString(fs, lookup, "output", "SNOWY_OUTPUT", flags.output, string(OutputTable))
-	outFmt, err := ParseOutputFormat(rawOut)
+	outFmt, err := ParseOutputFormatWithExtras(rawOut, extraFormats...)
 	if err != nil {
 		return ClientConfig{}, err
 	}

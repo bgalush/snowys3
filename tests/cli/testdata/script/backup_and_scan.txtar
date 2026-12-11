@@ -25,11 +25,11 @@ snowy bucket vectors put casbkt --key vec-1 --vector '[1, 0, 0]' --metadata '{"t
 cp dropped.txt $WORK/data/buckets/ftbkt/dropped.txt
 cp removable.txt $WORK/data/buckets/ftbkt/removable.txt
 
-snowy bucket scan ftbkt --dry-run -o json
+snowy bucket scan run ftbkt --dry-run -o json
 stdout '"dry_run": true'
 stdout '"added": 2'
 
-snowy bucket scan ftbkt -o json
+snowy bucket scan run ftbkt -o json
 stdout '"status": "completed"'
 stdout '"added": 2'
 
@@ -38,10 +38,10 @@ stdout '^out-of-band-filetree-payload$'
 
 # Delete one file out-of-band on disk; verify --prune -y guard and live pruning.
 rm $WORK/data/buckets/ftbkt/removable.txt
-! snowy bucket scan ftbkt --prune
+! snowy bucket scan run ftbkt --prune
 stderr '-y'
 
-snowy bucket scan ftbkt --prune -y -o json
+snowy bucket scan run ftbkt --prune -y -o json
 stdout '"status": "completed"'
 stdout '"pruned": 1'
 
@@ -68,7 +68,7 @@ kill -INT
 wait
 
 snowy restore $WORK/offbox.sqlite --data-dir=$WORK/data --audit-level=off -y
-stdout 'Restore completed successfully\.'
+stdout 'RUN_ID\s+restore-'
 
 env _SNOWY_TESTSCRIPT_ENABLE_WORKERS=
 exec snowy-bin serve --data-dir=$WORK/data --listen=127.0.0.1:$PORT &

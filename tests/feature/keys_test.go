@@ -61,6 +61,7 @@ func TestKeysRBACCRUDAndPatchNullableFields(t *testing.T) {
 		AssertCreated().
 		AssertJSONPath("credential.name", "alice-primary").
 		AssertJSONPath("credential.user_id", alice.ID).
+		AssertJSONPath("credential.username", alice.Username).
 		AssertJSONPath("credential.grants", "inherit").
 		AssertJSONPath("credential.default_bucket_type", "filetree").
 		AssertJSONMissingPath("credential.secret_access_key").
@@ -106,38 +107,52 @@ func TestKeysRBACCRUDAndPatchNullableFields(t *testing.T) {
 		"grants": "inherit",
 	}).AssertCreated().JSON[actions.CreateKeyResult]()
 
-	// GET /keys: member sees own keys only; ?user=<other> -> 403.
+	// GET /keys: member sees own keys only; ?user=<other> and ?all=true -> 403.
 	client.ActingAs(&alice).GetJSON("/snowy/api/v1/keys").
 		AssertOK().
 		AssertJSONCount("items", 2).
 		AssertJSONPath("items.0.access_key_id", aliceKey1Res.Credential.AccessKeyID).
+		AssertJSONPath("items.0.username", alice.Username).
 		AssertJSONPath("items.1.access_key_id", aliceKey2Res.Credential.AccessKeyID).
+		AssertJSONPath("items.1.username", alice.Username).
 		AssertJSONMissingPath("items.0.secret_access_key").
 		AssertJSONMissingPath("items.0.session_token")
 
 	client.ActingAs(&alice).GetJSON("/snowy/api/v1/keys?user=" + bob.Username).AssertForbidden()
+	client.ActingAs(&alice).GetJSON("/snowy/api/v1/keys?all=true").AssertForbidden()
 
-	// GET /keys: admin and auditor see all keys and can filter by ?user=.
+	// GET /keys: defaults to caller's own keys for admin and auditor; ?all=true returns all keys with usernames.
 	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/keys").
 		AssertOK().
+		AssertJSONCount("items", 0)
+
+	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/keys?all=true").
+		AssertOK().
 		AssertJSONCount("items", 3).
+		AssertJSONPath("items.0.username", alice.Username).
+		AssertJSONPath("items.2.username", bob.Username).
 		AssertJSONMissingPath("items.0.secret_access_key").
 		AssertJSONMissingPath("items.0.session_token")
 
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/keys?user="+bob.Username).
 		AssertOK().
 		AssertJSONCount("items", 1).
-		AssertJSONPath("items.0.access_key_id", bobKeyRes.Credential.AccessKeyID)
+		AssertJSONPath("items.0.access_key_id", bobKeyRes.Credential.AccessKeyID).
+		AssertJSONPath("items.0.username", bob.Username)
 
 	// GET /keys/{key}: admin, auditor, and owning member succeed (no secret); non-owning member -> 403.
-	client.ActingAs(&alice).GetJSON("/snowy/api/v1/keys/" + aliceKey1Res.Credential.AccessKeyID).
+	client.ActingAs(&alice).GetJSON("/snowy/api/v1/keys/"+aliceKey1Res.Credential.AccessKeyID).
 		AssertOK().
+		AssertJSONPath("username", alice.Username).
 		AssertJSONMissingPath("secret_access_key").
 		AssertJSONMissingPath("session_token")
-	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/keys/" + aliceKey1Res.Credential.AccessKeyID).
+	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/keys/"+aliceKey1Res.Credential.AccessKeyID).
 		AssertOK().
+		AssertJSONPath("username", alice.Username).
 		AssertJSONMissingPath("secret_access_key")
-	client.ActingAs(&admin).GetJSON("/snowy/api/v1/keys/" + aliceKey1Res.Credential.AccessKeyID).AssertOK()
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/keys/"+aliceKey1Res.Credential.AccessKeyID).
+		AssertOK().
+		AssertJSONPath("username", alice.Username)
 	client.ActingAs(&bob).GetJSON("/snowy/api/v1/keys/" + aliceKey1Res.Credential.AccessKeyID).AssertForbidden()
 	client.ActingAs(&admin).GetJSON("/snowy/api/v1/keys/SNOWYDOESNOTEXIST000").AssertNotFound()
 
@@ -314,4 +329,97 @@ func TestKeysPlainVsEncv1SecretEncryptionAndFailClosed(t *testing.T) {
 	if _, err := lookedUp.DecodeSecret(); !errors.Is(err, s3auth.ErrMissingSecretKey) {
 		t.Fatalf("LookupCredential + DecodeSecret without persistent key err = %v, want ErrMissingSecretKey", err)
 	}
+}
+
+func TestKeysDefaultScopingNameLookupAndAuthPrecedence(t *testing.T) {
+	t.Parallel()
+
+	client := tests.New(t)
+	client.FreezeSecond()
+
+	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "ops-admin" })
+	auditor := client.Create(factories.Auditor, func(u *models.User) { u.Username = "sec-auditor" })
+	alice := client.Create(factories.User, func(u *models.User) { u.Username = "alice" })
+	bob := client.Create(factories.User, func(u *models.User) { u.Username = "bob" })
+
+	adminKey := client.ActingAs(&admin).PostJSON("/snowy/api/v1/keys", map[string]any{
+		"name":   "admin-own",
+		"grants": "inherit",
+	}).AssertCreated().AssertJSONPath("credential.username", admin.Username).JSON[actions.CreateKeyResult]()
+
+	aliceKey := client.ActingAs(&alice).PostJSON("/snowy/api/v1/keys", map[string]any{
+		"name":   "shared-name",
+		"grants": "inherit",
+	}).AssertCreated().AssertJSONPath("credential.username", alice.Username).JSON[actions.CreateKeyResult]()
+
+	// Bare GET /keys defaults to caller's own keys even for admin.
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/keys").
+		AssertOK().
+		AssertJSONCount("items", 1).
+		AssertJSONPath("items.0.access_key_id", adminKey.Credential.AccessKeyID).
+		AssertJSONPath("items.0.username", admin.Username)
+
+	// ?all=true returns keys across all users with owner usernames; ?all=true&user= fails 422.
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/keys?all=true").
+		AssertOK().
+		AssertJSONCount("items", 2).
+		AssertJSONPath("items.0.username", admin.Username).
+		AssertJSONPath("items.1.username", alice.Username)
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/keys?all=true&user=" + alice.Username).
+		AssertUnprocessable().AssertInvalid("all")
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/keys?all=maybe").
+		AssertUnprocessable().AssertInvalid("all")
+
+	// Name lookup on GET: owning member without ?user=, admin and auditor with ?user=.
+	client.ActingAs(&alice).GetJSON("/snowy/api/v1/keys/shared-name").
+		AssertOK().
+		AssertJSONPath("access_key_id", aliceKey.Credential.AccessKeyID).
+		AssertJSONPath("username", alice.Username)
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/keys/shared-name?user="+alice.Username).
+		AssertOK().
+		AssertJSONPath("access_key_id", aliceKey.Credential.AccessKeyID).
+		AssertJSONPath("username", alice.Username)
+	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/keys/shared-name?user="+alice.Username).
+		AssertOK().
+		AssertJSONPath("access_key_id", aliceKey.Credential.AccessKeyID).
+		AssertJSONPath("username", alice.Username)
+
+	// Access key ID with mismatched ?user= returns 404.
+	client.ActingAs(&admin).GetJSON("/snowy/api/v1/keys/" + aliceKey.Credential.AccessKeyID + "?user=" + bob.Username).
+		AssertNotFound()
+
+	// Member Bob gets 403 with ?user=alice, and 404 (no cross-user leak) without ?user=.
+	client.ActingAs(&bob).GetJSON("/snowy/api/v1/keys/shared-name?user=" + alice.Username).AssertForbidden()
+	client.ActingAs(&bob).GetJSON("/snowy/api/v1/keys/shared-name").AssertNotFound()
+
+	// Auth precedes validation on PATCH by name or ID.
+	client.ActingAs(&auditor).PatchJSON("/snowy/api/v1/keys/shared-name?user="+alice.Username, map[string]any{
+		"name": "Bad_Slug",
+	}).AssertForbidden()
+	client.ActingAs(&auditor).PatchJSON("/snowy/api/v1/keys/nonexistent", map[string]any{
+		"name": "Bad_Slug",
+	}).AssertForbidden()
+	client.ActingAs(&bob).PatchJSON("/snowy/api/v1/keys/shared-name?user="+alice.Username, map[string]any{
+		"name": "Bad_Slug",
+	}).AssertForbidden()
+	client.ActingAs(&bob).PatchJSON("/snowy/api/v1/keys/shared-name", map[string]any{
+		"name": "Bad_Slug",
+	}).AssertNotFound()
+	client.ActingAs(&alice).PatchJSON("/snowy/api/v1/keys/shared-name", map[string]any{
+		"name": "Bad_Slug",
+	}).AssertUnprocessable().AssertInvalid("name")
+
+	// PATCH and DELETE by name work for owner and for admin with ?user=.
+	client.ActingAs(&alice).PatchJSON("/snowy/api/v1/keys/shared-name", map[string]any{
+		"name": "alice-renamed",
+	}).AssertOK().AssertJSONPath("name", "alice-renamed").AssertJSONPath("username", alice.Username)
+
+	client.ActingAs(&admin).PatchJSON("/snowy/api/v1/keys/alice-renamed?user="+alice.Username, map[string]any{
+		"name": "admin-renamed",
+	}).AssertOK().AssertJSONPath("name", "admin-renamed").AssertJSONPath("username", alice.Username)
+
+	client.ActingAs(&bob).DeleteJSON("/snowy/api/v1/keys/admin-renamed?user=" + alice.Username).AssertForbidden()
+	client.ActingAs(&auditor).DeleteJSON("/snowy/api/v1/keys/admin-renamed?user=" + alice.Username).AssertForbidden()
+	client.ActingAs(&admin).DeleteJSON("/snowy/api/v1/keys/admin-renamed?user=" + alice.Username).AssertNoContent()
+	client.ActingAs(&alice).GetJSON("/snowy/api/v1/keys/admin-renamed").AssertNotFound()
 }

@@ -51,85 +51,39 @@ type UpdateKeyInput struct {
 	ExpiresAt            *time.Time
 }
 
-// ListKeys returns S3 credentials visible to the caller, optionally filtered by username.
-func ListKeys(ctx context.Context, targetUsername string) ([]models.S3Credential, error) {
-	currentUser := models.CurrentUser(ctx)
-	if currentUser == nil {
-		return nil, auth.ErrUnauthenticated
-	}
-
-	if targetUsername == "" {
-		if err := auth.Authorize(ctx, models.ViewAnyKey(nil)); err != nil {
-			return nil, err
-		}
-		q := model.Query[models.S3Credential]()
-		if currentUser.Role == models.RoleMember {
-			q = q.WhereEq("user_id", currentUser.ID)
-		}
-		creds, err := q.OrderBy("id").Get(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("list keys: %w", err)
-		}
-		if creds == nil {
-			creds = []models.S3Credential{}
-		}
-		return creds, nil
-	}
-
-	if currentUser.Role == models.RoleMember && currentUser.Username != targetUsername {
-		var otherID int64
-		return nil, auth.Authorize(ctx, models.ViewAnyKey(&otherID))
-	}
-
-	targetUser, err := findUserByUsername(ctx, targetUsername)
+// ListKeys returns S3 credentials visible to the caller.
+// By default it returns only the caller's own keys unless targetUsername or all
+// (admin/auditor only) is specified.
+func ListKeys(ctx context.Context, targetUsername string, all bool) ([]models.S3Credential, error) {
+	filterUserID, ownerUsername, err := resolveKeyListScope(ctx, targetUsername, all)
 	if err != nil {
 		return nil, err
 	}
-	if err := auth.Authorize(ctx, models.ViewAnyKey(&targetUser.ID)); err != nil {
-		return nil, err
-	}
 
-	creds, err := model.Query[models.S3Credential]().
-		WhereEq("user_id", targetUser.ID).
-		OrderBy("id").
-		Get(ctx)
+	q := model.Query[models.S3Credential]()
+	if filterUserID != nil {
+		q = q.WhereEq("user_id", *filterUserID)
+	}
+	creds, err := q.OrderBy("id").Get(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list keys for user: %w", err)
+		return nil, fmt.Errorf("list keys: %w", err)
 	}
 	if creds == nil {
 		creds = []models.S3Credential{}
+	}
+	if err := populateKeyListUsernames(ctx, creds, ownerUsername); err != nil {
+		return nil, err
 	}
 	return creds, nil
 }
 
 // ListKeysPage returns a cursor-paginated page of S3 credentials ordered by id ASC.
-func ListKeysPage(ctx context.Context, targetUsername string, q PageQuery) (Page[models.S3Credential], error) {
-	currentUser := models.CurrentUser(ctx)
-	if currentUser == nil {
-		return Page[models.S3Credential]{}, auth.ErrUnauthenticated
-	}
-
-	var filterUserID *int64
-	if targetUsername == "" {
-		if err := auth.Authorize(ctx, models.ViewAnyKey(nil)); err != nil {
-			return Page[models.S3Credential]{}, err
-		}
-		if currentUser.Role == models.RoleMember {
-			filterUserID = new(currentUser.ID)
-		}
-	} else {
-		if currentUser.Role == models.RoleMember && currentUser.Username != targetUsername {
-			var otherID int64
-			return Page[models.S3Credential]{}, auth.Authorize(ctx, models.ViewAnyKey(&otherID))
-		}
-		targetUser, err := findUserByUsername(ctx, targetUsername)
-		if err != nil {
-			return Page[models.S3Credential]{}, err
-		}
-		if err := auth.Authorize(ctx, models.ViewAnyKey(&targetUser.ID)); err != nil {
-			return Page[models.S3Credential]{}, err
-		}
-		filterUserID = new(targetUser.ID)
+// By default it returns only the caller's own keys unless targetUsername or all
+// (admin/auditor only) is specified.
+func ListKeysPage(ctx context.Context, targetUsername string, all bool, q PageQuery) (Page[models.S3Credential], error) {
+	filterUserID, ownerUsername, err := resolveKeyListScope(ctx, targetUsername, all)
+	if err != nil {
+		return Page[models.S3Credential]{}, err
 	}
 
 	cursorScope := "*"
@@ -163,18 +117,97 @@ func ListKeysPage(ctx context.Context, targetUsername string, q PageQuery) (Page
 		rows = rows[:page.Limit]
 		nextCursor = encodeCursor(pageCursor{R: "keys", S: cursorScope, I: rows[len(rows)-1].ID})
 	}
+	if err := populateKeyListUsernames(ctx, rows, ownerUsername); err != nil {
+		return Page[models.S3Credential]{}, err
+	}
 	return NewPage(rows, nextCursor), nil
 }
 
-// GetKey retrieves an S3 credential by access_key_id for admin, auditor, or owning member.
-func GetKey(ctx context.Context, accessKeyID string) (models.S3Credential, error) {
-	cred, err := findKeyByAccessKeyID(ctx, accessKeyID)
+func resolveKeyListScope(ctx context.Context, targetUsername string, all bool) (filterUserID *int64, ownerUsername string, err error) {
+	currentUser := models.CurrentUser(ctx)
+	if currentUser == nil {
+		return nil, "", auth.ErrUnauthenticated
+	}
+
+	if all {
+		if currentUser.Role == models.RoleMember {
+			var otherID int64
+			return nil, "", auth.Authorize(ctx, models.ViewAnyKey(&otherID))
+		}
+		if err := auth.Authorize(ctx, models.ViewAnyKey(nil)); err != nil {
+			return nil, "", err
+		}
+		if targetUsername != "" {
+			return nil, "", invalidField("all", "The all and user query parameters cannot be combined.")
+		}
+		return nil, "", nil
+	}
+
+	if targetUsername == "" || targetUsername == currentUser.Username {
+		if err := auth.Authorize(ctx, models.ViewAnyKey(&currentUser.ID)); err != nil {
+			return nil, "", err
+		}
+		return new(currentUser.ID), currentUser.Username, nil
+	}
+
+	if currentUser.Role == models.RoleMember {
+		var otherID int64
+		return nil, "", auth.Authorize(ctx, models.ViewAnyKey(&otherID))
+	}
+
+	targetUser, err := findUserByUsername(ctx, targetUsername)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := auth.Authorize(ctx, models.ViewAnyKey(&targetUser.ID)); err != nil {
+		return nil, "", err
+	}
+	return new(targetUser.ID), targetUser.Username, nil
+}
+
+// GetKey retrieves an S3 credential by access_key_id first, falling back to
+// (targetUser.ID, name) for admin, auditor, or owning member.
+func GetKey(ctx context.Context, keyParam, targetUsername string) (models.S3Credential, error) {
+	currentUser := models.CurrentUser(ctx)
+	if currentUser == nil {
+		return models.S3Credential{}, auth.ErrUnauthenticated
+	}
+
+	cred, err := model.Query[models.S3Credential]().
+		WhereEq("access_key_id", keyParam).
+		First(ctx)
+	if err == nil {
+		if authErr := auth.Authorize(ctx, models.ViewKey(&cred)); authErr != nil {
+			return models.S3Credential{}, authErr
+		}
+		if err := verifyKeyOwnerMatch(ctx, &cred, targetUsername); err != nil {
+			return models.S3Credential{}, err
+		}
+		return cred, nil
+	}
+	if !db.IsNotFound(err) {
+		return models.S3Credential{}, fmt.Errorf("get key: lookup access_key_id: %w", err)
+	}
+
+	targetUser, err := resolveKeyViewTargetUser(ctx, targetUsername)
 	if err != nil {
 		return models.S3Credential{}, err
+	}
+
+	cred, err = model.Query[models.S3Credential]().
+		WhereEq("user_id", targetUser.ID).
+		WhereEq("name", keyParam).
+		First(ctx)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return models.S3Credential{}, notFoundErr("S3 credential not found.")
+		}
+		return models.S3Credential{}, fmt.Errorf("get key: lookup by name: %w", err)
 	}
 	if err := auth.Authorize(ctx, models.ViewKey(&cred)); err != nil {
 		return models.S3Credential{}, err
 	}
+	cred.Username = targetUser.Username
 	return cred, nil
 }
 
@@ -233,6 +266,7 @@ func CreateKey(ctx context.Context, in CreateKeyInput) (CreateKeyResult, error) 
 	if err != nil {
 		return CreateKeyResult{}, err
 	}
+	cred.Username = targetUser.Username
 
 	return CreateKeyResult{
 		Credential:      cred,
@@ -287,13 +321,26 @@ func validateCreateKeyInput(ctx context.Context, in CreateKeyInput) (models.Cred
 	return grants, nil
 }
 
-// UpdateKey updates name, grants, default_bucket_type, and/or expires_at on an S3 credential.
-func UpdateKey(ctx context.Context, accessKeyID string, in UpdateKeyInput) (models.S3Credential, error) {
-	cred, err := findKeyByAccessKeyID(ctx, accessKeyID)
-	if err != nil {
-		return models.S3Credential{}, err
+// AuthorizeKeyManage verifies that the authenticated principal is permitted to manage
+// the S3 credential identified by keyParam (matching access_key_id first, then
+// (targetUsername, name)) before request body validation runs.
+func AuthorizeKeyManage(ctx context.Context, keyParam, targetUsername string) error {
+	currentUser := models.CurrentUser(ctx)
+	if currentUser == nil {
+		return auth.ErrUnauthenticated
 	}
-	if err := auth.Authorize(ctx, models.ManageKey(&cred)); err != nil {
+	if currentUser.Role != models.RoleAdmin && currentUser.Role != models.RoleMember {
+		return auth.Authorize(ctx, models.ManageKey(nil))
+	}
+	_, err := resolveKeyForManage(ctx, keyParam, targetUsername)
+	return err
+}
+
+// UpdateKey updates name, grants, default_bucket_type, and/or expires_at on an S3 credential,
+// resolving by access_key_id first and falling back to (targetUser.ID, name).
+func UpdateKey(ctx context.Context, keyParam, targetUsername string, in UpdateKeyInput) (models.S3Credential, error) {
+	cred, err := resolveKeyForManage(ctx, keyParam, targetUsername)
+	if err != nil {
 		return models.S3Credential{}, err
 	}
 
@@ -316,6 +363,7 @@ func UpdateKey(ctx context.Context, accessKeyID string, in UpdateKeyInput) (mode
 
 		values := buildKeyUpdateValues(in, parsedGrants)
 		if len(values) == 0 {
+			current.Username = cred.Username
 			return current, nil
 		}
 
@@ -326,7 +374,12 @@ func UpdateKey(ctx context.Context, accessKeyID string, in UpdateKeyInput) (mode
 			return models.S3Credential{}, mapUniqueConflict(err, "The key name has already been taken.")
 		}
 
-		return model.Find[models.S3Credential](txCtx, current.ID)
+		updated, err := model.Find[models.S3Credential](txCtx, current.ID)
+		if err != nil {
+			return models.S3Credential{}, err
+		}
+		updated.Username = cred.Username
+		return updated, nil
 	})
 }
 
@@ -393,13 +446,11 @@ func buildKeyUpdateValues(in UpdateKeyInput, parsedGrants models.CredentialGrant
 	return values
 }
 
-// DeleteKey revokes and deletes an S3 credential by access_key_id.
-func DeleteKey(ctx context.Context, accessKeyID string) error {
-	cred, err := findKeyByAccessKeyID(ctx, accessKeyID)
+// DeleteKey revokes and deletes an S3 credential, resolving by access_key_id first
+// and falling back to (targetUser.ID, name).
+func DeleteKey(ctx context.Context, keyParam, targetUsername string) error {
+	cred, err := resolveKeyForManage(ctx, keyParam, targetUsername)
 	if err != nil {
-		return err
-	}
-	if err := auth.Authorize(ctx, models.ManageKey(&cred)); err != nil {
 		return err
 	}
 
@@ -427,17 +478,122 @@ func ReapExpiredS3Credentials(ctx context.Context) (int64, error) {
 	})
 }
 
-func findKeyByAccessKeyID(ctx context.Context, accessKeyID string) (models.S3Credential, error) {
+func resolveKeyViewTargetUser(ctx context.Context, targetUsername string) (models.User, error) {
+	currentUser := models.CurrentUser(ctx)
+	if currentUser == nil {
+		return models.User{}, auth.ErrUnauthenticated
+	}
+
+	if targetUsername == "" || targetUsername == currentUser.Username {
+		if err := auth.Authorize(ctx, models.ViewAnyKey(&currentUser.ID)); err != nil {
+			return models.User{}, err
+		}
+		return *currentUser, nil
+	}
+
+	if currentUser.Role == models.RoleMember {
+		var otherID int64
+		return models.User{}, auth.Authorize(ctx, models.ViewAnyKey(&otherID))
+	}
+
+	targetUser, err := findUserByUsername(ctx, targetUsername)
+	if err != nil {
+		return models.User{}, err
+	}
+	if err := auth.Authorize(ctx, models.ViewAnyKey(&targetUser.ID)); err != nil {
+		return models.User{}, err
+	}
+	return targetUser, nil
+}
+
+func resolveKeyForManage(ctx context.Context, keyParam, targetUsername string) (models.S3Credential, error) {
+	if models.CurrentUser(ctx) == nil {
+		return models.S3Credential{}, auth.ErrUnauthenticated
+	}
+
 	cred, err := model.Query[models.S3Credential]().
-		WhereEq("access_key_id", accessKeyID).
+		WhereEq("access_key_id", keyParam).
+		First(ctx)
+	if err == nil {
+		if authErr := auth.Authorize(ctx, models.ManageKey(&cred)); authErr != nil {
+			return models.S3Credential{}, authErr
+		}
+		if err := verifyKeyOwnerMatch(ctx, &cred, targetUsername); err != nil {
+			return models.S3Credential{}, err
+		}
+		return cred, nil
+	}
+	if !db.IsNotFound(err) {
+		return models.S3Credential{}, fmt.Errorf("resolve key: lookup access_key_id: %w", err)
+	}
+
+	targetUser, err := resolveKeyTargetUser(ctx, targetUsername)
+	if err != nil {
+		return models.S3Credential{}, err
+	}
+
+	cred, err = model.Query[models.S3Credential]().
+		WhereEq("user_id", targetUser.ID).
+		WhereEq("name", keyParam).
 		First(ctx)
 	if err != nil {
 		if db.IsNotFound(err) {
 			return models.S3Credential{}, notFoundErr("S3 credential not found.")
 		}
+		return models.S3Credential{}, fmt.Errorf("resolve key: lookup by name: %w", err)
+	}
+	if err := auth.Authorize(ctx, models.ManageKey(&cred)); err != nil {
 		return models.S3Credential{}, err
 	}
+	cred.Username = targetUser.Username
 	return cred, nil
+}
+
+func verifyKeyOwnerMatch(ctx context.Context, cred *models.S3Credential, targetUsername string) error {
+	owner, err := model.Find[models.User](ctx, cred.UserID)
+	if err != nil {
+		if db.IsNotFound(err) {
+			if targetUsername != "" {
+				return notFoundErr("S3 credential not found.")
+			}
+			return nil
+		}
+		return err
+	}
+	if targetUsername != "" && owner.Username != targetUsername {
+		return notFoundErr("S3 credential not found.")
+	}
+	cred.Username = owner.Username
+	return nil
+}
+
+func populateKeyListUsernames(ctx context.Context, creds []models.S3Credential, ownerUsername string) error {
+	if len(creds) == 0 {
+		return nil
+	}
+	if ownerUsername != "" {
+		for i := range creds {
+			creds[i].Username = ownerUsername
+		}
+		return nil
+	}
+
+	ids := make([]int64, 0, len(creds))
+	seen := make(map[int64]bool, len(creds))
+	for _, c := range creds {
+		if !seen[c.UserID] {
+			seen[c.UserID] = true
+			ids = append(ids, c.UserID)
+		}
+	}
+	names, err := loadUsernamesByIDs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for i := range creds {
+		creds[i].Username = names[creds[i].UserID]
+	}
+	return nil
 }
 
 func generateS3KeyPair() (accessKeyID, rawSecret string, err error) {

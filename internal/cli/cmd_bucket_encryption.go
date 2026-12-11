@@ -101,11 +101,11 @@ func newBucketEncryptionDisableCmd() *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := ConfirmDestructive(cmd, yes, fmt.Sprintf("Disable default encryption configuration on bucket %q?", args[0])); err != nil {
-				return err
-			}
 			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
+				return err
+			}
+			if err := ConfirmDestructive(cmd, yes, fmt.Sprintf("Disable default encryption configuration on bucket %q?", args[0])); err != nil {
 				return err
 			}
 
@@ -116,8 +116,9 @@ func newBucketEncryptionDisableCmd() *cobra.Command {
 
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{
-					"bucket":   args[0],
+					"deleted":  true,
 					"disabled": true,
+					"bucket":   args[0],
 				})
 			}
 			if cfg.Quiet {

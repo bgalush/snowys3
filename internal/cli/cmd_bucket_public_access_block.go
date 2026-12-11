@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -53,6 +54,11 @@ func newBucketPublicAccessBlockGetCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &res); err != nil {
 				return err
 			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				allEnabled := res.BlockPublicAcls && res.IgnorePublicAcls && res.BlockPublicPolicy && res.RestrictPublicBuckets
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), strconv.FormatBool(allEnabled))
+				return err
+			}
 			return renderBucketPublicAccessBlockResult(cmd, cfg.Output, res)
 		},
 	}
@@ -64,7 +70,8 @@ func newBucketPublicAccessBlockSetCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "set <bucket>",
 		Short: "Configure Public Access Block flags on a bucket",
-		Long:  "Set one or more Public Access Block flags (or --all) on a bucket via PUT /snowy/api/v1/buckets/{bucket}/public-access-block.",
+		Long: "Set one or more Public Access Block flags (or --all) on a bucket via PUT /snowy/api/v1/buckets/{bucket}/public-access-block.\n" +
+			"Partial flag updates without --all preserve existing flag values via read-modify-write.",
 		Example: "  snowy bucket public-access-block set assets --all\n" +
 			"  snowy bucket public-access-block set assets --block-public-policy=false --restrict-public-buckets=true",
 		Args:              cobra.ExactArgs(1),
@@ -84,27 +91,13 @@ func newBucketPublicAccessBlockSetCmd() *cobra.Command {
 				return err
 			}
 
-			payload := map[string]bool{
-				"block_public_acls":       all,
-				"ignore_public_acls":      all,
-				"block_public_policy":     all,
-				"restrict_public_buckets": all,
-			}
-			if fs.Changed("block-public-acls") {
-				payload["block_public_acls"] = blockPublicAcls
-			}
-			if fs.Changed("ignore-public-acls") {
-				payload["ignore_public_acls"] = ignorePublicAcls
-			}
-			if fs.Changed("block-public-policy") {
-				payload["block_public_policy"] = blockPublicPolicy
-			}
-			if fs.Changed("restrict-public-buckets") {
-				payload["restrict_public_buckets"] = restrictPublicBuckets
+			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/public-access-block"
+			payload, err := resolvePublicAccessBlockPayload(cmd, client, path, all, blockPublicAcls, ignorePublicAcls, blockPublicPolicy, restrictPublicBuckets)
+			if err != nil {
+				return err
 			}
 
 			var res apiBucketPublicAccessBlock
-			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/public-access-block"
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPut, path, payload, &res); err != nil {
 				return err
 			}
@@ -165,6 +158,54 @@ func newBucketPublicAccessBlockDeleteCmd() *cobra.Command {
 
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	return cmd
+}
+
+func resolvePublicAccessBlockPayload(
+	cmd *cobra.Command,
+	client *ControlPlaneClient,
+	path string,
+	all, blockPublicAcls, ignorePublicAcls, blockPublicPolicy, restrictPublicBuckets bool,
+) (map[string]bool, error) {
+	fs := cmd.Flags()
+	allFourChanged := fs.Changed("block-public-acls") &&
+		fs.Changed("ignore-public-acls") &&
+		fs.Changed("block-public-policy") &&
+		fs.Changed("restrict-public-buckets")
+
+	payload := map[string]bool{
+		"block_public_acls":       all,
+		"ignore_public_acls":      all,
+		"block_public_policy":     all,
+		"restrict_public_buckets": all,
+	}
+	if !fs.Changed("all") && !allFourChanged {
+		var cur apiBucketPublicAccessBlock
+		if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &cur); err != nil {
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+				return nil, err
+			}
+		} else {
+			payload["block_public_acls"] = cur.BlockPublicAcls
+			payload["ignore_public_acls"] = cur.IgnorePublicAcls
+			payload["block_public_policy"] = cur.BlockPublicPolicy
+			payload["restrict_public_buckets"] = cur.RestrictPublicBuckets
+		}
+	}
+
+	if fs.Changed("block-public-acls") {
+		payload["block_public_acls"] = blockPublicAcls
+	}
+	if fs.Changed("ignore-public-acls") {
+		payload["ignore_public_acls"] = ignorePublicAcls
+	}
+	if fs.Changed("block-public-policy") {
+		payload["block_public_policy"] = blockPublicPolicy
+	}
+	if fs.Changed("restrict-public-buckets") {
+		payload["restrict_public_buckets"] = restrictPublicBuckets
+	}
+	return payload, nil
 }
 
 func renderBucketPublicAccessBlockResult(cmd *cobra.Command, format OutputFormat, res apiBucketPublicAccessBlock) error {

@@ -38,7 +38,7 @@ stdout 'suffix: index\.html'
 stdout 'replace_key_prefix_with: v2/'
 
 snowy bucket website get docs -q
-! stdout .
+stdout '^index\.html$'
 
 ! snowy bucket website get docs --json
 stderr 'unknown flag: --json'

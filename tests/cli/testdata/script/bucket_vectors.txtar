@@ -81,8 +81,11 @@ stderr 'non-filterable|non_filterable|422|validation'
 ! snowy bucket delete docs -y
 stderr 'not empty|BucketNotEmpty|409'
 
-# 9. Delete vectors (via rm alias) and verify index delete requires -y in non-TTY.
-snowy bucket vectors rm docs --key 'docs/q4.pdf#0' --key 'docs/q4.pdf#1' --key 'docs/other.pdf#0' --key 'docs/notes.md#0'
+# 9. Delete vectors (via rm alias with -y guard) and verify index delete requires -y in non-TTY.
+! snowy bucket vectors rm docs --key 'docs/q4.pdf#0'
+stderr '-y'
+
+snowy bucket vectors rm docs -y --key 'docs/q4.pdf#0' --key 'docs/q4.pdf#1' --key 'docs/other.pdf#0' --key 'docs/notes.md#0'
 snowy bucket vectors index get docs -o json
 stdout '"vector_count": 0'
 

@@ -18,6 +18,7 @@ type apiCredentialGrant struct {
 
 type apiS3Credential struct {
 	UserID            int64   `json:"user_id" yaml:"user_id"`
+	Username          string  `json:"username,omitempty" yaml:"username,omitempty"`
 	Name              string  `json:"name" yaml:"name"`
 	AccessKeyID       string  `json:"access_key_id" yaml:"access_key_id"`
 	Grants            any     `json:"grants" yaml:"grants"`
@@ -60,12 +61,14 @@ func newKeyCmd() *cobra.Command {
 
 func newKeyListCmd() *cobra.Command {
 	var user string
+	var all bool
 
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List S3 access keys",
-		Long:  "List S3 access keys belonging to the current principal (or another user when called by an admin).",
+		Long:  "List S3 access keys belonging to the current principal (or another user / all users when called by an admin or auditor).",
 		Example: "  snowy key list\n" +
+			"  snowy key list --all\n" +
 			"  snowy key list --user deploy-bot -o json",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -73,9 +76,15 @@ func newKeyListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			trimmedUser := strings.TrimSpace(user)
+			if all && trimmedUser != "" {
+				return usageError("--all cannot be combined with --user")
+			}
 			path := "/snowy/api/v1/keys"
-			if strings.TrimSpace(user) != "" {
-				path += "?" + url.Values{"user": {strings.TrimSpace(user)}}.Encode()
+			if all {
+				path += "?all=true"
+			} else if trimmedUser != "" {
+				path += "?" + url.Values{"user": {trimmedUser}}.Encode()
 			}
 			keys, err := listAllPages[apiS3Credential](cmd.Context(), client, path)
 			if err != nil {
@@ -94,32 +103,26 @@ func newKeyListCmd() *cobra.Command {
 				}
 				return WriteQuietList(cmd.OutOrStdout(), ids)
 			}
-			rows := make([][]string, len(keys))
-			for i, k := range keys {
-				rows[i] = []string{
-					k.AccessKeyID,
-					k.Name,
-					summarizeGrants(k.Grants),
-					FormatOptionalTimestamp(k.ExpiresAt),
-					FormatTimestamp(k.CreatedAt),
-				}
-			}
-			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"ACCESS_KEY", "NAME", "GRANTS", "EXPIRES", "CREATED"}, rows)
+			return renderKeyListTable(cmd, keys, all || hasMultipleKeyOwners(keys))
 		},
 	}
 
-	cmd.Flags().StringVar(&user, "user", "", "Filter keys by owning username (admin only for other users)")
+	cmd.Flags().StringVar(&user, "user", "", "Filter keys by owning username (admin/auditor only for other users)")
+	cmd.Flags().BoolVar(&all, "all", false, "List keys across all users (admin/auditor only)")
 	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
 	return cmd
 }
 
 func newKeyGetCmd() *cobra.Command {
-	return &cobra.Command{
+	var user string
+
+	cmd := &cobra.Command{
 		Use:   "get <key>",
 		Short: "Get metadata for an S3 access key",
-		Long:  "Display grants, default bucket type, and timestamps for an S3 access key ID.",
+		Long:  "Display grants, default bucket type, and timestamps for an S3 access key by access key ID or per-user name.",
 		Example: "  snowy key get SNOWYABC123\n" +
-			"  snowy key get SNOWYABC123 -o json",
+			"  snowy key get ci-key\n" +
+			"  snowy key get ci-key --user deploy-bot -o json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeKeys),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -128,13 +131,17 @@ func newKeyGetCmd() *cobra.Command {
 				return err
 			}
 			var cred apiS3Credential
-			path := "/snowy/api/v1/keys/" + url.PathEscape(args[0])
+			path := appendUserQuery("/snowy/api/v1/keys/"+url.PathEscape(args[0]), user)
 			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &cred); err != nil {
 				return err
 			}
-			return renderKeyDetail(cmd, cfg.Output, cred)
+			return renderKeyDetail(cmd, cfg.Output, cred, true)
 		},
 	}
+
+	cmd.Flags().StringVar(&user, "user", "", "Target principal username when resolving by key name (admin/auditor only for other users)")
+	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
+	return cmd
 }
 
 func newKeyCreateCmd() *cobra.Command {
@@ -224,14 +231,16 @@ func newKeyCreateCmd() *cobra.Command {
 }
 
 func newKeyUpdateCmd() *cobra.Command {
-	var name, grantsRaw, expires, defaultBucketType string
+	var user, name, grantsRaw, expires, defaultBucketType string
+	var clearExpires, clearDefaultBucketType bool
 
 	cmd := &cobra.Command{
 		Use:   "update <key>",
 		Short: "Update an S3 access key's metadata, grants, or expiration",
-		Long:  "Update an S3 access key's label, capability grants, expiration, or default bucket type.",
+		Long:  "Update an S3 access key's label, capability grants, expiration, or default bucket type by access key ID or per-user name.",
 		Example: "  snowy key update SNOWYABC123 --grants 'docs/:read,list'\n" +
-			"  snowy key update SNOWYABC123 --expires 90d --default-bucket-type filetree",
+			"  snowy key update ci-key --expires 90d --default-bucket-type filetree\n" +
+			"  snowy key update ci-key --clear-expires --clear-default-bucket-type",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeKeys),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -239,66 +248,43 @@ func newKeyUpdateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			payload := make(map[string]any)
-			if cmd.Flags().Changed("name") {
-				payload["name"] = strings.TrimSpace(name)
-			}
-			if cmd.Flags().Changed("grants") {
-				g, err := parseGrantsFlag(grantsRaw)
-				if err != nil {
-					return err
-				}
-				payload["grants"] = g
-			}
-			if cmd.Flags().Changed("expires") {
-				expAt, err := parseExpiresFlag(expires)
-				if err != nil {
-					return usageError(err.Error())
-				}
-				if expAt == nil {
-					payload["expires_at"] = nil
-				} else {
-					payload["expires_at"] = *expAt
-				}
-			}
-			if cmd.Flags().Changed("default-bucket-type") {
-				if strings.TrimSpace(defaultBucketType) == "" {
-					payload["default_bucket_type"] = nil
-				} else {
-					payload["default_bucket_type"] = strings.TrimSpace(defaultBucketType)
-				}
-			}
-			if len(payload) == 0 {
-				return usageError("at least one of --name, --grants, --expires, or --default-bucket-type must be specified")
+			payload, err := buildKeyUpdatePayload(cmd, name, grantsRaw, expires, defaultBucketType, clearExpires, clearDefaultBucketType)
+			if err != nil {
+				return err
 			}
 
 			var cred apiS3Credential
-			path := "/snowy/api/v1/keys/" + url.PathEscape(args[0])
+			path := appendUserQuery("/snowy/api/v1/keys/"+url.PathEscape(args[0]), user)
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPatch, path, payload, &cred); err != nil {
 				return err
 			}
-			return renderKeyDetail(cmd, cfg.Output, cred)
+			return renderKeyDetail(cmd, cfg.Output, cred, false)
 		},
 	}
 
+	cmd.Flags().StringVar(&user, "user", "", "Target principal username when resolving by key name (admin only for other users)")
 	cmd.Flags().StringVar(&name, "name", "", "New key name")
 	cmd.Flags().StringVar(&grantsRaw, "grants", "", "New grants: 'inherit', JSON array, or 'bucket[/prefix]:action1,action2'")
-	cmd.Flags().StringVar(&expires, "expires", "", "New expiration (RFC3339, duration, or empty string to clear)")
-	cmd.Flags().StringVar(&defaultBucketType, "default-bucket-type", "", "Default bucket type (cas, filetree, memory, or empty to clear)")
+	cmd.Flags().StringVar(&expires, "expires", "", "New expiration (RFC3339 or duration like 30d)")
+	cmd.Flags().BoolVar(&clearExpires, "clear-expires", false, "Clear expiration so the key does not expire")
+	cmd.Flags().StringVar(&defaultBucketType, "default-bucket-type", "", "Default bucket type: cas, filetree, or memory")
+	cmd.Flags().BoolVar(&clearDefaultBucketType, "clear-default-bucket-type", false, "Clear default bucket type override")
+	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
 	_ = cmd.RegisterFlagCompletionFunc("default-bucket-type", completeBucketTypes)
 	return cmd
 }
 
 func newKeyDeleteCmd() *cobra.Command {
+	var user string
 	var yes bool
 
 	cmd := &cobra.Command{
 		Use:     "delete <key>",
 		Aliases: []string{"rm"},
 		Short:   "Revoke and delete an S3 access key",
-		Long:    "Permanently revoke and delete an S3 access key pair.",
+		Long:    "Permanently revoke and delete an S3 access key pair by access key ID or per-user name.",
 		Example: "  snowy key delete SNOWYABC123 -y\n" +
-			"  snowy key rm SNOWYABC123 -y -o json",
+			"  snowy key rm ci-key --user deploy-bot -y -o json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeKeys),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -309,12 +295,12 @@ func newKeyDeleteCmd() *cobra.Command {
 			if err := ConfirmDestructive(cmd, yes, fmt.Sprintf("Delete S3 key %q?", args[0])); err != nil {
 				return err
 			}
-			path := "/snowy/api/v1/keys/" + url.PathEscape(args[0])
+			path := appendUserQuery("/snowy/api/v1/keys/"+url.PathEscape(args[0]), user)
 			if _, err := client.DoJSON(cmd.Context(), http.MethodDelete, path, nil, nil); err != nil {
 				return err
 			}
 			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": args[0]})
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": true, "key": args[0]})
 			}
 			if cfg.Quiet {
 				return nil
@@ -324,7 +310,9 @@ func newKeyDeleteCmd() *cobra.Command {
 		},
 	}
 
+	cmd.Flags().StringVar(&user, "user", "", "Target principal username when resolving by key name (admin only for other users)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
+	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
 	return cmd
 }
 
@@ -427,7 +415,7 @@ func newTokenGetCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &tok); err != nil {
 				return err
 			}
-			return renderTokenDetail(cmd, cfg.Output, tok)
+			return renderTokenDetail(cmd, cfg.Output, tok, true)
 		},
 	}
 
@@ -491,13 +479,15 @@ func newTokenCreateCmd() *cobra.Command {
 
 func newTokenUpdateCmd() *cobra.Command {
 	var user, name, expires string
+	var clearExpires bool
 
 	cmd := &cobra.Command{
 		Use:   "update <token>",
 		Short: "Update a Control-Plane API token's name or expiration",
 		Long:  "Rename a Control-Plane API token or update/clear its expiration timestamp.",
 		Example: "  snowy token update tok_abc123 --name nightly-backup\n" +
-			"  snowy token update tok_abc123 --expires 90d",
+			"  snowy token update tok_abc123 --expires 90d\n" +
+			"  snowy token update tok_abc123 --clear-expires",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeTokens),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -505,40 +495,39 @@ func newTokenUpdateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if clearExpires && cmd.Flags().Changed("expires") {
+				return usageError("--clear-expires cannot be combined with --expires")
+			}
 			payload := make(map[string]any)
 			if cmd.Flags().Changed("name") {
 				payload["name"] = strings.TrimSpace(name)
 			}
-			if cmd.Flags().Changed("expires") {
-				expAt, err := parseExpiresFlag(expires)
+			if clearExpires {
+				payload["expires_at"] = nil
+			} else if cmd.Flags().Changed("expires") {
+				expAt, err := parseRequiredExpiresFlag(expires)
 				if err != nil {
-					return usageError(err.Error())
+					return err
 				}
-				if expAt == nil {
-					payload["expires_at"] = nil
-				} else {
-					payload["expires_at"] = *expAt
-				}
+				payload["expires_at"] = expAt
 			}
 			if len(payload) == 0 {
-				return usageError("at least one of --name or --expires must be specified")
+				return usageError("at least one of --name, --expires, or --clear-expires must be specified")
 			}
 
-			path := "/snowy/api/v1/auth/tokens/" + url.PathEscape(args[0])
-			if strings.TrimSpace(user) != "" {
-				path += "?" + url.Values{"user": {strings.TrimSpace(user)}}.Encode()
-			}
+			path := appendUserQuery("/snowy/api/v1/auth/tokens/"+url.PathEscape(args[0]), user)
 			var tok apiToken
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPatch, path, payload, &tok); err != nil {
 				return err
 			}
-			return renderTokenDetail(cmd, cfg.Output, tok)
+			return renderTokenDetail(cmd, cfg.Output, tok, false)
 		},
 	}
 
 	cmd.Flags().StringVar(&user, "user", "", "Target principal username (admin only for other users)")
 	cmd.Flags().StringVar(&name, "name", "", "New token name")
-	cmd.Flags().StringVar(&expires, "expires", "", "New expiration (RFC3339, duration, or empty string to clear)")
+	cmd.Flags().StringVar(&expires, "expires", "", "New expiration (RFC3339 or duration like 30d)")
+	cmd.Flags().BoolVar(&clearExpires, "clear-expires", false, "Clear expiration so the token does not expire")
 	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
 	return cmd
 }
@@ -572,7 +561,7 @@ func newTokenDeleteCmd() *cobra.Command {
 				return err
 			}
 			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": args[0]})
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": true, "token": args[0]})
 			}
 			if cfg.Quiet {
 				return nil
@@ -588,11 +577,15 @@ func newTokenDeleteCmd() *cobra.Command {
 	return cmd
 }
 
-func renderTokenDetail(cmd *cobra.Command, format OutputFormat, tok apiToken) error {
+func renderTokenDetail(cmd *cobra.Command, format OutputFormat, tok apiToken, printIDOnQuiet bool) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, tok)
 	}
 	if isQuiet(cmd) {
+		if printIDOnQuiet {
+			_, err := fmt.Fprintln(cmd.OutOrStdout(), tok.TokenID)
+			return err
+		}
 		return nil
 	}
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
@@ -700,20 +693,149 @@ func saveKeyToActiveProfile(lookup envLookup, cfg ClientConfig, accessKeyID, sec
 	return profileName, nil
 }
 
-func renderKeyDetail(cmd *cobra.Command, format OutputFormat, cred apiS3Credential) error {
+func appendUserQuery(path, user string) string {
+	trimmed := strings.TrimSpace(user)
+	if trimmed == "" {
+		return path
+	}
+	return path + "?" + url.Values{"user": {trimmed}}.Encode()
+}
+
+func parseRequiredExpiresFlag(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", usageError("--expires must not be empty; use --clear-expires to clear expiration")
+	}
+	expAt, err := parseExpiresFlag(raw)
+	if err != nil {
+		return "", usageError(err.Error())
+	}
+	if expAt == nil {
+		return "", usageError("--expires must not be empty; use --clear-expires to clear expiration")
+	}
+	return *expAt, nil
+}
+
+func buildKeyUpdatePayload(
+	cmd *cobra.Command,
+	name, grantsRaw, expires, defaultBucketType string,
+	clearExpires, clearDefaultBucketType bool,
+) (map[string]any, error) {
+	if clearExpires && cmd.Flags().Changed("expires") {
+		return nil, usageError("--clear-expires cannot be combined with --expires")
+	}
+	if clearDefaultBucketType && cmd.Flags().Changed("default-bucket-type") {
+		return nil, usageError("--clear-default-bucket-type cannot be combined with --default-bucket-type")
+	}
+
+	payload := make(map[string]any)
+	if cmd.Flags().Changed("name") {
+		payload["name"] = strings.TrimSpace(name)
+	}
+	if cmd.Flags().Changed("grants") {
+		g, err := parseGrantsFlag(grantsRaw)
+		if err != nil {
+			return nil, err
+		}
+		payload["grants"] = g
+	}
+	if clearExpires {
+		payload["expires_at"] = nil
+	} else if cmd.Flags().Changed("expires") {
+		expAt, err := parseRequiredExpiresFlag(expires)
+		if err != nil {
+			return nil, err
+		}
+		payload["expires_at"] = expAt
+	}
+	if clearDefaultBucketType {
+		payload["default_bucket_type"] = nil
+	} else if cmd.Flags().Changed("default-bucket-type") {
+		trimmed := strings.TrimSpace(defaultBucketType)
+		if trimmed == "" {
+			return nil, usageError("--default-bucket-type must not be empty; use --clear-default-bucket-type to clear it")
+		}
+		payload["default_bucket_type"] = trimmed
+	}
+	if len(payload) == 0 {
+		return nil, usageError("at least one of --name, --grants, --expires, --clear-expires, --default-bucket-type, or --clear-default-bucket-type must be specified")
+	}
+	return payload, nil
+}
+
+func hasMultipleKeyOwners(keys []apiS3Credential) bool {
+	if len(keys) <= 1 {
+		return false
+	}
+	firstID := keys[0].UserID
+	firstName := keys[0].Username
+	for _, k := range keys[1:] {
+		if k.UserID != firstID || k.Username != firstName {
+			return true
+		}
+	}
+	return false
+}
+
+func renderKeyListTable(cmd *cobra.Command, keys []apiS3Credential, showUser bool) error {
+	headers := []string{"ACCESS_KEY", "NAME", "GRANTS", "EXPIRES", "LAST_USED", "CREATED"}
+	if showUser {
+		headers = []string{"ACCESS_KEY", "USER", "NAME", "GRANTS", "EXPIRES", "LAST_USED", "CREATED"}
+	}
+	rows := make([][]string, len(keys))
+	for i, k := range keys {
+		if showUser {
+			owner := k.Username
+			if owner == "" {
+				owner = "-"
+			}
+			rows[i] = []string{
+				k.AccessKeyID,
+				owner,
+				k.Name,
+				summarizeGrants(k.Grants),
+				FormatOptionalTimestamp(k.ExpiresAt),
+				FormatOptionalTimestamp(k.LastUsedAt),
+				FormatTimestamp(k.CreatedAt),
+			}
+			continue
+		}
+		rows[i] = []string{
+			k.AccessKeyID,
+			k.Name,
+			summarizeGrants(k.Grants),
+			FormatOptionalTimestamp(k.ExpiresAt),
+			FormatOptionalTimestamp(k.LastUsedAt),
+			FormatTimestamp(k.CreatedAt),
+		}
+	}
+	return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), headers, rows)
+}
+
+func renderKeyDetail(cmd *cobra.Command, format OutputFormat, cred apiS3Credential, printIDOnQuiet bool) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, cred)
 	}
 	if isQuiet(cmd) {
+		if printIDOnQuiet {
+			_, err := fmt.Fprintln(cmd.OutOrStdout(), cred.AccessKeyID)
+			return err
+		}
 		return nil
 	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
+	pairs := [][2]string{
 		{"ACCESS_KEY", cred.AccessKeyID},
-		{"NAME", cred.Name},
-		{"GRANTS", summarizeGrants(cred.Grants)},
-		{"DEFAULT_BUCKET_TYPE", optionalString(cred.DefaultBucketType)},
-		{"EXPIRES", FormatOptionalTimestamp(cred.ExpiresAt)},
-		{"LAST_USED", FormatOptionalTimestamp(cred.LastUsedAt)},
-		{"CREATED", FormatTimestamp(cred.CreatedAt)},
-	})
+	}
+	if cred.Username != "" {
+		pairs = append(pairs, [2]string{"USER", cred.Username})
+	}
+	pairs = append(pairs,
+		[2]string{"NAME", cred.Name},
+		[2]string{"GRANTS", summarizeGrants(cred.Grants)},
+		[2]string{"DEFAULT_BUCKET_TYPE", optionalString(cred.DefaultBucketType)},
+		[2]string{"EXPIRES", FormatOptionalTimestamp(cred.ExpiresAt)},
+		[2]string{"LAST_USED", FormatOptionalTimestamp(cred.LastUsedAt)},
+		[2]string{"CREATED", FormatTimestamp(cred.CreatedAt)},
+		[2]string{"UPDATED", FormatTimestamp(cred.UpdatedAt)},
+	)
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), pairs)
 }

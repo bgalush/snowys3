@@ -51,70 +51,83 @@ func newS3LockGetCmd(rt *s3Runtime) *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
-			if err != nil {
-				return err
-			}
-			uri, err := ParseS3ObjectURI(args[0])
-			if err != nil {
-				return err
-			}
-			_, client, cleanup, err := rt.connect(cmd)
-			if err != nil {
-				return err
-			}
-			defer cleanup()
-
-			vid := strings.TrimSpace(versionID)
-			retInput := &s3.GetObjectRetentionInput{
-				Bucket: aws.String(uri.Bucket),
-				Key:    aws.String(uri.Key),
-			}
-			lhInput := &s3.GetObjectLegalHoldInput{
-				Bucket: aws.String(uri.Bucket),
-				Key:    aws.String(uri.Key),
-			}
-			if vid != "" {
-				retInput.VersionId = aws.String(vid)
-				lhInput.VersionId = aws.String(vid)
-			}
-
-			res := s3ObjectLockResult{
-				Bucket:    uri.Bucket,
-				Key:       uri.Key,
-				VersionID: vid,
-			}
-
-			retResp, err := client.GetObjectRetention(cmd.Context(), retInput)
-			if err != nil {
-				if !isS3ErrorCode(err, "NoSuchObjectLockConfiguration") {
-					return formatS3ErrorValue(err)
-				}
-			} else if retResp.Retention != nil {
-				res.Mode = string(retResp.Retention.Mode)
-				if retResp.Retention.RetainUntilDate != nil {
-					res.RetainUntilDate = retResp.Retention.RetainUntilDate.UTC().Format(time.RFC3339)
-				}
-			}
-
-			lhResp, err := client.GetObjectLegalHold(cmd.Context(), lhInput)
-			if err != nil {
-				if !isS3ErrorCode(err, "NoSuchObjectLockConfiguration") {
-					return formatS3ErrorValue(err)
-				}
-			} else if lhResp.LegalHold != nil {
-				res.LegalHoldStatus = string(lhResp.LegalHold.Status)
-			}
-
-			if format != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), format, res)
-			}
-			return writeS3ObjectLockTable(cmd, res)
+			return runS3LockGet(cmd, rt, args[0], strings.TrimSpace(versionID))
 		},
 	}
 
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Inspect lock status for a specific object version ID")
 	return cmd
+}
+
+func runS3LockGet(cmd *cobra.Command, rt *s3Runtime, rawURI, vid string) error {
+	format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
+	if err != nil {
+		return err
+	}
+	uri, err := ParseS3ObjectURI(rawURI)
+	if err != nil {
+		return err
+	}
+	_, client, cleanup, err := rt.connect(cmd)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	res, err := fetchS3ObjectLock(cmd, client, uri, vid)
+	if err != nil {
+		return err
+	}
+	if format != OutputTable {
+		return WriteStructured(cmd.OutOrStdout(), format, res)
+	}
+	if isQuiet(cmd) {
+		return writeS3ObjectLockQuiet(cmd, res)
+	}
+	return writeS3ObjectLockTable(cmd, res)
+}
+
+func fetchS3ObjectLock(cmd *cobra.Command, client *s3.Client, uri S3URI, vid string) (s3ObjectLockResult, error) {
+	retInput := &s3.GetObjectRetentionInput{
+		Bucket: aws.String(uri.Bucket),
+		Key:    aws.String(uri.Key),
+	}
+	lhInput := &s3.GetObjectLegalHoldInput{
+		Bucket: aws.String(uri.Bucket),
+		Key:    aws.String(uri.Key),
+	}
+	if vid != "" {
+		retInput.VersionId = aws.String(vid)
+		lhInput.VersionId = aws.String(vid)
+	}
+
+	res := s3ObjectLockResult{
+		Bucket:    uri.Bucket,
+		Key:       uri.Key,
+		VersionID: vid,
+	}
+
+	retResp, err := client.GetObjectRetention(cmd.Context(), retInput)
+	if err != nil {
+		if !isS3ErrorCode(err, "NoSuchObjectLockConfiguration") {
+			return s3ObjectLockResult{}, formatS3ErrorValue(err)
+		}
+	} else if retResp.Retention != nil {
+		res.Mode = string(retResp.Retention.Mode)
+		if retResp.Retention.RetainUntilDate != nil {
+			res.RetainUntilDate = retResp.Retention.RetainUntilDate.UTC().Format(time.RFC3339)
+		}
+	}
+
+	lhResp, err := client.GetObjectLegalHold(cmd.Context(), lhInput)
+	if err != nil {
+		if !isS3ErrorCode(err, "NoSuchObjectLockConfiguration") {
+			return s3ObjectLockResult{}, formatS3ErrorValue(err)
+		}
+	} else if lhResp.LegalHold != nil {
+		res.LegalHoldStatus = string(lhResp.LegalHold.Status)
+	}
+	return res, nil
 }
 
 func newS3LockSetRetentionCmd(rt *s3Runtime) *cobra.Command {
@@ -124,91 +137,31 @@ func newS3LockSetRetentionCmd(rt *s3Runtime) *cobra.Command {
 		retainUntilRaw   string
 		clearRetention   bool
 		bypassGovernance bool
+		yes              bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "set-retention s3://<bucket>/<key>",
 		Short: "Set or clear Object Lock retention on an S3 object",
 		Long: "Set GOVERNANCE or COMPLIANCE retention on an S3 object (or clear GOVERNANCE\n" +
-			"retention with --clear --bypass-governance).",
+			"retention with --clear --bypass-governance). COMPLIANCE retention is irreversible\n" +
+			"and requires interactive confirmation or -y/--yes.",
 		Example: "  snowy s3 lock set-retention s3://backups/snap.tar --mode GOVERNANCE --retain-until 2027-01-01T00:00:00Z\n" +
+			"  snowy s3 lock set-retention s3://backups/snap.tar --mode COMPLIANCE --retain-until 2027-01-01T00:00:00Z -y\n" +
 			"  snowy s3 lock set-retention s3://backups/snap.tar --clear --bypass-governance",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
-			if err != nil {
-				return err
-			}
-			uri, err := ParseS3ObjectURI(args[0])
-			if err != nil {
-				return err
-			}
-
-			retention, err := buildPutObjectRetention(
-				clearRetention,
-				bypassGovernance,
-				cmd.Flags().Changed("mode"),
-				modeRaw,
-				cmd.Flags().Changed("retain-until"),
-				retainUntilRaw,
-			)
-			if err != nil {
-				return err
-			}
-
-			_, client, cleanup, err := rt.connect(cmd)
-			if err != nil {
-				return err
-			}
-			defer cleanup()
-
-			vid := strings.TrimSpace(versionID)
-			input := &s3.PutObjectRetentionInput{
-				Bucket:            aws.String(uri.Bucket),
-				Key:               aws.String(uri.Key),
-				Retention:         retention,
-				ChecksumAlgorithm: types.ChecksumAlgorithmCrc32,
-			}
-			if vid != "" {
-				input.VersionId = aws.String(vid)
-			}
-			if bypassGovernance {
-				input.BypassGovernanceRetention = aws.Bool(true)
-			}
-
-			if _, err := client.PutObjectRetention(cmd.Context(), input); err != nil {
-				return formatS3ErrorValue(err)
-			}
-
-			if clearRetention {
-				return renderClearedRetention(cmd, format, uri, vid)
-			}
-			res := s3ObjectLockResult{
-				Bucket:          uri.Bucket,
-				Key:             uri.Key,
-				VersionID:       vid,
-				Mode:            string(retention.Mode),
-				RetainUntilDate: retention.RetainUntilDate.UTC().Format(time.RFC3339),
-			}
-			if format != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), format, res)
-			}
-			if isQuiet(cmd) {
-				return nil
-			}
-			pairs := [][2]string{
-				{"BUCKET", sanitizeDisplayText(res.Bucket)},
-				{"KEY", sanitizeDisplayText(res.Key)},
-			}
-			if res.VersionID != "" {
-				pairs = append(pairs, [2]string{"VERSION_ID", sanitizeDisplayText(res.VersionID)})
-			}
-			pairs = append(pairs,
-				[2]string{"RETENTION_MODE", sanitizeDisplayText(res.Mode)},
-				[2]string{"RETAIN_UNTIL", sanitizeDisplayText(res.RetainUntilDate)},
-			)
-			return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), pairs)
+			return runS3LockSetRetention(cmd, rt, args[0], s3LockSetRetentionOpts{
+				versionID:        strings.TrimSpace(versionID),
+				modeRaw:          modeRaw,
+				hasMode:          cmd.Flags().Changed("mode"),
+				retainUntilRaw:   retainUntilRaw,
+				hasRetainUntil:   cmd.Flags().Changed("retain-until"),
+				clearRetention:   clearRetention,
+				bypassGovernance: bypassGovernance,
+				yes:              yes,
+			})
 		},
 	}
 
@@ -217,8 +170,112 @@ func newS3LockSetRetentionCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().StringVar(&retainUntilRaw, "retain-until", "", "Retention expiration timestamp in RFC3339 format (UTC)")
 	cmd.Flags().BoolVar(&clearRetention, "clear", false, "Clear active GOVERNANCE retention (requires --bypass-governance)")
 	cmd.Flags().BoolVar(&bypassGovernance, "bypass-governance", false, "Bypass GOVERNANCE retention restrictions (admin/owner only)")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm irreversible COMPLIANCE retention without interactive prompt")
 	_ = cmd.RegisterFlagCompletionFunc("mode", completeObjectLockModes)
 	return cmd
+}
+
+type s3LockSetRetentionOpts struct {
+	versionID        string
+	modeRaw          string
+	hasMode          bool
+	retainUntilRaw   string
+	hasRetainUntil   bool
+	clearRetention   bool
+	bypassGovernance bool
+	yes              bool
+}
+
+func runS3LockSetRetention(cmd *cobra.Command, rt *s3Runtime, rawURI string, opts s3LockSetRetentionOpts) error {
+	format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
+	if err != nil {
+		return err
+	}
+	uri, err := ParseS3ObjectURI(rawURI)
+	if err != nil {
+		return err
+	}
+
+	retention, err := buildPutObjectRetention(
+		opts.clearRetention,
+		opts.bypassGovernance,
+		opts.hasMode,
+		opts.modeRaw,
+		opts.hasRetainUntil,
+		opts.retainUntilRaw,
+	)
+	if err != nil {
+		return err
+	}
+	if err := confirmComplianceRetention(cmd, uri, opts.versionID, opts.clearRetention, opts.yes, retention); err != nil {
+		return err
+	}
+
+	_, client, cleanup, err := rt.connect(cmd)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	input := &s3.PutObjectRetentionInput{
+		Bucket:            aws.String(uri.Bucket),
+		Key:               aws.String(uri.Key),
+		Retention:         retention,
+		ChecksumAlgorithm: types.ChecksumAlgorithmCrc32,
+	}
+	if opts.versionID != "" {
+		input.VersionId = aws.String(opts.versionID)
+	}
+	if opts.bypassGovernance {
+		input.BypassGovernanceRetention = aws.Bool(true)
+	}
+
+	if _, err := client.PutObjectRetention(cmd.Context(), input); err != nil {
+		return formatS3ErrorValue(err)
+	}
+
+	if opts.clearRetention {
+		return renderClearedRetention(cmd, format, uri, opts.versionID)
+	}
+	return renderSetRetentionResult(cmd, format, s3ObjectLockResult{
+		Bucket:          uri.Bucket,
+		Key:             uri.Key,
+		VersionID:       opts.versionID,
+		Mode:            string(retention.Mode),
+		RetainUntilDate: retention.RetainUntilDate.UTC().Format(time.RFC3339),
+	})
+}
+
+func confirmComplianceRetention(cmd *cobra.Command, uri S3URI, vid string, clearRetention, yes bool, retention *types.ObjectLockRetention) error {
+	if clearRetention || retention.Mode != types.ObjectLockRetentionModeCompliance {
+		return nil
+	}
+	prompt := fmt.Sprintf("Set irreversible COMPLIANCE retention on %s until %s?", uri.String(), retention.RetainUntilDate.UTC().Format(time.RFC3339))
+	if vid != "" {
+		prompt = fmt.Sprintf("Set irreversible COMPLIANCE retention on %s (version %s) until %s?", uri.String(), vid, retention.RetainUntilDate.UTC().Format(time.RFC3339))
+	}
+	return ConfirmDestructive(cmd, yes, prompt)
+}
+
+func renderSetRetentionResult(cmd *cobra.Command, format OutputFormat, res s3ObjectLockResult) error {
+	if format != OutputTable {
+		return WriteStructured(cmd.OutOrStdout(), format, res)
+	}
+	if isQuiet(cmd) {
+		return nil
+	}
+	pairs := [][2]string{
+		{"BUCKET", sanitizeDisplayText(res.Bucket)},
+		{"KEY", sanitizeDisplayText(res.Key)},
+	}
+	if res.VersionID != "" {
+		pairs = append(pairs, [2]string{"VERSION_ID", sanitizeDisplayText(res.VersionID)})
+	}
+	pairs = append(pairs,
+		[2]string{"RETENTION_MODE", sanitizeDisplayText(res.Mode)},
+		[2]string{"RETAIN_UNTIL", sanitizeDisplayText(res.RetainUntilDate)},
+	)
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), pairs)
 }
 
 func newS3LockSetLegalHoldCmd(rt *s3Runtime) *cobra.Command {
@@ -350,11 +407,28 @@ func renderClearedRetention(cmd *cobra.Command, format OutputFormat, uri S3URI, 
 		return nil
 	}
 	if vid != "" {
-		_, err := fmt.Fprintf(cmd.OutOrStdout(), "cleared retention on %s (version %s)\n", sanitizeDisplayText(uri.String()), sanitizeDisplayText(vid))
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "Cleared retention on %s (version %s).\n", sanitizeDisplayText(uri.String()), sanitizeDisplayText(vid))
 		return err
 	}
-	_, err := fmt.Fprintf(cmd.OutOrStdout(), "cleared retention on %s\n", sanitizeDisplayText(uri.String()))
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), "Cleared retention on %s.\n", sanitizeDisplayText(uri.String()))
 	return err
+}
+
+func writeS3ObjectLockQuiet(cmd *cobra.Command, res s3ObjectLockResult) error {
+	switch {
+	case res.Mode != "" && res.LegalHoldStatus != "":
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\n", sanitizeDisplayText(res.Mode), sanitizeDisplayText(res.LegalHoldStatus))
+		return err
+	case res.Mode != "":
+		_, err := fmt.Fprintln(cmd.OutOrStdout(), sanitizeDisplayText(res.Mode))
+		return err
+	case res.LegalHoldStatus != "":
+		_, err := fmt.Fprintln(cmd.OutOrStdout(), sanitizeDisplayText(res.LegalHoldStatus))
+		return err
+	default:
+		_, err := fmt.Fprintln(cmd.OutOrStdout(), "-")
+		return err
+	}
 }
 
 func writeS3ObjectLockTable(cmd *cobra.Command, res s3ObjectLockResult) error {

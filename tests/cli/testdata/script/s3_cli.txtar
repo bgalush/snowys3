@@ -85,7 +85,7 @@ stdout 'tree/one.txt'
 stdout 'tree/sub/two.txt'
 
 snowy s3 rm s3://s3dest/moved.txt
-stdout 'deleted s3://s3dest/moved.txt'
+stdout 'Deleted s3://s3dest/moved.txt\.'
 
 kill
 

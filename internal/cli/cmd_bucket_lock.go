@@ -30,15 +30,17 @@ func newBucketLockCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "lock",
 		Short: "Manage S3 Object Lock (WORM) configuration on a bucket",
-		Long:  "Inspect, enable, or set default retention for S3 Object Lock on a bucket via the Control Plane.",
+		Long:  "Inspect, enable, set default retention, or clear default retention for S3 Object Lock on a bucket via the Control Plane.",
 		Example: "  snowy bucket lock get backups\n" +
 			"  snowy bucket lock enable existing-versioned\n" +
-			"  snowy bucket lock set-default backups --mode GOVERNANCE --days 30",
+			"  snowy bucket lock set-default backups --mode GOVERNANCE --days 30\n" +
+			"  snowy bucket lock clear-default backups",
 	}
 	cmd.AddCommand(
 		newBucketLockGetCmd(),
 		newBucketLockEnableCmd(),
 		newBucketLockSetDefaultCmd(),
+		newBucketLockClearDefaultCmd(),
 	)
 	return cmd
 }
@@ -75,7 +77,8 @@ func newBucketLockEnableCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "enable <bucket>",
 		Short: "Enable S3 Object Lock on an existing versioned bucket",
-		Long:  "Enable S3 Object Lock (WORM) on an existing versioned cas or memory bucket via the Control Plane.",
+		Long: "Enable S3 Object Lock (WORM) on an existing versioned cas or memory bucket via the Control Plane.\n" +
+			"Preserves any existing default retention configuration if Object Lock is already enabled.",
 		Example: "  snowy bucket lock enable existing-versioned\n" +
 			"  snowy bucket lock enable existing-versioned -o json",
 		Args:              cobra.ExactArgs(1),
@@ -85,9 +88,19 @@ func newBucketLockEnableCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/lock"
+			var cur apiBucketLock
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &cur); err != nil {
+				return err
+			}
+			if cur.Enabled {
+				if cfg.Output == OutputTable && cfg.Quiet {
+					return nil
+				}
+				return renderBucketLockConfig(cmd, cfg.Output, cur)
+			}
 			payload := map[string]any{"enabled": true}
 			var res apiBucketLock
-			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/lock"
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPut, path, payload, &res); err != nil {
 				return err
 			}
@@ -102,14 +115,16 @@ func newBucketLockEnableCmd() *cobra.Command {
 func newBucketLockSetDefaultCmd() *cobra.Command {
 	var modeRaw string
 	var days, years int
+	var yes bool
 
 	cmd := &cobra.Command{
 		Use:   "set-default <bucket>",
 		Short: "Configure bucket-level default Object Lock retention",
 		Long: "Set a bucket's default Object Lock retention mode (GOVERNANCE or COMPLIANCE) and\n" +
-			"retention duration (--days or --years) via the Control Plane.",
+			"retention duration (--days or --years) via the Control Plane. Irreversible COMPLIANCE\n" +
+			"retention requires interactive confirmation or -y/--yes.",
 		Example: "  snowy bucket lock set-default backups --mode GOVERNANCE --days 30\n" +
-			"  snowy bucket lock set-default archive --mode COMPLIANCE --years 7 -o json",
+			"  snowy bucket lock set-default archive --mode COMPLIANCE --years 7 -y -o json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -125,6 +140,12 @@ func newBucketLockSetDefaultCmd() *cobra.Command {
 			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {
 				return err
+			}
+			if mode == storage.RetentionModeCompliance {
+				prompt := fmt.Sprintf("Set irreversible COMPLIANCE default retention on bucket %q?", args[0])
+				if err := ConfirmDestructive(cmd, yes, prompt); err != nil {
+					return err
+				}
 			}
 			payload := map[string]any{
 				"enabled":           true,
@@ -145,8 +166,44 @@ func newBucketLockSetDefaultCmd() *cobra.Command {
 	cmd.Flags().StringVar(&modeRaw, "mode", "", "Default retention mode: GOVERNANCE or COMPLIANCE")
 	cmd.Flags().IntVar(&days, "days", 0, "Default retention period in days (mutually exclusive with --years)")
 	cmd.Flags().IntVar(&years, "years", 0, "Default retention period in years (mutually exclusive with --days)")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm irreversible COMPLIANCE default retention without interactive prompt")
 	_ = cmd.RegisterFlagCompletionFunc("mode", completeObjectLockModes)
 	return cmd
+}
+
+func newBucketLockClearDefaultCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "clear-default <bucket>",
+		Short: "Clear bucket-level default Object Lock retention",
+		Long:  "Clear a bucket's default Object Lock retention rule while keeping Object Lock enabled via PUT /snowy/api/v1/buckets/{bucket}/lock.",
+		Example: "  snowy bucket lock clear-default backups\n" +
+			"  snowy bucket lock clear-default backups -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, client, err := authenticatedClient(cmd)
+			if err != nil {
+				return err
+			}
+			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/lock"
+			var cur apiBucketLock
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &cur); err != nil {
+				return err
+			}
+			if !cur.Enabled {
+				return usageErrorf("Object Lock is not enabled on bucket %q", args[0])
+			}
+			payload := map[string]any{"enabled": true}
+			var res apiBucketLock
+			if _, err := client.DoJSON(cmd.Context(), http.MethodPut, path, payload, &res); err != nil {
+				return err
+			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				return nil
+			}
+			return renderBucketLockConfig(cmd, cfg.Output, res)
+		},
+	}
 }
 
 func buildAPIDefaultRetention(mode storage.LockMode, hasDays bool, days int, hasYears bool, years int) (*apiBucketLockDefaultRetention, error) {
@@ -178,13 +235,9 @@ func renderBucketLockConfig(cmd *cobra.Command, format OutputFormat, res apiBuck
 	if isQuiet(cmd) {
 		return nil
 	}
-	enabledLabel := "disabled"
-	if res.Enabled {
-		enabledLabel = "enabled"
-	}
 	pairs := [][2]string{
 		{"BUCKET", sanitizeDisplayText(res.Bucket)},
-		{"OBJECT_LOCK", enabledLabel},
+		{"OBJECT_LOCK", strconv.FormatBool(res.Enabled)},
 	}
 	if res.DefaultRetention != nil && res.DefaultRetention.Mode != "" {
 		pairs = append(pairs, [2]string{"DEFAULT_MODE", sanitizeDisplayText(string(res.DefaultRetention.Mode))})
@@ -195,7 +248,7 @@ func renderBucketLockConfig(cmd *cobra.Command, format OutputFormat, res apiBuck
 			pairs = append(pairs, [2]string{"DEFAULT_YEARS", strconv.Itoa(res.DefaultRetention.Years)})
 		}
 	} else {
-		pairs = append(pairs, [2]string{"DEFAULT_RETENTION", "none"})
+		pairs = append(pairs, [2]string{"DEFAULT_RETENTION", "-"})
 	}
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), pairs)
 }
