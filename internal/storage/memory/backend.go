@@ -149,6 +149,16 @@ func (b *Backend) WriterGate() *sqlitex.WriterGate {
 	return b.gate
 }
 
+// CommittedMemoryBytes returns total committed RAM bytes currently held by memory bucket blobs.
+func (b *Backend) CommittedMemoryBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.globalMemUsed
+}
+
 func (b *Backend) snapshotFn(bucketName string) func(context.Context) (quota.Snapshot, error) {
 	return func(context.Context) (quota.Snapshot, error) {
 		b.mu.Lock()

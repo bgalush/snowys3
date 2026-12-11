@@ -12,6 +12,7 @@ import (
 
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/vectors"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 )
@@ -352,6 +353,7 @@ func DeleteBucketWithOptions(ctx context.Context, name string, opts DeleteBucket
 			return mapBucketStorageError(err)
 		}
 		if handled {
+			dropBucketVectorIndexes(ctx, svc, bkt)
 			notifyBucketDeleted(svc, bkt.Name)
 			return nil
 		}
@@ -364,13 +366,48 @@ func DeleteBucketWithOptions(ctx context.Context, name string, opts DeleteBucket
 		if err := deleteAllBucketObjects(ctx, svc.Store, bkt.Name, opts.BypassGovernance); err != nil {
 			return mapBucketStorageError(err)
 		}
+	} else if svc.Vectors != nil {
+		hasVectors, err := svc.Vectors.BucketHasVectors(ctx, bucketVectorRef(bkt))
+		if err != nil {
+			return fmt.Errorf("check bucket %q vector indexes: %w", bkt.Name, err)
+		}
+		if hasVectors {
+			return mapBucketStorageError(storage.ErrBucketNotEmpty)
+		}
 	}
 
 	if err := svc.Store.DeleteBucket(ctx, bkt.Name); err != nil {
 		return mapBucketStorageError(err)
 	}
+	dropBucketVectorIndexes(ctx, svc, bkt)
 	notifyBucketDeleted(svc, bkt.Name)
 	return nil
+}
+
+func bucketVectorRef(bkt storage.Bucket) vectors.BucketRef {
+	return vectors.BucketRef{
+		ID:          bkt.ID,
+		Name:        bkt.Name,
+		StorageType: bkt.StorageType,
+	}
+}
+
+func dropBucketVectorIndexes(ctx context.Context, svc *services.Services, bkt storage.Bucket) {
+	if svc == nil || svc.Vectors == nil {
+		return
+	}
+	if err := svc.Vectors.CleanupDeletedBucket(ctx, bucketVectorRef(bkt)); err != nil {
+		logger := svc.Logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.ErrorContext(ctx, "drop bucket vector indexes after bucket deletion failed; orphaned persistent indexes will be pruned on restore reconciliation",
+			"bucket", bkt.Name,
+			"bucket_id", bkt.ID,
+			"storage_type", string(bkt.StorageType),
+			"error", err,
+		)
+	}
 }
 
 func abortAllBucketMultipartUploads(ctx context.Context, store *storage.Store, bucketName string) error {

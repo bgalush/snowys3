@@ -39,17 +39,25 @@ type versionMarker struct {
 
 // VersionMarkerDirs returns the deduplicated list of active storage directories
 // that hold .snowy-layout-version markers: DBDir, CASDir, BucketsDir, plus
-// DataDir when DataDir is non-empty and either already exists or is an ancestor
-// of at least one configured storage directory.
+// VectorsDir when VectorsDir already exists on disk, and DataDir when DataDir
+// is non-empty and either already exists or is an ancestor of at least one
+// active configured storage directory.
 func (d Dirs) VersionMarkerDirs() []string {
-	candidates := make([]string, 0, 4)
+	vectorsClean := ""
+	if trimmedVectors := strings.TrimSpace(d.VectorsDir); trimmedVectors != "" {
+		vectorsClean = filepath.Clean(trimmedVectors)
+	}
+	vectorsExists := vectorsClean != "" && dirExists(vectorsClean)
+
+	candidates := make([]string, 0, 5)
 	if trimmedData := strings.TrimSpace(d.DataDir); trimmedData != "" {
 		cleanData := filepath.Clean(trimmedData)
 		if dirExists(cleanData) ||
 			isAncestorDir(cleanData, d.DBDir) ||
 			isAncestorDir(cleanData, d.CASDir) ||
 			isAncestorDir(cleanData, d.BucketsDir) ||
-			isAncestorDir(cleanData, d.BackupDir) {
+			isAncestorDir(cleanData, d.BackupDir) ||
+			(vectorsExists && isAncestorDir(cleanData, vectorsClean)) {
 			candidates = append(candidates, cleanData)
 		}
 	}
@@ -57,6 +65,9 @@ func (d Dirs) VersionMarkerDirs() []string {
 		if trimmed := strings.TrimSpace(dir); trimmed != "" {
 			candidates = append(candidates, filepath.Clean(trimmed))
 		}
+	}
+	if vectorsExists {
+		candidates = append(candidates, vectorsClean)
 	}
 
 	seen := make(map[string]struct{}, len(candidates))
@@ -74,8 +85,8 @@ func (d Dirs) VersionMarkerDirs() []string {
 // ValidateVersion checks any existing .snowy-layout-version markers across the
 // configured storage directories without creating or modifying files.
 func (d Dirs) ValidateVersion() error {
-	seen := make(map[string]struct{}, 4)
-	for _, dir := range []string{d.DataDir, d.DBDir, d.CASDir, d.BucketsDir} {
+	seen := make(map[string]struct{}, 5)
+	for _, dir := range []string{d.DataDir, d.DBDir, d.CASDir, d.BucketsDir, d.VectorsDir} {
 		trimmed := strings.TrimSpace(dir)
 		if trimmed == "" {
 			continue

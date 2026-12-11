@@ -1,0 +1,107 @@
+# End-to-end testscript for `snowy bucket vectors` CLI subcommands,
+# lazy `--vectors-dir` persistence, ephemeral `memory` bucket vector indexes,
+# metadata pre-filtering, `max-distance`, DeleteBucket guards, and completions.
+
+# 1. Start server with custom --vectors-dir on dynamic $PORT.
+exec snowy-bin serve --dev --data-dir=$WORK/data --vectors-dir=$WORK/custom-vectors --listen=127.0.0.1:$PORT --bootstrap-admin-username=admin --bootstrap-admin-password=supersecretpass &
+waitready http://127.0.0.1:$PORT
+
+snowy login --addr=http://127.0.0.1:$PORT --username=admin --password=supersecretpass
+
+# 2. Create a CAS bucket and a memory bucket; vectors.sqlite must stay lazy.
+snowy bucket create docs --type=cas
+snowy bucket create scratch --type=memory
+! exists $WORK/custom-vectors/vectors.sqlite
+
+# 3. Create and query an ephemeral vector index on the memory bucket (zero disk writes).
+snowy bucket vectors index create scratch --dimension 3 --metric cosine
+stdout 'NAME\s+default'
+! exists $WORK/custom-vectors/vectors.sqlite
+
+snowy bucket vectors put scratch --key mem-1 --vector '[1, 0, 0]' --metadata '{"env":"dev"}'
+stdout 'UPserted|Upserted|1'
+
+snowy bucket vectors query scratch --vector '[1, 0, 0]' --top-k 5 -o json
+stdout '"key": "mem-1"'
+stdout '"env": "dev"'
+
+# 4. Create default and named indexes on persistent CAS bucket (lazily creates vectors.sqlite + layout marker).
+snowy bucket vectors index create docs --dimension 3 --metric cosine --non-filterable-key raw_text
+exists $WORK/custom-vectors/vectors.sqlite
+exists $WORK/custom-vectors/.snowy-layout-version
+
+snowy bucket vectors index create docs --index v2 --dimension 3 --metric euclidean -o json
+stdout '"name": "v2"'
+stdout '"distance_metric": "euclidean"'
+
+# Duplicate index creation fails with 409 conflict.
+! snowy bucket vectors index create docs --dimension 3 --metric cosine
+stderr 'already exists|409|conflict'
+
+# List indexes in table, json, and quiet modes.
+snowy bucket vectors index list docs -q
+stdout '^default$'
+stdout '^v2$'
+
+snowy bucket vectors index list docs -o json
+stdout '"name": "default"'
+stdout '"name": "v2"'
+
+# 5. Upsert vectors from JSONL file and inline flags.
+snowy bucket vectors put docs -f vectors.jsonl
+snowy bucket vectors put docs --key 'docs/notes.md#0' --vector '[0, 0, 1]' --metadata '{"category":"notes","approved":1}' --object-key docs/notes.md
+
+# Verify index get reports vector_count = 4.
+snowy bucket vectors index get docs -o json
+stdout '"vector_count": 4'
+
+# 6. Get and list vectors (with --prefix and -q).
+snowy bucket vectors get docs --key 'docs/q4.pdf#0' -o json
+stdout '"key": "docs/q4.pdf#0"'
+stdout '"category": "tax"'
+stdout '"raw_text": "Q4 tax return summary"'
+
+snowy bucket vectors list docs --prefix docs/q4.pdf -q
+stdout '^docs/q4\.pdf#0$'
+stdout '^docs/q4\.pdf#1$'
+! stdout 'docs/notes\.md#0'
+
+# 7. Query with metadata pre-filter (strict bool vs int + literal $startsWith) and max-distance.
+snowy bucket vectors query docs --vector '[1, 0, 0]' --top-k 10 --max-distance 0.5 --filter '{"$and":[{"category":"tax"},{"approved":true},{"path":{"$startsWith":"2026/"}}]}' -o json
+stdout '"key": "docs/q4.pdf#0"'
+! stdout 'docs/q4.pdf#1'
+! stdout 'docs/notes.md#0'
+! stdout 'docs/other.pdf#0'
+
+# Filtering on non_filterable_metadata_keys fails with 422.
+! snowy bucket vectors query docs --vector '[1, 0, 0]' --filter '{"raw_text":"Q4"}'
+stderr 'non-filterable|non_filterable|422|validation'
+
+# 8. Non-force DeleteBucket rejects bucket with >0 vectors.
+! snowy bucket delete docs -y
+stderr 'not empty|BucketNotEmpty|409'
+
+# 9. Delete vectors (via rm alias) and verify index delete requires -y in non-TTY.
+snowy bucket vectors rm docs --key 'docs/q4.pdf#0' --key 'docs/q4.pdf#1' --key 'docs/other.pdf#0' --key 'docs/notes.md#0'
+snowy bucket vectors index get docs -o json
+stdout '"vector_count": 0'
+
+! snowy bucket vectors index delete docs
+stderr '-y'
+
+snowy bucket vectors index rm docs -y
+! snowy bucket vectors index get docs
+stderr 'not found|404'
+
+# Remaining empty index v2 auto-drops on non-force bucket delete.
+snowy bucket delete docs -y
+
+# 10. Verify enum shell completions for --metric.
+snowy __complete bucket vectors index create docs --metric ''
+stdout 'cosine'
+stdout 'euclidean'
+
+-- vectors.jsonl --
+{"key":"docs/q4.pdf#0","vector":[1.0,0.0,0.0],"object_key":"docs/q4.pdf","metadata":{"category":"tax","approved":true,"path":"2026/q4.pdf","raw_text":"Q4 tax return summary"}}
+{"key":"docs/q4.pdf#1","vector":[0.0,1.0,0.0],"object_key":"docs/q4.pdf","metadata":{"category":"tax","approved":true,"path":"2026/q4-p2.pdf","raw_text":"Appendix"}}
+{"key":"docs/other.pdf#0","vector":[0.99,0.1,0.0],"object_key":"docs/other.pdf","metadata":{"category":"tax","approved":true,"path":"2026_other/file.pdf"}}

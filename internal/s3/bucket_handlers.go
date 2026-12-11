@@ -13,6 +13,7 @@ import (
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/vectors"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 )
@@ -175,8 +176,40 @@ func (rc *requestContext) handleDeleteBucket() error {
 	if err := s3auth.CanDeleteBucket(rc.ctx(), cred, &bkt); err != nil {
 		return err
 	}
+	vecRef := vectors.BucketRef{
+		ID:          bkt.ID,
+		Name:        bkt.Name,
+		StorageType: bkt.StorageType,
+	}
+	if rc.svc.Vectors != nil {
+		hasVectors, err := rc.svc.Vectors.BucketHasVectors(rc.ctx(), vecRef)
+		if err != nil {
+			return err
+		}
+		if hasVectors {
+			return storage.ErrBucketNotEmpty
+		}
+	}
 	if err := rc.svc.Store.DeleteBucket(rc.ctx(), bkt.Name); err != nil {
 		return err
+	}
+	if rc.svc.Vectors != nil {
+		if dropErr := rc.svc.Vectors.CleanupDeletedBucket(rc.ctx(), vecRef); dropErr != nil {
+			logger := rc.h.cfg.Logger
+			if logger == nil && rc.svc != nil {
+				logger = rc.svc.Logger
+			}
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.ErrorContext(rc.ctx(), "drop bucket vector indexes after bucket deletion failed; orphaned persistent indexes will be pruned on restore reconciliation",
+				"request_id", rc.reqID,
+				"bucket", bkt.Name,
+				"bucket_id", bkt.ID,
+				"storage_type", string(bkt.StorageType),
+				"error", dropErr,
+			)
+		}
 	}
 
 	rc.svc.NotifyBucketDeleted(bkt.Name)

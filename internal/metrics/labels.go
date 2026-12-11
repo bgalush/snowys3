@@ -165,6 +165,22 @@ const (
 	WebhookDeliveryOther     = "other"
 )
 
+// Bounded vector query distance metric label values.
+const (
+	VectorMetricCosine    = "cosine"
+	VectorMetricEuclidean = "euclidean"
+	VectorMetricOther     = "other"
+)
+
+// Bounded vector mutation operation label values.
+const (
+	VectorMutationCreateIndex = "create_index"
+	VectorMutationDeleteIndex = "delete_index"
+	VectorMutationPut         = "put"
+	VectorMutationDelete      = "delete"
+	VectorMutationOther       = "other"
+)
+
 var httpDurationBuckets = []float64{
 	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
 }
@@ -441,5 +457,31 @@ func normalizeWebhookDeliveryStatus(status string) string {
 		return status
 	default:
 		return WebhookDeliveryOther
+	}
+}
+
+func normalizeVectorMetric(metric string) string {
+	switch strings.ToLower(strings.TrimSpace(metric)) {
+	case VectorMetricCosine:
+		return VectorMetricCosine
+	case VectorMetricEuclidean:
+		return VectorMetricEuclidean
+	default:
+		return VectorMetricOther
+	}
+}
+
+func normalizeVectorMutation(op string) string {
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case VectorMutationCreateIndex:
+		return VectorMutationCreateIndex
+	case VectorMutationDeleteIndex:
+		return VectorMutationDeleteIndex
+	case VectorMutationPut:
+		return VectorMutationPut
+	case VectorMutationDelete:
+		return VectorMutationDelete
+	default:
+		return VectorMutationOther
 	}
 }

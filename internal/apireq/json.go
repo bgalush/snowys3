@@ -28,6 +28,17 @@ func DecodeStrictJSON[T any](r *web.Request, maxBytes int64, allowEmpty bool) (T
 		var err error
 		raw, err = io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
 		if err != nil {
+			var webErr *web.Error
+			if errors.As(err, &webErr) {
+				if webErr.Status == http.StatusRequestEntityTooLarge {
+					return zero, web.Errorf(http.StatusRequestEntityTooLarge, "Request body exceeds maximum size of %d bytes.", maxBytes)
+				}
+				return zero, webErr
+			}
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				return zero, web.Errorf(http.StatusRequestEntityTooLarge, "Request body exceeds maximum size of %d bytes.", maxBytes)
+			}
 			return zero, web.Errorf(http.StatusBadRequest, "Failed to read request body.")
 		}
 	}

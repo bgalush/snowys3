@@ -102,6 +102,7 @@ type serveFlagValues struct {
 	casDir                     string
 	bucketsDir                 string
 	backupDir                  string
+	vectorsDir                 string
 	defaultBucketType          string
 	workerConcurrency          int
 	watch                      string
@@ -175,6 +176,7 @@ func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.casDir, "cas-dir", "", "CAS blob directory override (SNOWY_SERVER_CAS_DIR)")
 	fs.StringVar(&f.bucketsDir, "buckets-dir", "", "Filetree buckets directory override (SNOWY_SERVER_BUCKETS_DIR)")
 	fs.StringVar(&f.backupDir, "backup-dir", "", "SQLite backup directory override (SNOWY_SERVER_BACKUP_DIR)")
+	fs.StringVar(&f.vectorsDir, "vectors-dir", "", "Persistent vector index directory override (SNOWY_SERVER_VECTORS_DIR)")
 	fs.StringVar(&f.defaultBucketType, "default-bucket-type", "", "Default bucket type: cas, filetree, or memory (SNOWY_SERVER_DEFAULT_BUCKET_TYPE)")
 	fs.IntVar(&f.workerConcurrency, "worker-concurrency", DefaultWorkerConcurrency, "Background queue worker concurrency (SNOWY_SERVER_WORKER_CONCURRENCY)")
 	fs.StringVar(&f.watch, "watch", "", "Live-watch filetree buckets: '*', bucket name, or comma-separated names (SNOWY_SERVER_WATCH)")
@@ -270,6 +272,7 @@ func ResolveServeConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (string,
 		casDir:                     str("cas-dir"),
 		bucketsDir:                 str("buckets-dir"),
 		backupDir:                  str("backup-dir"),
+		vectorsDir:                 str("vectors-dir"),
 		defaultBucketType:          str("default-bucket-type"),
 		workerConcurrency:          intVal("worker-concurrency"),
 		watch:                      str("watch"),
@@ -520,6 +523,7 @@ func (r *serveFlagResolver) resolveCoreFlags(flags *serveFlagValues) {
 	cfg.Storage.CASDir, _ = r.stringVal("cas-dir", "SNOWY_SERVER_CAS_DIR", flags.casDir, "", false)
 	cfg.Storage.BucketsDir, _ = r.stringVal("buckets-dir", "SNOWY_SERVER_BUCKETS_DIR", flags.bucketsDir, "", false)
 	cfg.Storage.BackupDir, _ = r.stringVal("backup-dir", "SNOWY_SERVER_BACKUP_DIR", flags.backupDir, "", false)
+	cfg.Storage.VectorsDir, _ = r.stringVal("vectors-dir", "SNOWY_SERVER_VECTORS_DIR", flags.vectorsDir, "", false)
 
 	defaultBucketFallback := "cas"
 	if cfg.Dev {
@@ -1041,6 +1045,7 @@ type restoreFlagValues struct {
 	casDir       string
 	bucketsDir   string
 	backupDir    string
+	vectorsDir   string
 	yes          bool
 	logLevel     string
 	logFormat    string
@@ -1055,12 +1060,41 @@ func (f *restoreFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.casDir, "cas-dir", "", "CAS blob directory override (SNOWY_SERVER_CAS_DIR)")
 	fs.StringVar(&f.bucketsDir, "buckets-dir", "", "Filetree buckets directory override (SNOWY_SERVER_BUCKETS_DIR)")
 	fs.StringVar(&f.backupDir, "backup-dir", "", "SQLite backup directory override (SNOWY_SERVER_BACKUP_DIR)")
+	fs.StringVar(&f.vectorsDir, "vectors-dir", "", "Persistent vector index directory override (SNOWY_SERVER_VECTORS_DIR)")
 	fs.BoolVarP(&f.yes, "yes", "y", false, "Confirm restore without interactive prompt")
 	fs.StringVar(&f.logLevel, "log-level", DefaultLogLevel, "Diagnostic stderr log level: debug, info, warn, or error (SNOWY_SERVER_LOG_LEVEL)")
 	fs.StringVar(&f.logFormat, "log-format", bootstrap.LogFormatJSON, "Diagnostic stderr log format: json or text (SNOWY_SERVER_LOG_FORMAT)")
 	fs.StringVar(&f.auditLevel, "audit-level", string(audit.LevelMutations), "Audit log scope: off, control, mutations, or all (SNOWY_SERVER_AUDIT_LEVEL)")
 	fs.StringVar(&f.auditLogPath, "audit-log-path", "", "Dedicated JSONL audit log file path for recording the restore system_mutation event (SNOWY_SERVER_AUDIT_LOG_PATH)")
 	fs.BoolVar(&f.auditStdout, "audit-stdout", false, "Emit restore system_mutation audit JSONL event to stdout (SNOWY_SERVER_AUDIT_STDOUT)")
+}
+
+// ResolveRestoreConfigFromFlags reads parsed flag values from fs and resolves
+// `snowy restore` configuration in strict flag > env > default order.
+func ResolveRestoreConfigFromFlags(fs *pflag.FlagSet, snapshotFile string, lookup func(string) (string, bool)) (RestoreConfig, error) {
+	str := func(name string) string {
+		v, _ := fs.GetString(name)
+		return v
+	}
+	boolean := func(name string) bool {
+		v, _ := fs.GetBool(name)
+		return v
+	}
+	flags := restoreFlagValues{
+		dataDir:      str("data-dir"),
+		dbDir:        str("db-dir"),
+		casDir:       str("cas-dir"),
+		bucketsDir:   str("buckets-dir"),
+		backupDir:    str("backup-dir"),
+		vectorsDir:   str("vectors-dir"),
+		yes:          boolean("yes"),
+		logLevel:     str("log-level"),
+		logFormat:    str("log-format"),
+		auditLevel:   str("audit-level"),
+		auditLogPath: str("audit-log-path"),
+		auditStdout:  boolean("audit-stdout"),
+	}
+	return ResolveRestoreConfig(fs, &flags, snapshotFile, lookup)
 }
 
 // ResolveRestoreConfig resolves split-volume flags and SNOWY_SERVER_* env vars for `snowy restore`.
@@ -1085,6 +1119,7 @@ func ResolveRestoreConfig(fs *pflag.FlagSet, flags *restoreFlagValues, snapshotF
 		CASDir:     pick("cas-dir", "SNOWY_SERVER_CAS_DIR", flags.casDir, ""),
 		BucketsDir: pick("buckets-dir", "SNOWY_SERVER_BUCKETS_DIR", flags.bucketsDir, ""),
 		BackupDir:  pick("backup-dir", "SNOWY_SERVER_BACKUP_DIR", flags.backupDir, ""),
+		VectorsDir: pick("vectors-dir", "SNOWY_SERVER_VECTORS_DIR", flags.vectorsDir, ""),
 	})
 	if err != nil {
 		return RestoreConfig{}, err

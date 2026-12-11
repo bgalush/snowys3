@@ -5,6 +5,7 @@ import (
 
 	"github.com/bgalush/snowys3/internal/s3auth"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/vectors"
 	"github.com/bgalush/snowys3/models"
 )
 
@@ -156,6 +157,7 @@ func (rc *requestContext) handleDeleteObject() error {
 		return err
 	}
 	rc.emitObjectRemovedNotification(bkt, rc.target.Key, reqVersionID, out)
+	rc.enqueueVectorObjectDeleted(bkt, rc.target.Key, reqVersionID, out)
 	if out.DeleteMarker {
 		rc.w.Header().Set("x-amz-delete-marker", "true")
 	}
@@ -165,6 +167,21 @@ func (rc *requestContext) handleDeleteObject() error {
 	}
 	rc.w.WriteHeader(http.StatusNoContent)
 	return nil
+}
+
+func (rc *requestContext) enqueueVectorObjectDeleted(bkt storage.Bucket, key, reqVersionID string, out storage.DeleteObjectOutput) {
+	if rc.svc == nil || rc.svc.VectorCleaner == nil || !out.Deleted || out.DeleteMarker {
+		return
+	}
+	versionID := out.VersionID
+	if versionID == "" {
+		versionID = reqVersionID
+	}
+	rc.svc.VectorCleaner.EnqueueObjectDeleted(vectors.BucketRef{
+		ID:          bkt.ID,
+		Name:        bkt.Name,
+		StorageType: bkt.StorageType,
+	}, key, versionID)
 }
 
 func (rc *requestContext) handleCopyObject() error {

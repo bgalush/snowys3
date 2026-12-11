@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/bgalush/snowys3/database/migrations"
+	"github.com/bgalush/snowys3/internal/storage/layout"
 )
 
 const maxFKViolationSamples = 5
@@ -42,6 +43,26 @@ func validateOptions(opts Options) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("snapshot path %s is not a regular file", opts.SnapshotFile)
 	}
+	return validateOptionalVectorsDB(opts.Dirs)
+}
+
+func validateOptionalVectorsDB(dirs layout.Dirs) error {
+	if strings.TrimSpace(dirs.VectorsDir) == "" {
+		return nil
+	}
+	vecDBPath := dirs.VectorsDBPath()
+	for _, path := range []string{vecDBPath, vecDBPath + "-wal", vecDBPath + "-shm"} {
+		info, err := os.Lstat(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("stat vectors database path %s: %w", path, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("vectors database path %s is not a regular file", path)
+		}
+	}
 	return nil
 }
 
@@ -71,10 +92,30 @@ func validateStagedSnapshot(ctx context.Context, stagedPath string) (int, error)
 	return snapVersion, nil
 }
 
+func verifyStagedVectorsIntegrity(ctx context.Context, stagedPath string) error {
+	conn, err := sql.Open("sqlite", sqliteLiveBackupDSN(stagedPath))
+	if err != nil {
+		return fmt.Errorf("validate vectors database: open sqlite: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if err := verifyIntegrityCheckForPhase(ctx, conn, "validate vectors database"); err != nil {
+		return err
+	}
+	if err := conn.Close(); err != nil {
+		return fmt.Errorf("validate vectors database: close sqlite: %w", err)
+	}
+	return nil
+}
+
 func verifyIntegrityCheck(ctx context.Context, conn *sql.DB) error {
+	return verifyIntegrityCheckForPhase(ctx, conn, "validate snapshot")
+}
+
+func verifyIntegrityCheckForPhase(ctx context.Context, conn *sql.DB, phase string) error {
 	rows, err := conn.QueryContext(ctx, "PRAGMA integrity_check")
 	if err != nil {
-		return fmt.Errorf("validate snapshot: integrity check failed: %w", err)
+		return fmt.Errorf("%s: integrity check failed: %w", phase, err)
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -82,15 +123,15 @@ func verifyIntegrityCheck(ctx context.Context, conn *sql.DB) error {
 	for rows.Next() {
 		var line string
 		if err := rows.Scan(&line); err != nil {
-			return fmt.Errorf("validate snapshot: read integrity check result: %w", err)
+			return fmt.Errorf("%s: read integrity check result: %w", phase, err)
 		}
 		results = append(results, line)
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("validate snapshot: integrity check failed: %w", err)
+		return fmt.Errorf("%s: integrity check failed: %w", phase, err)
 	}
 	if len(results) != 1 || results[0] != "ok" {
-		return fmt.Errorf("validate snapshot: PRAGMA integrity_check failed: %s", strings.Join(results, "; "))
+		return fmt.Errorf("%s: PRAGMA integrity_check failed: %s", phase, strings.Join(results, "; "))
 	}
 	return nil
 }

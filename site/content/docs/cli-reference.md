@@ -36,7 +36,7 @@ Top-level commands are organized into five help groups:
 - **S3 Data Plane:** `s3`
 - **Utilities:** `completion`, `version`
 
-All `snowy bucket` subcommands (including `versioning`, `lifecycle`, `lock`, `encryption`, `public-access-block`, `website`, `notification`, `grant`, and `scan`) authenticate uniformly with Control-Plane Bearer tokens (`--token` / `SNOWY_TOKEN` / profile), while `snowy s3` authenticates with S3 SigV4 credentials.
+All `snowy bucket` subcommands (including `versioning`, `lifecycle`, `lock`, `encryption`, `public-access-block`, `website`, `notification`, `vectors`, `grant`, and `scan`) authenticate uniformly with Control-Plane Bearer tokens (`--token` / `SNOWY_TOKEN` / profile), while `snowy s3` authenticates with S3 SigV4 credentials.
 
 ### Precedence
 
@@ -138,6 +138,22 @@ All `snowy bucket` subcommands authenticate via Control-Plane Bearer tokens.
 | `snowy bucket grant list <bucket>` | List collaborator grants on a bucket. |
 | `snowy bucket grant set <bucket> <user> --permissions read,write,delete,list,manage` | Grant or replace a principal's permissions on a bucket. |
 | `snowy bucket grant delete <bucket> <user> [-y]` *(alias: `rm`)* | Revoke a principal's grant on a bucket. |
+
+### Bucket Vector Indexes (`snowy bucket vectors`)
+
+Manage per-bucket pure-Go `sqlite-vec` vector indexes and similarity queries via the Control Plane (Bearer auth). All commands default `--index` to `default`; see [Vector Indexes](../vector-indexes/) for full storage, RBAC, and pre-filter semantics.
+
+| Command | Description |
+| :--- | :--- |
+| `snowy bucket vectors index create <bucket> --dimension <1..4096> [--index default] [--metric cosine\|euclidean] [--non-filterable-key <key>...]` | Create a named `float32` vector index on a `cas`, `filetree`, or `memory` bucket (`admin`, owner, or `manage` grant). |
+| `snowy bucket vectors index list <bucket> [--limit N] [--cursor <cur>]` *(alias: `ls`)* | List vector indexes on a bucket (auto-paginates unless `--limit`/`--cursor` is set; `-q` prints bare index names). |
+| `snowy bucket vectors index get <bucket> [index] [--index default]` | Show index schema, non-filterable keys, and `vector_count` (`table`, `json`, or `yaml`). |
+| `snowy bucket vectors index delete <bucket> [index] [--index default] [-y]` *(alias: `rm`)* | Permanently delete a vector index and all its vectors (`-y` required in non-interactive mode). |
+| `snowy bucket vectors put <bucket> [--index default] (-f/--file <path\|-> \| --key <k> --vector '[...]' [--metadata '{...}'] [--object-key <k>] [--version-id <id>] [--content-hash <h>])` | Upsert vectors inline or from JSON (`{"items":[...]}`, `[...]`, `{...}`) or JSONL (`-f -` for stdin), auto-chunking batches of up to `500` items. |
+| `snowy bucket vectors get <bucket> [key...] [--index default] [--key <k>...] [--return-vector] [--return-metadata=true\|false]` | Fetch vector items by key (repeatable `--key` and/or positional arguments; auto-chunks `> 100` keys). |
+| `snowy bucket vectors list <bucket> [--index default] [--prefix <p>] [--limit N] [--cursor <cur>] [--return-metadata]` *(alias: `ls`)* | List stored vector keys ordered by key (auto-paginates unless `--limit`/`--cursor` is set; `-q` prints bare keys). |
+| `snowy bucket vectors delete <bucket> [key...] [--index default] [--key <k>...]` *(alias: `rm`)* | Delete vector items by key (repeatable `--key` and/or positional arguments; auto-chunks `> 100` keys). |
+| `snowy bucket vectors query <bucket> [--index default] (--vector '[...]' \| --vector-file <path\|->) [--top-k 10] [--max-distance <d>] [--filter '{...}'] [--return-distance=true\|false] [--return-metadata=true\|false] [--return-vector]` | Run a top-K similarity query with optional AWS-aligned JSON metadata pre-filter and distance cutoff (`-q` prints matching keys). |
 
 ### Encryption Key Rotation (`snowy encryption`)
 
@@ -308,6 +324,12 @@ snowy encryption rotate -o json
 # Compute deterministic PII HMAC tokens offline for searching --audit-redact-pii=hmac logs
 snowy audit hash hr/alice-passport.pdf --master-key-file /etc/snowy/master-key
 printf "hr/alice-passport.pdf\n203.0.113.42\n" | SNOWY_SERVER_MASTER_KEY_FILE=/etc/snowy/master-key snowy audit hash --stdin
+
+# Create a per-bucket vector index, bulk-upsert JSONL embeddings, and run a filtered similarity query
+snowy bucket vectors index create docs --dimension 768 --metric cosine
+snowy bucket vectors put docs -f ./embeddings.jsonl
+snowy bucket vectors query docs --vector-file ./query.json --top-k 5 --max-distance 0.35 --filter '{"category":"tax"}' -o json
+snowy bucket vectors index delete docs default -y
 ```
 
 ---
@@ -327,4 +349,4 @@ source <(snowy completion zsh)
 snowy completion fish | source
 ```
 
-Dynamic tab completion covers local profiles (`profile get|use|update|delete`, `--profile`), Control-Plane resources (`bucket`, `user`, `key`, `token`, `webhook`, `backup`), all enum flags (`-o/--output`, `--type`, `--access`, `--role`, `--kind`, `--method`, `--permissions`, `--probe`, `--log-*`, `--audit-*`), and `snowy s3` `s3://` buckets and object prefixes—all with a built-in `1s` timeout so unreachable servers never stall your shell prompt.
+Dynamic tab completion covers local profiles (`profile get|use|update|delete`, `--profile`), Control-Plane resources (`bucket`, `bucket vectors index`, `user`, `key`, `token`, `webhook`, `backup`), all enum flags (`-o/--output`, `--type`, `--access`, `--role`, `--kind`, `--method`, `--permissions`, `--probe`, `--metric`, `--log-*`, `--audit-*`), and `snowy s3` `s3://` buckets and object prefixes—all with a built-in `1s` timeout so unreachable servers never stall your shell prompt.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
@@ -21,6 +22,7 @@ type Options struct {
 	CASDir     string
 	BucketsDir string
 	BackupDir  string
+	VectorsDir string
 }
 
 // Dirs holds canonical absolute paths for all SnowyS3 storage subtrees.
@@ -30,6 +32,7 @@ type Dirs struct {
 	CASDir     string
 	BucketsDir string
 	BackupDir  string
+	VectorsDir string
 }
 
 // Resolve canonicalizes DataDir and split-volume override paths via filepath.Abs.
@@ -64,12 +67,18 @@ func Resolve(opts Options) (Dirs, error) {
 		return Dirs{}, fmt.Errorf("resolve backup dir: %w", err)
 	}
 
+	vectorsDir, err := resolveSubdir(opts.VectorsDir, absData, "vectors")
+	if err != nil {
+		return Dirs{}, fmt.Errorf("resolve vectors dir: %w", err)
+	}
+
 	return Dirs{
 		DataDir:    absData,
 		DBDir:      dbDir,
 		CASDir:     casDir,
 		BucketsDir: bucketsDir,
 		BackupDir:  backupDir,
+		VectorsDir: vectorsDir,
 	}, nil
 }
 
@@ -94,6 +103,10 @@ func (d Dirs) CASBlobsDir() string {
 
 func (d Dirs) CASStagingDir() string {
 	return filepath.Join(d.CASDir, "staging")
+}
+
+func (d Dirs) VectorsDBPath() string {
+	return filepath.Join(d.VectorsDir, "vectors.sqlite")
 }
 
 // Ensure creates all canonical storage directories, enforces restricted permissions,
@@ -132,6 +145,26 @@ func (d Dirs) EnsureDBDir() error {
 		return err
 	}
 	return EnsureDirVersion(d.DBDir)
+}
+
+// EnsureVectorsDir creates the lazy vectors directory, enforces restricted permissions,
+// and validates/initializes its .snowy-layout-version marker before opening vectors.sqlite.
+func (d Dirs) EnsureVectorsDir() error {
+	if strings.TrimSpace(d.VectorsDir) == "" {
+		return errors.New("ensure vectors dir: empty directory path")
+	}
+	if isAncestorDir(d.DataDir, d.VectorsDir) {
+		if err := ValidateDirVersion(d.DataDir); err != nil {
+			return err
+		}
+	}
+	if err := ValidateDirVersion(d.VectorsDir); err != nil {
+		return err
+	}
+	if err := ensurePrivateDir(d.VectorsDir); err != nil {
+		return err
+	}
+	return EnsureDirVersion(d.VectorsDir)
 }
 
 // ErrLocked reports that another snowy serve or snowy restore process holds snowy.lock.
