@@ -78,10 +78,12 @@ func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
 	}
 
 	validKey := crypt.GenerateKey(crypt.AES256CBC)
+	vectorsDir := filepath.Join(base, "nvme-vectors")
 	app, err := bootstrap.New(bootstrap.Config{
 		Storage: snowycfg.StorageConfig{
 			DataDir:       filepath.Join(base, "data"),
 			DBDir:         dbDir,
+			VectorsDir:    vectorsDir,
 			SQLiteSyncOff: true,
 		},
 		Security: snowycfg.SecurityConfig{SecretKey: validKey},
@@ -102,6 +104,12 @@ func TestSplitVolumeDBDirAndSecretKeyValidation(t *testing.T) {
 	svc := services.From(app.Context(context.Background()))
 	if !svc.HasPersistentSecretKey {
 		t.Fatal("expected HasPersistentSecretKey = true")
+	}
+	if svc.Dirs.VectorsDir != vectorsDir {
+		t.Fatalf("svc.Dirs.VectorsDir = %q, want %q", svc.Dirs.VectorsDir, vectorsDir)
+	}
+	if _, err := os.Stat(vectorsDir); !os.IsNotExist(err) {
+		t.Fatalf("expected lazy VectorsDir %s not to be created before first persistent vector index, stat err=%v", vectorsDir, err)
 	}
 
 	// Also accept a 64-char hex key and hex:-prefixed key cleanly, while rejecting arbitrary passphrases.

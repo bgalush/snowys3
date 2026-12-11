@@ -33,6 +33,7 @@ import (
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/internal/vectors"
 	"github.com/bgalush/snowys3/internal/watch"
 	"github.com/bgalush/snowys3/internal/webhook"
 	"github.com/bgalush/snowys3/services"
@@ -79,10 +80,14 @@ type Server struct {
 	tlsConfig            *tls.Config
 	hstsHeader           string
 	webhookClient        *webhook.Client
+	vectors              *vectors.Manager
+	vectorCleaner        *vectors.Cleaner
 	lock                 *layout.FileLock
 
 	notifCloseOnce sync.Once
 	notifCloseErr  error
+	vecDrainOnce   sync.Once
+	vecDrainErr    error
 	closeOnce      sync.Once
 	closeErr       error
 	draining       atomic.Bool
@@ -132,6 +137,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		CASDir:     cfg.Storage.CASDir,
 		BucketsDir: cfg.Storage.BucketsDir,
 		BackupDir:  cfg.Storage.BackupDir,
+		VectorsDir: cfg.Storage.VectorsDir,
 	})
 	if err != nil {
 		return nil, err
@@ -158,6 +164,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	storageCfg.CASDir = dirs.CASDir
 	storageCfg.BucketsDir = dirs.BucketsDir
 	storageCfg.BackupDir = dirs.BackupDir
+	storageCfg.VectorsDir = dirs.VectorsDir
 
 	httpCfg := cfg.HTTP
 	httpCfg.S3Domain = s3Domain
@@ -205,6 +212,8 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		tlsConfig:            tlsCfg,
 		hstsHeader:           hstsHeader,
 		webhookClient:        rt.webhookClient,
+		vectors:              rt.vectors,
+		vectorCleaner:        rt.vectorCleaner,
 		lock:                 lock,
 	}
 	s3Cfg := s3.Config{
@@ -234,6 +243,8 @@ type runtimeServices struct {
 	audit         *audit.Dispatcher
 	notifications *notifications.Dispatcher
 	webhookClient *webhook.Client
+	vectors       *vectors.Manager
+	vectorCleaner *vectors.Cleaner
 }
 
 // acquireLockAndValidateExistingSchema acquires <DBDir>/snowy.lock before
@@ -276,6 +287,8 @@ func resolveRuntimeServices(ctx context.Context, app *laravel.App, cfg Config) r
 		rt.audit = svc.Audit
 		rt.notifications = svc.Notifications
 		rt.webhookClient = svc.WebhookClient
+		rt.vectors = svc.Vectors
+		rt.vectorCleaner = svc.VectorCleaner
 	}
 	if rt.logger == nil {
 		rt.logger = slog.Default()
@@ -293,6 +306,16 @@ func cleanupFailedServerInit(app *laravel.App, cfg Config, rt runtimeServices, l
 	if rt.notifications != nil && cfg.Telemetry.NotificationDispatcher == nil {
 		drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = rt.notifications.Close(drainCtx)
+		cancel()
+	}
+	if rt.vectorCleaner != nil {
+		drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = rt.vectorCleaner.Close(drainCtx)
+		cancel()
+	}
+	if rt.vectors != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = rt.vectors.Close(closeCtx)
 		cancel()
 	}
 	_ = app.Close()
@@ -333,6 +356,9 @@ func runServerStartupChecks(
 		return fmt.Errorf("startup bootstrap: %w", err)
 	}
 	if err := runStartupOrphanSweep(ctx, app, logger); err != nil {
+		return err
+	}
+	if err := runStartupVectorReconcile(ctx, app, logger); err != nil {
 		return err
 	}
 	return validateStartupWatchTargets(ctx, app, watchSpec)
@@ -552,10 +578,44 @@ func (s *Server) drainNotifications(drainDeadline time.Time) error {
 	return s.notifCloseErr
 }
 
+func (s *Server) drainVectorCleaner(drainDeadline time.Time) error {
+	if s == nil || s.vectorCleaner == nil {
+		return nil
+	}
+	s.vecDrainOnce.Do(func() {
+		budget := remainingBudget(drainDeadline, 100*time.Millisecond)
+		drainCtx, cancel := context.WithTimeout(context.Background(), budget)
+		err := s.vectorCleaner.Close(drainCtx)
+		cancel()
+		if err != nil {
+			s.logger().Warn("async vector cleanup graceful drain timed out", "timeout", budget.String(), "error", err)
+		}
+		s.vecDrainErr = err
+	})
+	return s.vecDrainErr
+}
+
+func (s *Server) closeVectorsOnShutdown() error {
+	if s == nil || s.vectors == nil {
+		return nil
+	}
+	timeout := min(s.shutdownTimeout(), 5*time.Second)
+	cpCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	if err := s.vectors.Close(cpCtx); err != nil {
+		s.logger().WarnContext(cpCtx, "shutdown vectors.sqlite close/wal_checkpoint(TRUNCATE) failed", "error", err)
+		return err
+	}
+	return nil
+}
+
 func (s *Server) closeWithDeadline(drainDeadline time.Time) error {
 	s.draining.Store(true)
 	s.closeOnce.Do(func() {
 		notifErr := s.drainNotifications(drainDeadline)
+		vecDrainErr := s.drainVectorCleaner(drainDeadline)
+		vecCloseErr := s.closeVectorsOnShutdown()
 		var appErr, auditErr, lockErr error
 		if s.App != nil {
 			s.checkpointWALOnShutdown()
@@ -570,7 +630,7 @@ func (s *Server) closeWithDeadline(drainDeadline time.Time) error {
 		if s.lock != nil {
 			lockErr = s.lock.Release()
 		}
-		s.closeErr = errors.Join(notifErr, appErr, auditErr, lockErr)
+		s.closeErr = errors.Join(notifErr, vecDrainErr, vecCloseErr, appErr, auditErr, lockErr)
 	})
 	return s.closeErr
 }
@@ -758,12 +818,22 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if _, err := db.SelectOne[int](s.App.Context(r.Context()), "select 1"); err != nil {
+	appCtx := s.App.Context(r.Context())
+	if _, err := db.SelectOne[int](appCtx, "select 1"); err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		if r.Method != http.MethodHead {
 			_, _ = w.Write([]byte("unavailable\n"))
 		}
 		return
+	}
+	if s.vectors != nil {
+		if err := s.vectors.Ping(r.Context()); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte("unavailable\n"))
+			}
+			return
+		}
 	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
@@ -1105,10 +1175,11 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 		s.logger().Warn("background workers did not exit within shutdown timeout", "timeout", bgWaitBudget.String())
 	}
 
-	// Drain queued bucket event notifications under the shared --shutdown-timeout
-	// deadline BEFORE running the shutdown backup so a slow VACUUM INTO never
-	// exhausts the notification drain budget.
+	// Drain queued bucket event notifications and async vector cleanup under the
+	// shared --shutdown-timeout deadline BEFORE running the shutdown backup so a
+	// slow VACUUM INTO never exhausts the drain budget.
 	_ = s.drainNotifications(drainDeadline)
+	_ = s.drainVectorCleaner(drainDeadline)
 
 	s.runShutdownBackup()
 
@@ -1215,6 +1286,59 @@ func runStartupOrphanSweep(ctx context.Context, app *laravel.App, logger *slog.L
 			logger = slog.Default()
 		}
 		logger.WarnContext(appCtx, "startup storage orphan sweep completed with errors", "error", err)
+	}
+	return nil
+}
+
+func runStartupVectorReconcile(ctx context.Context, app *laravel.App, logger *slog.Logger) error {
+	appCtx := app.Context(ctx)
+	svc := services.From(appCtx)
+	if svc == nil || svc.Vectors == nil {
+		return nil
+	}
+	vecDBPath := svc.Dirs.VectorsDBPath()
+	if vecDBPath == "" {
+		return nil
+	}
+	if _, err := os.Lstat(vecDBPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("startup vector reconciliation: stat %s: %w", vecDBPath, err)
+	}
+
+	type bucketRow struct {
+		ID   int64  `db:"id"`
+		Name string `db:"name"`
+	}
+	rows, err := db.Select[bucketRow](appCtx, "SELECT id, name FROM buckets WHERE storage_type != ?", string(storage.StorageMemory))
+	if err != nil {
+		return fmt.Errorf("startup vector reconciliation: list buckets: %w", err)
+	}
+	validBuckets := make(map[int64]string, len(rows))
+	for _, row := range rows {
+		validBuckets[row.ID] = row.Name
+	}
+
+	stats, err := svc.Vectors.ReconcileBuckets(appCtx, validBuckets)
+	if err != nil {
+		return fmt.Errorf("startup vector reconciliation: %w", err)
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if stats.DroppedIndexes > 0 {
+		logger.WarnContext(appCtx, "startup vector index reconciliation dropped orphaned indexes",
+			"checked_indexes", stats.CheckedIndexes,
+			"dropped_indexes", stats.DroppedIndexes,
+			"dropped_buckets", stats.DroppedBuckets,
+			"preserved_indexes", stats.PreservedIndexes,
+		)
+	} else if stats.CheckedIndexes > 0 {
+		logger.InfoContext(appCtx, "startup vector index reconciliation completed",
+			"checked_indexes", stats.CheckedIndexes,
+			"preserved_indexes", stats.PreservedIndexes,
+		)
 	}
 	return nil
 }

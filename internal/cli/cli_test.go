@@ -482,6 +482,96 @@ func TestServeConfigPreviousSecretKeysPrecedenceAndRedaction(t *testing.T) {
 	}
 }
 
+func TestVectorsDirPrecedenceServeAndRestore(t *testing.T) {
+	t.Parallel()
+
+	// Serve: default (empty override -> layout defaults to <data-dir>/vectors).
+	serveDef, err := parseServeFlags(t, nil, map[string]string{})
+	if err != nil {
+		t.Fatalf("serve default: %v", err)
+	}
+	if serveDef.Storage.VectorsDir != "" {
+		t.Fatalf("serve default VectorsDir = %q, want empty", serveDef.Storage.VectorsDir)
+	}
+
+	// Serve: env var overrides default.
+	serveEnv, err := parseServeFlags(t, nil, map[string]string{
+		"SNOWY_SERVER_VECTORS_DIR": "/nvme/vectors-env",
+	})
+	if err != nil {
+		t.Fatalf("serve env: %v", err)
+	}
+	if serveEnv.Storage.VectorsDir != "/nvme/vectors-env" {
+		t.Fatalf("serve env VectorsDir = %q, want /nvme/vectors-env", serveEnv.Storage.VectorsDir)
+	}
+
+	// Serve: CLI flag overrides env var.
+	serveFlag, err := parseServeFlags(t, []string{"--vectors-dir=/nvme/vectors-flag"}, map[string]string{
+		"SNOWY_SERVER_VECTORS_DIR": "/nvme/vectors-env",
+	})
+	if err != nil {
+		t.Fatalf("serve flag: %v", err)
+	}
+	if serveFlag.Storage.VectorsDir != "/nvme/vectors-flag" {
+		t.Fatalf("serve flag VectorsDir = %q, want /nvme/vectors-flag", serveFlag.Storage.VectorsDir)
+	}
+
+	// Restore: default resolves to <data-dir>/vectors.
+	baseDir := t.TempDir()
+	restoreDef, err := parseRestoreFlags(t, []string{"--data-dir=" + baseDir}, map[string]string{})
+	if err != nil {
+		t.Fatalf("restore default: %v", err)
+	}
+	wantDefVectors := filepath.Join(baseDir, "vectors")
+	if restoreDef.Dirs.VectorsDir != wantDefVectors {
+		t.Fatalf("restore default VectorsDir = %q, want %q", restoreDef.Dirs.VectorsDir, wantDefVectors)
+	}
+
+	// Restore: env var overrides default.
+	envVecDir := filepath.Join(baseDir, "nvme-vectors-env")
+	restoreEnv, err := parseRestoreFlags(t, []string{"--data-dir=" + baseDir}, map[string]string{
+		"SNOWY_SERVER_VECTORS_DIR": envVecDir,
+	})
+	if err != nil {
+		t.Fatalf("restore env: %v", err)
+	}
+	if restoreEnv.Dirs.VectorsDir != envVecDir {
+		t.Fatalf("restore env VectorsDir = %q, want %q", restoreEnv.Dirs.VectorsDir, envVecDir)
+	}
+
+	// Restore: CLI flag overrides env var.
+	flagVecDir := filepath.Join(baseDir, "nvme-vectors-flag")
+	restoreFlag, err := parseRestoreFlags(t, []string{
+		"--data-dir=" + baseDir,
+		"--vectors-dir=" + flagVecDir,
+	}, map[string]string{
+		"SNOWY_SERVER_VECTORS_DIR": envVecDir,
+	})
+	if err != nil {
+		t.Fatalf("restore flag: %v", err)
+	}
+	if restoreFlag.Dirs.VectorsDir != flagVecDir {
+		t.Fatalf("restore flag VectorsDir = %q, want %q", restoreFlag.Dirs.VectorsDir, flagVecDir)
+	}
+}
+
+func parseRestoreFlags(t *testing.T, args []string, env map[string]string) (cli.RestoreConfig, error) {
+	t.Helper()
+
+	root := cli.NewRootCmd(strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{})
+	restoreCmd := findSubcommand(t, root, "restore")
+	if err := restoreCmd.Flags().Parse(args); err != nil {
+		return cli.RestoreConfig{}, err
+	}
+
+	lookup := func(key string) (string, bool) {
+		v, ok := env[key]
+		return v, ok
+	}
+
+	return cli.ResolveRestoreConfigFromFlags(restoreCmd.Flags(), "/tmp/snap.sqlite", lookup)
+}
+
 func parseServeFlags(t *testing.T, args []string, env map[string]string) (cli.ServeConfig, error) {
 	t.Helper()
 

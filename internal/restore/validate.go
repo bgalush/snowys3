@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/bgalush/snowys3/database/migrations"
+	"github.com/bgalush/snowys3/internal/storage/layout"
 )
 
 const maxFKViolationSamples = 5
@@ -41,6 +42,26 @@ func validateOptions(opts Options) error {
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("snapshot path %s is not a regular file", opts.SnapshotFile)
+	}
+	return validateOptionalVectorsDB(opts.Dirs)
+}
+
+func validateOptionalVectorsDB(dirs layout.Dirs) error {
+	if strings.TrimSpace(dirs.VectorsDir) == "" {
+		return nil
+	}
+	vecDBPath := dirs.VectorsDBPath()
+	for _, path := range []string{vecDBPath, vecDBPath + "-wal", vecDBPath + "-shm"} {
+		info, err := os.Lstat(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("stat vectors database path %s: %w", path, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("vectors database path %s is not a regular file", path)
+		}
 	}
 	return nil
 }

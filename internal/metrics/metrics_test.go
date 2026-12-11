@@ -17,7 +17,10 @@ import (
 
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/vectors"
 )
+
+var _ vectors.MetricsObserver = (*metrics.Registry)(nil)
 
 var (
 	promMetricNameRe = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*$`)
@@ -878,5 +881,119 @@ func TestRegistryCachedBucketRefreshTTLAndInvalidation(t *testing.T) {
 	}
 	if out := renderPrometheus(t, reg); !strings.Contains(out, `snowy_bucket_logical_bytes{bucket="cached-bkt",storage_type="cas"} 512`) {
 		t.Fatalf("expected refreshed bytes 512 after TTL expiry, got:\n%s", out)
+	}
+}
+
+func TestVectorMetricsBoundedLabelsAndCachedRefresh(t *testing.T) {
+	t.Parallel()
+
+	reg := metrics.NewRegistry()
+	now := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
+	reg.SetClock(func() time.Time { return now })
+	reg.SetRefreshTTL(5 * time.Second)
+
+	// Zero-seeded gauges and drop counter are always present even before vector activity.
+	initial := renderPrometheus(t, reg)
+	validatePrometheusText(t, initial)
+	for _, want := range []string{
+		"snowy_vector_indexes_total 0\n",
+		"snowy_vector_items_total 0\n",
+		"snowy_vector_cleanup_dropped_total 0\n",
+	} {
+		if !strings.Contains(initial, want) {
+			t.Fatalf("missing initial vector metric %q in:\n%s", want, initial)
+		}
+	}
+
+	reg.RecordVectorQuery(vectors.MetricCosine)
+	reg.RecordVectorQuery(vectors.MetricEuclidean)
+	reg.RecordVectorQuery("unbounded-bucket/index-name")
+	reg.RecordVectorMutation(vectors.MutationCreateIndex)
+	reg.RecordVectorMutation(vectors.MutationDeleteIndex)
+	reg.RecordVectorMutation(vectors.MutationPut)
+	reg.RecordVectorMutation(vectors.MutationDelete)
+	reg.RecordVectorMutation("secret-operation/key")
+	reg.IncVectorCleanupDropped()
+	reg.IncVectorCleanupDropped()
+
+	var (
+		statsCalls int
+		curIndexes int64 = 2
+		curItems   int64 = 42
+	)
+	statsFn := func(_ context.Context) (int64, int64, error) {
+		statsCalls++
+		return curIndexes, curItems, nil
+	}
+
+	if err := reg.RefreshVectorsCached(context.Background(), statsFn); err != nil {
+		t.Fatalf("first RefreshVectorsCached: %v", err)
+	}
+	if statsCalls != 1 {
+		t.Fatalf("statsCalls = %d, want 1", statsCalls)
+	}
+
+	// Second call within TTL reuses cached counts without querying again.
+	now = now.Add(2 * time.Second)
+	curIndexes = 3
+	curItems = 99
+	if err := reg.RefreshVectorsCached(context.Background(), statsFn); err != nil {
+		t.Fatalf("second RefreshVectorsCached: %v", err)
+	}
+	if statsCalls != 1 {
+		t.Fatalf("statsCalls within TTL = %d, want 1", statsCalls)
+	}
+
+	out := renderPrometheus(t, reg)
+	validatePrometheusText(t, out)
+	for _, want := range []string{
+		`snowy_vector_indexes_total 2`,
+		`snowy_vector_items_total 42`,
+		`snowy_vector_queries_total{metric="cosine"} 1`,
+		`snowy_vector_queries_total{metric="euclidean"} 1`,
+		`snowy_vector_queries_total{metric="other"} 1`,
+		`snowy_vector_mutations_total{operation="create_index"} 1`,
+		`snowy_vector_mutations_total{operation="delete_index"} 1`,
+		`snowy_vector_mutations_total{operation="put"} 1`,
+		`snowy_vector_mutations_total{operation="delete"} 1`,
+		`snowy_vector_mutations_total{operation="other"} 1`,
+		`snowy_vector_cleanup_dropped_total 2`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing expected vector metric %q in:\n%s", want, out)
+		}
+	}
+	for _, forbidden := range []string{"unbounded-bucket", "index-name", "secret-operation"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("unbounded label value %q leaked into Prometheus output:\n%s", forbidden, out)
+		}
+	}
+
+	// RecordVectorMutation invalidates cached vector stats so the next scrape refreshes immediately.
+	reg.RecordVectorMutation(vectors.MutationPut)
+	if err := reg.RefreshVectorsCached(context.Background(), statsFn); err != nil {
+		t.Fatalf("RefreshVectorsCached after mutation: %v", err)
+	}
+	if statsCalls != 2 {
+		t.Fatalf("statsCalls after mutation invalidation = %d, want 2", statsCalls)
+	}
+	outAfter := renderPrometheus(t, reg)
+	if !strings.Contains(outAfter, "snowy_vector_indexes_total 3\n") || !strings.Contains(outAfter, "snowy_vector_items_total 99\n") {
+		t.Fatalf("expected refreshed vector stats 3/99, got:\n%s", outAfter)
+	}
+
+	// Advancing clock past TTL triggers another refresh.
+	now = now.Add(6 * time.Second)
+	curIndexes = 1
+	curItems = 7
+	if err := reg.RefreshVectorsCached(context.Background(), statsFn); err != nil {
+		t.Fatalf("RefreshVectorsCached after TTL expiry: %v", err)
+	}
+	if statsCalls != 3 {
+		t.Fatalf("statsCalls after TTL expiry = %d, want 3", statsCalls)
+	}
+	outExpired := renderPrometheus(t, reg)
+	if !strings.Contains(outExpired, "snowy_vector_indexes_total 1\n") || !strings.Contains(outExpired, "snowy_vector_items_total 7\n") {
+		t.Fatalf("expected refreshed vector stats 1/7 after TTL expiry, got:\n%s", outExpired)
 	}
 }

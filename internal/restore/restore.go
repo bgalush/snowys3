@@ -69,6 +69,8 @@ type Summary struct {
 	ReconciledBuckets      int64  `json:"reconciled_buckets"`
 	ClearedJobs            int64  `json:"cleared_jobs,omitempty"`
 	ClearedWorkflowRuns    int64  `json:"cleared_workflow_runs,omitempty"`
+	PrunedVectorIndexes    int64  `json:"pruned_vector_indexes,omitempty"`
+	PreservedVectorIndexes int64  `json:"preserved_vector_indexes,omitempty"`
 }
 
 // String renders a concise human-readable recovery summary for CLI output.
@@ -87,6 +89,10 @@ func (s Summary) String() string {
 	fmt.Fprintf(&b, "  Updated filetree objects: %d\n", s.UpdatedFiletreeObjects)
 	fmt.Fprintf(&b, "  Cleared stale jobs:       %d\n", s.ClearedJobs)
 	fmt.Fprintf(&b, "  Cleared workflow runs:    %d", s.ClearedWorkflowRuns)
+	if s.PrunedVectorIndexes > 0 || s.PreservedVectorIndexes > 0 {
+		fmt.Fprintf(&b, "\n  Pruned vector indexes:    %d\n", s.PrunedVectorIndexes)
+		fmt.Fprintf(&b, "  Preserved vector indexes: %d", s.PreservedVectorIndexes)
+	}
 	return b.String()
 }
 
@@ -151,10 +157,10 @@ func Run(ctx context.Context, opts Options) (summary Summary, runErr error) {
 		}
 	}
 
-	return executeLockedRestore(ctx, opts, &summary)
+	return executeLockedRestore(ctx, opts, logger, &summary)
 }
 
-func executeLockedRestore(ctx context.Context, opts Options, summary *Summary) (Summary, error) {
+func executeLockedRestore(ctx context.Context, opts Options, logger *slog.Logger, summary *Summary) (Summary, error) {
 	dbRoot, err := os.OpenRoot(opts.Dirs.DBDir)
 	if err != nil {
 		return *summary, fmt.Errorf("open db root: %w", err)
@@ -190,7 +196,8 @@ func executeLockedRestore(ctx context.Context, opts Options, summary *Summary) (
 		}
 	}
 
-	if err := reconcileStagedDB(ctx, tmpPath, opts.Dirs, summary); err != nil {
+	validPersistentBuckets, err := reconcileStagedDB(ctx, tmpPath, opts.Dirs, summary)
+	if err != nil {
 		return *summary, err
 	}
 	removeStagedSidecars(dbRoot, tmpName)
@@ -208,6 +215,10 @@ func executeLockedRestore(ctx context.Context, opts Options, summary *Summary) (
 		return *summary, err
 	}
 	cleanupTmp = false
+
+	if err := reconcileVectorsDB(ctx, opts.Dirs, validPersistentBuckets, summary, logger, summary.RunID); err != nil {
+		return *summary, err
+	}
 	return *summary, nil
 }
 
@@ -243,6 +254,8 @@ func recordRestoreOutcome(
 		"updated_filetree_objects", summary.UpdatedFiletreeObjects,
 		"cleared_jobs", summary.ClearedJobs,
 		"cleared_workflow_runs", summary.ClearedWorkflowRuns,
+		"pruned_vector_indexes", summary.PrunedVectorIndexes,
+		"preserved_vector_indexes", summary.PreservedVectorIndexes,
 		"duration_ms", durationMS,
 	)
 	emitRestoreAudit(ctx, logger, aud, runID, "", durationMS)

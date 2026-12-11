@@ -27,6 +27,7 @@ import (
 	"github.com/bgalush/snowys3/internal/storage/memory"
 	"github.com/bgalush/snowys3/internal/storage/quota"
 	"github.com/bgalush/snowys3/internal/testutil"
+	"github.com/bgalush/snowys3/internal/vectors"
 )
 
 type engineHarness struct {
@@ -1426,5 +1427,157 @@ func TestEngineCurrentExpirationOnLockedBucketInsertsDeleteMarker(t *testing.T) 
 				t.Fatalf("locked v1 should still be readable by VersionID: %v", err)
 			}
 		})
+	}
+}
+
+func TestEngineVectorCleanupPermanentVsNonPermanent(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	h := newEngineHarness(t, t0)
+
+	dirs, err := layout.Resolve(layout.Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("layout.Resolve: %v", err)
+	}
+	vecMgr, err := vectors.NewManager(vectors.Config{
+		VectorsDBPath:    dirs.VectorsDBPath(),
+		EnsureVectorsDir: dirs.EnsureVectorsDir,
+	})
+	if err != nil {
+		t.Fatalf("vectors.NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = vecMgr.Close(context.Background()) })
+
+	cleaner := vectors.NewCleaner(vectors.CleanerConfig{Manager: vecMgr})
+	t.Cleanup(func() { _ = cleaner.Close(context.Background()) })
+
+	// 1. Unversioned CAS bucket: dry-run preserves vectors, live permanent expiration removes them.
+	unverBkt, err := h.store.CreateBucket(h.ctx(), storage.CreateBucketInput{
+		Name:        "vec-unver",
+		StorageType: storage.StorageCAS,
+	})
+	if err != nil {
+		t.Fatalf("CreateBucket(vec-unver): %v", err)
+	}
+	h.mustPutObject(t, unverBkt.Name, "expire/doc.txt", []byte("body"), nil)
+	h.mustPutObject(t, unverBkt.Name, "keep/doc.txt", []byte("body"), nil)
+
+	unverRef := vectors.BucketRef{ID: unverBkt.ID, Name: unverBkt.Name, StorageType: unverBkt.StorageType}
+	if _, err := vecMgr.CreateIndex(h.ctx(), unverRef, vectors.CreateIndexInput{
+		Name:           "default",
+		Dimension:      2,
+		DistanceMetric: vectors.MetricCosine,
+	}); err != nil {
+		t.Fatalf("CreateIndex(vec-unver): %v", err)
+	}
+	if _, err := vecMgr.PutVectors(h.ctx(), unverRef, "default", []vectors.VectorInput{
+		{Key: "exp-chunk", Vector: []float32{1, 0}, ObjectKey: "expire/doc.txt"},
+		{Key: "keep-chunk", Vector: []float32{0, 1}, ObjectKey: "keep/doc.txt"},
+	}); err != nil {
+		t.Fatalf("PutVectors(vec-unver): %v", err)
+	}
+
+	h.mustPutLifecycle(t, unverBkt.Name, lifecycle.Configuration{
+		Rules: []lifecycle.Rule{
+			{
+				ID:         "expire-prefix",
+				Status:     lifecycle.StatusEnabled,
+				Filter:     lifecycle.Filter{Prefix: "expire/"},
+				Expiration: &lifecycle.Expiration{Days: intPtr(1)},
+			},
+		},
+	})
+
+	// 2. Versioned CAS bucket: current expiration (delete marker) preserves vectors;
+	// noncurrent version expiration permanently removes ONLY the expired version's vector.
+	verBkt, err := h.store.CreateBucket(h.ctx(), storage.CreateBucketInput{
+		Name:        "vec-ver",
+		StorageType: storage.StorageCAS,
+	})
+	if err != nil {
+		t.Fatalf("CreateBucket(vec-ver): %v", err)
+	}
+	if err := h.store.SetBucketVersioning(h.ctx(), verBkt.Name, storage.VersioningEnabled); err != nil {
+		t.Fatalf("SetBucketVersioning: %v", err)
+	}
+	v1 := h.mustPutObject(t, verBkt.Name, "report.pdf", []byte("v1"), nil)
+	v2 := h.mustPutObject(t, verBkt.Name, "report.pdf", []byte("v2"), nil)
+
+	verRef := vectors.BucketRef{ID: verBkt.ID, Name: verBkt.Name, StorageType: verBkt.StorageType}
+	if _, err := vecMgr.CreateIndex(h.ctx(), verRef, vectors.CreateIndexInput{
+		Name:           "default",
+		Dimension:      2,
+		DistanceMetric: vectors.MetricCosine,
+	}); err != nil {
+		t.Fatalf("CreateIndex(vec-ver): %v", err)
+	}
+	if _, err := vecMgr.PutVectors(h.ctx(), verRef, "default", []vectors.VectorInput{
+		{Key: "report-v1", Vector: []float32{1, 0}, ObjectKey: "report.pdf", VersionID: v1.VersionID},
+		{Key: "report-v2", Vector: []float32{0, 1}, ObjectKey: "report.pdf", VersionID: v2.VersionID},
+	}); err != nil {
+		t.Fatalf("PutVectors(vec-ver): %v", err)
+	}
+
+	h.mustPutLifecycle(t, verBkt.Name, lifecycle.Configuration{
+		Rules: []lifecycle.Rule{
+			{
+				ID:                          "expire-all",
+				Status:                      lifecycle.StatusEnabled,
+				Expiration:                  &lifecycle.Expiration{Days: intPtr(1)},
+				NoncurrentVersionExpiration: &lifecycle.NoncurrentVersionExpiration{NoncurrentDays: 1},
+			},
+		},
+	})
+
+	h.client.Travel(2 * 24 * time.Hour)
+
+	eng := &lifecycle.Engine{
+		Store:         h.store,
+		VectorCleaner: cleaner,
+	}
+
+	// Dry-run must NOT enqueue vector deletions.
+	dryRes, err := eng.RunBucket(h.ctx(), unverBkt.Name, lifecycle.RunOptions{DryRun: true})
+	if err != nil || dryRes.ExpiredObjects != 1 {
+		t.Fatalf("dry-run RunBucket(vec-unver) = (%+v, %v), want ExpiredObjects=1", dryRes, err)
+	}
+	dryItems, err := vecMgr.ListItems(h.ctx(), unverRef, "default", vectors.ListItemsInput{})
+	if err != nil {
+		t.Fatalf("ListItems after dry-run: %v", err)
+	}
+	if len(dryItems.Items) != 2 {
+		t.Fatalf("expected 2 vectors intact after dry-run, got %d", len(dryItems.Items))
+	}
+	// Run live passes on both buckets.
+	liveUnver, err := eng.RunBucket(h.ctx(), unverBkt.Name, lifecycle.RunOptions{})
+	if err != nil || liveUnver.ExpiredObjects != 1 {
+		t.Fatalf("live RunBucket(vec-unver) = (%+v, %v), want ExpiredObjects=1", liveUnver, err)
+	}
+	liveVer, err := eng.RunBucket(h.ctx(), verBkt.Name, lifecycle.RunOptions{})
+	if err != nil || liveVer.ExpiredNoncurrentVersions != 1 || liveVer.ExpiredObjects != 1 {
+		t.Fatalf("live RunBucket(vec-ver) = (%+v, %v), want ExpiredNoncurrentVersions=1 ExpiredObjects=1", liveVer, err)
+	}
+
+	// Drain cleaner synchronously so all queued async deletions complete.
+	if err := cleaner.Close(context.Background()); err != nil {
+		t.Fatalf("cleaner.Close: %v", err)
+	}
+
+	unverItems, err := vecMgr.ListItems(h.ctx(), unverRef, "default", vectors.ListItemsInput{})
+	if err != nil {
+		t.Fatalf("ListItems(vec-unver): %v", err)
+	}
+	if len(unverItems.Items) != 1 || unverItems.Items[0].Key != "keep-chunk" {
+		t.Fatalf("vec-unver items after lifecycle = %+v, want only keep-chunk", unverItems.Items)
+	}
+
+	// On versioned bucket: v1 was permanently expired -> removed; v2 only got a delete marker -> preserved!
+	verItems, err := vecMgr.ListItems(h.ctx(), verRef, "default", vectors.ListItemsInput{})
+	if err != nil {
+		t.Fatalf("ListItems(vec-ver): %v", err)
+	}
+	if len(verItems.Items) != 1 || verItems.Items[0].Key != "report-v2" {
+		t.Fatalf("vec-ver items after lifecycle = %+v, want only report-v2 (delete marker must preserve v2 vector)", verItems.Items)
 	}
 }

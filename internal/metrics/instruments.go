@@ -53,16 +53,19 @@ type Registry struct {
 	promReg       *prom.Registry
 	meterProvider *sdkmetric.MeterProvider
 
-	httpRequests      otelmetric.Int64Counter
-	httpDuration      otelmetric.Float64Histogram
-	s3Operations      otelmetric.Int64Counter
-	authOutcomes      otelmetric.Int64Counter
-	lifecycleRuns     otelmetric.Int64Counter
-	auditEvents       otelmetric.Int64Counter
-	auditDropped      otelmetric.Int64Counter
-	auditSinkErrors   otelmetric.Int64Counter
-	webhookDeliveries otelmetric.Int64Counter
-	webhookDropped    otelmetric.Int64Counter
+	httpRequests         otelmetric.Int64Counter
+	httpDuration         otelmetric.Float64Histogram
+	s3Operations         otelmetric.Int64Counter
+	authOutcomes         otelmetric.Int64Counter
+	lifecycleRuns        otelmetric.Int64Counter
+	auditEvents          otelmetric.Int64Counter
+	auditDropped         otelmetric.Int64Counter
+	auditSinkErrors      otelmetric.Int64Counter
+	webhookDeliveries    otelmetric.Int64Counter
+	webhookDropped       otelmetric.Int64Counter
+	vectorQueries        otelmetric.Int64Counter
+	vectorMutations      otelmetric.Int64Counter
+	vectorCleanupDropped otelmetric.Int64Counter
 
 	stateMu          sync.RWMutex
 	buckets          map[string]bucketStats
@@ -73,6 +76,8 @@ type Registry struct {
 	corruptedBlobs    atomic.Int64
 	unverifiableBlobs atomic.Int64
 	webhookQueueDepth atomic.Int64
+	vectorIndexes     atomic.Int64
+	vectorItems       atomic.Int64
 
 	cache refreshCache
 }
@@ -134,11 +139,15 @@ func (r *Registry) initSyncInstruments(meter otelmetric.Meter) {
 	r.auditSinkErrors = mustCounter(meter, "snowy_audit_sink_errors_total", "Total number of audit sink write or reopen errors by bounded sink name.")
 	r.webhookDeliveries = mustCounter(meter, "snowy_webhook_deliveries_total", "Total number of outbound bucket event webhook deliveries by bounded status.")
 	r.webhookDropped = mustCounter(meter, "snowy_webhook_dropped_total", "Total number of bucket event notifications dropped because the in-memory delivery queue was full or closed.")
+	r.vectorQueries = mustCounter(meter, "snowy_vector_queries_total", "Total number of bucket vector similarity queries executed by bounded distance metric.")
+	r.vectorMutations = mustCounter(meter, "snowy_vector_mutations_total", "Total number of bucket vector index and item mutations by bounded operation.")
+	r.vectorCleanupDropped = mustCounter(meter, "snowy_vector_cleanup_dropped_total", "Total number of async vector object-deletion cleanup events dropped because the in-memory queue was full or closed.")
 
 	// Seed label-free scalar counters at 0 so Prometheus scrapes always expose them.
 	ctx := context.Background()
 	r.auditDropped.Add(ctx, 0)
 	r.webhookDropped.Add(ctx, 0)
+	r.vectorCleanupDropped.Add(ctx, 0)
 }
 
 func (r *Registry) initObservableInstruments(meter otelmetric.Meter) {
@@ -149,6 +158,8 @@ func (r *Registry) initObservableInstruments(meter otelmetric.Meter) {
 	unverifiableBlobs := mustObservableGauge(meter, "snowy_integrity_unverifiable_blobs", "Number of SSE-S3 CAS blobs whose DEK could not be unwrapped with configured master keys during the latest scrubber pass.")
 	scrubberLastRun := mustObservableGauge(meter, "snowy_scrubber_last_run_timestamp_seconds", "Unix timestamp in seconds of the last completed bit-rot scrubber run (0 if never run).")
 	webhookQueueDepth := mustObservableGauge(meter, "snowy_webhook_queue_depth", "Current number of bucket event notifications queued in memory awaiting delivery.")
+	vectorIndexes := mustObservableGauge(meter, "snowy_vector_indexes_total", "Current number of bucket vector indexes across persistent and ephemeral stores.")
+	vectorItems := mustObservableGauge(meter, "snowy_vector_items_total", "Current number of vector items stored across all bucket vector indexes.")
 	lifecycleExpObjs := mustObservableCounter(meter, "snowy_lifecycle_expired_objects_total", "Total number of current objects and expired delete markers expired by lifecycle rules per bucket.")
 	lifecycleExpVers := mustObservableCounter(meter, "snowy_lifecycle_expired_versions_total", "Total number of noncurrent object versions expired by lifecycle rules per bucket.")
 	lifecycleAborts := mustObservableCounter(meter, "snowy_lifecycle_aborted_multiparts_total", "Total number of incomplete multipart uploads aborted by lifecycle rules per bucket.")
@@ -158,6 +169,8 @@ func (r *Registry) initObservableInstruments(meter otelmetric.Meter) {
 		obs.ObserveInt64(corruptedBlobs, r.corruptedBlobs.Load())
 		obs.ObserveInt64(unverifiableBlobs, r.unverifiableBlobs.Load())
 		obs.ObserveInt64(webhookQueueDepth, r.webhookQueueDepth.Load())
+		obs.ObserveInt64(vectorIndexes, r.vectorIndexes.Load())
+		obs.ObserveInt64(vectorItems, r.vectorItems.Load())
 
 		r.stateMu.RLock()
 		var lastRunSecs int64
@@ -196,6 +209,8 @@ func (r *Registry) initObservableInstruments(meter otelmetric.Meter) {
 		unverifiableBlobs,
 		scrubberLastRun,
 		webhookQueueDepth,
+		vectorIndexes,
+		vectorItems,
 		lifecycleExpObjs,
 		lifecycleExpVers,
 		lifecycleAborts,
@@ -313,6 +328,7 @@ func (r *Registry) PruneBucket(bucketName string) {
 	delete(r.buckets, bucketName)
 	delete(r.lifecycleBuckets, bucketName)
 	r.cache.invalidateBuckets()
+	r.cache.invalidateVectors()
 	r.stateMu.Unlock()
 }
 
@@ -437,6 +453,49 @@ func (r *Registry) SetWebhookQueueDepth(depth int64) {
 		return
 	}
 	r.webhookQueueDepth.Store(max(int64(0), depth))
+}
+
+// RecordVectorQuery increments snowy_vector_queries_total using a strictly bounded
+// distance metric enum ("cosine" | "euclidean" | "other"). Implements vectors.MetricsObserver.
+func (r *Registry) RecordVectorQuery(metric string) {
+	if r == nil {
+		return
+	}
+	r.vectorQueries.Add(context.Background(), 1, otelmetric.WithAttributes(
+		attribute.String("metric", normalizeVectorMetric(metric)),
+	))
+}
+
+// RecordVectorMutation increments snowy_vector_mutations_total using a strictly bounded
+// operation enum ("create_index" | "delete_index" | "put" | "delete" | "other") and
+// invalidates the cached vector stats snapshot so subsequent scrapes observe fresh totals.
+// Implements vectors.MetricsObserver.
+func (r *Registry) RecordVectorMutation(op string) {
+	if r == nil {
+		return
+	}
+	r.vectorMutations.Add(context.Background(), 1, otelmetric.WithAttributes(
+		attribute.String("operation", normalizeVectorMutation(op)),
+	))
+	r.cache.invalidateVectors()
+}
+
+// IncVectorCleanupDropped increments snowy_vector_cleanup_dropped_total when an async
+// vector object-deletion cleanup event cannot be queued. Implements vectors.MetricsObserver.
+func (r *Registry) IncVectorCleanupDropped() {
+	if r == nil {
+		return
+	}
+	r.vectorCleanupDropped.Add(context.Background(), 1)
+}
+
+// SetVectorStats updates the bounded global vector index and item count gauges.
+func (r *Registry) SetVectorStats(indexes, items int64) {
+	if r == nil {
+		return
+	}
+	r.vectorIndexes.Store(max(int64(0), indexes))
+	r.vectorItems.Store(max(int64(0), items))
 }
 
 // SetIntegrityCounts updates the corrupted object and blob integrity gauges.
