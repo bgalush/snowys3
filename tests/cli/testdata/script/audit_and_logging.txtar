@@ -71,7 +71,7 @@ exists $WORK/seed/db/snowy.sqlite
 cp $WORK/seed/db/snowy.sqlite $WORK/snap.sqlite
 
 snowy restore $WORK/snap.sqlite --data-dir=$WORK/restored --log-format=json --audit-log-path=$WORK/restore-audit.jsonl -y
-stdout 'Restore completed successfully\.'
+stdout 'RUN_ID\s+restore-'
 stderr '"msg":"offline restore completed"'
 stderr '"run_id":"restore-'
 exists $WORK/restore-audit.jsonl

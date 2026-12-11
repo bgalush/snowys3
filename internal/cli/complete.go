@@ -57,7 +57,12 @@ func completeCSVEnum(values ...string) func(*cobra.Command, []string, string) ([
 }
 
 var (
-	completeOutputFormats          = completeEnum("table", "json", "yaml")
+	completeOutputFormats = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		if cmd != nil && strings.HasSuffix(cmd.CommandPath(), "bucket lifecycle get") {
+			return completeLifecycleOutputFormats(cmd, args, toComplete)
+		}
+		return completeEnum("table", "json", "yaml")(cmd, args, toComplete)
+	}
 	completeLifecycleOutputFormats = completeEnum("table", "json", "yaml", "xml")
 	completeBucketTypes            = completeEnum("cas", "filetree", "memory")
 	completeBucketAccess           = completeEnum("private", "download", "public")

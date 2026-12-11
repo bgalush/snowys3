@@ -156,11 +156,7 @@ func newBucketLifecycleGetCmd() *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveLifecycleGetOutputFormat(cmd)
-			if err != nil {
-				return err
-			}
-			cfg, err := resolveClientConfigWithoutOutputCheck(cmd)
+			cfg, err := ResolveClientConfigWithFormats(cmd, OutputXML)
 			if err != nil {
 				return err
 			}
@@ -178,7 +174,7 @@ func newBucketLifecycleGetCmd() *cobra.Command {
 				return err
 			}
 
-			if format == "xml" {
+			if cfg.Output == OutputXML {
 				rawXML, err := s3proto.MarshalLifecycleConfigurationXML(lifecycle.Configuration{Rules: res.Rules})
 				if err != nil {
 					return err
@@ -196,14 +192,13 @@ func newBucketLifecycleGetCmd() *cobra.Command {
 			if res.Rules == nil {
 				res.Rules = []lifecycle.Rule{}
 			}
-			outFmt := OutputFormat(format)
-			if outFmt != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), outFmt, res)
+			if cfg.Output != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, res)
 			}
 			if len(res.Rules) == 0 {
 				return WriteEmptyList(cmd, OutputTable, "lifecycle rules")
 			}
-			if isQuiet(cmd) {
+			if cfg.Quiet {
 				ids := make([]string, len(res.Rules))
 				for i, r := range res.Rules {
 					ids[i] = r.ID
@@ -214,8 +209,6 @@ func newBucketLifecycleGetCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringP("output", "o", "", "Output format: table, json, yaml, or xml (overrides SNOWY_OUTPUT)")
-	_ = cmd.RegisterFlagCompletionFunc("output", completeLifecycleOutputFormats)
 	return cmd
 }
 
@@ -363,54 +356,6 @@ func newBucketLifecycleRunCmd() *cobra.Command {
 
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview lifecycle expirations without mutating objects or multipart uploads")
 	return cmd
-}
-
-func resolveLifecycleGetOutputFormat(cmd *cobra.Command) (string, error) {
-	raw := "table"
-	if v, ok := lookupEnvKey(cmd, "SNOWY_OUTPUT"); ok && strings.TrimSpace(v) != "" {
-		raw = strings.TrimSpace(v)
-	}
-	if f := lookupCmdFlagAny(cmd, "output"); f != nil && f.Changed {
-		raw = strings.TrimSpace(f.Value.String())
-	}
-	format := strings.ToLower(raw)
-	switch format {
-	case "table", "json", "yaml", "xml":
-		return format, nil
-	default:
-		return "", usageErrorf("invalid output format %q: expected table, json, yaml, or xml", raw)
-	}
-}
-
-func resolveClientConfigWithoutOutputCheck(cmd *cobra.Command) (ClientConfig, error) {
-	baseLookup := lookupEnv(cmd)
-	if baseLookup == nil {
-		baseLookup = os.LookupEnv
-	}
-	overrideLookup := func(k string) (string, bool) {
-		if k == "SNOWY_OUTPUT" {
-			return "", false
-		}
-		if flagName, ok := clientEnvToFlagName[k]; ok {
-			if f := lookupCmdFlagAny(cmd, flagName); f != nil && f.Changed {
-				return f.Value.String(), true
-			}
-		}
-		return baseLookup(k)
-	}
-	flags := clientFlagValues{
-		output: string(OutputTable),
-		quiet:  isQuiet(cmd),
-	}
-	return ResolveClientConfig(nil, &flags, overrideLookup, false)
-}
-
-var clientEnvToFlagName = map[string]string{
-	"SNOWY_ADDR":     "addr",
-	"SNOWY_TOKEN":    "token",
-	"SNOWY_PROFILE":  "profile",
-	"SNOWY_CA_CERT":  "ca-cert",
-	"SNOWY_INSECURE": "insecure",
 }
 
 func readLifecycleConfigInput(cmd *cobra.Command, filePath string) (lifecycle.Configuration, error) {

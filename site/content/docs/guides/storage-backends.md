@@ -57,22 +57,22 @@ Filetree buckets store objects as plain POSIX files at `buckets/{bucket}/{key}` 
 - **Zero on-disk sidecars:** Checksums, multipart part boundaries, object tags, custom HTTP headers, and lifecycle rules live entirely in SQLite.
 - **Why versioning, locking, and encryption are disabled:** Filetree buckets reject versioning, Object Lock, and server-side encryption with `400 InvalidBucketState` (or `422` on the Control Plane) so files on disk stay plain and readable by external tools.
 
-### Importing out-of-band files (`snowy bucket scan`)
+### Importing out-of-band files (`snowy bucket scan run`)
 
-Files copied onto disk outside S3 are not exposed automatically on startup. Use `snowy bucket scan` to index additions, edits, or deletions without stopping the server:
+Files copied onto disk outside S3 are not exposed automatically on startup. Use `snowy bucket scan run` to index additions, edits, or deletions without stopping the server:
 
 ```sh
 # Preview changes without writing to SQLite
-snowy bucket scan photos --dry-run
+snowy bucket scan run photos --dry-run
 
 # Index new and modified files
-snowy bucket scan photos
+snowy bucket scan run photos
 
 # Also remove database records for files deleted on disk
-snowy bucket scan photos --prune -y
+snowy bucket scan run photos --prune -y
 
 # Start asynchronously and check progress later
-snowy bucket scan photos --no-wait
+snowy bucket scan run photos --no-wait
 snowy bucket scan status photos <run-id> --wait
 ```
 

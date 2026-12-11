@@ -33,7 +33,8 @@ stderr 'filetree|versioning'
 stderr 'lifecycle|404|not found'
 
 snowy bucket lifecycle set vbucket --file lifecycle.xml
-stdout 'Updated lifecycle configuration for bucket vbucket\.'
+stdout 'expire-tmp'
+stdout 'prefix=tmp/'
 
 snowy bucket lifecycle get vbucket
 stdout 'expire-tmp'
@@ -102,8 +103,11 @@ stdout 'owner\s+ops'
 snowy s3 tag get s3://vbucket/notes.txt -o json
 stdout '"key": "owner"'
 
-snowy s3 tag rm s3://vbucket/notes.txt
-stdout 'deleted tags on s3://vbucket/notes.txt'
+! snowy s3 tag rm s3://vbucket/notes.txt
+stderr '-y'
+
+snowy s3 tag rm -y s3://vbucket/notes.txt
+stdout 'Deleted tags on s3://vbucket/notes.txt\.'
 
 snowy s3 tag get s3://vbucket/notes.txt
 ! stdout .
@@ -121,7 +125,7 @@ stdout '\[DELETE MARKER\]'
 stderr '-y'
 
 snowy s3 rm --all-versions -y s3://vbucket/notes.txt
-stdout 'deleted s3://vbucket/notes.txt \(version '
+stdout 'Deleted s3://vbucket/notes.txt \(version '
 
 snowy s3 ls --versions s3://vbucket/notes.txt -o json
 stdout '^\[\]$'

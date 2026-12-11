@@ -13,7 +13,7 @@ SnowyS3 separates **server configuration** (`snowy serve` and offline host comma
 
 1. Explicit CLI flag (`--listen`, `--master-key`, `--master-key-file`)
 2. `SNOWY_SERVER_<NAME>` environment variable
-3. `SNOWY_SERVER_<NAME>_FILE` environment variable (trims surrounding whitespace; supported for secret inputs: `MASTER_KEY`, `PREVIOUS_MASTER_KEYS`, `BOOTSTRAP_ADMIN_PASSWORD`, `AUDIT_WEBHOOK_SECRET`, `AUDIT_WEBHOOK_TOKEN`)
+3. `SNOWY_SERVER_<NAME>_FILE` environment variable (trims surrounding whitespace; supported for secret inputs: `MASTER_KEY`, `PREVIOUS_MASTER_KEYS`, `BOOTSTRAP_ADMIN_PASSWORD`, `AUDIT_WEBHOOK_SECRET`, `AUDIT_WEBHOOK_TOKEN`, `OTEL_HEADERS`)
 4. Built-in default
 
 ### Value formats
@@ -84,6 +84,11 @@ Paired flags fail fast on startup if misconfigured: `--tls-cert` and `--tls-key`
 | :--- | :--- | :--- | :--- |
 | `--log-level` | `SNOWY_SERVER_LOG_LEVEL` | `info` | Minimum diagnostic log level on `stderr`: `debug`, `info`, `warn`, `error`. |
 | `--log-format` | `SNOWY_SERVER_LOG_FORMAT` | `json` (`text` in `--dev`) | Diagnostic format on `stderr`: `json` or `text`. |
+| `--access-log` | `SNOWY_SERVER_ACCESS_LOG` | `false` | Emit structured HTTP access logs to `stderr` for S3 and Control-Plane requests. |
+| `--otel-endpoint` | `SNOWY_SERVER_OTEL_ENDPOINT` | *(unset)* | OTLP HTTP endpoint for opt-in OpenTelemetry trace export. |
+| `--otel-service-name` | `SNOWY_SERVER_OTEL_SERVICE_NAME` | `snowys3` | OpenTelemetry `service.name` resource attribute. |
+| `--otel-sample-ratio` | `SNOWY_SERVER_OTEL_SAMPLE_RATIO` | `1.0` | Parent-based OpenTelemetry trace sampling ratio (`0.0`–`1.0`). |
+| `--otel-headers` / `*-file` | `SNOWY_SERVER_OTEL_HEADERS` / `*_FILE` | *(unset)* | Comma-separated `key=value` headers sent with OTLP trace exports. |
 | `--audit-level` | `SNOWY_SERVER_AUDIT_LEVEL` | `mutations` (`off` in `--dev`) | Audit scope: `off`, `control`, `mutations`, or `all`. |
 | `--audit-mode` | `SNOWY_SERVER_AUDIT_MODE` | `best-effort` | Delivery mode: `best-effort` (fail-open) or `strict` (2-stage fail-closed quorum). |
 | `--audit-log-path` | `SNOWY_SERVER_AUDIT_LOG_PATH` | *(unset)* | Path for rotating `0600` JSONL audit log files (`SIGHUP` reopen). |
@@ -120,7 +125,7 @@ Paired flags fail fast on startup if misconfigured: `--tls-cert` and `--tls-key`
 | `--allowed-hosts` | `SNOWY_SERVER_ALLOWED_HOSTS` | *(unset)* | Extra trusted Control-Plane hostnames or LAN IPs. |
 | `--trusted-proxies` | `SNOWY_SERVER_TRUSTED_PROXIES` | `127.0.0.1/8,::1/128` | Proxy CIDRs/IPs trusted to supply `X-Forwarded-*` headers. |
 | `--metrics-public` | `SNOWY_SERVER_METRICS_PUBLIC` | `false` | Expose `/snowy/metrics` without Bearer auth. |
-| `--tls-cert` / `--tls-key` | `SNOWY_SERVER_TLS_CERT` / `_KEY` | *(unset)* | PEM certificate and private key paths (TLS 1.2+, `SIGHUP` hot-reload). |
+| `--tls-cert` / `--tls-key` | `SNOWY_SERVER_TLS_CERT` / `SNOWY_SERVER_TLS_KEY` | *(unset)* | PEM certificate and private key paths (TLS 1.2+, `SIGHUP` hot-reload). |
 | `--hsts-max-age` | `SNOWY_SERVER_HSTS_MAX_AGE` | `31536000` | `Strict-Transport-Security` `max-age` in seconds for native TLS (`0` disables). |
 | `--shutdown-timeout` | `SNOWY_SERVER_SHUTDOWN_TIMEOUT` | `10s` | Graceful drain budget for HTTP, workers, notifications, vector cleanup, and WAL checkpoint. |
 | `--shutdown-backup-timeout` | `SNOWY_SERVER_SHUTDOWN_BACKUP_TIMEOUT` | `10s` | Timeout budget for the final shutdown SQLite snapshot. |
@@ -131,8 +136,8 @@ Paired flags fail fast on startup if misconfigured: `--tls-cert` and `--tls-key`
 
 Offline commands share `--data-dir`, `--db-dir`, `--cas-dir`, `--buckets-dir`, `--backup-dir`, and `--vectors-dir` (plus their `SNOWY_SERVER_*_DIR` env vars) where applicable:
 
-- **`snowy restore <snapshot>`:** Accepts all split-volume directory flags, `-y/--yes`, `-o/--output`, `-q/--quiet`, `--log-level`, `--log-format`, `--audit-level`, `--audit-log-path`, and `--audit-stdout`.
-- **`snowy encryption rotate --offline`:** Accepts `--data-dir`, `--db-dir`, `--master-key`/`-file`, `--previous-master-keys`/`-file`, `--dry-run`, `-o/--output`, and `-q/--quiet`. Mutually exclusive with remote client flags.
+- **`snowy restore <snapshot>`:** Accepts all split-volume directory flags, `-y/--yes`, `-o/--output`, `-q/--quiet`, `--log-level`, `--log-format`, `--audit-level` (defaults to `off`), `--audit-log-path`, and `--audit-stdout`.
+- **`snowy encryption rotate --offline`:** Accepts `--data-dir`, `--db-dir`, `--master-key`/`-file`, `--previous-master-keys`/`-file`, `--dry-run`, `--log-level`, `--log-format`, `--audit-level` (defaults to `off`), `--audit-log-path`, `--audit-stdout`, `-o/--output`, and `-q/--quiet`. Mutually exclusive with remote client flags.
 - **`snowy audit hash [value]`:** Strictly offline (no disk or network access). Accepts `--stdin`, `--master-key`/`-file`, `-o/--output`, and `-q/--quiet`.
 
 ---
@@ -144,10 +149,11 @@ Offline commands share `--data-dir`, `--db-dir`, `--cas-dir`, `--buckets-dir`, `
 | `SNOWY_ADDR` | `--addr` | Control Plane & `s3` | Base URL of the SnowyS3 server |
 | `SNOWY_TOKEN` | `--token` | Control Plane | Bearer API token |
 | `SNOWY_PROFILE` | `--profile` | Control Plane & `s3` | Named profile from `profiles.yaml` |
-| `SNOWY_CA_CERT` | `--ca-cert` | Control Plane & `s3` | Custom CA certificate PEM file |
-| `SNOWY_INSECURE` | `--insecure` | Control Plane & `s3` | Skip TLS verification (`true`/`false`) |
-| `SNOWY_OUTPUT` | `-o`, `--output` | Control Plane & `s3` | Output format (`table`, `json`, `yaml`) |
-| `SNOWY_ACCESS_KEY_ID` | `--access-key` | `snowy s3` | S3 Access Key ID (falls back to `AWS_ACCESS_KEY_ID`) |
-| `SNOWY_SECRET_ACCESS_KEY` | `--secret-key` | `snowy s3` | S3 Secret Access Key (falls back to `AWS_SECRET_ACCESS_KEY`) |
-| `SNOWY_SESSION_TOKEN` | `--session-token` | `snowy s3` | Optional session token (falls back to `AWS_SESSION_TOKEN`) |
+| `SNOWY_CA_CERT` | `--ca-cert` | Control Plane, `s3`, `healthcheck` | Custom CA certificate PEM file |
+| `SNOWY_INSECURE` | `--insecure` | Control Plane, `s3`, `healthcheck` | Skip TLS verification (`true`/`false`) |
+| `SNOWY_OUTPUT` | `-o`, `--output` | All output commands | Output format (`table`, `json`, `yaml`) |
+| `SNOWY_ACCESS_KEY_ID` | `--access-key` | `snowy s3` | S3 Access Key ID (overrides profile; `AWS_ACCESS_KEY_ID` used only as fallback after profiles) |
+| `SNOWY_SECRET_ACCESS_KEY` | `--secret-key` | `snowy s3` | S3 Secret Access Key (overrides profile; `AWS_SECRET_ACCESS_KEY` used only as fallback after profiles) |
+| `SNOWY_SESSION_TOKEN` | `--session-token` | `snowy s3` | Optional session token (overrides profile; `AWS_SESSION_TOKEN` used only as fallback after profiles) |
 | `XDG_CONFIG_HOME` | — | Profiles | Config root (`$XDG_CONFIG_HOME/snowy/profiles.yaml`; default `~/.config`) |
+| `NO_COLOR` / `TERM=dumb` | — | Terminal output | Disables ANSI color capability detection on interactive TTYs |

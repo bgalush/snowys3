@@ -65,13 +65,6 @@ func lookupEnvFromContext(ctx context.Context) envLookup {
 	return nil
 }
 
-func lookupEnvKey(cmd *cobra.Command, key string) (string, bool) {
-	if fn := lookupEnv(cmd); fn != nil {
-		return fn(key)
-	}
-	return os.LookupEnv(key)
-}
-
 var (
 	testServerDefaultsMu sync.RWMutex
 	testServerDefaultsFn func(*server.Config)

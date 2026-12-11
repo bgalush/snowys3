@@ -279,13 +279,13 @@ func TestNewCRUDCommandsAndSymmetry(t *testing.T) {
 		t.Fatalf("token get missing = %d, want %d", res.Code, ExitNotFound)
 	}
 
-	// 4. bucket scan --no-wait + bucket scan status.
-	res = execCLI(nil, "bucket", "scan", "ft-scan-bkt", "--no-wait", "-o", "json")
+	// 4. bucket scan run --no-wait + bucket scan status.
+	res = execCLI(nil, "bucket", "scan", "run", "ft-scan-bkt", "--no-wait", "-o", "json")
 	var scanRun struct {
 		RunID string `json:"run_id"`
 	}
 	if res.Code != 0 || json.Unmarshal([]byte(res.Stdout), &scanRun) != nil || scanRun.RunID == "" {
-		t.Fatalf("bucket scan --no-wait = %+v", res)
+		t.Fatalf("bucket scan run --no-wait = %+v", res)
 	}
 	if res := execCLI(nil, "bucket", "scan", "status", "ft-scan-bkt", scanRun.RunID, "-o", "json"); res.Code != 0 || !strings.Contains(res.Stdout, scanRun.RunID) {
 		t.Fatalf("bucket scan status = %+v", res)
@@ -393,12 +393,12 @@ func TestOpenCodeReviewRegressions(t *testing.T) {
 	}
 	assertJSONErrorEnvelope(t, execCLI(nil, "bucket", "get", "missing-bkt", "-qo", "json"), ExitNotFound, "not_found", http.StatusNotFound)
 
-	// 4. `-q` suppresses detail tables on `bucket get` and `s3 stat` while preserving exit codes.
+	// 4. `-q` prints primary ID/URI on `bucket get` and `s3 stat` while preserving exit codes.
 	_ = execCLI(strings.NewReader("probe"), "s3", "cp", "-", "s3://q-bkt/item.txt")
-	if res := execCLI(nil, "bucket", "get", "q-bkt", "-q"); res.Code != 0 || res.Stdout != "" || res.Stderr != "" {
+	if res := execCLI(nil, "bucket", "get", "q-bkt", "-q"); res.Code != 0 || strings.TrimSpace(res.Stdout) != "q-bkt" || res.Stderr != "" {
 		t.Fatalf("bucket get -q = %+v", res)
 	}
-	if res := execCLI(nil, "s3", "stat", "s3://q-bkt/item.txt", "-q"); res.Code != 0 || res.Stdout != "" || res.Stderr != "" {
+	if res := execCLI(nil, "s3", "stat", "s3://q-bkt/item.txt", "-q"); res.Code != 0 || strings.TrimSpace(res.Stdout) != "s3://q-bkt/item.txt" || res.Stderr != "" {
 		t.Fatalf("s3 stat -q = %+v", res)
 	}
 	if res := execCLI(nil, "s3", "stat", "s3://q-bkt/nope.txt", "-q"); res.Code != ExitNotFound {

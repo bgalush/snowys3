@@ -297,14 +297,14 @@ func TestControlPlaneClientTLSTrustSaveTLSAndScanDownload(t *testing.T) {
 		t.Fatalf("expected persisted TLS settings: (%+v, %v)", pf.Profiles, err)
 	}
 
-	// 3. bucket scan --prune non-TTY guard, live polling, and backup download reuse saved --ca-cert.
-	if res := execCLI(nil, "bucket", "scan", "photos", "--prune"); res.Code == 0 || !strings.Contains(res.Stderr, "-y") {
-		t.Fatalf("scan --prune without -y = %+v", res)
+	// 3. bucket scan run --prune non-TTY guard, live polling, and backup download reuse saved --ca-cert.
+	if res := execCLI(nil, "bucket", "scan", "run", "photos", "--prune"); res.Code == 0 || !strings.Contains(res.Stderr, "-y") {
+		t.Fatalf("scan run --prune without -y = %+v", res)
 	}
-	res = execCLI(nil, "bucket", "scan", "photos", "-o", "json")
+	res = execCLI(nil, "bucket", "scan", "run", "photos", "-o", "json")
 	var scanRun apiScanRunResponse
 	if res.Code != 0 || json.Unmarshal([]byte(res.Stdout), &scanRun) != nil || scanRun.Status != "completed" || scanRun.Result == nil || scanRun.Result.Added != 3 {
-		t.Fatalf("bucket scan = (%+v, parsed=%+v)", res, scanRun)
+		t.Fatalf("bucket scan run = (%+v, parsed=%+v)", res, scanRun)
 	}
 
 	dlPath := filepath.Join(t.TempDir(), "downloaded.sqlite")

@@ -33,14 +33,14 @@ stderr 'filetree|object_lock'
 snowy bucket create existing --type=cas
 
 snowy bucket lock get existing
-stdout 'OBJECT_LOCK\s+disabled'
+stdout 'OBJECT_LOCK\s+false'
 
 ! snowy bucket lock enable existing
 stderr 'InvalidBucketState|Versioning'
 
 snowy bucket versioning enable existing
 snowy bucket lock enable existing
-stdout 'OBJECT_LOCK\s+enabled'
+stdout 'OBJECT_LOCK\s+true'
 
 snowy bucket lock set-default existing --mode GOVERNANCE --days 30
 stdout 'DEFAULT_MODE\s+GOVERNANCE'
@@ -93,7 +93,7 @@ stdout 'RETAIN_UNTIL\s+2099-02-01T00:00:00Z'
 stderr '--clear requires --bypass-governance'
 
 snowy s3 lock set-retention s3://worm/snap.txt --clear --bypass-governance
-stdout 'cleared retention on s3://worm/snap\.txt'
+stdout 'Cleared retention on s3://worm/snap\.txt\.'
 
 snowy s3 lock get s3://worm/snap.txt
 stdout 'RETENTION_MODE\s+-'
@@ -112,7 +112,7 @@ stdout 'LEGAL_HOLD\s+OFF'
 stderr 'AccessDenied'
 
 snowy s3 rm --all-versions --bypass-governance -y s3://worm/snap.txt
-stdout 'deleted s3://worm/snap\.txt \(version '
+stdout 'Deleted s3://worm/snap\.txt \(version '
 
 # 5. Control-Plane `bucket delete --force --bypass-governance` guard and execution.
 ! snowy bucket delete existing --bypass-governance -y
