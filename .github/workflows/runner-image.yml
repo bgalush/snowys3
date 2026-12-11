@@ -41,8 +41,10 @@ jobs:
 
       - name: Resolve runner version
         id: version
+        env:
+          RUNNER_VERSION_INPUT: ${{ inputs.runner_version }}
         run: |
-          ver="${{ inputs.runner_version }}"
+          ver="$RUNNER_VERSION_INPUT"
           if [ -z "$ver" ]; then
             ver=$(sed -n 's/^ARG RUNNER_VERSION=//p' docker/actions-runner/Dockerfile | head -n 1)
           fi
