@@ -143,7 +143,7 @@ func runEncryptionRotateOnline(cmd *cobra.Command) error {
 	}
 
 	var res encryptionRotateResult
-	if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/encryption/rotate", nil, &res); err != nil {
+	if _, err := client.DoJSONLong(cmd.Context(), http.MethodPost, "/snowy/api/v1/encryption/rotate", nil, &res); err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && len(apiErr.RawBody) > 0 {
 			var partial encryptionRotateResult

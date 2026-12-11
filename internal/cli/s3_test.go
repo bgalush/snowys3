@@ -298,11 +298,11 @@ func TestS3CLIDynamicCompletionAndTimeout(t *testing.T) {
 	if buckets, dir := lsCmd.ValidArgsFunction(lsCmd, nil, "s3://"); dir != (cobra.ShellCompDirectiveNoSpace|cobra.ShellCompDirectiveNoFileComp) || strings.Join(buckets, ",") != "s3://alpha/,s3://beta/" {
 		t.Fatalf("bucket completions = (%v, %v)", buckets, dir)
 	}
-	if objs, _ := lsCmd.ValidArgsFunction(lsCmd, nil, "s3://alpha/"); strings.Join(objs, ",") != "s3://alpha/dir/,s3://alpha/root.txt" {
-		t.Fatalf("object completions = %v", objs)
+	if objs, dir := lsCmd.ValidArgsFunction(lsCmd, nil, "s3://alpha/"); dir != (cobra.ShellCompDirectiveNoSpace|cobra.ShellCompDirectiveNoFileComp) || strings.Join(objs, ",") != "s3://alpha/dir/,s3://alpha/root.txt\t1 B" {
+		t.Fatalf("object completions = (%v, %v)", objs, dir)
 	}
-	if nested, _ := lsCmd.ValidArgsFunction(lsCmd, nil, "s3://alpha/dir/"); strings.Join(nested, ",") != "s3://alpha/dir/nested.txt" {
-		t.Fatalf("nested completions = %v", nested)
+	if nested, dir := lsCmd.ValidArgsFunction(lsCmd, nil, "s3://alpha/dir/"); dir != cobra.ShellCompDirectiveNoFileComp || strings.Join(nested, ",") != "s3://alpha/dir/nested.txt\t1 B" {
+		t.Fatalf("nested completions = (%v, %v)", nested, dir)
 	}
 
 	unblock := make(chan struct{})

@@ -110,7 +110,7 @@ func newBackupCreateCmd() *cobra.Command {
 				return err
 			}
 			var backup apiBackupInfo
-			if _, err := client.DoJSON(cmd.Context(), http.MethodPost, "/snowy/api/v1/backups", nil, &backup); err != nil {
+			if _, err := client.DoJSONLong(cmd.Context(), http.MethodPost, "/snowy/api/v1/backups", nil, &backup); err != nil {
 				return err
 			}
 			if cfg.Output != OutputTable {
@@ -144,7 +144,15 @@ func newBackupDownloadCmd() *cobra.Command {
 				return err
 			}
 			path := "/snowy/api/v1/backups/" + url.PathEscape(args[0])
-			n, err := client.DownloadToFile(cmd.Context(), path, args[1])
+			prog := newTTYProgress(cmd, cfg.Output, cfg.Quiet)
+			n, err := client.DownloadToFileWithProgress(cmd.Context(), path, args[1], func(done, total int64) {
+				if total > 0 {
+					prog.Update(fmt.Sprintf("Downloading %s: %s / %s...", args[0], FormatIECBytes(done), FormatIECBytes(total)))
+				} else {
+					prog.Update(fmt.Sprintf("Downloading %s: %s...", args[0], FormatIECBytes(done)))
+				}
+			})
+			prog.Done()
 			if err != nil {
 				return err
 			}

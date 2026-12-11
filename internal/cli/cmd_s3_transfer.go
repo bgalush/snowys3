@@ -149,7 +149,8 @@ func newS3CpCmd(rt *s3Runtime) *cobra.Command {
 	_ = cmd.RegisterFlagCompletionFunc("sse", completeS3SSEAlgorithms)
 	_ = cmd.MarkFlagFilename("sse-c-key-file")
 	_ = cmd.MarkFlagFilename("sse-c-copy-source-key-file")
-	registerNoFileFlagCompletions(cmd, "version-id", "tags", "lock-retain-until", "sse-c-key", "sse-c-copy-source-key", "website-redirect")
+	_ = cmd.RegisterFlagCompletionFunc("version-id", rt.completeS3VersionIDs)
+	registerNoFileFlagCompletions(cmd, "tags", "lock-retain-until", "sse-c-key", "sse-c-copy-source-key", "website-redirect")
 	return cmd
 }
 

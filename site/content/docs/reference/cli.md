@@ -44,7 +44,7 @@ Remote commands resolve settings in strict order:
 - **`-o table`** *(default)*: Aligned human-readable tables.
 - **`-o json` / `-o yaml`**: Structured `snake_case` output supported across all commands (including `version`, `restore`, `healthcheck`, `audit hash`, and `s3`).
 - **`-q` / `--quiet`**: In table mode, prints bare IDs one per line on list commands, created ID/token on `create` (`<access_key_id>\t<secret_access_key>` on `key create`), primary scalar/ID on `get`, and nothing on `update`/`set`/`delete` mutations while preserving exit codes.
-- **Confirmations:** Destructive commands (`* delete`/`rm`, `bucket vector delete`, `bucket encryption disable`, `bucket scan run --prune`, `s3 rm --recursive|--all-versions`, `s3 rm --version-id --bypass-governance`, `s3 tag rm`, irreversible `COMPLIANCE` Object Lock retention commands, and `restore`) prompt interactively unless `-y`/`--yes` is set (non-TTY runs fail with exit code `2`). All `delete` subcommands accept `rm` as an alias, and `s3 rm` / `s3 tag rm` accept `delete`.
+- **Confirmations & aliases:** Destructive commands (`* delete`/`rm`, `bucket vector delete`, `bucket encryption disable`, `bucket scan run --prune`, `s3 rm --recursive|--all-versions`, `s3 rm --version-id --bypass-governance`, `s3 tag rm`, irreversible `COMPLIANCE` Object Lock retention commands, and `restore`) prompt interactively unless `-y`/`--yes` is set (non-TTY runs fail with exit code `2`). All `delete` subcommands accept `rm` as an alias, all Control-Plane `list` commands accept `ls`, `s3 ls` accepts `list`, `s3 stat` accepts `head`, `s3 rm` / `s3 tag rm` accept `delete`, and `bucket public-access-block` accepts `pab`.
 
 ### Exit codes
 
@@ -195,17 +195,20 @@ snowy s3 stat s3://backups/project.tar.gz -o json
 
 ## Shell completion
 
-Generate static and dynamic completions for Bash, Zsh, or Fish:
+Generate static and dynamic completions for Bash, Zsh, Fish, or PowerShell (pass `--no-descriptions` to omit candidate descriptions):
 
 ```sh
 # Bash
 source <(snowy completion bash)
 
-# Zsh
-source <(snowy completion zsh)
+# Zsh (ensure compinit is enabled)
+snowy completion zsh > "${fpath[1]}/_snowy"
 
 # Fish
 snowy completion fish | source
+
+# PowerShell
+snowy completion powershell | Out-String | Invoke-Expression
 ```
 
-Dynamic completion covers local profiles, buckets, vector indexes, users, keys, tokens, webhooks, backups, enum flags, and `s3://` paths—with a 1-second timeout so an unreachable server never stalls your prompt.
+Dynamic completion covers local profiles, buckets, grant users, vector indexes and keys, users, keys, tokens (`--user`-aware), webhooks, backups, enum flags, directory/file flags, S3 version IDs, and `s3://` paths—with candidate descriptions and a 1-second bounded single-page timeout so an unreachable server never stalls your prompt.

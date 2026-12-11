@@ -229,7 +229,7 @@ func newKeyCreateCmd() *cobra.Command {
 	cmd.Flags().StringVar(&defaultBucketType, "default-bucket-type", "", "Default bucket type for S3 CreateBucket: cas, filetree, or memory")
 	cmd.Flags().BoolVar(&save, "save", false, "Save the new access_key_id and secret_access_key into the active profile")
 	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
-	_ = cmd.RegisterFlagCompletionFunc("grants", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("grants", completeKeyGrants)
 	_ = cmd.RegisterFlagCompletionFunc("expires", cobra.NoFileCompletions)
 	_ = cmd.RegisterFlagCompletionFunc("default-bucket-type", completeBucketTypes)
 	return cmd
@@ -276,7 +276,7 @@ func newKeyUpdateCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&clearDefaultBucketType, "clear-default-bucket-type", false, "Clear default bucket type override")
 	_ = cmd.RegisterFlagCompletionFunc("user", completeUsers)
 	_ = cmd.RegisterFlagCompletionFunc("name", cobra.NoFileCompletions)
-	_ = cmd.RegisterFlagCompletionFunc("grants", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("grants", completeKeyGrants)
 	_ = cmd.RegisterFlagCompletionFunc("expires", cobra.NoFileCompletions)
 	_ = cmd.RegisterFlagCompletionFunc("default-bucket-type", completeBucketTypes)
 	return cmd

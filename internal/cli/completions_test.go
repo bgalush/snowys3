@@ -169,10 +169,6 @@ func assertFlagParserContract(t *testing.T, cmd *cobra.Command, flagName string,
 	}
 }
 
-// Keep unused-linter green on this isolated branch until cmd_bucket_vectors.go drops
-// listBucketVectorIndexNames on merge.
-var _ = listBucketVectorIndexNames
-
 func newCompletionTestCmd(addr, token string) *cobra.Command {
 	cmd := &cobra.Command{Use: "test"}
 	bindClientFlags(cmd, false)

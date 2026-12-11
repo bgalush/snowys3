@@ -123,7 +123,7 @@ func newBucketNotificationSetCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&configFile, "file", "f", "", "Path to a JSON notification config file ({\"rules\":[...]}) or '-' for stdin")
 	_ = cmd.RegisterFlagCompletionFunc("id", cobra.NoFileCompletions)
 	_ = cmd.RegisterFlagCompletionFunc("target", completeWebhooks)
-	_ = cmd.RegisterFlagCompletionFunc("event", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("event", completeNotificationEvents)
 	_ = cmd.RegisterFlagCompletionFunc("prefix", cobra.NoFileCompletions)
 	_ = cmd.RegisterFlagCompletionFunc("suffix", cobra.NoFileCompletions)
 	_ = cmd.MarkFlagFilename("file", "json")

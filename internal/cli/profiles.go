@@ -77,12 +77,6 @@ func (f *clientFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.token, "token", "", flagDescToken)
 }
 
-func registerNoFileFlagCompletions(cmd *cobra.Command, names ...string) {
-	for _, name := range names {
-		_ = cmd.RegisterFlagCompletionFunc(name, cobra.NoFileCompletions)
-	}
-}
-
 func markCACertFlagFilename(cmd *cobra.Command, persistent bool) {
 	if persistent {
 		_ = cmd.MarkPersistentFlagFilename("ca-cert", "pem", "crt", "cer")

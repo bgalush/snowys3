@@ -508,7 +508,7 @@ func newBucketScanRunCmd() *cobra.Command {
 			"  snowy bucket scan run media --prune -y\n" +
 			"  snowy bucket scan run media --no-wait -o json",
 		Args:              cobra.ExactArgs(1),
-		ValidArgsFunction: completeSingleArg(completeBuckets),
+		ValidArgsFunction: completeSingleArg(completeFiletreeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runBucketScanCmd(cmd, args[0], dryRun, prune, noWait, yes)
 		},
@@ -556,7 +556,9 @@ func runBucketScanCmd(cmd *cobra.Command, bucket string, dryRun, prune, noWait, 
 		return fmt.Errorf("decode scan run response: %w", err)
 	}
 	if !noWait && !isTerminalScanStatus(run.Status) {
-		run, err = pollBucketScan(cmd.Context(), client, bucket, run.RunID)
+		prog := newTTYProgress(cmd, cfg.Output, cfg.Quiet)
+		run, err = pollBucketScan(cmd.Context(), client, bucket, run.RunID, prog)
+		prog.Done()
 		if err != nil {
 			return err
 		}
@@ -604,7 +606,7 @@ func newBucketScanStatusCmd() *cobra.Command {
 		Args: cobra.ExactArgs(2),
 		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 			if len(args) == 0 {
-				return completeBuckets(cmd, args, toComplete)
+				return completeFiletreeBuckets(cmd, args, toComplete)
 			}
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		},
@@ -619,7 +621,9 @@ func newBucketScanStatusCmd() *cobra.Command {
 				return err
 			}
 			if wait && !isTerminalScanStatus(run.Status) {
-				run, err = pollBucketScan(cmd.Context(), client, args[0], args[1])
+				prog := newTTYProgress(cmd, cfg.Output, cfg.Quiet)
+				run, err = pollBucketScan(cmd.Context(), client, args[0], args[1], prog)
+				prog.Done()
 				if err != nil {
 					return err
 				}
@@ -632,7 +636,7 @@ func newBucketScanStatusCmd() *cobra.Command {
 	return cmd
 }
 
-func pollBucketScan(ctx context.Context, client *ControlPlaneClient, bucket, runID string) (apiScanRunResponse, error) {
+func pollBucketScan(ctx context.Context, client *ControlPlaneClient, bucket, runID string, prog *ttyProgress) (apiScanRunResponse, error) {
 	path := fmt.Sprintf("/snowy/api/v1/buckets/%s/scan/%s", url.PathEscape(bucket), url.PathEscape(runID))
 	interval := 200 * time.Millisecond
 	const maxInterval = time.Second
@@ -653,6 +657,9 @@ func pollBucketScan(ctx context.Context, client *ControlPlaneClient, bucket, run
 		if isTerminalScanStatus(run.Status) {
 			return run, nil
 		}
+		if prog != nil {
+			prog.Update(formatScanProgressLine(bucket, run))
+		}
 		if interval < maxInterval {
 			interval *= 2
 			if interval > maxInterval {
@@ -660,6 +667,18 @@ func pollBucketScan(ctx context.Context, client *ControlPlaneClient, bucket, run
 			}
 		}
 	}
+}
+
+func formatScanProgressLine(bucket string, run apiScanRunResponse) string {
+	phase := run.Phase
+	if phase == "" {
+		phase = run.Status
+	}
+	if run.Progress != nil && (run.Progress.BatchesTotal > 0 || run.Progress.KeysTotal > 0) {
+		return fmt.Sprintf("Scanning %s (%s): %d/%d batches (%d keys)...",
+			sanitizeDisplayText(bucket), phase, run.Progress.BatchesCompleted, run.Progress.BatchesTotal, run.Progress.KeysTotal)
+	}
+	return fmt.Sprintf("Scanning %s (%s)...", sanitizeDisplayText(bucket), phase)
 }
 
 func isTerminalScanStatus(status string) bool {
@@ -793,7 +812,7 @@ func newBucketGrantDeleteCmd() *cobra.Command {
 		Example: "  snowy bucket grant delete backups alice -y\n" +
 			"  snowy bucket grant rm backups ci-bot -y -o json",
 		Args:              cobra.ExactArgs(2),
-		ValidArgsFunction: completeBucketThenUser,
+		ValidArgsFunction: completeBucketGrantUsers,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, client, err := authenticatedClient(cmd)
 			if err != nil {

@@ -3,7 +3,6 @@ package cli
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -484,6 +483,11 @@ func runBucketVectorsPut(
 
 	path := bucketVectorIndexPath(bucket, indexName) + "/put"
 	var totalUpserted, batchCount int
+	var prog *ttyProgress
+	if hasFile {
+		prog = newTTYProgress(cmd, cfg.Output, cfg.Quiet)
+		defer prog.Done()
+	}
 	sendBatch := func(batch []vectors.VectorInput) error {
 		var resp apiVectorPutResponse
 		if _, err := client.DoJSON(cmd.Context(), http.MethodPost, path, map[string]any{"items": batch}, &resp); err != nil {
@@ -491,6 +495,9 @@ func runBucketVectorsPut(
 		}
 		totalUpserted += resp.Upserted
 		batchCount++
+		if prog != nil {
+			prog.Update(fmt.Sprintf("Upserted %d vectors (%d batches)...", totalUpserted, batchCount))
+		}
 		return nil
 	}
 
@@ -546,7 +553,7 @@ func newBucketVectorsGetCmd() *cobra.Command {
 		Example: "  snowy bucket vector get docs --key doc-1#0 --key doc-1#1\n" +
 			"  snowy bucket vector get docs doc-1#0 --return-vector -o json",
 		Args:              cobra.MinimumNArgs(1),
-		ValidArgsFunction: completeSingleArg(completeBuckets),
+		ValidArgsFunction: completeVectorKeys,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			indexName := strings.TrimSpace(indexFlag)
 			if indexName == "" {
@@ -601,7 +608,7 @@ func newBucketVectorsGetCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&returnVector, "return-vector", false, "Include raw float32 vector embeddings in output")
 	cmd.Flags().BoolVar(&returnMetadata, "return-metadata", true, "Include item metadata in output")
 	_ = cmd.RegisterFlagCompletionFunc("index", completeBucketVectorIndexFlag)
-	_ = cmd.RegisterFlagCompletionFunc("key", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("key", completeVectorKeyFlag)
 	return cmd
 }
 
@@ -731,7 +738,7 @@ func newBucketVectorsDeleteCmd() *cobra.Command {
 		Example: "  snowy bucket vector delete docs --key doc-1#0 -y\n" +
 			"  snowy bucket vector rm docs doc-1#0 doc-1#1 -y -o json",
 		Args:              cobra.MinimumNArgs(1),
-		ValidArgsFunction: completeSingleArg(completeBuckets),
+		ValidArgsFunction: completeVectorKeys,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			indexName := strings.TrimSpace(indexFlag)
 			if indexName == "" {
@@ -791,7 +798,7 @@ func newBucketVectorsDeleteCmd() *cobra.Command {
 	cmd.Flags().StringArrayVar(&keysFlag, "key", nil, "Vector key to delete (repeatable; may also be passed positionally)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	_ = cmd.RegisterFlagCompletionFunc("index", completeBucketVectorIndexFlag)
-	_ = cmd.RegisterFlagCompletionFunc("key", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("key", completeVectorKeyFlag)
 	return cmd
 }
 
@@ -1509,16 +1516,4 @@ func formatVectorSummary(vec []float32) string {
 		return fmt.Sprintf("[%s, ... (%dd)]", strings.Join(parts, ", "), len(vec))
 	}
 	return "[" + strings.Join(parts, ", ") + "]"
-}
-
-func listBucketVectorIndexNames(ctx context.Context, client *ControlPlaneClient, bucket string) ([]string, error) {
-	indexes, err := listAllPages[apiVectorIndex](ctx, client, bucketVectorIndexesBasePath(bucket))
-	if err != nil {
-		return nil, err
-	}
-	names := make([]string, 0, len(indexes))
-	for _, idx := range indexes {
-		names = append(names, idx.Name)
-	}
-	return names, nil
 }

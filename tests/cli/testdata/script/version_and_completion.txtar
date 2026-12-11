@@ -19,8 +19,11 @@ stdout '#compdef snowy'
 snowy completion fish
 stdout 'complete -c snowy'
 
+snowy completion powershell
+stdout 'Register-ArgumentCompleter'
+
 ! snowy completion invalid-shell
-stderr 'invalid argument'
+stderr 'unsupported shell|invalid argument'
 
 snowy serve --help
 ! stdout '--addr'

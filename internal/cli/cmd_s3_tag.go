@@ -104,7 +104,7 @@ func newS3TagGetCmd(rt *s3Runtime) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Target a specific object version ID")
-	registerNoFileFlagCompletions(cmd, "version-id")
+	_ = cmd.RegisterFlagCompletionFunc("version-id", rt.completeS3VersionIDs)
 	return cmd
 }
 
@@ -118,7 +118,7 @@ func newS3TagSetCmd(rt *s3Runtime) *cobra.Command {
 		Example: "  snowy s3 tag set s3://docs/guide.pdf env=prod tier=gold\n" +
 			"  snowy s3 tag set s3://docs/guide.pdf env=staging --version-id <id> -o json",
 		Args:              cobra.MinimumNArgs(2),
-		ValidArgsFunction: rt.completeS3Only(1),
+		ValidArgsFunction: rt.completeS3TagKeys,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			format, err := resolveS3OutputFormat(cmd.Flags(), rt.flags, lookupEnv(cmd))
 			if err != nil {
@@ -175,7 +175,7 @@ func newS3TagSetCmd(rt *s3Runtime) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Target a specific object version ID")
-	registerNoFileFlagCompletions(cmd, "version-id")
+	_ = cmd.RegisterFlagCompletionFunc("version-id", rt.completeS3VersionIDs)
 	return cmd
 }
 
@@ -254,7 +254,7 @@ func newS3TagRmCmd(rt *s3Runtime) *cobra.Command {
 
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Target a specific object version ID")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm tag deletion without interactive prompt")
-	registerNoFileFlagCompletions(cmd, "version-id")
+	_ = cmd.RegisterFlagCompletionFunc("version-id", rt.completeS3VersionIDs)
 	return cmd
 }
 

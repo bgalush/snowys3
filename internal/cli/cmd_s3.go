@@ -621,7 +621,8 @@ func newS3StatCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().StringVar(&sseCKey, "sse-c-key", "", "Base64-encoded 32-byte AES-256 customer key for SSE-C (prefer --sse-c-key-file to avoid process-list exposure)")
 	cmd.Flags().StringVar(&sseCKeyFile, "sse-c-key-file", "", "Path to file containing 32 raw bytes or base64-encoded 32-byte AES-256 customer key for SSE-C")
 	_ = cmd.MarkFlagFilename("sse-c-key-file")
-	registerNoFileFlagCompletions(cmd, "version-id", "sse-c-key")
+	_ = cmd.RegisterFlagCompletionFunc("version-id", rt.completeS3VersionIDs)
+	registerNoFileFlagCompletions(cmd, "sse-c-key")
 	return cmd
 }
 
@@ -810,7 +811,7 @@ func newS3RmCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().BoolVar(&allVersions, "all-versions", false, "Permanently delete all object versions and delete markers")
 	cmd.Flags().BoolVar(&bypassGovernance, "bypass-governance", false, "Bypass active GOVERNANCE Object Lock retention (admin/owner only)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm destructive deletion without interactive prompt")
-	registerNoFileFlagCompletions(cmd, "version-id")
+	_ = cmd.RegisterFlagCompletionFunc("version-id", rt.completeS3VersionIDs)
 	return cmd
 }
 

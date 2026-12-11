@@ -56,7 +56,7 @@ func newS3LockGetCmd(rt *s3Runtime) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Inspect lock status for a specific object version ID")
-	registerNoFileFlagCompletions(cmd, "version-id")
+	_ = cmd.RegisterFlagCompletionFunc("version-id", rt.completeS3VersionIDs)
 	return cmd
 }
 
@@ -173,7 +173,8 @@ func newS3LockSetRetentionCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().BoolVar(&bypassGovernance, "bypass-governance", false, "Bypass GOVERNANCE retention restrictions (admin/owner only)")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm irreversible COMPLIANCE retention without interactive prompt")
 	_ = cmd.RegisterFlagCompletionFunc("mode", completeObjectLockModes)
-	registerNoFileFlagCompletions(cmd, "version-id", "retain-until")
+	_ = cmd.RegisterFlagCompletionFunc("version-id", rt.completeS3VersionIDs)
+	registerNoFileFlagCompletions(cmd, "retain-until")
 	return cmd
 }
 
@@ -356,7 +357,7 @@ func newS3LockSetLegalHoldCmd(rt *s3Runtime) *cobra.Command {
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Target a specific object version ID")
 	cmd.Flags().StringVar(&statusRaw, "status", "", "Legal hold status: ON or OFF")
 	_ = cmd.RegisterFlagCompletionFunc("status", completeLegalHoldStatuses)
-	registerNoFileFlagCompletions(cmd, "version-id")
+	_ = cmd.RegisterFlagCompletionFunc("version-id", rt.completeS3VersionIDs)
 	return cmd
 }
 
