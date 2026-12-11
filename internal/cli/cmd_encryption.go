@@ -74,13 +74,13 @@ func newEncryptionRotateCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "rotate",
-		Short: "Re-wrap stored SSE-S3 DEKs, S3 credentials, and webhook secrets onto the current master key",
+		Short: "Re-wrap stored secrets onto the current master key",
 		Long: "Re-wrap stored SSE-S3 DEKs, S3 credentials, and webhook secrets onto the current\n" +
 			"master encryption key.\n\n" +
-			"By default, this command sends POST /snowy/api/v1/encryption/rotate to the\n" +
-			"Control Plane (admin token required). Pass --offline to rotate SQLite directly\n" +
-			"while `snowy serve` is stopped (acquires exclusive db/snowy.lock). Online client\n" +
-			"flags and --offline local flags cannot be mixed.",
+			"By default, this command rotates keys online via the Control Plane (admin token\n" +
+			"required). Pass --offline to rotate SQLite directly while `snowy serve` is stopped\n" +
+			"(acquires exclusive db/snowy.lock). Online client flags and --offline local flags\n" +
+			"cannot be mixed.",
 		Example: "  # Online rotation via Control Plane (server configured with --master-key and --previous-master-keys)\n" +
 			"  snowy encryption rotate -o json\n\n" +
 			"  # Offline dry-run preview against local SQLite\n" +
@@ -90,7 +90,8 @@ func newEncryptionRotateCmd() *cobra.Command {
 			"  snowy encryption rotate --offline --data-dir /var/lib/snowy \\\n" +
 			"    --master-key-file ./new.key --previous-master-keys-file ./old.key \\\n" +
 			"    --audit-log-path /var/log/snowy/audit.jsonl -o json",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := validateRotateModeFlags(cmd.Flags(), offline); err != nil {
 				return err
@@ -108,6 +109,13 @@ func newEncryptionRotateCmd() *cobra.Command {
 	_ = cmd.RegisterFlagCompletionFunc("log-level", completeLogLevels)
 	_ = cmd.RegisterFlagCompletionFunc("log-format", completeLogFormats)
 	_ = cmd.RegisterFlagCompletionFunc("audit-level", completeAuditLevels)
+	_ = cmd.MarkFlagDirname("data-dir")
+	_ = cmd.MarkFlagDirname("db-dir")
+	_ = cmd.MarkFlagFilename("ca-cert", "pem", "crt", "cer")
+	_ = cmd.MarkFlagFilename("master-key-file")
+	_ = cmd.MarkFlagFilename("previous-master-keys-file")
+	_ = cmd.MarkFlagFilename("audit-log-path")
+	registerNoFileFlagCompletions(cmd, "addr", "token", "master-key", "previous-master-keys")
 	return cmd
 }
 

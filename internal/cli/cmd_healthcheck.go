@@ -49,7 +49,7 @@ func (f *healthcheckFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.url, "url", "", "Target server base URL or full probe URL (defaults from SNOWY_SERVER_LISTEN and SNOWY_SERVER_TLS_CERT)")
 	fs.StringVar(&f.probe, "probe", DefaultHealthcheckProbe, "Probe endpoint to query: readyz or healthz")
 	fs.StringVar(&f.timeout, "timeout", DefaultHealthcheckTimeout, "HTTP probe timeout")
-	fs.StringVar(&f.caCert, "ca-cert", "", "Path to PEM CA certificate bundle (SNOWY_CA_CERT)")
+	fs.StringVar(&f.caCert, "ca-cert", "", "Path to custom CA certificate PEM file (SNOWY_CA_CERT)")
 	fs.BoolVar(&f.insecure, "insecure", false, "Skip TLS certificate verification (SNOWY_INSECURE)")
 }
 
@@ -161,7 +161,7 @@ func newHealthcheckCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "healthcheck",
-		Short: "Probe a running SnowyS3 server readiness or liveness endpoint",
+		Short: "Probe a running server's readiness or liveness endpoint",
 		Long: "Probe a running SnowyS3 server over HTTP(S) without touching local SQLite or\n" +
 			"storage files. Intended for container HEALTHCHECK directives and load-balancer\n" +
 			"probes. Exits 0 only on HTTP 200.",
@@ -169,7 +169,8 @@ func newHealthcheckCmd() *cobra.Command {
 			"  snowy healthcheck\n\n" +
 			"  # Probe /snowy/healthz over HTTPS with a custom CA and JSON output\n" +
 			"  snowy healthcheck --url https://127.0.0.1:9443 --probe healthz --ca-cert ./ca.pem -o json",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			format, err := resolveCmdOutputFormat(cmd)
 			if err != nil {
@@ -206,6 +207,8 @@ func newHealthcheckCmd() *cobra.Command {
 	flags.bind(cmd.Flags())
 	bindOutputAndQuietFlags(cmd, false)
 	_ = cmd.RegisterFlagCompletionFunc("probe", completeHealthcheckProbes)
+	_ = cmd.MarkFlagFilename("ca-cert", "pem", "crt", "cer")
+	registerNoFileFlagCompletions(cmd, "url", "timeout")
 	return cmd
 }
 

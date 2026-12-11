@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/bgalush/snowys3/bootstrap"
 	"github.com/bgalush/snowys3/internal/audit"
@@ -130,6 +131,11 @@ func NewRootCmd(in io.Reader, out, errOut io.Writer) *cobra.Command {
 		SilenceErrors: true,
 	}
 	root.SetVersionTemplate("{{.Version}}\n")
+	root.SetUsageTemplate(strings.ReplaceAll(
+		root.UsageTemplate(),
+		"{{rpad .Name .NamePadding }} {{.Short}}",
+		"{{rpad .Name .NamePadding }}  {{.Short}}",
+	))
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetIn(in)
 	root.SetOut(out)
@@ -202,7 +208,8 @@ func newVersionCmd() *cobra.Command {
 		Example: "  snowy version\n" +
 			"  snowy version -q\n" +
 			"  snowy version -o json",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			format, err := resolveCmdOutputFormat(cmd)
 			if err != nil {
@@ -243,7 +250,8 @@ func newServeCmd() *cobra.Command {
 			"  # Production server with persistent data directory and file-backed master key\n" +
 			"  snowy serve --listen 0.0.0.0:9000 --data-dir /var/lib/snowy \\\n" +
 			"    --master-key-file /run/secrets/snowy-master-key",
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := ResolveServeConfig(cmd.Flags(), &flags, lookupEnv(cmd))
 			if err != nil {
@@ -291,13 +299,124 @@ func newServeCmd() *cobra.Command {
 	}
 
 	flags.bind(cmd.Flags())
+	registerServeFlagCompletions(cmd)
+	cmd.SetUsageFunc(renderServeUsage)
+	return cmd
+}
+
+func registerServeFlagCompletions(cmd *cobra.Command) {
 	_ = cmd.RegisterFlagCompletionFunc("default-bucket-type", completeBucketTypes)
 	_ = cmd.RegisterFlagCompletionFunc("log-level", completeLogLevels)
 	_ = cmd.RegisterFlagCompletionFunc("log-format", completeLogFormats)
 	_ = cmd.RegisterFlagCompletionFunc("audit-level", completeAuditLevels)
 	_ = cmd.RegisterFlagCompletionFunc("audit-mode", completeAuditModes)
 	_ = cmd.RegisterFlagCompletionFunc("audit-redact-pii", completeAuditRedactPII)
-	return cmd
+
+	for _, dirFlag := range []string{"data-dir", "db-dir", "cas-dir", "buckets-dir", "backup-dir", "vectors-dir"} {
+		_ = cmd.MarkFlagDirname(dirFlag)
+	}
+	_ = cmd.MarkFlagFilename("tls-cert", "pem", "crt", "cer")
+	_ = cmd.MarkFlagFilename("tls-key", "pem", "key")
+	for _, fileFlag := range []string{
+		"master-key-file",
+		"previous-master-keys-file",
+		"bootstrap-admin-password-file",
+		"otel-headers-file",
+		"audit-log-path",
+		"audit-webhook-secret-file",
+		"audit-webhook-token-file",
+	} {
+		_ = cmd.MarkFlagFilename(fileFlag)
+	}
+	registerNoFileFlagCompletions(cmd,
+		"listen",
+		"worker-concurrency",
+		"watch",
+		"master-key",
+		"previous-master-keys",
+		"bootstrap-admin-username",
+		"bootstrap-admin-password",
+		"memory-max-bytes",
+		"disk-max-bytes",
+		"disk-min-free-bytes",
+		"default-bucket-max-bytes",
+		"default-bucket-max-objects",
+		"multipart-ttl",
+		"scrubber-interval",
+		"scrubber-budget",
+		"backup-interval",
+		"backup-retention",
+		"lifecycle-interval",
+		"s3-domain",
+		"website-domain",
+		"website-custom-domains",
+		"public-url",
+		"allowed-hosts",
+		"trusted-proxies",
+		"hsts-max-age",
+		"shutdown-timeout",
+		"shutdown-backup-timeout",
+		"otel-endpoint",
+		"otel-service-name",
+		"otel-sample-ratio",
+		"otel-headers",
+		"audit-log-max-size",
+		"audit-log-max-backups",
+		"audit-log-max-age",
+		"webhook-allowed-cidrs",
+		"webhook-timeout",
+		"webhook-queue-size",
+		"webhook-concurrency",
+		"audit-webhook-url",
+		"audit-webhook-secret",
+		"audit-webhook-token",
+		"audit-webhook-batch-size",
+		"audit-webhook-flush-interval",
+	)
+}
+
+func renderServeUsage(cmd *cobra.Command) error {
+	out := cmd.OutOrStderr()
+	if _, err := fmt.Fprintf(out, "Usage:\n  %s\n", cmd.UseLine()); err != nil {
+		return err
+	}
+	if cmd.HasExample() {
+		if _, err := fmt.Fprintf(out, "\nExamples:\n%s\n", cmd.Example); err != nil {
+			return err
+		}
+	}
+
+	seen := make(map[string]bool)
+	for _, sec := range serveFlagSections {
+		secFS := pflag.NewFlagSet(sec.Title, pflag.ContinueOnError)
+		secFS.SortFlags = false
+		for _, name := range sec.Flags {
+			f := cmd.Flags().Lookup(name)
+			if f == nil || f.Hidden {
+				continue
+			}
+			secFS.AddFlag(f)
+			seen[name] = true
+		}
+		if secFS.HasAvailableFlags() {
+			if _, err := fmt.Fprintf(out, "\n%s:\n%s", sec.Title, secFS.FlagUsages()); err != nil {
+				return err
+			}
+		}
+	}
+
+	otherFS := pflag.NewFlagSet("other", pflag.ContinueOnError)
+	cmd.Flags().VisitAll(func(f *pflag.Flag) {
+		if !f.Hidden && !seen[f.Name] {
+			otherFS.AddFlag(f)
+		}
+	})
+	if otherFS.HasAvailableFlags() {
+		if _, err := fmt.Fprintf(out, "\nOther Flags:\n%s", otherFS.FlagUsages()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func buildServeServerConfig(cfg ServeConfig, dataDir string, out, errOut io.Writer) server.Config {
@@ -309,7 +428,7 @@ func newRestoreCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "restore <snapshot-file>",
-		Short: "Restore SQLite metadata from an offline snapshot and reconcile storage",
+		Short: "Restore SQLite metadata from an offline snapshot",
 		Long: "Validate, migrate, and reconcile a SQLite metadata snapshot against on-disk CAS\n" +
 			"and filetree storage before atomically replacing db/snowy.sqlite.\n\n" +
 			"Stop `snowy serve` before running restore; the command acquires the exclusive\n" +
@@ -320,6 +439,12 @@ func newRestoreCmd() *cobra.Command {
 			"  snowy restore ./snap.sqlite --data-dir /var/lib/snowy \\\n" +
 			"    --audit-log-path /var/log/snowy/audit.jsonl -o json -y",
 		Args: cobra.ExactArgs(1),
+		ValidArgsFunction: func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+			if len(args) > 0 {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			return []string{"sqlite", "db"}, cobra.ShellCompDirectiveFilterFileExt
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runRestoreCmd(cmd, &flags, args[0])
 		},
@@ -330,6 +455,10 @@ func newRestoreCmd() *cobra.Command {
 	_ = cmd.RegisterFlagCompletionFunc("log-level", completeLogLevels)
 	_ = cmd.RegisterFlagCompletionFunc("log-format", completeLogFormats)
 	_ = cmd.RegisterFlagCompletionFunc("audit-level", completeAuditLevels)
+	for _, dirFlag := range []string{"data-dir", "db-dir", "cas-dir", "buckets-dir", "backup-dir", "vectors-dir"} {
+		_ = cmd.MarkFlagDirname(dirFlag)
+	}
+	_ = cmd.MarkFlagFilename("audit-log-path")
 	return cmd
 }
 
@@ -620,32 +749,52 @@ func renderRestoreTable(w io.Writer, lookup envLookup, summary restore.Summary) 
 }
 
 func newCompletionCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "completion <bash|zsh|fish>",
+	var noDescriptions bool
+
+	cmd := &cobra.Command{
+		Use:   "completion <bash|zsh|fish|powershell>",
 		Short: "Generate shell completion script",
-		Long: "Generate an autocompletion script for bash, zsh, or fish covering commands,\n" +
-			"enum flags, local profiles, Control-Plane resources, and s3:// URIs.",
+		Long: "Generate an autocompletion script for bash, zsh, fish, or powershell covering\n" +
+			"commands, enum flags, local profiles, Control-Plane resources, and s3:// URIs.\n\n" +
+			"Load the script in your shell profile or install it into your shell's completion\n" +
+			"directory (pass --no-descriptions to omit completion hints).",
 		Example: "  # Bash\n" +
 			"  source <(snowy completion bash)\n\n" +
 			"  # Zsh\n" +
-			"  snowy completion zsh > \"${fpath[1]}/_snowy\"\n\n" +
+			"  source <(snowy completion zsh)\n\n" +
 			"  # Fish\n" +
-			"  snowy completion fish | source",
-		DisableFlagsInUseLine: true,
-		ValidArgs:             []string{"bash", "zsh", "fish"},
-		Args:                  cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
+			"  snowy completion fish | source\n\n" +
+			"  # PowerShell\n" +
+			"  snowy completion powershell | Out-String | Invoke-Expression",
+		Args: cobra.ExactArgs(1),
+		ValidArgsFunction: func(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			if len(args) > 0 {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			return completeEnum("bash", "zsh", "fish", "powershell")(nil, args, toComplete)
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			out := cmd.OutOrStdout()
 			switch args[0] {
 			case "bash":
-				return cmd.Root().GenBashCompletionV2(out, true)
+				return cmd.Root().GenBashCompletionV2(out, !noDescriptions)
 			case "zsh":
+				if noDescriptions {
+					return cmd.Root().GenZshCompletionNoDesc(out)
+				}
 				return cmd.Root().GenZshCompletion(out)
 			case "fish":
-				return cmd.Root().GenFishCompletion(out, true)
+				return cmd.Root().GenFishCompletion(out, !noDescriptions)
+			case "powershell":
+				if noDescriptions {
+					return cmd.Root().GenPowerShellCompletion(out)
+				}
+				return cmd.Root().GenPowerShellCompletionWithDesc(out)
 			default:
-				return usageErrorf("unsupported shell %q: expected bash, zsh, or fish", args[0])
+				return usageErrorf("unsupported shell %q: expected bash, zsh, fish, or powershell", args[0])
 			}
 		},
 	}
+	cmd.Flags().BoolVar(&noDescriptions, "no-descriptions", false, "Disable completion descriptions")
+	return cmd
 }
