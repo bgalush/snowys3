@@ -7,7 +7,12 @@ import (
 	"go.laravel.com/web"
 
 	"github.com/bgalush/snowys3/actions"
+	"github.com/bgalush/snowys3/internal/apireq"
 )
+
+type rotateRequest struct {
+	DryRun bool `json:"dry_run"`
+}
 
 type rotateErrorResponse struct {
 	Message              string   `json:"message"`
@@ -21,11 +26,24 @@ type rotateErrorResponse struct {
 	FailedBlobIDs        []int64  `json:"failed_blob_ids,omitempty"`
 	FailedCredentialIDs  []int64  `json:"failed_credential_ids,omitempty"`
 	FailedWebhookNames   []string `json:"failed_webhook_names,omitempty"`
+	DryRun               bool     `json:"dry_run"`
 }
 
-// Rotate handles POST /snowy/api/v1/encryption/rotate.
+// Rotate handles POST /snowy/api/v1/encryption/rotate with optional JSON body {"dry_run": bool}.
 func Rotate(r *web.Request) *web.Response {
-	res, err := actions.RotateEncryptionKeys(r)
+	if err := actions.AuthorizeEncryptionRotate(r); err != nil {
+		return web.Fail(err)
+	}
+	if err := actions.EnforceEncryptionRotateRateLimit(r); err != nil {
+		return web.Fail(err)
+	}
+
+	req, err := apireq.DecodeStrictJSON[rotateRequest](r, apireq.DefaultMaxJSONBytes, true)
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	res, err := actions.RotateEncryptionKeys(r, req.DryRun)
 	if err != nil {
 		var partial *actions.EncryptionRotatePartialError
 		if errors.As(err, &partial) {
@@ -41,6 +59,7 @@ func Rotate(r *web.Request) *web.Response {
 				FailedBlobIDs:        partial.Result.FailedBlobIDs,
 				FailedCredentialIDs:  partial.Result.FailedCredentialIDs,
 				FailedWebhookNames:   partial.Result.FailedWebhookNames,
+				DryRun:               partial.Result.DryRun,
 			}).WithStatus(http.StatusUnprocessableEntity)
 		}
 		return web.Fail(err)

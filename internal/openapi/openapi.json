@@ -6610,12 +6610,23 @@
           "Encryption"
         ],
         "operationId": "rotateEncryptionKeys",
-        "summary": "Re-wrap previous-key SSE-S3 DEKs, encrypted S3 credentials, and encrypted webhook secrets onto the current master secret key (admin only)",
+        "summary": "Re-wrap previous-key SSE-S3 DEKs, encrypted S3 credentials, and encrypted webhook secrets onto the current master secret key (optional JSON body {\"dry_run\": bool}; admin only)",
         "security": [
           {
             "bearerAuth": []
           }
         ],
+        "requestBody": {
+          "required": false,
+          "description": "Optional rotation parameters. Omit or send {} to run live key rotation.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EncryptionRotateRequest"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Key rotation summary",
@@ -6623,6 +6634,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/EncryptionRotateResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed JSON request body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -8035,13 +8056,25 @@
           }
         }
       },
+      "EncryptionRotateRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, inspect and count rotatable envelopes without modifying SQLite rows."
+          }
+        }
+      },
       "EncryptionRotateResult": {
         "type": "object",
         "required": [
           "rewrapped_blobs",
           "rewrapped_credentials",
           "rewrapped_webhooks",
-          "skipped_current"
+          "skipped_current",
+          "dry_run"
         ],
         "properties": {
           "rewrapped_blobs": {
@@ -8104,6 +8137,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "True when rotation ran in dry-run preview mode without modifying stored envelopes."
           }
         }
       },
@@ -8176,6 +8213,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "True when rotation ran in dry-run preview mode without modifying stored envelopes."
           }
         }
       },

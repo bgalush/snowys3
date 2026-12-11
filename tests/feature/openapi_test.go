@@ -682,7 +682,6 @@ func validateOperationRequestBody(t *testing.T, path, method string, op map[stri
 		(method == "post" || method == "put" || method == "patch") &&
 		path != "/snowy/api/v1/logout" &&
 		path != "/snowy/api/v1/backups" &&
-		path != "/snowy/api/v1/encryption/rotate" &&
 		path != "/snowy/api/v1/webhooks/{webhook}/test"
 	if needsBody && !hasReqBody {
 		t.Errorf("%s missing required requestBody schema", opLabel)

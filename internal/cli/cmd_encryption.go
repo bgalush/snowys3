@@ -27,7 +27,7 @@ type encryptionRotateResult struct {
 	FailedBlobIDs        []int64  `json:"failed_blob_ids,omitempty" yaml:"failed_blob_ids,omitempty"`
 	FailedCredentialIDs  []int64  `json:"failed_credential_ids,omitempty" yaml:"failed_credential_ids,omitempty"`
 	FailedWebhookNames   []string `json:"failed_webhook_names,omitempty" yaml:"failed_webhook_names,omitempty"`
-	DryRun               bool     `json:"dry_run,omitempty" yaml:"dry_run,omitempty"`
+	DryRun               bool     `json:"dry_run" yaml:"dry_run"`
 }
 
 func (r encryptionRotateResult) hasProgressOrFailures() bool {
@@ -63,7 +63,7 @@ var (
 		"data-dir", "db-dir",
 		"master-key", "master-key-file",
 		"previous-master-keys", "previous-master-keys-file",
-		"dry-run", "log-level", "log-format",
+		"log-level", "log-format",
 		"audit-level", "audit-log-path", "audit-stdout",
 	}
 )
@@ -78,10 +78,13 @@ func newEncryptionRotateCmd() *cobra.Command {
 		Long: "Re-wrap stored SSE-S3 DEKs, S3 credentials, and webhook secrets onto the current\n" +
 			"master encryption key.\n\n" +
 			"By default, this command rotates keys online via the Control Plane (admin token\n" +
-			"required). Pass --offline to rotate SQLite directly while `snowy serve` is stopped\n" +
-			"(acquires exclusive db/snowy.lock). Online client flags and --offline local flags\n" +
-			"cannot be mixed.",
-		Example: "  # Online rotation via Control Plane (server configured with --master-key and --previous-master-keys)\n" +
+			"required). Pass --dry-run to preview candidate counts without mutating SQLite in\n" +
+			"either online or offline mode. Pass --offline to rotate SQLite directly while\n" +
+			"`snowy serve` is stopped (acquires exclusive db/snowy.lock). Online client flags\n" +
+			"and --offline local flags cannot be mixed.",
+		Example: "  # Online dry-run preview via Control Plane\n" +
+			"  snowy encryption rotate --dry-run -o json\n\n" +
+			"  # Online rotation via Control Plane (server configured with --master-key and --previous-master-keys)\n" +
 			"  snowy encryption rotate -o json\n\n" +
 			"  # Offline dry-run preview against local SQLite\n" +
 			"  snowy encryption rotate --offline --dry-run --data-dir /var/lib/snowy \\\n" +
@@ -99,13 +102,16 @@ func newEncryptionRotateCmd() *cobra.Command {
 			if offline {
 				return runEncryptionRotateOffline(cmd, &offlineFlags)
 			}
-			return runEncryptionRotateOnline(cmd)
+			return runEncryptionRotateOnline(cmd, offlineFlags.dryRun)
 		},
 	}
 
 	bindClientFlags(cmd, false)
 	cmd.Flags().BoolVar(&offline, "offline", false, "Rotate SQLite directly on disk while snowy serve is stopped")
 	offlineFlags.bindOffline(cmd.Flags())
+	if f := cmd.Flags().Lookup("dry-run"); f != nil {
+		f.Usage = "Inspect and count rows that would be rotated without modifying SQLite"
+	}
 	_ = cmd.RegisterFlagCompletionFunc("log-level", completeLogLevels)
 	_ = cmd.RegisterFlagCompletionFunc("log-format", completeLogFormats)
 	_ = cmd.RegisterFlagCompletionFunc("audit-level", completeAuditLevels)
@@ -136,18 +142,28 @@ func validateRotateModeFlags(fs *pflag.FlagSet, offline bool) error {
 	return nil
 }
 
-func runEncryptionRotateOnline(cmd *cobra.Command) error {
+func runEncryptionRotateOnline(cmd *cobra.Command, dryRun bool) error {
 	cfg, client, err := authenticatedClient(cmd)
 	if err != nil {
 		return err
 	}
 
+	var reqBody any
+	if dryRun {
+		reqBody = struct {
+			DryRun bool `json:"dry_run"`
+		}{DryRun: true}
+	}
+
 	var res encryptionRotateResult
-	if _, err := client.DoJSONLong(cmd.Context(), http.MethodPost, "/snowy/api/v1/encryption/rotate", nil, &res); err != nil {
+	if _, err := client.DoJSONLong(cmd.Context(), http.MethodPost, "/snowy/api/v1/encryption/rotate", reqBody, &res); err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && len(apiErr.RawBody) > 0 {
 			var partial encryptionRotateResult
 			if json.Unmarshal(apiErr.RawBody, &partial) == nil && partial.hasProgressOrFailures() {
+				if dryRun {
+					partial.DryRun = true
+				}
 				if cfg.Output != OutputTable {
 					return withErrorDetails(err, partial)
 				}
