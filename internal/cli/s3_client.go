@@ -145,23 +145,23 @@ func overlaySnowyS3Env(cfg *S3ClientConfig, lookup func(string) (string, bool)) 
 	return nil
 }
 
-// overlayAWSS3EnvFallback fills S3 credential fields from ambient AWS_* env vars strictly
-// as a final fallback when neither flags, SNOWY_* env vars, nor profiles.yaml supplied them.
+// overlayAWSS3EnvFallback fills S3 credentials atomically from ambient AWS_* env vars strictly
+// as a final fallback when neither flags, SNOWY_* env vars, nor profiles.yaml supplied any key pair.
 func overlayAWSS3EnvFallback(cfg *S3ClientConfig, fs *pflag.FlagSet, lookup func(string) (string, bool)) {
-	usedAWSKey := false
-	if strings.TrimSpace(cfg.AccessKeyID) == "" && (fs == nil || !fs.Changed("access-key")) {
-		if v := lookupFirstNonEmpty(lookup, "AWS_ACCESS_KEY_ID"); v != "" {
-			cfg.AccessKeyID = v
-			usedAWSKey = true
-		}
+	if strings.TrimSpace(cfg.AccessKeyID) != "" || strings.TrimSpace(cfg.SecretAccessKey) != "" {
+		return
 	}
-	if strings.TrimSpace(cfg.SecretAccessKey) == "" && (fs == nil || !fs.Changed("secret-key")) {
-		if v := lookupFirstNonEmpty(lookup, "AWS_SECRET_ACCESS_KEY"); v != "" {
-			cfg.SecretAccessKey = v
-			usedAWSKey = true
-		}
+	if fs != nil && (fs.Changed("access-key") || fs.Changed("secret-key")) {
+		return
 	}
-	if usedAWSKey && strings.TrimSpace(cfg.SessionToken) == "" && (fs == nil || !fs.Changed("session-token")) {
+	accessKey := lookupFirstNonEmpty(lookup, "AWS_ACCESS_KEY_ID")
+	secretKey := lookupFirstNonEmpty(lookup, "AWS_SECRET_ACCESS_KEY")
+	if accessKey == "" && secretKey == "" {
+		return
+	}
+	cfg.AccessKeyID = accessKey
+	cfg.SecretAccessKey = secretKey
+	if strings.TrimSpace(cfg.SessionToken) == "" && (fs == nil || !fs.Changed("session-token")) {
 		if v := lookupFirstNonEmpty(lookup, "AWS_SESSION_TOKEN"); v != "" {
 			cfg.SessionToken = v
 		}

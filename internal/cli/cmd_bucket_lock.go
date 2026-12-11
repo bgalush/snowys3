@@ -93,10 +93,13 @@ func newBucketLockEnableCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &cur); err != nil {
 				return err
 			}
-			payload := map[string]any{"enabled": true}
-			if cur.Enabled && cur.DefaultRetention != nil {
-				payload["default_retention"] = cur.DefaultRetention
+			if cur.Enabled {
+				if cfg.Output == OutputTable && cfg.Quiet {
+					return nil
+				}
+				return renderBucketLockConfig(cmd, cfg.Output, cur)
 			}
+			payload := map[string]any{"enabled": true}
 			var res apiBucketLock
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPut, path, payload, &res); err != nil {
 				return err
@@ -182,9 +185,16 @@ func newBucketLockClearDefaultCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/lock"
+			var cur apiBucketLock
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &cur); err != nil {
+				return err
+			}
+			if !cur.Enabled {
+				return usageErrorf("Object Lock is not enabled on bucket %q", args[0])
+			}
 			payload := map[string]any{"enabled": true}
 			var res apiBucketLock
-			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/lock"
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPut, path, payload, &res); err != nil {
 				return err
 			}

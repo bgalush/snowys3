@@ -130,7 +130,7 @@ Output SHALL default to `table` (`text/tabwriter`, no borders, ANSI escapes sani
 
 #### Scenario: Structured YAML matches JSON snake_case and delete/login JSON envelopes are uniform
 - **WHEN** an operator runs `snowy restore <snap> -y -o yaml`, `snowy bucket lifecycle get <bucket> -o yaml`, `snowy bucket get <bucket> -o yaml`, `snowy bucket delete <bucket> -y -o json`, `snowy s3 rm s3://b/k -o json`, and `snowy login -o json` (fresh and cached)
-- **THEN** YAML keys match JSON `snake_case` without `null` noise for omitted fields, every delete emits boolean `"deleted": true`, and both fresh and cached `login -o json` responses share `status`, `user`, `profile`, and `addr`
+- **THEN** YAML keys match JSON keys without `null` noise for omitted fields (`snake_case` across CLI responses, with nested S3-schema `cors_rules` preserving their identical JSON field names across both JSON and YAML), every delete emits boolean `"deleted": true`, and both fresh and cached `login -o json` responses share `status`, `user`, `profile`, and `addr`
 
 #### Scenario: Complete table fields and unconditional TTY ANSI sanitization
 - **WHEN** an operator inspects `s3 stat`, `bucket scan status`, `bucket get`, `restore`, `user get`, and a `webhook test` returning ANSI escape sequences on a TTY

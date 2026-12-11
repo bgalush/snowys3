@@ -201,3 +201,39 @@ func TestBucketLifecycleGetHonorsExplicitEmptyOverrides(t *testing.T) {
 		t.Fatalf("unexpected stderr: %s", res.Stderr)
 	}
 }
+
+func TestPR85ReviewRegressions(t *testing.T) {
+	// 1. overlayAWSS3EnvFallback must not mix a SNOWY/profile access key with an ambient AWS secret key.
+	cfg := S3ClientConfig{AccessKeyID: "SNOWY_PARTIAL"}
+	lookup := mapEnvLookup(map[string]string{
+		"AWS_ACCESS_KEY_ID":     "AWS_AK",
+		"AWS_SECRET_ACCESS_KEY": "AWS_SK",
+		"AWS_SESSION_TOKEN":     "AWS_ST",
+	})
+	overlayAWSS3EnvFallback(&cfg, nil, lookup)
+	if cfg.AccessKeyID != "SNOWY_PARTIAL" || cfg.SecretAccessKey != "" || cfg.SessionToken != "" {
+		t.Fatalf("AWS fallback mixed credential halves: %+v", cfg)
+	}
+
+	// 2. s3 cp/mv to stdout ('-') rejects -o json and -o yaml with ExitUsage (2).
+	env := startLiveCLIEnv(t).WithS3Key(t)
+	env.SetEnv(t)
+	env.CreateBucket(t, "stream-bkt", "cas")
+	if res := execCLI(strings.NewReader("payload"), "s3", "cp", "-", "s3://stream-bkt/doc.txt"); res.Code != 0 {
+		t.Fatalf("seed upload failed: %+v", res)
+	}
+	for _, fmtName := range []string{"json", "yaml"} {
+		if res := execCLI(nil, "s3", "cp", "s3://stream-bkt/doc.txt", "-", "-o", fmtName); res.Code != ExitUsage || res.Stdout != "" {
+			t.Fatalf("s3 cp to '-' with -o %s = %+v, want ExitUsage and empty stdout", fmtName, res)
+		}
+	}
+
+	// 3. s3 mv to stdout ('-') is rejected cleanly with ExitUsage (2) without deleting the source object.
+	mvRes := execCLI(nil, "s3", "mv", "s3://stream-bkt/doc.txt", "-")
+	if mvRes.Code != ExitUsage || mvRes.Stdout != "" {
+		t.Fatalf("s3 mv to '-' = %+v, want ExitUsage and empty stdout", mvRes)
+	}
+	if statRes := execCLI(nil, "s3", "stat", "s3://stream-bkt/doc.txt"); statRes.Code != 0 {
+		t.Fatalf("source object must remain intact after rejected s3 mv to '-': %+v", statRes)
+	}
+}

@@ -437,6 +437,9 @@ func runS3Transfer(cmd *cobra.Command, rt *s3Runtime, src, dst string, opts s3Tr
 	if err != nil {
 		return err
 	}
+	if dst == "-" && format != OutputTable {
+		return usageError("cannot combine stdout destination '-' with -o json or -o yaml")
+	}
 	params, err := validateS3TransferParams(src, dst, opts, format)
 	if err != nil {
 		return err
@@ -857,7 +860,13 @@ func (tc *s3TransferContext) transferS3ToLocal(src, dst string, recursive bool) 
 		if err != nil {
 			return err
 		}
-		return tc.downloadToWriter(srcURI, tc.out)
+		if err := tc.downloadToWriter(srcURI, tc.out); err != nil {
+			return err
+		}
+		if tc.deleteSrc {
+			return tc.deleteS3Object(srcURI)
+		}
+		return nil
 	}
 
 	if recursive {

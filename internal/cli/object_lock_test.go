@@ -288,10 +288,10 @@ func TestBucketLockSafeEnableClearDefaultComplianceAndFormatting(t *testing.T) {
 	t.Setenv("SNOWY_ADDR", srv.URL)
 	t.Setenv("SNOWY_TOKEN", "test-token")
 
-	// 1. bucket lock enable preserves existing default_retention and formats OBJECT_LOCK as true.
+	// 1. bucket lock enable on an already-locked bucket returns idempotently without a redundant PUT.
 	res := execCLI(nil, "bucket", "lock", "enable", "vault")
 	if res.Code != ExitOK || !strings.Contains(res.Stdout, "OBJECT_LOCK") || !strings.Contains(res.Stdout, "true") ||
-		!strings.Contains(res.Stdout, "GOVERNANCE") || lastPut["default_retention"] == nil {
+		!strings.Contains(res.Stdout, "GOVERNANCE") || lastPut != nil {
 		t.Fatalf("lock enable = (%+v, lastPut=%+v)", res, lastPut)
 	}
 
@@ -318,6 +318,14 @@ func TestBucketLockSafeEnableClearDefaultComplianceAndFormatting(t *testing.T) {
 	}
 	if res := execCLI(nil, "bucket", "lock", "clear-default", "vault", "-q"); res.Code != ExitOK || res.Stdout != "" {
 		t.Fatalf("lock clear-default -q = %+v", res)
+	}
+
+	// 5. clear-default refuses when Object Lock is disabled (never silently enables irreversible WORM).
+	state.Enabled = false
+	state.DefaultRetention = nil
+	lastPut = nil
+	if res := execCLI(nil, "bucket", "lock", "clear-default", "vault"); res.Code != ExitUsage || lastPut != nil {
+		t.Fatalf("lock clear-default on non-locked bucket = (%+v, lastPut=%+v)", res, lastPut)
 	}
 }
 

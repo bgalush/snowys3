@@ -300,7 +300,7 @@ func newKeyDeleteCmd() *cobra.Command {
 				return err
 			}
 			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": true, "access_key_id": args[0]})
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": true, "key": args[0]})
 			}
 			if cfg.Quiet {
 				return nil
@@ -561,7 +561,7 @@ func newTokenDeleteCmd() *cobra.Command {
 				return err
 			}
 			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": true, "token_id": args[0]})
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": true, "token": args[0]})
 			}
 			if cfg.Quiet {
 				return nil

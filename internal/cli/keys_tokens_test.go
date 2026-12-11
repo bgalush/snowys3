@@ -150,7 +150,7 @@ func TestKeyGetUpdateDeleteNameLookupClearFlagsQuietAndJSON(t *testing.T) {
 		t.Fatalf("expected cleared expires_at and default_bucket_type, got expires=%v bucket_type=%v", cred.ExpiresAt, cred.DefaultBucketType)
 	}
 
-	// `key delete` by name + --user emits uniform {"deleted": true, "access_key_id": ...} JSON envelope.
+	// `key delete` by name + --user emits uniform {"deleted": true, "key": ...} JSON envelope.
 	res = execCLI(nil, "key", "delete", "ci-key", "--user", "alice", "-y", "-o", "json")
 	if res.Code != 0 {
 		t.Fatalf("key delete json failed: code=%d stderr=%s", res.Code, res.Stderr)
@@ -159,7 +159,7 @@ func TestKeyGetUpdateDeleteNameLookupClearFlagsQuietAndJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(res.Stdout), &delEnv); err != nil {
 		t.Fatalf("unmarshal key delete json: %v", err)
 	}
-	if delEnv["deleted"] != true || delEnv["access_key_id"] != "ci-key" {
+	if delEnv["deleted"] != true || delEnv["key"] != "ci-key" {
 		t.Fatalf("unexpected key delete envelope: %#v", delEnv)
 	}
 }
@@ -215,7 +215,7 @@ func TestTokenClearFlagsQuietAndDeleteJSONEnvelope(t *testing.T) {
 		t.Fatalf("expected cleared expires_at, got %v", *tok.ExpiresAt)
 	}
 
-	// `token delete` emits uniform {"deleted": true, "token_id": ...} JSON envelope.
+	// `token delete` emits uniform {"deleted": true, "token": ...} JSON envelope.
 	res = execCLI(nil, "token", "delete", "ci-tok", "-y", "-o", "json")
 	if res.Code != 0 {
 		t.Fatalf("token delete json failed: code=%d stderr=%s", res.Code, res.Stderr)
@@ -224,7 +224,7 @@ func TestTokenClearFlagsQuietAndDeleteJSONEnvelope(t *testing.T) {
 	if err := json.Unmarshal([]byte(res.Stdout), &delEnv); err != nil {
 		t.Fatalf("unmarshal token delete json: %v", err)
 	}
-	if delEnv["deleted"] != true || delEnv["token_id"] != "ci-tok" {
+	if delEnv["deleted"] != true || delEnv["token"] != "ci-tok" {
 		t.Fatalf("unexpected token delete envelope: %#v", delEnv)
 	}
 }
