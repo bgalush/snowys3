@@ -27,14 +27,18 @@ func newBucketNotificationCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "notification",
 		Short: "Manage S3 bucket event notification rules",
-		Long:  "Inspect, set, or clear webhook event notification rules on a bucket via the Control Plane.",
+		Long:  "Inspect, set, add, remove, or clear webhook event notification rules on a bucket via the Control Plane.",
 		Example: "  snowy bucket notification set uploads --target indexer --event s3:ObjectCreated:*\n" +
+			"  snowy bucket notification add uploads --id on-put --target indexer --event s3:ObjectCreated:Put\n" +
 			"  snowy bucket notification get uploads\n" +
+			"  snowy bucket notification remove uploads on-put -y\n" +
 			"  snowy bucket notification delete uploads -y",
 	}
 	cmd.AddCommand(
 		newBucketNotificationGetCmd(),
 		newBucketNotificationSetCmd(),
+		newBucketNotificationAddCmd(),
+		newBucketNotificationRemoveCmd(),
 		newBucketNotificationDeleteCmd(),
 	)
 	return cmd
@@ -59,7 +63,7 @@ func newBucketNotificationGetCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &res); err != nil {
 				return err
 			}
-			return renderBucketNotificationsResult(cmd, cfg.Output, res)
+			return renderBucketNotificationsResult(cmd, cfg.Output, cfg.Quiet, res)
 		},
 	}
 }
@@ -111,7 +115,7 @@ func newBucketNotificationSetCmd() *cobra.Command {
 			if cfg.Output == OutputTable && cfg.Quiet {
 				return nil
 			}
-			return renderBucketNotificationsResult(cmd, cfg.Output, res)
+			return renderBucketNotificationsResult(cmd, cfg.Output, cfg.Quiet, res)
 		},
 	}
 
@@ -184,6 +188,23 @@ func buildNotificationSetPayload(
 	if !hasTarget || strings.TrimSpace(targetName) == "" {
 		return storage.NotificationConfig{}, usageError("specify --target and --event, or --file")
 	}
+	rule, err := parseInlineNotificationRule(hasTarget, targetName, rawEvents, ruleID, prefix, suffix)
+	if err != nil {
+		return storage.NotificationConfig{}, err
+	}
+	norm, err := storage.NormalizeAndValidateNotificationConfig(storage.NotificationConfig{
+		Rules: []storage.NotificationRule{rule},
+	})
+	if err != nil {
+		return storage.NotificationConfig{}, usageError(err.Error())
+	}
+	return norm, nil
+}
+
+func parseInlineNotificationRule(hasTarget bool, targetName string, rawEvents []string, ruleID, prefix, suffix string) (storage.NotificationRule, error) {
+	if !hasTarget || strings.TrimSpace(targetName) == "" {
+		return storage.NotificationRule{}, usageError("specify --target and --event")
+	}
 	var parsedEvents []string
 	for _, entry := range rawEvents {
 		for part := range strings.SplitSeq(entry, ",") {
@@ -193,25 +214,205 @@ func buildNotificationSetPayload(
 		}
 	}
 	if len(parsedEvents) == 0 {
-		return storage.NotificationConfig{}, usageError("at least one --event must be specified")
+		return storage.NotificationRule{}, usageError("at least one --event must be specified")
 	}
+	rule := storage.NotificationRule{
+		ID:         strings.TrimSpace(ruleID),
+		TargetName: strings.TrimSpace(targetName),
+		Events:     parsedEvents,
+		Prefix:     prefix,
+		Suffix:     suffix,
+	}
+	// Validate standalone fields before merging so invalid patterns fail fast.
+	if _, err := storage.NormalizeAndValidateNotificationConfig(storage.NotificationConfig{
+		Rules: []storage.NotificationRule{rule},
+	}); err != nil {
+		return storage.NotificationRule{}, usageError(err.Error())
+	}
+	return rule, nil
+}
 
-	cfg := storage.NotificationConfig{
-		Rules: []storage.NotificationRule{
-			{
-				ID:         strings.TrimSpace(ruleID),
-				TargetName: strings.TrimSpace(targetName),
-				Events:     parsedEvents,
-				Prefix:     prefix,
-				Suffix:     suffix,
-			},
+func newBucketNotificationAddCmd() *cobra.Command {
+	var (
+		ruleID     string
+		targetName string
+		events     []string
+		prefix     string
+		suffix     string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "add <bucket>",
+		Short: "Add or update an event notification rule on a bucket",
+		Long: "Add a webhook event notification rule to a bucket without replacing existing rules.\n" +
+			"If --id matches an existing rule ID, that rule is updated in place; otherwise the\n" +
+			"new rule is appended (auto-assigning an ID when --id is omitted).",
+		Example: "  snowy bucket notification add uploads --id on-put --target alerts --event s3:ObjectCreated:Put\n" +
+			"  snowy bucket notification add uploads --target alerts --event s3:ObjectRemoved:* --prefix archive/ -o json",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSingleArg(completeBuckets),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			rule, err := parseInlineNotificationRule(cmd.Flags().Changed("target"), targetName, events, ruleID, prefix, suffix)
+			if err != nil {
+				return err
+			}
+			cfg, client, err := authenticatedClient(cmd)
+			if err != nil {
+				return err
+			}
+
+			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/notifications"
+			var current apiBucketNotifications
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &current); err != nil {
+				return err
+			}
+
+			updated := mergeNotificationRule(current.Rules, rule)
+			norm, err := storage.NormalizeAndValidateNotificationConfig(storage.NotificationConfig{Rules: updated})
+			if err != nil {
+				return usageError(err.Error())
+			}
+
+			var res apiBucketNotifications
+			if _, err := client.DoJSON(cmd.Context(), http.MethodPut, path, norm, &res); err != nil {
+				return err
+			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				return nil
+			}
+			return renderBucketNotificationsResult(cmd, cfg.Output, cfg.Quiet, res)
 		},
 	}
-	norm, err := storage.NormalizeAndValidateNotificationConfig(cfg)
-	if err != nil {
-		return storage.NotificationConfig{}, usageError(err.Error())
+
+	cmd.Flags().StringVar(&ruleID, "id", "", "Optional rule ID (updates existing rule if matched, auto-assigned if omitted)")
+	cmd.Flags().StringVar(&targetName, "target", "", "Enabled admin-managed webhook target name")
+	cmd.Flags().StringArrayVar(&events, "event", nil, "S3 event pattern (repeatable or comma-separated, e.g. s3:ObjectCreated:*)")
+	cmd.Flags().StringVar(&prefix, "prefix", "", "Optional object key prefix filter")
+	cmd.Flags().StringVar(&suffix, "suffix", "", "Optional object key suffix filter")
+	_ = cmd.RegisterFlagCompletionFunc("id", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("target", completeWebhooks)
+	_ = cmd.RegisterFlagCompletionFunc("event", completeNotificationEvents)
+	_ = cmd.RegisterFlagCompletionFunc("prefix", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("suffix", cobra.NoFileCompletions)
+	return cmd
+}
+
+func mergeNotificationRule(existing []storage.NotificationRule, rule storage.NotificationRule) []storage.NotificationRule {
+	out := make([]storage.NotificationRule, len(existing))
+	copy(out, existing)
+	if rule.ID != "" {
+		for i, r := range out {
+			if r.ID == rule.ID {
+				out[i] = rule
+				return out
+			}
+		}
 	}
-	return norm, nil
+	return append(out, rule)
+}
+
+func newBucketNotificationRemoveCmd() *cobra.Command {
+	var yes bool
+
+	cmd := &cobra.Command{
+		Use:   "remove <bucket> <id>",
+		Short: "Remove a single event notification rule by ID",
+		Long: "Remove one webhook event notification rule from a bucket while preserving all\n" +
+			"other configured rules. Fails with exit code 4 if no rule with <id> exists.",
+		Example: "  snowy bucket notification remove uploads on-put -y\n" +
+			"  snowy bucket notification remove uploads on-put -y -o json",
+		Args:              cobra.ExactArgs(2),
+		ValidArgsFunction: completeBucketNotificationRemoveArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ruleID := strings.TrimSpace(args[1])
+			if ruleID == "" {
+				return usageError("rule ID must not be empty")
+			}
+			cfg, client, err := authenticatedClient(cmd)
+			if err != nil {
+				return err
+			}
+
+			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/notifications"
+			var current apiBucketNotifications
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &current); err != nil {
+				return err
+			}
+
+			remaining, found := removeNotificationRuleByID(current.Rules, ruleID)
+			if !found {
+				return notFoundErrorf("notification rule %q not found on bucket %q", ruleID, args[0])
+			}
+			if err := ConfirmDestructive(cmd, yes, fmt.Sprintf("Remove event notification rule %q from bucket %q?", ruleID, args[0])); err != nil {
+				return err
+			}
+
+			var res apiBucketNotifications
+			if _, err := client.DoJSON(cmd.Context(), http.MethodPut, path, storage.NotificationConfig{Rules: remaining}, &res); err != nil {
+				return err
+			}
+			if res.Rules == nil {
+				res.Rules = []storage.NotificationRule{}
+			}
+			if cfg.Output != OutputTable {
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{
+					"bucket":  args[0],
+					"id":      ruleID,
+					"deleted": true,
+					"rules":   res.Rules,
+				})
+			}
+			if cfg.Quiet {
+				return nil
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Removed event notification rule %s from bucket %s.\n", sanitizeDisplayText(ruleID), sanitizeDisplayText(args[0]))
+			return err
+		},
+	}
+
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm removal without interactive prompt")
+	return cmd
+}
+
+func removeNotificationRuleByID(existing []storage.NotificationRule, id string) ([]storage.NotificationRule, bool) {
+	remaining := make([]storage.NotificationRule, 0, len(existing))
+	found := false
+	for _, r := range existing {
+		if r.ID == id {
+			found = true
+			continue
+		}
+		remaining = append(remaining, r)
+	}
+	return remaining, found
+}
+
+func completeBucketNotificationRemoveArgs(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	switch len(args) {
+	case 0:
+		return completeBuckets(cmd, args, toComplete)
+	case 1:
+		ctx, cancel, client, ok := completionClient(cmd)
+		if !ok {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		defer cancel()
+		var current apiBucketNotifications
+		path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/notifications"
+		if _, err := client.DoJSON(ctx, http.MethodGet, path, nil, &current); err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		entries := make([]completionEntry, 0, len(current.Rules))
+		for _, r := range current.Rules {
+			entries = append(entries, completionEntry{
+				value: r.ID,
+				desc:  r.TargetName + ": " + strings.Join(r.Events, ","),
+			})
+		}
+		return filterSortedCompletions(entries, toComplete)
+	default:
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
 }
 
 func newBucketNotificationDeleteCmd() *cobra.Command {
@@ -258,7 +459,7 @@ func newBucketNotificationDeleteCmd() *cobra.Command {
 	return cmd
 }
 
-func renderBucketNotificationsResult(cmd *cobra.Command, format OutputFormat, res apiBucketNotifications) error {
+func renderBucketNotificationsResult(cmd *cobra.Command, format OutputFormat, quiet bool, res apiBucketNotifications) error {
 	if res.Rules == nil {
 		res.Rules = []storage.NotificationRule{}
 	}
@@ -266,9 +467,12 @@ func renderBucketNotificationsResult(cmd *cobra.Command, format OutputFormat, re
 		return WriteStructured(cmd.OutOrStdout(), format, res)
 	}
 	if len(res.Rules) == 0 {
+		if quiet {
+			return nil
+		}
 		return WriteEmptyList(cmd, OutputTable, "event notification rules")
 	}
-	if isQuiet(cmd) {
+	if quiet {
 		ids := make([]string, len(res.Rules))
 		for i, r := range res.Rules {
 			ids[i] = r.ID

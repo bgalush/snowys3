@@ -65,13 +65,16 @@ func newWebhookCmd() *cobra.Command {
 }
 
 func newWebhookListCmd() *cobra.Command {
-	return &cobra.Command{
+	var pageFlags paginationFlags
+
+	cmd := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls"},
 		Short:   "List configured webhook targets",
-		Long:    "List outbound webhook targets (admins see full details; non-admin principals see redacted catalog rows).",
+		Long: "List outbound webhook targets (admins see full details; non-admin principals see redacted catalog rows).\n" +
+			"Auto-paginates all pages by default; pass --limit or --cursor to fetch a single page.",
 		Example: "  snowy webhook list\n" +
-			"  snowy webhook list -o json",
+			"  snowy webhook list --limit 25 -o json",
 		Args:              cobra.NoArgs,
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -79,58 +82,55 @@ func newWebhookListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			targets, err := listAllPages[apiWebhook](cmd.Context(), client, "/snowy/api/v1/webhooks")
+			page, singlePage, err := fetchControlPlaneList[apiWebhook](cmd, client, "/snowy/api/v1/webhooks", &pageFlags)
 			if err != nil {
 				return err
 			}
-			if len(targets) == 0 {
-				return WriteEmptyList(cmd, cfg.Output, "webhooks")
-			}
-			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, targets)
-			}
-			if cfg.Quiet {
-				ids := make([]string, len(targets))
-				for i, w := range targets {
-					ids[i] = w.Name
-				}
-				return WriteQuietList(cmd.OutOrStdout(), ids)
-			}
-
-			isAdminView := targets[0].URL != nil
-			if isAdminView {
-				rows := make([][]string, len(targets))
-				for i, w := range targets {
-					rows[i] = []string{
-						w.Name,
-						w.ARN,
-						sanitizeDisplayText(derefString(w.URL)),
-						strconv.FormatBool(w.Enabled),
-						formatOptionalBool(w.HasSecret),
-						formatOptionalBool(w.HasAuthToken),
-						FormatTimestamp(w.CreatedAt),
-					}
-				}
-				return WriteTable(
-					cmd.OutOrStdout(),
-					lookupEnv(cmd),
-					[]string{"NAME", "ARN", "URL", "ENABLED", "HAS_SECRET", "HAS_AUTH_TOKEN", "CREATED"},
-					rows,
-				)
-			}
-
-			rows := make([][]string, len(targets))
-			for i, w := range targets {
-				rows[i] = []string{
-					w.Name,
-					w.ARN,
-					strconv.FormatBool(w.Enabled),
-					FormatTimestamp(w.CreatedAt),
-				}
-			}
-			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "ARN", "ENABLED", "CREATED"}, rows)
+			return renderControlPlaneList(cmd, cfg, page, singlePage, "webhooks",
+				func(w apiWebhook) string { return w.Name },
+				func(targets []apiWebhook) error {
+					return renderWebhookListTable(cmd, targets)
+				},
+			)
 		},
 	}
+
+	pageFlags.bind(cmd, "webhooks")
+	return cmd
+}
+
+func renderWebhookListTable(cmd *cobra.Command, targets []apiWebhook) error {
+	if targets[0].URL != nil {
+		rows := make([][]string, len(targets))
+		for i, w := range targets {
+			rows[i] = []string{
+				w.Name,
+				w.ARN,
+				sanitizeDisplayText(derefString(w.URL)),
+				strconv.FormatBool(w.Enabled),
+				formatOptionalBool(w.HasSecret),
+				formatOptionalBool(w.HasAuthToken),
+				FormatTimestamp(w.CreatedAt),
+			}
+		}
+		return WriteTable(
+			cmd.OutOrStdout(),
+			lookupEnv(cmd),
+			[]string{"NAME", "ARN", "URL", "ENABLED", "HAS_SECRET", "HAS_AUTH_TOKEN", "CREATED"},
+			rows,
+		)
+	}
+
+	rows := make([][]string, len(targets))
+	for i, w := range targets {
+		rows[i] = []string{
+			w.Name,
+			w.ARN,
+			strconv.FormatBool(w.Enabled),
+			FormatTimestamp(w.CreatedAt),
+		}
+	}
+	return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "ARN", "ENABLED", "CREATED"}, rows)
 }
 
 func newWebhookGetCmd() *cobra.Command {
@@ -156,7 +156,7 @@ func newWebhookGetCmd() *cobra.Command {
 				_, err = fmt.Fprintln(cmd.OutOrStdout(), target.Name)
 				return err
 			}
-			return renderWebhookDetail(cmd, cfg.Output, target)
+			return renderWebhookDetail(cmd, cfg.Output, cfg.Quiet, target)
 		},
 	}
 }
@@ -220,7 +220,7 @@ func newWebhookCreateCmd() *cobra.Command {
 				_, err = fmt.Fprintln(cmd.OutOrStdout(), target.Name)
 				return err
 			}
-			return renderWebhookDetail(cmd, cfg.Output, target)
+			return renderWebhookDetail(cmd, cfg.Output, cfg.Quiet, target)
 		},
 	}
 
@@ -240,8 +240,7 @@ func newWebhookCreateCmd() *cobra.Command {
 }
 
 func newWebhookUpdateCmd() *cobra.Command {
-	var targetURL, secret, secretFile, authToken, authTokenFile string
-	var clearSecret, clearAuthToken, enabled, disabled bool
+	var opts webhookUpdateFlags
 
 	cmd := &cobra.Command{
 		Use:   "update <name>",
@@ -256,76 +255,92 @@ func newWebhookUpdateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-
-			if cmd.Flags().Changed("enabled") && cmd.Flags().Changed("disabled") {
-				return usageError("--enabled and --disabled cannot be set together")
-			}
-
-			secretSet := cmd.Flags().Changed("secret") || cmd.Flags().Changed("secret-file")
-			if secretSet && clearSecret {
-				return usageError("--clear-secret cannot be combined with --secret or --secret-file")
-			}
-			tokenSet := cmd.Flags().Changed("auth-token") || cmd.Flags().Changed("auth-token-file")
-			if tokenSet && clearAuthToken {
-				return usageError("--clear-auth-token cannot be combined with --auth-token or --auth-token-file")
-			}
-
-			resolvedSecret, hasSecret, err := resolveWebhookCredentialFlag(cmd, "secret", "secret-file", secret, secretFile)
+			payload, err := buildWebhookUpdatePayload(cmd, opts)
 			if err != nil {
 				return err
 			}
-			resolvedToken, hasToken, err := resolveWebhookCredentialFlag(cmd, "auth-token", "auth-token-file", authToken, authTokenFile)
-			if err != nil {
-				return err
-			}
-
-			payload := make(map[string]any)
-			if cmd.Flags().Changed("url") {
-				payload["url"] = targetURL
-			}
-			if cmd.Flags().Changed("disabled") {
-				payload["enabled"] = !disabled
-			} else if cmd.Flags().Changed("enabled") {
-				payload["enabled"] = enabled
-			}
-			if hasSecret {
-				payload["secret"] = resolvedSecret
-			} else if clearSecret {
-				payload["clear_secret"] = true
-			}
-			if hasToken {
-				payload["auth_token"] = resolvedToken
-			} else if clearAuthToken {
-				payload["clear_auth_token"] = true
-			}
-			if len(payload) == 0 {
-				return usageError("at least one of --url, --enabled, --disabled, --secret, --secret-file, --clear-secret, --auth-token, --auth-token-file, or --clear-auth-token must be specified")
-			}
-
 			var target apiWebhook
 			path := "/snowy/api/v1/webhooks/" + url.PathEscape(args[0])
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPatch, path, payload, &target); err != nil {
 				return err
 			}
-			return renderWebhookDetail(cmd, cfg.Output, target)
+			return renderWebhookDetail(cmd, cfg.Output, cfg.Quiet, target)
 		},
 	}
 
-	cmd.Flags().StringVar(&targetURL, "url", "", "Updated destination HTTP(S) webhook URL")
-	cmd.Flags().StringVar(&secret, "secret", "", "Replacement Standard Webhooks signing secret")
-	cmd.Flags().StringVar(&secretFile, "secret-file", "", "Read replacement signing secret from a file")
-	cmd.Flags().BoolVar(&clearSecret, "clear-secret", false, "Remove any stored signing secret")
-	cmd.Flags().StringVar(&authToken, "auth-token", "", "Replacement Bearer authorization token")
-	cmd.Flags().StringVar(&authTokenFile, "auth-token-file", "", "Read replacement Bearer token from a file")
-	cmd.Flags().BoolVar(&clearAuthToken, "clear-auth-token", false, "Remove any stored Bearer authorization token")
-	cmd.Flags().BoolVar(&enabled, "enabled", false, "Enable (true) or disable (false) the webhook target")
-	cmd.Flags().BoolVar(&disabled, "disabled", false, "Disable (true) or enable (false) the webhook target")
+	cmd.Flags().StringVar(&opts.targetURL, "url", "", "Updated destination HTTP(S) webhook URL")
+	cmd.Flags().StringVar(&opts.secret, "secret", "", "Replacement Standard Webhooks signing secret")
+	cmd.Flags().StringVar(&opts.secretFile, "secret-file", "", "Read replacement signing secret from a file")
+	cmd.Flags().BoolVar(&opts.clearSecret, "clear-secret", false, "Remove any stored signing secret")
+	cmd.Flags().StringVar(&opts.authToken, "auth-token", "", "Replacement Bearer authorization token")
+	cmd.Flags().StringVar(&opts.authTokenFile, "auth-token-file", "", "Read replacement Bearer token from a file")
+	cmd.Flags().BoolVar(&opts.clearAuthToken, "clear-auth-token", false, "Remove any stored Bearer authorization token")
+	cmd.Flags().BoolVar(&opts.enabled, "enabled", false, "Enable (true) or disable (false) the webhook target")
+	cmd.Flags().BoolVar(&opts.disabled, "disabled", false, "Disable (true) or enable (false) the webhook target")
 	_ = cmd.RegisterFlagCompletionFunc("url", cobra.NoFileCompletions)
 	_ = cmd.RegisterFlagCompletionFunc("secret", cobra.NoFileCompletions)
 	_ = cmd.MarkFlagFilename("secret-file")
 	_ = cmd.RegisterFlagCompletionFunc("auth-token", cobra.NoFileCompletions)
 	_ = cmd.MarkFlagFilename("auth-token-file")
 	return cmd
+}
+
+type webhookUpdateFlags struct {
+	targetURL      string
+	secret         string
+	secretFile     string
+	authToken      string
+	authTokenFile  string
+	clearSecret    bool
+	clearAuthToken bool
+	enabled        bool
+	disabled       bool
+}
+
+func buildWebhookUpdatePayload(cmd *cobra.Command, opts webhookUpdateFlags) (map[string]any, error) {
+	fs := cmd.Flags()
+	if fs.Changed("enabled") && fs.Changed("disabled") {
+		return nil, usageError("--enabled and --disabled cannot be set together")
+	}
+	if (fs.Changed("secret") || fs.Changed("secret-file")) && opts.clearSecret {
+		return nil, usageError("--clear-secret cannot be combined with --secret or --secret-file")
+	}
+	if (fs.Changed("auth-token") || fs.Changed("auth-token-file")) && opts.clearAuthToken {
+		return nil, usageError("--clear-auth-token cannot be combined with --auth-token or --auth-token-file")
+	}
+
+	resolvedSecret, hasSecret, err := resolveWebhookCredentialFlag(cmd, "secret", "secret-file", opts.secret, opts.secretFile)
+	if err != nil {
+		return nil, err
+	}
+	resolvedToken, hasToken, err := resolveWebhookCredentialFlag(cmd, "auth-token", "auth-token-file", opts.authToken, opts.authTokenFile)
+	if err != nil {
+		return nil, err
+	}
+
+	payload := make(map[string]any)
+	if fs.Changed("url") {
+		payload["url"] = opts.targetURL
+	}
+	if fs.Changed("disabled") {
+		payload["enabled"] = !opts.disabled
+	} else if fs.Changed("enabled") {
+		payload["enabled"] = opts.enabled
+	}
+	if hasSecret {
+		payload["secret"] = resolvedSecret
+	} else if opts.clearSecret {
+		payload["clear_secret"] = true
+	}
+	if hasToken {
+		payload["auth_token"] = resolvedToken
+	} else if opts.clearAuthToken {
+		payload["clear_auth_token"] = true
+	}
+	if len(payload) == 0 {
+		return nil, usageError("at least one of --url, --enabled, --disabled, --secret, --secret-file, --clear-secret, --auth-token, --auth-token-file, or --clear-auth-token must be specified")
+	}
+	return payload, nil
 }
 
 func newWebhookDeleteCmd() *cobra.Command {
@@ -413,12 +428,15 @@ func newWebhookTestCmd() *cobra.Command {
 }
 
 func newWebhookDeliveriesCmd() *cobra.Command {
-	return &cobra.Command{
+	var pageFlags paginationFlags
+
+	cmd := &cobra.Command{
 		Use:   "deliveries <name>",
 		Short: "List recent in-memory event deliveries for a webhook target",
-		Long:  "Display the recent in-memory delivery history (status, HTTP codes, attempts, and errors) for a webhook target.",
+		Long: "Display the recent in-memory delivery history (status, HTTP codes, attempts, and errors) for a webhook target.\n" +
+			"Auto-paginates all pages by default; pass --limit or --cursor to fetch a single page.",
 		Example: "  snowy webhook deliveries indexer\n" +
-			"  snowy webhook deliveries indexer -o json",
+			"  snowy webhook deliveries indexer --limit 25 -o json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeWebhooks),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -427,55 +445,53 @@ func newWebhookDeliveriesCmd() *cobra.Command {
 				return err
 			}
 			path := "/snowy/api/v1/webhooks/" + url.PathEscape(args[0]) + "/deliveries"
-			items, err := listAllPages[apiWebhookDelivery](cmd.Context(), client, path)
+			page, singlePage, err := fetchControlPlaneList[apiWebhookDelivery](cmd, client, path, &pageFlags)
 			if err != nil {
 				return err
 			}
-			if len(items) == 0 {
-				return WriteEmptyList(cmd, cfg.Output, "deliveries")
-			}
-			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, items)
-			}
-			if cfg.Quiet {
-				ids := make([]string, len(items))
-				for i, d := range items {
-					ids[i] = d.DeliveryID
-				}
-				return WriteQuietList(cmd.OutOrStdout(), ids)
-			}
-
-			rows := make([][]string, len(items))
-			for i, d := range items {
-				httpStatus := "-"
-				if d.LastHTTPStatus > 0 {
-					httpStatus = strconv.Itoa(d.LastHTTPStatus)
-				}
-				errText := "-"
-				if d.LastError != "" {
-					errText = sanitizeDisplayText(d.LastError)
-				}
-				rows[i] = []string{
-					sanitizeDisplayText(d.DeliveryID),
-					sanitizeDisplayText(d.Bucket),
-					sanitizeDisplayText(d.EventName),
-					sanitizeDisplayText(d.ObjectKey),
-					sanitizeDisplayText(d.Status),
-					strconv.Itoa(d.Attempts),
-					httpStatus,
-					FormatTimestamp(d.CreatedAt),
-					FormatTimestamp(d.LastAttemptAt),
-					errText,
-				}
-			}
-			return WriteTable(
-				cmd.OutOrStdout(),
-				lookupEnv(cmd),
-				[]string{"DELIVERY_ID", "BUCKET", "EVENT", "KEY", "STATUS", "ATTEMPTS", "HTTP_STATUS", "CREATED", "LAST_ATTEMPT", "ERROR"},
-				rows,
+			return renderControlPlaneList(cmd, cfg, page, singlePage, "deliveries",
+				func(d apiWebhookDelivery) string { return d.DeliveryID },
+				func(items []apiWebhookDelivery) error {
+					return renderWebhookDeliveriesTable(cmd, items)
+				},
 			)
 		},
 	}
+
+	pageFlags.bind(cmd, "deliveries")
+	return cmd
+}
+
+func renderWebhookDeliveriesTable(cmd *cobra.Command, items []apiWebhookDelivery) error {
+	rows := make([][]string, len(items))
+	for i, d := range items {
+		httpStatus := "-"
+		if d.LastHTTPStatus > 0 {
+			httpStatus = strconv.Itoa(d.LastHTTPStatus)
+		}
+		errText := "-"
+		if d.LastError != "" {
+			errText = sanitizeDisplayText(d.LastError)
+		}
+		rows[i] = []string{
+			sanitizeDisplayText(d.DeliveryID),
+			sanitizeDisplayText(d.Bucket),
+			sanitizeDisplayText(d.EventName),
+			sanitizeDisplayText(d.ObjectKey),
+			sanitizeDisplayText(d.Status),
+			strconv.Itoa(d.Attempts),
+			httpStatus,
+			FormatTimestamp(d.CreatedAt),
+			FormatTimestamp(d.LastAttemptAt),
+			errText,
+		}
+	}
+	return WriteTable(
+		cmd.OutOrStdout(),
+		lookupEnv(cmd),
+		[]string{"DELIVERY_ID", "BUCKET", "EVENT", "KEY", "STATUS", "ATTEMPTS", "HTTP_STATUS", "CREATED", "LAST_ATTEMPT", "ERROR"},
+		rows,
+	)
 }
 
 func resolveWebhookCredentialFlag(cmd *cobra.Command, valFlag, fileFlag, valRaw, fileRaw string) (string, bool, error) {
@@ -509,11 +525,11 @@ func renderWebhookTestTable(cmd *cobra.Command, res apiWebhookTestResult) error 
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), rows)
 }
 
-func renderWebhookDetail(cmd *cobra.Command, format OutputFormat, w apiWebhook) error {
+func renderWebhookDetail(cmd *cobra.Command, format OutputFormat, quiet bool, w apiWebhook) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, w)
 	}
-	if isQuiet(cmd) {
+	if quiet {
 		return nil
 	}
 	rows := [][2]string{

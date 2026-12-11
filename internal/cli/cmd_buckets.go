@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -99,6 +100,7 @@ const (
 	scanStatusCancelled   = "cancelled" //nolint:misspell // matches OpenAPI ScanRunResponse status enum
 	groupBucketManagement = "bucket-management"
 	groupBucketPolicies   = "bucket-policies"
+	maxCLICORSFileBytes   = 1 << 20
 )
 
 func newBucketCmd() *cobra.Command {
@@ -151,14 +153,17 @@ func newBucketCmd() *cobra.Command {
 }
 
 func newBucketListCmd() *cobra.Command {
-	return &cobra.Command{
+	var pageFlags paginationFlags
+
+	cmd := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls"},
 		Short:   "List storage buckets",
-		Long:    "List all storage buckets visible to the authenticated principal.",
+		Long: "List storage buckets visible to the authenticated principal.\n" +
+			"Auto-paginates all pages by default; pass --limit or --cursor to fetch a single page.",
 		Example: "  snowy bucket list\n" +
 			"  snowy bucket list -q\n" +
-			"  snowy bucket list -o json",
+			"  snowy bucket list --limit 25 -o json",
 		Args:              cobra.NoArgs,
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -166,38 +171,33 @@ func newBucketListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			buckets, err := listAllPages[apiBucket](cmd.Context(), client, "/snowy/api/v1/buckets")
+			page, singlePage, err := fetchControlPlaneList[apiBucket](cmd, client, "/snowy/api/v1/buckets", &pageFlags)
 			if err != nil {
 				return err
 			}
-			if len(buckets) == 0 {
-				return WriteEmptyList(cmd, cfg.Output, "buckets")
-			}
-			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, buckets)
-			}
-			if cfg.Quiet {
-				ids := make([]string, len(buckets))
-				for i, b := range buckets {
-					ids[i] = b.Name
-				}
-				return WriteQuietList(cmd.OutOrStdout(), ids)
-			}
-			rows := make([][]string, len(buckets))
-			for i, b := range buckets {
-				rows[i] = []string{
-					b.Name,
-					b.StorageType,
-					b.AnonymousAccess,
-					strconv.FormatInt(b.ObjectCount, 10),
-					FormatIECBytes(b.LogicalBytes),
-					optionalString(b.Owner),
-					FormatTimestamp(b.CreatedAt),
-				}
-			}
-			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "TYPE", "ACCESS", "OBJECTS", "SIZE", "OWNER", "CREATED"}, rows)
+			return renderControlPlaneList(cmd, cfg, page, singlePage, "buckets",
+				func(b apiBucket) string { return b.Name },
+				func(buckets []apiBucket) error {
+					rows := make([][]string, len(buckets))
+					for i, b := range buckets {
+						rows[i] = []string{
+							b.Name,
+							b.StorageType,
+							b.AnonymousAccess,
+							strconv.FormatInt(b.ObjectCount, 10),
+							FormatIECBytes(b.LogicalBytes),
+							optionalString(b.Owner),
+							FormatTimestamp(b.CreatedAt),
+						}
+					}
+					return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "TYPE", "ACCESS", "OBJECTS", "SIZE", "OWNER", "CREATED"}, rows)
+				},
+			)
 		},
 	}
+
+	pageFlags.bind(cmd, "buckets")
+	return cmd
 }
 
 func newBucketGetCmd() *cobra.Command {
@@ -223,15 +223,23 @@ func newBucketGetCmd() *cobra.Command {
 				_, err = fmt.Fprintln(cmd.OutOrStdout(), bucket.Name)
 				return err
 			}
-			return renderBucketDetail(cmd, cfg.Output, bucket)
+			return renderBucketDetail(cmd, cfg.Output, cfg.Quiet, bucket)
 		},
 	}
 }
 
+type bucketCreateFlags struct {
+	storageType string
+	access      string
+	maxBytesRaw string
+	owner       string
+	cors        string
+	maxObjects  int64
+	objectLock  bool
+}
+
 func newBucketCreateCmd() *cobra.Command {
-	var storageType, access, maxBytesRaw, owner, cors string
-	var maxObjects int64
-	var objectLock bool
+	var opts bucketCreateFlags
 
 	cmd := &cobra.Command{
 		Use:   "create <bucket>",
@@ -247,35 +255,9 @@ func newBucketCreateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			payload := map[string]any{"name": args[0]}
-			if cmd.Flags().Changed("type") {
-				payload["storage_type"] = strings.TrimSpace(storageType)
-			}
-			if cmd.Flags().Changed("access") {
-				payload["anonymous_access"] = strings.TrimSpace(access)
-			}
-			if cmd.Flags().Changed("max-bytes") {
-				n, err := ParseByteSize(maxBytesRaw)
-				if err != nil {
-					return usageErrorf("invalid --max-bytes: %v", err)
-				}
-				payload["max_bytes"] = n
-			}
-			if cmd.Flags().Changed("max-objects") {
-				payload["max_objects"] = maxObjects
-			}
-			if cmd.Flags().Changed("owner") {
-				payload["owner"] = strings.TrimSpace(owner)
-			}
-			if cmd.Flags().Changed("cors") {
-				rules, err := parseCLICORSRulesFlag(cors)
-				if err != nil {
-					return err
-				}
-				payload["cors_rules"] = rules
-			}
-			if cmd.Flags().Changed("object-lock") {
-				payload["object_lock_enabled"] = objectLock
+			payload, err := buildBucketCreatePayload(cmd, args[0], opts)
+			if err != nil {
+				return err
 			}
 
 			var bucket apiBucket
@@ -286,17 +268,17 @@ func newBucketCreateCmd() *cobra.Command {
 				_, err = fmt.Fprintln(cmd.OutOrStdout(), bucket.Name)
 				return err
 			}
-			return renderBucketDetail(cmd, cfg.Output, bucket)
+			return renderBucketDetail(cmd, cfg.Output, cfg.Quiet, bucket)
 		},
 	}
 
-	cmd.Flags().StringVar(&storageType, "type", "", "Storage backend type: cas, filetree, or memory")
-	cmd.Flags().StringVar(&access, "access", "", "Anonymous access: private, download, or public")
-	cmd.Flags().StringVar(&maxBytesRaw, "max-bytes", "", "Maximum logical bytes quota (e.g. 10GiB, 0 for unlimited)")
-	cmd.Flags().Int64Var(&maxObjects, "max-objects", 0, "Maximum object count quota (0 for unlimited)")
-	cmd.Flags().StringVar(&owner, "owner", "", "Bucket owner username (admin only)")
-	cmd.Flags().StringVar(&cors, "cors", "", "CORS rules JSON document")
-	cmd.Flags().BoolVar(&objectLock, "object-lock", false, "Enable S3 Object Lock (WORM) and object versioning on bucket creation (cas/memory only)")
+	cmd.Flags().StringVar(&opts.storageType, "type", "", "Storage backend type: cas, filetree, or memory")
+	cmd.Flags().StringVar(&opts.access, "access", "", "Anonymous access: private, download, or public")
+	cmd.Flags().StringVar(&opts.maxBytesRaw, "max-bytes", "", "Maximum logical bytes quota (e.g. 10GiB, 0 for unlimited)")
+	cmd.Flags().Int64Var(&opts.maxObjects, "max-objects", 0, "Maximum object count quota (0 for unlimited)")
+	cmd.Flags().StringVar(&opts.owner, "owner", "", "Bucket owner username (admin only)")
+	cmd.Flags().StringVar(&opts.cors, "cors", "", "CORS rules JSON document (or '@<path>' / '@-')")
+	cmd.Flags().BoolVar(&opts.objectLock, "object-lock", false, "Enable S3 Object Lock (WORM) and object versioning on bucket creation (cas/memory only)")
 	_ = cmd.RegisterFlagCompletionFunc("type", completeBucketTypes)
 	_ = cmd.RegisterFlagCompletionFunc("access", completeBucketAccess)
 	_ = cmd.RegisterFlagCompletionFunc("max-bytes", cobra.NoFileCompletions)
@@ -304,6 +286,41 @@ func newBucketCreateCmd() *cobra.Command {
 	_ = cmd.RegisterFlagCompletionFunc("owner", completeUsers)
 	_ = cmd.RegisterFlagCompletionFunc("cors", cobra.NoFileCompletions)
 	return cmd
+}
+
+func buildBucketCreatePayload(cmd *cobra.Command, bucketName string, opts bucketCreateFlags) (map[string]any, error) {
+	fs := cmd.Flags()
+	payload := map[string]any{"name": bucketName}
+	if fs.Changed("type") {
+		payload["storage_type"] = strings.TrimSpace(opts.storageType)
+	}
+	if fs.Changed("access") {
+		payload["anonymous_access"] = strings.TrimSpace(opts.access)
+	}
+	if fs.Changed("max-bytes") {
+		n, err := ParseByteSize(opts.maxBytesRaw)
+		if err != nil {
+			return nil, usageErrorf("invalid --max-bytes: %v", err)
+		}
+		payload["max_bytes"] = n
+	}
+	if fs.Changed("max-objects") {
+		payload["max_objects"] = opts.maxObjects
+	}
+	if fs.Changed("owner") {
+		payload["owner"] = strings.TrimSpace(opts.owner)
+	}
+	if fs.Changed("cors") {
+		rules, err := parseCLICORSRulesFlag(cmd.InOrStdin(), opts.cors)
+		if err != nil {
+			return nil, err
+		}
+		payload["cors_rules"] = rules
+	}
+	if fs.Changed("object-lock") {
+		payload["object_lock_enabled"] = opts.objectLock
+	}
+	return payload, nil
 }
 
 func newBucketUpdateCmd() *cobra.Command {
@@ -335,12 +352,12 @@ func newBucketUpdateCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPatch, path, payload, &bucket); err != nil {
 				return err
 			}
-			return renderBucketDetail(cmd, cfg.Output, bucket)
+			return renderBucketDetail(cmd, cfg.Output, cfg.Quiet, bucket)
 		},
 	}
 
 	cmd.Flags().StringVar(&access, "access", "", "Anonymous access: private, download, or public")
-	cmd.Flags().StringVar(&cors, "cors", "", "CORS rules JSON document")
+	cmd.Flags().StringVar(&cors, "cors", "", "CORS rules JSON document (or '@<path>' / '@-')")
 	cmd.Flags().BoolVar(&clearCors, "clear-cors", false, "Clear all CORS rules on the bucket")
 	cmd.Flags().StringVar(&maxBytesRaw, "max-bytes", "", "Maximum logical bytes quota (e.g. 10GiB, 0 for unlimited)")
 	cmd.Flags().Int64Var(&maxObjects, "max-objects", 0, "Maximum object count quota (0 for unlimited)")
@@ -378,7 +395,7 @@ func buildBucketUpdatePayload(
 		if strings.TrimSpace(cors) == "" {
 			return nil, usageError("--cors must not be empty; use --clear-cors to clear CORS rules")
 		}
-		rules, err := parseCLICORSRulesFlag(cors)
+		rules, err := parseCLICORSRulesFlag(cmd.InOrStdin(), cors)
 		if err != nil {
 			return nil, err
 		}
@@ -548,7 +565,7 @@ func runBucketScanCmd(cmd *cobra.Command, bucket string, dryRun, prune, noWait, 
 		if err := json.Unmarshal(raw, &dry); err != nil {
 			return fmt.Errorf("decode dry-run scan response: %w", err)
 		}
-		return renderDryRunScan(cmd, cfg.Output, dry)
+		return renderDryRunScan(cmd, cfg.Output, cfg.Quiet, dry)
 	}
 
 	var run apiScanRunResponse
@@ -585,7 +602,7 @@ func finishScanRunOutput(cmd *cobra.Command, cfg ClientConfig, run apiScanRunRes
 		if _, err := fmt.Fprintln(cmd.OutOrStdout(), quietValue); err != nil {
 			return err
 		}
-	} else if err := renderScanRun(cmd, cfg.Output, run); err != nil {
+	} else if err := renderScanRun(cmd, cfg.Output, cfg.Quiet, run); err != nil {
 		return err
 	}
 	if failed {
@@ -708,13 +725,16 @@ func newBucketGrantCmd() *cobra.Command {
 }
 
 func newBucketGrantListCmd() *cobra.Command {
-	return &cobra.Command{
+	var pageFlags paginationFlags
+
+	cmd := &cobra.Command{
 		Use:     "list <bucket>",
 		Aliases: []string{"ls"},
 		Short:   "List collaboration grants on a bucket",
-		Long:    "List all principals granted access to a storage bucket and their assigned permissions.",
+		Long: "List principals granted access to a storage bucket and their assigned permissions.\n" +
+			"Auto-paginates all pages by default; pass --limit or --cursor to fetch a single page.",
 		Example: "  snowy bucket grant list backups\n" +
-			"  snowy bucket grant list backups -o json",
+			"  snowy bucket grant list backups --limit 25 -o json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -723,34 +743,29 @@ func newBucketGrantListCmd() *cobra.Command {
 				return err
 			}
 			path := "/snowy/api/v1/buckets/" + url.PathEscape(args[0]) + "/grants"
-			grants, err := listAllPages[apiBucketGrant](cmd.Context(), client, path)
+			page, singlePage, err := fetchControlPlaneList[apiBucketGrant](cmd, client, path, &pageFlags)
 			if err != nil {
 				return err
 			}
-			if len(grants) == 0 {
-				return WriteEmptyList(cmd, cfg.Output, "bucket grants")
-			}
-			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, grants)
-			}
-			if cfg.Quiet {
-				ids := make([]string, len(grants))
-				for i, g := range grants {
-					ids[i] = g.Username
-				}
-				return WriteQuietList(cmd.OutOrStdout(), ids)
-			}
-			rows := make([][]string, len(grants))
-			for i, g := range grants {
-				rows[i] = []string{
-					g.Username,
-					strings.Join(g.Permissions, ","),
-					FormatTimestamp(g.CreatedAt),
-				}
-			}
-			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"USER", "PERMISSIONS", "CREATED"}, rows)
+			return renderControlPlaneList(cmd, cfg, page, singlePage, "bucket grants",
+				func(g apiBucketGrant) string { return g.Username },
+				func(grants []apiBucketGrant) error {
+					rows := make([][]string, len(grants))
+					for i, g := range grants {
+						rows[i] = []string{
+							g.Username,
+							strings.Join(g.Permissions, ","),
+							FormatTimestamp(g.CreatedAt),
+						}
+					}
+					return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"USER", "PERMISSIONS", "CREATED"}, rows)
+				},
+			)
 		},
 	}
+
+	pageFlags.bind(cmd, "bucket grants")
+	return cmd
 }
 
 func newBucketGrantSetCmd() *cobra.Command {
@@ -844,11 +859,11 @@ func newBucketGrantDeleteCmd() *cobra.Command {
 	return cmd
 }
 
-func renderBucketDetail(cmd *cobra.Command, format OutputFormat, b apiBucket) error {
+func renderBucketDetail(cmd *cobra.Command, format OutputFormat, quiet bool, b apiBucket) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, b)
 	}
-	if isQuiet(cmd) {
+	if quiet {
 		return nil
 	}
 	maxBytesStr := "unlimited"
@@ -881,11 +896,11 @@ func renderBucketDetail(cmd *cobra.Command, format OutputFormat, b apiBucket) er
 	})
 }
 
-func renderDryRunScan(cmd *cobra.Command, format OutputFormat, dry apiScanDryRunResponse) error {
+func renderDryRunScan(cmd *cobra.Command, format OutputFormat, quiet bool, dry apiScanDryRunResponse) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, dry)
 	}
-	if isQuiet(cmd) {
+	if quiet {
 		return nil
 	}
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
@@ -901,11 +916,11 @@ func renderDryRunScan(cmd *cobra.Command, format OutputFormat, dry apiScanDryRun
 	})
 }
 
-func renderScanRun(cmd *cobra.Command, format OutputFormat, run apiScanRunResponse) error {
+func renderScanRun(cmd *cobra.Command, format OutputFormat, quiet bool, run apiScanRunResponse) error {
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, run)
 	}
-	if isQuiet(cmd) {
+	if quiet {
 		return nil
 	}
 	pairs := [][2]string{
@@ -950,8 +965,12 @@ func optionalString(s *string) string {
 	return *s
 }
 
-func parseCLICORSRulesFlag(raw string) ([]storage.CORSRule, error) {
-	trimmed := strings.TrimSpace(raw)
+func parseCLICORSRulesFlag(in io.Reader, raw string) ([]storage.CORSRule, error) {
+	resolved, err := resolveInlineOrAtFile(in, raw, maxCLICORSFileBytes, "--cors")
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(resolved)
 	if trimmed == "" {
 		return []storage.CORSRule{}, nil
 	}

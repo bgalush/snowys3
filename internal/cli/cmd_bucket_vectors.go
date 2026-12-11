@@ -22,9 +22,10 @@ import (
 )
 
 const (
-	maxCLIVectorQueryFileBytes = 1 << 20 // 1 MiB cap for a single query vector JSON file
-	maxTableMetadataSummaryLen = 80
-	maxTableVectorPreviewDims  = 4
+	maxCLIVectorQueryFileBytes  = 1 << 20  // 1 MiB cap for a single query vector/filter/metadata JSON file
+	maxCLIVectorDeleteFileBytes = 16 << 20 // 16 MiB cap for bulk vector delete key lists
+	maxTableMetadataSummaryLen  = 80
+	maxTableVectorPreviewDims   = 4
 )
 
 type apiVectorIndex struct {
@@ -202,7 +203,7 @@ func newBucketVectorsIndexCreateCmd() *cobra.Command {
 				_, err = fmt.Fprintln(cmd.OutOrStdout(), created.Name)
 				return err
 			}
-			return renderVectorIndexDetail(cmd, cfg.Output, created)
+			return renderVectorIndexDetail(cmd, cfg.Output, cfg.Quiet, created)
 		},
 	}
 
@@ -333,7 +334,7 @@ func newBucketVectorsIndexGetCmd() *cobra.Command {
 				_, err = fmt.Fprintln(cmd.OutOrStdout(), idx.Name)
 				return err
 			}
-			return renderVectorIndexDetail(cmd, cfg.Output, idx)
+			return renderVectorIndexDetail(cmd, cfg.Output, cfg.Quiet, idx)
 		},
 	}
 
@@ -431,7 +432,7 @@ func newBucketVectorsPutCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&filePath, "file", "f", "", "Path to JSON or JSONL vector file, or '-' for stdin")
 	cmd.Flags().StringVar(&key, "key", "", "Vector item key (inline mode)")
 	cmd.Flags().StringVar(&vectorRaw, "vector", "", "JSON array of float32 values, e.g. '[0.1, 0.2]' (inline mode)")
-	cmd.Flags().StringVar(&metadataRaw, "metadata", "", "Optional JSON object metadata (inline mode)")
+	cmd.Flags().StringVar(&metadataRaw, "metadata", "", "Optional JSON object metadata or '@<path>' / '@-' (inline mode)")
 	cmd.Flags().StringVar(&objectKey, "object-key", "", "Optional linked S3 object key (inline mode)")
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Optional linked S3 object version ID (inline mode)")
 	cmd.Flags().StringVar(&contentHash, "content-hash", "", "Optional caller content hash (inline mode)")
@@ -469,7 +470,7 @@ func runBucketVectorsPut(
 
 	var singleItem []vectors.VectorInput
 	if !hasFile {
-		item, err := buildInlineVectorInput(key, vectorRaw, fs.Changed("metadata"), metadataRaw, objectKey, versionID, contentHash)
+		item, err := buildInlineVectorInput(cmd.InOrStdin(), key, vectorRaw, fs.Changed("metadata"), metadataRaw, objectKey, versionID, contentHash)
 		if err != nil {
 			return err
 		}
@@ -726,6 +727,7 @@ func newBucketVectorsDeleteCmd() *cobra.Command {
 	var (
 		indexFlag string
 		keysFlag  []string
+		filePath  string
 		yes       bool
 	)
 
@@ -734,72 +736,149 @@ func newBucketVectorsDeleteCmd() *cobra.Command {
 		Aliases: []string{"rm"},
 		Short:   "Delete vector items by key from a bucket vector index",
 		Long: "Delete one or more vector items by key from a bucket vector index.\n" +
+			"Supply keys positionally, via repeatable --key, or via -f/--file (<path> or '-' for\n" +
+			"stdin accepting newline-delimited keys or a JSON string array).\n" +
 			"Prompts for confirmation on an interactive TTY unless -y/--yes is passed.",
 		Example: "  snowy bucket vector delete docs --key doc-1#0 -y\n" +
-			"  snowy bucket vector rm docs doc-1#0 doc-1#1 -y -o json",
+			"  snowy bucket vector rm docs doc-1#0 doc-1#1 -y -o json\n" +
+			"  snowy bucket vector delete docs -f keys.txt -y",
 		Args:              cobra.MinimumNArgs(1),
 		ValidArgsFunction: completeVectorKeys,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			indexName := strings.TrimSpace(indexFlag)
-			if indexName == "" {
-				return usageError("--index must not be empty")
-			}
-			keys := collectVectorKeys(keysFlag, args[1:])
-			if len(keys) == 0 {
-				return usageError("at least one --key or positional <key> is required")
-			}
-
-			cfg, client, err := authenticatedClient(cmd)
-			if err != nil {
-				return err
-			}
-			keyNoun := "vectors"
-			if len(keys) == 1 {
-				keyNoun = "vector"
-			}
-			prompt := fmt.Sprintf("Delete %d %s from %q/%q?", len(keys), keyNoun, args[0], indexName)
-			if err := ConfirmDestructive(cmd, yes, prompt); err != nil {
-				return err
-			}
-
-			path := bucketVectorIndexPath(args[0], indexName) + "/delete"
-			var totalDeleted int
-			for start := 0; start < len(keys); start += vectors.MaxBatchDelete {
-				end := min(start+vectors.MaxBatchDelete, len(keys))
-				var resp apiVectorDeleteResponse
-				if _, err := client.DoJSON(cmd.Context(), http.MethodPost, path, map[string]any{"keys": keys[start:end]}, &resp); err != nil {
-					return err
-				}
-				totalDeleted += resp.Deleted
-			}
-
-			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, apiVectorDeleteSummary{
-					Deleted: true,
-					Bucket:  args[0],
-					Index:   indexName,
-					Count:   totalDeleted,
-				})
-			}
-			if cfg.Quiet {
-				return nil
-			}
-			noun := "vectors"
-			if totalDeleted == 1 {
-				noun = "vector"
-			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted %d %s from %s/%s.\n",
-				totalDeleted, noun, sanitizeDisplayText(args[0]), sanitizeDisplayText(indexName))
-			return err
+			return runBucketVectorsDelete(cmd, args[0], indexFlag, keysFlag, args[1:], cmd.Flags().Changed("file"), filePath, yes)
 		},
 	}
 
 	cmd.Flags().StringVar(&indexFlag, "index", vectors.DefaultIndexName, "Vector index name")
 	cmd.Flags().StringArrayVar(&keysFlag, "key", nil, "Vector key to delete (repeatable; may also be passed positionally)")
+	cmd.Flags().StringVarP(&filePath, "file", "f", "", "Path to newline- or JSON-array-delimited keys file, or '-' for stdin")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	_ = cmd.RegisterFlagCompletionFunc("index", completeBucketVectorIndexFlag)
 	_ = cmd.RegisterFlagCompletionFunc("key", completeVectorKeyFlag)
+	_ = cmd.MarkFlagFilename("file", "json", "txt")
 	return cmd
+}
+
+func runBucketVectorsDelete(
+	cmd *cobra.Command,
+	bucket, indexFlag string,
+	keysFlag, posArgs []string,
+	hasFile bool, filePath string,
+	yes bool,
+) error {
+	indexName := strings.TrimSpace(indexFlag)
+	if indexName == "" {
+		return usageError("--index must not be empty")
+	}
+
+	var (
+		keys []string
+		err  error
+	)
+	if hasFile {
+		if len(keysFlag) > 0 || len(posArgs) > 0 {
+			return usageError("--file cannot be combined with --key or positional <key> arguments")
+		}
+		if strings.TrimSpace(filePath) == "-" && !yes {
+			return usageError("confirmation required when reading keys from stdin; pass -y/--yes")
+		}
+		keys, err = readVectorDeleteKeysFile(cmd.InOrStdin(), filePath)
+		if err != nil {
+			return err
+		}
+	} else {
+		keys = collectVectorKeys(keysFlag, posArgs)
+	}
+	if len(keys) == 0 {
+		return usageError("at least one --key, positional <key>, or -f/--file is required")
+	}
+
+	cfg, client, err := authenticatedClient(cmd)
+	if err != nil {
+		return err
+	}
+	keyNoun := "vectors"
+	if len(keys) == 1 {
+		keyNoun = "vector"
+	}
+	prompt := fmt.Sprintf("Delete %d %s from %q/%q?", len(keys), keyNoun, bucket, indexName)
+	if err := ConfirmDestructive(cmd, yes, prompt); err != nil {
+		return err
+	}
+
+	path := bucketVectorIndexPath(bucket, indexName) + "/delete"
+	var totalDeleted int
+	for start := 0; start < len(keys); start += vectors.MaxBatchDelete {
+		end := min(start+vectors.MaxBatchDelete, len(keys))
+		var resp apiVectorDeleteResponse
+		if _, err := client.DoJSON(cmd.Context(), http.MethodPost, path, map[string]any{"keys": keys[start:end]}, &resp); err != nil {
+			return err
+		}
+		totalDeleted += resp.Deleted
+	}
+
+	if cfg.Output != OutputTable {
+		return WriteStructured(cmd.OutOrStdout(), cfg.Output, apiVectorDeleteSummary{
+			Deleted: true,
+			Bucket:  bucket,
+			Index:   indexName,
+			Count:   totalDeleted,
+		})
+	}
+	if cfg.Quiet {
+		return nil
+	}
+	noun := "vectors"
+	if totalDeleted == 1 {
+		noun = "vector"
+	}
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted %d %s from %s/%s.\n",
+		totalDeleted, noun, sanitizeDisplayText(bucket), sanitizeDisplayText(indexName))
+	return err
+}
+
+func readVectorDeleteKeysFile(in io.Reader, filePath string) ([]string, error) {
+	raw, err := readBoundedCLIInput(in, filePath, maxCLIVectorDeleteFileBytes, "--file")
+	if err != nil {
+		return nil, err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, usageError("--file contains no keys")
+	}
+	if trimmed[0] == '[' {
+		var parsed []string
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(&parsed); err != nil {
+			return nil, usageErrorf("parse --file JSON key array: %v", err)
+		}
+		if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			return nil, usageError("unexpected trailing content in --file JSON key array")
+		}
+		return filterNonEmptyKeys(parsed)
+	}
+
+	var keys []string
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		k := strings.TrimSuffix(line, "\r")
+		if k != "" {
+			keys = append(keys, k)
+		}
+	}
+	return filterNonEmptyKeys(keys)
+}
+
+func filterNonEmptyKeys(in []string) ([]string, error) {
+	out := make([]string, 0, len(in))
+	for _, k := range in {
+		if k != "" {
+			out = append(out, k)
+		}
+	}
+	if len(out) == 0 {
+		return nil, usageError("--file contains no keys")
+	}
+	return out, nil
 }
 
 func newBucketVectorsQueryCmd() *cobra.Command {
@@ -836,7 +915,7 @@ func newBucketVectorsQueryCmd() *cobra.Command {
 	cmd.Flags().StringVar(&vectorFile, "vector-file", "", "Path to file containing query vector JSON array, or '-' for stdin")
 	cmd.Flags().IntVar(&topK, "top-k", vectors.DefaultTopK, "Maximum nearest neighbors to return (1..1000)")
 	cmd.Flags().Float64Var(&maxDistance, "max-distance", 0, "Optional inclusive maximum distance cutoff (>= 0; <= 2 on cosine)")
-	cmd.Flags().StringVar(&filterRaw, "filter", "", "Optional JSON metadata pre-filter object")
+	cmd.Flags().StringVar(&filterRaw, "filter", "", "Optional JSON metadata pre-filter object or '@<path>' / '@-'")
 	cmd.Flags().BoolVar(&returnVector, "return-vector", false, "Include stored float32 vectors in results")
 	cmd.Flags().BoolVar(&returnMetadata, "return-metadata", true, "Include item metadata in results")
 	cmd.Flags().BoolVar(&returnDistance, "return-distance", true, "Include similarity distance in results")
@@ -898,6 +977,13 @@ func buildVectorQueryPayload(
 	returnVector, returnMetadata, returnDistance bool,
 ) (vectors.QueryInput, error) {
 	fs := cmd.Flags()
+	vectorUsesStdin := (fs.Changed("vector-file") && strings.TrimSpace(vectorFile) == "-") ||
+		(fs.Changed("vector") && strings.TrimSpace(vectorRaw) == "@-")
+	filterUsesStdin := fs.Changed("filter") && strings.TrimSpace(filterRaw) == "@-"
+	if vectorUsesStdin && filterUsesStdin {
+		return vectors.QueryInput{}, usageError("cannot read both --vector and --filter from stdin")
+	}
+
 	queryVec, err := resolveQueryVector(cmd.InOrStdin(), fs.Changed("vector"), vectorRaw, fs.Changed("vector-file"), vectorFile)
 	if err != nil {
 		return vectors.QueryInput{}, err
@@ -920,7 +1006,11 @@ func buildVectorQueryPayload(
 		payload.MaxDistance = &md
 	}
 	if fs.Changed("filter") {
-		rawFilter, err := parseJSONObjectRaw("--filter", filterRaw)
+		resolvedFilter, err := resolveInlineOrAtFile(cmd.InOrStdin(), filterRaw, maxCLIVectorQueryFileBytes, "--filter")
+		if err != nil {
+			return vectors.QueryInput{}, err
+		}
+		rawFilter, err := parseJSONObjectRaw("--filter", resolvedFilter)
 		if err != nil {
 			return vectors.QueryInput{}, err
 		}
@@ -983,6 +1073,7 @@ func collectVectorKeys(flagKeys, posArgs []string) []string {
 }
 
 func buildInlineVectorInput(
+	in io.Reader,
 	key, vectorRaw string,
 	hasMetadata bool, metadataRaw string,
 	objectKey, versionID, contentHash string,
@@ -999,7 +1090,11 @@ func buildInlineVectorInput(
 	}
 	var meta json.RawMessage
 	if hasMetadata {
-		meta, err = parseJSONObjectRaw("--metadata", metadataRaw)
+		resolvedMeta, err := resolveInlineOrAtFile(in, metadataRaw, maxCLIVectorQueryFileBytes, "--metadata")
+		if err != nil {
+			return vectors.VectorInput{}, err
+		}
+		meta, err = parseJSONObjectRaw("--metadata", resolvedMeta)
 		if err != nil {
 			return vectors.VectorInput{}, err
 		}
@@ -1298,14 +1393,14 @@ func decodeStrictVectorInput(raw json.RawMessage, idx int) (vectors.VectorInput,
 	return item, nil
 }
 
-func renderVectorIndexDetail(cmd *cobra.Command, format OutputFormat, idx apiVectorIndex) error {
+func renderVectorIndexDetail(cmd *cobra.Command, format OutputFormat, quiet bool, idx apiVectorIndex) error {
 	if idx.NonFilterableMetadataKeys == nil {
 		idx.NonFilterableMetadataKeys = []string{}
 	}
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, idx)
 	}
-	if isQuiet(cmd) {
+	if quiet {
 		return nil
 	}
 	nfKeys := "-"
