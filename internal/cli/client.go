@@ -69,11 +69,21 @@ func (e *APIError) Error() string {
 	return msg
 }
 
+const (
+	defaultControlPlaneTimeout = 30 * time.Second
+	longControlPlaneTimeout    = 10 * time.Minute
+
+	errServerAddrRequired = "server address is required: pass --addr, set SNOWY_ADDR, or run 'snowy login'"
+	errAuthTokenRequired  = "authentication token is required: pass --token, set SNOWY_TOKEN, or run 'snowy login'" //nolint:gosec // G101: user help text naming env var, not a credential
+)
+
 // ControlPlaneClient is a JSON/streaming HTTP client for /snowy/api/v1/*.
 type ControlPlaneClient struct {
 	baseURL        string
+	profileName    string
 	token          string
 	httpClient     *http.Client
+	longHTTPClient *http.Client
 	downloadClient *http.Client
 }
 
@@ -81,7 +91,7 @@ type ControlPlaneClient struct {
 func NewControlPlaneClient(cfg ClientConfig) (*ControlPlaneClient, error) {
 	base := strings.TrimRight(strings.TrimSpace(cfg.Addr), "/")
 	if base == "" {
-		return nil, usageError("server address is required: pass --addr, set SNOWY_ADDR, or run 'snowy login'")
+		return nil, usageError(errServerAddrRequired)
 	}
 	parsed, err := url.Parse(base)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
@@ -98,8 +108,10 @@ func NewControlPlaneClient(cfg ClientConfig) (*ControlPlaneClient, error) {
 
 	return &ControlPlaneClient{
 		baseURL:        base,
+		profileName:    strings.TrimSpace(cfg.ProfileName),
 		token:          strings.TrimSpace(cfg.Token),
-		httpClient:     &http.Client{Transport: transport, Timeout: 30 * time.Second},
+		httpClient:     &http.Client{Transport: transport, Timeout: defaultControlPlaneTimeout},
+		longHTTPClient: &http.Client{Transport: transport, Timeout: longControlPlaneTimeout},
 		downloadClient: &http.Client{Transport: transport},
 	}, nil
 }
@@ -130,13 +142,28 @@ func buildClientTLSConfig(caCertPath string, insecure bool) (*tls.Config, error)
 
 func requireAuthToken(cfg ClientConfig) error {
 	if strings.TrimSpace(cfg.Token) == "" {
-		return authError("authentication token is required: pass --token, set SNOWY_TOKEN, or run 'snowy login'")
+		return authError(errAuthTokenRequired)
 	}
 	return nil
 }
 
-// DoJSON sends a JSON request to path (relative to baseURL) and decodes a JSON response into respOut.
+// DoJSON sends a JSON request to path (relative to baseURL) with the default metadata RPC timeout
+// and decodes a JSON response into respOut.
 func (c *ControlPlaneClient) DoJSON(ctx context.Context, method, path string, reqBody any, respOut any) (int, error) {
+	return c.doJSON(ctx, c.httpClient, method, path, reqBody, respOut)
+}
+
+// DoJSONLong sends a JSON request to path with an extended timeout suitable for long synchronous
+// Control-Plane operations such as online backups and encryption key rotation.
+func (c *ControlPlaneClient) DoJSONLong(ctx context.Context, method, path string, reqBody any, respOut any) (int, error) {
+	cli := c.longHTTPClient
+	if cli == nil {
+		cli = c.httpClient
+	}
+	return c.doJSON(ctx, cli, method, path, reqBody, respOut)
+}
+
+func (c *ControlPlaneClient) doJSON(ctx context.Context, cli *http.Client, method, path string, reqBody any, respOut any) (int, error) {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		encoded, err := json.Marshal(reqBody)
@@ -158,14 +185,14 @@ func (c *ControlPlaneClient) DoJSON(ctx context.Context, method, path string, re
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 
-	resp, err := c.httpClient.Do(req) //nolint:gosec // G704: operator-configured SnowyS3 server address
+	resp, err := cli.Do(req) //nolint:gosec // G704: operator-configured SnowyS3 server address
 	if err != nil {
 		return 0, fmt.Errorf("request %s %s: %w", method, path, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
-		return resp.StatusCode, decodeAPIError(resp)
+		return resp.StatusCode, c.decodeAPIError(resp, path)
 	}
 	if respOut == nil || resp.StatusCode == http.StatusNoContent {
 		_, _ = io.Copy(io.Discard, resp.Body)
@@ -223,6 +250,12 @@ func listAllPages[T any](ctx context.Context, client *ControlPlaneClient, rawPat
 
 // DownloadToFile streams a GET response directly to destPath atomically via a temporary file.
 func (c *ControlPlaneClient) DownloadToFile(ctx context.Context, path, destPath string) (int64, error) {
+	return c.DownloadToFileWithProgress(ctx, path, destPath, nil)
+}
+
+// DownloadToFileWithProgress streams a GET response directly to destPath atomically via a
+// temporary file while reporting byte progress to onProgress when non-nil.
+func (c *ControlPlaneClient) DownloadToFileWithProgress(ctx context.Context, path, destPath string, onProgress func(written, total int64)) (int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
 		return 0, fmt.Errorf("build download request: %w", err)
@@ -238,7 +271,7 @@ func (c *ControlPlaneClient) DownloadToFile(ctx context.Context, path, destPath 
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
-		return 0, decodeAPIError(resp)
+		return 0, c.decodeAPIError(resp, path)
 	}
 
 	cleanDest := filepath.Clean(destPath)
@@ -259,7 +292,18 @@ func (c *ControlPlaneClient) DownloadToFile(ctx context.Context, path, destPath 
 		}
 	}()
 
-	written, copyErr := io.Copy(tmp, resp.Body)
+	var src io.Reader = resp.Body
+	if onProgress != nil {
+		total := resp.ContentLength
+		src = &progressReader{
+			r: resp.Body,
+			onProgress: func(read int64) {
+				onProgress(read, total)
+			},
+		}
+	}
+
+	written, copyErr := io.Copy(tmp, src)
 	if copyErr != nil {
 		_ = tmp.Close()
 		return 0, fmt.Errorf("write download: %w", copyErr)
@@ -276,6 +320,26 @@ func (c *ControlPlaneClient) DownloadToFile(ctx context.Context, path, destPath 
 	}
 	cleanup = false
 	return written, nil
+}
+
+func (c *ControlPlaneClient) decodeAPIError(resp *http.Response, path string) error {
+	err := decodeAPIError(resp)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+		return err
+	}
+	// Skip re-authentication guidance on credential submission endpoints where the
+	// user is already attempting to authenticate or bootstrap.
+	if path == "/snowy/api/v1/login" || path == "/snowy/api/v1/bootstrap" {
+		return err
+	}
+	base := strings.TrimRight(apiErr.baseMessage(), ".")
+	target := fmt.Sprintf("addr %s", c.baseURL)
+	if c.profileName != "" {
+		target = fmt.Sprintf("profile %q, addr %s", c.profileName, c.baseURL)
+	}
+	apiErr.Message = fmt.Sprintf("%s (%s). Run 'snowy login' to re-authenticate.", base, target)
+	return apiErr
 }
 
 func decodeAPIError(resp *http.Response) error {
