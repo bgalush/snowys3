@@ -53,7 +53,7 @@ Remote commands resolve settings in strict order:
 | `0` | Success |
 | `1` | General runtime, I/O, or server (`5xx`) error |
 | `2` | Usage, flag, or validation (`400` / `422`) error |
-| `3` | Authentication or permission (`401` / `403`) error |
+| `3` | Authentication, permission (`401` / `403`), or denied/expired device login error |
 | `4` | Resource not found (`404`) |
 | `5` | Conflict or precondition failure (`409` / `412`) |
 
@@ -84,12 +84,33 @@ All Control-Plane commands (including every `snowy bucket` subcommand) authentic
 | Command | Description |
 | :--- | :--- |
 | `snowy init [--setup-token ...] [--username ...] [--password ...]` | Redeem the first-boot setup token and create the initial admin account. |
-| `snowy login [--username ...] [--password ...] [--expires ...]` | Authenticate and save a Bearer token to `profiles.yaml`. |
+| `snowy login [--force] [--no-browser] [--username ...] [--password ...] [--expires ...]` | Authenticate a `human` principal and save a Bearer token to `profiles.yaml`. Uses browser device login by default, reusing a valid saved token unless `--force` is passed. |
 | `snowy logout` | Revoke the active Bearer token and clear it from the profile. |
 | `snowy whoami` | Show the authenticated principal and role. |
 | `snowy status` | Show server version, bucket count, corruption counts, scrubber state, and audit summary. |
 | `snowy version` / `snowy -v` | Print binary version, commit, and build date. |
 | `snowy profile list\|get\|use\|create\|update\|delete` | Manage named client profiles in `profiles.yaml`. |
+
+#### Browser login vs. direct credentials (`snowy login`)
+
+- **Default browser flow:** Running `snowy login` without `--username` or `--password` starts a device challenge, prints the URL and 8-character code to standard error (keeping standard output clean for `-o json` and `-q`), opens your browser on local desktops, and polls until approved.
+- **Reusing valid tokens:** If the profile already holds a valid token for the same `--addr` (checked via `/whoami`), `snowy login` exits `0` without opening a browser—making `TOKEN=$(snowy login -q)` idempotent. Pass `--force` to mint a fresh token anyway.
+- **SSH, containers, and scripts:** Pass `--no-browser` to print the verification URL without launching a browser (SSH sessions skip auto-launching automatically). Bare non-TTY runs without `--no-browser` or credentials fail fast with exit code `2`. Pass `--username` and `--password` for direct password login in CI or with private self-signed CAs.
+
+```sh
+# Interactive browser login (reuses an active valid token)
+snowy login --addr https://s3.example.com
+
+# Force a fresh browser login
+snowy login --force
+
+# Headless / SSH device login with JSON output on stdout
+snowy login --addr https://s3.example.com --no-browser -o json
+
+# Direct scripted login without modifying profiles.yaml
+snowy login --addr https://s3.example.com \
+  --username ci-ops --password "$SNOWY_PASS" --expires 24h --no-save -q
+```
 
 ### Users, S3 keys, tokens, and backups
 

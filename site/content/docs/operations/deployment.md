@@ -82,11 +82,11 @@ snowy serve \
 
 When terminating TLS at a reverse proxy:
 
-- Set `--public-url https://s3.example.com` so SnowyS3 knows its external base URL.
+- Set `--public-url https://s3.example.com` so SnowyS3 knows its external base URL (also used to build browser device login `verification_uri` links).
 - Set `--s3-domain s3.example.com` if you want virtual-hosted-style S3 URLs (`photos.s3.example.com`).
 - Set `--website-domain` or `--website-custom-domains` if serving [Static Websites](../../guides/static-websites/) on the same port.
-- Set `--trusted-proxies` to your proxy's IP or CIDR (defaults to `127.0.0.1/8,::1/128`) so `X-Forwarded-For` and `X-Forwarded-Proto` are accepted only from your proxy.
-- Set `--allowed-hosts` if accessing the Control Plane over extra hostnames or LAN IPs (for example, `nas.local,192.168.1.50`).
+- Set `--trusted-proxies` to your proxy's IP or CIDR (defaults to `127.0.0.1/8,::1/128`) so `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` are accepted only from your proxy (ensuring browser login URLs and `Secure` session cookies work safely behind TLS termination).
+- Set `--allowed-hosts` if accessing the Control Plane over extra hostnames or LAN IPs (for example, `nas.local,192.168.1.50`). Virtual-hosted S3 and website hosts never expose `/snowy*` routes.
 
 {{< callout type="warning" >}}
 Configure your reverse proxy to **preserve the raw `Host` header** and **disable URL path normalization**. Rewriting `Host` or collapsing `//` in object keys will break S3 SigV4 signature verification.

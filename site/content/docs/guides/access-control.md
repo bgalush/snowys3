@@ -9,7 +9,7 @@ SnowyS3 uses one unified principal model across the Control-Plane REST API (`/sn
 
 ## Principals and roles
 
-Every account has a kind—`human` (interactive, password login allowed) or `service` (non-interactive, password login always rejected)—and one of three fixed Control-Plane roles:
+Every account has a kind—`human` (interactive, password and browser login allowed) or `service` (non-interactive, password and browser login always rejected)—and one of three fixed Control-Plane roles:
 
 | Role | Control Plane | Metrics (`/snowy/metrics`) | S3 Data Plane |
 | :--- | :--- | :--- | :--- |
@@ -20,7 +20,7 @@ Every account has a kind—`human` (interactive, password login allowed) or `ser
 ### Naming and account safety
 
 - Usernames, S3 key names, API token names, and CLI profile names must be lowercase slugs matching `^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$`.
-- Disabling a principal (`snowy user update <user> --disabled`) immediately invalidates all of their Bearer tokens and S3 keys.
+- Disabling a principal (`snowy user update <user> --disabled`) immediately invalidates all of their Bearer tokens, ephemeral browser sessions, and S3 keys.
 - SnowyS3 always protects the last enabled `human` `admin` account: attempts to demote, disable, or delete it fail with `409 Conflict`, even if `service` admins exist.
 - When `--allow-member-bucket-create` is enabled (the default), members can create buckets and become their owner, inheriting `--default-bucket-max-bytes` and `--default-bucket-max-objects`. Owners may lower a non-zero quota on their own bucket, but only an admin can raise a quota or remove it (`0`).
 
@@ -39,6 +39,13 @@ snowy token create ci-deploy --user ci-bot --expires 30d
 ```
 
 Login requests use constant-time password verification and per-username/IP rate limiting (`429 Too Many Requests`). Running `snowy logout` revokes only the active token.
+
+### Browser device login
+
+SnowyS3 has no Admin SPA UI, but serves minimal server-rendered pages (`/snowy/login`, `/snowy/login/device`, and `/snowy/logout`) for interactive CLI device-code login so operators can use browser password managers and 1-click approvals without opening a localhost callback port. Virtual-hosted S3 and static website hosts never expose `/snowy*` routes.
+
+- **Ephemeral human-only sessions:** Browser sessions live only in RAM (120-minute idle timeout, no SQLite table) with `snowy_session` cookies scoped strictly to `Path=/snowy` (`HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS). Sessions invalidate immediately on logout, account disablement, password change, or server restart.
+- **Device authorization flow:** `snowy login` starts a 5-minute in-memory challenge (`XXXX-XXXX` user code, capped at 1,024 active challenges), opens your browser to `/snowy/login/device` for explicit CSRF-protected approval, and picks up a newly minted Control-Plane Bearer token once (device login never creates or rotates S3 keys).
 
 ### S3 SigV4 keys
 

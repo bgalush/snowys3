@@ -25,7 +25,7 @@ Control which events are recorded with `--audit-level`:
 | Level | Events captured | Notes |
 | :--- | :--- | :--- |
 | `off` | None | Default in `--dev` mode |
-| `control` | Control-Plane activity | Login/auth failures, users, tokens, S3 keys, grants, bucket config, key rotation, backups |
+| `control` | Control-Plane activity | Login/auth failures, browser device login actions (excluding normal `202` pending polls), users, tokens, S3 keys, grants, bucket config, key rotation, backups |
 | `mutations` | Control + data & system mutations | **Production default.** Captures every Control-Plane change, S3 write/delete/tag/lock change, and background mutation (sweeper, scrubber, lifecycle, watcher, restore) without read noise |
 | `all` | Everything above + S3 reads | Adds `GetObject`, `HeadObject`, listings, `GetObjectAttributes`, and `GetObjectTagging` (including anonymous and presigned traffic) with zero SQLite writes |
 
@@ -45,7 +45,7 @@ Control which events are recorded with `--audit-level`:
 
 ## Secret redaction and PII hashing
 
-An always-on denylist strips sensitive material from both diagnostic and audit logs: `Authorization` headers, SigV4 signatures, session tokens, SSE-C keys, Bearer tokens, cookies, passwords, master keys, and request/response bodies are never logged.
+An always-on denylist strips sensitive material from both diagnostic and audit logs: `Authorization` headers, SigV4 signatures, session tokens, `device_code` values, SSE-C keys, Bearer tokens, cookies, passwords, master keys, and request/response bodies are never logged.
 
 If object keys or client IPs are considered PII in your environment, configure `--audit-redact-pii`:
 
