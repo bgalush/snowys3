@@ -106,8 +106,9 @@ func (Audit) Handle(r *web.Request, next web.Next) *web.Response {
 		return next(r)
 	}
 
+	category := classifyControlPlaneCategory(r.Method, r.URL.Path)
 	svc := services.From(r)
-	if svc == nil || svc.Audit == nil || !svc.Audit.ShouldAudit(audit.CategoryControl) {
+	if svc == nil || svc.Audit == nil || !svc.Audit.ShouldAudit(category) {
 		return next(r)
 	}
 
@@ -141,7 +142,7 @@ func (Audit) Handle(r *web.Request, next web.Next) *web.Response {
 		RunID:            st.snapshotRunID(),
 		TraceID:          traceID,
 		SpanID:           spanID,
-		Category:         audit.CategoryControl,
+		Category:         category,
 		Action:           action,
 		Actor:            st.snapshotActor(),
 		SourceIP:         sourceIP,
@@ -172,7 +173,7 @@ func (Audit) Handle(r *web.Request, next web.Next) *web.Response {
 		RunID:            st.snapshotRunID(),
 		TraceID:          traceID,
 		SpanID:           spanID,
-		Category:         audit.CategoryControl,
+		Category:         category,
 		Action:           action,
 		Actor:            st.snapshotActor(),
 		SourceIP:         sourceIP,
@@ -244,22 +245,43 @@ func inferControlPlaneResource(r *web.Request) (string, string) {
 	case "webhooks":
 		return "webhook", r.PathValue("webhook")
 	case "buckets":
-		bucket := r.PathValue("bucket")
-		if len(parts) >= 3 && parts[2] == "grants" {
-			if targetUser := r.PathValue("user"); targetUser != "" {
-				return "bucket_grant", bucket + "/" + targetUser
-			}
-			return "bucket_grant", bucket
-		}
-		if len(parts) >= 3 && parts[2] == "scan" {
-			if runID := r.PathValue("run_id"); runID != "" {
-				return "bucket_scan", runID
-			}
-			return "bucket_scan", bucket
-		}
-		return "bucket", bucket
+		return inferBucketControlPlaneResource(r, parts)
 	}
 	return "", ""
+}
+
+func inferBucketControlPlaneResource(r *web.Request, parts []string) (string, string) {
+	bucket := r.PathValue("bucket")
+	if bucket == "" && len(parts) >= 2 {
+		bucket = parts[1]
+	}
+	if len(parts) < 3 {
+		return "bucket", bucket
+	}
+	switch parts[2] {
+	case "grants":
+		if targetUser := r.PathValue("user"); targetUser != "" {
+			return "bucket_grant", bucket + "/" + targetUser
+		}
+		return "bucket_grant", bucket
+	case "scan":
+		if runID := r.PathValue("run_id"); runID != "" {
+			return "bucket_scan", runID
+		}
+		return "bucket_scan", bucket
+	case "vectors":
+		if len(parts) >= 4 && parts[3] == "indexes" {
+			idx := r.PathValue("index")
+			if idx == "" && len(parts) >= 5 {
+				idx = parts[4]
+			}
+			if idx != "" {
+				return "vector_index", bucket + "/" + idx
+			}
+			return "vector_index", bucket
+		}
+	}
+	return "bucket", bucket
 }
 
 func initialControlActor(r *web.Request, resolveUser bool) audit.Actor {
@@ -308,6 +330,8 @@ func controlPlaneErrorCode(statusCode int) string {
 		return "TooManyRequests"
 	case statusCode == http.StatusServiceUnavailable:
 		return "ServiceUnavailable"
+	case statusCode == http.StatusInsufficientStorage:
+		return "InsufficientStorage"
 	case statusCode >= 500:
 		return "InternalError"
 	default:
@@ -441,8 +465,80 @@ func classifyBucketControlAction(method string, parts []string) string {
 		case http.MethodDelete:
 			return "ControlPlane.DeleteBucketNotifications"
 		}
+	case "vectors":
+		return classifyBucketVectorAction(method, parts)
 	}
 	return "ControlPlane." + method + ".buckets"
+}
+
+func classifyControlPlaneCategory(method, rawPath string) audit.Category {
+	rel := strings.TrimPrefix(rawPath, "/snowy/api/v1")
+	rel = strings.TrimRight(rel, "/")
+	parts := strings.Split(strings.TrimPrefix(rel, "/"), "/")
+	if len(parts) >= 6 && parts[0] == "buckets" && parts[2] == "vectors" && parts[3] == "indexes" {
+		switch parts[5] {
+		case "put", "delete":
+			if method == http.MethodPost {
+				return audit.CategoryDataMutation
+			}
+		case "get", "query":
+			if method == http.MethodPost {
+				return audit.CategoryDataRead
+			}
+		case "items":
+			if method == http.MethodGet || method == http.MethodHead {
+				return audit.CategoryDataRead
+			}
+		}
+	}
+	return audit.CategoryControl
+}
+
+func classifyBucketVectorAction(method string, parts []string) string {
+	if len(parts) < 4 || parts[3] != "indexes" {
+		return "ControlPlane." + method + ".buckets"
+	}
+	if len(parts) == 4 {
+		switch method {
+		case http.MethodGet, http.MethodHead:
+			return "ControlPlane.ListVectorIndexes"
+		case http.MethodPost:
+			return "ControlPlane.CreateVectorIndex"
+		}
+		return "ControlPlane." + method + ".vectors"
+	}
+	if len(parts) == 5 {
+		switch method {
+		case http.MethodGet, http.MethodHead:
+			return "ControlPlane.GetVectorIndex"
+		case http.MethodDelete:
+			return "ControlPlane.DeleteVectorIndex"
+		}
+		return "ControlPlane." + method + ".vectors"
+	}
+	switch parts[5] {
+	case "put":
+		if method == http.MethodPost {
+			return "ControlPlane.PutVectors"
+		}
+	case "get":
+		if method == http.MethodPost {
+			return "ControlPlane.GetVectors"
+		}
+	case "items":
+		if method == http.MethodGet || method == http.MethodHead {
+			return "ControlPlane.ListVectorItems"
+		}
+	case "delete":
+		if method == http.MethodPost {
+			return "ControlPlane.DeleteVectors"
+		}
+	case "query":
+		if method == http.MethodPost {
+			return "ControlPlane.QueryVectors"
+		}
+	}
+	return "ControlPlane." + method + ".vectors"
 }
 
 func classifyCRUDAction(method string, isCollection bool, plural, singular string) string {
