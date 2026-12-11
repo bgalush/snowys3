@@ -95,6 +95,10 @@ func newUserGetCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &user); err != nil {
 				return err
 			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), user.Username)
+				return err
+			}
 			return renderUserDetail(cmd, cfg.Output, user)
 		},
 	}
@@ -186,10 +190,6 @@ func newUserUpdateCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodPatch, path, payload, &user); err != nil {
 				return err
 			}
-			if cfg.Output == OutputTable && cfg.Quiet {
-				_, err = fmt.Fprintln(cmd.OutOrStdout(), user.Username)
-				return err
-			}
 			return renderUserDetail(cmd, cfg.Output, user)
 		},
 	}
@@ -227,7 +227,7 @@ func newUserDeleteCmd() *cobra.Command {
 				return err
 			}
 			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": args[0]})
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": true, "username": args[0]})
 			}
 			if cfg.Quiet {
 				return nil
@@ -276,6 +276,7 @@ func renderUserDetail(cmd *cobra.Command, format OutputFormat, u apiUser) error 
 		{"KIND", u.Kind},
 		{"ROLE", u.Role},
 		{"STATUS", userStatusString(u)},
+		{"DISABLED_AT", FormatOptionalTimestamp(u.DisabledAt)},
 		{"CREATED", FormatTimestamp(u.CreatedAt)},
 		{"UPDATED", FormatTimestamp(u.UpdatedAt)},
 	})

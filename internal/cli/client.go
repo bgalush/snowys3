@@ -27,13 +27,28 @@ type APIError struct {
 	RawBody    []byte
 }
 
-func (e *APIError) Error() string {
+func (e *APIError) baseMessage() string {
 	msg := strings.TrimSpace(e.Message)
 	if msg == "" {
 		msg = http.StatusText(e.StatusCode)
 	}
+	return msg
+}
+
+func isRedundantSingleFieldError(msg string, fieldErrors map[string][]string) bool {
+	if len(fieldErrors) != 1 {
+		return false
+	}
+	for _, vals := range fieldErrors {
+		return len(vals) == 1 && strings.TrimSpace(vals[0]) == msg
+	}
+	return false
+}
+
+func (e *APIError) Error() string {
+	msg := e.baseMessage()
 	var parts []string
-	if len(e.Errors) > 0 {
+	if len(e.Errors) > 0 && !isRedundantSingleFieldError(msg, e.Errors) {
 		keys := make([]string, 0, len(e.Errors))
 		for k := range e.Errors {
 			keys = append(keys, k)

@@ -186,7 +186,7 @@ func newBackupDeleteCmd() *cobra.Command {
 				return err
 			}
 			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": args[0]})
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{"deleted": true, "backup": args[0]})
 			}
 			if cfg.Quiet {
 				return nil
@@ -263,11 +263,11 @@ func newProfileListCmd() *cobra.Command {
 
 			rows := make([][]string, len(items))
 			for i, item := range items {
-				active := "no"
-				if item.Active {
-					active = "yes"
+				addr := item.Addr
+				if addr == "" {
+					addr = "-"
 				}
-				rows[i] = []string{item.Name, active, profileAuthSummary(item), item.Addr}
+				rows[i] = []string{item.Name, strconv.FormatBool(item.Active), profileAuthSummary(item), addr}
 			}
 			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "ACTIVE", "AUTH", "ADDR"}, rows)
 		},
@@ -301,6 +301,10 @@ func newProfileGetCmd() *cobra.Command {
 				return notFoundErrorf("profile %q not found", name)
 			}
 			row := buildProfileRow(name, pf.ActiveProfile == name, prof)
+			if outFmt == OutputTable && isQuiet(cmd) {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), name)
+				return err
+			}
 			return renderProfileDetail(cmd, outFmt, row)
 		},
 	}
@@ -610,7 +614,7 @@ func newProfileDeleteCmd() *cobra.Command {
 				return err
 			}
 			if outFmt != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), outFmt, map[string]any{"deleted": name})
+				return WriteStructured(cmd.OutOrStdout(), outFmt, map[string]any{"deleted": true, "name": name})
 			}
 			if isQuiet(cmd) {
 				return nil
@@ -647,7 +651,7 @@ func profileAuthSummary(r profileListRow) string {
 		parts = append(parts, "s3")
 	}
 	if len(parts) == 0 {
-		return "none"
+		return "-"
 	}
 	return strings.Join(parts, ",")
 }

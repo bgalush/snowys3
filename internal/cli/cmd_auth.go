@@ -46,12 +46,16 @@ type authSessionResponse struct {
 	TokenInfo apiToken `json:"token_info" yaml:"token_info"`
 }
 
-type alreadyLoggedInResponse struct {
-	Status  string  `json:"status" yaml:"status"`
-	User    apiUser `json:"user" yaml:"user"`
-	Profile string  `json:"profile" yaml:"profile"`
-	Addr    string  `json:"addr" yaml:"addr"`
+type authSessionOutput struct {
+	Status    string    `json:"status" yaml:"status"`
+	User      apiUser   `json:"user" yaml:"user"`
+	Profile   string    `json:"profile" yaml:"profile"`
+	Addr      string    `json:"addr" yaml:"addr"`
+	Token     string    `json:"token,omitempty" yaml:"token,omitempty"`
+	TokenInfo *apiToken `json:"token_info,omitempty" yaml:"token_info,omitempty"`
 }
+
+type alreadyLoggedInResponse = authSessionOutput
 
 type deviceStartRequest struct {
 	TokenName   string `json:"token_name,omitempty"`
@@ -178,6 +182,7 @@ func newInitCmd() *cobra.Command {
 				}
 			}
 
+			cfg.Token = ""
 			client, err := NewControlPlaneClient(cfg)
 			if err != nil {
 				return err
@@ -205,7 +210,7 @@ func newInitCmd() *cobra.Command {
 		},
 	}
 
-	bindClientFlags(cmd, false)
+	bindClientFlagsWithoutToken(cmd, false)
 	cmd.Flags().StringVar(&setupToken, "setup-token", "", "One-time server bootstrap setup token")
 	cmd.Flags().StringVar(&username, "username", "", "Initial admin username")
 	cmd.Flags().StringVar(&password, "password", "", "Initial admin password")
@@ -246,7 +251,7 @@ func newLoginCmd() *cobra.Command {
 		},
 	}
 
-	bindClientFlags(cmd, false)
+	bindClientFlagsWithoutToken(cmd, false)
 	cmd.Flags().StringVar(&opts.username, "username", "", "Account username (uses direct password login)")
 	cmd.Flags().StringVar(&opts.password, "password", "", "Account password (uses direct password login)")
 	cmd.Flags().StringVar(&opts.tokenName, "token-name", "", "Optional label for the minted API token")
@@ -311,7 +316,9 @@ func runDirectPasswordLogin(cmd *cobra.Command, cfg ClientConfig, opts loginOpti
 		}
 	}
 
-	client, err := NewControlPlaneClient(cfg)
+	unauthCfg := cfg
+	unauthCfg.Token = ""
+	client, err := NewControlPlaneClient(unauthCfg)
 	if err != nil {
 		return err
 	}
@@ -356,7 +363,7 @@ func runDeviceLogin(cmd *cobra.Command, cfg ClientConfig, opts loginOptions, exp
 	}
 
 	if shouldTryLoginShortCircuit(opts) {
-		handled, scErr := tryShortCircuitLogin(cmd, cfg, opts.profileName)
+		handled, scErr := tryShortCircuitLogin(cmd, cfg, opts.profileName, opts.saveTLS)
 		if scErr != nil {
 			return scErr
 		}
@@ -403,7 +410,7 @@ func shouldTryLoginShortCircuit(opts loginOptions) bool {
 	return !opts.force && !opts.noSave && opts.tokenName == "" && opts.expires == ""
 }
 
-func tryShortCircuitLogin(cmd *cobra.Command, cfg ClientConfig, profileName string) (bool, error) {
+func tryShortCircuitLogin(cmd *cobra.Command, cfg ClientConfig, profileName string, saveTLS bool) (bool, error) {
 	pf, err := LoadProfiles(lookupEnv(cmd))
 	if err != nil {
 		return false, err
@@ -432,6 +439,11 @@ func tryShortCircuitLogin(cmd *cobra.Command, cfg ClientConfig, profileName stri
 	var user apiUser
 	status, err := probeClient.DoJSON(ctx, http.MethodGet, "/snowy/api/v1/whoami", nil, &user)
 	if err == nil {
+		if saveTLS {
+			if err := saveSessionProfile(lookupEnv(cmd), profileName, cfg, savedToken, true); err != nil {
+				return false, err
+			}
+		}
 		return true, renderAlreadyLoggedIn(cmd, cfg.Output, cfg.Quiet, user, savedToken, profileName, cfg.Addr)
 	}
 	if status == http.StatusUnauthorized {
@@ -442,7 +454,7 @@ func tryShortCircuitLogin(cmd *cobra.Command, cfg ClientConfig, profileName stri
 
 func renderAlreadyLoggedIn(cmd *cobra.Command, format OutputFormat, quiet bool, user apiUser, token, profileName, addr string) error {
 	if format != OutputTable {
-		return WriteStructured(cmd.OutOrStdout(), format, alreadyLoggedInResponse{
+		return WriteStructured(cmd.OutOrStdout(), format, authSessionOutput{
 			Status:  "already_logged_in",
 			User:    user,
 			Profile: profileName,
@@ -826,9 +838,14 @@ func newStatusCmd() *cobra.Command {
 			if len(status.Audit.Sinks) > 0 {
 				auditSinks = strings.Join(status.Audit.Sinks, ",")
 			}
+			laravelVersion := status.LaravelVersion
+			if laravelVersion == "" {
+				laravelVersion = "-"
+			}
 			rows := [][2]string{
 				{"STATUS", status.Status},
 				{"VERSION", status.Version},
+				{"LARAVEL_VERSION", laravelVersion},
 				{"BUCKETS", strconv.FormatInt(status.BucketsCount, 10)},
 				{"CORRUPTED_OBJECTS", strconv.FormatInt(status.CorruptedObjects, 10)},
 				{"CORRUPTED_BLOBS", strconv.FormatInt(status.CorruptedBlobs, 10)},
@@ -840,6 +857,7 @@ func newStatusCmd() *cobra.Command {
 				rows = append(rows, [2]string{"SCRUBBER_UNVERIFIABLE_BLOBS", strconv.FormatInt(status.Scrubber.UnverifiableBlobs, 10)})
 			}
 			rows = append(rows,
+				[2]string{"AUDIT_ENABLED", strconv.FormatBool(status.Audit.Enabled)},
 				[2]string{"AUDIT_LEVEL", auditLevel},
 				[2]string{"AUDIT_MODE", auditMode},
 				[2]string{"AUDIT_REDACT_PII", auditRedactPII},
@@ -889,7 +907,15 @@ func clearMatchingProfileToken(lookup envLookup, profileName, token string) erro
 
 func renderAuthSession(cmd *cobra.Command, format OutputFormat, quiet bool, resp authSessionResponse, addr, savedProfile string) error {
 	if format != OutputTable {
-		return WriteStructured(cmd.OutOrStdout(), format, resp)
+		tokenInfo := resp.TokenInfo
+		return WriteStructured(cmd.OutOrStdout(), format, authSessionOutput{
+			Status:    "logged_in",
+			User:      resp.User,
+			Profile:   savedProfile,
+			Addr:      addr,
+			Token:     resp.Token,
+			TokenInfo: &tokenInfo,
+		})
 	}
 	if quiet {
 		_, err := fmt.Fprintln(cmd.OutOrStdout(), resp.Token)
@@ -899,12 +925,18 @@ func renderAuthSession(cmd *cobra.Command, format OutputFormat, quiet bool, resp
 	if savedProfile != "" {
 		profileDisplay = savedProfile
 	}
-	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
+	rows := [][2]string{
 		{"USER", resp.User.Username},
 		{"ROLE", resp.User.Role},
 		{"TOKEN_ID", resp.TokenInfo.TokenID},
-		{"EXPIRES", FormatOptionalTimestamp(resp.TokenInfo.ExpiresAt)},
-		{"PROFILE", profileDisplay},
-		{"ADDR", addr},
-	})
+	}
+	if savedProfile == "" {
+		rows = append(rows, [2]string{"TOKEN", resp.Token})
+	}
+	rows = append(rows,
+		[2]string{"EXPIRES", FormatOptionalTimestamp(resp.TokenInfo.ExpiresAt)},
+		[2]string{"PROFILE", profileDisplay},
+		[2]string{"ADDR", addr},
+	)
+	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), rows)
 }

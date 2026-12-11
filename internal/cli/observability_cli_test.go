@@ -7,11 +7,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/testutil"
@@ -57,6 +61,29 @@ func TestResolveServeConfigOTelAndAccessLogFlags(t *testing.T) {
 			cfg.Telemetry.OTELHeaders["Authorization"] != "Bearer tok-xyz" ||
 			cfg.Telemetry.OTELHeaders["x-env"] != "prod" {
 			t.Fatalf("unexpected OTel telemetry config: %+v", cfg.Telemetry)
+		}
+	})
+
+	t.Run("otel-headers-file flag, mutual exclusion, and empty file", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		hdrFile := filepath.Join(tmp, "otel.hdr")
+		emptyFile := filepath.Join(tmp, "empty.hdr")
+		_ = os.WriteFile(hdrFile, []byte("x-token=abc123\n"), 0o600)
+		_ = os.WriteFile(emptyFile, []byte("   \n"), 0o600)
+
+		cfg, err := parseServeFlags(t, []string{"--otel-headers-file=" + hdrFile}, nil)
+		if err != nil || cfg.Telemetry.OTELHeaders["x-token"] != "abc123" {
+			t.Fatalf("--otel-headers-file = (%+v, %v)", cfg.Telemetry.OTELHeaders, err)
+		}
+		if _, err := parseServeFlags(t, []string{"--otel-headers=a=b", "--otel-headers-file=" + hdrFile}, nil); err == nil {
+			t.Fatal("expected error combining --otel-headers and --otel-headers-file")
+		}
+		if _, err := parseServeFlags(t, []string{"--otel-headers-file=" + emptyFile}, nil); err == nil {
+			t.Fatal("expected error for empty --otel-headers-file")
+		}
+		if _, err := parseServeFlags(t, nil, map[string]string{"SNOWY_SERVER_OTEL_HEADERS_FILE": emptyFile}); err == nil {
+			t.Fatal("expected error for empty SNOWY_SERVER_OTEL_HEADERS_FILE")
 		}
 	})
 
@@ -187,5 +214,87 @@ func TestOfflineRotateKeyAuditAndStructuredLogging(t *testing.T) {
 	rcfg, err := ResolveRotateKeyConfigFromFlags(rotCmd.Flags(), mapEnvLookup(nil))
 	if err != nil || rcfg.AuditLevel != string(audit.LevelOff) {
 		t.Fatalf("default rotate-key AuditLevel = (%q, %v), want off", rcfg.AuditLevel, err)
+	}
+
+	// Reject combining -o json|yaml with stdout audit logs (exit 2).
+	for _, outFmt := range []string{"json", "yaml"} {
+		badRes := execCLIWithCtx(isolatedEmptyEnvCtx(), nil,
+			"encryption", "rotate", "--offline",
+			"--data-dir="+dataDir,
+			"--master-key="+newKey,
+			"--previous-master-keys="+oldKey,
+			"--audit-stdout",
+			"-o", outFmt,
+		)
+		if badRes.Code != ExitUsage || !strings.Contains(badRes.Stderr, "--audit-log-path") {
+			t.Fatalf("offline rotate --audit-stdout -o %s = %+v, want exit 2", outFmt, badRes)
+		}
+	}
+}
+
+func TestEncryptionRotatePartialFailuresYAMLEnvelopeAndOfflineExitCode(t *testing.T) {
+	t.Parallel()
+
+	// 1. Online partial 422 rotation with -o yaml emits one valid YAML error envelope on stderr.
+	partialSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"message":"1 blob failed","rewrapped_blobs":1,"failed_blobs":1,"failed_blob_ids":[7]}`))
+	}))
+	defer partialSrv.Close()
+
+	_, lookup := isolatedEnv(t)
+	res := execCLIWithCtx(WithEnvLookup(t.Context(), lookup), nil, "encryption", "rotate", "--addr", partialSrv.URL, "--token", "tok", "-o", "yaml")
+	var yamlErr struct {
+		Error struct {
+			Code    string                 `yaml:"code"`
+			Status  int                    `yaml:"status"`
+			Details encryptionRotateResult `yaml:"details"`
+		} `yaml:"error"`
+	}
+	if res.Code != ExitUsage || res.Stdout != "" || yaml.Unmarshal([]byte(res.Stderr), &yamlErr) != nil ||
+		yamlErr.Error.Status != http.StatusUnprocessableEntity || yamlErr.Error.Details.FailedBlobs != 1 {
+		t.Fatalf("online partial rotate -o yaml = (%+v, parsed=%+v)", res, yamlErr)
+	}
+
+	// 2. Offline partial undecryptable rotation classifies as ExitUsage (2) and emits
+	// a clean YAML error envelope (pure single YAML doc on --dry-run, and structured
+	// YAML error block without plain-text corruption on live offline runs).
+	keyA := randomHexKey(t)
+	keyB := randomHexKey(t)
+	keyC := randomHexKey(t)
+	dataDir := t.TempDir()
+	env := startLiveCLIEnv(t, tests.WithDataDir(dataDir), tests.WithMasterKey(keyA)).WithS3Key(t)
+	env.Stop()
+
+	offDryRes := execCLIWithCtx(isolatedEmptyEnvCtx(), nil,
+		"encryption", "rotate", "--offline", "--dry-run",
+		"--data-dir="+dataDir,
+		"--master-key="+keyB,
+		"--previous-master-keys="+keyC,
+		"-o", "yaml",
+	)
+	var offErr struct {
+		Error struct {
+			Code    string                 `yaml:"code"`
+			Details encryptionRotateResult `yaml:"details"`
+		} `yaml:"error"`
+	}
+	if offDryRes.Code != ExitUsage || offDryRes.Stdout != "" || yaml.Unmarshal([]byte(offDryRes.Stderr), &offErr) != nil ||
+		offErr.Error.Code != "validation_error" || offErr.Error.Details.FailedCredentials < 1 {
+		t.Fatalf("offline partial rotate --dry-run -o yaml = (%+v, parsed=%+v)", offDryRes, offErr)
+	}
+
+	offLiveRes := execCLIWithCtx(isolatedEmptyEnvCtx(), nil,
+		"encryption", "rotate", "--offline",
+		"--data-dir="+dataDir,
+		"--master-key="+keyB,
+		"--previous-master-keys="+keyC,
+		"-o", "yaml",
+	)
+	if offLiveRes.Code != ExitUsage || offLiveRes.Stdout != "" ||
+		!strings.Contains(offLiveRes.Stderr, "code: validation_error") ||
+		!strings.Contains(offLiveRes.Stderr, "failed_credentials: 1") {
+		t.Fatalf("offline partial rotate -o yaml = %+v", offLiveRes)
 	}
 }
