@@ -15,6 +15,7 @@ import (
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/notifications"
 	"github.com/bgalush/snowys3/internal/storage"
+	"github.com/bgalush/snowys3/internal/vectors"
 )
 
 // DefaultBatchSize is the default number of distinct object keys (or multipart
@@ -40,6 +41,7 @@ type Engine struct {
 	MaxActionsPerBucket int
 	Audit               *audit.Dispatcher
 	Notifications       *notifications.Dispatcher
+	VectorCleaner       *vectors.Cleaner
 	Logger              *slog.Logger
 }
 
@@ -486,6 +488,7 @@ func (e *Engine) deleteNoncurrentVersion(
 		sizePtr = &sz
 	}
 	e.emitLifecycleNotification(bkt, storage.EmittedLifecycleExpirationDelete, key, v.VersionID, v.ETag, sizePtr, now, opts.RunID)
+	e.enqueueVectorObjectDeleted(bkt, key, v.VersionID, delOut)
 	return true, nil
 }
 
@@ -629,6 +632,7 @@ func (e *Engine) evaluateCurrent(
 		} else {
 			sz := latest.Size
 			e.emitLifecycleNotification(bkt, storage.EmittedLifecycleExpirationDelete, latest.Key, verID, latest.ETag, &sz, now, opts.RunID)
+			e.enqueueVectorObjectDeleted(bkt, latest.Key, "", delOut)
 		}
 	}
 	res.ExpiredObjects++
@@ -875,4 +879,19 @@ func (e *Engine) emitLifecycleNotification(bkt storage.Bucket, eventName, key, v
 		PrincipalID:     "snowy:lifecycle",
 		RequestID:       runID,
 	})
+}
+
+func (e *Engine) enqueueVectorObjectDeleted(bkt storage.Bucket, key, fallbackVersionID string, out storage.DeleteObjectOutput) {
+	if e == nil || e.VectorCleaner == nil || !out.Deleted || out.DeleteMarker {
+		return
+	}
+	versionID := out.VersionID
+	if versionID == "" {
+		versionID = fallbackVersionID
+	}
+	e.VectorCleaner.EnqueueObjectDeleted(vectors.BucketRef{
+		ID:          bkt.ID,
+		Name:        bkt.Name,
+		StorageType: bkt.StorageType,
+	}, key, versionID)
 }

@@ -38,6 +38,7 @@ func setupMigratedStore(t *testing.T, dirs layout.Dirs) (*laravel.App, context.C
 			CASDir:        dirs.CASDir,
 			BucketsDir:    dirs.BucketsDir,
 			BackupDir:     dirs.BackupDir,
+			VectorsDir:    dirs.VectorsDir,
 			SQLiteSyncOff: true,
 			TemplateDB:    testutil.MustTemplateDBBytes(t),
 		},

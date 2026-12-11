@@ -151,6 +151,7 @@ func RunBucketLifecycle(ctx context.Context, bucketName string, dryRun bool) (li
 		Store:         svc.Store,
 		Audit:         svc.Audit,
 		Notifications: svc.Notifications,
+		VectorCleaner: svc.VectorCleaner,
 		Logger:        svc.Logger,
 	}
 	res, runErr := engine.RunBucket(ctx, bkt.Name, lifecycle.RunOptions{DryRun: dryRun})

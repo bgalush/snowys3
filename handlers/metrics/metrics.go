@@ -30,7 +30,8 @@ func HandlerWithClientIP(metricsPublic bool, reg *imetrics.Registry, clientIP fu
 		ctx := r.Context()
 		activeReg := middleware.ResolveMetricsRegistry(ctx, reg)
 
-		if svc := services.From(ctx); svc != nil && svc.Store != nil {
+		svc := services.From(ctx)
+		if svc != nil && svc.Store != nil {
 			if err := activeReg.RefreshBucketsCached(ctx, svc.Store); err != nil {
 				logMetricsError(ctx, "refresh bucket metrics failed", err)
 				middleware.WriteControlJSONError(w, r, http.StatusInternalServerError, "Internal Server Error.")
@@ -41,6 +42,19 @@ func HandlerWithClientIP(metricsPublic bool, reg *imetrics.Registry, clientIP fu
 			logMetricsError(ctx, "refresh integrity metrics failed", err)
 			middleware.WriteControlJSONError(w, r, http.StatusInternalServerError, "Internal Server Error.")
 			return
+		}
+		if svc != nil && svc.Vectors != nil {
+			if err := activeReg.RefreshVectorsCached(ctx, func(ctx context.Context) (int64, int64, error) {
+				st, err := svc.Vectors.Stats(ctx)
+				if err != nil {
+					return 0, 0, err
+				}
+				return st.Indexes, st.Items, nil
+			}); err != nil {
+				logMetricsError(ctx, "refresh vector metrics failed", err)
+				middleware.WriteControlJSONError(w, r, http.StatusInternalServerError, "Internal Server Error.")
+				return
+			}
 		}
 
 		var buf bytes.Buffer

@@ -286,6 +286,7 @@ func prepareStorageDirsAndDB(cfg Config) (layout.Dirs, error) {
 		CASDir:     cfg.Storage.CASDir,
 		BucketsDir: cfg.Storage.BucketsDir,
 		BackupDir:  cfg.Storage.BackupDir,
+		VectorsDir: cfg.Storage.VectorsDir,
 	})
 	if err != nil {
 		return layout.Dirs{}, err
@@ -312,6 +313,16 @@ func cleanupFailedBootstrap(cfg Config, svc services.Services, closeAudit func()
 	if svc.Notifications != nil && cfg.Telemetry.NotificationDispatcher == nil {
 		drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = svc.Notifications.Close(drainCtx)
+		cancel()
+	}
+	if svc.VectorCleaner != nil {
+		drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = svc.VectorCleaner.Close(drainCtx)
+		cancel()
+	}
+	if svc.Vectors != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = svc.Vectors.Close(closeCtx)
 		cancel()
 	}
 	closeAudit()

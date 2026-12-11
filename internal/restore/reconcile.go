@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"github.com/bgalush/snowys3/internal/sqlitex"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/internal/storage/layout"
+	"github.com/bgalush/snowys3/internal/vectors"
 )
 
 type bucketRecord struct {
@@ -61,19 +63,19 @@ var staleQueueWorkflowTables = []string{
 	"workflow_runs",
 }
 
-func reconcileStagedDB(ctx context.Context, stagedPath string, dirs layout.Dirs, summary *Summary) error {
+func reconcileStagedDB(ctx context.Context, stagedPath string, dirs layout.Dirs, summary *Summary) (map[int64]string, error) {
 	stagedDB, err := db.Open(db.Config{
 		URL:            "sqlite://" + filepath.ToSlash(stagedPath),
 		MaxConnections: 1,
 	}, sqlite.Driver)
 	if err != nil {
-		return fmt.Errorf("open staged sqlite database: %w", err)
+		return nil, fmt.Errorf("open staged sqlite database: %w", err)
 	}
 	defer func() { _ = stagedDB.Close() }()
 
 	dbCtx := stagedDB.Context(ctx)
 	if _, err := db.Exec(dbCtx, "PRAGMA foreign_keys = ON"); err != nil {
-		return fmt.Errorf("enable foreign keys on staged database: %w", err)
+		return nil, fmt.Errorf("enable foreign keys on staged database: %w", err)
 	}
 
 	gate := sqlitex.NewWriterGate()
@@ -81,7 +83,7 @@ func reconcileStagedDB(ctx context.Context, stagedPath string, dirs layout.Dirs,
 
 	buckets, err := db.Select[bucketRecord](dbCtx, "SELECT id, name, storage_type FROM buckets ORDER BY id ASC")
 	if err != nil {
-		return fmt.Errorf("load buckets: %w", err)
+		return nil, fmt.Errorf("load buckets: %w", err)
 	}
 
 	if err := gate.Write(dbCtx, func(txCtx context.Context) error {
@@ -93,21 +95,21 @@ func reconcileStagedDB(ctx context.Context, stagedPath string, dirs layout.Dirs,
 		}
 		return clearStaleQueueAndWorkflows(txCtx, summary)
 	}); err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := reconcileFiletreeBuckets(dbCtx, gate, dirs, buckets, now, summary); err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := gate.Write(dbCtx, func(txCtx context.Context) error {
 		return recomputeBucketQuotas(txCtx, buckets, now, summary)
 	}); err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := verifyReconciledForeignKeys(dbCtx); err != nil {
-		return err
+		return nil, err
 	}
 
 	cp, err := db.SelectOne[struct {
@@ -116,13 +118,77 @@ func reconcileStagedDB(ctx context.Context, stagedPath string, dirs layout.Dirs,
 		Checkpointed int `db:"checkpointed"`
 	}](dbCtx, "PRAGMA wal_checkpoint(TRUNCATE)")
 	if err != nil {
-		return fmt.Errorf("checkpoint staged database: %w", err)
+		return nil, fmt.Errorf("checkpoint staged database: %w", err)
 	}
 	if cp.Busy != 0 {
-		return fmt.Errorf("checkpoint staged database: wal_checkpoint(TRUNCATE) busy (%d/%d frames checkpointed)", cp.Checkpointed, cp.Log)
+		return nil, fmt.Errorf("checkpoint staged database: wal_checkpoint(TRUNCATE) busy (%d/%d frames checkpointed)", cp.Checkpointed, cp.Log)
 	}
 	if err := stagedDB.Close(); err != nil {
-		return fmt.Errorf("close staged database: %w", err)
+		return nil, fmt.Errorf("close staged database: %w", err)
+	}
+
+	validPersistentBuckets := make(map[int64]string, len(buckets))
+	for _, b := range buckets {
+		if b.StorageType != storage.StorageMemory {
+			validPersistentBuckets[b.ID] = b.Name
+		}
+	}
+	return validPersistentBuckets, nil
+}
+
+func reconcileVectorsDB(
+	ctx context.Context,
+	dirs layout.Dirs,
+	validBuckets map[int64]string,
+	summary *Summary,
+	logger *slog.Logger,
+	runID string,
+) error {
+	if strings.TrimSpace(dirs.VectorsDir) == "" {
+		return nil
+	}
+	vecDBPath := dirs.VectorsDBPath()
+	if _, err := os.Lstat(vecDBPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat vectors database %s: %w", vecDBPath, err)
+	}
+
+	mgr, err := vectors.NewManager(vectors.Config{
+		VectorsDBPath: vecDBPath,
+		Logger:        logger,
+	})
+	if err != nil {
+		return fmt.Errorf("open vectors database for reconciliation: %w", err)
+	}
+
+	stats, recErr := mgr.ReconcileBuckets(ctx, validBuckets)
+	closeErr := mgr.Close(ctx)
+	if err := errors.Join(recErr, closeErr); err != nil {
+		return fmt.Errorf("reconcile vectors database: %w", err)
+	}
+
+	summary.PrunedVectorIndexes = int64(stats.DroppedIndexes)
+	summary.PreservedVectorIndexes = int64(stats.PreservedIndexes)
+
+	if logger != nil {
+		if stats.DroppedIndexes > 0 {
+			logger.WarnContext(ctx, "offline restore pruned orphaned vector indexes",
+				"run_id", runID,
+				"checked_indexes", stats.CheckedIndexes,
+				"pruned_vector_indexes", stats.DroppedIndexes,
+				"dropped_buckets", stats.DroppedBuckets,
+				"preserved_vector_indexes", stats.PreservedIndexes,
+			)
+		} else {
+			logger.InfoContext(ctx, "offline restore reconciled vector indexes",
+				"run_id", runID,
+				"checked_indexes", stats.CheckedIndexes,
+				"pruned_vector_indexes", stats.DroppedIndexes,
+				"preserved_vector_indexes", stats.PreservedIndexes,
+			)
+		}
 	}
 	return nil
 }

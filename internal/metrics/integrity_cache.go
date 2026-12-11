@@ -20,6 +20,9 @@ type IntegritySummary struct {
 	LastVerifiedAt   *time.Time
 }
 
+// VectorStatsFunc returns aggregate vector index and item counts across opened stores.
+type VectorStatsFunc func(ctx context.Context) (indexes, items int64, err error)
+
 type refreshCache struct {
 	mu                sync.RWMutex
 	ttl               time.Duration
@@ -30,9 +33,12 @@ type refreshCache struct {
 	integrityUpdated  time.Time
 	integrityGen      uint64
 	lastIntegritySnap IntegritySummary
+	vectorsUpdatedAt  time.Time
+	vectorsGen        uint64
 
 	bucketsRefreshMu   sync.Mutex
 	integrityRefreshMu sync.Mutex
+	vectorsRefreshMu   sync.Mutex
 }
 
 func newRefreshCache(ttl time.Duration) refreshCache {
@@ -67,6 +73,13 @@ func (c *refreshCache) currentIntegrityGen() uint64 {
 	return gen
 }
 
+func (c *refreshCache) currentVectorsGen() uint64 {
+	c.mu.RLock()
+	gen := c.vectorsGen
+	c.mu.RUnlock()
+	return gen
+}
+
 func (c *refreshCache) now() time.Time {
 	c.mu.RLock()
 	fn := c.nowFn
@@ -92,6 +105,12 @@ func (c *refreshCache) isIntegrityFresh(now time.Time) (IntegritySummary, bool) 
 	return IntegritySummary{}, false
 }
 
+func (c *refreshCache) isVectorsFresh(now time.Time) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.ttl > 0 && !c.vectorsUpdatedAt.IsZero() && now.Sub(c.vectorsUpdatedAt) < c.ttl
+}
+
 func (c *refreshCache) invalidateBuckets() {
 	c.mu.Lock()
 	c.bucketsGen++
@@ -106,12 +125,21 @@ func (c *refreshCache) invalidateIntegrity() {
 	c.mu.Unlock()
 }
 
+func (c *refreshCache) invalidateVectors() {
+	c.mu.Lock()
+	c.vectorsGen++
+	c.vectorsUpdatedAt = time.Time{}
+	c.mu.Unlock()
+}
+
 func (c *refreshCache) invalidateAll() {
 	c.mu.Lock()
 	c.bucketsGen++
 	c.bucketsUpdatedAt = time.Time{}
 	c.integrityGen++
 	c.integrityUpdated = time.Time{}
+	c.vectorsGen++
+	c.vectorsUpdatedAt = time.Time{}
 	c.mu.Unlock()
 }
 
@@ -256,6 +284,56 @@ func (r *Registry) RefreshIntegrityCached(ctx context.Context) (IntegritySummary
 		return cached, nil
 	}
 	return r.refreshIntegrityLocked(ctx)
+}
+
+// RefreshVectors queries aggregate vector index and item counts via statsFn and
+// updates the registry's vector gauges unless an invalidation occurred while the
+// query was in flight.
+func (r *Registry) RefreshVectors(ctx context.Context, statsFn VectorStatsFunc) error {
+	if r == nil || statsFn == nil {
+		return nil
+	}
+
+	r.cache.vectorsRefreshMu.Lock()
+	defer r.cache.vectorsRefreshMu.Unlock()
+	return r.refreshVectorsLocked(ctx, statsFn)
+}
+
+func (r *Registry) refreshVectorsLocked(ctx context.Context, statsFn VectorStatsFunc) error {
+	gen := r.cache.currentVectorsGen()
+
+	indexes, items, err := statsFn(ctx)
+	if err != nil {
+		return fmt.Errorf("refresh vector metrics: %w", err)
+	}
+	at := r.cache.now()
+
+	r.cache.mu.Lock()
+	if r.cache.vectorsGen == gen {
+		r.SetVectorStats(indexes, items)
+		r.cache.vectorsUpdatedAt = at
+	}
+	r.cache.mu.Unlock()
+	return nil
+}
+
+// RefreshVectorsCached refreshes aggregate vector index and item gauges at most
+// once per cache TTL, coalescing concurrent scrapes under a singleflight mutex.
+func (r *Registry) RefreshVectorsCached(ctx context.Context, statsFn VectorStatsFunc) error {
+	if r == nil || statsFn == nil {
+		return nil
+	}
+	if r.cache.isVectorsFresh(r.cache.now()) {
+		return nil
+	}
+
+	r.cache.vectorsRefreshMu.Lock()
+	defer r.cache.vectorsRefreshMu.Unlock()
+
+	if r.cache.isVectorsFresh(r.cache.now()) {
+		return nil
+	}
+	return r.refreshVectorsLocked(ctx, statsFn)
 }
 
 // QueryIntegritySummary reads aggregate bucket, corruption, and latest verification state from SQLite.
