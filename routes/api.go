@@ -37,6 +37,14 @@ import (
 	"github.com/bgalush/snowys3/services"
 )
 
+// Pre-handler JSON field caps derived from vector endpoint spec bounds:
+//   - /put:   <= 500 items * 4096 dims (~2.05M floats) + item/metadata headroom
+//   - /query: <= 4096 dims + <= 100 filter predicates + envelope headroom
+const (
+	vectorPutMaxFields   = 2_600_000
+	vectorQueryMaxFields = 8_192
+)
+
 func API(route *routing.Router, _ *config.Config) {
 	route.Get("/status", status.Show)
 	route.Get("/openapi.json", openAPISpec)
@@ -101,11 +109,11 @@ func API(route *routing.Router, _ *config.Config) {
 		route.Post("/buckets/{bucket}/vectors/indexes", bucketvectors.CreateIndex)
 		route.Get("/buckets/{bucket}/vectors/indexes/{index}", bucketvectors.ShowIndex)
 		route.Delete("/buckets/{bucket}/vectors/indexes/{index}", bucketvectors.DestroyIndex)
-		route.Post("/buckets/{bucket}/vectors/indexes/{index}/put", bucketvectors.Put).Limits(web.Limits{Body: 32 << 20})
+		route.Post("/buckets/{bucket}/vectors/indexes/{index}/put", bucketvectors.Put).Limits(web.Limits{Body: 32 << 20, Fields: vectorPutMaxFields})
 		route.Post("/buckets/{bucket}/vectors/indexes/{index}/get", bucketvectors.Get)
 		route.Get("/buckets/{bucket}/vectors/indexes/{index}/items", bucketvectors.ListItems)
 		route.Post("/buckets/{bucket}/vectors/indexes/{index}/delete", bucketvectors.Delete)
-		route.Post("/buckets/{bucket}/vectors/indexes/{index}/query", bucketvectors.Query)
+		route.Post("/buckets/{bucket}/vectors/indexes/{index}/query", bucketvectors.Query).Limits(web.Limits{Body: 1 << 20, Fields: vectorQueryMaxFields})
 		route.Post("/buckets/{bucket}/scan", bucketscan.Store)
 		route.Get("/buckets/{bucket}/scan/{run_id}", bucketscan.Show)
 

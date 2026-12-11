@@ -1,0 +1,38 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+include = ["tests/conformance/**/*.py"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "F",    # pyflakes
+    "I",    # isort
+    "UP",   # pyupgrade
+    "B",    # flake8-bugbear
+    "SIM",  # flake8-simplify
+    "RUF",  # ruff-specific rules
+    "C901", # McCabe complexity
+    "PLR",  # pylint refactor / complexity limits
+]
+ignore = [
+    "PLR2004", # Magic value used in comparison (noisy in HTTP status/port/count assertions)
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 12
+
+[tool.ruff.lint.pylint]
+max-args = 6
+max-branches = 12
+max-returns = 6
+max-statements = 50
+
+[tool.ty.environment]
+python-version = "3.12"
+extra-paths = ["tests/conformance"]
+
+[tool.ty.src]
+include = ["tests/conformance"]
+# snowy_s3tests_plugin imports botocore from Ceph s3-tests' isolated runtime venv.
+exclude = ["tests/conformance/snowy_s3tests_plugin.py", "tests/conformance/test_snowy_s3tests_plugin.py"]

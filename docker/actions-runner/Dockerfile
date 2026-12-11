@@ -63,6 +63,8 @@ RUN cd /tmp \
     && openspec --version \
     && node --version \
     && python3 --version \
+    && ruff --version \
+    && ty --version \
     && hugo version \
     && litestream version \
     && test -x /home/runner/.local/bin/tigris-s3-compat

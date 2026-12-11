@@ -39,10 +39,10 @@ Pull request CI SHALL boot `snowy serve --dev` with `SNOWY_SERVER_DEFAULT_BUCKET
 - **THEN** the PR compatibility gate exits non-zero and names the regressed test
 
 ### Requirement: Litestream SQLite Replication and Restore End-to-End Verification
-Pull request CI SHALL run `tests/conformance/run_litestream.sh` (`mise run conformance:litestream`) against the compiled `snowy` binary with pinned `litestream` (`mise.toml`) and a second `snowy serve --dev` S3 target, verifying live `snowy.sqlite`/`vectors.sqlite` replication, `VACUUM INTO` coexistence, exit-0 shutdown under WAL locks, `litestream restore` → `snowy restore` reconciliation, TXID PITR rollback/resume, and lazy `vectors.sqlite` pickup.
+Pull request CI SHALL run `python3 -m snowy_conformance litestream` (`mise run conformance:litestream`) against the compiled `snowy` binary with pinned `litestream` (`mise.toml`) and a second `snowy serve --dev` S3 target, verifying live `snowy.sqlite`/`vectors.sqlite` replication, `VACUUM INTO` coexistence, exit-0 shutdown under WAL locks, `litestream restore` → `snowy restore` reconciliation, TXID PITR rollback/resume, and lazy `vectors.sqlite` pickup.
 
 #### Scenario: Litestream replicates SnowyS3 to SnowyS3 and restores through snowy restore
-- **WHEN** `tests/conformance/run_litestream.sh` replicates a persistent `snowy serve` node (`cas` with `SSE-S3` and versioning, `filetree`, and `vectors`) to a second `snowy serve --dev` target, wipes the primary SQLite databases with simulated `filetree` drift, restores via `litestream restore -integrity-check full` into `snowy restore`, and verifies TXID PITR rollback plus lazy `vectors/vectors.sqlite` pickup
+- **WHEN** `python3 -m snowy_conformance litestream` replicates a persistent `snowy serve` node (`cas` with `SSE-S3` and versioning, `filetree`, and `vectors`) to a second `snowy serve --dev` target, wipes the primary SQLite databases with simulated `filetree` drift, restores via `litestream restore -integrity-check full` into `snowy restore`, and verifies TXID PITR rollback plus lazy `vectors/vectors.sqlite` pickup
 - **THEN** all three end-to-end scenarios pass with isolated `HOME`/`XDG_CONFIG_HOME` directories and clean exit-0 server shutdowns under active Litestream WAL locks
 
 ### Requirement: Mandatory Fuzz Targets and Scheduled Fuzzing
@@ -57,7 +57,7 @@ Security-critical parsers and recovery entrypoints—naming, `SafePath`, SigV4/`
 - **THEN** no target panics, `internal/filetreescan` never escapes the bucket root, `internal/webhook` never bypasses SSRF IP blocking or accepts invalid signatures, and `internal/vectors` compiles valid filters into parameterized SQL without unparameterized user string interpolation
 
 ### Requirement: Static Analysis and Vulnerability Scanning
-Pull request and scheduled CI workflows SHALL enforce `golangci-lint` v2 (including `gosec`, `exhaustive`, `errorlint`, `bodyclose`, `sqlclosecheck`, and a blocking `gocognit` ceiling of `35` across both production and test Go functions alongside an advisory `.golangci-complexity.yml` threshold of `25`), `govulncheck ./...` call-graph CVE checks, and GitHub CodeQL + Secret Scanning.
+Pull request and scheduled CI workflows SHALL enforce `golangci-lint` v2 (including `gosec`, `exhaustive`, `errorlint`, `bodyclose`, `sqlclosecheck`, and a blocking `gocognit` ceiling of `35` with an advisory `.golangci-complexity.yml` threshold of `25`), pinned Python `ruff` (format, lint, complexity) and `ty` checks plus unit tests (`mise run py:check`), `govulncheck ./...`, and GitHub CodeQL + Secret Scanning.
 
 #### Scenario: Vulnerable dependency call path or gosec violation blocks merge
 - **WHEN** code introduces a reachable vulnerability flagged by `govulncheck` or an unchecked security lint in `golangci-lint`
@@ -66,6 +66,10 @@ Pull request and scheduled CI workflows SHALL enforce `golangci-lint` v2 (includ
 #### Scenario: Production or test function exceeding cognitive complexity 35 fails lint
 - **WHEN** any production or test Go function has cognitive complexity greater than `35`
 - **THEN** `golangci-lint run` fails the check and blocks merge while `.golangci-complexity.yml` reports advisory warnings above `25` across both production and test files
+
+#### Scenario: Python conformance tooling enforces formatting, complexity, typing, and unit tests
+- **WHEN** `mise run py:check` or pull request CI runs against `tests/conformance/`
+- **THEN** `ruff format --check`, `ruff check` (enforcing `pyproject.toml` complexity ceilings), `ty check`, and `unittest` all pass or block merge on violation
 
 ### Requirement: Subprocess SIGKILL Crash-Durability Verification
 Storage staging, SQLite backup, and offline restore MUST be verified by real subprocess `SIGKILL` crash-recovery tests (`TestHelperProcess` pattern, compiling cleanly on all supported OS targets) covering mid-write CAS staging, mid-write filetree staging, and mid-backup/mid-restore atomic staging.

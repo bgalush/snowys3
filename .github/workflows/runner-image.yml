@@ -16,7 +16,7 @@ on:
       - "go.mod"
       - "go.sum"
       - "mise.toml"
-      - "tests/conformance/run_tigris.sh"
+      - "tests/conformance/snowy_conformance/suites/tigris.py"
   schedule:
     - cron: "0 3 * * 0"
 

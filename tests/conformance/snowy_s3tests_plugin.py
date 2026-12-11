@@ -53,9 +53,7 @@ def _error_to_object(err: dict[str, Any]) -> dict[str, str]:
 
 def _filter_delete_errors(resp: dict[str, Any]) -> list[dict[str, Any]]:
     return [
-        e
-        for e in (resp.get("Errors") or [])
-        if e.get("Code") not in ("NoSuchKey", "NoSuchVersion")
+        e for e in (resp.get("Errors") or []) if e.get("Code") not in ("NoSuchKey", "NoSuchVersion")
     ]
 
 
@@ -76,9 +74,7 @@ def _delete_objects_chunk(
     return _filter_delete_errors(resp)
 
 
-def _clear_legal_holds(
-    client: Any, bucket: str, objects: list[dict[str, str]]
-) -> bool:
+def _clear_legal_holds(client: Any, bucket: str, objects: list[dict[str, str]]) -> bool:
     cleared_any = False
     for obj in objects:
         obj_kwargs: dict[str, Any] = {"Bucket": bucket, "Key": obj["Key"]}
@@ -93,9 +89,7 @@ def _clear_legal_holds(
         if status != "ON":
             continue
         try:
-            client.put_object_legal_hold(
-                **obj_kwargs, LegalHold={"Status": "OFF"}
-            )
+            client.put_object_legal_hold(**obj_kwargs, LegalHold={"Status": "OFF"})
             cleared_any = True
         except ClientError as exc:
             if _error_code(exc) not in ("NoSuchKey", "NoSuchVersion"):
@@ -120,7 +114,7 @@ def _max_active_retain_until(
         if not isinstance(retain_date, datetime.datetime):
             continue
         if retain_date.tzinfo is None:
-            retain_date = retain_date.replace(tzinfo=datetime.timezone.utc)
+            retain_date = retain_date.replace(tzinfo=datetime.UTC)
         if max_retain_date is None or retain_date > max_retain_date:
             max_retain_date = retain_date
     return max_retain_date
@@ -139,9 +133,7 @@ def _delete_batch(client: Any, bucket: str, objects: list[dict[str, str]]) -> No
         if denied:
             # 1. Retry AccessDenied entries with BypassGovernanceRetention=True.
             retry_objs = [_error_to_object(e) for e in denied]
-            retry_errors = _delete_objects_chunk(
-                client, bucket, retry_objs, bypass_governance=True
-            )
+            retry_errors = _delete_objects_chunk(client, bucket, retry_objs, bypass_governance=True)
             denied = [e for e in retry_errors if e.get("Code") == "AccessDenied"]
             other.extend(e for e in retry_errors if e.get("Code") != "AccessDenied")
 
@@ -152,19 +144,15 @@ def _delete_batch(client: Any, bucket: str, objects: list[dict[str, str]]) -> No
                 retry_errors = _delete_objects_chunk(
                     client, bucket, retry_objs, bypass_governance=True
                 )
-                denied = [
-                    e for e in retry_errors if e.get("Code") == "AccessDenied"
-                ]
-                other.extend(
-                    e for e in retry_errors if e.get("Code") != "AccessDenied"
-                )
+                denied = [e for e in retry_errors if e.get("Code") == "AccessDenied"]
+                other.extend(e for e in retry_errors if e.get("Code") != "AccessDenied")
 
         if denied:
             # 3. Wait out short COMPLIANCE locks (<= 60s), matching upstream s3-tests.
             retry_objs = [_error_to_object(e) for e in denied]
             max_retain_date = _max_active_retain_until(client, bucket, retry_objs)
             if max_retain_date is not None:
-                now = datetime.datetime.now(datetime.timezone.utc)
+                now = datetime.datetime.now(datetime.UTC)
                 remaining = (max_retain_date - now).total_seconds()
                 if remaining > _MAX_COMPLIANCE_WAIT_SECONDS:
                     raise RuntimeError(
@@ -176,12 +164,8 @@ def _delete_batch(client: Any, bucket: str, objects: list[dict[str, str]]) -> No
                 retry_errors = _delete_objects_chunk(
                     client, bucket, retry_objs, bypass_governance=True
                 )
-                denied = [
-                    e for e in retry_errors if e.get("Code") == "AccessDenied"
-                ]
-                other.extend(
-                    e for e in retry_errors if e.get("Code") != "AccessDenied"
-                )
+                denied = [e for e in retry_errors if e.get("Code") == "AccessDenied"]
+                other.extend(e for e in retry_errors if e.get("Code") != "AccessDenied")
 
         remaining_errors = other + denied
         if remaining_errors:
@@ -222,9 +206,7 @@ def _delete_all_object_versions(client: Any, bucket: str) -> None:
         # NextKeyMarker/NextVersionIdMarker for already-deleted entries, which
         # can skip remaining versions when a single key spans >1,000 versions.
         try:
-            listing = client.list_object_versions(
-                Bucket=bucket, MaxKeys=_DELETE_BATCH_SIZE
-            )
+            listing = client.list_object_versions(Bucket=bucket, MaxKeys=_DELETE_BATCH_SIZE)
         except ClientError as exc:
             code = _error_code(exc)
             if code == "NoSuchBucket":
@@ -235,9 +217,7 @@ def _delete_all_object_versions(client: Any, bucket: str) -> None:
             raise
 
         objects: list[dict[str, str]] = []
-        for entry in (listing.get("Versions") or []) + (
-            listing.get("DeleteMarkers") or []
-        ):
+        for entry in (listing.get("Versions") or []) + (listing.get("DeleteMarkers") or []):
             item: dict[str, str] = {"Key": entry["Key"]}
             version_id = entry.get("VersionId")
             if version_id is not None and version_id != "":

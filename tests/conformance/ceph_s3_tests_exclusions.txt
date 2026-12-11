@@ -7,12 +7,12 @@
 # Format:
 # - One pytest `-k` substring token OR exact pytest nodeid (`path::test_name`)
 #   per line.
-# - Blank lines and `#` comments are ignored by tests/conformance/run_ceph_s3tests.sh.
+# - Blank lines and `#` comments are ignored by `snowy_conformance ceph`.
 # - Substring tokens are combined into `not (<p1> or <p2> or ...)` and passed to
 #   `pytest -k`; exact `::` nodeids are passed as `--snowy-deselect-exact <nodeid>`
 #   (strict nodeid equality via snowy_s3tests_plugin, avoiding pytest `--deselect`
 #   prefix matching) so sibling tests sharing a prefix remain active.
-# - When STORAGE_BACKEND=filetree, run_ceph_s3tests.sh additionally excludes
+# - When STORAGE_BACKEND=filetree, `snowy_conformance ceph` additionally excludes
 #   versioning, Object Lock, and SSE/encryption tests because filetree buckets
 #   intentionally remain unversioned and plain POSIX (rejecting
 #   PutBucketVersioning, Object Lock, PutBucketEncryption, and SSE headers with
@@ -37,7 +37,7 @@
 # Object Versioning (PutBucketVersioning Enabled/Suspended, including
 # MFADelete=Disabled, ?versions, ?versionId=, delete markers, versioned
 # copy/multipart/delete) is active on cas (and deselected on unversioned
-# filetree by run_ceph_s3tests.sh).
+# filetree by `snowy_conformance ceph`).
 # MFA Delete (MFADelete=Enabled) remains out of scope (501 NotImplemented):
 # - mfa_delete: explicit MFA Delete tests.
 # - test_delete_marker_nonversioned: Ceph RGW-specific assertion expecting
@@ -142,14 +142,14 @@ s3tests/functional/test_s3.py::test_lifecycle_get_no_id
 # Object Lock (WORM GOVERNANCE/COMPLIANCE retention, DefaultRetention,
 # Legal Hold ON/OFF, BypassGovernanceRetention, and write-time lock headers)
 # is SUPPORTED and active on cas (and automatically excluded on unversioned
-# filetree by run_ceph_s3tests.sh).
+# filetree by `snowy_conformance ceph`).
 # -----------------------------------------------------------------------------
 
 # -----------------------------------------------------------------------------
 # 6. Server-Side Encryption: SSE-KMS (SSE-S3, SSE-C & ?encryption are SUPPORTED on cas)
 # SSE-S3 (AES256), SSE-C (customer-provided AES-256 keys), and Bucket Default
 # Encryption (?encryption) are active on cas (and automatically excluded on
-# filetree by run_ceph_s3tests.sh because filetree rejects SSE with
+# filetree by `snowy_conformance ceph` because filetree rejects SSE with
 # 400 InvalidBucketState).
 # SSE-KMS (aws:kms / aws:kms:dsse) remains out of scope (501 NotImplemented).
 # -----------------------------------------------------------------------------
