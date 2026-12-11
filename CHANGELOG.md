@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.9.0](https://github.com/bgalush/snowys3/compare/v0.8.0...v0.9.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **v1:** SQLite baseline squashed to v1 (PRAGMA user_version=1 + .snowy-layout-version); Control-Plane collection GET endpoints return paginated {items, next_cursor} envelopes, duplicate creates return 409, Bucket.cors_rules is a structured array, and /lifecycle/run takes JSON {dry_run}; --default-block-public-access defaults to true and --secret-key / SNOWY_SERVER_SECRET_KEY* renamed to --master-key / SNOWY_SERVER_MASTER_KEY*; CLI folds rotate-key into encryption rotate --offline, nests bucket grant list|set|delete, moves bucket config commands onto Control-Plane Bearer auth, splits profile create/update, and introduces structured exit codes 0-5.
+
+### Features
+
+* **s3:** add OwnershipControls CRUD, literal RenameObject keys, idempotent multipart retries, and mise tooling ([#70](https://github.com/bgalush/snowys3/issues/70)) ([7757664](https://github.com/bgalush/snowys3/commit/77576644e73a2b4539aabfa86878aed7303d9a171aaf3447689a6d007661db92))
+* **v1:** complete pre-v1 retrospective across storage, API, observability, security, CLI, and quality ([#66](https://github.com/bgalush/snowys3/issues/66)) ([3af5db9](https://github.com/bgalush/snowys3/commit/3af5db9ffeff26589df445776fc7f576663f655f906cf807fcd35e832130b39a))
+* **vectors:** add pure-Go per-bucket vector indexes backed by sqlite-vec ([#71](https://github.com/bgalush/snowys3/issues/71)) ([c0864a1](https://github.com/bgalush/snowys3/commit/c0864a11ff433a4f637c4398cd8f3e36592929ac954f70a5c0f53a1317c00654))
+
+
+### Bug Fixes
+
+* **docs:** improve mobile landing page layout and styling ([#55](https://github.com/bgalush/snowys3/issues/55)) ([e82a594](https://github.com/bgalush/snowys3/commit/e82a594b609fda6f52789d49725a441802236102a5da88e8d2d772a21d1ea5c1))
+* **test:** freeze test clock in token-bucket rate-limit tests ([#69](https://github.com/bgalush/snowys3/issues/69)) ([d66126d](https://github.com/bgalush/snowys3/commit/d66126d7c2ddb43f92d246b1ab0d3ab641a0f7c36338ab304e8368f8a700a95b))
+
+
+### Performance Improvements
+
+* **test,ci:** accelerate local Go test suites and consolidate gVisor CI ([#54](https://github.com/bgalush/snowys3/issues/54)) ([638f2f4](https://github.com/bgalush/snowys3/commit/638f2f49a5d853619a97355d8e49d3bcb8bc125e44d1ea8a24746bc03caa33b2))
+
 ## [0.8.0](https://github.com/bgalush/snowys3/compare/v0.7.0...v0.8.0) (2026-12-09)
 
 
