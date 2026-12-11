@@ -74,7 +74,9 @@ func (u User) AuthPassword() string {
 	return *u.Password
 }
 
-// AuthRememberToken implements auth.Authenticatable.
+// AuthRememberToken implements auth.Authenticatable. SnowyS3 authenticates
+// exclusively via Bearer tokens (no users.remember_token column exists), so
+// enabling session remember-me in the future requires adding that column.
 func (u User) AuthRememberToken() string {
 	return ""
 }
