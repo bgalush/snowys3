@@ -1,8 +1,8 @@
 # Bucket Vector Indexes: Dedicated `vectors.sqlite`, Pure-Go `sqlite-vec`, and Storage-Only Boundaries
 
-Status: Proposed
+Status: Accepted
 
-Related: [Pure-Go Vector Storage Architecture](../dig/2026-12-10-pure-go-vector-storage-architecture.md), [SQLite Concurrency and Storage Locking](./2026-12-06-sqlite-concurrency-and-storage-locking.md), [Outbound Webhooks and In-Memory Delivery](./2026-12-08-webhooks-ssrf-and-in-memory-delivery.md), [Storage Buckets](../../openspec/specs/storage-buckets/spec.md), [Storage Quotas and Integrity](../../openspec/specs/storage-quotas-and-integrity/spec.md), [Auth Principals and RBAC](../../openspec/specs/auth-principals-and-rbac/spec.md), [Control Plane and Observability](../../openspec/specs/control-plane-and-observability/spec.md), [CLI and Config](../../openspec/specs/cli-and-config/spec.md)
+Related: [Pure-Go Vector Storage Architecture](../dig/2026-12-10-pure-go-vector-storage-architecture.md), [SQLite Concurrency and Storage Locking](./2026-12-06-sqlite-concurrency-and-storage-locking.md), [Outbound Webhooks and In-Memory Delivery](./2026-12-08-webhooks-ssrf-and-in-memory-delivery.md), [Storage Vectors](../../openspec/specs/storage-vectors/spec.md), [Storage Buckets](../../openspec/specs/storage-buckets/spec.md), [Storage Quotas and Integrity](../../openspec/specs/storage-quotas-and-integrity/spec.md), [Auth Principals and RBAC](../../openspec/specs/auth-principals-and-rbac/spec.md), [Control Plane and Observability](../../openspec/specs/control-plane-and-observability/spec.md), [CLI and Config](../../openspec/specs/cli-and-config/spec.md)
 
 ## Problem Statement
 

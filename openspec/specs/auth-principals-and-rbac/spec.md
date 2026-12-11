@@ -124,3 +124,10 @@ Mutating or testing webhook targets (`POST/PATCH/DELETE /snowy/api/v1/webhooks*`
 #### Scenario: Bucket owner configures notifications against admin targets while collaborators and members respect RBAC boundaries
 - **WHEN** a bucket owner, `admin`, `auditor`, and collaborator with `manage` grant call bucket notification and webhook delivery endpoints
 - **THEN** owner and `admin` can read/put/delete bucket notification rules referencing enabled targets, `auditor` can read notifications and webhook deliveries (`403` on mutations), collaborators receive `403` on bucket notifications, and `member` callers receive `403` on `/webhooks/{webhook}/deliveries`
+
+### Requirement: Bucket Vector Index and Data RBAC
+All `/snowy/api/v1/buckets/{bucket}/vectors/indexes*` endpoints MUST require Control-Plane Bearer auth (`401`) and authorize before validation (`403` before `422`): `GET /indexes*` allows `admin`, owner, `auditor`, or any grantee; `POST`/`DELETE /indexes*` require `admin`, owner, or `manage`; `/put`, `/get` & `/query`, `/items`, and `/delete` require `write`, `read`, `list`, and `delete` (`auditor` denied unless granted).
+
+#### Scenario: Bucket grants enforce fine-grained vector index and data permissions
+- **WHEN** an `admin`, bucket owner, `auditor`, collaborator with `read,list`, collaborator with `write,delete`, and collaborator with `manage` call vector index CRUD and `/put`, `/get`, `/items`, `/delete`, and `/query` endpoints
+- **THEN** `admin` and owner succeed on all endpoints, `auditor` succeeds only on index metadata `GET` endpoints (`403` on `/put`, `/get`, `/items`, `/delete`, `/query`, and index mutations), `read,list` succeeds on `/get`, `/query`, and `/items` (`403` on `/put`, `/delete`, and index create/delete), `write,delete` succeeds on `/put` and `/delete` (`403` on `/query`, `/get`, `/items`, and index create/delete), and `manage` succeeds on index create/delete (`403` before `422` for all unauthorized callers)
