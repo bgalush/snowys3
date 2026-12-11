@@ -24,7 +24,7 @@ func newS3TagCmd(rt *s3Runtime) *cobra.Command {
 		Long:  "Inspect, replace, or delete S3 key=value tags on an object or specific object version.",
 		Example: "  snowy s3 tag set s3://docs/guide.pdf env=prod team=infra\n" +
 			"  snowy s3 tag get s3://docs/guide.pdf\n" +
-			"  snowy s3 tag rm s3://docs/guide.pdf",
+			"  snowy s3 tag rm s3://docs/guide.pdf -y",
 	}
 	cmd.AddCommand(
 		newS3TagGetCmd(rt),
@@ -64,8 +64,8 @@ func newS3TagGetCmd(rt *s3Runtime) *cobra.Command {
 				Bucket: aws.String(uri.Bucket),
 				Key:    aws.String(uri.Key),
 			}
-			if strings.TrimSpace(versionID) != "" {
-				input.VersionId = aws.String(versionID)
+			if vid := strings.TrimSpace(versionID); vid != "" {
+				input.VersionId = aws.String(vid)
 			}
 
 			resp, err := client.GetObjectTagging(cmd.Context(), input)
@@ -151,8 +151,8 @@ func newS3TagSetCmd(rt *s3Runtime) *cobra.Command {
 				Key:     aws.String(uri.Key),
 				Tagging: &types.Tagging{TagSet: tagSet},
 			}
-			if strings.TrimSpace(versionID) != "" {
-				input.VersionId = aws.String(versionID)
+			if vid := strings.TrimSpace(versionID); vid != "" {
+				input.VersionId = aws.String(vid)
 			}
 
 			if _, err := client.PutObjectTagging(cmd.Context(), input); err != nil {
@@ -178,15 +178,18 @@ func newS3TagSetCmd(rt *s3Runtime) *cobra.Command {
 }
 
 func newS3TagRmCmd(rt *s3Runtime) *cobra.Command {
-	var versionID string
+	var (
+		versionID string
+		yes       bool
+	)
 
 	cmd := &cobra.Command{
 		Use:     "rm s3://<bucket>/<key>",
 		Aliases: []string{"delete"},
 		Short:   "Delete all tags from an S3 object or object version",
-		Long:    "Remove all tags from an S3 object or specific object version.",
-		Example: "  snowy s3 tag rm s3://docs/guide.pdf\n" +
-			"  snowy s3 tag delete s3://docs/guide.pdf --version-id <id> -o json",
+		Long:    "Remove all tags from an S3 object or specific object version (guarded by confirmation or -y/--yes).",
+		Example: "  snowy s3 tag rm s3://docs/guide.pdf -y\n" +
+			"  snowy s3 tag delete s3://docs/guide.pdf --version-id <id> -y -o json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: rt.completeS3Only(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -196,6 +199,14 @@ func newS3TagRmCmd(rt *s3Runtime) *cobra.Command {
 			}
 			uri, err := ParseS3ObjectURI(args[0])
 			if err != nil {
+				return err
+			}
+			vid := strings.TrimSpace(versionID)
+			prompt := fmt.Sprintf("Delete all tags on %s?", uri.String())
+			if vid != "" {
+				prompt = fmt.Sprintf("Delete all tags on %s (version %s)?", uri.String(), vid)
+			}
+			if err := ConfirmDestructive(cmd, yes, prompt); err != nil {
 				return err
 			}
 			_, client, cleanup, err := rt.connect(cmd)
@@ -208,8 +219,8 @@ func newS3TagRmCmd(rt *s3Runtime) *cobra.Command {
 				Bucket: aws.String(uri.Bucket),
 				Key:    aws.String(uri.Key),
 			}
-			if strings.TrimSpace(versionID) != "" {
-				input.VersionId = aws.String(versionID)
+			if vid != "" {
+				input.VersionId = aws.String(vid)
 			}
 
 			if _, err := client.DeleteObjectTagging(cmd.Context(), input); err != nil {
@@ -218,28 +229,29 @@ func newS3TagRmCmd(rt *s3Runtime) *cobra.Command {
 
 			if format != OutputTable {
 				payload := map[string]any{
+					"deleted": true,
 					"bucket":  uri.Bucket,
 					"key":     uri.Key,
-					"deleted": true,
 				}
-				if strings.TrimSpace(versionID) != "" {
-					payload["version_id"] = versionID
+				if vid != "" {
+					payload["version_id"] = vid
 				}
 				return WriteStructured(cmd.OutOrStdout(), format, payload)
 			}
 			if isQuiet(cmd) {
 				return nil
 			}
-			if strings.TrimSpace(versionID) != "" {
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted tags on %s (version %s)\n", sanitizeDisplayText(uri.String()), sanitizeDisplayText(versionID))
+			if vid != "" {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Deleted tags on %s (version %s).\n", sanitizeDisplayText(uri.String()), sanitizeDisplayText(vid))
 				return nil
 			}
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "deleted tags on %s\n", sanitizeDisplayText(uri.String()))
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Deleted tags on %s.\n", sanitizeDisplayText(uri.String()))
 			return nil
 		},
 	}
 
 	cmd.Flags().StringVar(&versionID, "version-id", "", "Target a specific object version ID")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm tag deletion without interactive prompt")
 	return cmd
 }
 

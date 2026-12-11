@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -291,5 +292,136 @@ func TestRunS3RmAllVersionsRelistsFromStartAcrossPages(t *testing.T) {
 	fake.mu.Unlock()
 	if err := runS3RmAllVersions(rmCmd, client, S3URI{Bucket: "bkt", Key: "big.txt.keep"}, false, false, OutputTable, false); err == nil || !strings.Contains(err.Error(), "progress") {
 		t.Fatalf("stalled delete err = %v, want progress-guard error", err)
+	}
+}
+
+func TestS3TagRmLockComplianceAndBypassGovernanceGuardrails(t *testing.T) {
+	env := startLiveCLIEnv(t).WithS3Key(t)
+	env.SetEnv(t)
+
+	if res := execCLI(nil, "bucket", "create", "guard-worm", "--type", "cas", "--object-lock"); res.Code != 0 {
+		t.Fatalf("bucket create --object-lock: %s", res.Stderr)
+	}
+	if res := execCLI(strings.NewReader("payload"), "s3", "cp", "--tags", "env=prod", "-", "s3://guard-worm/doc.txt"); res.Code != 0 {
+		t.Fatalf("s3 cp: %s", res.Stderr)
+	}
+	var st s3StatResult
+	statRes := execCLI(nil, "s3", "stat", "s3://guard-worm/doc.txt", "-o", "json")
+	if statRes.Code != 0 || json.Unmarshal([]byte(statRes.Stdout), &st) != nil || st.VersionID == "" {
+		t.Fatalf("s3 stat = (%+v, parsed=%+v)", statRes, st)
+	}
+
+	assertS3TagRmContract(t, "s3://guard-worm/doc.txt")
+	assertS3LockQuietAndComplianceGuard(t, "s3://guard-worm/doc.txt", st.VersionID)
+	assertS3RmVersionBypassGovernanceGuard(t, "s3://guard-worm/doc.txt", st.VersionID)
+}
+
+func assertS3TagRmContract(t *testing.T, uri string) {
+	t.Helper()
+
+	// Non-TTY without -y exits 2.
+	noYes := execCLI(nil, "s3", "tag", "rm", uri)
+	if noYes.Code != ExitUsage || !strings.Contains(noYes.Stderr, "-y") {
+		t.Fatalf("s3 tag rm without -y = %+v, want exit 2 with -y", noYes)
+	}
+
+	// With -y emits Title Case + period.
+	rmRes := execCLI(nil, "s3", "tag", "rm", uri, "-y")
+	if rmRes.Code != 0 || rmRes.Stdout != "Deleted tags on "+uri+".\n" {
+		t.Fatalf("s3 tag rm -y = %+v", rmRes)
+	}
+
+	// Re-tag and remove with -o json to verify uniform boolean deleted envelope.
+	if res := execCLI(nil, "s3", "tag", "set", uri, "k=v"); res.Code != 0 {
+		t.Fatalf("s3 tag set: %s", res.Stderr)
+	}
+	jsonRes := execCLI(nil, "s3", "tag", "rm", uri, "-y", "-o", "json")
+	var payload struct {
+		Deleted bool   `json:"deleted"`
+		Bucket  string `json:"bucket"`
+		Key     string `json:"key"`
+	}
+	if jsonRes.Code != 0 || json.Unmarshal([]byte(jsonRes.Stdout), &payload) != nil || !payload.Deleted || payload.Bucket != "guard-worm" || payload.Key != "doc.txt" {
+		t.Fatalf("s3 tag rm -y -o json = (%+v, parsed=%+v)", jsonRes, payload)
+	}
+
+	// -q suppresses output.
+	quietRes := execCLI(nil, "s3", "tag", "rm", uri, "-y", "-q")
+	if quietRes.Code != 0 || quietRes.Stdout != "" || quietRes.Stderr != "" {
+		t.Fatalf("s3 tag rm -y -q = %+v, want silent", quietRes)
+	}
+}
+
+func assertS3LockQuietAndComplianceGuard(t *testing.T, uri, versionID string) {
+	t.Helper()
+
+	// Unlocked `s3 lock get -q` prints "-" (not KV table).
+	if res := execCLI(nil, "s3", "lock", "get", uri, "-q"); res.Code != 0 || res.Stdout != "-\n" {
+		t.Fatalf("s3 lock get -q unlocked = %+v, want '-\\n'", res)
+	}
+
+	future := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second).Format(time.RFC3339)
+
+	// COMPLIANCE without -y exits 2 without mutating.
+	noYes := execCLI(nil, "s3", "lock", "set-retention", uri, "--mode", "COMPLIANCE", "--retain-until", future)
+	if noYes.Code != ExitUsage || !strings.Contains(noYes.Stderr, "-y") {
+		t.Fatalf("s3 lock set-retention COMPLIANCE without -y = %+v, want exit 2 with -y", noYes)
+	}
+
+	// GOVERNANCE does not require -y, updates `s3 lock get -q`, and --clear emits Title Case + period.
+	if res := execCLI(nil, "s3", "lock", "set-retention", uri, "--mode", "GOVERNANCE", "--retain-until", future); res.Code != 0 {
+		t.Fatalf("s3 lock set-retention GOVERNANCE: %s", res.Stderr)
+	}
+	if res := execCLI(nil, "s3", "lock", "get", uri, "-q"); res.Code != 0 || res.Stdout != "GOVERNANCE\n" {
+		t.Fatalf("s3 lock get -q GOVERNANCE = %+v", res)
+	}
+	if res := execCLI(nil, "s3", "lock", "set-legal-hold", uri, "--status", "ON"); res.Code != 0 {
+		t.Fatalf("s3 lock set-legal-hold ON: %s", res.Stderr)
+	}
+	if res := execCLI(nil, "s3", "lock", "get", uri, "-q"); res.Code != 0 || res.Stdout != "GOVERNANCE\tON\n" {
+		t.Fatalf("s3 lock get -q GOVERNANCE+ON = %+v", res)
+	}
+	clearRes := execCLI(nil, "s3", "lock", "set-retention", uri, "--version-id", versionID, "--clear", "--bypass-governance")
+	if clearRes.Code != 0 || clearRes.Stdout != fmt.Sprintf("Cleared retention on %s (version %s).\n", uri, versionID) {
+		t.Fatalf("s3 lock set-retention --clear = %+v", clearRes)
+	}
+	if res := execCLI(nil, "s3", "lock", "get", uri, "-q"); res.Code != 0 || res.Stdout != "ON\n" {
+		t.Fatalf("s3 lock get -q ON only = %+v", res)
+	}
+	if res := execCLI(nil, "s3", "lock", "set-legal-hold", uri, "--status", "OFF"); res.Code != 0 {
+		t.Fatalf("s3 lock set-legal-hold OFF: %s", res.Stderr)
+	}
+
+	// Re-apply GOVERNANCE for the bypass-governance rm check below.
+	if res := execCLI(nil, "s3", "lock", "set-retention", uri, "--version-id", versionID, "--mode", "GOVERNANCE", "--retain-until", future); res.Code != 0 {
+		t.Fatalf("re-apply GOVERNANCE: %s", res.Stderr)
+	}
+}
+
+func assertS3RmVersionBypassGovernanceGuard(t *testing.T, uri, versionID string) {
+	t.Helper()
+
+	// Non-TTY `s3 rm --version-id --bypass-governance` without -y exits 2.
+	noYes := execCLI(nil, "s3", "rm", "--version-id", versionID, "--bypass-governance", uri)
+	if noYes.Code != ExitUsage || !strings.Contains(noYes.Stderr, "-y") {
+		t.Fatalf("s3 rm --version-id --bypass-governance without -y = %+v, want exit 2 with -y", noYes)
+	}
+
+	// With -y succeeds and prints Title Case + period.
+	rmRes := execCLI(nil, "s3", "rm", "--version-id", versionID, "--bypass-governance", "-y", uri)
+	want := fmt.Sprintf("Deleted %s (version %s).\n", uri, versionID)
+	if rmRes.Code != 0 || rmRes.Stdout != want {
+		t.Fatalf("s3 rm --version-id --bypass-governance -y = %+v, want stdout=%q", rmRes, want)
+	}
+
+	// Empty `--all-versions` writes notice to stderr and emits uniform JSON with `"deleted": true, "items": []`.
+	emptyRes := execCLI(nil, "s3", "rm", "--all-versions", "-y", "s3://guard-worm/no-such-key.txt")
+	if emptyRes.Code != 0 || emptyRes.Stdout != "" || !strings.Contains(emptyRes.Stderr, "No matching objects found.") {
+		t.Fatalf("s3 rm --all-versions empty = %+v", emptyRes)
+	}
+	jsonRes := execCLI(nil, "s3", "rm", "--all-versions", "-y", "s3://guard-worm/no-such-key.txt", "-o", "json")
+	var batch s3RmBatchResult
+	if jsonRes.Code != 0 || json.Unmarshal([]byte(jsonRes.Stdout), &batch) != nil || !batch.Deleted || batch.Count != 0 || batch.Items == nil {
+		t.Fatalf("s3 rm --all-versions empty json = (%+v, parsed=%+v)", jsonRes, batch)
 	}
 }

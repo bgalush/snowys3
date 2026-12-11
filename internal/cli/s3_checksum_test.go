@@ -149,3 +149,37 @@ func TestS3StatChecksumExtractionAndTableSanitization(t *testing.T) {
 		}
 	}
 }
+
+func TestS3LsStructuredOutputIncludesChecksums(t *testing.T) {
+	env := startLiveCLIEnv(t).WithS3Key(t)
+	env.SetEnv(t)
+	env.CreateBucket(t, "cs-ls", "cas")
+
+	if res := execCLI(strings.NewReader("plain-body"), "s3", "cp", "-", "s3://cs-ls/plain.txt"); res.Code != 0 {
+		t.Fatalf("cp plain: %s", res.Stderr)
+	}
+	if res := execCLI(strings.NewReader("checked-body"), "s3", "cp", "--checksum-algorithm", "SHA256", "-", "s3://cs-ls/checked.txt"); res.Code != 0 {
+		t.Fatalf("cp checked: %s", res.Stderr)
+	}
+
+	jsonRes := execCLI(nil, "s3", "ls", "s3://cs-ls/", "-o", "json")
+	var itemsJSON []s3ObjectListItem
+	if jsonRes.Code != 0 || json.Unmarshal([]byte(jsonRes.Stdout), &itemsJSON) != nil || len(itemsJSON) != 2 {
+		t.Fatalf("s3 ls -o json = (%+v, parsed=%+v)", jsonRes, itemsJSON)
+	}
+	if itemsJSON[0].Key != "checked.txt" || itemsJSON[0].ChecksumAlgorithm != "SHA256" || itemsJSON[0].ChecksumType != "FULL_OBJECT" {
+		t.Fatalf("checked.txt JSON item = %+v, want SHA256/FULL_OBJECT", itemsJSON[0])
+	}
+	if itemsJSON[1].Key != "plain.txt" || itemsJSON[1].ChecksumAlgorithm != "" || itemsJSON[1].ChecksumType != "" {
+		t.Fatalf("plain.txt JSON item = %+v, want empty checksum fields", itemsJSON[1])
+	}
+
+	yamlRes := execCLI(nil, "s3", "ls", "s3://cs-ls/", "-o", "yaml")
+	var itemsYAML []s3ObjectListItem
+	if yamlRes.Code != 0 || yaml.Unmarshal([]byte(yamlRes.Stdout), &itemsYAML) != nil || len(itemsYAML) != 2 {
+		t.Fatalf("s3 ls -o yaml = (%+v, parsed=%+v)", yamlRes, itemsYAML)
+	}
+	if itemsYAML[0].ChecksumAlgorithm != "SHA256" || itemsYAML[0].ChecksumType != "FULL_OBJECT" {
+		t.Fatalf("checked.txt YAML item = %+v, want SHA256/FULL_OBJECT", itemsYAML[0])
+	}
+}
