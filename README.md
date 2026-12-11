@@ -10,10 +10,10 @@ SnowyS3 is a single-node, S3-compatible object storage server and CLI backed by 
 
 - **Single static binary:** Server, SQLite metadata store, background workers, and CLI in one executable—no external services required.
 - **Three storage backends:** Mix plain filesystem folders, deduplicated content-addressed storage, and in-memory buckets in the same server.
-- **Built-in admin and S3 CLI:** Manage users, buckets, and keys—and upload, stream, or presign objects—from `snowy` without touching `~/.aws`.
+- **Built-in admin and S3 CLI:** Manage users, buckets, and keys—with browser or password login—and upload, stream, or presign objects from `snowy` without touching `~/.aws`.
 - **Security and integrity:** Role-based access control, at-rest encryption with key rotation, Object Lock (WORM), end-to-end checksums, bit-rot scrubbing, and audit logging.
 - **Rich S3 support:** Versioning, lifecycle rules, static website hosting, event webhooks, and per-bucket vector search.
-- **Simple to operate:** Online SQLite backups, offline restore, Prometheus metrics, and distroless container images.
+- **Simple to operate:** Online SQLite backups, Litestream replication, offline restore, Prometheus metrics, and distroless container images.
 
 ## Installation
 
