@@ -248,3 +248,124 @@ func TestS3LockDynamicAndFlagCompletions(t *testing.T) {
 		}
 	}
 }
+
+func TestBucketLockSafeEnableClearDefaultComplianceAndFormatting(t *testing.T) {
+	isolateHome(t)
+
+	var lastPut map[string]any
+	state := apiBucketLock{
+		Bucket:           "vault",
+		Enabled:          true,
+		DefaultRetention: &apiBucketLockDefaultRetention{Mode: "GOVERNANCE", Days: 30},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/snowy/api/v1/buckets/vault/lock" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(state)
+		case http.MethodPut:
+			body, _ := io.ReadAll(r.Body)
+			lastPut = nil
+			_ = json.Unmarshal(body, &lastPut)
+			var in struct {
+				Enabled          bool                           `json:"enabled"`
+				DefaultRetention *apiBucketLockDefaultRetention `json:"default_retention"`
+			}
+			_ = json.Unmarshal(body, &in)
+			state.Enabled = in.Enabled
+			state.DefaultRetention = in.DefaultRetention
+			_ = json.NewEncoder(w).Encode(state)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("SNOWY_ADDR", srv.URL)
+	t.Setenv("SNOWY_TOKEN", "test-token")
+
+	// 1. bucket lock enable preserves existing default_retention and formats OBJECT_LOCK as true.
+	res := execCLI(nil, "bucket", "lock", "enable", "vault")
+	if res.Code != ExitOK || !strings.Contains(res.Stdout, "OBJECT_LOCK") || !strings.Contains(res.Stdout, "true") ||
+		!strings.Contains(res.Stdout, "GOVERNANCE") || lastPut["default_retention"] == nil {
+		t.Fatalf("lock enable = (%+v, lastPut=%+v)", res, lastPut)
+	}
+
+	// 2. bucket lock clear-default clears default_retention and formats DEFAULT_RETENTION as "-".
+	res = execCLI(nil, "bucket", "lock", "clear-default", "vault")
+	if res.Code != ExitOK || lastPut["default_retention"] != nil || !strings.Contains(res.Stdout, "DEFAULT_RETENTION  -") {
+		t.Fatalf("lock clear-default = (%+v, lastPut=%+v)", res, lastPut)
+	}
+
+	// 3. set-default --mode COMPLIANCE requires -y on non-TTY (exit 2, no PUT sent).
+	lastPut = nil
+	res = execCLI(nil, "bucket", "lock", "set-default", "vault", "--mode", "COMPLIANCE", "--days", "7")
+	if res.Code != ExitUsage || !strings.Contains(res.Stderr, "-y") || lastPut != nil {
+		t.Fatalf("COMPLIANCE without -y = (%+v, lastPut=%+v)", res, lastPut)
+	}
+	res = execCLI(nil, "bucket", "lock", "set-default", "vault", "--mode", "COMPLIANCE", "--days", "7", "-y", "-q")
+	if res.Code != ExitOK || res.Stdout != "" || state.DefaultRetention == nil || state.DefaultRetention.Mode != "COMPLIANCE" {
+		t.Fatalf("COMPLIANCE with -y -q = (%+v, state=%+v)", res, state)
+	}
+
+	// 4. get -q prints boolean; enable/clear-default -q are silent.
+	if res := execCLI(nil, "bucket", "lock", "get", "vault", "-q"); res.Code != ExitOK || strings.TrimSpace(res.Stdout) != "true" {
+		t.Fatalf("lock get -q = %+v", res)
+	}
+	if res := execCLI(nil, "bucket", "lock", "clear-default", "vault", "-q"); res.Code != ExitOK || res.Stdout != "" {
+		t.Fatalf("lock clear-default -q = %+v", res)
+	}
+}
+
+func TestBucketLifecycleSetTableEmptyFilterAndQuiet(t *testing.T) {
+	isolateHome(t)
+
+	const rulesResp = `{"bucket":"artifacts","rules":[{"id":"expire-all","status":"Enabled","filter":{},"expiration":{"days":30}}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/snowy/api/v1/buckets/artifacts/lifecycle" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet, http.MethodPut:
+			_, _ = w.Write([]byte(rulesResp))
+		case http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("SNOWY_ADDR", srv.URL)
+	t.Setenv("SNOWY_TOKEN", "test-token")
+
+	// lifecycle set renders structured table with "-" empty filter (not "(all)") and is silent with -q.
+	const lcJSON = `{"rules":[{"id":"expire-all","status":"Enabled","filter":{},"expiration":{"days":30}}]}`
+	res := execCLI(strings.NewReader(lcJSON), "bucket", "lifecycle", "set", "artifacts", "-f", "-")
+	if res.Code != ExitOK || !strings.Contains(res.Stdout, "ID") || !strings.Contains(res.Stdout, "expire-all") ||
+		strings.Contains(res.Stdout, "(all)") || !strings.Contains(res.Stdout, "  -  ") {
+		t.Fatalf("lifecycle set table = %+v", res)
+	}
+	if res := execCLI(strings.NewReader(lcJSON), "bucket", "lifecycle", "set", "artifacts", "-f", "-", "-q"); res.Code != ExitOK || res.Stdout != "" {
+		t.Fatalf("lifecycle set -q = %+v", res)
+	}
+
+	// lifecycle get -q prints rule IDs; delete emits uniform delete JSON and is silent with -q.
+	if res := execCLI(nil, "bucket", "lifecycle", "get", "artifacts", "-q"); res.Code != ExitOK || strings.TrimSpace(res.Stdout) != "expire-all" {
+		t.Fatalf("lifecycle get -q = %+v", res)
+	}
+	var delRes map[string]any
+	if res := execCLI(nil, "bucket", "lifecycle", "delete", "artifacts", "-y", "-o", "json"); res.Code != ExitOK ||
+		json.Unmarshal([]byte(res.Stdout), &delRes) != nil || delRes["deleted"] != true || delRes["bucket"] != "artifacts" {
+		t.Fatalf("lifecycle delete json = (%+v, %+v)", res, delRes)
+	}
+	if res := execCLI(nil, "bucket", "lifecycle", "delete", "artifacts", "-y", "-q"); res.Code != ExitOK || res.Stdout != "" {
+		t.Fatalf("lifecycle delete -y -q = %+v", res)
+	}
+}

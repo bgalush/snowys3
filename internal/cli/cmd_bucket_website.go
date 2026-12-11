@@ -62,6 +62,10 @@ func newBucketWebsiteGetCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &res); err != nil {
 				return err
 			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), websiteQuietSummary(res))
+				return err
+			}
 			return renderBucketWebsiteResult(cmd, cfg.Output, res)
 		},
 	}
@@ -247,6 +251,19 @@ func newBucketWebsiteDeleteCmd() *cobra.Command {
 
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm deletion without interactive prompt")
 	return cmd
+}
+
+func websiteQuietSummary(res apiBucketWebsite) string {
+	if res.RedirectAllRequestsTo != nil && res.RedirectAllRequestsTo.HostName != "" {
+		if res.RedirectAllRequestsTo.Protocol != "" {
+			return res.RedirectAllRequestsTo.Protocol + "://" + res.RedirectAllRequestsTo.HostName
+		}
+		return res.RedirectAllRequestsTo.HostName
+	}
+	if res.IndexDocument != nil && res.IndexDocument.Suffix != "" {
+		return res.IndexDocument.Suffix
+	}
+	return res.Bucket
 }
 
 func renderBucketWebsiteResult(cmd *cobra.Command, format OutputFormat, res apiBucketWebsite) error {

@@ -111,7 +111,7 @@ func newBucketCmd() *cobra.Command {
 			"  snowy bucket create backups --type cas --object-lock\n" +
 			"  snowy bucket grant set backups alice --permissions read,list\n" +
 			"  snowy bucket versioning enable backups\n" +
-			"  snowy bucket vectors index create docs --dimension 768 --metric cosine",
+			"  snowy bucket vector index create docs --dimension 768 --metric cosine",
 	}
 	bindClientFlags(cmd, true)
 	cmd.AddCommand(
@@ -201,6 +201,10 @@ func newBucketGetCmd() *cobra.Command {
 			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, path, nil, &bucket); err != nil {
 				return err
 			}
+			if cfg.Output == OutputTable && cfg.Quiet {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), bucket.Name)
+				return err
+			}
 			return renderBucketDetail(cmd, cfg.Output, bucket)
 		},
 	}
@@ -283,54 +287,25 @@ func newBucketCreateCmd() *cobra.Command {
 func newBucketUpdateCmd() *cobra.Command {
 	var access, cors, maxBytesRaw, owner string
 	var maxObjects int64
+	var clearOwner, clearCors bool
 
 	cmd := &cobra.Command{
 		Use:   "update <bucket>",
 		Short: "Update bucket access, CORS, quotas, or owner",
 		Long:  "Modify a bucket's anonymous access policy, CORS rules, byte/object quotas, or owner.",
 		Example: "  snowy bucket update backups --max-bytes 200GiB --max-objects 50000\n" +
-			"  snowy bucket update assets --access download --cors ''",
+			"  snowy bucket update assets --access download --clear-cors\n" +
+			"  snowy bucket update shared --clear-owner",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, client, err := authenticatedClient(cmd)
+			payload, err := buildBucketUpdatePayload(cmd, access, cors, maxBytesRaw, owner, maxObjects, clearOwner, clearCors)
 			if err != nil {
 				return err
 			}
-			payload := make(map[string]any)
-			if cmd.Flags().Changed("access") {
-				payload["anonymous_access"] = strings.TrimSpace(access)
-			}
-			if cmd.Flags().Changed("cors") {
-				if strings.TrimSpace(cors) == "" {
-					payload["cors_rules"] = []storage.CORSRule{}
-				} else {
-					rules, err := parseCLICORSRulesFlag(cors)
-					if err != nil {
-						return err
-					}
-					payload["cors_rules"] = rules
-				}
-			}
-			if cmd.Flags().Changed("max-bytes") {
-				n, err := ParseByteSize(maxBytesRaw)
-				if err != nil {
-					return usageErrorf("invalid --max-bytes: %v", err)
-				}
-				payload["max_bytes"] = n
-			}
-			if cmd.Flags().Changed("max-objects") {
-				payload["max_objects"] = maxObjects
-			}
-			if cmd.Flags().Changed("owner") {
-				if strings.TrimSpace(owner) == "" {
-					payload["owner"] = nil
-				} else {
-					payload["owner"] = strings.TrimSpace(owner)
-				}
-			}
-			if len(payload) == 0 {
-				return usageError("at least one of --access, --cors, --max-bytes, --max-objects, or --owner must be specified")
+			cfg, client, err := authenticatedClient(cmd)
+			if err != nil {
+				return err
 			}
 
 			var bucket apiBucket
@@ -343,13 +318,70 @@ func newBucketUpdateCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&access, "access", "", "Anonymous access: private, download, or public")
-	cmd.Flags().StringVar(&cors, "cors", "", "CORS rules JSON document (empty string clears CORS)")
+	cmd.Flags().StringVar(&cors, "cors", "", "CORS rules JSON document")
+	cmd.Flags().BoolVar(&clearCors, "clear-cors", false, "Clear all CORS rules on the bucket")
 	cmd.Flags().StringVar(&maxBytesRaw, "max-bytes", "", "Maximum logical bytes quota (e.g. 10GiB, 0 for unlimited)")
 	cmd.Flags().Int64Var(&maxObjects, "max-objects", 0, "Maximum object count quota (0 for unlimited)")
-	cmd.Flags().StringVar(&owner, "owner", "", "Bucket owner username (admin only; empty clears owner)")
+	cmd.Flags().StringVar(&owner, "owner", "", "Bucket owner username (admin only)")
+	cmd.Flags().BoolVar(&clearOwner, "clear-owner", false, "Clear the bucket owner (admin only)")
 	_ = cmd.RegisterFlagCompletionFunc("access", completeBucketAccess)
 	_ = cmd.RegisterFlagCompletionFunc("owner", completeUsers)
 	return cmd
+}
+
+func buildBucketUpdatePayload(
+	cmd *cobra.Command,
+	access, cors, maxBytesRaw, owner string,
+	maxObjects int64,
+	clearOwner, clearCors bool,
+) (map[string]any, error) {
+	fs := cmd.Flags()
+	if fs.Changed("owner") && clearOwner {
+		return nil, usageError("--owner and --clear-owner cannot be combined")
+	}
+	if fs.Changed("cors") && clearCors {
+		return nil, usageError("--cors and --clear-cors cannot be combined")
+	}
+
+	payload := make(map[string]any)
+	if fs.Changed("access") {
+		payload["anonymous_access"] = strings.TrimSpace(access)
+	}
+	if clearCors {
+		payload["cors_rules"] = []storage.CORSRule{}
+	} else if fs.Changed("cors") {
+		if strings.TrimSpace(cors) == "" {
+			return nil, usageError("--cors must not be empty; use --clear-cors to clear CORS rules")
+		}
+		rules, err := parseCLICORSRulesFlag(cors)
+		if err != nil {
+			return nil, err
+		}
+		payload["cors_rules"] = rules
+	}
+	if fs.Changed("max-bytes") {
+		n, err := ParseByteSize(maxBytesRaw)
+		if err != nil {
+			return nil, usageErrorf("invalid --max-bytes: %v", err)
+		}
+		payload["max_bytes"] = n
+	}
+	if fs.Changed("max-objects") {
+		payload["max_objects"] = maxObjects
+	}
+	if clearOwner {
+		payload["owner"] = nil
+	} else if fs.Changed("owner") {
+		trimmed := strings.TrimSpace(owner)
+		if trimmed == "" {
+			return nil, usageError("--owner must not be empty; use --clear-owner to clear the bucket owner")
+		}
+		payload["owner"] = trimmed
+	}
+	if len(payload) == 0 {
+		return nil, usageError("at least one of --access, --cors, --clear-cors, --max-bytes, --max-objects, --owner, or --clear-owner must be specified")
+	}
+	return payload, nil
 }
 
 func newBucketDeleteCmd() *cobra.Command {
@@ -395,7 +427,11 @@ func newBucketDeleteCmd() *cobra.Command {
 				return err
 			}
 			if cfg.Output != OutputTable {
-				res := map[string]any{"deleted": args[0], "force": force}
+				res := map[string]any{
+					"deleted": true,
+					"bucket":  args[0],
+					"force":   force,
+				}
 				if bypassGovernance {
 					res["bypass_governance"] = true
 				}
@@ -416,18 +452,36 @@ func newBucketDeleteCmd() *cobra.Command {
 }
 
 func newBucketScanCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "scan",
+		Short: "Scan a filetree bucket and inspect scan workflow runs",
+		Long: "Reconcile out-of-band filesystem changes in a filetree bucket with SQLite metadata\n" +
+			"using `snowy bucket scan run <bucket>`, and inspect workflow progress with\n" +
+			"`snowy bucket scan status <bucket> <run-id>`.",
+		Example: "  snowy bucket scan run media --dry-run\n" +
+			"  snowy bucket scan run media --prune -y\n" +
+			"  snowy bucket scan run media --no-wait -o json\n" +
+			"  snowy bucket scan status media 01JQ...",
+	}
+	cmd.AddCommand(
+		newBucketScanRunCmd(),
+		newBucketScanStatusCmd(),
+	)
+	return cmd
+}
+
+func newBucketScanRunCmd() *cobra.Command {
 	var dryRun, prune, noWait, yes bool
 
 	cmd := &cobra.Command{
-		Use:   "scan <bucket>",
+		Use:   "run <bucket>",
 		Short: "Scan a filetree bucket to reconcile on-disk files with SQLite metadata",
 		Long: "Reconcile out-of-band filesystem changes in a filetree bucket with SQLite metadata.\n" +
 			"By default, waits until the durable scan workflow completes; pass --no-wait and\n" +
 			"inspect progress later with `snowy bucket scan status <bucket> <run-id>`.",
-		Example: "  snowy bucket scan media --dry-run\n" +
-			"  snowy bucket scan media --prune -y\n" +
-			"  snowy bucket scan media --no-wait -o json\n" +
-			"  snowy bucket scan status media <run-id>",
+		Example: "  snowy bucket scan run media --dry-run\n" +
+			"  snowy bucket scan run media --prune -y\n" +
+			"  snowy bucket scan run media --no-wait -o json",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSingleArg(completeBuckets),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -439,7 +493,6 @@ func newBucketScanCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&prune, "prune", false, "Remove SQLite rows for files no longer present on disk")
 	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Return immediately after starting the durable scan workflow")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "Confirm --prune without interactive prompt")
-	cmd.AddCommand(newBucketScanStatusCmd())
 	return cmd
 }
 
@@ -483,22 +536,33 @@ func runBucketScanCmd(cmd *cobra.Command, bucket string, dryRun, prune, noWait, 
 			return err
 		}
 	}
-	return finishScanRunOutput(cmd, cfg, run)
+	return finishScanRunOutput(cmd, cfg, run, run.RunID)
 }
 
-func finishScanRunOutput(cmd *cobra.Command, cfg ClientConfig, run apiScanRunResponse) error {
+func scanFailureError(run apiScanRunResponse) error {
+	var err error
+	if run.Error != "" {
+		err = fmt.Errorf("bucket scan %s: %s", run.Status, run.Error)
+	} else {
+		err = fmt.Errorf("bucket scan %s", run.Status)
+	}
+	return withErrorDetails(err, run)
+}
+
+func finishScanRunOutput(cmd *cobra.Command, cfg ClientConfig, run apiScanRunResponse, quietValue string) error {
+	failed := run.Status == "failed" || run.Status == scanStatusCancelled
+	if failed && cfg.Output != OutputTable {
+		return scanFailureError(run)
+	}
 	if cfg.Output == OutputTable && cfg.Quiet {
-		if _, err := fmt.Fprintln(cmd.OutOrStdout(), run.RunID); err != nil {
+		if _, err := fmt.Fprintln(cmd.OutOrStdout(), quietValue); err != nil {
 			return err
 		}
 	} else if err := renderScanRun(cmd, cfg.Output, run); err != nil {
 		return err
 	}
-	if run.Status == "failed" || run.Status == scanStatusCancelled {
-		if run.Error != "" {
-			return fmt.Errorf("bucket scan %s: %s", run.Status, run.Error)
-		}
-		return fmt.Errorf("bucket scan %s", run.Status)
+	if failed {
+		return scanFailureError(run)
 	}
 	return nil
 }
@@ -509,7 +573,7 @@ func newBucketScanStatusCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "status <bucket> <run-id>",
 		Short: "Check the status of a filetree bucket scan workflow run",
-		Long:  "Fetch progress and results for a durable filetree bucket scan run started with `snowy bucket scan --no-wait`.",
+		Long:  "Fetch progress and results for a durable filetree bucket scan run started with `snowy bucket scan run --no-wait`.",
 		Example: "  snowy bucket scan status media 01JQ...\n" +
 			"  snowy bucket scan status media 01JQ... --wait -o json",
 		Args: cobra.ExactArgs(2),
@@ -535,21 +599,7 @@ func newBucketScanStatusCmd() *cobra.Command {
 					return err
 				}
 			}
-			if cfg.Output == OutputTable && cfg.Quiet {
-				_, err = fmt.Fprintln(cmd.OutOrStdout(), run.Status)
-				if err != nil {
-					return err
-				}
-			} else if err := renderScanRun(cmd, cfg.Output, run); err != nil {
-				return err
-			}
-			if run.Status == "failed" || run.Status == scanStatusCancelled {
-				if run.Error != "" {
-					return fmt.Errorf("bucket scan %s: %s", run.Status, run.Error)
-				}
-				return fmt.Errorf("bucket scan %s", run.Status)
-			}
-			return nil
+			return finishScanRunOutput(cmd, cfg, run, run.Status)
 		},
 	}
 
@@ -653,7 +703,7 @@ func newBucketGrantListCmd() *cobra.Command {
 					FormatTimestamp(g.CreatedAt),
 				}
 			}
-			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"NAME", "PERMISSIONS", "CREATED"}, rows)
+			return WriteTable(cmd.OutOrStdout(), lookupEnv(cmd), []string{"USER", "PERMISSIONS", "CREATED"}, rows)
 		},
 	}
 }
@@ -695,6 +745,7 @@ func newBucketGrantSetCmd() *cobra.Command {
 				{"USER", grant.Username},
 				{"PERMISSIONS", strings.Join(grant.Permissions, ",")},
 				{"CREATED", FormatTimestamp(grant.CreatedAt)},
+				{"UPDATED", FormatTimestamp(grant.UpdatedAt)},
 			})
 		},
 	}
@@ -730,9 +781,9 @@ func newBucketGrantDeleteCmd() *cobra.Command {
 			}
 			if cfg.Output != OutputTable {
 				return WriteStructured(cmd.OutOrStdout(), cfg.Output, map[string]any{
+					"deleted": true,
 					"bucket":  args[0],
 					"user":    args[1],
-					"revoked": true,
 				})
 			}
 			if cfg.Quiet {
@@ -772,6 +823,7 @@ func renderBucketDetail(cmd *cobra.Command, format OutputFormat, b apiBucket) er
 		{"ACCESS", b.AnonymousAccess},
 		{"VERSIONING", versioning},
 		{"OBJECT_LOCK", strconv.FormatBool(b.ObjectLockEnabled)},
+		{"CORS_RULES", strconv.Itoa(len(b.CORSRules))},
 		{"OWNER", optionalString(b.Owner)},
 		{"OBJECTS", strconv.FormatInt(b.ObjectCount, 10)},
 		{"SIZE", FormatIECBytes(b.LogicalBytes)},
@@ -794,6 +846,7 @@ func renderDryRunScan(cmd *cobra.Command, format OutputFormat, dry apiScanDryRun
 		{"BUCKET", dry.Bucket},
 		{"STATUS", dry.Status},
 		{"DRY_RUN", "true"},
+		{"PRUNE", strconv.FormatBool(dry.Prune || dry.Result.Prune)},
 		{"ADDED", strconv.FormatInt(dry.Result.Added, 10)},
 		{"MODIFIED", strconv.FormatInt(dry.Result.Modified, 10)},
 		{"MISSING", strconv.FormatInt(dry.Result.Missing, 10)},
@@ -818,6 +871,9 @@ func renderScanRun(cmd *cobra.Command, format OutputFormat, run apiScanRunRespon
 	if run.Phase != "" {
 		pairs = append(pairs, [2]string{"PHASE", run.Phase})
 	}
+	if run.Progress != nil {
+		pairs = append(pairs, [2]string{"PROGRESS", fmt.Sprintf("%d/%d (%d keys)", run.Progress.BatchesCompleted, run.Progress.BatchesTotal, run.Progress.KeysTotal)})
+	}
 	if run.Result != nil {
 		pairs = append(pairs,
 			[2]string{"ADDED", strconv.FormatInt(run.Result.Added, 10)},
@@ -825,12 +881,19 @@ func renderScanRun(cmd *cobra.Command, format OutputFormat, run apiScanRunRespon
 			[2]string{"UNCHANGED", strconv.FormatInt(run.Result.Unchanged, 10)},
 			[2]string{"PRUNED", strconv.FormatInt(run.Result.Pruned, 10)},
 			[2]string{"SKIPPED", strconv.FormatInt(run.Result.Skipped, 10)},
+			[2]string{"DISK_FILES", strconv.FormatInt(run.Result.TotalDiskFiles, 10)},
 			[2]string{"BYTES_READ", FormatIECBytes(run.Result.BytesRead)},
 			[2]string{"OBJECTS", strconv.FormatInt(run.Result.ObjectCount, 10)},
 			[2]string{"SIZE", FormatIECBytes(run.Result.LogicalBytes)},
 		)
 	}
-	pairs = append(pairs, [2]string{"CREATED", FormatTimestamp(run.CreatedAt)})
+	if run.Error != "" {
+		pairs = append(pairs, [2]string{"ERROR", sanitizeDisplayText(run.Error)})
+	}
+	pairs = append(pairs,
+		[2]string{"CREATED", FormatTimestamp(run.CreatedAt)},
+		[2]string{"UPDATED", FormatTimestamp(run.UpdatedAt)},
+	)
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), pairs)
 }
 

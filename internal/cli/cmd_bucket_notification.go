@@ -254,6 +254,9 @@ func newBucketNotificationDeleteCmd() *cobra.Command {
 }
 
 func renderBucketNotificationsResult(cmd *cobra.Command, format OutputFormat, res apiBucketNotifications) error {
+	if res.Rules == nil {
+		res.Rules = []storage.NotificationRule{}
+	}
 	if format != OutputTable {
 		return WriteStructured(cmd.OutOrStdout(), format, res)
 	}
