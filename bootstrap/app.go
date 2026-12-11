@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/auth"
 	"go.laravel.com/config"
 	"go.laravel.com/console"
 	"go.laravel.com/crypt"
@@ -29,6 +31,7 @@ import (
 
 	"github.com/bgalush/snowys3/commands"
 	"github.com/bgalush/snowys3/database/migrations"
+	"github.com/bgalush/snowys3/handlers/weblogin"
 	snowycfg "github.com/bgalush/snowys3/internal/config"
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/s3auth"
@@ -39,6 +42,7 @@ import (
 	"github.com/bgalush/snowys3/internal/webhook"
 	"github.com/bgalush/snowys3/jobs"
 	snowymw "github.com/bgalush/snowys3/middleware"
+	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/routes"
 	"github.com/bgalush/snowys3/services"
 	"github.com/bgalush/snowys3/workflows"
@@ -59,13 +63,14 @@ func DefaultTrustedProxies() []string {
 }
 
 type Config struct {
-	Dev         bool
-	Storage     snowycfg.StorageConfig
-	HTTP        snowycfg.HTTPConfig
-	Security    snowycfg.SecurityConfig
-	Audit       snowycfg.AuditConfig
-	Maintenance snowycfg.MaintenanceConfig
-	Telemetry   snowycfg.TelemetryConfig
+	Dev              bool
+	Storage          snowycfg.StorageConfig
+	HTTP             snowycfg.HTTPConfig
+	Security         snowycfg.SecurityConfig
+	Audit            snowycfg.AuditConfig
+	Maintenance      snowycfg.MaintenanceConfig
+	Telemetry        snowycfg.TelemetryConfig
+	EffectiveBaseURL func(*http.Request) string
 }
 
 func Options() laravel.Options {
@@ -127,15 +132,21 @@ func buildOptionsWithServiceFn(
 	}
 
 	return laravel.Options{
-		Env:        config.NewEnv(nil),
+		Env: config.NewEnv(nil),
+		Configure: func(cfg *config.Config, _ *config.Env) {
+			configureSession(&cfg.Session)
+		},
 		Drivers:    []db.Driver{sqlite.Driver},
 		Migrations: migrations.All,
 		Jobs:       jobs.All,
 		Workflows:  workflows.All,
 		Schedule:   commands.Schedule,
+		Users:      []laravel.UserProvider{laravel.Users[models.User](models.Users{})},
 		Middleware: func(m *laravel.Middleware, _ *config.Config) {
 			m.Proxies = slices.Clone(trustedProxies)
 			m.Replace(middleware.TrustHosts{Hosts: slices.Clone(allowedHosts)})
+			m.Web.Prepend(weblogin.SecurityHeaders{})
+			m.Web.Append(auth.Session[models.User]{Username: "username"})
 			m.API.Append(snowymw.Audit{})
 		},
 		Routes: laravel.Routes{
@@ -253,6 +264,7 @@ func New(cfg Config) (*laravel.App, error) {
 		WebhookSecretCodec:     webhookCodec,
 		SSEKeyRing:             sseKeyRing,
 		Audit:                  auditDisp,
+		EffectiveBaseURL:       cfg.EffectiveBaseURL,
 	}
 
 	svc, err := services.Build(svcOpts)
@@ -352,7 +364,7 @@ func buildLaravelConfig(cfg Config, dirs layout.Dirs, secretKey, appURL string) 
 	lcfg.Queue.Default = "database"
 	lcfg.Workflow.Store = "database"
 	lcfg.Cache.Store = "memory"
-	lcfg.Session.Driver = "memory"
+	configureSession(&lcfg.Session)
 	if cfg.Security.HashingRounds != 0 {
 		if cfg.Security.HashingRounds < hash.MinRounds || cfg.Security.HashingRounds > hash.MaxRounds {
 			return nil, fmt.Errorf("invalid hashing rounds %d: must be between %d and %d", cfg.Security.HashingRounds, hash.MinRounds, hash.MaxRounds)
@@ -363,6 +375,18 @@ func buildLaravelConfig(cfg Config, dirs layout.Dirs, secretKey, appURL string) 
 		return nil, err
 	}
 	return lcfg, nil
+}
+
+func configureSession(s *config.Session) {
+	s.Driver = "memory"
+	if s.Lifetime <= 0 {
+		s.Lifetime = 120 * time.Minute
+	}
+	s.Cookie = "snowy_session"
+	s.Path = "/snowy"
+	s.HTTPOnly = true
+	s.SameSite = http.SameSiteLaxMode
+	s.Secure = config.SecureAuto
 }
 
 func resolveSecretKey(raw string) (string, bool, error) {
@@ -684,7 +708,7 @@ func MigrateSQLiteFile(ctx context.Context, dbPath string) error {
 	lcfg.Queue.Default = "database"
 	lcfg.Workflow.Store = "database"
 	lcfg.Cache.Store = "memory"
-	lcfg.Session.Driver = "memory"
+	configureSession(&lcfg.Session)
 
 	app, err := laravel.New(laravel.Options{
 		Env:        config.NewEnv(nil),

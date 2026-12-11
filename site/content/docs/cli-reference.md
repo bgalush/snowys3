@@ -54,7 +54,7 @@ All remote commands resolve settings in strict order:
   - `0` — Success
   - `1` — General runtime, I/O, or server (`5xx`) error
   - `2` — Usage, flag, or validation (`400` / `422`) error
-  - `3` — Authentication or permission (`401` / `403`) error
+  - `3` — Authentication, permission (`401` / `403`), or denied/expired device login error
   - `4` — Resource not found (`404`)
   - `5` — Conflict or precondition failure (`409` / `412`, including lock contention)
   - When `-o json` (including shorthand clusters like `-qo json` / `-qojson`) or `SNOWY_OUTPUT=json` is active, errors are emitted to `stderr` as a single structured JSON envelope `{"error": {"code": "...", "status": ..., "message": "...", "errors": {...}, "details": {...}}}` (partial `encryption rotate` failures populate `error.details`).
@@ -84,11 +84,35 @@ Host commands (`serve`, `restore`, `audit hash`, and `encryption rotate --offlin
 | Command | Description |
 | :--- | :--- |
 | `snowy init [--setup-token ...] [--username ...] [--password ...] [--save-tls] [--no-save]` | Redeem the one-time setup token on a fresh server and create the initial `human` `admin`. |
-| `snowy login [--username ...] [--password ...] [--token-name ...] [--expires ...] [--save-tls] [--no-save]` | Authenticate with username/password and store a Bearer token in `profiles.yaml`. |
+| `snowy login [--force] [--no-browser] [--username ...] [--password ...] [--token-name ...] [--expires ...] [--save-tls] [--no-save]` | Authenticate a `human` principal and store a Control-Plane Bearer token in `profiles.yaml`. Defaults to interactive browser device login when `--username`/`--password` are omitted, short-circuiting via `/whoami` if the profile already holds a valid token for `--addr` (pass `--force` to bypass). |
 | `snowy logout` | Revoke the current Bearer token on the server and clear it from the profile. |
 | `snowy whoami` | Display the currently authenticated principal and role. |
 | `snowy status` | Display server status, version, bucket count, corruption counts, scrubber state, and audit summary (`level`, `mode`, `redact_pii`, active `sinks`, `healthy`, `dropped_total`, `sink_errors_total`) across `table`/`json`/`yaml`. |
 | `snowy version [-o table\|json\|yaml] [-q]` / `snowy --version` (`-v`) | Print `snowy` binary version, commit, and build date (`--version` and `-v` match default `snowy version` output). |
+
+#### Interactive Browser Login & Direct Credentials (`snowy login`)
+
+- **Default Interactive Browser Flow:** Running `snowy login` without `--username` or `--password` starts a device authorization challenge (`POST /snowy/api/v1/auth/device`), writes the verification URL and 8-character `user_code` strictly to `stderr` (keeping `stdout` pure for `-o json`, `-o yaml`, and `-q`), opens your system browser automatically on local interactive desktops (`open` on macOS, `xdg-open` on Linux/Unix, `rundll32` on Windows), and polls until approved, denied (exit `3`), expired (exit `3`), or canceled (`Ctrl+C`).
+- **Valid-Token Short-Circuit & `--force`:** When the target profile already stores a Bearer token for the matching `--addr` and none of `--force`, `--no-save`, `--token-name`, or `--expires` are set, `snowy login` checks `GET /snowy/api/v1/whoami` first. If valid (`200 OK`), it exits `0` immediately without opening a browser (`already_logged_in` in table/JSON/YAML; `-q` prints the active token so `TOKEN=$(snowy login -q)` stays idempotent). Pass `--force` to bypass the short-circuit and mint a fresh token; if the saved token is expired (`401`), `snowy login` falls through automatically to device login.
+- **SSH, Containers & Headless (`--no-browser`):** Pass `--no-browser` to print the verification URL and `user_code` on `stderr` without launching a browser—suitable for SSH sessions, containers, and non-TTY shells. Even without `--no-browser`, `snowy login` detects SSH sessions (`SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY`) to skip auto-launching a local browser and falls back cleanly to manual URL instructions if launching the browser fails.
+- **Non-TTY Fail-Fast (Exit `2`):** Running bare `snowy login` in a non-TTY environment without a valid saved token, `--no-browser`, or `--username`/`--password` fails immediately with exit code `2` instead of blocking on polling.
+- **Direct Password Login for CI/Scripts (`--username` / `--password`):** Passing `--username` or `--password` uses direct authentication (`POST /snowy/api/v1/login`) and never opens a browser. Direct login also serves as an immediate fallback if the server uses a private self-signed CA passed only to the CLI via `--ca-cert` rather than installed in the OS/browser trust store.
+
+```sh
+# Default interactive browser login (reuses active profile token if still valid)
+snowy login --addr https://s3.example.com
+
+# Force a fresh browser login even when the profile token is still valid
+snowy login --force
+
+# SSH / container / headless login with machine-readable JSON output on stdout
+snowy login --addr https://s3.example.com --no-browser -o json
+
+# Non-interactive CI / scripted direct login without modifying profiles.yaml
+snowy login --addr https://s3.example.com \
+  --username ci-ops --password "$SNOWY_PASS" \
+  --token-name ci-run --expires 24h --no-save -q
+```
 
 ### Users & Principals (`snowy user`)
 

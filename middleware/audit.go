@@ -236,6 +236,9 @@ func inferControlPlaneResource(r *web.Request) (string, string) {
 		if len(parts) >= 2 && parts[1] == "tokens" {
 			return "token", r.PathValue("token")
 		}
+		if len(parts) >= 2 && parts[1] == "device" {
+			return "device_challenge", ""
+		}
 	case "users":
 		return "user", r.PathValue("user")
 	case "keys":
@@ -299,6 +302,9 @@ func initialControlActor(r *web.Request, resolveUser bool) audit.Actor {
 }
 
 func isAuditExemptControlPath(method, path string) bool {
+	if method == http.MethodPost && path == "/snowy/api/v1/auth/device/token" {
+		return true
+	}
 	if method != http.MethodGet && method != http.MethodHead {
 		return false
 	}
@@ -322,6 +328,8 @@ func controlPlaneErrorCode(statusCode int) string {
 		return "NotFound"
 	case statusCode == http.StatusConflict:
 		return "Conflict"
+	case statusCode == http.StatusGone:
+		return "Gone"
 	case statusCode == http.StatusRequestEntityTooLarge:
 		return "PayloadTooLarge"
 	case statusCode == http.StatusUnprocessableEntity:
@@ -360,6 +368,12 @@ func classifyControlPlaneAction(method, rawPath string) string {
 	case "auth":
 		if len(parts) >= 2 && parts[1] == "tokens" {
 			return classifyCRUDAction(method, len(parts) == 2, "Tokens", "Token")
+		}
+		if len(parts) == 2 && parts[1] == "device" && method == http.MethodPost {
+			return "ControlPlane.StartDeviceLogin"
+		}
+		if len(parts) == 3 && parts[1] == "device" && parts[2] == "token" && method == http.MethodPost {
+			return "ControlPlane.ExchangeDeviceToken"
 		}
 	case "users":
 		return classifyCRUDAction(method, len(parts) == 1, "Users", "User")

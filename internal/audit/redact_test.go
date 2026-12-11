@@ -177,6 +177,9 @@ func TestSecretHelpers(t *testing.T) {
 	if !IsSecretField("setup_token") {
 		t.Errorf("IsSecretField(setup_token) = false, want true")
 	}
+	if !IsSecretField("device_code") || !IsSecretQueryParam("device_code") {
+		t.Errorf("device_code must be redacted in both structured log fields and query strings")
+	}
 
 	// Bare snowy_tok_ and snowy_setup_ tokens MUST be scrubbed even without a "Bearer " prefix.
 	rawBare := "auth failed for snowy_tok_abc123_supersecretXYZ and setup snowy_setup_oneTimeSecret999 and SNOWY_TOK_upper_secret"
