@@ -177,7 +177,15 @@ func TestEvaluatePreconditions(t *testing.T) {
 	later := sameSec.Add(time.Second)
 	past := baseTime.Add(-time.Hour)
 
-	obj := &storage.Object{ETag: "abc123", UpdatedAt: baseTime}
+	obj := &storage.Object{
+		ETag:            "abc123",
+		UpdatedAt:       baseTime,
+		Size:            4096,
+		ContentType:     "text/html; charset=utf-8",
+		ContentEncoding: "br",
+		CacheControl:    "public, max-age=300",
+		Expires:         "Wed, 21 Oct 2027 07:28:00 GMT",
+	}
 	weakObj := &storage.Object{ETag: `W/"abc123"`, UpdatedAt: baseTime}
 
 	cases := []struct {
@@ -226,10 +234,29 @@ func TestEvaluatePreconditions(t *testing.T) {
 		storagetest.AssertErrIs(t, err, tc.wantErr, tc.name)
 	}
 
-	// Verify *NotModifiedError carries ETag and LastModified metadata.
-	nmErr := storage.EvaluatePreconditions(obj, storage.Preconditions{IfNoneMatch: `W/"abc123"`}, false)
-	var notMod *storage.NotModifiedError
-	if !errors.As(nmErr, &notMod) || notMod.ETag != "abc123" || !notMod.LastModified.Equal(baseTime) {
-		t.Fatalf("NotModifiedError = %+v, want ETag=abc123 LastModified=%v", notMod, baseTime)
+	// Verify *NotModifiedError carries full validator and HTTP representation metadata
+	// on both If-None-Match and If-Modified-Since 304 results.
+	for _, nmCase := range []struct {
+		name string
+		cond storage.Preconditions
+	}{
+		{"IfNoneMatch", storage.Preconditions{IfNoneMatch: `W/"abc123"`}},
+		{"IfModifiedSince", storage.Preconditions{IfModifiedSince: &sameSec}},
+	} {
+		nmErr := storage.EvaluatePreconditions(obj, nmCase.cond, false)
+		var notMod *storage.NotModifiedError
+		if !errors.As(nmErr, &notMod) {
+			t.Fatalf("%s: err = %v, want *NotModifiedError", nmCase.name, nmErr)
+		}
+		if notMod.ETag != obj.ETag ||
+			!notMod.LastModified.Equal(baseTime) ||
+			notMod.Size != obj.Size ||
+			notMod.ContentType != obj.ContentType ||
+			notMod.ContentEncoding != obj.ContentEncoding ||
+			notMod.CacheControl != obj.CacheControl ||
+			notMod.Expires != obj.Expires {
+			t.Fatalf("%s: NotModifiedError = %+v, want ETag=%q LastModified=%v Size=%d ContentType=%q ContentEncoding=%q CacheControl=%q Expires=%q",
+				nmCase.name, notMod, obj.ETag, baseTime, obj.Size, obj.ContentType, obj.ContentEncoding, obj.CacheControl, obj.Expires)
+		}
 	}
 }

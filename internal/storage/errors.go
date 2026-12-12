@@ -258,11 +258,17 @@ func ErrorCode(err error) string {
 	return "InternalError"
 }
 
-// NotModifiedError wraps ErrNotModified with the matched object's ETag and LastModified
-// so HTTP handlers can emit RFC 9110 / S3 validator headers on 304 Not Modified responses.
+// NotModifiedError wraps ErrNotModified with the matched object's validator and
+// representation metadata so HTTP handlers can emit RFC 9110 / S3 headers on
+// 304 Not Modified responses without additional metadata queries.
 type NotModifiedError struct {
-	ETag         string
-	LastModified time.Time
+	ETag            string
+	LastModified    time.Time
+	Size            int64
+	ContentType     string
+	ContentEncoding string
+	CacheControl    string
+	Expires         string
 }
 
 func (e *NotModifiedError) Error() string {

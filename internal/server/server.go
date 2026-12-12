@@ -231,7 +231,16 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	} else {
 		srv.s3Handler = s3.NewHandler(s3Cfg)
 	}
-	srv.websiteHandler = s3.NewWebsiteHandler(s3Cfg)
+	srv.websiteHandler = s3.NewWebsiteHandler(s3.WebsiteHandlerConfig{
+		IdleTimeout:   s3Cfg.IdleTimeout,
+		RequestScheme: proxyResolver.EffectiveScheme,
+		Audit:         rt.audit,
+		Logger:        rt.logger,
+		Compression: s3.WebsiteCompressionConfig{
+			Encodings: s3.DefaultWebsiteCompressionEncodings(),
+			MinBytes:  s3.DefaultWebsiteCompressionMinBytes,
+		},
+	})
 	srv.Handler = http.HandlerFunc(srv.dispatch)
 
 	return srv, nil
