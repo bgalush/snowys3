@@ -116,12 +116,32 @@ func TestBucketGrantsCRUDAndDelegationBoundary(t *testing.T) {
 	}).AssertForbidden()
 	client.ActingAs(&bob).DeleteJSON("/snowy/api/v1/buckets/alice-bucket").AssertForbidden()
 
-	// Collaborator Bob CAN view the bucket metadata and see it in GET /buckets.
-	client.ActingAs(&bob).GetJSON("/snowy/api/v1/buckets/alice-bucket").AssertOK()
+	// Collaborator Bob CAN view the bucket metadata and his own caller_access in GET /buckets{,/bucket}
+	// without relaxing GET /buckets/{bucket}/grants.
+	client.ActingAs(&bob).GetJSON("/snowy/api/v1/buckets/alice-bucket").
+		AssertOK().
+		AssertJSONPath("caller_access.role", "collaborator").
+		AssertJSONCount("caller_access.permissions", 5).
+		AssertJSONPath("caller_access.manage_vectors", true).
+		AssertJSONPath("caller_access.view_config", false).
+		AssertJSONPath("caller_access.manage_config", false).
+		AssertJSONPath("caller_access.manage_grants", false).
+		AssertJSONPath("caller_access.delete", false)
 	client.ActingAs(&bob).GetJSON("/snowy/api/v1/buckets").
 		AssertOK().
 		AssertJSONCount("items", 1).
-		AssertJSONPath("items.0.name", "alice-bucket")
+		AssertJSONPath("items.0.name", "alice-bucket").
+		AssertJSONPath("items.0.caller_access.role", "collaborator").
+		AssertJSONPath("items.0.caller_access.manage_vectors", true)
+
+	// Auditor sees empty permissions array before receiving a grant, then read,list after grant.
+	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/buckets/alice-bucket").
+		AssertOK().
+		AssertJSONPath("caller_access.role", "auditor").
+		AssertJSONPath("caller_access.permissions", []any{}).
+		AssertJSONPath("caller_access.view_config", true).
+		AssertJSONPath("caller_access.manage_config", false).
+		AssertJSONPath("caller_access.manage_vectors", false)
 
 	// Auditor can list grants (ordered by username ASC, zero secrets) but cannot PUT or DELETE grants.
 	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/buckets/alice-bucket/grants").
@@ -139,6 +159,15 @@ func TestBucketGrantsCRUDAndDelegationBoundary(t *testing.T) {
 	client.ActingAs(&admin).PutJSON("/snowy/api/v1/buckets/alice-bucket/grants/"+auditor.Username, map[string]any{
 		"permissions": []string{"read", "list"},
 	}).AssertOK().AssertJSONPath("username", auditor.Username)
+
+	client.ActingAs(&auditor).GetJSON("/snowy/api/v1/buckets/alice-bucket").
+		AssertOK().
+		AssertJSONPath("caller_access.role", "auditor").
+		AssertJSONCount("caller_access.permissions", 2).
+		AssertJSONPath("caller_access.permissions.0", "read").
+		AssertJSONPath("caller_access.permissions.1", "list").
+		AssertJSONPath("caller_access.view_config", true).
+		AssertJSONPath("caller_access.manage_config", false)
 
 	client.ActingAs(&admin).PutJSON("/snowy/api/v1/buckets/alice-bucket/grants/"+bob.Username, map[string]any{
 		"permissions": []string{"read"},

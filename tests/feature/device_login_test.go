@@ -433,7 +433,12 @@ func TestDeviceLoginReturningUserOneClickApprovalSingleUseAndOpenAPISchemas(t *t
 	// Minted token works against authenticated Control-Plane endpoints.
 	client.WithToken(login.Token).GetJSON("/snowy/api/v1/whoami").
 		AssertOK().
-		AssertJSONPath("username", alice.Username)
+		AssertJSONPath("user.username", alice.Username).
+		AssertJSONPath("auth.type", "bearer").
+		AssertJSONPath("auth.token.token_id", tokenID).
+		AssertJSONPath("auth.token.name", "laptop-browser").
+		AssertJSONMissingPath("auth.token.token_hash").
+		AssertJSONMissingPath("user.password")
 
 	// Second CLI poll returns 410 Gone (single-use challenge wiped on pickup).
 	secondPoll := client.PostJSON("/snowy/api/v1/auth/device/token", map[string]any{

@@ -65,8 +65,17 @@ func TestProductionBootstrapTokenRedemptionAndRejection(t *testing.T) {
 	}
 
 	// Returned bearer token works immediately; second /bootstrap returns 409 Conflict.
+	var whoami actions.WhoamiResponse
 	tests.DoServerJSON(t, srv.Handler, http.MethodGet, "/snowy/api/v1/whoami", redeemed.Token, nil, nil).
-		AssertStatus(t, http.StatusOK)
+		AssertStatus(t, http.StatusOK).
+		Decode(t, &whoami)
+	if whoami.User.Username != "root-admin" || whoami.User.Role != models.RoleAdmin ||
+		whoami.Auth.Type != "bearer" || whoami.Auth.Token == nil ||
+		whoami.Auth.Token.TokenID != redeemed.TokenInfo.TokenID || whoami.Auth.Token.Name != "bootstrap" ||
+		!whoami.Capabilities.UsersManage || !whoami.Capabilities.BucketsCreate ||
+		whoami.Server.EncryptionAvailable || whoami.Server.DevMode {
+		t.Fatalf("unexpected post-bootstrap whoami response: %+v", whoami)
+	}
 	tests.DoServerJSON(t, srv.Handler, http.MethodPost, "/snowy/api/v1/bootstrap", "", nil, map[string]any{
 		"setup_token": setupToken, "username": "second-admin", "password": "another-secret-pass",
 	}).AssertStatus(t, http.StatusConflict)

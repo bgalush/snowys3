@@ -50,7 +50,11 @@ func TestBearerTokenAuthExpiryAndDisabledUser(t *testing.T) {
 	// Valid bearer tokens succeed.
 	client.WithToken(shortRes.Token).GetJSON("/snowy/api/v1/whoami").
 		AssertOK().
-		AssertJSONPath("username", alice.Username)
+		AssertJSONPath("user.username", alice.Username).
+		AssertJSONPath("auth.type", "bearer").
+		AssertJSONPath("auth.token.token_id", shortRes.TokenInfo.TokenID).
+		AssertJSONPath("auth.token.name", "short-lived").
+		AssertJSONMissingPath("auth.token.token_hash")
 
 	// Advance clock past expiry: short-lived token is rejected while permanent token remains valid.
 	client.Travel(2 * time.Hour)
@@ -80,7 +84,15 @@ func TestBearerTokenDebouncedLastUsedAt(t *testing.T) {
 	}).AssertCreated().JSON[actions.CreateTokenResult]()
 
 	// First authenticated request sets last_used_at.
-	client.WithToken(created.Token).GetJSON("/snowy/api/v1/whoami").AssertOK()
+	firstWhoami := client.WithToken(created.Token).GetJSON("/snowy/api/v1/whoami").
+		AssertOK().
+		AssertJSONPath("auth.type", "bearer").
+		AssertJSONPath("auth.token.token_id", created.TokenInfo.TokenID).
+		AssertJSONMissingPath("auth.token.token_hash").
+		JSON[actions.WhoamiResponse]()
+	if firstWhoami.Auth.Token == nil || firstWhoami.Auth.Token.LastUsedAt == nil {
+		t.Fatalf("expected auth.token.last_used_at in /whoami response, got %+v", firstWhoami.Auth)
+	}
 
 	tok1, err := model.Query[models.APIToken]().
 		WhereEq("token_id", created.TokenInfo.TokenID).
@@ -95,7 +107,10 @@ func TestBearerTokenDebouncedLastUsedAt(t *testing.T) {
 
 	// Second request within <60s must NOT rewrite last_used_at.
 	client.Travel(30 * time.Second)
-	client.WithToken(created.Token).GetJSON("/snowy/api/v1/whoami").AssertOK()
+	secondWhoami := client.WithToken(created.Token).GetJSON("/snowy/api/v1/whoami").AssertOK().JSON[actions.WhoamiResponse]()
+	if secondWhoami.Auth.Token == nil || secondWhoami.Auth.Token.LastUsedAt == nil || !secondWhoami.Auth.Token.LastUsedAt.Equal(firstUsed) {
+		t.Fatalf("expected /whoami auth.token.last_used_at to stay debounced at %v, got %+v", firstUsed, secondWhoami.Auth.Token)
+	}
 
 	tok2, err := model.Query[models.APIToken]().
 		WhereEq("token_id", created.TokenInfo.TokenID).

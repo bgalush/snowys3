@@ -13,7 +13,6 @@ import (
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/naming"
 	"github.com/bgalush/snowys3/middleware"
-	"github.com/bgalush/snowys3/models"
 )
 
 type LoginForm struct {
@@ -74,5 +73,10 @@ func Destroy(r *web.Request) *web.Response {
 
 // Show handles GET /snowy/api/v1/whoami.
 func Show(r *web.Request) *web.Response {
-	return web.JSON(r.User[models.User]())
+	res, err := actions.GetWhoami(r, r.BearerToken())
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return web.JSON(res)
 }

@@ -24,6 +24,10 @@ Every account has a kind—`human` (interactive, password and browser login allo
 - SnowyS3 always protects the last enabled `human` `admin` account: attempts to demote, disable, or delete it fail with `409 Conflict`, even if `service` admins exist.
 - When `--allow-member-bucket-create` is enabled (the default), members can create buckets and become their owner, inheriting `--default-bucket-max-bytes` and `--default-bucket-max-objects`. Owners may lower a non-zero quota on their own bucket, but only an admin can raise a quota or remove it (`0`).
 
+### Inspecting caller capabilities
+
+Clients can call `GET /snowy/api/v1/whoami` (or run `snowy whoami`) to inspect the authenticated principal, active Bearer token metadata without secrets, global Control-Plane capabilities computed from the caller's role and server flags (including `--allow-member-bucket-create` and `--metrics-public`), and non-secret server defaults such as default bucket type, quota defaults, `--default-block-public-access`, and whether a persistent `--master-key` is configured.
+
 ---
 
 ## Bearer tokens and S3 keys
@@ -66,6 +70,8 @@ snowy bucket grant set artifacts ci-bot --permissions read,write,list
 ```
 
 Only admins and the bucket owner can modify grants or delete the bucket. Collaborators with `manage` can configure bucket policies, CORS, multipart uploads, and vector indexes without being able to grant access to others.
+
+Every bucket returned by `GET /snowy/api/v1/buckets` and `GET /snowy/api/v1/buckets/{bucket}` (and shown by `snowy bucket get`) includes a `caller_access` summary reporting the caller's effective relationship to that bucket, their effective data permissions, and which bucket-level actions they are allowed to perform. This lets collaborators and auditors inspect their own access directly without relaxing grant-list restrictions or exposing other principals' grants.
 
 ### Prefix-scoped S3 keys
 
