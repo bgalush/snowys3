@@ -220,7 +220,7 @@ snowy completion uninstall
 
 | Command | Description |
 | :--- | :--- |
-| `snowy completion install [bash\|zsh\|fish\|powershell]` | Detect the active shell (or target one explicitly) and write an idempotent managed completion block or Fish autoload file (`--dry-run`, `-f`/`--file`, `--no-descriptions`, `-o`, `-q`). |
+| `snowy completion install [bash\|zsh\|fish\|powershell]` | Detect the login shell from `$SHELL` (or PowerShell environment variables; pass an explicit shell if running a different interactive session) and write an idempotent managed completion block or Fish autoload file (`--dry-run`, `-f`/`--file`, `--no-descriptions`, `-o`, `-q`). |
 | `snowy completion uninstall [bash\|zsh\|fish\|powershell]` | Remove SnowyS3's managed completion block or delete its managed Fish completion file without disturbing other lines (`--dry-run`, `-f`/`--file`, `-o`, `-q`). |
 | `snowy completion <bash\|zsh\|fish\|powershell>` | Print the raw completion script to stdout for manual or declarative setups (`--no-descriptions`). |
 

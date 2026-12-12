@@ -126,6 +126,9 @@ func newCompletionInstallCmd() *cobra.Command {
 		Short: "Install completions into your shell configuration",
 		Long: "Automatically configure shell completions for your active shell or an explicit\n" +
 			"target shell (bash, zsh, fish, or powershell).\n\n" +
+			"When no shell is specified, SnowyS3 detects your login shell from $SHELL (or\n" +
+			"PowerShell environment variables). If you are running a different interactive\n" +
+			"shell than $SHELL, pass bash, zsh, fish, or powershell explicitly.\n\n" +
 			"For bash, zsh, and powershell, SnowyS3 appends an idempotent managed block\n" +
 			"to your shell configuration file (~/.bashrc or ~/.bash_profile, ${ZDOTDIR:-~}/.zshrc,\n" +
 			"or your PowerShell profile). For fish, SnowyS3 writes a managed autoload file\n" +
@@ -163,8 +166,10 @@ func newCompletionUninstallCmd() *cobra.Command {
 		Short: "Remove installed completions from shell configuration",
 		Long: "Remove SnowyS3's managed shell completion block from your shell configuration\n" +
 			"file, or delete the managed fish completion file, leaving all other lines untouched.\n\n" +
-			"Auto-detects your active shell when no shell argument is provided. Pass --dry-run\n" +
-			"to preview removal without modifying files, or --file to target a custom path.",
+			"When no shell is specified, SnowyS3 detects your login shell from $SHELL (or\n" +
+			"PowerShell environment variables); pass bash, zsh, fish, or powershell explicitly\n" +
+			"if your current session differs from $SHELL. Pass --dry-run to preview removal\n" +
+			"without modifying files, or --file to target a custom path.",
 		Example: "  # Remove completions from your active shell\n" +
 			"  snowy completion uninstall\n\n" +
 			"  # Preview removal without modifying any files\n" +
@@ -233,19 +238,19 @@ func runCompletionInstall(cmd *cobra.Command, args []string, opts completionInst
 		return err
 	}
 
-	existing, exists, err := readShellConfigFile(target.Path)
+	snap, err := readShellConfigFile(target.Path)
 	if err != nil {
 		return err
 	}
 
-	updated, status, note, err := planManagedBlockInstall(existing, exists, block, shell, target)
+	updated, status, note, err := planManagedBlockInstall(snap, block, shell, target)
 	if err != nil {
 		return err
 	}
 	changed := status == "installed" || status == "updated"
 
 	if changed && !opts.dryRun {
-		if err := writeShellConfigFile(target.Path, []byte(updated), shell); err != nil {
+		if err := writeShellConfigFile(target.Path, []byte(updated), shell, "install", snap); err != nil {
 			return err
 		}
 	}
@@ -286,18 +291,18 @@ func runCompletionUninstall(cmd *cobra.Command, args []string, opts completionUn
 		return err
 	}
 
-	target, exists, plan, err := selectUninstallTarget(candidates, shell)
+	target, snap, plan, err := selectUninstallTarget(candidates, shell)
 	if err != nil {
 		return err
 	}
 
 	if plan.changed && !opts.dryRun {
 		if plan.removeFile {
-			if err := removeShellConfigFile(target.Path); err != nil {
+			if err := removeShellConfigFile(target.Path, snap); err != nil {
 				return err
 			}
-		} else if exists {
-			if err := writeShellConfigFile(target.Path, []byte(plan.updated), shell); err != nil {
+		} else if snap.exists {
+			if err := writeShellConfigFile(target.Path, []byte(plan.updated), shell, "uninstall", snap); err != nil {
 				return err
 			}
 		}
@@ -592,17 +597,29 @@ func buildCompletionManagedBlock(root *cobra.Command, shell string, kind complet
 	return completionMarkerStart + "\n" + body + "\n" + completionMarkerEnd, nil
 }
 
+type shellLine struct {
+	text string
+	eol  string
+}
+
+type shellConfigSnapshot struct {
+	content   string
+	exists    bool
+	isSymlink bool
+	info      os.FileInfo
+}
+
 type managedBlockSpan struct {
 	found    bool
 	startIdx int
 	endIdx   int
 }
 
-func findManagedBlock(lines []string, path string) (managedBlockSpan, error) {
+func findManagedBlock(lines []shellLine, path string) (managedBlockSpan, error) {
 	startIdx := -1
 	endIdx := -1
 	for i, line := range lines {
-		switch strings.TrimSpace(line) {
+		switch strings.TrimSpace(line.text) {
 		case completionMarkerStart:
 			if startIdx >= 0 {
 				return managedBlockSpan{}, fmt.Errorf("multiple snowy completion start markers found in %s; remove duplicate markers manually and retry", path)
@@ -624,34 +641,68 @@ func findManagedBlock(lines []string, path string) (managedBlockSpan, error) {
 	return managedBlockSpan{found: true, startIdx: startIdx, endIdx: endIdx}, nil
 }
 
-func splitNormalizedLines(content string) (lines []string, crlf bool) {
-	crlf = strings.Contains(content, "\r\n")
-	norm := strings.ReplaceAll(content, "\r\n", "\n")
-	trimmed := strings.TrimSuffix(norm, "\n")
-	if trimmed == "" {
-		return nil, crlf
+func parseShellLines(content string) (lines []shellLine, defaultEOL string) {
+	crlfCount := 0
+	lfCount := 0
+	rest := content
+	for rest != "" {
+		nl := strings.IndexByte(rest, '\n')
+		if nl < 0 {
+			lines = append(lines, shellLine{text: rest, eol: ""})
+			break
+		}
+		if nl > 0 && rest[nl-1] == '\r' {
+			lines = append(lines, shellLine{text: rest[:nl-1], eol: "\r\n"})
+			crlfCount++
+		} else {
+			lines = append(lines, shellLine{text: rest[:nl], eol: "\n"})
+			lfCount++
+		}
+		rest = rest[nl+1:]
 	}
-	return strings.Split(trimmed, "\n"), crlf
+	defaultEOL = "\n"
+	if crlfCount > lfCount {
+		defaultEOL = "\r\n"
+	}
+	return lines, defaultEOL
 }
 
-func joinNormalizedLines(lines []string, crlf bool) string {
-	if len(lines) == 0 {
-		return ""
+func makeShellLines(texts []string, eol string) []shellLine {
+	out := make([]shellLine, len(texts))
+	for i, t := range texts {
+		out[i] = shellLine{text: t, eol: eol}
 	}
-	sep := "\n"
-	if crlf {
-		sep = "\r\n"
-	}
-	return strings.Join(lines, sep) + sep
+	return out
 }
 
-func planManagedBlockInstall(existing string, exists bool, block, shell string, target completionTarget) (updated, status, note string, err error) {
-	blockLines := strings.Split(block, "\n")
-	if !exists || strings.TrimSpace(existing) == "" {
-		return joinNormalizedLines(blockLines, false), "installed", "", nil
+func joinShellLines(lines []shellLine) string {
+	var b strings.Builder
+	for _, line := range lines {
+		b.WriteString(line.text)
+		b.WriteString(line.eol)
+	}
+	return b.String()
+}
+
+func shellLineTextsEqual(lines []shellLine, texts []string) bool {
+	if len(lines) != len(texts) {
+		return false
+	}
+	for i := range lines {
+		if lines[i].text != texts[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func planManagedBlockInstall(snap shellConfigSnapshot, block, shell string, target completionTarget) (updated, status, note string, err error) {
+	blockTexts := strings.Split(block, "\n")
+	if !snap.exists || strings.TrimSpace(snap.content) == "" {
+		return joinShellLines(makeShellLines(blockTexts, "\n")), "installed", "", nil
 	}
 
-	lines, crlf := splitNormalizedLines(existing)
+	lines, defaultEOL := parseShellLines(snap.content)
 	span, err := findManagedBlock(lines, target.Path)
 	if err != nil {
 		return "", "", "", err
@@ -659,27 +710,34 @@ func planManagedBlockInstall(existing string, exists bool, block, shell string, 
 
 	if span.found {
 		existingBlock := lines[span.startIdx : span.endIdx+1]
-		if slices.Equal(existingBlock, blockLines) {
-			return existing, "unchanged", "already installed", nil
+		if shellLineTextsEqual(existingBlock, blockTexts) {
+			return snap.content, "unchanged", "already installed", nil
 		}
-		out := make([]string, 0, len(lines)-len(existingBlock)+len(blockLines))
+		blockLines := makeShellLines(blockTexts, defaultEOL)
+		out := make([]shellLine, 0, len(lines)-len(existingBlock)+len(blockLines))
 		out = append(out, lines[:span.startIdx]...)
 		out = append(out, blockLines...)
 		out = append(out, lines[span.endIdx+1:]...)
-		return joinNormalizedLines(out, crlf), "updated", "", nil
+		return joinShellLines(out), "updated", "", nil
 	}
 
 	if hasManualCompletionHook(lines, shell, target.Kind) {
-		return existing, "unchanged", "manual snowy completion configuration already present", nil
+		return snap.content, "unchanged", "manual snowy completion configuration already present", nil
 	}
 
-	out := make([]string, 0, len(lines)+1+len(blockLines))
+	blockLines := makeShellLines(blockTexts, defaultEOL)
+	out := make([]shellLine, 0, len(lines)+1+len(blockLines))
 	out = append(out, lines...)
-	if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
-		out = append(out, "")
+	if len(out) > 0 {
+		if out[len(out)-1].eol == "" {
+			out[len(out)-1].eol = defaultEOL
+		}
+		if strings.TrimSpace(out[len(out)-1].text) != "" {
+			out = append(out, shellLine{text: "", eol: defaultEOL})
+		}
 	}
 	out = append(out, blockLines...)
-	return joinNormalizedLines(out, crlf), "installed", "", nil
+	return joinShellLines(out), "installed", "", nil
 }
 
 type uninstallPlan struct {
@@ -691,15 +749,15 @@ type uninstallPlan struct {
 	hasManual  bool
 }
 
-func planManagedBlockUninstall(existing string, exists bool, shell string, target completionTarget) (uninstallPlan, error) {
-	if !exists {
+func planManagedBlockUninstall(snap shellConfigSnapshot, shell string, target completionTarget) (uninstallPlan, error) {
+	if !snap.exists {
 		return uninstallPlan{
 			status: "unchanged",
 			note:   "no managed snowy completion block found",
 		}, nil
 	}
 
-	lines, crlf := splitNormalizedLines(existing)
+	lines, _ := parseShellLines(snap.content)
 	span, err := findManagedBlock(lines, target.Path)
 	if err != nil {
 		return uninstallPlan{}, err
@@ -718,31 +776,31 @@ func planManagedBlockUninstall(existing string, exists bool, shell string, targe
 		}, nil
 	}
 
-	before := append([]string(nil), lines[:span.startIdx]...)
-	after := append([]string(nil), lines[span.endIdx+1:]...)
+	before := append([]shellLine(nil), lines[:span.startIdx]...)
+	after := append([]shellLine(nil), lines[span.endIdx+1:]...)
 
 	// Trim the single blank separator line that install inserted when appending.
-	if len(before) > 0 && strings.TrimSpace(before[len(before)-1]) == "" {
-		if len(after) == 0 || strings.TrimSpace(after[0]) == "" {
+	if len(before) > 0 && strings.TrimSpace(before[len(before)-1].text) == "" {
+		if len(after) == 0 || strings.TrimSpace(after[0].text) == "" {
 			before = before[:len(before)-1]
 		}
-	} else if len(before) == 0 && len(after) > 0 && strings.TrimSpace(after[0]) == "" {
+	} else if len(before) == 0 && len(after) > 0 && strings.TrimSpace(after[0].text) == "" {
 		after = after[1:]
 	}
 
-	remaining := make([]string, 0, len(before)+len(after))
+	remaining := make([]shellLine, 0, len(before)+len(after))
 	remaining = append(remaining, before...)
 	remaining = append(remaining, after...)
 
 	allBlank := true
 	for _, line := range remaining {
-		if strings.TrimSpace(line) != "" {
+		if strings.TrimSpace(line.text) != "" {
 			allBlank = false
 			break
 		}
 	}
 	if allBlank {
-		removeFile := target.Kind == completionTargetFile
+		removeFile := target.Kind == completionTargetFile && !snap.isSymlink
 		return uninstallPlan{
 			updated:    "",
 			status:     "uninstalled",
@@ -752,51 +810,63 @@ func planManagedBlockUninstall(existing string, exists bool, shell string, targe
 	}
 
 	return uninstallPlan{
-		updated: joinNormalizedLines(remaining, crlf),
+		updated: joinShellLines(remaining),
 		status:  "uninstalled",
 		changed: true,
 	}, nil
 }
 
-func selectUninstallTarget(candidates []completionTarget, shell string) (completionTarget, bool, uninstallPlan, error) {
+func selectUninstallTarget(candidates []completionTarget, shell string) (completionTarget, shellConfigSnapshot, uninstallPlan, error) {
+	var firstErr error
 	var manualMatch *struct {
 		target completionTarget
+		snap   shellConfigSnapshot
 		plan   uninstallPlan
 	}
 
 	for _, cand := range candidates {
-		existing, exists, err := readShellConfigFile(cand.Path)
+		snap, err := readShellConfigFile(cand.Path)
 		if err != nil {
-			return completionTarget{}, false, uninstallPlan{}, err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
-		plan, err := planManagedBlockUninstall(existing, exists, shell, cand)
+		plan, err := planManagedBlockUninstall(snap, shell, cand)
 		if err != nil {
-			return completionTarget{}, false, uninstallPlan{}, err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		if plan.changed {
-			return cand, exists, plan, nil
+			return cand, snap, plan, nil
 		}
 		if plan.hasManual && manualMatch == nil {
 			manualMatch = &struct {
 				target completionTarget
+				snap   shellConfigSnapshot
 				plan   uninstallPlan
-			}{target: cand, plan: plan}
+			}{target: cand, snap: snap, plan: plan}
 		}
 	}
 
-	if manualMatch != nil {
-		return manualMatch.target, true, manualMatch.plan, nil
+	if firstErr != nil {
+		return completionTarget{}, shellConfigSnapshot{}, uninstallPlan{}, firstErr
 	}
-	return candidates[0], false, uninstallPlan{
+	if manualMatch != nil {
+		return manualMatch.target, manualMatch.snap, manualMatch.plan, nil
+	}
+	return candidates[0], shellConfigSnapshot{}, uninstallPlan{
 		status: "unchanged",
 		note:   "no managed snowy completion block found",
 	}, nil
 }
 
-func hasManualCompletionHook(lines []string, shell string, kind completionTargetKind) bool {
+func hasManualCompletionHook(lines []shellLine, shell string, kind completionTargetKind) bool {
 	needle := "snowy completion " + shell
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
+		trimmed := strings.TrimSpace(line.text)
 		if trimmed == "" {
 			continue
 		}
@@ -838,26 +908,51 @@ func isWordByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-func readShellConfigFile(path string) (string, bool, error) {
+func readShellConfigFile(path string) (shellConfigSnapshot, error) {
+	isSymlink := false
+	if linfo, lerr := os.Lstat(path); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		isSymlink = true
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			// Also check if path is a dangling symlink (Stat returns ErrNotExist, Lstat succeeds).
-			if linfo, lerr := os.Lstat(path); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
-				return "", false, nil
-			}
-			return "", false, nil
+			return shellConfigSnapshot{exists: false, isSymlink: isSymlink}, nil
 		}
-		return "", false, fmt.Errorf("stat %s: %w", path, err)
+		return shellConfigSnapshot{}, fmt.Errorf("stat %s: %w", path, err)
 	}
 	if info.IsDir() {
-		return "", false, usageErrorf("target path %s is a directory", path)
+		return shellConfigSnapshot{}, usageErrorf("target path %s is a directory", path)
 	}
 	raw, err := os.ReadFile(filepath.Clean(path)) //nolint:gosec // G304: user shell config path
 	if err != nil {
-		return "", false, fmt.Errorf("read %s: %w", path, err)
+		return shellConfigSnapshot{}, fmt.Errorf("read %s: %w", path, err)
 	}
-	return string(raw), true, nil
+	return shellConfigSnapshot{
+		content:   string(raw),
+		exists:    true,
+		isSymlink: isSymlink,
+		info:      info,
+	}, nil
+}
+
+func verifySnapshotUnchanged(targetPath string, snap shellConfigSnapshot) error {
+	cur, err := os.Stat(targetPath)
+	if !snap.exists {
+		if err == nil {
+			return conflictErrorf("%s was created concurrently; re-run the command", targetPath)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("stat %s: %w", targetPath, err)
+		}
+		return nil
+	}
+	if err != nil {
+		return conflictErrorf("%s changed concurrently (%v); re-run the command", targetPath, err)
+	}
+	if snap.info != nil && (!os.SameFile(snap.info, cur) || snap.info.Size() != cur.Size() || !snap.info.ModTime().Equal(cur.ModTime())) {
+		return conflictErrorf("%s was modified concurrently; re-run the command", targetPath)
+	}
+	return nil
 }
 
 func resolveWriteDestination(path string) (targetPath string, perm os.FileMode, exists bool, err error) {
@@ -900,22 +995,22 @@ func resolveWriteDestination(path string) (targetPath string, perm os.FileMode, 
 	return path, linfo.Mode().Perm(), true, nil
 }
 
-func writeShellConfigFile(path string, data []byte, shell string) error {
+func writeShellConfigFile(path string, data []byte, shell, action string, snap shellConfigSnapshot) error {
 	targetPath, perm, exists, err := resolveWriteDestination(path)
 	if err != nil {
 		return err
 	}
 	if exists && perm&0o200 == 0 {
-		return wrapShellWriteError(path, shell, os.ErrPermission)
+		return wrapShellWriteError(path, shell, action, os.ErrPermission)
 	}
 	dir := filepath.Dir(targetPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // G301: standard user shell config directory permissions
-		return wrapShellWriteError(path, shell, fmt.Errorf("create directory %s: %w", dir, err))
+		return wrapShellWriteError(path, shell, action, fmt.Errorf("create directory %s: %w", dir, err))
 	}
 
 	tmp, err := os.CreateTemp(dir, ".snowy-completion-*.tmp")
 	if err != nil {
-		return wrapShellWriteError(path, shell, err)
+		return wrapShellWriteError(path, shell, action, err)
 	}
 	tmpPath := tmp.Name()
 	cleanup := true
@@ -927,35 +1022,44 @@ func writeShellConfigFile(path string, data []byte, shell string) error {
 
 	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
-		return wrapShellWriteError(path, shell, err)
+		return wrapShellWriteError(path, shell, action, err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return wrapShellWriteError(path, shell, err)
+		return wrapShellWriteError(path, shell, action, err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return wrapShellWriteError(path, shell, err)
+		return wrapShellWriteError(path, shell, action, err)
 	}
 	if err := tmp.Close(); err != nil {
-		return wrapShellWriteError(path, shell, err)
+		return wrapShellWriteError(path, shell, action, err)
+	}
+	if err := verifySnapshotUnchanged(targetPath, snap); err != nil {
+		return err
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
-		return wrapShellWriteError(path, shell, err)
+		return wrapShellWriteError(path, shell, action, err)
 	}
 	cleanup = false
 	return nil
 }
 
-func removeShellConfigFile(path string) error {
+func removeShellConfigFile(path string, snap shellConfigSnapshot) error {
+	if err := verifySnapshotUnchanged(path, snap); err != nil {
+		return err
+	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
 	}
 	return nil
 }
 
-func wrapShellWriteError(path, shell string, err error) error {
+func wrapShellWriteError(path, shell, action string, err error) error {
 	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS) {
+		if action == "uninstall" {
+			return fmt.Errorf("write %s: %w (if your shell config is read-only or declaratively managed, remove the snowy completion block from your configuration source manually)", path, err)
+		}
 		return fmt.Errorf("write %s: %w (if your shell config is read-only or declaratively managed, load completions manually with `snowy completion %s`)", path, err, shell)
 	}
 	return fmt.Errorf("write %s: %w", path, err)

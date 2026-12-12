@@ -335,6 +335,68 @@ func TestCompletionInstallPreservesSymlinkPermissionsAndSurroundingLines(t *test
 		t.Fatalf("uninstall through symlink failed: %+v", un)
 	}
 	assertReadFileEquals(t, realRC, initial)
+
+	// Symlinked fish completion file keeps symlink intact and clears target dotfile on uninstall.
+	realFish := filepath.Join(dotfiles, "snowy.fish")
+	if err := os.WriteFile(realFish, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fishLinkDir := filepath.Join(home, "xdg", "fish", "completions")
+	if err := os.MkdirAll(fishLinkDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fishLink := filepath.Join(fishLinkDir, "snowy.fish")
+	if err := os.Symlink(realFish, fishLink); err != nil {
+		t.Fatal(err)
+	}
+	fishCtx := completionEnvCtx(map[string]string{
+		"HOME":            home,
+		"XDG_CONFIG_HOME": filepath.Join(home, "xdg"),
+		"SHELL":           "/usr/bin/fish",
+	})
+	if res := execCLIWithCtx(fishCtx, nil, "completion", "install"); res.Code != ExitOK {
+		t.Fatalf("fish symlink install failed: %+v", res)
+	}
+	fishUn := decodeUninstallResult(t, execCLIWithCtx(fishCtx, nil, "completion", "uninstall", "-o", "json"), "fish symlink uninstall")
+	if fishUn.Status != "uninstalled" || !fishUn.Changed || fishUn.RemovedFile {
+		t.Fatalf("fish symlink uninstall = %+v, want uninstalled with removed_file=false", fishUn)
+	}
+	if flinfo, err := os.Lstat(fishLink); err != nil || flinfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected fish symlink %s to remain intact, lstat=(%v, %v)", fishLink, flinfo, err)
+	}
+	assertReadFileEquals(t, realFish, "")
+}
+
+func TestCompletionInstallPreservesMixedLineEndings(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	rc := filepath.Join(home, ".bashrc")
+	// Mostly LF POSIX rc file with one accidental CRLF line.
+	mixed := "export A=1\nexport B=2\r\nexport C=3\n"
+	if err := os.WriteFile(rc, []byte(mixed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := completionEnvCtx(map[string]string{"HOME": home, "SHELL": "/bin/bash"})
+
+	if res := execCLIWithCtx(ctx, nil, "completion", "install", "bash", "--file", rc); res.Code != ExitOK {
+		t.Fatalf("install mixed EOL: %+v", res)
+	}
+	afterInstall, err := os.ReadFile(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(afterInstall), mixed+"\n"+completionMarkerStart+"\n") {
+		t.Fatalf("mixed EOL file was rewritten unexpectedly:\n%q", string(afterInstall))
+	}
+	if strings.Contains(string(afterInstall), "export A=1\r\n") || strings.Contains(string(afterInstall), completionMarkerStart+"\r\n") {
+		t.Fatalf("LF lines or inserted block were converted to CRLF:\n%q", string(afterInstall))
+	}
+
+	if res := execCLIWithCtx(ctx, nil, "completion", "uninstall", "bash", "--file", rc); res.Code != ExitOK {
+		t.Fatalf("uninstall mixed EOL: %+v", res)
+	}
+	assertReadFileEquals(t, rc, mixed)
 }
 
 func TestCompletionInstallPreservesCRLFAndManualHooks(t *testing.T) {
@@ -385,7 +447,7 @@ func TestCompletionInstallPreservesCRLFAndManualHooks(t *testing.T) {
 	}
 }
 
-func TestCompletionInstallSafetyGuardsAndFallbackUninstall(t *testing.T) {
+func TestCompletionInstallSafetyGuards(t *testing.T) {
 	t.Parallel()
 
 	home := t.TempDir()
@@ -422,9 +484,33 @@ func TestCompletionInstallSafetyGuardsAndFallbackUninstall(t *testing.T) {
 		if roRes.Code == ExitOK || !strings.Contains(roRes.Stderr, "snowy completion zsh") {
 			t.Fatalf("read-only install = %+v, want error with manual completion hint", roRes)
 		}
-	}
 
-	// macOS Bash uninstall locates managed block in fallback ~/.bash_profile.
+		// Read-only uninstall error must advise manual removal, not loading completions.
+		roUnRC := filepath.Join(home, "readonly-uninstall.zshrc")
+		zBlock, err := buildCompletionManagedBlock(NewRootCmd(strings.NewReader(""), io.Discard, io.Discard), "zsh", completionTargetRC, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(roUnRC, []byte("export A=1\n\n"+zBlock+"\n"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		roUnRes := execCLIWithCtx(ctx, nil, "completion", "uninstall", "zsh", "--file", roUnRC)
+		if roUnRes.Code == ExitOK || strings.Contains(roUnRes.Stderr, "load completions manually") || !strings.Contains(roUnRes.Stderr, "remove the snowy completion block") {
+			t.Fatalf("read-only uninstall = %+v, want manual removal hint", roUnRes)
+		}
+	}
+}
+
+func TestCompletionUninstallFallbackAndConcurrentModification(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+
+	// macOS Bash uninstall locates managed block in fallback ~/.bash_profile even when ~/.bashrc has malformed markers.
+	bashrc := filepath.Join(home, ".bashrc")
+	if err := os.WriteFile(bashrc, []byte(completionMarkerStart+"\n# unclosed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	bashProfile := filepath.Join(home, ".bash_profile")
 	block, err := buildCompletionManagedBlock(NewRootCmd(strings.NewReader(""), io.Discard, io.Discard), "bash", completionTargetRC, false)
 	if err != nil {
@@ -434,13 +520,31 @@ func TestCompletionInstallSafetyGuardsAndFallbackUninstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidates, err := resolveCompletionUninstallTargets("bash", "", false, mapEnvLookup(map[string]string{"HOME": home}), "darwin")
-	if err != nil || candidates[0].Path != filepath.Join(home, ".bashrc") {
+	if err != nil || candidates[0].Path != bashrc {
 		t.Fatalf("darwin uninstall candidates = (%+v, %v)", candidates, err)
 	}
 	target, _, plan, err := selectUninstallTarget(candidates, "bash")
 	if err != nil || !plan.changed || target.Path != bashProfile {
 		t.Fatalf("selectUninstallTarget = (%+v, %+v, %v), want %s changed", target, plan, err, bashProfile)
 	}
+
+	// Concurrent modification between read and write fails with ExitConflict without clobbering.
+	raceRC := filepath.Join(home, "race.zshrc")
+	if err := os.WriteFile(raceRC, []byte("export A=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := readShellConfigFile(raceRC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(raceRC, []byte("export A=1\nexport CONCURRENT=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeErr := writeShellConfigFile(raceRC, []byte("clobber\n"), "zsh", "install", snap)
+	if writeErr == nil || classifyError(writeErr).ExitCode != ExitConflict {
+		t.Fatalf("concurrent write error = %v, want ExitConflict", writeErr)
+	}
+	assertReadFileEquals(t, raceRC, "export A=1\nexport CONCURRENT=2\n")
 }
 
 func TestCompletionInstallOutputsCompletionsAndFishConfigFile(t *testing.T) {
