@@ -524,6 +524,7 @@ func TestBucketsCallerAccessMatrixAcrossEndpointsAndOwnershipTransfer(t *testing
 	collabMgr := client.Create(factories.User, func(u *models.User) { u.Username = "ca-collab-mgr" })
 	auditorEmpty := client.Create(factories.Auditor, func(u *models.User) { u.Username = "ca-auditor-empty" })
 	auditorGranted := client.Create(factories.Auditor, func(u *models.User) { u.Username = "ca-auditor-granted" })
+	auditorMgr := client.Create(factories.Auditor, func(u *models.User) { u.Username = "ca-auditor-mgr" })
 
 	wantAdmin := actions.BucketCallerAccess{
 		Role:          "admin",
@@ -568,6 +569,12 @@ func TestBucketsCallerAccessMatrixAcrossEndpointsAndOwnershipTransfer(t *testing
 		Permissions: []models.GrantPermission{models.PermRead, models.PermList},
 		ViewConfig:  true,
 	}
+	wantAuditorMgr := actions.BucketCallerAccess{
+		Role:          "auditor",
+		Permissions:   []models.GrantPermission{models.PermRead, models.PermList, models.PermManage},
+		ViewConfig:    true,
+		ManageVectors: true,
+	}
 
 	// POST /buckets returns caller_access for both admin and owning member.
 	adminCreated := client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{
@@ -589,6 +596,9 @@ func TestBucketsCallerAccessMatrixAcrossEndpointsAndOwnershipTransfer(t *testing
 	}).AssertOK()
 	client.ActingAs(&admin).PutJSON("/snowy/api/v1/buckets/ca-shared/grants/"+auditorGranted.Username, map[string]any{
 		"permissions": []string{"list", "read"},
+	}).AssertOK()
+	client.ActingAs(&admin).PutJSON("/snowy/api/v1/buckets/ca-shared/grants/"+auditorMgr.Username, map[string]any{
+		"permissions": []string{"manage", "list", "read"},
 	}).AssertOK()
 
 	findBucketInPage := func(t *testing.T, items []actions.Bucket, name string) actions.Bucket {
@@ -613,6 +623,7 @@ func TestBucketsCallerAccessMatrixAcrossEndpointsAndOwnershipTransfer(t *testing
 		{"collab read,list,manage", &collabMgr, wantCollabMgr},
 		{"auditor ungranted", &auditorEmpty, wantAuditorEmpty},
 		{"auditor granted", &auditorGranted, wantAuditorGranted},
+		{"auditor manage", &auditorMgr, wantAuditorMgr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// GET /buckets/{bucket}
@@ -646,6 +657,12 @@ func TestBucketsCallerAccessMatrixAcrossEndpointsAndOwnershipTransfer(t *testing
 	client.ActingAs(&collabMgr).PostJSON("/snowy/api/v1/buckets/ca-shared/vectors/indexes", map[string]any{
 		"name": "collab-idx", "dimension": 3, "distance_metric": "cosine",
 	}).AssertCreated()
+	client.ActingAs(&auditorMgr).PostJSON("/snowy/api/v1/buckets/ca-shared/vectors/indexes", map[string]any{
+		"name": "auditor-idx", "dimension": 3, "distance_metric": "cosine",
+	}).AssertCreated()
+	client.ActingAs(&auditorMgr).PatchJSON("/snowy/api/v1/buckets/ca-shared", map[string]any{
+		"anonymous_access": "download",
+	}).AssertForbidden()
 
 	// PATCH /buckets/{bucket} no-op and metadata update return populated caller_access.
 	noopPatched := client.ActingAs(&owner).PatchJSON("/snowy/api/v1/buckets/ca-shared", map[string]any{}).

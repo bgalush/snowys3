@@ -289,6 +289,9 @@ func TestReservedSnowyS3ErrorsAndControlPlanePassThrough(t *testing.T) {
 			if rec.Code != tc.wantCode {
 				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tc.wantCode, rec.Body.String())
 			}
+			if tc.wantCode == http.StatusBadRequest && rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+				t.Fatalf("reserved /snowy S3 error X-Content-Type-Options = %q, want nosniff", rec.Header().Get("X-Content-Type-Options"))
+			}
 			if tc.wantXML && !strings.Contains(rec.Body.String(), "<Code>InvalidBucketName</Code>") {
 				t.Fatalf("expected InvalidBucketName XML, got %q", rec.Body.String())
 			}

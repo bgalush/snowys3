@@ -451,12 +451,21 @@ func startMockKeyGrantFilterServer(t *testing.T) *httptest.Server {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
 		case "/snowy/api/v1/whoami":
-			role := "member"
-			if auth == "Bearer tok-admin-empty" {
-				role = "admin"
+			user := apiUser{ID: 1, Username: "collab", Kind: "human", Role: "member"}
+			switch auth {
+			case "Bearer tok-auditor":
+				user = apiUser{ID: 2, Username: "auditor", Kind: "human", Role: "auditor"}
+			case "Bearer tok-admin", "Bearer tok-admin-empty":
+				user = apiUser{ID: 3, Username: "admin", Kind: "human", Role: "admin"}
+			case "Bearer tok-member-empty":
+				user = apiUser{ID: 4, Username: "member", Kind: "human", Role: "member"}
+			case "Bearer tok-collab":
+			default:
+				w.WriteHeader(http.StatusUnauthorized)
+				return
 			}
 			_ = json.NewEncoder(w).Encode(apiWhoamiResponse{
-				User: apiUser{ID: 1, Username: role, Kind: "human", Role: role},
+				User: user,
 				Auth: apiWhoamiAuth{Type: "bearer"},
 			})
 		default:
@@ -555,6 +564,36 @@ func TestCompleteKeyGrantsCallerAccessFiltering(t *testing.T) {
 	admWild, _ := runComplete(t, "tok-admin", "create", "bob-key", userBob, "*:")
 	if !slices.Equal(admWild, []string{"*:read", "*:write", "*:delete", "*:list", "*:manage"}) {
 		t.Fatalf("admin --user bob *: = %v", admWild)
+	}
+
+	// 4. Member passing --user=<self> stays filtered; non-admin passing --user=<other> is denied;
+	// and restricted action completion fails closed on auth/fetch errors (never falls back to all 5).
+	selfRoot, _ := runComplete(t, "tok-collab", "create", "self-key", []string{"--user", "collab"}, "")
+	assertNoCandidateWithPrefix(t, selfRoot, "no-access:")
+	selfPerms, _ := runComplete(t, "tok-collab", "create", "self-key", []string{"--user", "collab"}, "shared:")
+	if !slices.Equal(selfPerms, []string{"shared:read", "shared:list"}) {
+		t.Fatalf("collab --user collab shared: = %v, want [shared:read shared:list]", selfPerms)
+	}
+
+	otherRoot, _ := runComplete(t, "tok-collab", "create", "other-key", userBob, "")
+	if len(otherRoot) != 0 {
+		t.Fatalf("non-admin --user bob root = %v, want empty (denied)", otherRoot)
+	}
+	otherPerms, _ := runComplete(t, "tok-collab", "create", "other-key", userBob, "shared:")
+	if len(otherPerms) != 0 {
+		t.Fatalf("non-admin --user bob shared: = %v, want empty (denied)", otherPerms)
+	}
+
+	failClosedPerms, _ := runComplete(t, "tok-invalid", "create", "my-key", nil, "shared:")
+	if len(failClosedPerms) != 0 {
+		t.Fatalf("restricted action completion on 401 = %v, want empty (fail closed)", failClosedPerms)
+	}
+	unauthRes := execCLI(nil, "__complete", "key", "create", "my-key", "--grants", "shared:")
+	if unauthRes.Code != ExitOK {
+		t.Fatalf("unauthenticated __complete failed (%d): %s", unauthRes.Code, unauthRes.Stderr)
+	}
+	if unauthPerms, _ := parseCompleteOutput(t, unauthRes.Stdout); len(unauthPerms) != 0 {
+		t.Fatalf("unauthenticated restricted action completion = %v, want empty (fail closed)", unauthPerms)
 	}
 }
 

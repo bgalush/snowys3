@@ -679,7 +679,7 @@ func computeBucketCallerAccess(user *models.User, b storage.Bucket, grantedPerms
 			ViewConfig:    true,
 			ManageConfig:  false,
 			ManageGrants:  false,
-			ManageVectors: false,
+			ManageVectors: grantedPerms[models.PermManage],
 			RaiseQuota:    false,
 			TransferOwner: false,
 			Scan:          false,

@@ -274,6 +274,7 @@ func WriteError(w http.ResponseWriter, r *http.Request, apiErr *APIError, reques
 		reqID = NewRequestID()
 	}
 	w.Header().Set("x-amz-request-id", reqID)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	if normalized.Status == http.StatusNotModified {
 		var nmErr *storage.NotModifiedError

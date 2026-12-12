@@ -618,35 +618,81 @@ func allowedGrantPermissionsForTarget(ctx context.Context, client *ControlPlaneC
 	return nil
 }
 
-func completeKeyGrantActions(cmd *cobra.Command, entryPrefix, target, actionsRaw string, unrestricted bool) ([]string, cobra.ShellCompDirective) {
-	perms := allGrantPermissions
-	if !unrestricted {
-		if ctx, cancel, client, ok := completionClient(cmd); ok {
-			defer cancel()
-			if buckets, err := listCompletionPage[apiBucket](ctx, client, "/snowy/api/v1/buckets"); err == nil {
-				perms = allowedGrantPermissionsForTarget(ctx, client, buckets, target)
-			}
+type grantCompletionMode int
+
+const (
+	grantCompletionRestricted grantCompletionMode = iota
+	grantCompletionUnrestricted
+	grantCompletionDenied
+)
+
+func resolveKeyGrantCompletionMode(ctx context.Context, client *ControlPlaneClient, targetUser string) grantCompletionMode {
+	targetUser = strings.TrimSpace(targetUser)
+	if targetUser == "" {
+		return grantCompletionRestricted
+	}
+	if client == nil {
+		return grantCompletionDenied
+	}
+	var whoami apiWhoamiResponse
+	if _, err := client.DoJSON(ctx, http.MethodGet, "/snowy/api/v1/whoami", nil, &whoami); err != nil {
+		return grantCompletionDenied
+	}
+	if strings.EqualFold(strings.TrimSpace(whoami.User.Username), targetUser) {
+		return grantCompletionRestricted
+	}
+	if strings.EqualFold(strings.TrimSpace(whoami.User.Role), "admin") {
+		return grantCompletionUnrestricted
+	}
+	return grantCompletionDenied
+}
+
+func completeKeyGrantActions(cmd *cobra.Command, entryPrefix, target, actionsRaw, targetUser string) ([]string, cobra.ShellCompDirective) {
+	dir := cobra.ShellCompDirectiveNoSpace | cobra.ShellCompDirectiveNoFileComp
+	ctx, cancel, client, ok := completionClient(cmd)
+	if !ok {
+		return nil, dir
+	}
+	defer cancel()
+
+	var perms []string
+	switch resolveKeyGrantCompletionMode(ctx, client, targetUser) {
+	case grantCompletionDenied:
+		return nil, dir
+	case grantCompletionUnrestricted:
+		perms = allGrantPermissions
+	case grantCompletionRestricted:
+		buckets, err := listCompletionPage[apiBucket](ctx, client, "/snowy/api/v1/buckets")
+		if err != nil {
+			return nil, dir
 		}
+		perms = allowedGrantPermissionsForTarget(ctx, client, buckets, target)
 	}
 	actions, _ := completeCSVEnum(perms...)(cmd, nil, actionsRaw)
 	matches := make([]string, 0, len(actions))
 	for _, a := range actions {
 		matches = append(matches, entryPrefix+target+":"+a)
 	}
-	return matches, cobra.ShellCompDirectiveNoSpace | cobra.ShellCompDirectiveNoFileComp
+	return matches, dir
 }
 
-func completeKeyGrantTargets(cmd *cobra.Command, entryPrefix, cur string, unrestricted bool) ([]string, cobra.ShellCompDirective) {
+func completeKeyGrantTargets(cmd *cobra.Command, entryPrefix, cur, targetUser string) ([]string, cobra.ShellCompDirective) {
+	dir := cobra.ShellCompDirectiveNoSpace | cobra.ShellCompDirectiveNoFileComp
 	entries := make([]completionEntry, 0)
-	if entryPrefix == "" && (cur == "" || strings.HasPrefix("inherit", strings.ToLower(cur))) {
-		entries = append(entries, completionEntry{
-			value: "inherit",
-			desc:  "Inherit principal permissions",
-		})
-	}
 	if ctx, cancel, client, ok := completionClient(cmd); ok {
 		defer cancel()
+		mode := resolveKeyGrantCompletionMode(ctx, client, targetUser)
+		if mode == grantCompletionDenied {
+			return nil, dir
+		}
+		if entryPrefix == "" && (cur == "" || strings.HasPrefix("inherit", strings.ToLower(cur))) {
+			entries = append(entries, completionEntry{
+				value: "inherit",
+				desc:  "Inherit principal permissions",
+			})
+		}
 		if buckets, err := listCompletionPage[apiBucket](ctx, client, "/snowy/api/v1/buckets"); err == nil {
+			unrestricted := mode == grantCompletionUnrestricted
 			for _, b := range buckets {
 				if b.Name == "" || strings.ContainsAny(b.Name, "\t\r\n") {
 					continue
@@ -662,9 +708,14 @@ func completeKeyGrantTargets(cmd *cobra.Command, entryPrefix, cur string, unrest
 				}
 			}
 		}
+	} else if targetUser == "" && entryPrefix == "" && (cur == "" || strings.HasPrefix("inherit", strings.ToLower(cur))) {
+		entries = append(entries, completionEntry{
+			value: "inherit",
+			desc:  "Inherit principal permissions",
+		})
 	}
 	matches, _ := filterSortedCompletions(entries, entryPrefix+cur)
-	return matches, cobra.ShellCompDirectiveNoSpace | cobra.ShellCompDirectiveNoFileComp
+	return matches, dir
 }
 
 func completeKeyGrants(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
@@ -674,10 +725,10 @@ func completeKeyGrants(cmd *cobra.Command, _ []string, toComplete string) ([]str
 		entryPrefix = toComplete[:idx+1]
 		cur = toComplete[idx+1:]
 	}
-	unrestricted := lookupCompletionFlagString(cmd, "user") != ""
+	targetUser := lookupCompletionFlagString(cmd, "user")
 
 	if target, actionsRaw, hasColon := strings.Cut(cur, ":"); hasColon {
-		return completeKeyGrantActions(cmd, entryPrefix, target, actionsRaw, unrestricted)
+		return completeKeyGrantActions(cmd, entryPrefix, target, actionsRaw, targetUser)
 	}
-	return completeKeyGrantTargets(cmd, entryPrefix, cur, unrestricted)
+	return completeKeyGrantTargets(cmd, entryPrefix, cur, targetUser)
 }
