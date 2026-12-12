@@ -59,10 +59,11 @@ To prevent an unimplemented query parameter from falling through to a destructiv
 acl, attributes, cors, delete, encryption, legal-hold, lifecycle,
 list-type, location, notification, object-lock, ownershipControls,
 partNumber, policy, policyStatus, publicAccessBlock, renameObject,
-retention, tagging, uploadId, uploads, versionId, versioning, versions,
-website
+retention, tagging, uploadId, uploads, versioning, versions, website
 ```
 <!-- END GENERATED: s3-subresources -->
+
+Non-subresource query parameters—including `versionId`, listing pagination parameters, `response-*` overrides, `x-id`, and `x-amz-*` signing parameters—are allowed separately alongside these subresources.
 
 ---
 

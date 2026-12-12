@@ -12,6 +12,10 @@ func main() {
 	check := flag.Bool("check", false, "verify generated documentation is up to date without writing files")
 	root := flag.String("root", ".", "repository root directory")
 	flag.Parse()
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "docgen: unexpected positional argument(s): %v\n", flag.Args())
+		os.Exit(2)
+	}
 
 	err := docgen.Run(docgen.Options{
 		RepoRoot: *root,

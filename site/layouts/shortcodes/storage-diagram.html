@@ -80,7 +80,7 @@
       </button>
     {{- end -}}
   </div>
-  <figcaption class="hl-sdiag-caption-bar" aria-live="polite">
+  <figcaption class="hl-sdiag-caption-bar">
     {{- range $i, $step := $cfg.steps -}}
       <p class="hl-sdiag-caption-item" data-active="{{ if eq $i 0 }}true{{ else }}false{{ end }}">{{ $step.caption | markdownify }}</p>
     {{- end -}}

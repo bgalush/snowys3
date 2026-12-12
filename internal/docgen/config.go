@@ -9,8 +9,11 @@ import (
 
 // RenderServeConfig renders all grouped `snowy serve` configuration tables
 // introspected from internal/cli.
-func RenderServeConfig() string {
-	groups := cli.ServeFlagGroups()
+func RenderServeConfig() (string, error) {
+	groups, err := cli.ServeFlagGroups()
+	if err != nil {
+		return "", err
+	}
 	var b strings.Builder
 
 	for i, group := range groups {
@@ -30,7 +33,7 @@ func RenderServeConfig() string {
 		}
 	}
 
-	return strings.TrimRight(b.String(), "\n") + "\n"
+	return strings.TrimRight(b.String(), "\n") + "\n", nil
 }
 
 func formatServeFlagCell(doc cli.ServeFlagDoc) string {

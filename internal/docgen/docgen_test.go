@@ -2,8 +2,10 @@ package docgen_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -86,6 +88,8 @@ func TestRenderCLICommandsDeterministicAndComplete(t *testing.T) {
 		"`snowy s3 cp <src> <dst>`",
 		"<details>",
 		"<summary>Flags for snowy s3 cp</summary>",
+		"<summary>Flags for snowy completion</summary>",
+		"`--no-descriptions`",
 	} {
 		if !strings.Contains(first, needle) {
 			t.Errorf("RenderCLICommands() missing %q", needle)
@@ -96,8 +100,14 @@ func TestRenderCLICommandsDeterministicAndComplete(t *testing.T) {
 func TestRenderServeConfigDeterministic(t *testing.T) {
 	t.Parallel()
 
-	first := docgen.RenderServeConfig()
-	second := docgen.RenderServeConfig()
+	first, err := docgen.RenderServeConfig()
+	if err != nil {
+		t.Fatalf("RenderServeConfig() error: %v", err)
+	}
+	second, err := docgen.RenderServeConfig()
+	if err != nil {
+		t.Fatalf("second RenderServeConfig() error: %v", err)
+	}
 	if first != second {
 		t.Fatal("RenderServeConfig() is not deterministic")
 	}
@@ -254,12 +264,55 @@ func TestRunGenerateCheckDriftAndMissingTarget(t *testing.T) {
 		t.Fatalf("Run --check after generate: %v\nstderr:\n%s", err, stderr.String())
 	}
 
-	// Deleting a target file must fail --check.
+	// Failing on a later target must not partially write earlier drifted targets.
+	staleCLI := "# CLI\n\n<!-- BEGIN GENERATED: cli-commands -->\nstale\n<!-- END GENERATED: cli-commands -->\n"
+	writeFile("site/content/docs/reference/cli.md", staleCLI)
 	if err := os.Remove(filepath.Join(tmp, "site/content/docs/operations/metrics.md")); err != nil {
 		t.Fatalf("remove metrics.md: %v", err)
 	}
+	if err := docgen.Run(docgen.Options{RepoRoot: tmp}); err == nil {
+		t.Fatal("expected generate to fail when target file is missing")
+	}
+	afterFail, err := os.ReadFile(filepath.Join(tmp, "site/content/docs/reference/cli.md"))
+	if err != nil {
+		t.Fatalf("read cli.md after failed run: %v", err)
+	}
+	if string(afterFail) != staleCLI {
+		t.Error("failed docgen.Run partially overwrote earlier target cli.md")
+	}
 	if err := docgen.Run(docgen.Options{RepoRoot: tmp, Check: true}); err == nil {
 		t.Fatal("expected --check to fail when target file is missing")
+	}
+}
+
+func TestHugoVersionMatchesReleaseManifest(t *testing.T) {
+	t.Parallel()
+
+	repoRoot := filepath.Join("..", "..")
+	manifestRaw, err := os.ReadFile(filepath.Join(repoRoot, ".release-please-manifest.json"))
+	if err != nil {
+		t.Fatalf("read release-please manifest: %v", err)
+	}
+	var manifest map[string]string
+	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
+		t.Fatalf("parse release-please manifest: %v", err)
+	}
+	wantVersion := manifest["."]
+	if wantVersion == "" {
+		t.Fatal("release-please manifest missing root '.' version")
+	}
+
+	hugoRaw, err := os.ReadFile(filepath.Join(repoRoot, "site", "hugo.yaml"))
+	if err != nil {
+		t.Fatalf("read site/hugo.yaml: %v", err)
+	}
+	re := regexp.MustCompile(`(?m)^\s*version:\s*"([^"]+)"`)
+	match := re.FindSubmatch(hugoRaw)
+	if len(match) < 2 {
+		t.Fatal("site/hugo.yaml missing params.version")
+	}
+	if got := string(match[1]); got != wantVersion {
+		t.Errorf("site/hugo.yaml params.version = %q, want %q (from .release-please-manifest.json)", got, wantVersion)
 	}
 }
 

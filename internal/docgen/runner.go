@@ -40,21 +40,36 @@ func Run(opts Options) error {
 	}
 
 	targets := buildTargets(opts.RepoRoot)
+	prepared := make([]preparedTarget, 0, len(targets))
 	var drifted []string
 
 	for _, target := range targets {
-		changed, err := processTarget(opts, target)
+		plan, err := prepareTarget(opts.RepoRoot, target)
 		if err != nil {
 			return err
 		}
-		if changed {
+		if plan.changed {
 			drifted = append(drifted, target.relPath)
+			prepared = append(prepared, plan)
 		}
 	}
 
-	if opts.Check && len(drifted) > 0 {
-		return fmt.Errorf("generated documentation is out of date in %d file(s): %s (run `mise run docs:gen`)",
-			len(drifted), strings.Join(drifted, ", "))
+	if opts.Check {
+		for _, plan := range prepared {
+			_, _ = fmt.Fprintf(opts.Stderr, "DRIFT: %s\n%s\n", plan.relPath, formatLineDiff(plan.original, plan.updated, 20))
+		}
+		if len(drifted) > 0 {
+			return fmt.Errorf("generated documentation is out of date in %d file(s): %s (run `mise run docs:gen`)",
+				len(drifted), strings.Join(drifted, ", "))
+		}
+		return nil
+	}
+
+	for _, plan := range prepared {
+		if err := writeFileAtomic(plan.fullPath, []byte(plan.updated)); err != nil {
+			return fmt.Errorf("write target %s: %w", plan.relPath, err)
+		}
+		_, _ = fmt.Fprintf(opts.Stdout, "updated %s\n", plan.relPath)
 	}
 	return nil
 }
@@ -78,7 +93,7 @@ func buildTargets(repoRoot string) []targetSpec {
 			blocks: []blockSpec{
 				{
 					name:   "serve-config",
-					render: func() (string, error) { return RenderServeConfig(), nil },
+					render: RenderServeConfig,
 				},
 			},
 		},
@@ -111,11 +126,19 @@ func buildTargets(repoRoot string) []targetSpec {
 	}
 }
 
-func processTarget(opts Options, target targetSpec) (bool, error) {
-	fullPath := filepath.Join(opts.RepoRoot, target.relPath)
+type preparedTarget struct {
+	relPath  string
+	fullPath string
+	original string
+	updated  string
+	changed  bool
+}
+
+func prepareTarget(repoRoot string, target targetSpec) (preparedTarget, error) {
+	fullPath := filepath.Join(repoRoot, target.relPath)
 	raw, err := os.ReadFile(filepath.Clean(fullPath))
 	if err != nil {
-		return false, fmt.Errorf("read target %s: %w", target.relPath, err)
+		return preparedTarget{}, fmt.Errorf("read target %s: %w", target.relPath, err)
 	}
 
 	original := string(raw)
@@ -123,29 +146,54 @@ func processTarget(opts Options, target targetSpec) (bool, error) {
 	for _, block := range target.blocks {
 		body, err := block.render()
 		if err != nil {
-			return false, fmt.Errorf("render block %q for %s: %w", block.name, target.relPath, err)
+			return preparedTarget{}, fmt.Errorf("render block %q for %s: %w", block.name, target.relPath, err)
 		}
 		updated, err = ReplaceBlock(updated, block.name, body)
 		if err != nil {
-			return false, fmt.Errorf("update block %q in %s: %w", block.name, target.relPath, err)
+			return preparedTarget{}, fmt.Errorf("update block %q in %s: %w", block.name, target.relPath, err)
 		}
 	}
 
-	if updated == original {
-		return false, nil
-	}
+	return preparedTarget{
+		relPath:  target.relPath,
+		fullPath: fullPath,
+		original: original,
+		updated:  updated,
+		changed:  updated != original,
+	}, nil
+}
 
-	if opts.Check {
-		_, _ = fmt.Fprintf(opts.Stderr, "DRIFT: %s\n%s\n", target.relPath, formatLineDiff(original, updated, 20))
-		return true, nil
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".docgen-*.tmp")
+	if err != nil {
+		return err
 	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
-	//nolint:gosec // G306: documentation Markdown files are intentionally world-readable (0644)
-	if err := os.WriteFile(fullPath, []byte(updated), 0o644); err != nil {
-		return false, fmt.Errorf("write target %s: %w", target.relPath, err)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
 	}
-	_, _ = fmt.Fprintf(opts.Stdout, "updated %s\n", target.relPath)
-	return true, nil
+	//nolint:gosec // G302: documentation Markdown files are intentionally world-readable (0644)
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func formatLineDiff(actual, expected string, maxChanges int) string {

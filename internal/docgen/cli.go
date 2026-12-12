@@ -115,7 +115,7 @@ func writeCLISection(b *strings.Builder, title, intro string, topCmds []*cobra.C
 
 	var leaves []*cobra.Command
 	var groupAliases []string
-	var flagHolders []*cobra.Command
+	var flagHolders []cliFlagHolder
 
 	for _, top := range topCmds {
 		collectCLICommands(top, &leaves, &groupAliases, &flagHolders)
@@ -140,7 +140,13 @@ func writeCLISection(b *strings.Builder, title, intro string, topCmds []*cobra.C
 	writeCLIFlagDetails(b, flagHolders)
 }
 
-func collectCLICommands(cmd *cobra.Command, leaves *[]*cobra.Command, groupAliases *[]string, flagHolders *[]*cobra.Command) {
+type cliFlagHolder struct {
+	cmd      *cobra.Command
+	shared   bool
+	localAll bool
+}
+
+func collectCLICommands(cmd *cobra.Command, leaves *[]*cobra.Command, groupAliases *[]string, flagHolders *[]cliFlagHolder) {
 	if cmd.Hidden {
 		return
 	}
@@ -151,10 +157,13 @@ func collectCLICommands(cmd *cobra.Command, leaves *[]*cobra.Command, groupAlias
 			*groupAliases = append(*groupAliases, fmt.Sprintf("`%s` (%s)", cmd.CommandPath(), formatAliases(cmd.Aliases)))
 		}
 		if hasDocumentableFlags(cmd.PersistentFlags()) {
-			*flagHolders = append(*flagHolders, cmd)
+			*flagHolders = append(*flagHolders, cliFlagHolder{cmd: cmd, shared: true})
 		}
 		if cmd.Runnable() {
 			*leaves = append(*leaves, cmd)
+			if hasDocumentableFlags(cmd.LocalNonPersistentFlags()) {
+				*flagHolders = append(*flagHolders, cliFlagHolder{cmd: cmd, shared: false, localAll: false})
+			}
 		}
 		for _, sub := range visibleSubs {
 			collectCLICommands(sub, leaves, groupAliases, flagHolders)
@@ -168,7 +177,7 @@ func collectCLICommands(cmd *cobra.Command, leaves *[]*cobra.Command, groupAlias
 		return
 	}
 	if hasDocumentableFlags(cmd.LocalNonPersistentFlags()) || hasDocumentableFlags(cmd.PersistentFlags()) {
-		*flagHolders = append(*flagHolders, cmd)
+		*flagHolders = append(*flagHolders, cliFlagHolder{cmd: cmd, shared: false, localAll: true})
 	}
 }
 
@@ -183,16 +192,20 @@ func visibleSubcommands(cmd *cobra.Command) []*cobra.Command {
 	return subs
 }
 
-func writeCLIFlagDetails(b *strings.Builder, holders []*cobra.Command) {
-	for _, cmd := range holders {
-		isGroup := len(visibleSubcommands(cmd)) > 0
+func writeCLIFlagDetails(b *strings.Builder, holders []cliFlagHolder) {
+	for _, holder := range holders {
+		cmd := holder.cmd
 		var flags []*pflag.Flag
 		var summary string
-		if isGroup {
+		switch {
+		case holder.shared:
 			flags = collectVisibleFlags(cmd.PersistentFlags())
 			summary = fmt.Sprintf("Shared flags for %s", cmd.CommandPath())
-		} else {
+		case holder.localAll:
 			flags = collectLeafFlags(cmd)
+			summary = fmt.Sprintf("Flags for %s", cmd.CommandPath())
+		default:
+			flags = collectVisibleFlags(cmd.LocalNonPersistentFlags())
 			summary = fmt.Sprintf("Flags for %s", cmd.CommandPath())
 		}
 		if len(flags) == 0 {

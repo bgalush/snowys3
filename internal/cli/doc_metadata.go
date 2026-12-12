@@ -151,15 +151,21 @@ var serveFlagDefaultOverrides = map[string]string{
 
 // ServeFlagGroups introspects `snowy serve` flags, defaults, SNOWY_SERVER_*
 // environment variable bindings, and descriptions in logical documentation groups.
-func ServeFlagGroups() []ServeFlagGroup {
+func ServeFlagGroups() ([]ServeFlagGroup, error) {
 	fs := newServeCmd().Flags()
+	for name := range serveFlagDefaultOverrides {
+		if fs.Lookup(name) == nil {
+			return nil, fmt.Errorf("cli: serve flag %q listed in serveFlagDefaultOverrides is not registered", name)
+		}
+	}
+
 	groups := make([]ServeFlagGroup, 0, len(serveDocGroupSpecs))
 	for _, spec := range serveDocGroupSpecs {
 		docs := make([]ServeFlagDoc, 0, len(spec.flags))
 		for _, name := range spec.flags {
 			f := fs.Lookup(name)
 			if f == nil {
-				panic(fmt.Sprintf("cli: serve flag %q listed in serveDocGroupSpecs is not registered", name))
+				return nil, fmt.Errorf("cli: serve flag %q listed in serveDocGroupSpecs is not registered", name)
 			}
 			docs = append(docs, buildServeFlagDoc(fs, f))
 		}
@@ -168,7 +174,7 @@ func ServeFlagGroups() []ServeFlagGroup {
 			Flags: docs,
 		})
 	}
-	return groups
+	return groups, nil
 }
 
 func buildServeFlagDoc(fs *pflag.FlagSet, f *pflag.Flag) ServeFlagDoc {

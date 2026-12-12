@@ -1448,6 +1448,15 @@ Generate dynamic shell completion scripts (see [Installation](../../installation
 | `snowy version` | — | Print version, commit, and build date |
 
 <details>
+<summary>Flags for snowy completion</summary>
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--no-descriptions` | `false` | Disable completion descriptions |
+
+</details>
+
+<details>
 <summary>Flags for snowy completion install</summary>
 
 | Flag | Default | Description |

@@ -10,8 +10,8 @@ func TestAllowedSubresourcesMatchesAllowlist(t *testing.T) {
 	t.Parallel()
 
 	got := AllowedSubresources()
-	if len(got) != len(allowedSubresourceParams)+2 {
-		t.Fatalf("AllowedSubresources() len = %d, want %d", len(got), len(allowedSubresourceParams)+2)
+	if len(got) != len(allowedSubresourceParams)+1 {
+		t.Fatalf("AllowedSubresources() len = %d, want %d", len(got), len(allowedSubresourceParams)+1)
 	}
 	if !slices.IsSorted(got) {
 		t.Fatalf("AllowedSubresources() is not sorted: %v", got)
@@ -34,9 +34,10 @@ func TestAllowedSubresourcesMatchesAllowlist(t *testing.T) {
 			t.Errorf("allowedSubresourceParams key %q missing from AllowedSubresources()", name)
 		}
 	}
-	for _, extra := range []string{"partNumber", "versionId"} {
-		if !seen[extra] {
-			t.Errorf("subresource %q missing from AllowedSubresources()", extra)
-		}
+	if !seen["partNumber"] {
+		t.Errorf("subresource %q missing from AllowedSubresources()", "partNumber")
+	}
+	if seen["versionId"] {
+		t.Errorf("non-subresource query param %q must not be in AllowedSubresources()", "versionId")
 	}
 }

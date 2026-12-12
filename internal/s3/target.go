@@ -365,11 +365,11 @@ func validateAndResolveSubresource(q url.Values) (subresourceKind, error) {
 // AllowedSubresources returns a sorted defensive copy of the closed S3
 // subresource query parameter allowlist enforced by SnowyS3.
 func AllowedSubresources() []string {
-	out := make([]string, 0, len(allowedSubresourceParams)+2)
+	out := make([]string, 0, len(allowedSubresourceParams)+1)
 	for name := range allowedSubresourceParams {
 		out = append(out, name)
 	}
-	out = append(out, "partNumber", "versionId")
+	out = append(out, "partNumber")
 	slices.Sort(out)
 	return out
 }
