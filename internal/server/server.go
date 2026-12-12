@@ -125,6 +125,10 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	websiteCompEncodings, websiteCompMinBytes, err := ValidateWebsiteCompressionConfig(cfg.HTTP.WebsiteCompression, cfg.HTTP.WebsiteCompressionMinBytes)
+	if err != nil {
+		return nil, err
+	}
 
 	watchSpec, err := watch.ParseSpec(cfg.Maintenance.Watch)
 	if err != nil {
@@ -237,8 +241,8 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		Audit:         rt.audit,
 		Logger:        rt.logger,
 		Compression: s3.WebsiteCompressionConfig{
-			Encodings: s3.DefaultWebsiteCompressionEncodings(),
-			MinBytes:  s3.DefaultWebsiteCompressionMinBytes,
+			Encodings: websiteCompEncodings,
+			MinBytes:  websiteCompMinBytes,
 		},
 	})
 	srv.Handler = http.HandlerFunc(srv.dispatch)

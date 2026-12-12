@@ -1401,3 +1401,19 @@ func TestValidateWebsiteCompressionConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestServerNewRejectsInvalidWebsiteCompression(t *testing.T) {
+	t.Parallel()
+
+	neg := int64(-1)
+	if _, err := tests.TryNewServer(t, tests.WithConfig(func(c *server.Config) {
+		c.HTTP.WebsiteCompression = []string{"br"}
+	})); err == nil {
+		t.Fatal("server.New accepted unsupported WebsiteCompression encoding")
+	}
+	if _, err := tests.TryNewServer(t, tests.WithConfig(func(c *server.Config) {
+		c.HTTP.WebsiteCompressionMinBytes = &neg
+	})); err == nil {
+		t.Fatal("server.New accepted negative WebsiteCompressionMinBytes")
+	}
+}
