@@ -1,0 +1,121 @@
+<svg class="hl-sdiag-svg" viewBox="0 0 760 284" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Diagram of filetree per-bucket staging, atomic POSIX commit, and external tool live sync">
+  <!-- Column Zones -->
+  <text x="24" y="22" class="sd-zone-label">S3 &amp; Local Tools</text>
+  <rect x="14" y="30" width="186" height="240" rx="5" class="sd-zone"/>
+  <text x="226" y="22" class="sd-zone-label">Bucket Directory on Disk</text>
+  <rect x="216" y="30" width="270" height="240" rx="5" class="sd-zone"/>
+  <text x="512" y="22" class="sd-zone-label">SQLite Metadata</text>
+  <rect x="502" y="30" width="244" height="240" rx="5" class="sd-zone"/>
+
+  <!-- Left: S3 PUT card -->
+  <g class="ft-upload-card">
+    <rect x="26" y="48" width="162" height="68" rx="4" class="sd-box-active ft-s1-only"/>
+    <rect x="26" y="48" width="162" height="68" rx="4" class="sd-box ft-s2-only"/>
+    <rect x="26" y="48" width="162" height="68" rx="4" class="sd-box ft-s3-only"/>
+    <text x="36" y="68" class="sd-mono-primary ft-s1-only">S3 PUT</text>
+    <text x="36" y="68" class="sd-mono ft-s2-only">S3 PUT</text>
+    <text x="36" y="68" class="sd-mono ft-s3-only">S3 PUT</text>
+    <text x="36" y="86" class="sd-mono">photos/2026/cabin.jpg</text>
+    <text x="36" y="103" class="sd-mono-sm">4.2 MiB · plain file</text>
+  </g>
+
+  <!-- Left: External tools card (Step 3) -->
+  <g class="ft-s3-only">
+    <rect x="26" y="140" width="162" height="114" rx="4" class="sd-box-active"/>
+    <text x="36" y="161" class="sd-sans-primary">External Access</text>
+    <text x="36" y="179" class="sd-mono-sm">SMB · NFS · rsync · restic</text>
+    <rect x="36" y="192" width="142" height="22" rx="3" class="sd-box"/>
+    <text x="44" y="206.5" class="sd-mono-sm">read  2026/cabin.jpg</text>
+    <rect x="36" y="220" width="142" height="22" rx="3" class="sd-pill-primary"/>
+    <text x="44" y="234.5" class="sd-mono-primary">write 2026/spruce.raw</text>
+  </g>
+
+  <!-- Middle: Bucket root folder -->
+  <rect x="228" y="44" width="246" height="214" rx="4" class="sd-box"/>
+  <text x="240" y="63" class="sd-mono">buckets/photos/</text>
+  <text x="462" y="63" text-anchor="end" class="sd-mono-sm">same mount</text>
+
+  <!-- Hidden staging folder -->
+  <g class="ft-staging-card">
+    <rect x="240" y="74" width="222" height="62" rx="4" class="sd-box-active ft-s1-only"/>
+    <rect x="240" y="74" width="222" height="62" rx="4" class="sd-box-dashed ft-s2-only"/>
+    <rect x="240" y="74" width="222" height="62" rx="4" class="sd-box-dashed ft-s3-only"/>
+    <text x="250" y="92" class="sd-mono-primary ft-s1-only">.snowy-staging/</text>
+    <text x="250" y="92" class="sd-mono-sm ft-s2-only">.snowy-staging/</text>
+    <text x="250" y="92" class="sd-mono-sm ft-s3-only">.snowy-staging/</text>
+    <text x="452" y="92" text-anchor="end" class="sd-mono-sm">hidden</text>
+    <text x="250" y="110" class="sd-mono ft-s1-only">put-3b9d.tmp  (streaming)</text>
+    <text x="250" y="110" class="sd-mono-sm ft-s2-only">fsync() + rename into tree ↓</text>
+    <text x="250" y="110" class="sd-mono-sm ft-s3-only">empty</text>
+    <text x="250" y="126" class="sd-mono-sm">Safe across mount points</text>
+  </g>
+
+  <!-- Plain file 1: 2026/cabin.jpg -->
+  <g class="ft-s23">
+    <rect x="240" y="160" width="222" height="40" rx="4" class="sd-box-dashed ft-s1-only"/>
+    <rect x="240" y="160" width="222" height="40" rx="4" class="sd-box-active ft-s2-only"/>
+    <rect x="240" y="160" width="222" height="40" rx="4" class="sd-box-ok ft-s3-only"/>
+    <text x="250" y="178" class="sd-mono-primary ft-s2-only">2026/cabin.jpg</text>
+    <text x="250" y="178" class="sd-mono ft-s3-only">2026/cabin.jpg</text>
+    <text x="250" y="178" class="sd-mono-sm ft-s1-only">2026/cabin.jpg (target)</text>
+    <text x="250" y="192" class="sd-mono-sm">Plain POSIX file · 0 sidecars</text>
+  </g>
+
+  <!-- Plain file 2: 2026/spruce.raw (Step 3) -->
+  <g class="ft-s3-only">
+    <rect x="240" y="208" width="222" height="40" rx="4" class="sd-box-active"/>
+    <text x="250" y="226" class="sd-mono-primary">2026/spruce.raw</text>
+    <text x="250" y="240" class="sd-mono-sm">Copied on disk outside S3</text>
+  </g>
+
+  <!-- Right: SQLite Metadata panel -->
+  <g class="ft-s23">
+    <rect x="514" y="44" width="220" height="214" rx="4" class="sd-box"/>
+    <text x="526" y="63" class="sd-sans">db/snowy.sqlite</text>
+    <text x="722" y="63" text-anchor="end" class="sd-mono-sm">0 sidecars</text>
+
+    <rect x="524" y="76" width="200" height="68" rx="4" class="sd-box-active ft-s2-only"/>
+    <rect x="524" y="76" width="200" height="68" rx="4" class="sd-box-muted ft-s3-only"/>
+    <rect x="524" y="76" width="200" height="68" rx="4" class="sd-box-dashed ft-s1-only"/>
+    <text x="534" y="95" class="sd-mono">2026/cabin.jpg</text>
+    <text x="534" y="112" class="sd-mono-sm">ETag · SHA-256 · CRC32C</text>
+    <text x="534" y="128" class="sd-mono-sm">Tags · HTTP headers · mtime</text>
+
+    <g class="ft-s3-only">
+      <rect x="524" y="156" width="200" height="90" rx="4" class="sd-box-ok"/>
+      <text x="534" y="175" class="sd-mono">2026/spruce.raw</text>
+      <text x="534" y="192" class="sd-mono-sm">Hashed &amp; indexed via:</text>
+      <text x="534" y="208" class="sd-mono-ok">bucket scan run / --watch</text>
+      <rect x="534" y="218" width="124" height="19" rx="3" class="sd-pill-ok"/>
+      <text x="542" y="231" class="sd-mono-ok">Visible over S3</text>
+    </g>
+
+    <g class="ft-s2-only">
+      <rect x="524" y="158" width="200" height="86" rx="4" class="sd-box-muted"/>
+      <text x="534" y="179" class="sd-sans">Clean Directory Tree</text>
+      <text x="534" y="198" class="sd-mono-sm">No .meta files on disk</text>
+      <text x="534" y="215" class="sd-mono-sm">Anchored root symlink defense</text>
+      <text x="534" y="232" class="sd-mono-sm">409 on file/dir collision</text>
+    </g>
+  </g>
+
+  <!-- Step arrows -->
+  <g class="ft-s1-only">
+    <path d="M188 82 H210 V105 H233" class="sd-wire-active"/>
+    <polygon points="232,100.5 240,105 232,109.5" class="sd-head-active"/>
+  </g>
+  <g class="ft-s2-only">
+    <path d="M351 136 V153" class="sd-wire-active"/>
+    <polygon points="346.5,152 351,160 355.5,152" class="sd-head-active"/>
+    <path d="M462 180 H492 V110 H517" class="sd-wire-active"/>
+    <polygon points="516,105.5 524,110 516,114.5" class="sd-head-active"/>
+  </g>
+  <g class="ft-s3-only">
+    <path d="M240 180 H208 V203 H195" class="sd-wire"/>
+    <polygon points="196,199.5 189,203 196,206.5" class="sd-head"/>
+    <path d="M188 231 H233" class="sd-wire-active"/>
+    <polygon points="232,226.5 240,231 232,235.5" class="sd-head-active"/>
+    <path d="M462 228 H492 V200 H517" class="sd-wire-ok"/>
+    <polygon points="516,195.5 524,200 516,204.5" class="sd-head-ok"/>
+  </g>
+</svg>

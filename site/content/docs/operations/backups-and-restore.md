@@ -1,24 +1,33 @@
 ---
 title: Backups & Restore
-weight: 3
+weight: 5
 ---
 
-SnowyS3 produces standalone SQLite snapshots online without blocking S3 reads, and ships an offline `snowy restore` command that reconciles metadata back against what is actually on disk.
+Protecting a SnowyS3 node involves two distinct layers: consistent **SQLite metadata snapshots** built into SnowyS3, and **full-node backups** that copy those snapshots alongside your object data and encryption keys to off-box storage. For continuous near-real-time SQLite replication (~1-second RPO), see [Litestream Replication](../litestream/).
 
-## Online SQLite backups
+## Two layers of backup
 
-Every snapshot uses SQLite's `VACUUM INTO` to write a consistent, self-contained database file:
+| Layer | What it protects | How it works |
+| :--- | :--- | :--- |
+| **SQLite metadata backups** | Principals, encrypted S3 credentials, bucket config, object indexes, CAS blob references, wrapped SSE-S3 keys (`db/snowy.sqlite`) | Online `VACUUM INTO` snapshots via `snowy backup` or scheduled intervals; reconciled offline with `snowy restore` |
+| **Full-node backups** | Complete node recovery: metadata snapshots (`backups/`), object data (`cas/`, `buckets/`), optional `vectors/`, and `--master-key` | Snapshot-first off-box backup with tools like Restic, Rclone, `rsync`, or ZFS/Btrfs snapshots, plus separate master-key storage |
+
+---
+
+## Online SQLite metadata backups
+
+Every snapshot uses SQLite `VACUUM INTO` to write a consistent, self-contained database file without blocking S3 reads:
 
 1. Verifies `--disk-min-free-bytes` on the backup volume.
 2. Writes `snowy-YYYYMMDDTHHMMSSZ.sqlite.tmp` via `VACUUM INTO`.
 3. Flushes the file and directory to disk, then renames it atomically to `.sqlite`.
-4. Prunes oldest snapshots beyond `--backup-retention` (default `7`; set `0` to keep all).
+4. Prunes oldest snapshots beyond `--backup-retention`, which defaults to 7; set to 0 to keep all.
 
-### When backups run
+### When snapshots run
 
-- **Scheduled:** Every `--backup-interval` (default `24h`; set `0` to disable).
-- **Graceful shutdown:** Production `snowy serve` takes a final bounded-timeout snapshot on `SIGINT`/`SIGTERM` (skipped in `--dev` mode).
-- **On-demand (`admin` only):** Manage and pull snapshots off-box over HTTPS using `snowy backup`:
+- **Scheduled:** Runs every `--backup-interval`, defaulting to 24 hours; set to 0 to disable.
+- **Graceful shutdown:** Production `snowy serve` takes a final bounded-timeout snapshot on `SIGINT` or `SIGTERM`, skipped in dev mode.
+- **On-demand:** Admins can manage and pull snapshots off-box over HTTPS using `snowy backup`:
 
 ```sh
 # Create an immediate online snapshot
@@ -34,13 +43,69 @@ snowy backup download snowy-20261206T120000Z.sqlite ./offbox-backup.sqlite
 snowy backup delete snowy-20261201T120000Z.sqlite -y
 ```
 
+---
+
+## Full-node backups
+
+SQLite snapshots capture `db/snowy.sqlite` only—they do not duplicate object bytes in `cas/` or `buckets/`, nor `vectors/vectors.sqlite`. Never copy live `db/snowy.sqlite*` or `vectors/vectors.sqlite*` files out from under a running server. Instead, use a **snapshot-first** workflow:
+
+1. Trigger `snowy backup create` so `backups/` holds a fresh, self-contained SQLite snapshot.
+2. Back up `backups/`, `cas/`, and `buckets/` while excluding live SQLite database directories and transient staging files.
+3. On restore, recover the files and run `snowy restore` against the latest snapshot in `backups/` to reconcile any drift automatically.
+
 {{< callout type="info" >}}
-SQLite backups capture metadata (`db/snowy.sqlite`) only—they do not duplicate object data in `cas/` or `buckets/`, nor `vectors/vectors.sqlite`. Back up your object directories separately (e.g., with `restic`, `rsync`, or ZFS snapshots) and pair them with SnowyS3's SQLite snapshots.
+Because `vectors/` is created lazily and holds a live SQLite database (`vectors/vectors.sqlite`), do not copy it directly from a running server. Replicate persistent [Vector Indexes](../../guides/vector-indexes/) continuously with [Litestream Replication](../litestream/), snapshot `vectors/vectors.sqlite` offline, or skip `vectors/` and re-embed from your S3 objects after recovery.
 {{< /callout >}}
+
+### Snapshot-first backup with Restic
+
+Run `snowy backup create` before `restic backup` so every Restic snapshot includes a clean SQLite snapshot alongside CAS blobs and filetree buckets without touching live `db/` or `vectors/` SQLite files:
+
+```sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1. Create a fresh consistent SQLite snapshot under /var/lib/snowy/backups/
+snowy backup create
+
+# 2. Back up snapshots, CAS blobs, and filetree buckets (never live db/ or vectors/ SQLite files)
+restic backup \
+  /var/lib/snowy/backups \
+  /var/lib/snowy/cas \
+  /var/lib/snowy/buckets \
+  --exclude '/var/lib/snowy/backups/*.tmp' \
+  --exclude '/var/lib/snowy/cas/staging' \
+  --exclude '.snowy-staging'
+```
+
+### Snapshot-first backup with Rclone
+
+Use the same snapshot-first pattern when syncing a node to a remote S3, Backblaze B2, or Cloudflare R2 bucket—never pointing back at the same SnowyS3 server:
+
+```sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1. Create a fresh consistent SQLite snapshot under /var/lib/snowy/backups/
+snowy backup create
+
+# 2. Sync data directories to an off-box remote, excluding live SQLite DBs and staging files
+rclone sync /var/lib/snowy remote:snowy-node-backup \
+  --exclude '/db/snowy.sqlite*' \
+  --exclude '/db/snowy.lock' \
+  --exclude '/vectors/**' \
+  --exclude '/backups/*.tmp' \
+  --exclude '/cas/staging/**' \
+  --exclude '/buckets/*/.snowy-staging/**'
+```
+
+### Backing up the master key
+
+Back up `--master-key` (and any active `--previous-master-keys`) **separately outside the node**, such as in a password manager or dedicated secrets vault. Never rely solely on the same backup storage without independent access to the key: without the matching master key, SSE-S3 encrypted objects and encrypted S3 credentials stored in `snowy.sqlite` cannot be decrypted. See [Encryption at Rest](../../guides/encryption/) for key management details.
 
 ---
 
-## Offline disaster recovery (`snowy restore`)
+## Offline disaster recovery
 
 If your metadata drive fails or you need to roll back SQLite to an earlier snapshot, stop `snowy serve` and run `snowy restore`:
 
@@ -49,147 +114,26 @@ snowy restore /mnt/backup/snowy-20261206T120000Z.sqlite \
   --data-dir /var/lib/snowy
 ```
 
-For split-volume deployments, pass the same `--db-dir`, `--cas-dir`, `--buckets-dir`, `--backup-dir`, and `--vectors-dir` flags (or `SNOWY_SERVER_*_DIR` environment variables) used by `snowy serve`.
+For split-volume deployments, pass the same directory flags or `SNOWY_SERVER_*_DIR` environment variables used by `snowy serve` (see [Storage Tiering](../storage-tiering/)):
+
+```sh
+snowy restore /mnt/backup/snowy-20261206T120000Z.sqlite \
+  --db-dir /mnt/nvme/snowy-db \
+  --cas-dir /mnt/hdd/snowy-cas \
+  --buckets-dir /mnt/hdd/snowy-buckets \
+  --backup-dir /mnt/backup/snowy-backups \
+  --vectors-dir /mnt/nvme/snowy-vectors
+```
 
 ### What happens during restore
 
 1. **Exclusive lock:** Acquires `db/snowy.lock` to verify `snowy serve` is stopped.
-2. **Integrity check:** Runs SQLite `PRAGMA integrity_check` on the snapshot before modifying the live database.
-3. **Safe swap:** Saves a `0600` `.pre-restore.<timestamp>.bak` copy of the prior database, swaps the snapshot into place atomically, and removes stale `-wal` and `-shm` files.
-4. **Storage drift reconciliation:**
-   - **`cas` buckets:** Prunes dangling object versions, blobs, and multipart uploads whose backing blob files were deleted after the snapshot, promoting remaining versions as needed.
-   - **`filetree` buckets:** Reconciles bidirectionally—pruning rows for missing files, re-hashing modified files, and indexing files added after the snapshot.
-   - **`memory` buckets:** Keeps bucket definitions (versioning, Object Lock, default encryption, tags, lifecycle) while resetting byte and object counters to `0`.
-   - **Vector indexes:** Validates `vectors/.snowy-layout-version`, reconciles `vectors.sqlite` against surviving buckets (dropping orphaned indexes), and checkpoints WAL cleanly.
-5. **Quota recomputation and audit:** Recomputes accurate version-aware byte and object counters across all buckets, emits `run_id`-correlated diagnostics and a `Restore.Run` audit event, and prints a recovery summary.
-
----
-
-## Continuous SQLite replication with Litestream
-
-SnowyS3's built-in snapshots write local `VACUUM INTO` copies on a schedule (default `24h`). If you want near-real-time (~1-second RPO), off-box point-in-time recovery (PITR) for SnowyS3's SQLite metadata—and optionally persistent vector indexes—you can run [Litestream](https://litestream.io/) (`v0.5+`) alongside `snowy serve`, replicating to any S3-compatible bucket (including a separate SnowyS3 instance).
-
-{{< callout type="warning" >}}
-**Litestream replicates SQLite metadata only—not S3 object data or `--master-key`.** `db/snowy.sqlite` stores principals, encrypted S3 credentials, bucket configs, object indexes, CAS blob references, and wrapped `SSE-S3` DEKs, while object bytes live under `cas/blobs/` and `buckets/`. Back up `cas/` and `buckets/` separately (e.g., with ZFS/Btrfs snapshots, `restic`, `rclone`, or NAS replication), keep `--master-key` backed up off-box, and **never** point Litestream back at the same SnowyS3 node (which creates both a single point of failure and an infinite replication loop).
-{{< /callout >}}
-
-### Prerequisites and configuration (`litestream.yml`)
-
-- **WAL mode & `busy_timeout`:** Both `db/snowy.sqlite` and `vectors/vectors.sqlite` already run in WAL mode with `PRAGMA busy_timeout = 5000`, and built-in snapshots use read-only `VACUUM INTO` (never in-place `VACUUM`). You can optionally disable redundant local daily snapshots with `--backup-interval=0`.
-- **Same Unix user/UID:** SnowyS3 enforces `0700` on `db/` and `vectors/` and `0600` on SQLite files and `-wal`/`-shm` sidecars. Run Litestream as the **same Unix user/UID** as `snowy serve` (for example, the `snowy` systemd user or a shared `user:` UID in Docker Compose).
-- **Lazy `vectors/vectors.sqlite`:** Litestream `v0.5+` starts cleanly even before `vectors/vectors.sqlite` exists and begins replicating it automatically once SnowyS3 creates your first persistent vector index.
-- **Shutdown ordering:** Stop `snowy serve` *before* stopping Litestream (or wrap `snowy serve` via `litestream replicate -exec`) so Litestream flushes final WAL frames before exiting. SnowyS3 bounds its shutdown `PRAGMA wal_checkpoint(TRUNCATE)` wait and logs a non-fatal warning when Litestream holds a WAL read lock, exiting `0` cleanly without truncating unreplicated frames.
-
-If replicating to a **separate SnowyS3 node**, create a dedicated bucket and least-privilege key on the backup target first:
-
-```sh
-# On the secondary/backup SnowyS3 node
-snowy bucket create litestream-backups --type cas
-snowy key create litestream-primary --grants 'litestream-backups:read,write,delete,list'
-```
-
-Then configure `/etc/litestream.yml` (works identically with AWS S3, Cloudflare R2, Backblaze B2, MinIO, or a separate SnowyS3 server):
-
-```yaml
-access-key-id: ${LITESTREAM_ACCESS_KEY_ID}
-secret-access-key: ${LITESTREAM_SECRET_ACCESS_KEY}
-
-dbs:
-  - path: /var/lib/snowy/db/snowy.sqlite
-    replica:
-      type: s3
-      bucket: litestream-backups
-      path: primary/snowy.sqlite
-      endpoint: https://backup-s3.example.com
-      region: us-east-1
-      force-path-style: true
-      sync-interval: 1s
-
-  # Optional: omit if you prefer to re-embed vectors instead of replicating embeddings
-  - path: /var/lib/snowy/vectors/vectors.sqlite
-    replica:
-      type: s3
-      bucket: litestream-backups
-      path: primary/vectors.sqlite
-      endpoint: https://backup-s3.example.com
-      region: us-east-1
-      force-path-style: true
-      sync-interval: 1s
-```
-
-#### Docker Compose sidecar example
-
-```yaml
-services:
-  snowy:
-    image: ghcr.io/bgalush/snowys3:latest
-    user: "1000:1000"
-    ports:
-      - "9000:9000"
-    environment:
-      SNOWY_SERVER_LISTEN: ":9000"
-      SNOWY_SERVER_DATA_DIR: "/data"
-      SNOWY_SERVER_MASTER_KEY_FILE: "/run/secrets/snowy_master_key"
-      # Optional: let Litestream own scheduled SQLite backups
-      SNOWY_SERVER_BACKUP_INTERVAL: "0"
-    volumes:
-      - snowy-data:/data
-      - ./secrets/master.key:/run/secrets/snowy_master_key:ro
-
-  litestream:
-    image: litestream/litestream:0.5.20
-    user: "1000:1000"
-    depends_on:
-      - snowy
-    command: ["replicate", "-config", "/etc/litestream.yml"]
-    environment:
-      LITESTREAM_ACCESS_KEY_ID: "${LITESTREAM_ACCESS_KEY_ID}"
-      LITESTREAM_SECRET_ACCESS_KEY: "${LITESTREAM_SECRET_ACCESS_KEY}"
-    volumes:
-      - snowy-data:/var/lib/snowy
-      - ./litestream.yml:/etc/litestream.yml:ro
-
-volumes:
-  snowy-data:
-```
-
-### Restoring from Litestream (always via `snowy restore`)
-
-Never overwrite `db/snowy.sqlite` directly with `litestream restore` and boot `snowy serve`—there may be slight drift between the restored SQLite timestamp and `cas/`, `buckets/`, or `vectors/` on disk. Restore to a temporary file and pass it through `snowy restore`:
-
-```sh
-# 1. Stop snowy serve first, then stop Litestream
-sudo systemctl stop snowy.service
-sudo systemctl stop litestream.service
-
-# 2. Restore snowy.sqlite to a temporary file with full SQLite integrity verification
-#    (add -timestamp 2026-12-11T14:00:00Z or -txid <hex> for point-in-time recovery)
-litestream restore -config /etc/litestream.yml \
-  -integrity-check full \
-  -o /tmp/snowy-recovered.sqlite \
-  /var/lib/snowy/db/snowy.sqlite
-
-# 3. Optional: if you also replicate vectors/vectors.sqlite and lost --vectors-dir, restore it first
-litestream restore -config /etc/litestream.yml \
-  -integrity-check full \
-  -o /var/lib/snowy/vectors/vectors.sqlite \
-  /var/lib/snowy/vectors/vectors.sqlite
-chmod 0600 /var/lib/snowy/vectors/vectors.sqlite
-
-# 4. Run snowy restore to reconcile CAS/filetree drift, stale jobs/workflows, vectors, and quotas
-snowy restore /tmp/snowy-recovered.sqlite --data-dir /var/lib/snowy
-rm -f /tmp/snowy-recovered.sqlite
-
-# 5. Start SnowyS3 and resume Litestream (Litestream v0.5+ automatically syncs the restored DB)
-sudo systemctl start snowy.service
-sudo systemctl start litestream.service
-```
-
-### Using SnowyS3 as a Litestream target for other SQLite apps
-
-SnowyS3 is continuously verified in CI as a Litestream `v0.5+` S3 replica target (`mise run conformance:litestream`). To back up any other SQLite-backed application (such as Forgejo, Vaultwarden, PocketBase, or Grafana) to SnowyS3, mint a bucket-scoped S3 key with `read,write,delete,list` permissions and point Litestream at SnowyS3 with `force-path-style: true`:
-
-```sh
-snowy bucket create sqlite-backups --type cas
-snowy key create litestream-apps --grants 'sqlite-backups:read,write,delete,list'
-```
+2. **Staged integrity check and migration:** Copies the snapshot to a temporary staged database, runs SQLite `PRAGMA integrity_check`, and applies any required schema migrations before touching the live database.
+3. **Storage drift reconciliation:** Reconciles the staged database against what is currently on disk:
+   - **CAS buckets:** Prunes dangling object versions, blobs, and multipart uploads whose backing blob files were deleted after the snapshot, promoting remaining versions as needed.
+   - **Filetree buckets:** Reconciles bidirectionally—pruning rows for missing files, re-hashing modified files, and indexing files added after the snapshot.
+   - **Memory buckets:** Keeps bucket definitions such as versioning, Object Lock, default encryption, tags, and lifecycle while resetting byte and object counters to 0.
+   - **Vector indexes:** Validates `vectors/.snowy-layout-version`, reconciles `vectors.sqlite` against surviving buckets to drop orphaned indexes, and checkpoints WAL cleanly.
+   - **Quota recomputation:** Recomputes accurate version-aware byte and object counters across all buckets.
+4. **Safe atomic swap:** Saves a mode-0600 `snowy.sqlite.pre-restore.<timestamp>.bak` copy of the prior database, atomically swaps the reconciled staged database into place, and removes stale WAL and SHM files.
+5. **Audit and summary:** Emits `run_id`-correlated diagnostics and a restore audit event, and prints a recovery summary.

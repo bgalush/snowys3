@@ -1,0 +1,164 @@
+<svg class="hl-sdiag-svg" viewBox="0 0 760 284" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Diagram of content-addressable storage write, deduplication, and zero-copy manifest flow">
+  <!-- Column Zones -->
+  <text x="24" y="22" class="sd-zone-label">S3 Requests</text>
+  <rect x="14" y="30" width="194" height="240" rx="5" class="sd-zone"/>
+  <text x="234" y="22" class="sd-zone-label">Staging &amp; SQLite</text>
+  <rect x="224" y="30" width="254" height="240" rx="5" class="sd-zone"/>
+  <text x="504" y="22" class="sd-zone-label">Immutable Blobs on Disk</text>
+  <rect x="494" y="30" width="252" height="240" rx="5" class="sd-zone"/>
+
+  <!-- STEPS 1-3: Single-object upload, commit & dedup -->
+  <g class="cas-s123">
+    <!-- Upload 1 card -->
+    <g>
+      <rect x="26" y="46" width="170" height="58" rx="4" class="sd-box cas-s2-only"/>
+      <rect x="26" y="46" width="170" height="58" rx="4" class="sd-box cas-s3-only"/>
+      <rect x="26" y="46" width="170" height="58" rx="4" class="sd-box-active cas-s1-only"/>
+      <text x="36" y="65" class="sd-mono-primary cas-s1-only">PUT backups/v1.tar.gz</text>
+      <text x="36" y="65" class="sd-mono cas-s23-only">PUT backups/v1.tar.gz</text>
+      <text x="36" y="81" class="sd-mono-sm">64 MiB · unencrypted</text>
+      <text x="36" y="95" class="sd-mono-sm">Bucket: backups</text>
+    </g>
+
+    <!-- Staging box -->
+    <g class="cas-staging-box">
+      <rect x="236" y="46" width="230" height="76" rx="4" class="sd-box-active cas-s1-only"/>
+      <rect x="236" y="46" width="230" height="76" rx="4" class="sd-box-dashed cas-s23-only"/>
+      <text x="248" y="65" class="sd-mono-primary cas-s1-only">cas/staging/put-8f2a.tmp</text>
+      <text x="248" y="65" class="sd-mono-sm cas-s23-only">cas/staging/put-8f2a.tmp</text>
+      <rect x="248" y="75" width="206" height="22" rx="3" class="sd-pill-primary cas-s1-only"/>
+      <text x="256" y="90" class="sd-mono-primary cas-s1-only">SHA-256 → a94f…3c1e</text>
+      <text x="248" y="92" class="sd-mono-sm cas-s2-only">fsync() + atomic rename →</text>
+      <text x="248" y="92" class="sd-mono-sm cas-s3-only">staged file promoted</text>
+      <text x="248" y="113" class="sd-mono-sm">MD5 ETag + CRC32C verified in stream</text>
+    </g>
+
+    <!-- Step 1 arrow: Upload 1 -> Staging -->
+    <g class="cas-s1-only">
+      <path d="M196 75 H229" class="sd-wire-active"/>
+      <polygon points="228,70.5 236,75 228,79.5" class="sd-head-active"/>
+    </g>
+
+    <!-- Step 1 empty blob slot placeholder -->
+    <g class="cas-s1-only">
+      <rect x="506" y="46" width="228" height="76" rx="4" class="sd-box-dashed"/>
+      <text x="518" y="74" class="sd-mono-sm">cas/blobs/a9/a94f…3c1e</text>
+      <text x="518" y="92" class="sd-sans-sm">Awaiting flush &amp; atomic commit…</text>
+    </g>
+
+    <!-- SQLite objects table (dimmed step 1, active steps 2-3) -->
+    <g class="cas-s23">
+      <rect x="236" y="138" width="230" height="118" rx="4" class="sd-box"/>
+      <text x="248" y="156" class="sd-sans">SQLite · objects</text>
+      <text x="454" y="156" text-anchor="end" class="sd-mono-sm">db/snowy.sqlite</text>
+      <!-- Row 1 -->
+      <rect x="246" y="166" width="210" height="36" rx="3" class="sd-box-active cas-s2-only"/>
+      <rect x="246" y="166" width="210" height="36" rx="3" class="sd-box-muted cas-s3-only"/>
+      <rect x="246" y="166" width="210" height="36" rx="3" class="sd-box-dashed cas-s1-only"/>
+      <text x="256" y="182" class="sd-mono">backups/v1.tar.gz</text>
+      <text x="256" y="196" class="sd-mono-sm">digest → a94f…3c1e</text>
+      <!-- Row 2 (Step 3) -->
+      <g class="cas-s3-only">
+        <rect x="246" y="210" width="210" height="36" rx="3" class="sd-box-active"/>
+        <text x="256" y="226" class="sd-mono-primary">archives/v1.tar.gz</text>
+        <text x="256" y="240" class="sd-mono-sm">digest → a94f…3c1e</text>
+      </g>
+    </g>
+
+    <!-- Committed Blob on Disk (Steps 2 & 3) -->
+    <g class="cas-s23-only">
+      <rect x="506" y="46" width="228" height="92" rx="4" class="sd-box-active cas-s2-only"/>
+      <rect x="506" y="46" width="228" height="92" rx="4" class="sd-box-ok cas-s3-only"/>
+      <text x="518" y="66" class="sd-mono-primary cas-s2-only">cas/blobs/a9/a94f…3c1e</text>
+      <text x="518" y="66" class="sd-mono cas-s3-only">cas/blobs/a9/a94f…3c1e</text>
+      <rect x="518" y="76" width="98" height="20" rx="3" class="sd-pill-ok"/>
+      <text x="526" y="89.5" class="sd-mono-ok">0400 read-only</text>
+      <text x="626" y="89.5" class="sd-mono-sm">64 MiB</text>
+      <text x="518" y="122" class="sd-mono-sm cas-s2-only">refs: 1 · immutable</text>
+      <text x="518" y="122" class="sd-mono-ok cas-s3-only">refs: 2 · +0 B on disk</text>
+    </g>
+
+    <!-- Step 2 arrows -->
+    <g class="cas-s2-only">
+      <path d="M466 84 H499" class="sd-wire-active"/>
+      <polygon points="498,79.5 506,84 498,88.5" class="sd-head-active"/>
+      <path d="M456 184 H484 V104 H499" class="sd-wire-active"/>
+      <polygon points="498,99.5 506,104 498,108.5" class="sd-head-active"/>
+    </g>
+
+    <!-- Step 3: Second bucket upload, SSE note, and dedup links -->
+    <g class="cas-s3-only">
+      <rect x="26" y="116" width="170" height="58" rx="4" class="sd-box-active"/>
+      <text x="36" y="135" class="sd-mono-primary">PUT archives/v1.tar.gz</text>
+      <text x="36" y="151" class="sd-mono-sm">64 MiB · identical bytes</text>
+      <text x="36" y="165" class="sd-mono-sm">Bucket: archives</text>
+
+      <rect x="26" y="192" width="170" height="64" rx="4" class="sd-box-dashed"/>
+      <text x="36" y="211" class="sd-sans">SSE-S3 / SSE-C uploads</text>
+      <text x="36" y="227" class="sd-mono-sm">Keyed by sha256(cipher)</text>
+      <text x="36" y="242" class="sd-mono-sm">Unique nonce → no dedup</text>
+
+      <path d="M456 184 H480 V96 H499" class="sd-wire"/>
+      <polygon points="498,92.5 505,96 498,99.5" class="sd-head"/>
+      <path d="M196 145 H214 V228 H239" class="sd-wire-active"/>
+      <polygon points="238,223.5 246,228 238,232.5" class="sd-head-active"/>
+      <path d="M456 228 H486 V116 H499" class="sd-wire-ok"/>
+      <polygon points="498,111.5 506,116 498,120.5" class="sd-head-ok"/>
+
+      <rect x="506" y="154" width="228" height="102" rx="4" class="sd-box-muted"/>
+      <text x="518" y="176" class="sd-sans">Cross-Bucket Accounting</text>
+      <text x="518" y="196" class="sd-mono-sm">Physical disk:  64 MiB (1 blob)</text>
+      <text x="518" y="214" class="sd-mono-sm">Logical quotas: 128 MiB total</text>
+      <text x="518" y="236" class="sd-mono-ok">Saved 64 MiB automatically</text>
+    </g>
+  </g>
+
+  <!-- STEP 4: Zero-Copy Multipart & CopyObject -->
+  <g class="cas-s4-only">
+    <rect x="26" y="54" width="170" height="128" rx="4" class="sd-box-active"/>
+    <text x="36" y="75" class="sd-sans-primary">CompleteMultipart</text>
+    <text x="36" y="91" class="sd-sans-sm">or CopyObject</text>
+    <text x="36" y="114" class="sd-mono">backups/db.dump</text>
+    <rect x="36" y="124" width="150" height="20" rx="3" class="sd-box"/>
+    <text x="44" y="137.5" class="sd-mono-sm">Part 1 · e17b… (5 MiB)</text>
+    <rect x="36" y="149" width="150" height="20" rx="3" class="sd-box"/>
+    <text x="44" y="162.5" class="sd-mono-sm">Part 2 · 4c90… (8 MiB)</text>
+
+    <rect x="26" y="198" width="170" height="54" rx="4" class="sd-pill-ok"/>
+    <text x="36" y="219" class="sd-sans-ok">Zero bytes copied</text>
+    <text x="36" y="236" class="sd-mono-sm">Metadata-only commit</text>
+
+    <rect x="236" y="46" width="230" height="210" rx="4" class="sd-box-active"/>
+    <text x="248" y="66" class="sd-sans-primary">SQLite · object_segments</text>
+    <text x="248" y="84" class="sd-mono">backups/db.dump (13 MiB)</text>
+
+    <rect x="248" y="98" width="206" height="42" rx="3" class="sd-box"/>
+    <text x="258" y="115" class="sd-mono">seq 0 · off 0 → e17b…</text>
+    <text x="258" y="131" class="sd-mono-sm">5 MiB · CRC32C part 1</text>
+
+    <rect x="248" y="150" width="206" height="42" rx="3" class="sd-box"/>
+    <text x="258" y="167" class="sd-mono">seq 1 · off 5M → 4c90…</text>
+    <text x="258" y="183" class="sd-mono-sm">8 MiB · CRC32C part 2</text>
+
+    <rect x="248" y="206" width="206" height="36" rx="3" class="sd-pill-ok"/>
+    <text x="258" y="222" class="sd-mono-ok">Algebraic full-object CRC</text>
+    <text x="258" y="235" class="sd-mono-sm">Combined without re-reading</text>
+
+    <rect x="506" y="64" width="228" height="74" rx="4" class="sd-box-ok"/>
+    <text x="518" y="85" class="sd-mono">cas/blobs/e1/e17b…9a01</text>
+    <text x="518" y="103" class="sd-mono-sm">0400 read-only · 5 MiB</text>
+    <text x="518" y="122" class="sd-mono-ok">Referenced directly in place</text>
+
+    <rect x="506" y="158" width="228" height="74" rx="4" class="sd-box-ok"/>
+    <text x="518" y="179" class="sd-mono">cas/blobs/4c/4c90…f210</text>
+    <text x="518" y="197" class="sd-mono-sm">0400 read-only · 8 MiB</text>
+    <text x="518" y="216" class="sd-mono-ok">Referenced directly in place</text>
+
+    <path d="M196 118 H229" class="sd-wire-active"/>
+    <polygon points="228,113.5 236,118 228,122.5" class="sd-head-active"/>
+    <path d="M454 119 H482 V101 H499" class="sd-wire-ok"/>
+    <polygon points="498,96.5 506,101 498,105.5" class="sd-head-ok"/>
+    <path d="M454 171 H482 V195 H499" class="sd-wire-ok"/>
+    <polygon points="498,190.5 506,195 498,199.5" class="sd-head-ok"/>
+  </g>
+</svg>

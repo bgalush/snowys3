@@ -1,0 +1,20 @@
+{{- $content := .content -}}
+{{- $emoji := .emoji -}}
+{{- $icon := .icon -}}
+{{- $type := .type | default "default" -}}
+
+<div class="hl-callout hl-callout--{{ $type }}">
+  <div class="hl-callout-icon">
+    {{- with $emoji -}}
+      <div class="hl-callout-emoji">{{- . -}}</div>
+    {{- else -}}
+      {{- with $icon -}}
+        {{- partial "utils/icon.html" (dict "name" . "attributes" `height=1.2em class="hx:inline-block hx:align-middle"`) -}}
+      {{- end -}}
+    {{- end -}}
+  </div>
+
+  <div class="hl-callout-body">
+    {{- $content -}}
+  </div>
+</div>

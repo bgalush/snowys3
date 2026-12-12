@@ -1,0 +1,51 @@
+{{/* Table of Contents: wider right rail with animated scroll progress line and bottom-pinned Edit bar */}}
+{{- $toc := .Params.toc | default true -}}
+{{- $onThisPage := (T "onThisPage") | default "On this page" -}}
+{{- $editThisPage := (T "editThisPage") | default "Edit this page" -}}
+{{- $backToTop := (T "backToTop") | default "Scroll to top" -}}
+{{- $tableOfContents := (T "tableOfContents") | default "Table of contents" -}}
+{{- $headingData := partial "utils/headings.html" . -}}
+{{- $headings := index $headingData "headings" -}}
+
+<nav class="hextra-toc hl-toc hx:order-last hx:shrink-0 hx:print:hidden" aria-label="{{ $tableOfContents }}">
+  {{- if $toc }}
+    <div class="hl-toc-scroll hextra-scrollbar">
+      {{- with $headings -}}
+        <p class="hl-toc-title">{{ $onThisPage }}</p>
+        <div class="hl-toc-track-wrap" data-hl-toc-track>
+          <div class="hl-toc-rail" aria-hidden="true"></div>
+          <div class="hl-toc-progress" aria-hidden="true"></div>
+          <div class="hl-toc-thumb" aria-hidden="true"></div>
+          {{- range . -}}
+            <ul class="hl-toc-list">
+              {{- with .Headings -}}{{- partial "hl-toc-items.html" (dict "headings" . "level" 0) -}}{{- end -}}
+            </ul>
+          {{- end -}}
+        </div>
+      {{- end -}}
+    </div>
+
+    <div class="hl-toc-footer">
+      <button id="backToTop" tabindex="-1" class="hl-toc-action hl-toc-top hx:cursor-pointer hx:transition-all hx:duration-75 hx:opacity-0">
+        <span>{{- $backToTop -}}</span>
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true" focusable="false" class="hl-toc-top-icon">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4.5 15.75l7.5-7.5 7.5 7.5" />
+        </svg>
+      </button>
+      {{- if site.Params.editURL.enable -}}
+        {{- $editURL := site.Params.editURL.base | default "" -}}
+        {{- with .Params.editURL -}}
+          {{- $editURL = . -}}
+        {{- else -}}
+          {{- with .File -}}
+            {{- $sourceDir := replace (strings.TrimPrefix .FileInfo.Meta.BaseDir .FileInfo.Meta.SourceRoot) "\\" "/" -}}
+            {{- $sourceDir = strings.TrimPrefix "/content" $sourceDir -}}
+            {{- $path := replace .Path "\\" "/" -}}
+            {{- $editURL = urls.JoinPath $editURL $sourceDir $path -}}
+          {{- end -}}
+        {{- end -}}
+        <a class="hl-toc-action hl-toc-edit" href="{{ $editURL }}" target="_blank" rel="noreferrer">{{ $editThisPage }}</a>
+      {{- end -}}
+    </div>
+  {{- end -}}
+</nav>
