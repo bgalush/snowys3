@@ -109,6 +109,8 @@ var serveDocGroupSpecs = []serveDocGroupSpec{
 			"s3-domain",
 			"website-domain",
 			"website-custom-domains",
+			"website-compression",
+			"website-compression-min-bytes",
 			"public-url",
 			"allowed-hosts",
 			"trusted-proxies",
