@@ -1517,6 +1517,11 @@ snowy login --addr https://s3.example.com \
   --username ci-ops --password "$SNOWY_PASS" --expires 24h --no-save -q
 ```
 
+### Inspecting caller capabilities and bucket access
+
+- `snowy whoami` displays the authenticated principal, active token name and expiry, profile, and server address in table mode, prints the bare username under `-q`, and emits the full `user`, `auth`, `capabilities`, and `server` envelope under `-o json` or `-o yaml`.
+- `snowy bucket get <bucket>` displays your effective role and data permissions alongside bucket metadata, and structured `-o json` or `-o yaml` output for both `bucket get` and `bucket list` includes `caller_access`.
+
 ### S3 client examples
 
 ```sh

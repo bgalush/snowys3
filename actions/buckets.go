@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go.laravel.com/auth"
+	"go.laravel.com/db"
 	"go.laravel.com/model"
 
 	"github.com/bgalush/snowys3/internal/naming"
@@ -25,6 +26,20 @@ type BucketMetricsPruner interface {
 	PruneBucketMetrics(name string)
 }
 
+// BucketCallerAccess describes the authenticated caller's effective access to a bucket.
+type BucketCallerAccess struct {
+	Role          string                   `json:"role"`
+	Permissions   []models.GrantPermission `json:"permissions"`
+	ViewConfig    bool                     `json:"view_config"`
+	ManageConfig  bool                     `json:"manage_config"`
+	ManageGrants  bool                     `json:"manage_grants"`
+	ManageVectors bool                     `json:"manage_vectors"`
+	RaiseQuota    bool                     `json:"raise_quota"`
+	TransferOwner bool                     `json:"transfer_owner"`
+	Scan          bool                     `json:"scan"`
+	Delete        bool                     `json:"delete"`
+}
+
 // Bucket is the Control-Plane JSON representation of a storage bucket.
 type Bucket struct {
 	Name              string                  `json:"name"`
@@ -40,6 +55,7 @@ type Bucket struct {
 	LogicalBytes      int64                   `json:"logical_bytes"`
 	ObjectCount       int64                   `json:"object_count"`
 	DirtyScan         bool                    `json:"dirty_scan"`
+	CallerAccess      BucketCallerAccess      `json:"caller_access"`
 	CreatedAt         time.Time               `json:"created_at"`
 	UpdatedAt         time.Time               `json:"updated_at"`
 }
@@ -112,7 +128,7 @@ func ListBuckets(ctx context.Context) ([]Bucket, error) {
 		return nil, fmt.Errorf("list buckets: %w", err)
 	}
 
-	visible, err := filterVisibleBuckets(ctx, currentUser, all)
+	visible, grantMap, err := filterVisibleBuckets(ctx, currentUser, all)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +146,8 @@ func ListBuckets(ctx context.Context) ([]Bucket, error) {
 				ownerName = new(name)
 			}
 		}
-		out = append(out, bucketToView(ctx, b, ownerName))
+		callerAccess := computeBucketCallerAccess(currentUser, b, grantMap[b.ID])
+		out = append(out, bucketToView(ctx, b, ownerName, callerAccess))
 	}
 	return out, nil
 }
@@ -166,7 +183,7 @@ func ListBucketsPage(ctx context.Context, q PageQuery) (Page[Bucket], error) {
 		return Page[Bucket]{}, fmt.Errorf("list buckets: %w", err)
 	}
 
-	visible, err := filterVisibleBuckets(ctx, currentUser, all)
+	visible, grantMap, err := filterVisibleBuckets(ctx, currentUser, all)
 	if err != nil {
 		return Page[Bucket]{}, err
 	}
@@ -192,14 +209,16 @@ func ListBucketsPage(ctx context.Context, q PageQuery) (Page[Bucket], error) {
 				ownerName = new(name)
 			}
 		}
-		out = append(out, bucketToView(ctx, b, ownerName))
+		callerAccess := computeBucketCallerAccess(currentUser, b, grantMap[b.ID])
+		out = append(out, bucketToView(ctx, b, ownerName, callerAccess))
 	}
 	return NewPage(out, rawPage.NextCursor), nil
 }
 
 // GetBucket returns a single bucket visible to the caller.
 func GetBucket(ctx context.Context, name string) (Bucket, error) {
-	if models.CurrentUser(ctx) == nil {
+	currentUser := models.CurrentUser(ctx)
+	if currentUser == nil {
 		return Bucket{}, auth.ErrUnauthenticated
 	}
 
@@ -215,7 +234,11 @@ func GetBucket(ctx context.Context, name string) (Bucket, error) {
 	if err != nil {
 		return Bucket{}, err
 	}
-	return bucketToView(ctx, bkt, ownerName), nil
+	callerAccess, err := resolveBucketCallerAccess(ctx, currentUser, bkt)
+	if err != nil {
+		return Bucket{}, err
+	}
+	return bucketToView(ctx, bkt, ownerName, callerAccess), nil
 }
 
 // CreateBucket creates a new bucket honoring AllowMemberBucketCreate, server
@@ -254,14 +277,19 @@ func CreateBucket(ctx context.Context, in CreateBucketInput) (Bucket, error) {
 		}
 		logger.WarnContext(ctx, "attach live watcher to created bucket failed", "bucket", created.Name, "error", wErr)
 	}
-	return bucketToView(ctx, created, new(ownerUser.Username)), nil
+	callerAccess, err := resolveBucketCallerAccess(ctx, models.CurrentUser(ctx), created)
+	if err != nil {
+		return Bucket{}, err
+	}
+	return bucketToView(ctx, created, new(ownerUser.Username), callerAccess), nil
 }
 
 // UpdateBucket applies mutable metadata and quota updates to a bucket,
 // enforcing storage_type immutability, member quota-lowering-only ceilings,
 // admin-only owner reassignment, and memory.Backend RAM sync via Store.UpdateBucket.
 func UpdateBucket(ctx context.Context, name string, in UpdateBucketInput) (Bucket, error) {
-	if models.CurrentUser(ctx) == nil {
+	currentUser := models.CurrentUser(ctx)
+	if currentUser == nil {
 		return Bucket{}, auth.ErrUnauthenticated
 	}
 	svc, err := requireStorageServices(ctx)
@@ -294,7 +322,11 @@ func UpdateBucket(ctx context.Context, name string, in UpdateBucketInput) (Bucke
 		if oErr != nil {
 			return Bucket{}, oErr
 		}
-		return bucketToView(ctx, current, ownerName), nil
+		callerAccess, aErr := resolveBucketCallerAccess(ctx, currentUser, current)
+		if aErr != nil {
+			return Bucket{}, aErr
+		}
+		return bucketToView(ctx, current, ownerName, callerAccess), nil
 	}
 
 	updated, err := svc.Store.UpdateBucket(ctx, updateIn)
@@ -306,7 +338,11 @@ func UpdateBucket(ctx context.Context, name string, in UpdateBucketInput) (Bucke
 	if err != nil {
 		return Bucket{}, err
 	}
-	return bucketToView(ctx, updated, ownerName), nil
+	callerAccess, err := resolveBucketCallerAccess(ctx, currentUser, updated)
+	if err != nil {
+		return Bucket{}, err
+	}
+	return bucketToView(ctx, updated, ownerName, callerAccess), nil
 }
 
 // DeleteBucketOptions configures optional destructive behavior for DeleteBucketWithOptions.
@@ -507,32 +543,161 @@ func deleteAllBucketObjects(ctx context.Context, store *storage.Store, bucketNam
 	}
 }
 
-func filterVisibleBuckets(ctx context.Context, user *models.User, all []storage.Bucket) ([]storage.Bucket, error) {
+func loadUserBucketGrantMap(ctx context.Context, user *models.User) (map[int64]map[models.GrantPermission]bool, error) {
+	if user == nil || (user.Role != models.RoleMember && user.Role != models.RoleAuditor) {
+		return nil, nil
+	}
+
+	grants, err := model.Query[models.BucketGrant]().
+		WhereEq("user_id", user.ID).
+		Get(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load user grants: %w", err)
+	}
+
+	grantMap := make(map[int64]map[models.GrantPermission]bool, len(grants))
+	for _, g := range grants {
+		permSet := make(map[models.GrantPermission]bool, len(g.Permissions.V))
+		for _, p := range g.Permissions.V {
+			if p.Valid() {
+				permSet[p] = true
+			}
+		}
+		grantMap[g.BucketID] = permSet
+	}
+	return grantMap, nil
+}
+
+func filterVisibleBuckets(ctx context.Context, user *models.User, all []storage.Bucket) ([]storage.Bucket, map[int64]map[models.GrantPermission]bool, error) {
+	if len(all) == 0 {
+		return []storage.Bucket{}, nil, nil
+	}
+
+	grantMap, err := loadUserBucketGrantMap(ctx, user)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list buckets: %w", err)
+	}
+
 	switch user.Role {
 	case models.RoleAdmin, models.RoleAuditor:
-		return all, nil
+		return all, grantMap, nil
 	case models.RoleMember:
-		grants, err := model.Query[models.BucketGrant]().
-			WhereEq("user_id", user.ID).
-			Get(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("list buckets: load user grants: %w", err)
-		}
-		grantedIDs := make(map[int64]bool, len(grants))
-		for _, g := range grants {
-			grantedIDs[g.BucketID] = true
-		}
-
 		visible := make([]storage.Bucket, 0, len(all))
 		for _, b := range all {
-			if (b.OwnerID != nil && *b.OwnerID == user.ID) || grantedIDs[b.ID] {
+			_, granted := grantMap[b.ID]
+			if (b.OwnerID != nil && *b.OwnerID == user.ID) || granted {
 				visible = append(visible, b)
 			}
 		}
-		return visible, nil
+		return visible, grantMap, nil
 	default:
-		return []storage.Bucket{}, nil
+		return []storage.Bucket{}, grantMap, nil
 	}
+}
+
+func resolveBucketCallerAccess(ctx context.Context, user *models.User, b storage.Bucket) (BucketCallerAccess, error) {
+	if user == nil || user.Role == models.RoleAdmin {
+		return computeBucketCallerAccess(user, b, nil), nil
+	}
+	if user.Role == models.RoleMember && b.OwnerID != nil && *b.OwnerID == user.ID {
+		return computeBucketCallerAccess(user, b, nil), nil
+	}
+	if user.Role != models.RoleMember && user.Role != models.RoleAuditor {
+		return computeBucketCallerAccess(user, b, nil), nil
+	}
+
+	grant, err := model.Query[models.BucketGrant]().
+		WhereEq("bucket_id", b.ID).
+		WhereEq("user_id", user.ID).
+		First(ctx)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return computeBucketCallerAccess(user, b, nil), nil
+		}
+		return BucketCallerAccess{}, fmt.Errorf("lookup bucket grant: %w", err)
+	}
+
+	permSet := make(map[models.GrantPermission]bool, len(grant.Permissions.V))
+	for _, p := range grant.Permissions.V {
+		if p.Valid() {
+			permSet[p] = true
+		}
+	}
+	return computeBucketCallerAccess(user, b, permSet), nil
+}
+
+func computeBucketCallerAccess(user *models.User, b storage.Bucket, grantedPerms map[models.GrantPermission]bool) BucketCallerAccess {
+	if user == nil {
+		return BucketCallerAccess{Permissions: []models.GrantPermission{}}
+	}
+
+	switch user.Role {
+	case models.RoleAdmin:
+		return BucketCallerAccess{
+			Role:          "admin",
+			Permissions:   models.AllGrantPermissions(),
+			ViewConfig:    true,
+			ManageConfig:  true,
+			ManageGrants:  true,
+			ManageVectors: true,
+			RaiseQuota:    true,
+			TransferOwner: true,
+			Scan:          true,
+			Delete:        true,
+		}
+	case models.RoleMember:
+		if b.OwnerID != nil && *b.OwnerID == user.ID {
+			return BucketCallerAccess{
+				Role:          "owner",
+				Permissions:   models.AllGrantPermissions(),
+				ViewConfig:    true,
+				ManageConfig:  true,
+				ManageGrants:  true,
+				ManageVectors: true,
+				RaiseQuota:    false,
+				TransferOwner: false,
+				Scan:          true,
+				Delete:        true,
+			}
+		}
+		return BucketCallerAccess{
+			Role:          "collaborator",
+			Permissions:   canonicalGrantPermissions(grantedPerms),
+			ViewConfig:    false,
+			ManageConfig:  false,
+			ManageGrants:  false,
+			ManageVectors: grantedPerms[models.PermManage],
+			RaiseQuota:    false,
+			TransferOwner: false,
+			Scan:          false,
+			Delete:        false,
+		}
+	case models.RoleAuditor:
+		return BucketCallerAccess{
+			Role:          "auditor",
+			Permissions:   canonicalGrantPermissions(grantedPerms),
+			ViewConfig:    true,
+			ManageConfig:  false,
+			ManageGrants:  false,
+			ManageVectors: grantedPerms[models.PermManage],
+			RaiseQuota:    false,
+			TransferOwner: false,
+			Scan:          false,
+			Delete:        false,
+		}
+	default:
+		return BucketCallerAccess{Permissions: []models.GrantPermission{}}
+	}
+}
+
+func canonicalGrantPermissions(permSet map[models.GrantPermission]bool) []models.GrantPermission {
+	out := make([]models.GrantPermission, 0, len(permSet))
+	for _, p := range models.AllGrantPermissions() {
+		if permSet[p] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func buildCreateBucketInput(ctx context.Context, svc *services.Services, in CreateBucketInput) (storage.CreateBucketInput, error) {
@@ -776,7 +941,7 @@ func resolveOwnerUsername(ctx context.Context, ownerID *int64) (*string, error) 
 	return nil, nil
 }
 
-func bucketToView(ctx context.Context, b storage.Bucket, ownerName *string) Bucket {
+func bucketToView(ctx context.Context, b storage.Bucket, ownerName *string, callerAccess BucketCallerAccess) Bucket {
 	corsRules, err := storage.DecodeCORSRulesJSON(b.CORSRules)
 	if err != nil {
 		logger := slog.Default()
@@ -792,6 +957,9 @@ func bucketToView(ctx context.Context, b storage.Bucket, ownerName *string) Buck
 	if versioningStatus == "" {
 		versioningStatus = storage.VersioningUnversioned
 	}
+	if callerAccess.Permissions == nil {
+		callerAccess.Permissions = []models.GrantPermission{}
+	}
 	return Bucket{
 		Name:              b.Name,
 		StorageType:       b.StorageType,
@@ -806,6 +974,7 @@ func bucketToView(ctx context.Context, b storage.Bucket, ownerName *string) Buck
 		LogicalBytes:      b.LogicalBytes,
 		ObjectCount:       b.ObjectCount,
 		DirtyScan:         b.DirtyScan,
+		CallerAccess:      callerAccess,
 		CreatedAt:         b.CreatedAt,
 		UpdatedAt:         b.UpdatedAt,
 	}

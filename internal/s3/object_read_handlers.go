@@ -141,6 +141,7 @@ func writeObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange
 		contentType = ov.ContentType
 	}
 	h.Set("Content-Type", contentType)
+	h.Set("Content-Security-Policy", "sandbox")
 	h.Set("ETag", QuoteETag(obj.ETag))
 	h.Set("Last-Modified", obj.UpdatedAt.UTC().Format(http.TimeFormat))
 	h.Set("Accept-Ranges", "bytes")

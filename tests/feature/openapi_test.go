@@ -9,6 +9,7 @@ import (
 
 	"go.laravel.com/web"
 
+	"github.com/bgalush/snowys3/actions"
 	"github.com/bgalush/snowys3/database/factories"
 	"github.com/bgalush/snowys3/internal/build"
 	"github.com/bgalush/snowys3/internal/openapi"
@@ -152,6 +153,20 @@ func TestOpenAPISchemasOperationsAndRefsValid(t *testing.T) {
 	assertSchemaFieldRequired(t, schemas, "NotificationRule", "id", true)
 	assertSchemaFieldRequired(t, schemas, "LifecycleRuleInput", "id", false)
 	assertSchemaFieldRequired(t, schemas, "LifecycleRule", "id", true)
+	assertSchemaFieldRequired(t, schemas, "WhoamiResponse", "user", true)
+	assertSchemaFieldRequired(t, schemas, "WhoamiResponse", "auth", true)
+	assertSchemaFieldRequired(t, schemas, "WhoamiResponse", "capabilities", true)
+	assertSchemaFieldRequired(t, schemas, "WhoamiResponse", "server", true)
+	assertSchemaFieldRequired(t, schemas, "WhoamiAuth", "type", true)
+	assertSchemaFieldRequired(t, schemas, "WhoamiAuth", "token", false)
+	assertSchemaFieldRequired(t, schemas, "WhoamiCapabilities", "buckets_create", true)
+	assertSchemaFieldRequired(t, schemas, "WhoamiCapabilities", "metrics_view", true)
+	assertSchemaFieldRequired(t, schemas, "WhoamiServerInfo", "default_bucket_type", true)
+	assertSchemaFieldRequired(t, schemas, "WhoamiServerInfo", "encryption_available", true)
+	assertSchemaFieldRequired(t, schemas, "Bucket", "caller_access", true)
+	assertSchemaFieldRequired(t, schemas, "BucketCallerAccess", "role", true)
+	assertSchemaFieldRequired(t, schemas, "BucketCallerAccess", "permissions", true)
+	assertSchemaFieldRequired(t, schemas, "BucketCallerAccess", "manage_vectors", true)
 
 	for _, colPath := range []string{
 		"/snowy/api/v1/users",
@@ -287,6 +302,8 @@ func TestOpenAPILiveResponsesMatchDocumentedSchemas(t *testing.T) {
 
 	client := tests.New(t)
 	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "oapi-admin" })
+	auditor := client.Create(factories.Auditor, func(u *models.User) { u.Username = "oapi-auditor" })
+	collab := client.Create(factories.User, func(u *models.User) { u.Username = "oapi-collab" })
 
 	var spec map[string]any
 	if err := json.Unmarshal(openapi.Render("1.0.0"), &spec); err != nil {
@@ -303,13 +320,31 @@ func TestOpenAPILiveResponsesMatchDocumentedSchemas(t *testing.T) {
 		validateValueAgainstSchema(t, spec, schema, parsed, name)
 	}
 
+	assertMatchesStrict := func(name, path, method, status, body string) {
+		t.Helper()
+		var parsed any
+		if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+			t.Fatalf("%s: decode response JSON: %v (body=%s)", name, err, body)
+		}
+		schema := lookupResponseSchema(t, spec, path, method, status)
+		validateValueAgainstSchema(t, spec, schema, parsed, name)
+		validateNoUndocumentedObjectKeys(t, spec, schema, parsed, name)
+	}
+
 	for _, col := range []string{"/snowy/api/v1/users", "/snowy/api/v1/buckets", "/snowy/api/v1/keys", "/snowy/api/v1/auth/tokens", "/snowy/api/v1/webhooks"} {
 		assertMatches("GET "+col, col, "get", "200", client.ActingAs(&admin).GetJSON(col).AssertOK().Body)
 	}
 
 	// Token CRUD & 409.
-	assertMatches("POST /auth/tokens", "/snowy/api/v1/auth/tokens", "post", "201",
-		client.ActingAs(&admin).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{"name": "oapi-tok"}).AssertCreated().Body)
+	tokRes := client.ActingAs(&admin).PostJSON("/snowy/api/v1/auth/tokens", map[string]any{"name": "oapi-tok"}).AssertCreated()
+	assertMatches("POST /auth/tokens", "/snowy/api/v1/auth/tokens", "post", "201", tokRes.Body)
+	createdTok := tokRes.JSON[actions.CreateTokenResult]()
+
+	// GET /whoami parity for both bearer and session auth envelopes (exact bidirectional key match).
+	assertMatchesStrict("GET /whoami (session)", "/snowy/api/v1/whoami", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/whoami").AssertOK().Body)
+	assertMatchesStrict("GET /whoami (bearer)", "/snowy/api/v1/whoami", "get", "200",
+		client.WithToken(createdTok.Token).GetJSON("/snowy/api/v1/whoami").AssertOK().Body)
 	assertMatches("GET /auth/tokens/{token}", "/snowy/api/v1/auth/tokens/{token}", "get", "200",
 		client.ActingAs(&admin).GetJSON("/snowy/api/v1/auth/tokens/oapi-tok").AssertOK().Body)
 	assertMatches("POST /auth/tokens 409", "/snowy/api/v1/auth/tokens", "post", "409",
@@ -325,12 +360,25 @@ func TestOpenAPILiveResponsesMatchDocumentedSchemas(t *testing.T) {
 	assertMatches("PATCH /keys/{key}", "/snowy/api/v1/keys/{key}", "patch", "200",
 		client.ActingAs(&admin).PatchJSON("/snowy/api/v1/keys/oapi-key", map[string]any{"name": "oapi-key-renamed"}).AssertOK().Body)
 
-	// Bucket + subresources + error envelopes.
-	assertMatches("POST /buckets", "/snowy/api/v1/buckets", "post", "201",
+	// Bucket + caller_access (strict bidirectional parity across admin, auditor, collaborator) + subresources + error envelopes.
+	assertMatchesStrict("POST /buckets", "/snowy/api/v1/buckets", "post", "201",
 		client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{
 			"name":       "oapi-bucket",
 			"cors_rules": []map[string]any{{"AllowedOrigins": []string{"https://example.com"}, "AllowedMethods": []string{"GET"}}},
 		}).AssertCreated().Body)
+	client.ActingAs(&admin).PutJSON("/snowy/api/v1/buckets/oapi-bucket/grants/"+collab.Username, map[string]any{
+		"permissions": []string{"read", "list"},
+	}).AssertOK()
+	assertMatchesStrict("GET /buckets (admin)", "/snowy/api/v1/buckets", "get", "200",
+		client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets").AssertOK().Body)
+	assertMatchesStrict("GET /buckets (auditor)", "/snowy/api/v1/buckets", "get", "200",
+		client.ActingAs(&auditor).GetJSON("/snowy/api/v1/buckets").AssertOK().Body)
+	assertMatchesStrict("GET /buckets/{bucket} (auditor)", "/snowy/api/v1/buckets/{bucket}", "get", "200",
+		client.ActingAs(&auditor).GetJSON("/snowy/api/v1/buckets/oapi-bucket").AssertOK().Body)
+	assertMatchesStrict("GET /buckets/{bucket} (collaborator)", "/snowy/api/v1/buckets/{bucket}", "get", "200",
+		client.ActingAs(&collab).GetJSON("/snowy/api/v1/buckets/oapi-bucket").AssertOK().Body)
+	assertMatchesStrict("PATCH /buckets/{bucket}", "/snowy/api/v1/buckets/{bucket}", "patch", "200",
+		client.ActingAs(&admin).PatchJSON("/snowy/api/v1/buckets/oapi-bucket", map[string]any{"max_objects": 100}).AssertOK().Body)
 
 	assertMatches("GET /buckets/{bucket}/versioning", "/snowy/api/v1/buckets/{bucket}/versioning", "get", "200",
 		client.ActingAs(&admin).GetJSON("/snowy/api/v1/buckets/oapi-bucket/versioning").AssertOK().Body)
@@ -567,6 +615,46 @@ func validateArraySchema(t *testing.T, root, s map[string]any, val any, path str
 	if itemSchema, ok := s["items"].(map[string]any); ok {
 		for i, elem := range arr {
 			validateValueAgainstSchema(t, root, itemSchema, elem, path+"["+string(rune('0'+i%10))+"]")
+		}
+	}
+}
+
+func validateNoUndocumentedObjectKeys(t *testing.T, root, schema map[string]any, val any, path string) {
+	t.Helper()
+	if val == nil {
+		return
+	}
+	s := resolveSchemaNode(t, root, schema)
+	if schemaHasType(s, "object") {
+		obj, ok := val.(map[string]any)
+		if !ok {
+			return
+		}
+		props, hasProps := s["properties"].(map[string]any)
+		if !hasProps {
+			return
+		}
+		for k, propVal := range obj {
+			propRaw, documented := props[k]
+			if !documented {
+				t.Errorf("%s: live response emitted undocumented property %q", path, k)
+				continue
+			}
+			if propSchema, ok := propRaw.(map[string]any); ok {
+				validateNoUndocumentedObjectKeys(t, root, propSchema, propVal, path+"."+k)
+			}
+		}
+		return
+	}
+	if schemaHasType(s, "array") {
+		arr, ok := val.([]any)
+		if !ok {
+			return
+		}
+		if itemSchema, ok := s["items"].(map[string]any); ok {
+			for i, elem := range arr {
+				validateNoUndocumentedObjectKeys(t, root, itemSchema, elem, path+"["+string(rune('0'+i%10))+"]")
+			}
 		}
 	}
 }

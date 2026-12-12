@@ -162,6 +162,7 @@ func buildRouteTable() map[routeKey]routeEntry {
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqID := NewRequestID()
 	w.Header().Set("x-amz-request-id", reqID)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	r, span := startS3Span(r, reqID)
 
 	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}

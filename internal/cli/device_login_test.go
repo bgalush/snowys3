@@ -99,6 +99,43 @@ func testFixtureUser() apiUser {
 	}
 }
 
+func testFixtureWhoami() apiWhoamiResponse {
+	tok := apiToken{
+		UserID:    7,
+		TokenID:   "tok_device_1",
+		Name:      "cli-browser",
+		CreatedAt: "2026-01-01T00:00:00Z",
+		UpdatedAt: "2026-01-01T00:00:00Z",
+	}
+	return apiWhoamiResponse{
+		User: testFixtureUser(),
+		Auth: apiWhoamiAuth{
+			Type:  "bearer",
+			Token: &tok,
+		},
+		Capabilities: apiWhoamiCapabilities{
+			BucketsCreate:      true,
+			UsersList:          true,
+			UsersManage:        true,
+			KeysListAll:        true,
+			KeysManageOwn:      true,
+			KeysManageAll:      true,
+			TokensManageOwn:    true,
+			TokensManageAll:    true,
+			WebhooksView:       true,
+			WebhooksManage:     true,
+			WebhooksDeliveries: true,
+			BackupsManage:      true,
+			EncryptionRotate:   true,
+			MetricsView:        true,
+		},
+		Server: apiWhoamiServerInfo{
+			DefaultBucketType:        "cas",
+			DefaultBlockPublicAccess: true,
+		},
+	}
+}
+
 func testFixtureSession(token, tokenName string) authSessionResponse {
 	if tokenName == "" {
 		tokenName = "cli-browser"
@@ -271,7 +308,7 @@ func TestLoginShortCircuitValidSavedTokenFormats(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Unauthenticated."})
 				return
 			}
-			_ = json.NewEncoder(w).Encode(testFixtureUser())
+			_ = json.NewEncoder(w).Encode(testFixtureWhoami())
 		case r.URL.Path == "/snowy/api/v1/auth/device":
 			deviceHits.Add(1)
 			w.WriteHeader(http.StatusInternalServerError)
@@ -387,7 +424,7 @@ func runShortCircuitSkippedCase(t *testing.T, tc shortCircuitSkipCase) {
 			whoamiHits.Add(1)
 			w.WriteHeader(tc.whoamiStatus)
 			if tc.whoamiStatus == http.StatusOK {
-				_ = json.NewEncoder(w).Encode(testFixtureUser())
+				_ = json.NewEncoder(w).Encode(testFixtureWhoami())
 			} else {
 				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Token expired."})
 			}
@@ -937,7 +974,7 @@ func TestLoginDirectPasswordPreservedUnchanged(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(testFixtureSession("snowy_tok_direct_1", "ci-run"))
 		case r.URL.Path == "/snowy/api/v1/whoami":
 			whoamiHits.Add(1)
-			_ = json.NewEncoder(w).Encode(testFixtureUser())
+			_ = json.NewEncoder(w).Encode(testFixtureWhoami())
 		case strings.HasPrefix(r.URL.Path, "/snowy/api/v1/auth/device"):
 			deviceHits.Add(1)
 			w.WriteHeader(http.StatusInternalServerError)
@@ -1124,7 +1161,7 @@ func TestInitAndLoginOmitTokenFlagAndSaveTLSOnShortCircuit(t *testing.T) {
 			gotAuthHeader = r.Header.Get("Authorization")
 			_ = json.NewEncoder(w).Encode(testFixtureSession("snowy_tok_boot_1", "bootstrap"))
 		case "/snowy/api/v1/whoami":
-			_ = json.NewEncoder(w).Encode(testFixtureUser())
+			_ = json.NewEncoder(w).Encode(testFixtureWhoami())
 		case "/snowy/api/v1/status":
 			_ = json.NewEncoder(w).Encode(apiStatusResponse{
 				Status:         "ok",

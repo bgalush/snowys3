@@ -489,3 +489,303 @@ func TestVirtualHostedLocationHonorsRequestScheme(t *testing.T) {
 		t.Fatalf("virtual-hosted CompleteMultipartUpload Location (http) = %q, want http://photos.s3.example.test/album/plain.jpg", got)
 	}
 }
+
+func newUnsignedReq(method, rawTarget, host string, extraHeaders map[string]string) *http.Request {
+	if host == "" {
+		host = "s3.local:9000"
+	}
+	req := httptest.NewRequest(method, "http://"+host+rawTarget, http.NoBody)
+	req.Host = host
+	req.RequestURI = rawTarget
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+	}
+	return req
+}
+
+func assertS3ObjectSecurityHeaders(t *testing.T, label string, hdr http.Header, wantCT, wantCD string) {
+	t.Helper()
+	if got := hdr.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("%s X-Content-Type-Options = %q, want nosniff", label, got)
+	}
+	if got := hdr.Get("Content-Security-Policy"); got != "sandbox" {
+		t.Fatalf("%s Content-Security-Policy = %q, want sandbox", label, got)
+	}
+	if got := hdr.Get("Cross-Origin-Resource-Policy"); got != "" {
+		t.Fatalf("%s Cross-Origin-Resource-Policy = %q, want omitted", label, got)
+	}
+	if wantCT != "" && hdr.Get("Content-Type") != wantCT {
+		t.Fatalf("%s Content-Type = %q, want %q", label, hdr.Get("Content-Type"), wantCT)
+	}
+	if wantCD != "" && hdr.Get("Content-Disposition") != wantCD {
+		t.Fatalf("%s Content-Disposition = %q, want %q", label, hdr.Get("Content-Disposition"), wantCD)
+	}
+}
+
+func assertS3NonObjectSecurityHeaders(t *testing.T, label string, hdr http.Header) {
+	t.Helper()
+	if got := hdr.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("%s X-Content-Type-Options = %q, want nosniff", label, got)
+	}
+	if got := hdr.Get("Cross-Origin-Resource-Policy"); got != "" {
+		t.Fatalf("%s Cross-Origin-Resource-Policy = %q, want omitted", label, got)
+	}
+}
+
+type s3SecurityAddressMode struct {
+	name      string
+	host      string
+	keyTarget func(bucket, keyAndQuery string) string
+	bktTarget func(bucket, query string) string
+}
+
+func testS3AddressModes() []s3SecurityAddressMode {
+	return []s3SecurityAddressMode{
+		{
+			name: "path-style",
+			host: "s3.local:9000",
+			keyTarget: func(bucket, keyAndQuery string) string {
+				return "/" + bucket + "/" + keyAndQuery
+			},
+			bktTarget: func(bucket, query string) string {
+				return "/" + bucket + query
+			},
+		},
+		{
+			name: "virtual-hosted",
+			host: "",
+			keyTarget: func(_ string, keyAndQuery string) string {
+				return "/" + keyAndQuery
+			},
+			bktTarget: func(_ string, query string) string {
+				if query == "" {
+					return "/"
+				}
+				return "/" + query
+			},
+		},
+	}
+}
+
+func (m s3SecurityAddressMode) hostFor(bucket string) string {
+	if m.host != "" {
+		return m.host
+	}
+	return bucket + ".s3.example.test"
+}
+
+func TestS3RESTBrowserSecurityHeaders(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t, s3.Config{S3Domain: "s3.example.test"})
+	admin := env.createUser("sec-admin", models.RoleAdmin)
+	cred := env.createCred(admin, "sec-key", "SNOWYSECADMIN0000001", "sec-secret-key-000001", models.CredentialGrants{Inherit: true})
+
+	corsJSON, err := s3.MarshalCORSRulesJSON([]s3.CORSRule{{
+		AllowedOrigins: []string{"https://app.example.test"},
+		AllowedMethods: []string{"GET", "HEAD"},
+		AllowedHeaders: []string{"*"},
+	}})
+	if err != nil {
+		t.Fatalf("MarshalCORSRulesJSON: %v", err)
+	}
+
+	if _, err := env.svc.Store.CreateBucket(env.ctx(), storage.CreateBucketInput{
+		Name:              "pub-sec",
+		StorageType:       storage.StorageCAS,
+		OwnerID:           &admin.ID,
+		AnonymousAccess:   storage.AccessDownload,
+		CORSRules:         corsJSON,
+		PublicAccessBlock: &storage.PublicAccessBlock{},
+	}); err != nil {
+		t.Fatalf("CreateBucket(pub-sec): %v", err)
+	}
+	if _, err := env.svc.Store.CreateBucket(env.ctx(), storage.CreateBucketInput{
+		Name:            "priv-sec",
+		StorageType:     storage.StorageCAS,
+		OwnerID:         &admin.ID,
+		AnonymousAccess: storage.AccessPrivate,
+	}); err != nil {
+		t.Fatalf("CreateBucket(priv-sec): %v", err)
+	}
+
+	// Enable versioning on pub-sec so ?versionId= reads can be verified.
+	verBody := []byte(`<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>`)
+	if rec := env.do(env.newSignedReq(http.MethodPut, "/pub-sec?versioning", "", verBody, cred, "", nil)); rec.Code != http.StatusOK {
+		t.Fatalf("PutBucketVersioning = %d %s", rec.Code, rec.Body.String())
+	}
+
+	putFixture := func(bucket, key, ct, cd string, body []byte) *httptest.ResponseRecorder {
+		t.Helper()
+		hdrs := map[string]string{"Content-Type": ct}
+		if cd != "" {
+			hdrs["Content-Disposition"] = cd
+		}
+		rec := env.do(env.newSignedReq(http.MethodPut, "/"+bucket+"/"+key, "", body, cred, "", hdrs))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PutObject(%s/%s) = %d %s", bucket, key, rec.Code, rec.Body.String())
+		}
+		return rec
+	}
+
+	v1Rec := putFixture("pub-sec", "page.html", "text/html; charset=utf-8", `inline; filename="page.html"`, []byte("<h1>v1</h1><script>alert(1)</script>"))
+	v1ID := v1Rec.Header().Get("x-amz-version-id")
+	if v1ID == "" {
+		t.Fatal("expected non-empty x-amz-version-id for page.html v1")
+	}
+	v2Rec := putFixture("pub-sec", "page.html", "text/html; charset=utf-8", `inline; filename="page.html"`, []byte("<h1>v2</h1><script>alert(2)</script>"))
+	pageETag := v2Rec.Header().Get("ETag")
+
+	putFixture("pub-sec", "icon.svg", "image/svg+xml", "inline", []byte(`<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>`))
+	putFixture("pub-sec", "doc.pdf", "application/pdf", `inline; filename="doc.pdf"`, []byte("%PDF-1.4\n%test"))
+	putFixture("pub-sec", "notes.txt", "text/plain", `attachment; filename="notes.txt"`, []byte("0123456789abcdef"))
+	putFixture("priv-sec", "secret.txt", "text/plain", "", []byte("top-secret"))
+
+	_ = completeVirtualHostMultipart(t, env, cred, "pub-sec.s3.example.test", "multi.bin", []byte("multipart-part-one"))
+
+	for _, mode := range testS3AddressModes() {
+		t.Run(mode.name+"/object-reads", func(t *testing.T) {
+			verifyUnitObjectReadSecurityHeaders(t, env, cred, mode, v1ID)
+		})
+		t.Run(mode.name+"/non-object-and-errors", func(t *testing.T) {
+			verifyUnitNonObjectSecurityHeaders(t, env, cred, mode, pageETag)
+		})
+	}
+}
+
+func verifyUnitObjectReadSecurityHeaders(t *testing.T, env *testEnv, cred testCred, mode s3SecurityAddressMode, v1ID string) {
+	t.Helper()
+	pubHost := mode.hostFor("pub-sec")
+
+	fixtures := []struct {
+		key, ct, cd string
+	}{
+		{"page.html", "text/html; charset=utf-8", `inline; filename="page.html"`},
+		{"icon.svg", "image/svg+xml", "inline"},
+		{"doc.pdf", "application/pdf", `inline; filename="doc.pdf"`},
+		{"notes.txt", "text/plain", `attachment; filename="notes.txt"`},
+	}
+
+	for _, fx := range fixtures {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			target := mode.keyTarget("pub-sec", fx.key)
+			authRec := env.do(env.newSignedReq(method, target, pubHost, nil, cred, "", nil))
+			if authRec.Code != http.StatusOK {
+				t.Fatalf("auth %s %s = %d %s", method, target, authRec.Code, authRec.Body.String())
+			}
+			assertS3ObjectSecurityHeaders(t, "auth "+method+" "+fx.key, authRec.Header(), fx.ct, fx.cd)
+
+			anonRec := env.do(newUnsignedReq(method, target, pubHost, nil))
+			if anonRec.Code != http.StatusOK {
+				t.Fatalf("anon %s %s = %d %s", method, target, anonRec.Code, anonRec.Body.String())
+			}
+			assertS3ObjectSecurityHeaders(t, "anon "+method+" "+fx.key, anonRec.Header(), fx.ct, fx.cd)
+		}
+	}
+
+	// Range request -> 206 Partial Content on GET and HEAD.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		rec := env.do(env.newSignedReq(method, mode.keyTarget("pub-sec", "notes.txt"), pubHost, nil, cred, "", map[string]string{
+			"Range": "bytes=0-4",
+		}))
+		if rec.Code != http.StatusPartialContent {
+			t.Fatalf("Range %s notes.txt = %d %s, want 206", method, rec.Code, rec.Body.String())
+		}
+		assertS3ObjectSecurityHeaders(t, "Range "+method, rec.Header(), "text/plain", `attachment; filename="notes.txt"`)
+	}
+
+	// ?partNumber=1 -> 206 Partial Content on GET and HEAD.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		rec := env.do(env.newSignedReq(method, mode.keyTarget("pub-sec", "multi.bin?partNumber=1"), pubHost, nil, cred, "", nil))
+		if rec.Code != http.StatusPartialContent {
+			t.Fatalf("partNumber %s multi.bin = %d %s, want 206", method, rec.Code, rec.Body.String())
+		}
+		assertS3ObjectSecurityHeaders(t, "partNumber "+method, rec.Header(), "application/octet-stream", "")
+	}
+
+	// ?versionId= -> 200 OK on GET and HEAD serving v1.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		target := mode.keyTarget("pub-sec", "page.html?versionId="+url.QueryEscape(v1ID))
+		rec := env.do(env.newSignedReq(method, target, pubHost, nil, cred, "", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("versionId %s page.html = %d %s, want 200", method, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("x-amz-version-id"); got != v1ID {
+			t.Fatalf("versionId %s x-amz-version-id = %q, want %q", method, got, v1ID)
+		}
+		assertS3ObjectSecurityHeaders(t, "versionId "+method, rec.Header(), "text/html; charset=utf-8", `inline; filename="page.html"`)
+	}
+
+	// ?response-content-type=text/html override preserves override while still sandboxing.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		target := mode.keyTarget("pub-sec", "notes.txt?response-content-type=text%2Fhtml&response-content-disposition=inline")
+		rec := env.do(env.newSignedReq(method, target, pubHost, nil, cred, "", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("override %s notes.txt = %d %s, want 200", method, rec.Code, rec.Body.String())
+		}
+		assertS3ObjectSecurityHeaders(t, "override "+method, rec.Header(), "text/html", "inline")
+	}
+}
+
+func verifyUnitNonObjectSecurityHeaders(t *testing.T, env *testEnv, cred testCred, mode s3SecurityAddressMode, pageETag string) {
+	t.Helper()
+	pubHost := mode.hostFor("pub-sec")
+	privHost := mode.hostFor("priv-sec")
+
+	// ListObjectsV2 -> 200 OK with nosniff.
+	listRec := env.do(env.newSignedReq(http.MethodGet, mode.bktTarget("pub-sec", "?list-type=2"), pubHost, nil, cred, "", nil))
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("ListObjectsV2 = %d %s", listRec.Code, listRec.Body.String())
+	}
+	assertS3NonObjectSecurityHeaders(t, "ListObjectsV2", listRec.Header())
+
+	// OPTIONS preflight (allowed 200 and denied 403) -> nosniff.
+	optOK := env.do(newUnsignedReq(http.MethodOptions, mode.keyTarget("pub-sec", "page.html"), pubHost, map[string]string{
+		"Origin":                        "https://app.example.test",
+		"Access-Control-Request-Method": http.MethodGet,
+	}))
+	if optOK.Code != http.StatusOK {
+		t.Fatalf("OPTIONS allowed = %d %s", optOK.Code, optOK.Body.String())
+	}
+	assertS3NonObjectSecurityHeaders(t, "OPTIONS 200", optOK.Header())
+
+	optDeny := env.do(newUnsignedReq(http.MethodOptions, mode.keyTarget("pub-sec", "page.html"), pubHost, map[string]string{
+		"Origin":                        "https://blocked.example.test",
+		"Access-Control-Request-Method": http.MethodGet,
+	}))
+	if optDeny.Code != http.StatusForbidden {
+		t.Fatalf("OPTIONS denied = %d %s, want 403", optDeny.Code, optDeny.Body.String())
+	}
+	assertS3NonObjectSecurityHeaders(t, "OPTIONS 403", optDeny.Header())
+
+	// Conditional 304 Not Modified on GET and HEAD -> nosniff.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		nmRec := env.do(env.newSignedReq(method, mode.keyTarget("pub-sec", "page.html"), pubHost, nil, cred, "", map[string]string{
+			"If-None-Match": pageETag,
+		}))
+		if nmRec.Code != http.StatusNotModified {
+			t.Fatalf("304 %s = %d %s, want 304", method, nmRec.Code, nmRec.Body.String())
+		}
+		assertS3NonObjectSecurityHeaders(t, "304 "+method, nmRec.Header())
+	}
+
+	// XML 403 AccessDenied (anonymous read on private bucket) -> nosniff.
+	denyRec := env.do(newUnsignedReq(http.MethodGet, mode.keyTarget("priv-sec", "secret.txt"), privHost, nil))
+	if denyRec.Code != http.StatusForbidden || decodeErrorXML(t, denyRec.Body.Bytes()).Code != "AccessDenied" {
+		t.Fatalf("403 AccessDenied = %d %s", denyRec.Code, denyRec.Body.String())
+	}
+	assertS3NonObjectSecurityHeaders(t, "403 AccessDenied", denyRec.Header())
+
+	// XML 404 NoSuchKey (GET and HEAD) -> nosniff.
+	notFoundGet := env.do(env.newSignedReq(http.MethodGet, mode.keyTarget("pub-sec", "missing.txt"), pubHost, nil, cred, "", nil))
+	if notFoundGet.Code != http.StatusNotFound || decodeErrorXML(t, notFoundGet.Body.Bytes()).Code != "NoSuchKey" {
+		t.Fatalf("404 GET NoSuchKey = %d %s", notFoundGet.Code, notFoundGet.Body.String())
+	}
+	assertS3NonObjectSecurityHeaders(t, "404 GET NoSuchKey", notFoundGet.Header())
+
+	notFoundHead := env.do(env.newSignedReq(http.MethodHead, mode.keyTarget("pub-sec", "missing.txt"), pubHost, nil, cred, "", nil))
+	if notFoundHead.Code != http.StatusNotFound {
+		t.Fatalf("404 HEAD = %d %s", notFoundHead.Code, notFoundHead.Body.String())
+	}
+	assertS3NonObjectSecurityHeaders(t, "404 HEAD", notFoundHead.Header())
+}

@@ -102,7 +102,7 @@ snowy completion fish | source
 snowy completion powershell | Out-String | Invoke-Expression
 ```
 
-Dynamic completion covers local profiles, buckets, grant users, vector indexes and keys, users, keys, tokens, webhooks, backups, enum flags, directory and file flags, S3 version IDs, and `s3://` paths—with candidate descriptions and a 1-second bounded timeout so an unreachable server never stalls your prompt.
+Dynamic completion covers local profiles, buckets, grant users, key `--grants` (filtered to your effective bucket permissions unless an admin targets another principal with `--user`), vector indexes and keys, users, keys, tokens, webhooks, backups, enum flags, directory and file flags, S3 version IDs, and `s3://` paths—with candidate descriptions and a 1-second bounded timeout so an unreachable server never stalls your prompt.
 
 ---
 

@@ -65,6 +65,12 @@ retention, tagging, uploadId, uploads, versioning, versions, website
 
 Non-subresource query parameters—including `versionId`, listing pagination parameters, `response-*` overrides, `x-id`, and `x-amz-*` signing parameters—are allowed separately alongside these subresources.
 
+### Browser security headers
+
+Every S3 REST response—path-style and virtual-hosted `<bucket>.<s3-domain>`, including object reads, listings, `OPTIONS` preflight, `304`, and XML errors—emits `X-Content-Type-Options: nosniff`. Every S3 REST `GetObject` and `HeadObject` response (`200` and `206`) also emits `Content-Security-Policy: sandbox` without altering stored `Content-Type` or `Content-Disposition` headers or `response-*` query overrides, and without adding `Cross-Origin-Resource-Policy: same-origin` so cross-origin media embeds (`<img>`, `<video>`, `<audio>`) and CORS `fetch()` clients remain unaffected.
+
+Because direct browser navigation to a raw S3 REST object URL runs inside a sandboxed opaque origin, inline scripts in HTML or SVG and Chromium's built-in PDF viewer are blocked. Use [Static Websites](../../guides/static-websites/) (`--website-domain` or `--website-custom-domains`), which serve from isolated origins without `Content-Security-Policy: sandbox`, whenever browsers need interactive HTML, JavaScript, or direct native PDF rendering.
+
 ---
 
 ## Automated conformance and fuzzing

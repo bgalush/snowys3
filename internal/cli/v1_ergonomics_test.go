@@ -436,3 +436,157 @@ func TestOpenCodeReviewRegressions(t *testing.T) {
 		t.Fatalf("s3 stat -q missing = %d, want %d", res.Code, ExitNotFound)
 	}
 }
+
+func TestBucketGetAndListCallerAccessDisplay(t *testing.T) {
+	isolateHome(t)
+
+	owner := "alice"
+	sharedBucket := apiBucket{
+		Name:            "shared",
+		StorageType:     "cas",
+		Owner:           &owner,
+		AnonymousAccess: "private",
+		CORSRules:       nil,
+		CallerAccess: apiBucketCallerAccess{
+			Role:          "collaborator",
+			Permissions:   []string{"read", "list"},
+			ViewConfig:    false,
+			ManageConfig:  false,
+			ManageGrants:  false,
+			ManageVectors: false,
+			RaiseQuota:    false,
+			TransferOwner: false,
+			Scan:          false,
+			Delete:        false,
+		},
+		CreatedAt: "2026-12-01T00:00:00Z",
+		UpdatedAt: "2026-12-02T00:00:00Z",
+	}
+	privateBucket := apiBucket{
+		Name:            "private-bkt",
+		StorageType:     "cas",
+		Owner:           &owner,
+		AnonymousAccess: "private",
+		CallerAccess: apiBucketCallerAccess{
+			Role:          "auditor",
+			Permissions:   []string{},
+			ViewConfig:    true,
+			ManageConfig:  false,
+			ManageGrants:  false,
+			ManageVectors: false,
+			RaiseQuota:    false,
+			TransferOwner: false,
+			Scan:          false,
+			Delete:        false,
+		},
+		CreatedAt: "2026-12-01T00:00:00Z",
+		UpdatedAt: "2026-12-02T00:00:00Z",
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/snowy/api/v1/buckets/shared":
+			_ = json.NewEncoder(w).Encode(sharedBucket)
+		case r.Method == http.MethodGet && r.URL.Path == "/snowy/api/v1/buckets/private-bkt":
+			_ = json.NewEncoder(w).Encode(privateBucket)
+		case r.Method == http.MethodGet && r.URL.Path == "/snowy/api/v1/buckets":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []apiBucket{sharedBucket, privateBucket},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("SNOWY_ADDR", srv.URL)
+	t.Setenv("SNOWY_TOKEN", "test-tok")
+
+	assertKV := func(t *testing.T, stdout, key, want string) {
+		t.Helper()
+		for line := range strings.SplitSeq(stdout, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 2 && fields[0] == key && fields[1] == want {
+				return
+			}
+		}
+		t.Fatalf("table missing %s=%s:\n%s", key, want, stdout)
+	}
+
+	// 1. Collaborator bucket get table displays YOUR_ROLE and comma-joined YOUR_PERMISSIONS.
+	res := execCLI(nil, "bucket", "get", "shared")
+	if res.Code != ExitOK {
+		t.Fatalf("bucket get shared failed (%d): %s", res.Code, res.Stderr)
+	}
+	assertKV(t, res.Stdout, "YOUR_ROLE", "collaborator")
+	assertKV(t, res.Stdout, "YOUR_PERMISSIONS", "read,list")
+
+	// 2. Ungranted auditor bucket get table displays YOUR_ROLE=auditor and YOUR_PERMISSIONS=-.
+	res = execCLI(nil, "bucket", "get", "private-bkt")
+	if res.Code != ExitOK {
+		t.Fatalf("bucket get private-bkt failed (%d): %s", res.Code, res.Stderr)
+	}
+	assertKV(t, res.Stdout, "YOUR_ROLE", "auditor")
+	assertKV(t, res.Stdout, "YOUR_PERMISSIONS", "-")
+
+	// 3. bucket get -q still prints only the bucket name.
+	if qRes := execCLI(nil, "bucket", "get", "shared", "-q"); qRes.Code != ExitOK || qRes.Stdout != "shared\n" {
+		t.Fatalf("bucket get -q = %+v", qRes)
+	}
+
+	// 4. bucket get -o json and -o yaml preserve caller_access with non-null permissions array.
+	jsonRes := execCLI(nil, "bucket", "get", "shared", "-o", "json")
+	if jsonRes.Code != ExitOK {
+		t.Fatalf("bucket get shared -o json failed (%d): %s", jsonRes.Code, jsonRes.Stderr)
+	}
+	var gotShared apiBucket
+	if err := json.Unmarshal([]byte(jsonRes.Stdout), &gotShared); err != nil {
+		t.Fatalf("decode bucket get json: %v", err)
+	}
+	if gotShared.CallerAccess.Role != "collaborator" || !slices.Equal(gotShared.CallerAccess.Permissions, []string{"read", "list"}) {
+		t.Fatalf("bucket get shared caller_access = %+v", gotShared.CallerAccess)
+	}
+
+	audJSONRes := execCLI(nil, "bucket", "get", "private-bkt", "-o", "json")
+	if audJSONRes.Code != ExitOK || !strings.Contains(audJSONRes.Stdout, `"permissions": []`) {
+		t.Fatalf("bucket get private-bkt -o json must serialize empty permissions as []: %+v", audJSONRes)
+	}
+
+	yamlRes := execCLI(nil, "bucket", "get", "shared", "-o", "yaml")
+	if yamlRes.Code != ExitOK {
+		t.Fatalf("bucket get shared -o yaml failed (%d): %s", yamlRes.Code, yamlRes.Stderr)
+	}
+	var gotSharedYAML apiBucket
+	if err := yaml.Unmarshal([]byte(yamlRes.Stdout), &gotSharedYAML); err != nil {
+		t.Fatalf("decode bucket get yaml: %v", err)
+	}
+	if gotSharedYAML.CallerAccess.Role != "collaborator" || !slices.Equal(gotSharedYAML.CallerAccess.Permissions, []string{"read", "list"}) {
+		t.Fatalf("bucket get shared yaml caller_access = %+v", gotSharedYAML.CallerAccess)
+	}
+
+	// 5. bucket list -o json and -o yaml preserve caller_access on every item.
+	listJSON := execCLI(nil, "bucket", "list", "-o", "json")
+	if listJSON.Code != ExitOK {
+		t.Fatalf("bucket list -o json failed (%d): %s", listJSON.Code, listJSON.Stderr)
+	}
+	var listItems []apiBucket
+	if err := json.Unmarshal([]byte(listJSON.Stdout), &listItems); err != nil || len(listItems) != 2 {
+		t.Fatalf("decode bucket list json = (%v, %+v)", err, listItems)
+	}
+	if listItems[0].CallerAccess.Role != "collaborator" || !slices.Equal(listItems[0].CallerAccess.Permissions, []string{"read", "list"}) ||
+		listItems[1].CallerAccess.Role != "auditor" || listItems[1].CallerAccess.Permissions == nil || len(listItems[1].CallerAccess.Permissions) != 0 ||
+		!listItems[1].CallerAccess.ViewConfig {
+		t.Fatalf("bucket list caller_access mismatch: %+v", listItems)
+	}
+
+	listYAML := execCLI(nil, "bucket", "list", "-o", "yaml")
+	if listYAML.Code != ExitOK {
+		t.Fatalf("bucket list -o yaml failed (%d): %s", listYAML.Code, listYAML.Stderr)
+	}
+	var listYAMLItems []apiBucket
+	if err := yaml.Unmarshal([]byte(listYAML.Stdout), &listYAMLItems); err != nil || len(listYAMLItems) != 2 ||
+		listYAMLItems[0].CallerAccess.Role != "collaborator" || listYAMLItems[1].CallerAccess.Role != "auditor" {
+		t.Fatalf("bucket list yaml mismatch = (%v, %+v)", err, listYAMLItems)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"go.laravel.com/auth"
 	"go.laravel.com/date"
 	"go.laravel.com/db"
 	"go.laravel.com/hash"
@@ -22,6 +23,7 @@ import (
 	"go.laravel.com/web"
 
 	"github.com/bgalush/snowys3/internal/sqlitex"
+	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/models"
 	"github.com/bgalush/snowys3/services"
 )
@@ -57,6 +59,138 @@ type LoginResult struct {
 	User      models.User     `json:"user"`
 	Token     string          `json:"token"`
 	TokenInfo models.APIToken `json:"token_info"`
+}
+
+// WhoamiAuth describes the active authentication method for GET /snowy/api/v1/whoami.
+type WhoamiAuth struct {
+	Type  string           `json:"type"`
+	Token *models.APIToken `json:"token,omitempty"`
+}
+
+// WhoamiCapabilities carries caller-scoped global Control-Plane capability booleans.
+type WhoamiCapabilities struct {
+	BucketsCreate      bool `json:"buckets_create"`
+	UsersList          bool `json:"users_list"`
+	UsersManage        bool `json:"users_manage"`
+	KeysListAll        bool `json:"keys_list_all"`
+	KeysManageOwn      bool `json:"keys_manage_own"`
+	KeysManageAll      bool `json:"keys_manage_all"`
+	TokensManageOwn    bool `json:"tokens_manage_own"`
+	TokensManageAll    bool `json:"tokens_manage_all"`
+	WebhooksView       bool `json:"webhooks_view"`
+	WebhooksManage     bool `json:"webhooks_manage"`
+	WebhooksDeliveries bool `json:"webhooks_deliveries"`
+	BackupsManage      bool `json:"backups_manage"`
+	EncryptionRotate   bool `json:"encryption_rotate"`
+	MetricsView        bool `json:"metrics_view"`
+}
+
+// WhoamiServerInfo carries non-secret server defaults and feature availability.
+type WhoamiServerInfo struct {
+	DefaultBucketType        storage.StorageType `json:"default_bucket_type"`
+	DefaultBucketMaxBytes    int64               `json:"default_bucket_max_bytes"`
+	DefaultBucketMaxObjects  int64               `json:"default_bucket_max_objects"`
+	DefaultBlockPublicAccess bool                `json:"default_block_public_access"`
+	EncryptionAvailable      bool                `json:"encryption_available"`
+	DevMode                  bool                `json:"dev_mode"`
+}
+
+// WhoamiResponse is returned by GET /snowy/api/v1/whoami.
+type WhoamiResponse struct {
+	User         models.User        `json:"user"`
+	Auth         WhoamiAuth         `json:"auth"`
+	Capabilities WhoamiCapabilities `json:"capabilities"`
+	Server       WhoamiServerInfo   `json:"server"`
+}
+
+// GetWhoami returns the authenticated principal, read-only active auth metadata,
+// caller-scoped global Control-Plane capabilities, and non-secret server defaults.
+func GetWhoami(ctx context.Context, rawBearerToken string) (WhoamiResponse, error) {
+	currentUser := models.CurrentUser(ctx)
+	if currentUser == nil {
+		return WhoamiResponse{}, auth.ErrUnauthenticated
+	}
+
+	whoamiAuth, err := resolveWhoamiAuth(ctx, currentUser, rawBearerToken)
+	if err != nil {
+		return WhoamiResponse{}, err
+	}
+
+	svc := services.From(ctx)
+	return WhoamiResponse{
+		User:         *currentUser,
+		Auth:         whoamiAuth,
+		Capabilities: deriveWhoamiCapabilities(ctx, currentUser, svc),
+		Server:       deriveWhoamiServerInfo(svc),
+	}, nil
+}
+
+func resolveWhoamiAuth(ctx context.Context, user *models.User, rawBearerToken string) (WhoamiAuth, error) {
+	tokenID, _, ok := ParseBearerToken(rawBearerToken)
+	if !ok {
+		return WhoamiAuth{Type: "session"}, nil
+	}
+
+	tok, err := model.Query[models.APIToken]().
+		WhereEq("token_id", tokenID).
+		WhereEq("user_id", user.ID).
+		First(ctx)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return WhoamiAuth{Type: "bearer"}, nil
+		}
+		return WhoamiAuth{}, fmt.Errorf("whoami: lookup token: %w", err)
+	}
+
+	return WhoamiAuth{
+		Type:  "bearer",
+		Token: &tok,
+	}, nil
+}
+
+func deriveWhoamiCapabilities(ctx context.Context, user *models.User, svc *services.Services) WhoamiCapabilities {
+	allowMemberBucketCreate := svc != nil && svc.Security.AllowMemberBucketCreate
+	metricsPublic := svc != nil && svc.Telemetry.MetricsPublic
+	otherUserID := user.ID + 1
+
+	return WhoamiCapabilities{
+		BucketsCreate:      abilityAllowed(ctx, user, models.CreateBucket(allowMemberBucketCreate)),
+		UsersList:          abilityAllowed(ctx, user, models.ViewAnyUser()),
+		UsersManage:        abilityAllowed(ctx, user, models.CreateUser()),
+		KeysListAll:        abilityAllowed(ctx, user, models.ViewAnyKey(&otherUserID)),
+		KeysManageOwn:      abilityAllowed(ctx, user, models.CreateKeyForUser(user.ID)),
+		KeysManageAll:      abilityAllowed(ctx, user, models.CreateKeyForUser(otherUserID)),
+		TokensManageOwn:    abilityAllowed(ctx, user, models.CreateTokenForUser(user.ID)),
+		TokensManageAll:    abilityAllowed(ctx, user, models.CreateTokenForUser(otherUserID)),
+		WebhooksView:       abilityAllowed(ctx, user, models.ViewAnyWebhook()),
+		WebhooksManage:     abilityAllowed(ctx, user, models.ManageWebhooks()),
+		WebhooksDeliveries: abilityAllowed(ctx, user, models.ViewWebhookDeliveries()),
+		BackupsManage:      user.Role == models.RoleAdmin,
+		EncryptionRotate:   user.Role == models.RoleAdmin,
+		MetricsView:        metricsPublic || user.Role == models.RoleAdmin || user.Role == models.RoleAuditor,
+	}
+}
+
+func deriveWhoamiServerInfo(svc *services.Services) WhoamiServerInfo {
+	info := WhoamiServerInfo{
+		DefaultBucketType: storage.StorageCAS,
+	}
+	if svc == nil {
+		return info
+	}
+	if svc.Storage.DefaultBucketType.Valid() {
+		info.DefaultBucketType = svc.Storage.DefaultBucketType
+	}
+	info.DefaultBucketMaxBytes = svc.Storage.DefaultBucketMaxBytes
+	info.DefaultBucketMaxObjects = svc.Storage.DefaultBucketMaxObjects
+	info.DefaultBlockPublicAccess = svc.Security.DefaultBlockPublicAccess
+	info.EncryptionAvailable = svc.HasPersistentSecretKey
+	info.DevMode = svc.Dev
+	return info
+}
+
+func abilityAllowed(ctx context.Context, user *models.User, ability auth.Ability[models.User]) bool {
+	return user != nil && ability(ctx, user) == nil
 }
 
 // ParseBearerToken splits a snowy_tok_<id>_<secret> token into its public id and secret.

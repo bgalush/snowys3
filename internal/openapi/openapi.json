@@ -371,7 +371,7 @@
     "/snowy/api/v1/whoami": {
       "get": {
         "operationId": "whoami",
-        "summary": "Return the currently authenticated principal",
+        "summary": "Return the authenticated principal, auth metadata, global capabilities, and server defaults",
         "security": [
           {
             "bearerAuth": []
@@ -379,11 +379,11 @@
         ],
         "responses": {
           "200": {
-            "description": "Authenticated principal",
+            "description": "Authenticated caller context, global capabilities, and server defaults",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/User"
+                  "$ref": "#/components/schemas/WhoamiResponse"
                 }
               }
             }
@@ -7072,6 +7072,143 @@
           }
         }
       },
+      "WhoamiResponse": {
+        "type": "object",
+        "required": [
+          "user",
+          "auth",
+          "capabilities",
+          "server"
+        ],
+        "properties": {
+          "user": {
+            "$ref": "#/components/schemas/User"
+          },
+          "auth": {
+            "$ref": "#/components/schemas/WhoamiAuth"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/WhoamiCapabilities"
+          },
+          "server": {
+            "$ref": "#/components/schemas/WhoamiServerInfo"
+          }
+        }
+      },
+      "WhoamiAuth": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "bearer",
+              "session"
+            ]
+          },
+          "token": {
+            "$ref": "#/components/schemas/APIToken"
+          }
+        }
+      },
+      "WhoamiCapabilities": {
+        "type": "object",
+        "required": [
+          "buckets_create",
+          "users_list",
+          "users_manage",
+          "keys_list_all",
+          "keys_manage_own",
+          "keys_manage_all",
+          "tokens_manage_own",
+          "tokens_manage_all",
+          "webhooks_view",
+          "webhooks_manage",
+          "webhooks_deliveries",
+          "backups_manage",
+          "encryption_rotate",
+          "metrics_view"
+        ],
+        "properties": {
+          "buckets_create": {
+            "type": "boolean"
+          },
+          "users_list": {
+            "type": "boolean"
+          },
+          "users_manage": {
+            "type": "boolean"
+          },
+          "keys_list_all": {
+            "type": "boolean"
+          },
+          "keys_manage_own": {
+            "type": "boolean"
+          },
+          "keys_manage_all": {
+            "type": "boolean"
+          },
+          "tokens_manage_own": {
+            "type": "boolean"
+          },
+          "tokens_manage_all": {
+            "type": "boolean"
+          },
+          "webhooks_view": {
+            "type": "boolean"
+          },
+          "webhooks_manage": {
+            "type": "boolean"
+          },
+          "webhooks_deliveries": {
+            "type": "boolean"
+          },
+          "backups_manage": {
+            "type": "boolean"
+          },
+          "encryption_rotate": {
+            "type": "boolean"
+          },
+          "metrics_view": {
+            "type": "boolean"
+          }
+        }
+      },
+      "WhoamiServerInfo": {
+        "type": "object",
+        "required": [
+          "default_bucket_type",
+          "default_bucket_max_bytes",
+          "default_bucket_max_objects",
+          "default_block_public_access",
+          "encryption_available",
+          "dev_mode"
+        ],
+        "properties": {
+          "default_bucket_type": {
+            "$ref": "#/components/schemas/StorageType"
+          },
+          "default_bucket_max_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "default_bucket_max_objects": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "default_block_public_access": {
+            "type": "boolean"
+          },
+          "encryption_available": {
+            "type": "boolean"
+          },
+          "dev_mode": {
+            "type": "boolean"
+          }
+        }
+      },
       "S3Credential": {
         "type": "object",
         "required": [
@@ -7494,6 +7631,62 @@
           }
         }
       },
+      "BucketCallerAccess": {
+        "type": "object",
+        "required": [
+          "role",
+          "permissions",
+          "view_config",
+          "manage_config",
+          "manage_grants",
+          "manage_vectors",
+          "raise_quota",
+          "transfer_owner",
+          "scan",
+          "delete"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "admin",
+              "owner",
+              "collaborator",
+              "auditor"
+            ]
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GrantPermission"
+            }
+          },
+          "view_config": {
+            "type": "boolean"
+          },
+          "manage_config": {
+            "type": "boolean"
+          },
+          "manage_grants": {
+            "type": "boolean"
+          },
+          "manage_vectors": {
+            "type": "boolean"
+          },
+          "raise_quota": {
+            "type": "boolean"
+          },
+          "transfer_owner": {
+            "type": "boolean"
+          },
+          "scan": {
+            "type": "boolean"
+          },
+          "delete": {
+            "type": "boolean"
+          }
+        }
+      },
       "Bucket": {
         "type": "object",
         "required": [
@@ -7510,6 +7703,7 @@
           "logical_bytes",
           "object_count",
           "dirty_scan",
+          "caller_access",
           "created_at",
           "updated_at"
         ],
@@ -7566,6 +7760,9 @@
           },
           "dirty_scan": {
             "type": "boolean"
+          },
+          "caller_access": {
+            "$ref": "#/components/schemas/BucketCallerAccess"
           },
           "created_at": {
             "type": "string",

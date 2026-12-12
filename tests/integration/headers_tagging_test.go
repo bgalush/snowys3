@@ -3,6 +3,7 @@ package integration_test
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -545,4 +546,309 @@ func verifyNonStreamingAndBareTagsBackend(t *testing.T, env *testEnv, h *s3Helpe
 		in.Tagging = aws.String("foo=bar&bare")
 	})
 	assertTagSetEqual(t, mustGetObjectTags(t, h.client, bucket, "bare-tags.txt"), map[string]string{"foo": "bar", "bare": ""})
+}
+
+type hardeningAddressMode struct {
+	name      string
+	hostFor   func(bucket string) string
+	keyTarget func(bucket, keyAndQuery string) string
+	bktTarget func(bucket, query string) string
+}
+
+func assertIntegrationObjectHardeningHeaders(t *testing.T, label string, hdr http.Header, wantCT, wantCD string) {
+	t.Helper()
+	if got := hdr.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("%s X-Content-Type-Options = %q, want nosniff", label, got)
+	}
+	if got := hdr.Get("Content-Security-Policy"); got != "sandbox" {
+		t.Fatalf("%s Content-Security-Policy = %q, want sandbox", label, got)
+	}
+	if got := hdr.Get("Cross-Origin-Resource-Policy"); got != "" {
+		t.Fatalf("%s Cross-Origin-Resource-Policy = %q, want omitted", label, got)
+	}
+	if wantCT != "" && hdr.Get("Content-Type") != wantCT {
+		t.Fatalf("%s Content-Type = %q, want %q", label, hdr.Get("Content-Type"), wantCT)
+	}
+	if wantCD != "" && hdr.Get("Content-Disposition") != wantCD {
+		t.Fatalf("%s Content-Disposition = %q, want %q", label, hdr.Get("Content-Disposition"), wantCD)
+	}
+}
+
+func assertIntegrationNonObjectHardeningHeaders(t *testing.T, label string, hdr http.Header) {
+	t.Helper()
+	if got := hdr.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("%s X-Content-Type-Options = %q, want nosniff", label, got)
+	}
+	if got := hdr.Get("Cross-Origin-Resource-Policy"); got != "" {
+		t.Fatalf("%s Cross-Origin-Resource-Policy = %q, want omitted", label, got)
+	}
+}
+
+func TestS3RESTResponseHardeningHeaders(t *testing.T) {
+	t.Parallel()
+
+	env := startTestServer(t,
+		withDevMode(),
+		withConfig(func(c *server.Config) {
+			c.HTTP.PublicURL = "http://control.example.test"
+			c.HTTP.S3Domain = "s3.example.test"
+		}),
+	)
+	ctx := t.Context()
+	adminH := env.s3(env.s3Client(env.adminKey))
+
+	const (
+		pubBucket  = "hardened-pub"
+		privBucket = "hardened-priv"
+	)
+	env.createBucketCP(env.adminToken, pubBucket, storage.StorageCAS)
+	if _, err := adminH.client.DeletePublicAccessBlock(ctx, &s3.DeletePublicAccessBlockInput{
+		Bucket: aws.String(pubBucket),
+	}); err != nil {
+		t.Fatalf("DeletePublicAccessBlock(%s): %v", pubBucket, err)
+	}
+	env.doControlJSON(http.MethodPatch, "/snowy/api/v1/buckets/"+pubBucket, env.adminToken, map[string]any{
+		"anonymous_access": "download",
+	}, http.StatusOK, nil)
+	adminH.mustEnableVersioning(pubBucket)
+	if _, err := adminH.client.PutBucketCors(ctx, &s3.PutBucketCorsInput{
+		Bucket: aws.String(pubBucket),
+		CORSConfiguration: &types.CORSConfiguration{
+			CORSRules: []types.CORSRule{{
+				AllowedOrigins: []string{"https://app.example.test"},
+				AllowedMethods: []string{"GET", "HEAD"},
+				AllowedHeaders: []string{"*"},
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("PutBucketCors(%s): %v", pubBucket, err)
+	}
+
+	env.createBucketCP(env.adminToken, privBucket, storage.StorageCAS)
+	adminH.mustPut(privBucket, "secret.txt", []byte("private-data"), func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/plain")
+	})
+
+	v1Out := adminH.mustPut(pubBucket, "page.html", []byte("<h1>v1</h1><script>alert(1)</script>"), func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/html; charset=utf-8")
+		in.ContentDisposition = aws.String(`inline; filename="page.html"`)
+	})
+	v1ID := aws.ToString(v1Out.VersionId)
+	if v1ID == "" {
+		t.Fatal("expected non-empty VersionId for page.html v1")
+	}
+	v2Out := adminH.mustPut(pubBucket, "page.html", []byte("<h1>v2</h1><script>alert(2)</script>"), func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/html; charset=utf-8")
+		in.ContentDisposition = aws.String(`inline; filename="page.html"`)
+	})
+	pageETag := aws.ToString(v2Out.ETag)
+
+	adminH.mustPut(pubBucket, "vector.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>`), func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("image/svg+xml")
+		in.ContentDisposition = aws.String("inline")
+	})
+	adminH.mustPut(pubBucket, "report.pdf", []byte("%PDF-1.4\n%sample"), func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("application/pdf")
+		in.ContentDisposition = aws.String(`inline; filename="report.pdf"`)
+	})
+	adminH.mustPut(pubBucket, "plain.txt", []byte("0123456789abcdef"), func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/plain; charset=utf-8")
+		in.ContentDisposition = aws.String(`attachment; filename="plain.txt"`)
+		in.CacheControl = aws.String("max-age=120")
+	})
+	adminH.mustPutMultipart(pubBucket, "parts.bin", [][]byte{[]byte("part-one-payload")}, withMultipartCreate(func(in *s3.CreateMultipartUploadInput) {
+		in.ContentType = aws.String("application/octet-stream")
+	}))
+
+	modes := []hardeningAddressMode{
+		{
+			name:      "path-style",
+			hostFor:   func(string) string { return "control.example.test" },
+			keyTarget: func(bucket, keyAndQuery string) string { return "/" + bucket + "/" + keyAndQuery },
+			bktTarget: func(bucket, query string) string { return "/" + bucket + query },
+		},
+		{
+			name:      "virtual-hosted",
+			hostFor:   func(bucket string) string { return bucket + ".s3.example.test" },
+			keyTarget: func(_ string, keyAndQuery string) string { return "/" + keyAndQuery },
+			bktTarget: func(_ string, query string) string {
+				if query == "" {
+					return "/"
+				}
+				return "/" + query
+			},
+		},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name+"/object-reads", func(t *testing.T) {
+			verifyIntegrationObjectHardeningReads(t, env, mode, pubBucket)
+			verifyIntegrationObjectHardeningVariants(t, env, mode, pubBucket, v1ID)
+		})
+		t.Run(mode.name+"/non-object-and-errors", func(t *testing.T) {
+			verifyIntegrationNonObjectHardening(t, env, mode, pubBucket, privBucket, pageETag)
+		})
+	}
+
+	t.Run("presigned-get-object", func(t *testing.T) {
+		presignClient := s3.NewPresignClient(adminH.client)
+		presigned, err := presignClient.PresignGetObject(ctx, &s3.GetObjectInput{
+			Bucket:              aws.String(pubBucket),
+			Key:                 aws.String("page.html"),
+			ResponseContentType: aws.String("text/html"),
+		})
+		if err != nil {
+			t.Fatalf("PresignGetObject: %v", err)
+		}
+		resp, body := env.doRawHTTP(http.MethodGet, presigned.URL, nil, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("presigned GET page.html = %d %s", resp.StatusCode, string(body))
+		}
+		assertIntegrationObjectHardeningHeaders(t, "presigned GET page.html", resp.Header, "text/html", `inline; filename="page.html"`)
+	})
+}
+
+func verifyIntegrationObjectHardeningReads(t *testing.T, env *testEnv, mode hardeningAddressMode, bucket string) {
+	t.Helper()
+	host := mode.hostFor(bucket)
+
+	objects := []struct {
+		key, ct, cd, cc string
+	}{
+		{"page.html", "text/html; charset=utf-8", `inline; filename="page.html"`, ""},
+		{"vector.svg", "image/svg+xml", "inline", ""},
+		{"report.pdf", "application/pdf", `inline; filename="report.pdf"`, ""},
+		{"plain.txt", "text/plain; charset=utf-8", `attachment; filename="plain.txt"`, "max-age=120"},
+	}
+
+	for _, obj := range objects {
+		target := mode.keyTarget(bucket, obj.key)
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			authResp, authBody := env.doSignedRawS3(env.adminKey, method, target, nil, map[string]string{"Host": host})
+			if authResp.StatusCode != http.StatusOK {
+				t.Fatalf("auth %s %s = %d %s", method, target, authResp.StatusCode, string(authBody))
+			}
+			assertIntegrationObjectHardeningHeaders(t, "auth "+method+" "+obj.key, authResp.Header, obj.ct, obj.cd)
+			assertOptionalCacheControl(t, "auth "+method+" "+obj.key, authResp.Header, obj.cc)
+
+			anonResp, anonBody := env.doHostHTTP(method, host, target, nil)
+			if anonResp.StatusCode != http.StatusOK {
+				t.Fatalf("anon %s %s = %d %s", method, target, anonResp.StatusCode, string(anonBody))
+			}
+			assertIntegrationObjectHardeningHeaders(t, "anon "+method+" "+obj.key, anonResp.Header, obj.ct, obj.cd)
+			assertOptionalCacheControl(t, "anon "+method+" "+obj.key, anonResp.Header, obj.cc)
+		}
+	}
+}
+
+func assertOptionalCacheControl(t *testing.T, label string, hdr http.Header, wantCC string) {
+	t.Helper()
+	if wantCC != "" && hdr.Get("Cache-Control") != wantCC {
+		t.Fatalf("%s Cache-Control = %q, want %q", label, hdr.Get("Cache-Control"), wantCC)
+	}
+}
+
+func verifyIntegrationObjectHardeningVariants(t *testing.T, env *testEnv, mode hardeningAddressMode, bucket, v1ID string) {
+	t.Helper()
+	host := mode.hostFor(bucket)
+
+	// Range -> 206 Partial Content (authenticated and anonymous, GET and HEAD).
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		target := mode.keyTarget(bucket, "plain.txt")
+		authResp, authBody := env.doSignedRawS3(env.adminKey, method, target, nil, map[string]string{
+			"Host":  host,
+			"Range": "bytes=0-4",
+		})
+		if authResp.StatusCode != http.StatusPartialContent {
+			t.Fatalf("auth Range %s = %d %s, want 206", method, authResp.StatusCode, string(authBody))
+		}
+		assertIntegrationObjectHardeningHeaders(t, "auth Range "+method, authResp.Header, "text/plain; charset=utf-8", `attachment; filename="plain.txt"`)
+
+		anonResp, anonBody := env.doHostHTTP(method, host, target, map[string]string{"Range": "bytes=0-4"})
+		if anonResp.StatusCode != http.StatusPartialContent {
+			t.Fatalf("anon Range %s = %d %s, want 206", method, anonResp.StatusCode, string(anonBody))
+		}
+		assertIntegrationObjectHardeningHeaders(t, "anon Range "+method, anonResp.Header, "text/plain; charset=utf-8", `attachment; filename="plain.txt"`)
+	}
+
+	// ?partNumber=1 -> 206 Partial Content (authenticated and anonymous, GET and HEAD).
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		target := mode.keyTarget(bucket, "parts.bin?partNumber=1")
+		authResp, authBody := env.doSignedRawS3(env.adminKey, method, target, nil, map[string]string{"Host": host})
+		if authResp.StatusCode != http.StatusPartialContent {
+			t.Fatalf("auth partNumber %s = %d %s, want 206", method, authResp.StatusCode, string(authBody))
+		}
+		assertIntegrationObjectHardeningHeaders(t, "auth partNumber "+method, authResp.Header, "application/octet-stream", "")
+
+		anonResp, anonBody := env.doHostHTTP(method, host, target, nil)
+		if anonResp.StatusCode != http.StatusPartialContent {
+			t.Fatalf("anon partNumber %s = %d %s, want 206", method, anonResp.StatusCode, string(anonBody))
+		}
+		assertIntegrationObjectHardeningHeaders(t, "anon partNumber "+method, anonResp.Header, "application/octet-stream", "")
+	}
+
+	// ?versionId= -> 200 OK.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		target := mode.keyTarget(bucket, "page.html?versionId="+url.QueryEscape(v1ID))
+		resp, body := env.doSignedRawS3(env.adminKey, method, target, nil, map[string]string{"Host": host})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("versionId %s = %d %s, want 200", method, resp.StatusCode, string(body))
+		}
+		if got := resp.Header.Get("x-amz-version-id"); got != v1ID {
+			t.Fatalf("versionId %s header = %q, want %q", method, got, v1ID)
+		}
+		assertIntegrationObjectHardeningHeaders(t, "versionId "+method, resp.Header, "text/html; charset=utf-8", `inline; filename="page.html"`)
+	}
+
+	// response-content-type=text/html override honors override while still sandboxing.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		target := mode.keyTarget(bucket, "plain.txt?response-content-type=text%2Fhtml&response-content-disposition=inline")
+		resp, body := env.doSignedRawS3(env.adminKey, method, target, nil, map[string]string{"Host": host})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("override %s = %d %s, want 200", method, resp.StatusCode, string(body))
+		}
+		assertIntegrationObjectHardeningHeaders(t, "override "+method, resp.Header, "text/html", "inline")
+	}
+}
+
+func verifyIntegrationNonObjectHardening(t *testing.T, env *testEnv, mode hardeningAddressMode, pubBucket, privBucket, pageETag string) {
+	t.Helper()
+	pubHost := mode.hostFor(pubBucket)
+	privHost := mode.hostFor(privBucket)
+
+	// ListObjectsV2 -> 200 OK with nosniff.
+	listResp, listBody := env.doSignedRawS3(env.adminKey, http.MethodGet, mode.bktTarget(pubBucket, "?list-type=2"), nil, map[string]string{"Host": pubHost})
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("ListObjectsV2 = %d %s", listResp.StatusCode, string(listBody))
+	}
+	assertIntegrationNonObjectHardeningHeaders(t, "ListObjectsV2", listResp.Header)
+
+	// OPTIONS preflight -> 200 OK with nosniff.
+	optResp, optBody := env.doHostHTTP(http.MethodOptions, pubHost, mode.keyTarget(pubBucket, "page.html"), map[string]string{
+		"Origin":                        "https://app.example.test",
+		"Access-Control-Request-Method": http.MethodGet,
+	})
+	if optResp.StatusCode != http.StatusOK {
+		t.Fatalf("OPTIONS = %d %s", optResp.StatusCode, string(optBody))
+	}
+	assertIntegrationNonObjectHardeningHeaders(t, "OPTIONS", optResp.Header)
+
+	// Conditional 304 Not Modified -> nosniff.
+	nmResp, _ := env.doHostHTTP(http.MethodGet, pubHost, mode.keyTarget(pubBucket, "page.html"), map[string]string{
+		"If-None-Match": pageETag,
+	})
+	if nmResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("304 Not Modified = %d, want 304", nmResp.StatusCode)
+	}
+	assertIntegrationNonObjectHardeningHeaders(t, "304", nmResp.Header)
+
+	// 403 AccessDenied XML error -> nosniff.
+	denyResp, denyBody := env.doHostHTTP(http.MethodGet, privHost, mode.keyTarget(privBucket, "secret.txt"), nil)
+	assertRawS3Error(t, denyResp, denyBody, http.StatusForbidden, "AccessDenied")
+	assertIntegrationNonObjectHardeningHeaders(t, "403 AccessDenied", denyResp.Header)
+
+	// 404 NoSuchKey XML error -> nosniff.
+	nfResp, nfBody := env.doSignedRawS3(env.adminKey, http.MethodGet, mode.keyTarget(pubBucket, "missing.html"), nil, map[string]string{"Host": pubHost})
+	assertRawS3Error(t, nfResp, nfBody, http.StatusNotFound, "NoSuchKey")
+	assertIntegrationNonObjectHardeningHeaders(t, "404 NoSuchKey", nfResp.Header)
 }

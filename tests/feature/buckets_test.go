@@ -3,10 +3,12 @@ package feature_test
 import (
 	"bytes"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"go.laravel.com/auth"
 	"go.laravel.com/db"
 
 	"github.com/bgalush/snowys3/actions"
@@ -493,4 +495,210 @@ func TestBucketsObjectLockCreateFieldsAndForceDeleteGuardrails(t *testing.T) {
 	}
 	client.ActingAs(&admin).DeleteJSON("/snowy/api/v1/buckets/ol-cp-memory?force=true").AssertNoContent()
 	client.AssertDatabaseMissing("buckets", db.Values{"name": "ol-cp-memory"})
+}
+
+func assertCallerAccessEqual(t *testing.T, label string, got, want actions.BucketCallerAccess) {
+	t.Helper()
+	if got.Role != want.Role ||
+		!slices.Equal(got.Permissions, want.Permissions) ||
+		got.ViewConfig != want.ViewConfig ||
+		got.ManageConfig != want.ManageConfig ||
+		got.ManageGrants != want.ManageGrants ||
+		got.ManageVectors != want.ManageVectors ||
+		got.RaiseQuota != want.RaiseQuota ||
+		got.TransferOwner != want.TransferOwner ||
+		got.Scan != want.Scan ||
+		got.Delete != want.Delete {
+		t.Fatalf("%s: caller_access = %+v, want %+v", label, got, want)
+	}
+}
+
+func TestBucketsCallerAccessMatrixAcrossEndpointsAndOwnershipTransfer(t *testing.T) {
+	t.Parallel()
+
+	client := tests.New(t)
+
+	admin := client.Create(factories.Admin, func(u *models.User) { u.Username = "ca-admin" })
+	owner := client.Create(factories.User, func(u *models.User) { u.Username = "ca-owner" })
+	collabRO := client.Create(factories.User, func(u *models.User) { u.Username = "ca-collab-ro" })
+	collabMgr := client.Create(factories.User, func(u *models.User) { u.Username = "ca-collab-mgr" })
+	auditorEmpty := client.Create(factories.Auditor, func(u *models.User) { u.Username = "ca-auditor-empty" })
+	auditorGranted := client.Create(factories.Auditor, func(u *models.User) { u.Username = "ca-auditor-granted" })
+	auditorMgr := client.Create(factories.Auditor, func(u *models.User) { u.Username = "ca-auditor-mgr" })
+
+	wantAdmin := actions.BucketCallerAccess{
+		Role:          "admin",
+		Permissions:   models.AllGrantPermissions(),
+		ViewConfig:    true,
+		ManageConfig:  true,
+		ManageGrants:  true,
+		ManageVectors: true,
+		RaiseQuota:    true,
+		TransferOwner: true,
+		Scan:          true,
+		Delete:        true,
+	}
+	wantOwner := actions.BucketCallerAccess{
+		Role:          "owner",
+		Permissions:   models.AllGrantPermissions(),
+		ViewConfig:    true,
+		ManageConfig:  true,
+		ManageGrants:  true,
+		ManageVectors: true,
+		RaiseQuota:    false,
+		TransferOwner: false,
+		Scan:          true,
+		Delete:        true,
+	}
+	wantCollabRO := actions.BucketCallerAccess{
+		Role:        "collaborator",
+		Permissions: []models.GrantPermission{models.PermRead, models.PermList},
+	}
+	wantCollabMgr := actions.BucketCallerAccess{
+		Role:          "collaborator",
+		Permissions:   []models.GrantPermission{models.PermRead, models.PermList, models.PermManage},
+		ManageVectors: true,
+	}
+	wantAuditorEmpty := actions.BucketCallerAccess{
+		Role:        "auditor",
+		Permissions: []models.GrantPermission{},
+		ViewConfig:  true,
+	}
+	wantAuditorGranted := actions.BucketCallerAccess{
+		Role:        "auditor",
+		Permissions: []models.GrantPermission{models.PermRead, models.PermList},
+		ViewConfig:  true,
+	}
+	wantAuditorMgr := actions.BucketCallerAccess{
+		Role:          "auditor",
+		Permissions:   []models.GrantPermission{models.PermRead, models.PermList, models.PermManage},
+		ViewConfig:    true,
+		ManageVectors: true,
+	}
+
+	// POST /buckets returns caller_access for both admin and owning member.
+	adminCreated := client.ActingAs(&admin).PostJSON("/snowy/api/v1/buckets", map[string]any{
+		"name": "ca-admin-bkt", "owner": owner.Username,
+	}).AssertCreated().JSON[actions.Bucket]()
+	assertCallerAccessEqual(t, "POST /buckets (admin)", adminCreated.CallerAccess, wantAdmin)
+
+	ownerCreated := client.ActingAs(&owner).PostJSON("/snowy/api/v1/buckets", map[string]any{
+		"name": "ca-shared",
+	}).AssertCreated().JSON[actions.Bucket]()
+	assertCallerAccessEqual(t, "POST /buckets (owner)", ownerCreated.CallerAccess, wantOwner)
+
+	// Grant permissions in non-canonical input order to verify canonical output ordering (read,write,delete,list,manage).
+	client.ActingAs(&owner).PutJSON("/snowy/api/v1/buckets/ca-shared/grants/"+collabRO.Username, map[string]any{
+		"permissions": []string{"list", "read"},
+	}).AssertOK()
+	client.ActingAs(&owner).PutJSON("/snowy/api/v1/buckets/ca-shared/grants/"+collabMgr.Username, map[string]any{
+		"permissions": []string{"manage", "list", "read"},
+	}).AssertOK()
+	client.ActingAs(&admin).PutJSON("/snowy/api/v1/buckets/ca-shared/grants/"+auditorGranted.Username, map[string]any{
+		"permissions": []string{"list", "read"},
+	}).AssertOK()
+	client.ActingAs(&admin).PutJSON("/snowy/api/v1/buckets/ca-shared/grants/"+auditorMgr.Username, map[string]any{
+		"permissions": []string{"manage", "list", "read"},
+	}).AssertOK()
+
+	findBucketInPage := func(t *testing.T, items []actions.Bucket, name string) actions.Bucket {
+		t.Helper()
+		for _, item := range items {
+			if item.Name == name {
+				return item
+			}
+		}
+		t.Fatalf("bucket %q not found in list %+v", name, items)
+		return actions.Bucket{}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		actor *models.User
+		want  actions.BucketCallerAccess
+	}{
+		{"admin", &admin, wantAdmin},
+		{"owner", &owner, wantOwner},
+		{"collab read,list", &collabRO, wantCollabRO},
+		{"collab read,list,manage", &collabMgr, wantCollabMgr},
+		{"auditor ungranted", &auditorEmpty, wantAuditorEmpty},
+		{"auditor granted", &auditorGranted, wantAuditorGranted},
+		{"auditor manage", &auditorMgr, wantAuditorMgr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// GET /buckets/{bucket}
+			detailRes := client.ActingAs(tc.actor).GetJSON("/snowy/api/v1/buckets/ca-shared").AssertOK()
+			if len(tc.want.Permissions) == 0 && !strings.Contains(detailRes.Body, `"permissions":[]`) {
+				t.Fatalf("expected non-null empty permissions array in detail JSON, got %s", detailRes.Body)
+			}
+			assertCallerAccessEqual(t, "GET /buckets/{bucket}", detailRes.JSON[actions.Bucket]().CallerAccess, tc.want)
+
+			// GET /buckets (paginated list)
+			listRes := client.ActingAs(tc.actor).GetJSON("/snowy/api/v1/buckets").AssertOK()
+			if len(tc.want.Permissions) == 0 && !strings.Contains(listRes.Body, `"permissions":[]`) {
+				t.Fatalf("expected non-null empty permissions array in list JSON, got %s", listRes.Body)
+			}
+			page := listRes.JSON[actions.Page[actions.Bucket]]()
+			assertCallerAccessEqual(t, "GET /buckets", findBucketInPage(t, page.Items, "ca-shared").CallerAccess, tc.want)
+
+			// Direct actions.ListBuckets parity
+			direct, err := actions.ListBuckets(auth.WithUser(client.Context(), tc.actor))
+			if err != nil {
+				t.Fatalf("actions.ListBuckets: %v", err)
+			}
+			assertCallerAccessEqual(t, "actions.ListBuckets", findBucketInPage(t, direct, "ca-shared").CallerAccess, tc.want)
+		})
+	}
+
+	// Non-owner collaborators still receive 403 on GET /buckets/{bucket}/grants,
+	// while manage collaborator can manage vector indexes.
+	client.ActingAs(&collabRO).GetJSON("/snowy/api/v1/buckets/ca-shared/grants").AssertForbidden()
+	client.ActingAs(&collabMgr).GetJSON("/snowy/api/v1/buckets/ca-shared/grants").AssertForbidden()
+	client.ActingAs(&collabMgr).PostJSON("/snowy/api/v1/buckets/ca-shared/vectors/indexes", map[string]any{
+		"name": "collab-idx", "dimension": 3, "distance_metric": "cosine",
+	}).AssertCreated()
+	client.ActingAs(&auditorMgr).PostJSON("/snowy/api/v1/buckets/ca-shared/vectors/indexes", map[string]any{
+		"name": "auditor-idx", "dimension": 3, "distance_metric": "cosine",
+	}).AssertCreated()
+	client.ActingAs(&auditorMgr).PatchJSON("/snowy/api/v1/buckets/ca-shared", map[string]any{
+		"anonymous_access": "download",
+	}).AssertForbidden()
+
+	// PATCH /buckets/{bucket} no-op and metadata update return populated caller_access.
+	noopPatched := client.ActingAs(&owner).PatchJSON("/snowy/api/v1/buckets/ca-shared", map[string]any{}).
+		AssertOK().JSON[actions.Bucket]()
+	assertCallerAccessEqual(t, "PATCH {} (owner)", noopPatched.CallerAccess, wantOwner)
+
+	metaPatched := client.ActingAs(&owner).PatchJSON("/snowy/api/v1/buckets/ca-shared", map[string]any{
+		"anonymous_access": "download",
+	}).AssertOK().JSON[actions.Bucket]()
+	assertCallerAccessEqual(t, "PATCH metadata (owner)", metaPatched.CallerAccess, wantOwner)
+
+	// Ownership transfer: grant former owner read+list first so post-transfer role becomes collaborator,
+	// while new owner (collabRO) upgrades from collaborator to owner.
+	client.ActingAs(&owner).PutJSON("/snowy/api/v1/buckets/ca-shared/grants/"+owner.Username, map[string]any{
+		"permissions": []string{"read", "list"},
+	}).AssertOK()
+
+	transferred := client.ActingAs(&admin).PatchJSON("/snowy/api/v1/buckets/ca-shared", map[string]any{
+		"owner": collabRO.Username,
+	}).AssertOK().JSON[actions.Bucket]()
+	if transferred.Owner == nil || *transferred.Owner != collabRO.Username {
+		t.Fatalf("transferred owner = %v, want %q", transferred.Owner, collabRO.Username)
+	}
+	assertCallerAccessEqual(t, "PATCH transfer (admin)", transferred.CallerAccess, wantAdmin)
+
+	newOwnerDetail := client.ActingAs(&collabRO).GetJSON("/snowy/api/v1/buckets/ca-shared").AssertOK().JSON[actions.Bucket]()
+	assertCallerAccessEqual(t, "GET after transfer (new owner)", newOwnerDetail.CallerAccess, wantOwner)
+
+	oldOwnerDetail := client.ActingAs(&owner).GetJSON("/snowy/api/v1/buckets/ca-shared").AssertOK().JSON[actions.Bucket]()
+	assertCallerAccessEqual(t, "GET after transfer (former owner w/ grant)", oldOwnerDetail.CallerAccess, wantCollabRO)
+
+	// Demoting the owning user to auditor strips owner mutation rights even while listed as owner_id.
+	if _, err := db.Table("users").Where("id", "=", collabRO.ID).Update(client.Context(), db.Values{"role": string(models.RoleAuditor)}); err != nil {
+		t.Fatalf("demote collabRO to auditor: %v", err)
+	}
+	collabRO.Role = models.RoleAuditor
+	demotedDetail := client.ActingAs(&collabRO).GetJSON("/snowy/api/v1/buckets/ca-shared").AssertOK().JSON[actions.Bucket]()
+	assertCallerAccessEqual(t, "GET demoted owner -> auditor", demotedDetail.CallerAccess, wantAuditorGranted)
 }
