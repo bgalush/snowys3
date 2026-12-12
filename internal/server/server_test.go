@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1263,5 +1264,140 @@ func TestServerRejectsUnsupportedLayoutVersion(t *testing.T) {
 	}
 	if _, err := tests.TryNewServer(t, tests.WithDataDir(dataDir)); !errors.Is(err, layout.ErrUnsupportedLayoutVersion) {
 		t.Fatalf("server.New with v2 layout marker err = %v, want ErrUnsupportedLayoutVersion", err)
+	}
+}
+
+func TestParseWebsiteCompressionEncodings(t *testing.T) {
+	t.Parallel()
+
+	if server.DefaultWebsiteCompression != "zstd,gzip" || server.DefaultWebsiteCompressionMinBytes != 1024 {
+		t.Fatalf("unexpected defaults: encodings=%q minBytes=%d", server.DefaultWebsiteCompression, server.DefaultWebsiteCompressionMinBytes)
+	}
+	defA := server.DefaultWebsiteCompressionEncodings()
+	defB := server.DefaultWebsiteCompressionEncodings()
+	if !slices.Equal(defA, []string{"zstd", "gzip"}) {
+		t.Fatalf("DefaultWebsiteCompressionEncodings() = %v, want [zstd gzip]", defA)
+	}
+	defA[0] = "mutated"
+	if !slices.Equal(defB, []string{"zstd", "gzip"}) {
+		t.Fatalf("DefaultWebsiteCompressionEncodings() aliased shared slice: %v", defB)
+	}
+
+	validCases := []struct {
+		raw  string
+		want []string
+	}{
+		{"zstd,gzip", []string{"zstd", "gzip"}},
+		{"gzip,zstd", []string{"gzip", "zstd"}},
+		{"zstd", []string{"zstd"}},
+		{"gzip", []string{"gzip"}},
+		{" GZIP , Zstd ", []string{"gzip", "zstd"}},
+		{"off", []string{}},
+		{" OFF ", []string{}},
+	}
+	for _, tc := range validCases {
+		got, err := server.ParseWebsiteCompressionEncodings(tc.raw)
+		if err != nil {
+			t.Errorf("ParseWebsiteCompressionEncodings(%q) unexpected error: %v", tc.raw, err)
+			continue
+		}
+		if got == nil {
+			t.Errorf("ParseWebsiteCompressionEncodings(%q) = nil, want non-nil %v", tc.raw, tc.want)
+			continue
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("ParseWebsiteCompressionEncodings(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+
+	invalidCases := []string{
+		"",
+		"   ",
+		",",
+		"zstd,",
+		",gzip",
+		"zstd,,gzip",
+		"zstd, ",
+		"br",
+		"deflate",
+		"zstd,br",
+		"zstd,zstd",
+		"ZSTD,zstd",
+		"off,gzip",
+		"gzip,off",
+		"off,off",
+		"off,",
+	}
+	for _, raw := range invalidCases {
+		if got, err := server.ParseWebsiteCompressionEncodings(raw); err == nil {
+			t.Errorf("ParseWebsiteCompressionEncodings(%q) = %v, want error", raw, got)
+		}
+	}
+}
+
+func TestValidateWebsiteCompressionConfig(t *testing.T) {
+	t.Parallel()
+
+	int64Ptr := func(v int64) *int64 { return &v }
+
+	validCases := []struct {
+		name      string
+		encodings []string
+		minBytes  *int64
+		wantEnc   []string
+		wantMin   int64
+	}{
+		{"nil defaults", nil, nil, []string{"zstd", "gzip"}, 1024},
+		{"nil encodings with zero minBytes", nil, int64Ptr(0), []string{"zstd", "gzip"}, 0},
+		{"non-nil empty slice disables", []string{}, nil, []string{}, 1024},
+		{"disabled with zero minBytes", []string{}, int64Ptr(0), []string{}, 0},
+		{"custom order and minBytes", []string{"gzip", "zstd"}, int64Ptr(512), []string{"gzip", "zstd"}, 512},
+		{"normalizes case and whitespace", []string{" ZSTD ", "Gzip"}, int64Ptr(4096), []string{"zstd", "gzip"}, 4096},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotEnc, gotMin, err := server.ValidateWebsiteCompressionConfig(tc.encodings, tc.minBytes)
+			if err != nil {
+				t.Fatalf("ValidateWebsiteCompressionConfig(%v, %v) unexpected error: %v", tc.encodings, tc.minBytes, err)
+			}
+			if gotEnc == nil || !slices.Equal(gotEnc, tc.wantEnc) || gotMin != tc.wantMin {
+				t.Fatalf("ValidateWebsiteCompressionConfig = (%#v, %d), want (%#v, %d)", gotEnc, gotMin, tc.wantEnc, tc.wantMin)
+			}
+		})
+	}
+
+	input := []string{"gzip"}
+	got, _, err := server.ValidateWebsiteCompressionConfig(input, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	input[0] = "mutated"
+	if !slices.Equal(got, []string{"gzip"}) {
+		t.Fatalf("ValidateWebsiteCompressionConfig aliased input slice: %v", got)
+	}
+
+	invalidCases := []struct {
+		name      string
+		encodings []string
+		minBytes  *int64
+	}{
+		{"negative minBytes with nil encodings", nil, int64Ptr(-1)},
+		{"negative minBytes with disabled encodings", []string{}, int64Ptr(-10)},
+		{"negative minBytes with valid encodings", []string{"zstd"}, int64Ptr(-1)},
+		{"off entry rejected", []string{"off"}, nil},
+		{"OFF entry rejected", []string{"OFF"}, nil},
+		{"empty string entry rejected", []string{""}, nil},
+		{"whitespace entry rejected", []string{"   "}, nil},
+		{"duplicate entry rejected", []string{"zstd", "zstd"}, nil},
+		{"case-insensitive duplicate rejected", []string{"zstd", "ZSTD"}, nil},
+		{"unknown encoding rejected", []string{"br"}, nil},
+		{"unsplit csv entry rejected", []string{"zstd,gzip"}, nil},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if gotEnc, gotMin, err := server.ValidateWebsiteCompressionConfig(tc.encodings, tc.minBytes); err == nil {
+				t.Fatalf("ValidateWebsiteCompressionConfig(%v, %v) = (%v, %d), want error", tc.encodings, tc.minBytes, gotEnc, gotMin)
+			}
+		})
 	}
 }
