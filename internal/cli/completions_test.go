@@ -597,11 +597,19 @@ func TestServeGroupedHelpContainsEveryFlagOnce(t *testing.T) {
 func TestCompletionCommandShellsAndSyntaxChecks(t *testing.T) {
 	t.Parallel()
 
-	// Verify __complete completion arg 0 and arg 1+.
+	// Verify __complete completion arg 0 (subcommands + shells) and arg 1+.
 	c0 := execCLI(nil, "__complete", "completion", "")
 	cands, dir := parseCompleteOutput(t, c0.Stdout)
-	if c0.Code != 0 || dir != ":4" || !slices.Equal(cands, []string{"bash", "zsh", "fish", "powershell"}) {
-		t.Fatalf("__complete completion '' = (%v, %q, code=%d)", cands, dir, c0.Code)
+	wantC0 := []string{
+		"install\tInstall completions into your shell configuration",
+		"uninstall\tRemove installed completions from shell configuration",
+		"bash",
+		"zsh",
+		"fish",
+		"powershell",
+	}
+	if c0.Code != 0 || dir != ":4" || !slices.Equal(cands, wantC0) {
+		t.Fatalf("__complete completion '' = (%v, %q, code=%d), want %v", cands, dir, c0.Code, wantC0)
 	}
 	c1 := execCLI(nil, "__complete", "completion", "bash", "")
 	cands1, dir1 := parseCompleteOutput(t, c1.Stdout)
@@ -735,6 +743,7 @@ func TestCompletionDirectivesAndHelpPadding(t *testing.T) {
 	root := NewRootCmd(strings.NewReader(""), io.Discard, io.Discard)
 	for _, path := range [][]string{
 		{"serve"}, {"restore"}, {"healthcheck"}, {"version"}, {"completion"},
+		{"completion", "install"}, {"completion", "uninstall"},
 		{"audit"}, {"audit", "hash"}, {"encryption"}, {"encryption", "rotate"},
 	} {
 		cmd, _, err := root.Find(path)

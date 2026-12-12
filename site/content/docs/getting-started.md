@@ -39,6 +39,14 @@ Verify your installation:
 snowy --version
 ```
 
+Enable tab completion for your active shell (Linux packages install completions automatically):
+
+```sh
+snowy completion install
+```
+
+Pass `--dry-run` to preview the configuration change before writing, or see the [CLI reference](../reference/cli/#shell-completion) for manual setup and uninstall instructions.
+
 ### Docker
 
 Multi-architecture (`linux/amd64`, `linux/arm64`) distroless images are published to GitHub Container Registry:

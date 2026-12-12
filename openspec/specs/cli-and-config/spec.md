@@ -291,6 +291,17 @@ The CLI SHALL register single-page timeout-bounded `ValidArgsFunction` completio
 - **WHEN** a shell invokes `snowy __complete` for `serve --audit-redact-pii ""`, `s3 cp --lock-mode gov`, `s3 cp s3://alpha/docs/hello.txt` vs `s3://alpha/docs/`, `token delete --user alice ""`, `bucket notification set bkt --event ""`, `serve --data-dir ""`, `bucket list ""`, and `completion powershell`
 - **THEN** `--audit-redact-pii` emits exact values `none`, `hmac`, `omit` (never `mask`), `--lock-mode` prefix-filters to `GOVERNANCE`, S3 leaf keys omit `NoSpace` while `/` prefixes keep `NoSpace`, `token delete` queries `alice`'s tokens with descriptions, `--event` suggests all 14 `s3:*` patterns, `--data-dir` returns directory-only completion, `bucket list` returns `NoFileComp`, and `completion powershell` outputs a valid script
 
+### Requirement: Automatic Shell Completion Installation and Uninstallation
+The CLI SHALL provide `snowy completion install|uninstall [bash|zsh|fish|powershell]` alongside `snowy completion <shell>` without client or server flags. Omitting `[shell]` MUST detect the active shell from `POWERSHELL_DISTRIBUTION_CHANNEL`, `$SHELL`, or Windows `PSModulePath` (exiting `2` if unknown). Both MUST support `--dry-run`, `-f`/`--file`, `-o`, `-q`, and `--no-descriptions` (`install`), managing `# >>> snowy completion >>>` blocks or Fish autoload files idempotently.
+
+#### Scenario: Operator installs, updates, and uninstalls completions for their active shell
+- **WHEN** a user runs `snowy completion install --dry-run`, `snowy completion install`, a second `snowy completion install`, `snowy completion install --no-descriptions`, and `snowy completion uninstall` (across `bash`, `zsh`, `fish`, and `powershell`, including symlinked dotfiles and `-o json|yaml` / `-q`)
+- **THEN** `--dry-run` previews without creating or modifying files, `install` writes an idempotent guarded completion block (or managed `snowy.fish` autoload file) preserving symlinks, permissions, and existing lines, re-running `install` is a no-op (`unchanged`), toggling `--no-descriptions` updates in place (`updated`), and `uninstall` removes only the managed block (or deletes the managed `snowy.fish` file)
+
+#### Scenario: Existing manual hooks, malformed markers, and read-only configs are handled safely
+- **WHEN** a target shell file already contains an unmanaged `snowy completion <shell>` line, malformed start/end markers, or read-only permissions
+- **THEN** manual hooks are left untouched without duplication (`unchanged`), malformed markers fail safely without modifying the file, and read-only targets return an actionable error pointing to `snowy completion <shell>`
+
 ### Requirement: Bucket Vector Index and Query CLI Subcommands
 The CLI MUST provide `snowy bucket vector` (alias `vectors`, Bearer auth) with `index create|list|get|delete <bucket> [index]` (`rm`, `-y`) and data commands `put` (`-f` JSON/JSONL or `-`), `get`, `list`, `delete` (`rm`, `-y`), and `query` (`--vector`, `--vector-file`, `--top-k`, `--max-distance`, `--filter`, `--return-*`). Tables MUST omit disabled `DISTANCE`/`METADATA` columns and render `VERSION_ID`/`CONTENT_HASH`.
 
