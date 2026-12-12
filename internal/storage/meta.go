@@ -93,7 +93,7 @@ func ComputeMultipartETag(partETags []string) (string, error) {
 // ErrPreconditionFailed (412), and If-None-Match / If-Modified-Since failures return
 // ErrPreconditionFailed (412). When isWrite is false (GetObject, HeadObject),
 // If-None-Match / If-Modified-Since failures return *NotModifiedError wrapping
-// ErrNotModified (304) with the object's ETag and LastModified.
+// ErrNotModified (304) with the object's validator and HTTP header metadata.
 func EvaluatePreconditions(obj *Object, cond Preconditions, isWrite bool) error {
 	var objMod time.Time
 	if obj != nil {
@@ -122,7 +122,7 @@ func EvaluatePreconditions(obj *Object, cond Preconditions, isWrite bool) error 
 			if isWrite {
 				return ErrPreconditionFailed
 			}
-			return &NotModifiedError{ETag: obj.ETag, LastModified: obj.UpdatedAt}
+			return newNotModifiedError(obj)
 		}
 	} else if cond.IfModifiedSince != nil && obj != nil {
 		ims := cond.IfModifiedSince.UTC().Truncate(time.Second)
@@ -130,11 +130,23 @@ func EvaluatePreconditions(obj *Object, cond Preconditions, isWrite bool) error 
 			if isWrite {
 				return ErrPreconditionFailed
 			}
-			return &NotModifiedError{ETag: obj.ETag, LastModified: obj.UpdatedAt}
+			return newNotModifiedError(obj)
 		}
 	}
 
 	return nil
+}
+
+func newNotModifiedError(obj *Object) *NotModifiedError {
+	return &NotModifiedError{
+		ETag:            obj.ETag,
+		LastModified:    obj.UpdatedAt,
+		Size:            obj.Size,
+		ContentType:     obj.ContentType,
+		ContentEncoding: obj.ContentEncoding,
+		CacheControl:    obj.CacheControl,
+		Expires:         obj.Expires,
+	}
 }
 
 func isWeakETag(raw string) bool {

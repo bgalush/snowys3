@@ -38,18 +38,20 @@ type StorageConfig struct {
 
 // HTTPConfig configures HTTP/TLS listeners, routing domains, proxy trust, and shutdown timeouts.
 type HTTPConfig struct {
-	ListenAddr            string
-	PublicURL             string
-	S3Domain              string
-	WebsiteDomain         string
-	WebsiteCustomDomains  []string
-	AllowedHosts          []string
-	TrustedProxies        []string
-	TLSCert               string
-	TLSKey                string
-	HSTSMaxAge            *int64
-	ShutdownTimeout       time.Duration
-	ShutdownBackupTimeout time.Duration
+	ListenAddr                 string
+	PublicURL                  string
+	S3Domain                   string
+	WebsiteDomain              string
+	WebsiteCustomDomains       []string
+	WebsiteCompression         []string // nil = default [zstd, gzip]; non-nil empty []string{} = off
+	WebsiteCompressionMinBytes *int64   // nil = default 1024 bytes
+	AllowedHosts               []string
+	TrustedProxies             []string
+	TLSCert                    string
+	TLSKey                     string
+	HSTSMaxAge                 *int64
+	ShutdownTimeout            time.Duration
+	ShutdownBackupTimeout      time.Duration
 }
 
 // SecurityConfig configures encryption master keys, bootstrap admin credentials, and bucket defaults.

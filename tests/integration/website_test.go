@@ -1,14 +1,26 @@
 package integration_test
 
 import (
+	"bytes"
+	"compress/gzip"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/server"
@@ -815,5 +827,837 @@ func assertWebsiteUnsandboxed(t *testing.T, env *testEnv, host, path string, wan
 		if got := resp.Header.Get("Content-Type"); got != wantCT {
 			t.Fatalf("website %s %s (Host=%s) Content-Type = %q, want %q", method, path, host, got, wantCT)
 		}
+	}
+}
+
+type wireHTTPResp struct {
+	StatusCode       int
+	Header           http.Header
+	ContentLength    int64
+	TransferEncoding []string
+}
+
+func newRawWireClient(t *testing.T, env *testEnv) *http.Client {
+	t.Helper()
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig:    env.tlsConfig,
+			DisableCompression: true,
+		},
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	return client
+}
+
+func doHostWireHTTP(t *testing.T, client *http.Client, env *testEnv, method, host, path string, headers map[string]string) (wireHTTPResp, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, env.baseURL+path, http.NoBody)
+	if err != nil {
+		t.Fatalf("new wire request %s %s (Host=%s): %v", method, path, host, err)
+	}
+	req.Host = host
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("wire %s %s (Host=%s) failed: %v", method, path, host, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body := readAllClose(t, resp.Body)
+	return wireHTTPResp{
+		StatusCode:       resp.StatusCode,
+		Header:           resp.Header.Clone(),
+		ContentLength:    resp.ContentLength,
+		TransferEncoding: slices.Clone(resp.TransferEncoding),
+	}, body
+}
+
+func doSignedWireS3(t *testing.T, client *http.Client, env *testEnv, cred s3Cred, method, pathAndQuery string, headers map[string]string) (wireHTTPResp, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, env.baseURL+pathAndQuery, http.NoBody)
+	if err != nil {
+		t.Fatalf("new signed wire request %s %s: %v", method, pathAndQuery, err)
+	}
+	for k, v := range headers {
+		if strings.EqualFold(k, "Host") {
+			req.Host = v
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	sum := sha256.Sum256(nil)
+	payloadHash := hex.EncodeToString(sum[:])
+	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
+
+	signer := v4.NewSigner()
+	if err := signer.SignHTTP(
+		t.Context(),
+		aws.Credentials{
+			AccessKeyID:     cred.AccessKeyID,
+			SecretAccessKey: cred.SecretAccessKey,
+			SessionToken:    cred.SessionToken,
+		},
+		req,
+		payloadHash,
+		"s3",
+		testRegion,
+		time.Now().UTC(),
+		func(o *v4.SignerOptions) {
+			o.DisableURIPathEscaping = true
+		},
+	); err != nil {
+		t.Fatalf("SignHTTP %s %s: %v", method, pathAndQuery, err)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("signed wire S3 %s %s failed: %v", method, pathAndQuery, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body := readAllClose(t, resp.Body)
+	return wireHTTPResp{
+		StatusCode:       resp.StatusCode,
+		Header:           resp.Header.Clone(),
+		ContentLength:    resp.ContentLength,
+		TransferEncoding: slices.Clone(resp.TransferEncoding),
+	}, body
+}
+
+func decompressWebsiteBody(t *testing.T, encoding string, raw []byte) []byte {
+	t.Helper()
+	switch encoding {
+	case "zstd":
+		dec, err := zstd.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("zstd.NewReader: %v", err)
+		}
+		defer dec.Close()
+		out, err := io.ReadAll(dec)
+		if err != nil {
+			t.Fatalf("zstd decode: %v", err)
+		}
+		return out
+	case "gzip":
+		gr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("gzip.NewReader: %v", err)
+		}
+		defer func() { _ = gr.Close() }()
+		out, err := io.ReadAll(gr)
+		if err != nil {
+			t.Fatalf("gzip decode: %v", err)
+		}
+		return out
+	default:
+		t.Fatalf("unexpected encoding %q", encoding)
+		return nil
+	}
+}
+
+func strongAndWeakETag(t *testing.T, putOut *s3.PutObjectOutput) (strong, weak string) {
+	t.Helper()
+	raw := strings.TrimSpace(aws.ToString(putOut.ETag))
+	raw = strings.TrimPrefix(raw, "W/")
+	raw = strings.Trim(raw, `"`)
+	if raw == "" {
+		t.Fatal("PutObject returned empty ETag")
+	}
+	strong = `"` + raw + `"`
+	weak = `W/` + strong
+	return strong, weak
+}
+
+func assertCompressedWireGET(
+	t *testing.T,
+	label string,
+	resp wireHTTPResp,
+	body []byte,
+	wantStatus int,
+	wantEnc, wantWeakETag string,
+	wantExactCL bool,
+	wantPlain []byte,
+) {
+	t.Helper()
+	if resp.StatusCode != wantStatus || resp.Header.Get("Content-Encoding") != wantEnc {
+		t.Fatalf("%s = status %d ce=%q, want %d %q", label, resp.StatusCode, resp.Header.Get("Content-Encoding"), wantStatus, wantEnc)
+	}
+	if resp.Header.Get("ETag") != wantWeakETag {
+		t.Fatalf("%s ETag = %q, want %q", label, resp.Header.Get("ETag"), wantWeakETag)
+	}
+	if resp.Header.Get("Vary") != "Accept-Encoding" || len(resp.Header.Values("Vary")) != 1 {
+		t.Fatalf("%s Vary = %v, want [Accept-Encoding]", label, resp.Header.Values("Vary"))
+	}
+	if wantExactCL {
+		wantCL := strconv.Itoa(len(body))
+		if resp.Header.Get("Content-Length") != wantCL || resp.ContentLength != int64(len(body)) || len(resp.TransferEncoding) != 0 {
+			t.Fatalf("%s buffered framing: CL=%q resp.ContentLength=%d TE=%v, want CL=%s",
+				label, resp.Header.Get("Content-Length"), resp.ContentLength, resp.TransferEncoding, wantCL)
+		}
+	} else {
+		if resp.Header.Get("Content-Length") != "" || resp.ContentLength != -1 || !slices.Contains(resp.TransferEncoding, "chunked") {
+			t.Fatalf("%s streamed framing: CL=%q resp.ContentLength=%d TE=%v, want omitted CL + chunked",
+				label, resp.Header.Get("Content-Length"), resp.ContentLength, resp.TransferEncoding)
+		}
+	}
+	if got := decompressWebsiteBody(t, wantEnc, body); !bytes.Equal(got, wantPlain) {
+		t.Fatalf("%s decompressed body mismatch (got %d bytes, want %d bytes)", label, len(got), len(wantPlain))
+	}
+}
+
+func assertCompressedWireHEAD(
+	t *testing.T,
+	label string,
+	resp wireHTTPResp,
+	body []byte,
+	wantStatus int,
+	wantEnc, wantWeakETag string,
+) {
+	t.Helper()
+	if resp.StatusCode != wantStatus || len(body) != 0 {
+		t.Fatalf("%s = status %d bodyLen=%d, want %d 0", label, resp.StatusCode, len(body), wantStatus)
+	}
+	if resp.Header.Get("Content-Encoding") != wantEnc {
+		t.Fatalf("%s Content-Encoding = %q, want %q", label, resp.Header.Get("Content-Encoding"), wantEnc)
+	}
+	if resp.Header.Get("ETag") != wantWeakETag {
+		t.Fatalf("%s ETag = %q, want %q", label, resp.Header.Get("ETag"), wantWeakETag)
+	}
+	if resp.Header.Get("Vary") != "Accept-Encoding" || len(resp.Header.Values("Vary")) != 1 {
+		t.Fatalf("%s Vary = %v, want [Accept-Encoding]", label, resp.Header.Values("Vary"))
+	}
+	if resp.Header.Get("Content-Length") != "" || resp.ContentLength != -1 {
+		t.Fatalf("%s Content-Length = %q (resp.ContentLength=%d), want omitted",
+			label, resp.Header.Get("Content-Length"), resp.ContentLength)
+	}
+}
+
+func assertUncompressedWireGET(
+	t *testing.T,
+	label string,
+	resp wireHTTPResp,
+	body []byte,
+	wantStatus int,
+	wantCE, wantStrongETag, wantVary string,
+	wantPlain []byte,
+) {
+	t.Helper()
+	if resp.StatusCode != wantStatus || resp.Header.Get("Content-Encoding") != wantCE {
+		t.Fatalf("%s = status %d ce=%q, want %d %q", label, resp.StatusCode, resp.Header.Get("Content-Encoding"), wantStatus, wantCE)
+	}
+	if resp.Header.Get("Vary") != wantVary {
+		t.Fatalf("%s Vary = %q (all=%v), want %q", label, resp.Header.Get("Vary"), resp.Header.Values("Vary"), wantVary)
+	}
+	if wantStrongETag != "" && resp.Header.Get("ETag") != wantStrongETag {
+		t.Fatalf("%s ETag = %q, want strong %q", label, resp.Header.Get("ETag"), wantStrongETag)
+	}
+	if strings.HasPrefix(resp.Header.Get("ETag"), "W/") {
+		t.Fatalf("%s ETag = %q, want strong (non-weak) ETag", label, resp.Header.Get("ETag"))
+	}
+	wantCL := strconv.Itoa(len(wantPlain))
+	if resp.Header.Get("Content-Length") != wantCL || resp.ContentLength != int64(len(wantPlain)) {
+		t.Fatalf("%s Content-Length = %q (resp.ContentLength=%d), want %s",
+			label, resp.Header.Get("Content-Length"), resp.ContentLength, wantCL)
+	}
+	if !bytes.Equal(body, wantPlain) {
+		t.Fatalf("%s body mismatch (got %d bytes, want %d bytes)", label, len(body), len(wantPlain))
+	}
+}
+
+type websiteCompressionFixture struct {
+	bucket           string
+	noErrBucket      string
+	host             string
+	noErrHost        string
+	cacheControl     string
+	expiresHTTP      string
+	indexHTML        []byte
+	indexStrong      string
+	indexWeak        string
+	smallJSON        []byte
+	smallStrong      string
+	smallWeak        string
+	incompressible   []byte
+	incompWeak       string
+	largeJS          []byte
+	largeStrong      string
+	largeWeak        string
+	errDocHTML       []byte
+	errDocStrong     string
+	errDocWeak       string
+	preEncodedJS     []byte
+	preEncodedStrong string
+	tinyTxt          []byte
+	tinyStrong       string
+	emptyStrong      string
+	logoPNG          []byte
+	logoStrong       string
+	blobBin          []byte
+	blobStrong       string
+	appCSS           []byte
+	appCSSWeak       string
+	sseCSS           []byte
+	sseCSSWeak       string
+	sseLargeCSS      []byte
+	sseLargeCSSWeak  string
+}
+
+func TestWebsiteCompressionAcrossBackends(t *testing.T) {
+	t.Parallel()
+
+	env := startTestServer(t,
+		withDevMode(),
+		withConfig(func(c *server.Config) {
+			c.Maintenance.DisableBackgroundWorkers = true
+			c.HTTP.PublicURL = "http://control.example.test"
+			c.HTTP.S3Domain = "s3.example.test"
+			c.HTTP.WebsiteDomain = "sites.example.test"
+		}),
+	)
+	wireClient := newRawWireClient(t, env)
+	adminH := env.s3(env.s3Client(env.adminKey))
+
+	forEachBackend(t, allStorageTypes, func(t *testing.T, st storage.StorageType) {
+		h := adminH.withT(t)
+		fx := setupWebsiteCompressionFixtures(t, env, h, st)
+		verifyWebsiteCompressionNegotiation(t, wireClient, env, fx)
+		verifyWebsiteCompressionBufferedStreamedAndHead(t, wireClient, env, fx)
+		verifyWebsiteCompressionNotModifiedAndIfMatch(t, wireClient, env, fx)
+		verifyWebsiteCompressionSSEAndZeroWrites(t, wireClient, env, st, fx)
+		verifyWebsiteCompressionErrorDocuments(t, wireClient, env, fx)
+		verifyWebsiteCompressionSkipsLiteralAndS3REST(t, wireClient, env, fx)
+	})
+}
+
+func setupWebsiteCompressionFixtures(t *testing.T, env *testEnv, h *s3Helper, st storage.StorageType) websiteCompressionFixture {
+	t.Helper()
+
+	bucket := "webcomp-" + string(st)
+	noErrBucket := "webnoerr-" + string(st)
+	expiresVal := time.Date(2030, time.October, 21, 7, 28, 0, 0, time.UTC)
+	fx := websiteCompressionFixture{
+		bucket:       bucket,
+		noErrBucket:  noErrBucket,
+		host:         bucket + ".sites.example.test",
+		noErrHost:    noErrBucket + ".sites.example.test",
+		cacheControl: "public, max-age=300",
+		expiresHTTP:  expiresVal.Format(http.TimeFormat),
+		indexHTML:    []byte(strings.Repeat("<section><h1>SnowyS3 Website Compression</h1><p>index payload</p></section>\n", 56)),
+		smallJSON:    []byte(strings.Repeat(`{"service":"snowys3","feature":"website-compression","ok":true}`+"\n", 64)),
+		largeJS:      []byte(strings.Repeat("export function renderWebsiteAsset(id){return 'snowys3-asset-'+id;}\n", 2048)),
+		errDocHTML:   []byte(strings.Repeat("<div><h1>404 Not Found</h1><p>Custom error page content.</p></div>\n", 32)),
+		preEncodedJS: []byte(strings.Repeat("/* pre-encoded brotli stand-in payload */\n", 48)),
+		tinyTxt:      []byte(strings.Repeat("small-text", 51)),
+		logoPNG:      bytes.Repeat([]byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}, 256),
+		blobBin:      bytes.Repeat([]byte{0x00, 0xff, 0x7f, 0x10, 0xde, 0xad, 0xbe, 0xef}, 256),
+		appCSS:       []byte(strings.Repeat(".snowy-card{display:grid;gap:1rem;padding:1rem;background:#fff;}\n", 40)),
+	}
+	fx.incompressible = make([]byte, 2048)
+	if _, err := rand.Read(fx.incompressible); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+
+	configurePublicWebsiteBucket(t, env, h, bucket, st, &types.WebsiteConfiguration{
+		IndexDocument: &types.IndexDocument{Suffix: aws.String("index.html")},
+		ErrorDocument: &types.ErrorDocument{Key: aws.String("404.html")},
+	})
+	configurePublicWebsiteBucket(t, env, h, noErrBucket, st, &types.WebsiteConfiguration{
+		IndexDocument: &types.IndexDocument{Suffix: aws.String("index.html")},
+	})
+
+	put := func(key string, body []byte, mutate ...func(*s3.PutObjectInput)) (string, string) {
+		return strongAndWeakETag(t, h.mustPut(bucket, key, body, mutate...))
+	}
+
+	fx.indexStrong, fx.indexWeak = put("index.html", fx.indexHTML, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/html; charset=utf-8")
+		in.CacheControl = aws.String(fx.cacheControl)
+		in.Expires = aws.Time(expiresVal)
+	})
+	fx.smallStrong, fx.smallWeak = put("small.json", fx.smallJSON, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("application/json; charset=utf-8")
+		in.CacheControl = aws.String(fx.cacheControl)
+		in.Expires = aws.Time(expiresVal)
+	})
+	_, fx.incompWeak = put("incompressible.txt", fx.incompressible, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/plain")
+	})
+	fx.largeStrong, fx.largeWeak = put("large.js", fx.largeJS, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("application/javascript")
+	})
+	fx.errDocStrong, fx.errDocWeak = put("404.html", fx.errDocHTML, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/html; charset=utf-8")
+	})
+	fx.preEncodedStrong, _ = put("preencoded.js", fx.preEncodedJS, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/javascript")
+		in.ContentEncoding = aws.String("br")
+	})
+	fx.tinyStrong, _ = put("tiny.txt", fx.tinyTxt, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/plain")
+	})
+	fx.emptyStrong, _ = put("empty.txt", []byte{}, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/plain")
+	})
+	fx.logoStrong, _ = put("logo.png", fx.logoPNG, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("image/png")
+	})
+	fx.blobStrong, _ = put("blob.bin", fx.blobBin, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("application/octet-stream")
+	})
+	_, fx.appCSSWeak = put("app.css", fx.appCSS, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/css")
+	})
+	h.mustPut(bucket, "app.css.gz", []byte("UNRELATED-SIBLING-GZ-MUST-NEVER-BE-PROBED"), func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("application/gzip")
+	})
+
+	if st == storage.StorageCAS || st == storage.StorageMemory {
+		fx.sseCSS = []byte(strings.Repeat("body.encrypted{color:#112233;font-family:sans-serif;margin:0;}\n", 64))
+		fx.sseLargeCSS = []byte(strings.Repeat(".sse-large-stream{border:1px solid #334455;padding:12px 16px;}\n", 2200))
+		_, fx.sseCSSWeak = put("sse.css", fx.sseCSS, func(in *s3.PutObjectInput) {
+			in.ContentType = aws.String("text/css")
+			in.ServerSideEncryption = types.ServerSideEncryptionAes256
+		})
+		_, fx.sseLargeCSSWeak = put("sse-large.css", fx.sseLargeCSS, func(in *s3.PutObjectInput) {
+			in.ContentType = aws.String("text/css")
+			in.ServerSideEncryption = types.ServerSideEncryptionAes256
+		})
+	}
+	return fx
+}
+
+func configurePublicWebsiteBucket(t *testing.T, env *testEnv, h *s3Helper, bucket string, st storage.StorageType, cfg *types.WebsiteConfiguration) {
+	t.Helper()
+	env.createBucketCP(env.adminToken, bucket, st)
+	env.doControlJSON(http.MethodPatch, "/snowy/api/v1/buckets/"+bucket, env.adminToken, map[string]any{"anonymous_access": "download"}, http.StatusOK, nil)
+	mustPutBucketWebsite(t, h.client, bucket, cfg)
+}
+
+func verifyWebsiteCompressionNegotiation(t *testing.T, client *http.Client, env *testEnv, fx websiteCompressionFixture) {
+	t.Helper()
+
+	compressedCases := []struct {
+		name           string
+		acceptEncoding string
+		wantEnc        string
+	}{
+		{"equal-q-prefers-zstd", "gzip, zstd", "zstd"},
+		{"higher-q-prefers-gzip", "zstd;q=0.5, gzip;q=0.9", "gzip"},
+		{"explicit-q0-rejects-zstd", "zstd;q=0, gzip", "gzip"},
+		{"wildcard-selects-zstd", "*", "zstd"},
+	}
+	for _, tc := range compressedCases {
+		resp, body := doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/", map[string]string{
+			"Accept-Encoding": tc.acceptEncoding,
+		})
+		assertCompressedWireGET(t, tc.name, resp, body, http.StatusOK, tc.wantEnc, fx.indexWeak, true, fx.indexHTML)
+	}
+
+	uncompressedCases := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"identity", map[string]string{"Accept-Encoding": "identity"}},
+		{"omitted-accept-encoding", nil},
+	}
+	for _, tc := range uncompressedCases {
+		resp, body := doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/", tc.headers)
+		assertUncompressedWireGET(t, tc.name, resp, body, http.StatusOK, "", fx.indexStrong, "Accept-Encoding", fx.indexHTML)
+	}
+}
+
+func verifyWebsiteCompressionBufferedStreamedAndHead(t *testing.T, client *http.Client, env *testEnv, fx websiteCompressionFixture) {
+	t.Helper()
+
+	// Buffered <= 64 KiB JSON emits exact compressed Content-Length.
+	resp, body := doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/small.json", map[string]string{"Accept-Encoding": "zstd"})
+	assertCompressedWireGET(t, "buffered-4k-json-zstd", resp, body, http.StatusOK, "zstd", fx.smallWeak, true, fx.smallJSON)
+	if len(body) >= len(fx.smallJSON) {
+		t.Fatalf("small.json did not shrink: compressed=%d plain=%d", len(body), len(fx.smallJSON))
+	}
+
+	// Incompressible 2 KiB text/plain MUST still honor negotiated encoding for strict HEAD/GET parity.
+	resp, body = doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/incompressible.txt", map[string]string{"Accept-Encoding": "zstd"})
+	assertCompressedWireGET(t, "buffered-incompressible-zstd", resp, body, http.StatusOK, "zstd", fx.incompWeak, true, fx.incompressible)
+	headResp, headBody := doHostWireHTTP(t, client, env, http.MethodHead, fx.host, "/incompressible.txt", map[string]string{"Accept-Encoding": "zstd"})
+	assertCompressedWireHEAD(t, "head-incompressible-zstd", headResp, headBody, http.StatusOK, "zstd", fx.incompWeak)
+
+	// Large > 64 KiB JS omits Content-Length and streams chunked compressed bytes cleanly (zstd and gzip).
+	for _, enc := range []string{"zstd", "gzip"} {
+		resp, body = doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/large.js", map[string]string{"Accept-Encoding": enc})
+		assertCompressedWireGET(t, "streamed-128k-"+enc, resp, body, http.StatusOK, enc, fx.largeWeak, false, fx.largeJS)
+	}
+
+	// HEAD parity on both 4 KiB and 128 KiB objects.
+	for _, tc := range []struct {
+		path string
+		weak string
+	}{
+		{"/small.json", fx.smallWeak},
+		{"/large.js", fx.largeWeak},
+	} {
+		hResp, hBody := doHostWireHTTP(t, client, env, http.MethodHead, fx.host, tc.path, map[string]string{"Accept-Encoding": "zstd"})
+		assertCompressedWireHEAD(t, "head-"+tc.path, hResp, hBody, http.StatusOK, "zstd", tc.weak)
+	}
+
+	// Uncompressed HEAD on eligible object retains strong ETag, Vary, and exact Content-Length.
+	hResp, hBody := doHostWireHTTP(t, client, env, http.MethodHead, fx.host, "/small.json", nil)
+	if hResp.StatusCode != http.StatusOK || len(hBody) != 0 ||
+		hResp.Header.Get("Content-Encoding") != "" ||
+		hResp.Header.Get("ETag") != fx.smallStrong ||
+		hResp.Header.Get("Vary") != "Accept-Encoding" ||
+		hResp.Header.Get("Content-Length") != strconv.Itoa(len(fx.smallJSON)) {
+		t.Fatalf("uncompressed HEAD /small.json = status %d headers=%v", hResp.StatusCode, hResp.Header)
+	}
+}
+
+func verifyWebsiteCompressionNotModifiedAndIfMatch(t *testing.T, client *http.Client, env *testEnv, fx websiteCompressionFixture) {
+	t.Helper()
+
+	baseResp, _ := doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/small.json", map[string]string{"Accept-Encoding": "zstd"})
+	lastMod := baseResp.Header.Get("Last-Modified")
+	if lastMod == "" {
+		t.Fatal("missing Last-Modified on GET /small.json")
+	}
+
+	// Revalidate with weak ETag + Accept-Encoding: zstd -> 304 with weak ETag, Last-Modified, Vary, Cache-Control, Expires.
+	resp, body := doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/small.json", map[string]string{
+		"Accept-Encoding": "zstd",
+		"If-None-Match":   fx.smallWeak,
+	})
+	assertNotModifiedWireHeaders(t, "304-compressed", resp, body, fx.smallWeak, lastMod, "Accept-Encoding", fx.cacheControl, fx.expiresHTTP)
+
+	// Revalidate without Accept-Encoding -> 304 with strong ETag + Vary: Accept-Encoding.
+	resp, body = doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/small.json", map[string]string{
+		"If-None-Match": fx.smallWeak,
+	})
+	assertNotModifiedWireHeaders(t, "304-uncompressed-from-weak-inm", resp, body, fx.smallStrong, lastMod, "Accept-Encoding", fx.cacheControl, fx.expiresHTTP)
+
+	resp, body = doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/small.json", map[string]string{
+		"If-None-Match": fx.smallStrong,
+	})
+	assertNotModifiedWireHeaders(t, "304-uncompressed-from-strong-inm", resp, body, fx.smallStrong, lastMod, "Accept-Encoding", fx.cacheControl, fx.expiresHTTP)
+
+	// Strong If-Match with weak ETag MUST fail with 412 Precondition Failed.
+	resp, _ = doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/small.json", map[string]string{
+		"Accept-Encoding": "zstd",
+		"If-Match":        fx.smallWeak,
+	})
+	if resp.StatusCode != http.StatusPreconditionFailed {
+		t.Fatalf("If-Match weak ETag status = %d, want 412", resp.StatusCode)
+	}
+}
+
+func assertNotModifiedWireHeaders(
+	t *testing.T,
+	label string,
+	resp wireHTTPResp,
+	body []byte,
+	wantETag, wantLastMod, wantVary, wantCC, wantExpires string,
+) {
+	t.Helper()
+	if resp.StatusCode != http.StatusNotModified || len(body) != 0 {
+		t.Fatalf("%s = status %d bodyLen=%d, want 304 0", label, resp.StatusCode, len(body))
+	}
+	if resp.Header.Get("ETag") != wantETag ||
+		resp.Header.Get("Last-Modified") != wantLastMod ||
+		resp.Header.Get("Vary") != wantVary ||
+		resp.Header.Get("Cache-Control") != wantCC ||
+		resp.Header.Get("Expires") != wantExpires {
+		t.Fatalf("%s headers mismatch: ETag=%q Last-Modified=%q Vary=%q Cache-Control=%q Expires=%q",
+			label,
+			resp.Header.Get("ETag"),
+			resp.Header.Get("Last-Modified"),
+			resp.Header.Get("Vary"),
+			resp.Header.Get("Cache-Control"),
+			resp.Header.Get("Expires"),
+		)
+	}
+}
+
+func verifyWebsiteCompressionSSEAndZeroWrites(t *testing.T, client *http.Client, env *testEnv, st storage.StorageType, fx websiteCompressionFixture) {
+	t.Helper()
+	if st != storage.StorageCAS && st != storage.StorageMemory {
+		return
+	}
+
+	var readDataVersion func(t *testing.T) int64
+	var beforeVer int64
+	if st == storage.StorageCAS {
+		obs := env.openDataVersionObserver(t)
+		readDataVersion = func(t *testing.T) int64 { return obs(t.Context()) }
+		beforeVer = readDataVersion(t)
+	}
+
+	for _, enc := range []string{"zstd", "gzip"} {
+		resp, body := doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/sse.css", map[string]string{
+			"Accept-Encoding": enc,
+		})
+		assertCompressedWireGET(t, "sse-s3-buffered-"+enc, resp, body, http.StatusOK, enc, fx.sseCSSWeak, true, fx.sseCSS)
+		if resp.Header.Get("x-amz-server-side-encryption") != "AES256" {
+			t.Fatalf("sse.css x-amz-server-side-encryption = %q, want AES256", resp.Header.Get("x-amz-server-side-encryption"))
+		}
+	}
+
+	resp, body := doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/sse-large.css", map[string]string{
+		"Accept-Encoding": "zstd",
+	})
+	assertCompressedWireGET(t, "sse-s3-streamed-zstd", resp, body, http.StatusOK, "zstd", fx.sseLargeCSSWeak, false, fx.sseLargeCSS)
+
+	if readDataVersion != nil {
+		if afterVer := readDataVersion(t); beforeVer != afterVer {
+			t.Fatalf("SQLite data_version changed from %d to %d during compressed website SSE-S3 reads", beforeVer, afterVer)
+		}
+	}
+}
+
+func verifyWebsiteCompressionErrorDocuments(t *testing.T, client *http.Client, env *testEnv, fx websiteCompressionFixture) {
+	t.Helper()
+
+	// Custom ErrorDocument >= 1 KiB serves 404 compressed on GET and HEAD.
+	resp, body := doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/does-not-exist", map[string]string{
+		"Accept-Encoding": "zstd, gzip",
+	})
+	assertCompressedWireGET(t, "error-doc-get", resp, body, http.StatusNotFound, "zstd", fx.errDocWeak, true, fx.errDocHTML)
+
+	hResp, hBody := doHostWireHTTP(t, client, env, http.MethodHead, fx.host, "/does-not-exist", map[string]string{
+		"Accept-Encoding": "zstd, gzip",
+	})
+	assertCompressedWireHEAD(t, "error-doc-head", hResp, hBody, http.StatusNotFound, "zstd", fx.errDocWeak)
+
+	// Custom ErrorDocument without Accept-Encoding stays uncompressed with strong ETag + Vary.
+	resp, body = doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/does-not-exist", nil)
+	assertUncompressedWireGET(t, "error-doc-uncompressed", resp, body, http.StatusNotFound, "", fx.errDocStrong, "Accept-Encoding", fx.errDocHTML)
+
+	// Synthetic fallback HTML (bucket without ErrorDocument) stays uncompressed without Vary.
+	resp, body = doHostWireHTTP(t, client, env, http.MethodGet, fx.noErrHost, "/does-not-exist", map[string]string{
+		"Accept-Encoding": "zstd, gzip",
+	})
+	if resp.StatusCode != http.StatusNotFound ||
+		resp.Header.Get("Content-Encoding") != "" ||
+		resp.Header.Get("Vary") != "" ||
+		!strings.Contains(string(body), "NoSuchKey") ||
+		resp.Header.Get("Content-Length") != strconv.Itoa(len(body)) {
+		t.Fatalf("synthetic fallback 404 GET = status %d headers=%v body=%q", resp.StatusCode, resp.Header, string(body))
+	}
+
+	hResp, hBody = doHostWireHTTP(t, client, env, http.MethodHead, fx.noErrHost, "/does-not-exist", map[string]string{
+		"Accept-Encoding": "zstd, gzip",
+	})
+	if hResp.StatusCode != http.StatusNotFound || len(hBody) != 0 || hResp.Header.Get("Content-Encoding") != "" || hResp.Header.Get("Vary") != "" {
+		t.Fatalf("synthetic fallback 404 HEAD = status %d headers=%v", hResp.StatusCode, hResp.Header)
+	}
+}
+
+func verifyWebsiteCompressionSkipsLiteralAndS3REST(t *testing.T, client *http.Client, env *testEnv, fx websiteCompressionFixture) {
+	t.Helper()
+	ae := map[string]string{"Accept-Encoding": "zstd, gzip"}
+
+	// (a) Persisted Content-Encoding: br is preserved verbatim with no double compression or Vary.
+	resp, body := doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/preencoded.js", ae)
+	assertUncompressedWireGET(t, "skip-preencoded-br", resp, body, http.StatusOK, "br", fx.preEncodedStrong, "", fx.preEncodedJS)
+
+	// (b) Range request returns 206 Partial Content uncompressed without Vary.
+	resp, body = doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/", map[string]string{
+		"Accept-Encoding": "zstd, gzip",
+		"Range":           "bytes=0-63",
+	})
+	assertUncompressedWireGET(t, "skip-range-206", resp, body, http.StatusPartialContent, "", fx.indexStrong, "", fx.indexHTML[:64])
+	wantCR := fmt.Sprintf("bytes 0-63/%d", len(fx.indexHTML))
+	if resp.Header.Get("Content-Range") != wantCR {
+		t.Fatalf("Range Content-Range = %q, want %q", resp.Header.Get("Content-Range"), wantCR)
+	}
+
+	// (c) Objects < 1 KiB and 0-byte objects skip compression without Vary.
+	// (d) Binary MIME types image/png and application/octet-stream skip compression without Vary.
+	skipCases := []struct {
+		name   string
+		path   string
+		strong string
+		plain  []byte
+	}{
+		{"skip-under-1k", "/tiny.txt", fx.tinyStrong, fx.tinyTxt},
+		{"skip-zero-byte", "/empty.txt", fx.emptyStrong, []byte{}},
+		{"skip-image-png", "/logo.png", fx.logoStrong, fx.logoPNG},
+		{"skip-octet-stream", "/blob.bin", fx.blobStrong, fx.blobBin},
+	}
+	for _, tc := range skipCases {
+		resp, body = doHostWireHTTP(t, client, env, http.MethodGet, fx.host, tc.path, ae)
+		assertUncompressedWireGET(t, tc.name, resp, body, http.StatusOK, "", tc.strong, "", tc.plain)
+	}
+
+	// Literal key lookup: app.css alongside unrelated app.css.gz compresses app.css, never probing app.css.gz.
+	for _, enc := range []string{"gzip", "zstd"} {
+		resp, body = doHostWireHTTP(t, client, env, http.MethodGet, fx.host, "/app.css", map[string]string{
+			"Accept-Encoding": enc,
+		})
+		assertCompressedWireGET(t, "literal-key-app.css-"+enc, resp, body, http.StatusOK, enc, fx.appCSSWeak, true, fx.appCSS)
+	}
+
+	// S3 REST GetObject and HeadObject remain uncompressed with strong ETag, exact Content-Length, and no server-added Content-Encoding.
+	s3GetResp, s3GetBody := doSignedWireS3(t, client, env, env.adminKey, http.MethodGet, "/"+fx.bucket+"/small.json", ae)
+	assertUncompressedWireGET(t, "s3-rest-path-get", s3GetResp, s3GetBody, http.StatusOK, "", fx.smallStrong, "", fx.smallJSON)
+
+	s3HeadResp, s3HeadBody := doSignedWireS3(t, client, env, env.adminKey, http.MethodHead, "/"+fx.bucket+"/small.json", ae)
+	if s3HeadResp.StatusCode != http.StatusOK || len(s3HeadBody) != 0 ||
+		s3HeadResp.Header.Get("Content-Encoding") != "" ||
+		s3HeadResp.Header.Get("Vary") != "" ||
+		s3HeadResp.Header.Get("ETag") != fx.smallStrong ||
+		s3HeadResp.Header.Get("Content-Length") != strconv.Itoa(len(fx.smallJSON)) {
+		t.Fatalf("s3-rest-path-head = status %d headers=%v", s3HeadResp.StatusCode, s3HeadResp.Header)
+	}
+
+	vhostS3Resp, vhostS3Body := doSignedWireS3(t, client, env, env.adminKey, http.MethodGet, "/small.json", map[string]string{
+		"Host":            fx.bucket + ".s3.example.test",
+		"Accept-Encoding": "zstd, gzip",
+	})
+	assertUncompressedWireGET(t, "s3-rest-vhost-get", vhostS3Resp, vhostS3Body, http.StatusOK, "", fx.smallStrong, "", fx.smallJSON)
+}
+
+func TestWebsiteCompressionCustomServerConfig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("custom-encoding-order", func(t *testing.T) {
+		t.Parallel()
+		verifyWebsiteCompressionCustomOrder(t)
+	})
+	t.Run("zero-min-bytes", func(t *testing.T) {
+		t.Parallel()
+		verifyWebsiteCompressionZeroMinBytes(t)
+	})
+	t.Run("disabled", func(t *testing.T) {
+		t.Parallel()
+		verifyWebsiteCompressionDisabled(t)
+	})
+}
+
+func verifyWebsiteCompressionCustomOrder(t *testing.T) {
+	t.Helper()
+	env := startTestServer(t,
+		withDevMode(),
+		withConfig(func(c *server.Config) {
+			c.Maintenance.DisableBackgroundWorkers = true
+			c.HTTP.WebsiteDomain = "sites.example.test"
+			c.HTTP.WebsiteCompression = []string{"gzip", "zstd"}
+		}),
+	)
+	client := newRawWireClient(t, env)
+	h := env.s3(env.s3Client(env.adminKey))
+
+	const bucket = "web-custom-order"
+	configurePublicWebsiteBucket(t, env, h, bucket, storage.StorageCAS, &types.WebsiteConfiguration{
+		IndexDocument: &types.IndexDocument{Suffix: aws.String("index.html")},
+	})
+	indexHTML := []byte(strings.Repeat("<p>custom encoding order test</p>\n", 64))
+	_, weak := strongAndWeakETag(t, h.mustPut(bucket, "index.html", indexHTML, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/html")
+	}))
+	host := bucket + ".sites.example.test"
+
+	// Equal q breaks ties using configured order: gzip before zstd.
+	resp, body := doHostWireHTTP(t, client, env, http.MethodGet, host, "/", map[string]string{"Accept-Encoding": "zstd, gzip"})
+	assertCompressedWireGET(t, "custom-order-equal-q", resp, body, http.StatusOK, "gzip", weak, true, indexHTML)
+
+	// Wildcard also picks first configured encoding (gzip).
+	resp, body = doHostWireHTTP(t, client, env, http.MethodGet, host, "/", map[string]string{"Accept-Encoding": "*"})
+	assertCompressedWireGET(t, "custom-order-wildcard", resp, body, http.StatusOK, "gzip", weak, true, indexHTML)
+
+	// Explicit higher q for zstd still overrides server tie-break order.
+	resp, body = doHostWireHTTP(t, client, env, http.MethodGet, host, "/", map[string]string{"Accept-Encoding": "gzip;q=0.5, zstd;q=0.9"})
+	assertCompressedWireGET(t, "custom-order-higher-q-zstd", resp, body, http.StatusOK, "zstd", weak, true, indexHTML)
+}
+
+func verifyWebsiteCompressionZeroMinBytes(t *testing.T) {
+	t.Helper()
+	minBytes := int64(0)
+	env := startTestServer(t,
+		withDevMode(),
+		withConfig(func(c *server.Config) {
+			c.Maintenance.DisableBackgroundWorkers = true
+			c.HTTP.WebsiteDomain = "sites.example.test"
+			c.HTTP.WebsiteCompressionMinBytes = &minBytes
+		}),
+	)
+	client := newRawWireClient(t, env)
+	h := env.s3(env.s3Client(env.adminKey))
+
+	const bucket = "web-min-zero"
+	configurePublicWebsiteBucket(t, env, h, bucket, storage.StorageCAS, &types.WebsiteConfiguration{
+		IndexDocument: &types.IndexDocument{Suffix: aws.String("index.html")},
+	})
+	smallHTML := []byte("<p>" + strings.Repeat("a", 93) + "</p>") // exactly 100 bytes
+	_, smallWeak := strongAndWeakETag(t, h.mustPut(bucket, "small.html", smallHTML, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/html")
+	}))
+	emptyStrong, _ := strongAndWeakETag(t, h.mustPut(bucket, "empty.html", []byte{}, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/html")
+	}))
+	host := bucket + ".sites.example.test"
+
+	resp, body := doHostWireHTTP(t, client, env, http.MethodGet, host, "/small.html", map[string]string{"Accept-Encoding": "zstd, gzip"})
+	assertCompressedWireGET(t, "min-bytes-0-small-100b", resp, body, http.StatusOK, "zstd", smallWeak, true, smallHTML)
+
+	resp, body = doHostWireHTTP(t, client, env, http.MethodGet, host, "/empty.html", map[string]string{"Accept-Encoding": "zstd, gzip"})
+	assertUncompressedWireGET(t, "min-bytes-0-empty-0b", resp, body, http.StatusOK, "", emptyStrong, "", []byte{})
+}
+
+func verifyWebsiteCompressionDisabled(t *testing.T) {
+	t.Helper()
+	env := startTestServer(t,
+		withDevMode(),
+		withConfig(func(c *server.Config) {
+			c.Maintenance.DisableBackgroundWorkers = true
+			c.HTTP.WebsiteDomain = "sites.example.test"
+			c.HTTP.WebsiteCompression = []string{}
+		}),
+	)
+	client := newRawWireClient(t, env)
+	h := env.s3(env.s3Client(env.adminKey))
+
+	const bucket = "web-comp-off"
+	configurePublicWebsiteBucket(t, env, h, bucket, storage.StorageCAS, &types.WebsiteConfiguration{
+		IndexDocument: &types.IndexDocument{Suffix: aws.String("index.html")},
+		ErrorDocument: &types.ErrorDocument{Key: aws.String("404.html")},
+	})
+	indexHTML := []byte(strings.Repeat("<h1>Compression Disabled</h1>\n", 80))
+	errHTML := []byte(strings.Repeat("<p>Custom 404 disabled</p>\n", 60))
+	indexStrong, _ := strongAndWeakETag(t, h.mustPut(bucket, "index.html", indexHTML, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/html")
+		in.CacheControl = aws.String("max-age=60")
+	}))
+	errStrong, _ := strongAndWeakETag(t, h.mustPut(bucket, "404.html", errHTML, func(in *s3.PutObjectInput) {
+		in.ContentType = aws.String("text/html")
+	}))
+	host := bucket + ".sites.example.test"
+	ae := map[string]string{"Accept-Encoding": "zstd, gzip"}
+
+	resp, body := doHostWireHTTP(t, client, env, http.MethodGet, host, "/", ae)
+	assertUncompressedWireGET(t, "disabled-get-index", resp, body, http.StatusOK, "", indexStrong, "", indexHTML)
+
+	hResp, hBody := doHostWireHTTP(t, client, env, http.MethodHead, host, "/", ae)
+	if hResp.StatusCode != http.StatusOK || len(hBody) != 0 ||
+		hResp.Header.Get("Content-Encoding") != "" ||
+		hResp.Header.Get("Vary") != "" ||
+		hResp.Header.Get("ETag") != indexStrong ||
+		hResp.Header.Get("Content-Length") != strconv.Itoa(len(indexHTML)) {
+		t.Fatalf("disabled-head-index = status %d headers=%v", hResp.StatusCode, hResp.Header)
+	}
+
+	resp, body = doHostWireHTTP(t, client, env, http.MethodGet, host, "/missing", ae)
+	assertUncompressedWireGET(t, "disabled-get-404", resp, body, http.StatusNotFound, "", errStrong, "", errHTML)
+
+	resp, body = doHostWireHTTP(t, client, env, http.MethodGet, host, "/", map[string]string{
+		"Accept-Encoding": "zstd, gzip",
+		"If-None-Match":   indexStrong,
+	})
+	if resp.StatusCode != http.StatusNotModified || len(body) != 0 ||
+		resp.Header.Get("ETag") != indexStrong ||
+		resp.Header.Get("Vary") != "" ||
+		resp.Header.Get("Cache-Control") != "max-age=60" {
+		t.Fatalf("disabled-304 = status %d headers=%v", resp.StatusCode, resp.Header)
 	}
 }

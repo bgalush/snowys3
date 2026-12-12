@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/bgalush/snowys3/internal/server"
 )
 
 func TestParsers(t *testing.T) {
@@ -73,6 +76,8 @@ func assertDefaultServeConfig(t *testing.T, cfg ServeConfig) {
 		cfg.ScrubberBudget.Bytes != 100<<20 || cfg.ScrubberBudget.Per != time.Minute ||
 		cfg.Maintenance.BackupInterval != 24*time.Hour || cfg.Maintenance.BackupRetention != 7 ||
 		cfg.Telemetry.MetricsPublic || cfg.HTTP.WebsiteDomain != "" || len(cfg.HTTP.WebsiteCustomDomains) != 0 ||
+		!slices.Equal(cfg.HTTP.WebsiteCompression, []string{"zstd", "gzip"}) ||
+		cfg.HTTP.WebsiteCompressionMinBytes == nil || *cfg.HTTP.WebsiteCompressionMinBytes != server.DefaultWebsiteCompressionMinBytes ||
 		!slices.Equal(cfg.HTTP.TrustedProxies, []string{"127.0.0.1/8", "::1/128"}) {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
@@ -208,6 +213,23 @@ func TestServeConfigValidationFailures(t *testing.T) {
 		{"watch empty csv segment", []string{"--watch=photos,,media"}, nil},
 		{"watch invalid bucket name", []string{"--watch=Bad_Bucket"}, nil},
 		{"watch invalid env spec", nil, map[string]string{"SNOWY_SERVER_WATCH": "*,photos"}},
+		{"website-compression unknown encoding", []string{"--website-compression=br"}, nil},
+		{"website-compression duplicate encoding", []string{"--website-compression=zstd,zstd"}, nil},
+		{"website-compression duplicate encoding mixed case", []string{"--website-compression=ZSTD,zstd"}, nil},
+		{"website-compression off mixed with encoding", []string{"--website-compression=off,gzip"}, nil},
+		{"website-compression encoding mixed with off", []string{"--website-compression=gzip,off"}, nil},
+		{"website-compression trailing comma", []string{"--website-compression=zstd,"}, nil},
+		{"website-compression leading comma", []string{"--website-compression=,gzip"}, nil},
+		{"website-compression explicit empty flag", []string{"--website-compression="}, nil},
+		{"website-compression whitespace-only flag", []string{"--website-compression=   "}, nil},
+		{"website-compression explicit empty env", nil, map[string]string{"SNOWY_SERVER_WEBSITE_COMPRESSION": ""}},
+		{"website-compression invalid env", nil, map[string]string{"SNOWY_SERVER_WEBSITE_COMPRESSION": "br"}},
+		{"website-compression-min-bytes negative", []string{"--website-compression-min-bytes=-1"}, nil},
+		{"website-compression-min-bytes negative unit", []string{"--website-compression-min-bytes=-1KiB"}, nil},
+		{"website-compression-min-bytes malformed", []string{"--website-compression-min-bytes=not-a-size"}, nil},
+		{"website-compression-min-bytes explicit empty flag", []string{"--website-compression-min-bytes="}, nil},
+		{"website-compression-min-bytes explicit empty env", nil, map[string]string{"SNOWY_SERVER_WEBSITE_COMPRESSION_MIN_BYTES": ""}},
+		{"website-compression-min-bytes negative env", nil, map[string]string{"SNOWY_SERVER_WEBSITE_COMPRESSION_MIN_BYTES": "-5"}},
 	}
 
 	for _, tc := range cases {
@@ -405,5 +427,141 @@ func TestVectorsDirPrecedenceServeAndRestore(t *testing.T) {
 		if err != nil || cfg.Dirs.VectorsDir != tc.want {
 			t.Fatalf("%s: VectorsDir=(%q, %v), want %q", tc.name, cfg.Dirs.VectorsDir, err, tc.want)
 		}
+	}
+}
+
+func TestServeWebsiteCompressionPrecedenceAndValues(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		args         []string
+		env          map[string]string
+		wantEnc      []string
+		wantMinBytes int64
+	}{
+		{
+			name:         "defaults",
+			wantEnc:      []string{"zstd", "gzip"},
+			wantMinBytes: 1024,
+		},
+		{
+			name: "env vars apply when flags unset",
+			env: map[string]string{
+				"SNOWY_SERVER_WEBSITE_COMPRESSION":           "gzip",
+				"SNOWY_SERVER_WEBSITE_COMPRESSION_MIN_BYTES": "4KiB",
+			},
+			wantEnc:      []string{"gzip"},
+			wantMinBytes: 4096,
+		},
+		{
+			name: "env case-insensitive trimmed order preserved",
+			env: map[string]string{
+				"SNOWY_SERVER_WEBSITE_COMPRESSION":           " GZIP , ZSTD ",
+				"SNOWY_SERVER_WEBSITE_COMPRESSION_MIN_BYTES": "0",
+			},
+			wantEnc:      []string{"gzip", "zstd"},
+			wantMinBytes: 0,
+		},
+		{
+			name: "CLI overrides env and preserves ordering",
+			args: []string{"--website-compression=gzip,zstd", "--website-compression-min-bytes=512"},
+			env: map[string]string{
+				"SNOWY_SERVER_WEBSITE_COMPRESSION":           "gzip",
+				"SNOWY_SERVER_WEBSITE_COMPRESSION_MIN_BYTES": "4KiB",
+			},
+			wantEnc:      []string{"gzip", "zstd"},
+			wantMinBytes: 512,
+		},
+		{
+			name: "CLI overrides invalid env",
+			args: []string{"--website-compression=zstd", "--website-compression-min-bytes=0"},
+			env: map[string]string{
+				"SNOWY_SERVER_WEBSITE_COMPRESSION":           "br",
+				"SNOWY_SERVER_WEBSITE_COMPRESSION_MIN_BYTES": "-10",
+			},
+			wantEnc:      []string{"zstd"},
+			wantMinBytes: 0,
+		},
+		{
+			name:         "CLI off disables with non-nil empty slice",
+			args:         []string{"--website-compression=off"},
+			wantEnc:      []string{},
+			wantMinBytes: 1024,
+		},
+		{
+			name:         "env OFF disables with non-nil empty slice",
+			env:          map[string]string{"SNOWY_SERVER_WEBSITE_COMPRESSION": " OFF "},
+			wantEnc:      []string{},
+			wantMinBytes: 1024,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := parseServeFlags(t, tc.args, tc.env)
+			if err != nil {
+				t.Fatalf("parseServeFlags: %v", err)
+			}
+			if cfg.HTTP.WebsiteCompression == nil {
+				t.Fatalf("HTTP.WebsiteCompression = nil, want non-nil %v", tc.wantEnc)
+			}
+			if !slices.Equal(cfg.HTTP.WebsiteCompression, tc.wantEnc) {
+				t.Fatalf("HTTP.WebsiteCompression = %v, want %v", cfg.HTTP.WebsiteCompression, tc.wantEnc)
+			}
+			if cfg.HTTP.WebsiteCompressionMinBytes == nil || *cfg.HTTP.WebsiteCompressionMinBytes != tc.wantMinBytes {
+				t.Fatalf("HTTP.WebsiteCompressionMinBytes = %v, want %d", cfg.HTTP.WebsiteCompressionMinBytes, tc.wantMinBytes)
+			}
+		})
+	}
+}
+
+func TestServeWebsiteCompressionCompletionsAndExitCode(t *testing.T) {
+	t.Parallel()
+
+	// 1. Static shell completions for --website-compression and NoFileComp for --website-compression-min-bytes.
+	res := execCLIWithCtx(isolatedEmptyEnvCtx(), nil, "__complete", "serve", "--website-compression", "")
+	cands, dir := parseCompleteOutput(t, res.Stdout)
+	wantCands := []string{"zstd,gzip", "gzip,zstd", "zstd", "gzip", "off"}
+	if res.Code != ExitOK || dir != ":4" || !slices.Equal(cands, wantCands) {
+		t.Fatalf("__complete serve --website-compression '' = (%v, %q, code=%d), want (%v, :4, 0)", cands, dir, res.Code, wantCands)
+	}
+	for _, c := range cands {
+		if _, err := server.ParseWebsiteCompressionEncodings(c); err != nil {
+			t.Errorf("ParseWebsiteCompressionEncodings(%q) rejected completion candidate: %v", c, err)
+		}
+	}
+
+	filtered := execCLIWithCtx(isolatedEmptyEnvCtx(), nil, "__complete", "serve", "--website-compression", "z")
+	fCands, fDir := parseCompleteOutput(t, filtered.Stdout)
+	if filtered.Code != ExitOK || fDir != ":4" || !slices.Equal(fCands, []string{"zstd,gzip", "zstd"}) {
+		t.Fatalf("__complete serve --website-compression 'z' = (%v, %q, code=%d)", fCands, fDir, filtered.Code)
+	}
+
+	minRes := execCLIWithCtx(isolatedEmptyEnvCtx(), nil, "__complete", "serve", "--website-compression-min-bytes", "")
+	minCands, minDir := parseCompleteOutput(t, minRes.Stdout)
+	if minRes.Code != ExitOK || minDir != ":4" || len(minCands) != 0 {
+		t.Fatalf("__complete serve --website-compression-min-bytes '' = (%v, %q, code=%d), want ([], :4, 0)", minCands, minDir, minRes.Code)
+	}
+
+	// 2. Startup fail-fast returns exit code 2 before binding any listener.
+	failCases := []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{"invalid encoding flag", []string{"serve", "--website-compression=br"}, nil},
+		{"explicit empty flag", []string{"serve", "--website-compression="}, nil},
+		{"explicit empty env", []string{"serve"}, map[string]string{"SNOWY_SERVER_WEBSITE_COMPRESSION": ""}},
+		{"negative min bytes", []string{"serve", "--website-compression-min-bytes=-1"}, nil},
+	}
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := WithEnvLookup(context.Background(), mapEnvLookup(tc.env))
+			out := execCLIWithCtx(ctx, nil, tc.args...)
+			if out.Code != ExitUsage {
+				t.Fatalf("args=%v env=%v exit = %d, want %d (stderr=%q)", tc.args, tc.env, out.Code, ExitUsage, out.Stderr)
+			}
+		})
 	}
 }

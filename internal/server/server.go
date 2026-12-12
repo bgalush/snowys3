@@ -125,6 +125,10 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	websiteCompEncodings, websiteCompMinBytes, err := ValidateWebsiteCompressionConfig(cfg.HTTP.WebsiteCompression, cfg.HTTP.WebsiteCompressionMinBytes)
+	if err != nil {
+		return nil, err
+	}
 
 	watchSpec, err := watch.ParseSpec(cfg.Maintenance.Watch)
 	if err != nil {
@@ -231,7 +235,16 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	} else {
 		srv.s3Handler = s3.NewHandler(s3Cfg)
 	}
-	srv.websiteHandler = s3.NewWebsiteHandler(s3Cfg)
+	srv.websiteHandler = s3.NewWebsiteHandler(s3.WebsiteHandlerConfig{
+		IdleTimeout:   s3Cfg.IdleTimeout,
+		RequestScheme: proxyResolver.EffectiveScheme,
+		Audit:         rt.audit,
+		Logger:        rt.logger,
+		Compression: s3.WebsiteCompressionConfig{
+			Encodings: websiteCompEncodings,
+			MinBytes:  websiteCompMinBytes,
+		},
+	})
 	srv.Handler = http.HandlerFunc(srv.dispatch)
 
 	return srv, nil

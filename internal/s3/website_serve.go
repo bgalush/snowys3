@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -15,24 +16,52 @@ import (
 	"github.com/bgalush/snowys3/internal/audit"
 	"github.com/bgalush/snowys3/internal/metrics"
 	"github.com/bgalush/snowys3/internal/s3auth"
+	"github.com/bgalush/snowys3/internal/sse"
 	"github.com/bgalush/snowys3/internal/storage"
 	"github.com/bgalush/snowys3/services"
 )
 
+// WebsiteHandlerConfig configures the Static Website Hosting HTTP handler.
+type WebsiteHandlerConfig struct {
+	// IdleTimeout bounds per-write progress on streaming website downloads.
+	// Defaults to 60s when <= 0.
+	IdleTimeout time.Duration
+	// RequestScheme optionally resolves the effective external scheme ("http" or "https")
+	// honoring trusted reverse proxies (used for Static Website Hosting redirects).
+	RequestScheme func(*http.Request) string
+	// Audit optionally overrides the audit dispatcher (falls back to services.From(ctx).Audit).
+	Audit *audit.Dispatcher
+	// Logger optionally receives internal error diagnostics.
+	Logger *slog.Logger
+	// Compression configures optional on-the-fly zstd/gzip HTTP response compression.
+	Compression WebsiteCompressionConfig
+}
+
 // WebsiteHandler serves live unauthenticated HTTP Static Website Hosting requests
 // for buckets configured via ?website across cas, filetree, and memory.
 type WebsiteHandler struct {
-	h *handler
+	cfg WebsiteHandlerConfig
+	h   *handler
 }
 
 // NewWebsiteHandler constructs a Static Website Hosting HTTP handler.
 // Requests MUST carry the embedded *laravel.App context.
-func NewWebsiteHandler(cfg Config) *WebsiteHandler {
-	cfg.S3Domain = normalizeS3Domain(cfg.S3Domain)
+func NewWebsiteHandler(cfg WebsiteHandlerConfig) *WebsiteHandler {
 	if cfg.IdleTimeout <= 0 {
 		cfg.IdleTimeout = defaultIdleTimeout
 	}
-	return &WebsiteHandler{h: &handler{cfg: cfg}}
+	cfg.Compression = normalizeWebsiteCompressionConfig(cfg.Compression)
+	return &WebsiteHandler{
+		cfg: cfg,
+		h: &handler{
+			cfg: Config{
+				IdleTimeout:   cfg.IdleTimeout,
+				RequestScheme: cfg.RequestScheme,
+				Audit:         cfg.Audit,
+				Logger:        cfg.Logger,
+			},
+		},
+	}
 }
 
 // ServeBucket serves a single-port Static Website Hosting request targeting bucketName.
@@ -209,7 +238,7 @@ func (wh *WebsiteHandler) serveHeadObject(
 		Preconditions: cond,
 	})
 	if err != nil {
-		wh.handleLookupError(rc, bkt, cfg, reqKey, rawQuery, suffix, canRedirectDir, err)
+		wh.handleLookupError(rc, bkt, cfg, reqKey, rawQuery, suffix, canRedirectDir, byteRange != nil, err)
 		return
 	}
 	rc.recordAuditObject(obj)
@@ -229,7 +258,8 @@ func (wh *WebsiteHandler) serveHeadObject(
 		resolvedRange = &rr
 	}
 
-	status := writeWebsiteObjectHeaders(rc.w, obj, resolvedRange)
+	decision := wh.selectCompression(rc.r, obj.Size, obj.ContentType, obj.ContentEncoding, resolvedRange != nil)
+	status := writeWebsiteObjectHeaders(rc.w, obj, resolvedRange, decision, -1)
 	rc.setExpirationHeader(bkt, obj, nil, false)
 	rc.w.WriteHeader(status)
 }
@@ -250,7 +280,7 @@ func (wh *WebsiteHandler) serveGetObject(
 		Preconditions: cond,
 	})
 	if err != nil {
-		wh.handleLookupError(rc, bkt, cfg, reqKey, rawQuery, suffix, canRedirectDir, err)
+		wh.handleLookupError(rc, bkt, cfg, reqKey, rawQuery, suffix, canRedirectDir, byteRange != nil, err)
 		return
 	}
 	if out.Body != nil {
@@ -263,8 +293,12 @@ func (wh *WebsiteHandler) serveGetObject(
 		return
 	}
 
-	firstChunk, bodyEOF, err := primeObjectBody(out.Body)
-	if err != nil {
+	if err := wh.serveWebsiteObjectBody(rc, websiteBodySpec{
+		bucket:       bkt,
+		obj:          out.Object,
+		body:         out.Body,
+		contentRange: out.ContentRange,
+	}); err != nil {
 		rc.logger().ErrorContext(rc.ctx(), "website object body read failed",
 			"bucket", bkt.Name,
 			"key", targetKey,
@@ -272,37 +306,154 @@ func (wh *WebsiteHandler) serveGetObject(
 		)
 		rc.audit.errorCode = "InternalError"
 		writeWebsiteErrorHTML(rc.w, rc.r, http.StatusInternalServerError, "InternalError", "We encountered an internal error. Please try again.", rc.reqID)
-		return
+	}
+}
+
+type websiteBodySpec struct {
+	bucket       storage.Bucket
+	obj          storage.Object
+	body         io.Reader
+	contentRange *storage.ResolvedRange
+	isErrorDoc   bool
+	errorStatus  int
+}
+
+func (wh *WebsiteHandler) serveWebsiteObjectBody(rc *requestContext, spec websiteBodySpec) error {
+	decision := wh.selectCompression(rc.r, spec.obj.Size, spec.obj.ContentType, spec.obj.ContentEncoding, spec.contentRange != nil)
+	wantFullBuffer := decision.Encoding != "" && spec.obj.Size <= sse.DefaultChunkSize
+
+	firstChunk, bodyEOF, err := primeWebsiteObjectBody(spec.body, wantFullBuffer)
+	if err != nil {
+		return err
 	}
 	defer clear(firstChunk)
 
-	status := writeWebsiteObjectHeaders(rc.w, out.Object, out.ContentRange)
-	rc.setExpirationHeader(bkt, out.Object, nil, false)
+	var (
+		payload       = firstChunk
+		remBody       io.Reader
+		streamEnc     string
+		compressedLen int64 = -1
+	)
+	if decision.Encoding != "" {
+		if bodyEOF {
+			compressed, compErr := compressWebsiteBytes(decision.Encoding, firstChunk)
+			if compErr != nil {
+				return compErr
+			}
+			defer clear(compressed)
+			payload = compressed
+			compressedLen = int64(len(compressed))
+		} else {
+			streamEnc = decision.Encoding
+			remBody = spec.body
+		}
+	} else if !bodyEOF {
+		remBody = spec.body
+	}
+
+	var status int
+	if spec.isErrorDoc {
+		writeWebsiteErrorDocHeaders(rc.w, spec.obj, decision, compressedLen)
+		status = spec.errorStatus
+	} else {
+		status = writeWebsiteObjectHeaders(rc.w, spec.obj, spec.contentRange, decision, compressedLen)
+		rc.setExpirationHeader(spec.bucket, spec.obj, nil, false)
+	}
 	rc.w.WriteHeader(status)
 
-	var remBody io.Reader
-	if !bodyEOF {
-		remBody = out.Body
+	var readErr, writeErr error
+	if streamEnc != "" {
+		readErr, writeErr = streamCompressedObjectBodyWithIdleTimeout(rc.w, streamEnc, payload, remBody, wh.cfg.IdleTimeout)
+	} else {
+		readErr, writeErr = streamObjectBodyWithIdleTimeout(rc.w, payload, remBody, wh.cfg.IdleTimeout)
 	}
-	readErr, writeErr := streamObjectBodyWithIdleTimeout(rc.w, firstChunk, remBody, rc.h.cfg.IdleTimeout)
 	if readErr != nil {
-		if rc.h.cfg.Logger != nil {
-			rc.h.cfg.Logger.WarnContext(rc.ctx(), "website get object stream read failed",
+		if wh.cfg.Logger != nil {
+			wh.cfg.Logger.WarnContext(rc.ctx(), "website get object stream read failed",
 				"request_id", rc.reqID,
-				"bucket", bkt.Name,
+				"bucket", spec.bucket.Name,
 				"error", readErr,
 			)
 		}
 		rc.errStatusOverride = metrics.S3StatusServerError
 		panic(http.ErrAbortHandler)
 	}
-	if writeErr != nil && rc.h.cfg.Logger != nil {
-		rc.h.cfg.Logger.WarnContext(rc.ctx(), "website get object stream interrupted",
+	if writeErr != nil && !spec.isErrorDoc && wh.cfg.Logger != nil {
+		wh.cfg.Logger.WarnContext(rc.ctx(), "website get object stream interrupted",
 			"request_id", rc.reqID,
-			"bucket", bkt.Name,
+			"bucket", spec.bucket.Name,
 			"error", writeErr,
 		)
 	}
+	return nil
+}
+
+// primeWebsiteObjectBody reads up to sse.DefaultChunkSize (64 KiB) from src before
+// committing HTTP headers. When bufferUpToLimit is true (compressing objects with
+// Size <= 64 KiB), it keeps reading until io.EOF or (sse.DefaultChunkSize + 1) bytes
+// so disk-backed readers that return (n, nil) before (0, io.EOF) reliably hit the
+// buffered compression path with an exact Content-Length.
+func primeWebsiteObjectBody(src io.Reader, bufferUpToLimit bool) (first []byte, eof bool, err error) {
+	if !bufferUpToLimit {
+		return primeObjectBody(src)
+	}
+	if src == nil {
+		return nil, true, nil
+	}
+	buf := make([]byte, sse.DefaultChunkSize+1)
+	total := 0
+	for total < len(buf) {
+		n, rerr := src.Read(buf[total:])
+		total += n
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			clear(buf)
+			return nil, false, rerr
+		}
+		if total > sse.DefaultChunkSize {
+			return buf[:total], false, nil
+		}
+		if errors.Is(rerr, io.EOF) {
+			return buf[:total], true, nil
+		}
+	}
+	return buf[:total], false, nil
+}
+
+func (wh *WebsiteHandler) selectCompression(
+	r *http.Request,
+	size int64,
+	contentType string,
+	persistedContentEncoding string,
+	hasRange bool,
+) websiteCompressionDecision {
+	var hdr http.Header
+	if r != nil {
+		hdr = r.Header
+	}
+	return selectWebsiteCompression(wh.cfg.Compression, hdr, size, contentType, persistedContentEncoding, hasRange)
+}
+
+func (wh *WebsiteHandler) writeWebsiteNotModified(rc *requestContext, err error, hasRange bool) {
+	var nmErr *storage.NotModifiedError
+	if errors.As(err, &nmErr) {
+		decision := wh.selectCompression(rc.r, nmErr.Size, nmErr.ContentType, nmErr.ContentEncoding, hasRange)
+		if etag := formatWebsiteETag(nmErr.ETag, decision.Encoding != ""); etag != "" {
+			rc.w.Header().Set("ETag", etag)
+		}
+		if !nmErr.LastModified.IsZero() {
+			rc.w.Header().Set("Last-Modified", nmErr.LastModified.UTC().Format(http.TimeFormat))
+		}
+		if decision.Eligible {
+			addVaryToken(rc.w.Header(), "Accept-Encoding")
+		}
+		if nmErr.CacheControl != "" {
+			rc.w.Header().Set("Cache-Control", nmErr.CacheControl)
+		}
+		if nmErr.Expires != "" {
+			rc.w.Header().Set("Expires", nmErr.Expires)
+		}
+	}
+	rc.w.WriteHeader(http.StatusNotModified)
 }
 
 func (wh *WebsiteHandler) handleLookupError(
@@ -311,19 +462,11 @@ func (wh *WebsiteHandler) handleLookupError(
 	cfg *storage.WebsiteConfig,
 	reqKey, rawQuery, suffix string,
 	canRedirectDir bool,
+	hasRange bool,
 	err error,
 ) {
 	if errors.Is(err, storage.ErrNotModified) {
-		var nmErr *storage.NotModifiedError
-		if errors.As(err, &nmErr) {
-			if etag := QuoteETag(nmErr.ETag); etag != "" {
-				rc.w.Header().Set("ETag", etag)
-			}
-			if !nmErr.LastModified.IsZero() {
-				rc.w.Header().Set("Last-Modified", nmErr.LastModified.UTC().Format(http.TimeFormat))
-			}
-		}
-		rc.w.WriteHeader(http.StatusNotModified)
+		wh.writeWebsiteNotModified(rc, err, hasRange)
 		return
 	}
 	if errors.Is(err, storage.ErrPreconditionFailed) {
@@ -401,7 +544,8 @@ func (wh *WebsiteHandler) tryServeErrorDocument(rc *requestContext, bkt storage.
 		if err != nil {
 			return false
 		}
-		writeWebsiteErrorDocHeaders(rc.w, obj)
+		decision := wh.selectCompression(rc.r, obj.Size, obj.ContentType, obj.ContentEncoding, false)
+		writeWebsiteErrorDocHeaders(rc.w, obj, decision, -1)
 		rc.w.WriteHeader(status)
 		return true
 	}
@@ -417,53 +561,81 @@ func (wh *WebsiteHandler) tryServeErrorDocument(rc *requestContext, bkt storage.
 		defer func() { _ = out.Body.Close() }()
 	}
 
-	firstChunk, bodyEOF, err := primeObjectBody(out.Body)
-	if err != nil {
-		return false
-	}
-	defer clear(firstChunk)
-
-	writeWebsiteErrorDocHeaders(rc.w, out.Object)
-	rc.w.WriteHeader(status)
-
-	var remBody io.Reader
-	if !bodyEOF {
-		remBody = out.Body
-	}
-	readErr, _ := streamObjectBodyWithIdleTimeout(rc.w, firstChunk, remBody, rc.h.cfg.IdleTimeout)
-	if readErr != nil {
-		rc.errStatusOverride = metrics.S3StatusServerError
-		panic(http.ErrAbortHandler)
-	}
-	return true
+	return wh.serveWebsiteObjectBody(rc, websiteBodySpec{
+		bucket:      bkt,
+		obj:         out.Object,
+		body:        out.Body,
+		isErrorDoc:  true,
+		errorStatus: status,
+	}) == nil
 }
 
-func writeWebsiteObjectHeaders(w http.ResponseWriter, obj storage.Object, resolvedRange *storage.ResolvedRange) int {
+func writeWebsiteObjectHeaders(
+	w http.ResponseWriter,
+	obj storage.Object,
+	resolvedRange *storage.ResolvedRange,
+	decision websiteCompressionDecision,
+	compressedLen int64,
+) int {
 	h := w.Header()
 	h.Set("Content-Type", storage.NormalizeContentType(obj.ContentType))
-	h.Set("ETag", QuoteETag(obj.ETag))
+	if etag := formatWebsiteETag(obj.ETag, decision.Encoding != ""); etag != "" {
+		h.Set("ETag", etag)
+	}
 	h.Set("Last-Modified", obj.UpdatedAt.UTC().Format(http.TimeFormat))
 	h.Set("Accept-Ranges", "bytes")
 	writePersistedObjectHTTPHeaders(h, obj)
 	writeUserMetadataHeaders(h, obj.UserMetadata)
 	writeObjectSSEResponseHeaders(h, obj)
+	applyWebsiteCompressionHeaders(h, decision, obj.Size, resolvedRange, compressedLen)
 
 	if resolvedRange != nil {
 		h.Set("Content-Range", resolvedRange.ContentRangeHeader())
-		h.Set("Content-Length", strconv.FormatInt(resolvedRange.Length, 10))
 		return http.StatusPartialContent
 	}
-	h.Set("Content-Length", strconv.FormatInt(obj.Size, 10))
 	return http.StatusOK
 }
 
-func writeWebsiteErrorDocHeaders(w http.ResponseWriter, obj storage.Object) {
+func writeWebsiteErrorDocHeaders(
+	w http.ResponseWriter,
+	obj storage.Object,
+	decision websiteCompressionDecision,
+	compressedLen int64,
+) {
 	h := w.Header()
 	h.Set("Content-Type", storage.NormalizeContentType(obj.ContentType))
-	h.Set("ETag", QuoteETag(obj.ETag))
+	if etag := formatWebsiteETag(obj.ETag, decision.Encoding != ""); etag != "" {
+		h.Set("ETag", etag)
+	}
 	h.Set("Last-Modified", obj.UpdatedAt.UTC().Format(http.TimeFormat))
 	writePersistedObjectHTTPHeaders(h, obj)
-	h.Set("Content-Length", strconv.FormatInt(obj.Size, 10))
+	applyWebsiteCompressionHeaders(h, decision, obj.Size, nil, compressedLen)
+}
+
+func applyWebsiteCompressionHeaders(
+	h http.Header,
+	decision websiteCompressionDecision,
+	objSize int64,
+	resolvedRange *storage.ResolvedRange,
+	compressedLen int64,
+) {
+	if decision.Eligible {
+		addVaryToken(h, "Accept-Encoding")
+	}
+	if resolvedRange != nil {
+		h.Set("Content-Length", strconv.FormatInt(resolvedRange.Length, 10))
+		return
+	}
+	if decision.Encoding != "" {
+		h.Set("Content-Encoding", decision.Encoding)
+		if compressedLen >= 0 {
+			h.Set("Content-Length", strconv.FormatInt(compressedLen, 10))
+		} else {
+			h.Del("Content-Length")
+		}
+		return
+	}
+	h.Set("Content-Length", strconv.FormatInt(objSize, 10))
 }
 
 func (wh *WebsiteHandler) matchRoutingRules(
@@ -553,8 +725,8 @@ func encodeWebsiteRedirectKey(newKey string) (encoded string, hasQueryOrFrag boo
 }
 
 func (wh *WebsiteHandler) requestScheme(r *http.Request) string {
-	if wh != nil && wh.h != nil && wh.h.cfg.RequestScheme != nil {
-		if s := wh.h.cfg.RequestScheme(r); s == "http" || s == "https" {
+	if wh != nil && wh.cfg.RequestScheme != nil {
+		if s := wh.cfg.RequestScheme(r); s == "http" || s == "https" {
 			return s
 		}
 	}

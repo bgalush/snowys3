@@ -28,34 +28,36 @@ import (
 )
 
 const (
-	DefaultListenAddr                      = "127.0.0.1:9000"
-	DefaultWorkerConcurrency               = 4
-	DefaultMemoryMaxBytes                  = "512MiB"
-	DefaultDiskMaxBytes                    = "0"
-	DefaultDiskMinFreeBytes                = "1GiB"
-	DefaultBucketMaxBytes                  = "0"
-	DefaultBucketMaxObjects          int64 = 0
-	DefaultMultipartTTL                    = "168h"
-	DefaultScrubberInterval                = "24h"
-	DefaultScrubberBudget                  = "100MiB/min"
-	DefaultBackupInterval                  = "24h"
-	DefaultBackupRetention                 = 7
-	DefaultLifecycleInterval               = "1h"
-	DefaultLogLevel                        = "info"
-	DefaultAuditMode                       = string(audit.ModeBestEffort)
-	DefaultAuditLogMaxSize                 = "100MiB"
-	DefaultAuditLogMaxBackups              = audit.DefaultMaxBackups
-	DefaultAuditLogMaxAge                  = "30d"
-	DefaultAuditLogCompress                = true
-	DefaultAuditRedactPII                  = string(audit.RedactNone)
-	DefaultWebhookTimeout                  = "10s"
-	DefaultWebhookQueueSize                = notifications.DefaultQueueSize
-	DefaultWebhookConcurrency              = notifications.DefaultConcurrency
-	DefaultAuditWebhookBatchSize           = audit.DefaultWebhookBatchSize
-	DefaultAuditWebhookFlushInterval       = "2s"
-	DefaultHSTSMaxAge                int64 = 31536000
-	DefaultShutdownTimeout                 = "10s"
-	DefaultShutdownBackupTimeout           = "10s"
+	DefaultListenAddr                       = "127.0.0.1:9000"
+	DefaultWorkerConcurrency                = 4
+	DefaultMemoryMaxBytes                   = "512MiB"
+	DefaultDiskMaxBytes                     = "0"
+	DefaultDiskMinFreeBytes                 = "1GiB"
+	DefaultBucketMaxBytes                   = "0"
+	DefaultBucketMaxObjects           int64 = 0
+	DefaultMultipartTTL                     = "168h"
+	DefaultScrubberInterval                 = "24h"
+	DefaultScrubberBudget                   = "100MiB/min"
+	DefaultBackupInterval                   = "24h"
+	DefaultBackupRetention                  = 7
+	DefaultLifecycleInterval                = "1h"
+	DefaultLogLevel                         = "info"
+	DefaultAuditMode                        = string(audit.ModeBestEffort)
+	DefaultAuditLogMaxSize                  = "100MiB"
+	DefaultAuditLogMaxBackups               = audit.DefaultMaxBackups
+	DefaultAuditLogMaxAge                   = "30d"
+	DefaultAuditLogCompress                 = true
+	DefaultAuditRedactPII                   = string(audit.RedactNone)
+	DefaultWebhookTimeout                   = "10s"
+	DefaultWebhookQueueSize                 = notifications.DefaultQueueSize
+	DefaultWebhookConcurrency               = notifications.DefaultConcurrency
+	DefaultAuditWebhookBatchSize            = audit.DefaultWebhookBatchSize
+	DefaultAuditWebhookFlushInterval        = "2s"
+	DefaultHSTSMaxAge                 int64 = 31536000
+	DefaultShutdownTimeout                  = "10s"
+	DefaultShutdownBackupTimeout            = "10s"
+	DefaultWebsiteCompression               = server.DefaultWebsiteCompression
+	DefaultWebsiteCompressionMinBytes       = "1KiB"
 )
 
 // ServeConfig holds the fully resolved and validated configuration for `snowy serve`.
@@ -129,6 +131,8 @@ type serveFlagValues struct {
 	s3Domain                   string
 	websiteDomain              string
 	websiteCustomDomains       string
+	websiteCompression         string
+	websiteCompressionMinBytes string
 	publicURL                  string
 	allowedHosts               string
 	trustedProxies             string
@@ -204,6 +208,8 @@ func (f *serveFlagValues) bind(fs *pflag.FlagSet) {
 	fs.StringVar(&f.s3Domain, "s3-domain", "", "Base domain for virtual-hosted-style S3 requests (SNOWY_SERVER_S3_DOMAIN)")
 	fs.StringVar(&f.websiteDomain, "website-domain", "", "Base domain for <bucket>.<website-domain> Static Website Hosting (SNOWY_SERVER_WEBSITE_DOMAIN)")
 	fs.StringVar(&f.websiteCustomDomains, "website-custom-domains", "", "Comma-separated exact-FQDN hostnames authorized for Static Website Hosting (SNOWY_SERVER_WEBSITE_CUSTOM_DOMAINS)")
+	fs.StringVar(&f.websiteCompression, "website-compression", DefaultWebsiteCompression, "Static Website Hosting response compression: ordered subset of zstd, gzip, or off (SNOWY_SERVER_WEBSITE_COMPRESSION)")
+	fs.StringVar(&f.websiteCompressionMinBytes, "website-compression-min-bytes", DefaultWebsiteCompressionMinBytes, "Minimum uncompressed object size eligible for Static Website Hosting compression (SNOWY_SERVER_WEBSITE_COMPRESSION_MIN_BYTES)")
 	fs.StringVar(&f.publicURL, "public-url", "", "Explicit external base URL (SNOWY_SERVER_PUBLIC_URL)")
 	fs.StringVar(&f.allowedHosts, "allowed-hosts", "", "Comma-separated additional trusted Control-Plane hostnames (SNOWY_SERVER_ALLOWED_HOSTS)")
 	fs.StringVar(&f.trustedProxies, "trusted-proxies", strings.Join(bootstrap.DefaultTrustedProxies(), ","), "Comma-separated trusted proxy CIDRs/IPs (SNOWY_SERVER_TRUSTED_PROXIES)")
@@ -302,6 +308,8 @@ var serveFlagSections = []serveFlagSection{
 			"s3-domain",
 			"website-domain",
 			"website-custom-domains",
+			"website-compression",
+			"website-compression-min-bytes",
 			"public-url",
 			"allowed-hosts",
 			"trusted-proxies",
@@ -406,6 +414,8 @@ func ResolveServeConfigFromFlags(fs *pflag.FlagSet, lookup func(string) (string,
 		s3Domain:                   str("s3-domain"),
 		websiteDomain:              str("website-domain"),
 		websiteCustomDomains:       str("website-custom-domains"),
+		websiteCompression:         str("website-compression"),
+		websiteCompressionMinBytes: str("website-compression-min-bytes"),
 		publicURL:                  str("public-url"),
 		allowedHosts:               str("allowed-hosts"),
 		trustedProxies:             str("trusted-proxies"),
@@ -798,6 +808,11 @@ func (r *serveFlagResolver) resolveNetworkAndTLSFlags(flags *serveFlagValues) {
 	cfg.HTTP.WebsiteDomain = normWebDomain
 	cfg.HTTP.WebsiteCustomDomains = normCustomDomains
 
+	r.resolveWebsiteCompressionFlags(flags)
+	if r.err != nil {
+		return
+	}
+
 	if rawAllowed, _ := r.stringVal("allowed-hosts", "SNOWY_SERVER_ALLOWED_HOSTS", flags.allowedHosts, "", false); r.err != nil {
 		return
 	} else if rawAllowed != "" {
@@ -832,6 +847,44 @@ func (r *serveFlagResolver) resolveNetworkAndTLSFlags(flags *serveFlagValues) {
 	cfg.HTTP.HSTSMaxAge = &hstsMaxAge
 	cfg.HTTP.ShutdownTimeout = r.durationVal("shutdown-timeout", "SNOWY_SERVER_SHUTDOWN_TIMEOUT", flags.shutdownTimeout, DefaultShutdownTimeout, true)
 	cfg.HTTP.ShutdownBackupTimeout = r.durationVal("shutdown-backup-timeout", "SNOWY_SERVER_SHUTDOWN_BACKUP_TIMEOUT", flags.shutdownBackupTimeout, DefaultShutdownBackupTimeout, true)
+}
+
+func (r *serveFlagResolver) resolveWebsiteCompressionFlags(flags *serveFlagValues) {
+	if r.err != nil {
+		return
+	}
+
+	rawEncodings := DefaultWebsiteCompression
+	if r.fs.Changed("website-compression") {
+		rawEncodings = flags.websiteCompression
+	} else if v, ok := r.lookup("SNOWY_SERVER_WEBSITE_COMPRESSION"); ok {
+		rawEncodings = v
+	}
+	parsedEncodings, err := server.ParseWebsiteCompressionEncodings(rawEncodings)
+	if err != nil {
+		r.err = err
+		return
+	}
+
+	rawMinBytes := DefaultWebsiteCompressionMinBytes
+	if r.fs.Changed("website-compression-min-bytes") {
+		rawMinBytes = flags.websiteCompressionMinBytes
+	} else if v, ok := r.lookup("SNOWY_SERVER_WEBSITE_COMPRESSION_MIN_BYTES"); ok {
+		rawMinBytes = v
+	}
+	parsedMinBytes, err := ParseByteSize(rawMinBytes)
+	if err != nil {
+		r.err = fmt.Errorf("invalid website-compression-min-bytes %q: %w", rawMinBytes, err)
+		return
+	}
+
+	encodings, minBytes, err := server.ValidateWebsiteCompressionConfig(parsedEncodings, &parsedMinBytes)
+	if err != nil {
+		r.err = err
+		return
+	}
+	r.cfg.HTTP.WebsiteCompression = encodings
+	r.cfg.HTTP.WebsiteCompressionMinBytes = &minBytes
 }
 
 func (r *serveFlagResolver) resolveLoggingAndAuditFlags(flags *serveFlagValues) {

@@ -116,6 +116,8 @@ All flags below apply to `snowy serve`:
 | `--s3-domain` | `SNOWY_SERVER_S3_DOMAIN` | *(unset)* | Base domain for virtual-hosted-style S3 requests |
 | `--website-domain` | `SNOWY_SERVER_WEBSITE_DOMAIN` | *(unset)* | Base domain for &lt;bucket&gt;.&lt;website-domain&gt; Static Website Hosting |
 | `--website-custom-domains` | `SNOWY_SERVER_WEBSITE_CUSTOM_DOMAINS` | *(unset)* | Comma-separated exact-FQDN hostnames authorized for Static Website Hosting |
+| `--website-compression` | `SNOWY_SERVER_WEBSITE_COMPRESSION` | `zstd,gzip` | Static Website Hosting response compression: ordered subset of zstd, gzip, or off |
+| `--website-compression-min-bytes` | `SNOWY_SERVER_WEBSITE_COMPRESSION_MIN_BYTES` | `1KiB` | Minimum uncompressed object size eligible for Static Website Hosting compression |
 | `--public-url` | `SNOWY_SERVER_PUBLIC_URL` | *(unset)* | Explicit external base URL |
 | `--allowed-hosts` | `SNOWY_SERVER_ALLOWED_HOSTS` | *(unset)* | Comma-separated additional trusted Control-Plane hostnames |
 | `--trusted-proxies` | `SNOWY_SERVER_TRUSTED_PROXIES` | `127.0.0.1/8,::1/128` | Comma-separated trusted proxy CIDRs/IPs |
