@@ -1,0 +1,61 @@
+{{/* Sticky sub-bar for narrow viewports (< 1280px): persistent Menu toggle (< 768px), Breadcrumbs, and TOC popover */}}
+{{- $toc := .Params.toc | default true -}}
+{{- $onThisPage := (T "onThisPage") | default "On this page" -}}
+{{- $headingData := partial "utils/headings.html" . -}}
+{{- $headings := index $headingData "headings" -}}
+{{- $hasHeadings := false -}}
+{{- range $headings -}}
+  {{- if .Headings -}}{{- $hasHeadings = true -}}{{- end -}}
+{{- end -}}
+
+<div class="hl-subbar hx:print:hidden">
+  <div class="hl-subbar-inner">
+    <div class="hl-subbar-left">
+      <button
+        type="button"
+        class="hl-subbar-menu-btn"
+        data-hl-sidebar-toggle
+        aria-controls="hl-docs-sidebar"
+        aria-expanded="false"
+        aria-label="Toggle navigation menu"
+      >
+        <svg class="hl-menu-icon-closed" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+        <svg class="hl-menu-icon-open" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        <span>Menu</span>
+      </button>
+
+      {{- if (default true .Params.breadcrumbs) -}}
+        <nav class="hl-subbar-crumbs" aria-label="Breadcrumb">
+          {{- range .Ancestors.Reverse }}
+            {{- if not .IsHome }}
+              <a href="{{ .RelPermalink }}" class="hl-subbar-crumb-link">{{- partial "utils/title" . -}}</a>
+              <svg class="hl-subbar-crumb-sep" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+            {{- end -}}
+          {{- end -}}
+          <span class="hl-subbar-crumb-current">{{- partial "utils/title" . -}}</span>
+        </nav>
+      {{- end -}}
+    </div>
+
+    {{- if and $toc $hasHeadings -}}
+      <details class="hl-subbar-toc" data-hl-mobile-toc>
+        <summary class="hl-subbar-toc-trigger">
+          <span>{{ $onThisPage }}</span>
+          <svg class="hl-subbar-toc-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <div class="hl-subbar-toc-panel hextra-scrollbar" role="region" aria-label="{{ $onThisPage }}">
+          <div class="hl-toc-track-wrap" data-hl-toc-track>
+            <div class="hl-toc-rail" aria-hidden="true"></div>
+            <div class="hl-toc-progress" aria-hidden="true"></div>
+            <div class="hl-toc-thumb" aria-hidden="true"></div>
+            {{- range $headings -}}
+              <ul class="hl-toc-list">
+                {{- with .Headings -}}{{- partial "hl-toc-items.html" (dict "headings" . "level" 0) -}}{{- end -}}
+              </ul>
+            {{- end -}}
+          </div>
+        </div>
+      </details>
+    {{- end -}}
+  </div>
+</div>

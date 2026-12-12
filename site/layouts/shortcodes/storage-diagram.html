@@ -1,0 +1,88 @@
+{{- $backend := .Get 0 | default "cas" | lower -}}
+{{- $configs := dict
+  "cas" (dict
+    "title" "Content-Addressable Storage"
+    "aria" "Content-addressable storage interactive diagram"
+    "partial" "diagrams/cas.html"
+    "steps" (slice
+      (dict "label" "Stream & Hash" "caption" "Upload streams into `cas/staging/` while computing SHA-256, MD5 ETag, and optional CRC checksums in one pass.")
+      (dict "label" "Commit Immutable Blob" "caption" "Staged file flushes to disk and renames atomically to read-only `cas/blobs/{aa}/{sha256}` (0400); SQLite maps the object key to its digest.")
+      (dict "label" "Cross-Bucket Dedup" "caption" "A second bucket uploading identical unencrypted bytes links to the same physical blob at zero extra disk cost; encrypted uploads hash ciphertext and never deduplicate.")
+      (dict "label" "Zero-Copy Multipart & Copy" "caption" "Multipart completion and CopyObject write an ordered manifest in SQLite referencing existing blobs without copying or re-reading bytes on disk.")
+    )
+  )
+  "filetree" (dict
+    "title" "Filetree POSIX Folders"
+    "aria" "Filetree POSIX storage interactive diagram"
+    "partial" "diagrams/filetree.html"
+    "steps" (slice
+      (dict "label" "Per-Bucket Staging" "caption" "In-flight uploads stream into hidden `buckets/{bucket}/.snowy-staging/` on the bucket's own volume, staying invisible to S3 listings.")
+      (dict "label" "Atomic Commit" "caption" "Flushed files rename atomically to plain POSIX paths at `buckets/{bucket}/{key}` while tags, checksums, and headers stay in SQLite with zero sidecar files.")
+      (dict "label" "Direct Access & Live Sync" "caption" "External tools like SMB, NFS, `rsync`, and `restic` access plain files directly; `snowy bucket scan run` or `--watch` indexes out-of-band edits into SQLite.")
+    )
+  )
+  "memory" (dict
+    "title" "In-Memory CAS"
+    "aria" "In-memory CAS storage interactive diagram"
+    "partial" "diagrams/memory.html"
+    "steps" (slice
+      (dict "label" "RAM-Backed Blobs" "caption" "Memory buckets run the same content-addressed deduplication and manifest engine in RAM under `--memory-max-bytes` (512 MiB default).")
+      (dict "label" "Full Feature Parity" "caption" "Supports versioning, Object Lock, SSE-S3 and SSE-C encryption, checksums, tags, and lifecycle rules—matching CAS semantics without disk I/O.")
+      (dict "label" "Restart Behavior" "caption" "On restart or after `snowy restore`, object bytes reset cleanly to empty while bucket definitions and policies remain persisted in SQLite.")
+    )
+  )
+-}}
+{{- $cfg := index $configs $backend -}}
+{{- if not $cfg -}}
+  {{- errorf "storage-diagram shortcode: unknown backend %q (expected cas, filetree, or memory)" $backend -}}
+{{- end -}}
+
+{{- $idx := add (.Page.Scratch.Get "hl-sdiag-count" | default 0) 1 -}}
+{{- .Page.Scratch.Set "hl-sdiag-count" $idx -}}
+{{- $uid := printf "hl-sdiag-%s-%d" $backend $idx -}}
+{{- $total := len $cfg.steps -}}
+
+{{- if not (.Page.Scratch.Get "hl-sdiag-js") -}}
+  {{- .Page.Scratch.Set "hl-sdiag-js" true -}}
+  {{- $js := resources.Get "js/storage-diagram.js" | minify | fingerprint -}}
+  <script defer src="{{ $js.RelPermalink }}" integrity="{{ $js.Data.Integrity }}"></script>
+{{- end -}}
+
+<figure class="hl-sdiag" id="{{ $uid }}" data-backend="{{ $backend }}" data-step="1" data-total="{{ $total }}" role="region" aria-label="{{ $cfg.aria }}" tabindex="0">
+  <div class="hl-sdiag-header">
+    <div class="hl-sdiag-heading">
+      <span class="hl-sdiag-badge">{{ $backend }}</span>
+      <span class="hl-sdiag-title">{{ $cfg.title }}</span>
+    </div>
+    <div class="hl-sdiag-controls">
+      <span class="hl-sdiag-counter" aria-live="off">1 / {{ $total }}</span>
+      <button type="button" class="hl-sdiag-btn hl-sdiag-btn-icon" data-action="prev" aria-label="Previous step" title="Previous step">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+      </button>
+      <button type="button" class="hl-sdiag-btn" data-action="play" data-playing="false" aria-pressed="false" aria-label="Play walkthrough">
+        <svg data-icon="play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+        <svg data-icon="pause" style="display:none" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+        <span data-play-label>Play</span>
+      </button>
+      <button type="button" class="hl-sdiag-btn hl-sdiag-btn-icon" data-action="next" aria-label="Next step" title="Next step">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+      </button>
+    </div>
+  </div>
+  <div class="hl-sdiag-stage">
+    {{- partial $cfg.partial . -}}
+  </div>
+  <div class="hl-sdiag-steps" role="group" aria-label="Diagram steps">
+    {{- range $i, $step := $cfg.steps -}}
+      <button type="button" class="hl-sdiag-pill" aria-pressed="{{ if eq $i 0 }}true{{ else }}false{{ end }}">
+        <span class="hl-sdiag-pill-num">{{ add $i 1 }}</span>
+        <span class="hl-sdiag-pill-label">{{ $step.label }}</span>
+      </button>
+    {{- end -}}
+  </div>
+  <figcaption class="hl-sdiag-caption-bar">
+    {{- range $i, $step := $cfg.steps -}}
+      <p class="hl-sdiag-caption-item" data-active="{{ if eq $i 0 }}true{{ else }}false{{ end }}">{{ $step.caption | markdownify }}</p>
+    {{- end -}}
+  </figcaption>
+</figure>

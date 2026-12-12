@@ -1,0 +1,164 @@
+/* ==========================================================================
+   Global Shell — Body, Navbar, Search, Theme Toggle & Focus Accessibility
+   ========================================================================== */
+
+body {
+  background-color: var(--hl-surface);
+  color: var(--hl-on-surface);
+  font-family: var(--hl-font-sans);
+  font-feature-settings: "tnum" 1;
+}
+
+/* Consistent keyboard focus indicators across custom interactive controls */
+.hl-btn:focus-visible,
+.hl-hero-icon-link:focus-visible,
+.hl-code-copy:focus-visible,
+.hl-subbar-menu-btn:focus-visible,
+.hl-subbar-toc-trigger:focus-visible,
+.hl-pager-link:focus-visible,
+.hl-toc-action:focus-visible,
+.hl-inline-link:focus-visible {
+  outline: 2px solid var(--hl-primary);
+  outline-offset: 2px;
+}
+
+/* Navbar: crisp architectural 1px border, zero drop shadow */
+.hextra-nav-container {
+  z-index: var(--hl-z-nav) !important;
+}
+
+/* On docs pages, the persistent Menu button in .hl-subbar replaces the navbar hamburger */
+body:has(.hl-docs-shell) .hextra-hamburger-menu {
+  display: none !important;
+}
+
+/* Home page: hide the global Hextra header completely */
+body:has(.hl-landing) .hextra-nav-container {
+  display: none !important;
+}
+
+.hextra-nav-container-blur {
+  background-color: var(--hl-bg-nav) !important;
+  box-shadow: none !important;
+  border-bottom: 1px solid var(--hl-outline-variant);
+}
+
+.hl-nav-logo {
+  align-items: baseline;
+  gap: 0.25rem;
+}
+
+.hl-nav-brand {
+  font-family: var(--hl-font-display);
+  font-size: 1.375rem;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  margin-right: 0;
+}
+
+.hl-nav-version {
+  font-family: var(--hl-font-mono);
+  font-size: 0.68rem;
+  font-weight: 400;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--hl-on-surface-variant);
+  opacity: 0.78;
+  vertical-align: sub;
+  position: relative;
+  bottom: -0.15em;
+}
+
+/* Search trigger & modal */
+.hextra-search-trigger {
+  background-color: transparent !important;
+  border: 0 !important;
+  border-radius: 4px !important;
+  color: var(--hl-on-surface-variant) !important;
+}
+
+.hextra-search-trigger:hover {
+  background-color: var(--hl-surface-container) !important;
+  color: var(--hl-on-surface) !important;
+}
+
+@media (min-width: 768px) {
+  .hextra-search-trigger {
+    background-color: var(--hl-surface-low) !important;
+    border: 1px solid var(--hl-outline-variant) !important;
+  }
+}
+
+.hl-search-trigger-kbd {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.25rem;
+  padding: 0.05rem 0.35rem;
+  font-family: var(--hl-font-mono);
+  font-size: 0.7rem;
+  font-weight: 500;
+  line-height: 1.15;
+  user-select: none;
+  background-color: var(--hl-bg-control);
+  border: 1px solid var(--hl-outline-variant);
+  border-radius: 3px;
+  color: var(--hl-on-surface-variant);
+}
+
+@media (min-width: 768px) {
+  .hl-search-trigger-kbd {
+    display: inline-flex;
+  }
+}
+
+.hextra-search-input-kbd {
+  font-family: var(--hl-font-mono) !important;
+  background-color: var(--hl-bg-panel) !important;
+  border: 1px solid var(--hl-outline-variant) !important;
+  border-radius: 3px !important;
+  color: var(--hl-on-surface-variant) !important;
+}
+
+.hextra-search-dialog {
+  background-color: var(--hl-bg-elevated) !important;
+  border: 1px solid var(--hl-outline-variant) !important;
+  border-radius: 6px !important;
+  box-shadow: var(--hl-shadow-dialog) !important;
+  color: var(--hl-on-surface) !important;
+}
+
+.hextra-search-input-wrapper {
+  background-color: transparent !important;
+  border-bottom-color: var(--hl-outline-variant) !important;
+}
+
+.hextra-search-input-icon {
+  color: var(--hl-on-surface-variant) !important;
+}
+
+.hextra-search-input {
+  background-color: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  color: var(--hl-on-surface) !important;
+}
+
+.hextra-search-input::placeholder {
+  color: var(--hl-on-surface-variant) !important;
+  opacity: 0.75;
+}
+
+.hextra-search-match {
+  color: var(--hl-primary) !important;
+}
+
+/* Theme toggle dropdown */
+.hextra-theme-toggle-options {
+  background-color: var(--hl-bg-elevated) !important;
+  border: 1px solid var(--hl-outline-variant) !important;
+  border-radius: 4px !important;
+  box-shadow: none !important;
+}

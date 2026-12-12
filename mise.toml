@@ -58,6 +58,14 @@ run = "lefthook install"
 description = "Validate all OpenSpec specifications and changes in strict mode"
 run = "openspec validate --all --strict"
 
+[tasks."docs:gen"]
+description = "Regenerate Reference and Prometheus metrics documentation blocks"
+run = "go run ./cmd/docgen"
+
+[tasks."docs:check"]
+description = "Verify generated Reference and Prometheus metrics documentation is up to date"
+run = "go run ./cmd/docgen --check"
+
 [tasks."docs:build"]
 description = "Build Hugo documentation site"
 dir = "site"
@@ -128,8 +136,8 @@ env = { PYTHONPATH = "tests/conformance", STORAGE_BACKEND = "filetree" }
 run = "python3 -m snowy_conformance ceph"
 
 [tasks.check]
-description = "Run all Go & Python formatting, static analysis, lint, spec, test, and build checks"
-depends = ["fmt:check", "vet", "lint", "py:check", "spec:validate", "test", "build"]
+description = "Run all Go & Python formatting, static analysis, lint, docs, spec, test, and build checks"
+depends = ["fmt:check", "vet", "lint", "docs:check", "py:check", "spec:validate", "test", "build"]
 
 [tasks.clean]
 description = "Remove build artifacts"

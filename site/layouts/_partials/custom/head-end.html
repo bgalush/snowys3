@@ -1,0 +1,19 @@
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Brygada+1918:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600;1,700&family=Instrument+Sans:wght@400;500;600;700&family=Red+Hat+Mono:wght@400;500&display=swap" rel="stylesheet">
+{{- $hlParts := slice
+  (resources.Get "css/hl/tokens.css")
+  (resources.Get "css/hl/shell.css")
+  (resources.Get "css/hl/docs-chrome.css")
+  (resources.Get "css/hl/docs-content.css")
+  (resources.Get "css/hl/landing.css")
+  (resources.Get "css/hl/storage-diagram.css")
+-}}
+{{- $hlCss := $hlParts | resources.Concat "css/hl.css" -}}
+{{- if hugo.IsProduction -}}
+  {{- $hlCss = $hlCss | minify | fingerprint -}}
+  <link rel="preload" href="{{ $hlCss.RelPermalink }}" as="style" integrity="{{ $hlCss.Data.Integrity }}" />
+  <link href="{{ $hlCss.RelPermalink }}" rel="stylesheet" integrity="{{ $hlCss.Data.Integrity }}" />
+{{- else -}}
+  <link href="{{ $hlCss.RelPermalink }}" rel="stylesheet" />
+{{- end -}}
