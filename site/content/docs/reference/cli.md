@@ -205,14 +205,40 @@ snowy s3 stat s3://backups/project.tar.gz -o json
 
 ## Shell completion
 
-Generate static and dynamic completions for Bash, Zsh, Fish, or PowerShell (pass `--no-descriptions` to omit candidate descriptions):
+Configure tab completion automatically for your active shell (or pass `bash`, `zsh`, `fish`, or `powershell` explicitly):
+
+```sh
+# Preview planned changes without modifying files
+snowy completion install --dry-run
+
+# Install completions for your active shell
+snowy completion install
+
+# Remove SnowyS3's managed completion block or fish completion file
+snowy completion uninstall
+```
+
+| Command | Description |
+| :--- | :--- |
+| `snowy completion install [bash\|zsh\|fish\|powershell]` | Detect the login shell from `$SHELL` (or PowerShell environment variables; pass an explicit shell if running a different interactive session) and write an idempotent managed completion block or Fish autoload file (`--dry-run`, `-f`/`--file`, `--no-descriptions`, `-o`, `-q`). |
+| `snowy completion uninstall [bash\|zsh\|fish\|powershell]` | Remove SnowyS3's managed completion block or delete its managed Fish completion file without disturbing other lines (`--dry-run`, `-f`/`--file`, `-o`, `-q`). |
+| `snowy completion <bash\|zsh\|fish\|powershell>` | Print the raw completion script to stdout for manual or declarative setups (`--no-descriptions`). |
+
+Default installation targets:
+
+- **Bash:** `~/.bashrc` on Linux/Git Bash; `~/.bash_profile` (or `~/.bashrc` when sourced from `~/.bash_profile`) on macOS.
+- **Zsh:** `$ZDOTDIR/.zshrc` when `ZDOTDIR` is set, otherwise `~/.zshrc` (initializes `compinit` only if not already loaded).
+- **Fish:** `$XDG_CONFIG_HOME/fish/completions/snowy.fish` (default `~/.config/fish/completions/snowy.fish`), autoloaded lazily without editing `config.fish`.
+- **PowerShell:** `Documents\PowerShell\Microsoft.PowerShell_profile.ps1` (or `WindowsPowerShell` for PowerShell 5.1) on Windows, and `$XDG_CONFIG_HOME/powershell/Microsoft.PowerShell_profile.ps1` on macOS and Linux.
+
+For manual or declarative environments (such as Nix or Home Manager), generate and load the raw completion script directly:
 
 ```sh
 # Bash
-source <(snowy completion bash)
+eval "$(snowy completion bash)"
 
 # Zsh (ensure compinit is enabled)
-snowy completion zsh > "${fpath[1]}/_snowy"
+eval "$(snowy completion zsh)"
 
 # Fish
 snowy completion fish | source

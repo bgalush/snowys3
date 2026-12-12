@@ -25,6 +25,49 @@ stdout 'Register-ArgumentCompleter'
 ! snowy completion invalid-shell
 stderr 'unsupported shell|invalid argument'
 
+# Verify completion install/uninstall boundary, dry-run, idempotency, and uninstall.
+snowy completion install --help
+! stdout '--addr'
+! stdout '--token'
+! stdout '--data-dir'
+stdout '--dry-run'
+stdout '--file'
+
+env SHELL=/bin/zsh
+snowy completion install --dry-run
+stdout 'SHELL\s+zsh'
+stdout 'STATUS\s+installed'
+stdout 'DRY_RUN\s+true'
+stdout '# >>> snowy completion >>>'
+! exists $HOME/.zshrc
+
+snowy completion install -o json
+stdout '"shell": "zsh"'
+stdout '"status": "installed"'
+stdout '"changed": true'
+exists $HOME/.zshrc
+grep '# >>> snowy completion >>>' $HOME/.zshrc
+grep 'snowy completion zsh' $HOME/.zshrc
+
+snowy completion install -o json
+stdout '"status": "unchanged"'
+stdout '"changed": false'
+
+snowy completion uninstall -o json
+stdout '"status": "uninstalled"'
+stdout '"changed": true'
+! grep '# >>> snowy completion >>>' $HOME/.zshrc
+
+snowy completion install fish -o json
+stdout '"shell": "fish"'
+stdout '"status": "installed"'
+exists $XDG_CONFIG_HOME/fish/completions/snowy.fish
+
+snowy completion uninstall fish -o json
+stdout '"status": "uninstalled"'
+stdout '"removed_file": true'
+! exists $XDG_CONFIG_HOME/fish/completions/snowy.fish
+
 snowy serve --help
 ! stdout '--addr'
 ! stdout '--token'
