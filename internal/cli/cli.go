@@ -312,7 +312,7 @@ func newServeCmd() *cobra.Command {
 
 func registerServeFlagCompletions(cmd *cobra.Command) {
 	_ = cmd.RegisterFlagCompletionFunc("default-bucket-type", completeBucketTypes)
-	_ = cmd.RegisterFlagCompletionFunc("website-compression", completeEnum("zstd,gzip", "zstd", "gzip", "off"))
+	_ = cmd.RegisterFlagCompletionFunc("website-compression", completeEnum("zstd,gzip", "gzip,zstd", "zstd", "gzip", "off"))
 	_ = cmd.RegisterFlagCompletionFunc("log-level", completeLogLevels)
 	_ = cmd.RegisterFlagCompletionFunc("log-format", completeLogFormats)
 	_ = cmd.RegisterFlagCompletionFunc("audit-level", completeAuditLevels)

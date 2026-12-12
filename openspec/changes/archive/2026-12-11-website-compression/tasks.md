@@ -17,8 +17,8 @@
 
 ## 4. End-to-End Integration and Full Verification
 
-- [ ] 4.1 Add Static Website Hosting compression integration tests in `tests/integration/website_test.go` covering `cas`, `filetree`, and `memory` backends (with `DisableCompression: true` HTTP transport): `zstd`/`gzip` `q`-value & tie-break negotiation, buffered `<= 64 KiB` exact `Content-Length` vs streamed `> 64 KiB` chunked transfer, `HEAD`/`GET`/`304` weak `ETag` + `Vary` + `Cache-Control`/`Expires` parity, strong `If-Match` `412` on weak ETag, `SSE-S3` transparent decrypt+compress, custom `ErrorDocument` compression vs synthetic HTML non-compression, skipping pre-encoded/`Range`/small/binary objects, literal key lookup without sibling `.gz` probing, `--website-compression=off`, and S3 REST `GetObject` remaining uncompressed (`go test -race ./tests/integration -run TestWebsite`).
-- [ ] 4.2 Run the full quality gate (`mise run check`) to verify formatting, `go vet`, `golangci-lint`, strict OpenSpec validation, race tests, and `CGO_ENABLED=0` binary build all pass.
+- [x] 4.1 Add Static Website Hosting compression integration tests in `tests/integration/website_test.go` covering `cas`, `filetree`, and `memory` backends (with `DisableCompression: true` HTTP transport): `zstd`/`gzip` `q`-value & tie-break negotiation, buffered `<= 64 KiB` exact `Content-Length` vs streamed `> 64 KiB` chunked transfer, `HEAD`/`GET`/`304` weak `ETag` + `Vary` + `Cache-Control`/`Expires` parity, strong `If-Match` `412` on weak ETag, `SSE-S3` transparent decrypt+compress, custom `ErrorDocument` compression vs synthetic HTML non-compression, skipping pre-encoded/`Range`/small/binary objects, literal key lookup without sibling `.gz` probing, `--website-compression=off`, and S3 REST `GetObject` remaining uncompressed (`go test -race ./tests/integration -run TestWebsite`).
+- [x] 4.2 Run the full quality gate (`mise run check`) to verify formatting, `go vet`, `golangci-lint`, strict OpenSpec validation, race tests, and `CGO_ENABLED=0` binary build all pass.
 
 ## Workflow follow-up
 

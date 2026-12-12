@@ -252,16 +252,37 @@ func isCompressibleWebsiteMIME(contentType string) bool {
 }
 
 type acceptEncodingPrefs struct {
-	explicit    map[string]int
+	hasZstd     bool
+	zstdQ       int
+	hasGzip     bool
+	gzipQ       int
 	hasWildcard bool
 	wildcardQ   int
 	hasIdentity bool
 	identityQ   int
 }
 
+func (p *acceptEncodingPrefs) explicitQ(enc string) (int, bool) {
+	switch enc {
+	case WebsiteCompressionZstd:
+		return p.zstdQ, p.hasZstd
+	case WebsiteCompressionGzip:
+		return p.gzipQ, p.hasGzip
+	default:
+		return 0, false
+	}
+}
+
+func recordEncodingQ(has *bool, cur *int, q int) {
+	if !*has || q == 0 || (*cur > 0 && q > *cur) {
+		*has = true
+		*cur = q
+	}
+}
+
 // negotiateWebsiteEncoding implements RFC 9110 §12.5.3 Accept-Encoding negotiation
-// over all Accept-Encoding header lines without regexes. Ties are broken strictly
-// by the configured serverEncodings order.
+// over all Accept-Encoding header lines without regexes or per-request map allocations.
+// Ties are broken strictly by the configured serverEncodings order.
 func negotiateWebsiteEncoding(h http.Header, serverEncodings []string) string {
 	if len(serverEncodings) == 0 || len(h) == 0 {
 		return ""
@@ -286,7 +307,7 @@ func negotiateWebsiteEncoding(h http.Header, serverEncodings []string) string {
 	bestQ := 0
 	for _, enc := range serverEncodings {
 		q := 0
-		if eq, ok := prefs.explicit[enc]; ok {
+		if eq, ok := prefs.explicitQ(enc); ok {
 			q = eq
 		} else if prefs.hasWildcard {
 			q = prefs.wildcardQ
@@ -299,7 +320,13 @@ func negotiateWebsiteEncoding(h http.Header, serverEncodings []string) string {
 	if bestQ == 0 {
 		return ""
 	}
-	if prefs.hasIdentity && prefs.identityQ > bestQ {
+	identityQ := 0
+	if prefs.hasIdentity {
+		identityQ = prefs.identityQ
+	} else if prefs.hasWildcard {
+		identityQ = prefs.wildcardQ
+	}
+	if identityQ > bestQ {
 		return ""
 	}
 	return bestEnc
@@ -307,24 +334,14 @@ func negotiateWebsiteEncoding(h http.Header, serverEncodings []string) string {
 
 func recordAcceptEncoding(prefs *acceptEncodingPrefs, coding string, q int) {
 	switch coding {
+	case WebsiteCompressionZstd:
+		recordEncodingQ(&prefs.hasZstd, &prefs.zstdQ, q)
+	case WebsiteCompressionGzip:
+		recordEncodingQ(&prefs.hasGzip, &prefs.gzipQ, q)
 	case "*":
-		if !prefs.hasWildcard || q == 0 || (prefs.wildcardQ > 0 && q > prefs.wildcardQ) {
-			prefs.hasWildcard = true
-			prefs.wildcardQ = q
-		}
+		recordEncodingQ(&prefs.hasWildcard, &prefs.wildcardQ, q)
 	case "identity":
-		if !prefs.hasIdentity || q == 0 || (prefs.identityQ > 0 && q > prefs.identityQ) {
-			prefs.hasIdentity = true
-			prefs.identityQ = q
-		}
-	default:
-		if prefs.explicit == nil {
-			prefs.explicit = make(map[string]int, 4)
-		}
-		prev, exists := prefs.explicit[coding]
-		if !exists || q == 0 || (prev > 0 && q > prev) {
-			prefs.explicit[coding] = q
-		}
+		recordEncodingQ(&prefs.hasIdentity, &prefs.identityQ, q)
 	}
 }
 

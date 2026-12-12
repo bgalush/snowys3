@@ -201,6 +201,10 @@ func TestNegotiateWebsiteEncoding(t *testing.T) {
 		{"identity strictly higher q wins", []string{"identity;q=0.9, zstd;q=0.5"}, defaultOrder, ""},
 		{"identity strictly lower q loses", []string{"identity;q=0.2, zstd;q=0.5"}, defaultOrder, "zstd"},
 		{"identity higher than wildcard wins", []string{"*;q=0.5, identity;q=1.0"}, defaultOrder, ""},
+		{"unlisted identity inherits wildcard q over lower explicit encodings", []string{"zstd;q=0.2, gzip;q=0.2, *;q=0.8"}, defaultOrder, ""},
+		{"unlisted identity inherits wildcard q on single-encoding server", []string{"zstd;q=0.2, *;q=0.8"}, []string{"zstd"}, ""},
+		{"explicit identity q=0 prevents wildcard identity win", []string{"zstd;q=0.2, gzip;q=0.2, *;q=0.8, identity;q=0"}, defaultOrder, "zstd"},
+		{"unlisted gzip inherits wildcard q equal to identity prefers compressed", []string{"zstd;q=0.2, *;q=0.8"}, defaultOrder, "gzip"},
 		{"unsupported encodings only", []string{"br, deflate"}, defaultOrder, ""},
 		{"server only enables gzip", []string{"zstd, gzip"}, []string{"gzip"}, "gzip"},
 		{"server only enables zstd", []string{"gzip, deflate"}, []string{"zstd"}, ""},
@@ -239,6 +243,17 @@ func TestNegotiateWebsiteEncoding(t *testing.T) {
 	rawHdr := http.Header{"accept-encoding": []string{"zstd"}}
 	if got := negotiateWebsiteEncoding(rawHdr, defaultOrder); got != "zstd" {
 		t.Fatalf("non-canonical accept-encoding = %q, want zstd", got)
+	}
+
+	// Many unsupported arbitrary tokens should be ignored without unbounded allocations.
+	manyTokens := make([]string, 5000)
+	for i := range manyTokens {
+		manyTokens[i] = "enc" + string(rune('a'+(i%26))) + string(rune('0'+(i%10)))
+	}
+	manyTokens = append(manyTokens, "gzip")
+	manyHdr := http.Header{"Accept-Encoding": []string{strings.Join(manyTokens, ", ")}}
+	if got := negotiateWebsiteEncoding(manyHdr, defaultOrder); got != "gzip" {
+		t.Fatalf("many unknown tokens + gzip = %q, want gzip", got)
 	}
 }
 

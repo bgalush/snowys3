@@ -522,7 +522,7 @@ func TestServeWebsiteCompressionCompletionsAndExitCode(t *testing.T) {
 	// 1. Static shell completions for --website-compression and NoFileComp for --website-compression-min-bytes.
 	res := execCLIWithCtx(isolatedEmptyEnvCtx(), nil, "__complete", "serve", "--website-compression", "")
 	cands, dir := parseCompleteOutput(t, res.Stdout)
-	wantCands := []string{"zstd,gzip", "zstd", "gzip", "off"}
+	wantCands := []string{"zstd,gzip", "gzip,zstd", "zstd", "gzip", "off"}
 	if res.Code != ExitOK || dir != ":4" || !slices.Equal(cands, wantCands) {
 		t.Fatalf("__complete serve --website-compression '' = (%v, %q, code=%d), want (%v, :4, 0)", cands, dir, res.Code, wantCands)
 	}
