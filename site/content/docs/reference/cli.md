@@ -87,7 +87,7 @@ All Control-Plane commands (including every `snowy bucket` subcommand) authentic
 | `snowy init [--setup-token\|--setup-token-file ...] [--username ...] [--password\|--password-stdin\|--password-file ...]` | Redeem the first-boot setup token and create the initial admin account. |
 | `snowy login [--force] [--no-browser] [--username ...] [--password\|--password-stdin\|--password-file ...] [--expires ...]` | Authenticate a `human` principal and save a Bearer token to `profiles.yaml`. Uses browser device login by default, reusing a valid saved token unless `--force` is passed. |
 | `snowy logout` | Revoke the active Bearer token and clear it from the profile. |
-| `snowy whoami` | Show the authenticated principal, role, active profile, and server address. |
+| `snowy whoami` | Show the authenticated principal, role, active token name and expiry, active profile, and server address. Use `-o json` or `-o yaml` for the full `user`, `auth`, `capabilities`, and `server` envelope, or `-q` for the bare username. |
 | `snowy status` | Show server version, bucket count, corruption counts, scrubber state, and audit summary. |
 | `snowy metrics` | Fetch Prometheus metrics from `/snowy/metrics` using profile/TLS/Bearer settings. |
 | `snowy openapi` | Fetch the Control-Plane OpenAPI specification (`-o json` or `-o yaml`). |
@@ -130,7 +130,7 @@ All Control-Plane collection commands (`user list`, `key list`, `token list`, `b
 
 | Command | Description |
 | :--- | :--- |
-| `snowy bucket list\|get\|create\|update\|delete` | Manage buckets (`--type`, `--access`, `--object-lock`, `--max-bytes`, `--max-objects`, `--cors <json\|@path\|@->`, `--clear-owner`, `--clear-cors`, `--force`, `--bypass-governance`). |
+| `snowy bucket list\|get\|create\|update\|delete` | Manage buckets (`--type`, `--access`, `--object-lock`, `--max-bytes`, `--max-objects`, `--cors <json\|@path\|@->`, `--clear-owner`, `--clear-cors`, `--force`, `--bypass-governance`). `bucket get` displays your effective role and bucket permissions, and structured output (`-o json` / `-o yaml`) for `bucket get` and `bucket list` includes `caller_access`. |
 | `snowy bucket grant list\|set\|delete` | Manage collaborator grants (`--permissions read,write,delete,list,manage`). |
 | `snowy bucket scan run <bucket> [--dry-run] [--prune] [--no-wait]` | Scan a `filetree` bucket for out-of-band disk changes (`scan status <bucket> <run-id>` checks progress). |
 | `snowy bucket versioning get\|enable\|suspend` | Manage Object Versioning on `cas` and `memory` buckets. |
@@ -247,4 +247,4 @@ snowy completion fish | source
 snowy completion powershell | Out-String | Invoke-Expression
 ```
 
-Dynamic completion covers local profiles, buckets, grant users, vector indexes and keys, users, keys, tokens (`--user`-aware), webhooks, backups, enum flags, directory/file flags, S3 version IDs, and `s3://` paths—with candidate descriptions and a 1-second bounded single-page timeout so an unreachable server never stalls your prompt.
+Dynamic completion covers local profiles, buckets, grant users, key `--grants` (filtered to your effective bucket permissions unless `--user` is specified), vector indexes and keys, users, keys, tokens (`--user`-aware), webhooks, backups, enum flags, directory/file flags, S3 version IDs, and `s3://` paths—with candidate descriptions and a 1-second bounded single-page timeout so an unreachable server never stalls your prompt.

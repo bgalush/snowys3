@@ -27,6 +27,29 @@ stdout 'default'
 snowy whoami
 stdout 'NAME\s+admin'
 stdout 'ROLE\s+admin'
+stdout 'TOKEN\s+\S+'
+stdout 'TOKEN_EXPIRES\s+-'
+stdout 'PROFILE\s+default'
+stdout 'ADDR\s+http://127\.0\.0\.1:'$PORT
+
+snowy whoami -q
+stdout '^admin$'
+
+snowy whoami -o json
+stdout '"user":'
+stdout '"username": "admin"'
+stdout '"auth":'
+stdout '"type": "bearer"'
+stdout '"capabilities":'
+stdout '"buckets_create": true'
+stdout '"server":'
+stdout '"default_bucket_type":'
+
+snowy whoami -o yaml
+stdout 'user:'
+stdout 'auth:'
+stdout 'capabilities:'
+stdout 'server:'
 
 # 5. Empty bucket list writes to stderr in table mode and [] to stdout in json/yaml modes.
 snowy bucket list
@@ -53,19 +76,55 @@ stdout 'ROLE\s+auditor'
 ! snowy user delete alice
 stderr '-y'
 
-# 7. Bucket lifecycle, grants, and force-delete flag wiring.
+# 7. Bucket lifecycle, caller_access display, grants, filtered completions, and force-delete flag wiring.
 snowy bucket create docs --type=cas --access=private
 stdout 'NAME\s+docs'
+stdout 'YOUR_ROLE\s+admin'
+stdout 'YOUR_PERMISSIONS\s+read,write,delete,list,manage'
+
+snowy bucket get docs
+stdout 'YOUR_ROLE\s+admin'
+stdout 'YOUR_PERMISSIONS\s+read,write,delete,list,manage'
+
+snowy bucket get docs -o json
+stdout '"caller_access":'
+stdout '"role": "admin"'
 
 snowy bucket list
 stdout 'NAME\s+TYPE\s+ACCESS\s+OBJECTS\s+SIZE\s+OWNER\s+CREATED'
 stdout 'docs\s+cas\s+private\s+0\s+0 B'
 
+snowy bucket list -o json
+stdout '"caller_access":'
+stdout '"role": "admin"'
+
 snowy bucket update docs --access=download
 stdout 'ACCESS\s+download'
 
+# Ungranted auditor sees YOUR_ROLE=auditor, YOUR_PERMISSIONS=-, and no docs: grant completion until granted.
+capture ALICE_TOK login --addr=http://127.0.0.1:$PORT --username=alice --password=alicepassword123 --no-save -q
+snowy bucket get docs --addr=http://127.0.0.1:$PORT --token=$ALICE_TOK
+stdout 'YOUR_ROLE\s+auditor'
+stdout 'YOUR_PERMISSIONS\s+-'
+snowy __complete key create alice-key --addr=http://127.0.0.1:$PORT --token=$ALICE_TOK --grants ''
+! stdout 'docs:'
+
 snowy bucket grant set docs alice --permissions=read,list
 stdout 'PERMISSIONS\s+read,list'
+
+snowy bucket get docs --addr=http://127.0.0.1:$PORT --token=$ALICE_TOK
+stdout 'YOUR_ROLE\s+auditor'
+stdout 'YOUR_PERMISSIONS\s+read,list'
+snowy bucket get docs --addr=http://127.0.0.1:$PORT --token=$ALICE_TOK -o json
+stdout '"role": "auditor"'
+stdout '"permissions": \[\s*"read",\s*"list"\s*\]'
+snowy __complete key create alice-key --addr=http://127.0.0.1:$PORT --token=$ALICE_TOK --grants 'docs:'
+stdout 'docs:read'
+stdout 'docs:list'
+! stdout 'docs:write'
+snowy __complete key create bob-key --user=alice --grants 'docs:'
+stdout 'docs:write'
+stdout 'docs:manage'
 
 snowy bucket grant list docs
 stdout 'alice\s+read,list'

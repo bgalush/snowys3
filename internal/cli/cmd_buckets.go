@@ -16,22 +16,36 @@ import (
 	"github.com/bgalush/snowys3/internal/storage"
 )
 
+type apiBucketCallerAccess struct {
+	Role          string   `json:"role" yaml:"role"`
+	Permissions   []string `json:"permissions" yaml:"permissions"`
+	ViewConfig    bool     `json:"view_config" yaml:"view_config"`
+	ManageConfig  bool     `json:"manage_config" yaml:"manage_config"`
+	ManageGrants  bool     `json:"manage_grants" yaml:"manage_grants"`
+	ManageVectors bool     `json:"manage_vectors" yaml:"manage_vectors"`
+	RaiseQuota    bool     `json:"raise_quota" yaml:"raise_quota"`
+	TransferOwner bool     `json:"transfer_owner" yaml:"transfer_owner"`
+	Scan          bool     `json:"scan" yaml:"scan"`
+	Delete        bool     `json:"delete" yaml:"delete"`
+}
+
 type apiBucket struct {
-	Name              string             `json:"name" yaml:"name"`
-	StorageType       string             `json:"storage_type" yaml:"storage_type"`
-	OwnerID           *int64             `json:"owner_id" yaml:"owner_id"`
-	Owner             *string            `json:"owner" yaml:"owner"`
-	AnonymousAccess   string             `json:"anonymous_access" yaml:"anonymous_access"`
-	CORSRules         []storage.CORSRule `json:"cors_rules" yaml:"cors_rules"`
-	VersioningStatus  string             `json:"versioning_status" yaml:"versioning_status"`
-	ObjectLockEnabled bool               `json:"object_lock_enabled" yaml:"object_lock_enabled"`
-	MaxBytes          int64              `json:"max_bytes" yaml:"max_bytes"`
-	MaxObjects        int64              `json:"max_objects" yaml:"max_objects"`
-	LogicalBytes      int64              `json:"logical_bytes" yaml:"logical_bytes"`
-	ObjectCount       int64              `json:"object_count" yaml:"object_count"`
-	DirtyScan         bool               `json:"dirty_scan" yaml:"dirty_scan"`
-	CreatedAt         string             `json:"created_at" yaml:"created_at"`
-	UpdatedAt         string             `json:"updated_at" yaml:"updated_at"`
+	Name              string                `json:"name" yaml:"name"`
+	StorageType       string                `json:"storage_type" yaml:"storage_type"`
+	OwnerID           *int64                `json:"owner_id" yaml:"owner_id"`
+	Owner             *string               `json:"owner" yaml:"owner"`
+	AnonymousAccess   string                `json:"anonymous_access" yaml:"anonymous_access"`
+	CORSRules         []storage.CORSRule    `json:"cors_rules" yaml:"cors_rules"`
+	VersioningStatus  string                `json:"versioning_status" yaml:"versioning_status"`
+	ObjectLockEnabled bool                  `json:"object_lock_enabled" yaml:"object_lock_enabled"`
+	MaxBytes          int64                 `json:"max_bytes" yaml:"max_bytes"`
+	MaxObjects        int64                 `json:"max_objects" yaml:"max_objects"`
+	LogicalBytes      int64                 `json:"logical_bytes" yaml:"logical_bytes"`
+	ObjectCount       int64                 `json:"object_count" yaml:"object_count"`
+	DirtyScan         bool                  `json:"dirty_scan" yaml:"dirty_scan"`
+	CallerAccess      apiBucketCallerAccess `json:"caller_access" yaml:"caller_access"`
+	CreatedAt         string                `json:"created_at" yaml:"created_at"`
+	UpdatedAt         string                `json:"updated_at" yaml:"updated_at"`
 }
 
 type apiBucketGrant struct {
@@ -175,6 +189,11 @@ func newBucketListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			for i := range page.Items {
+				if page.Items[i].CallerAccess.Permissions == nil {
+					page.Items[i].CallerAccess.Permissions = []string{}
+				}
+			}
 			return renderControlPlaneList(cmd, cfg, page, singlePage, "buckets",
 				func(b apiBucket) string { return b.Name },
 				func(buckets []apiBucket) error {
@@ -204,7 +223,7 @@ func newBucketGetCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "get <bucket>",
 		Short: "Show details for a storage bucket",
-		Long:  "Fetch storage type, quotas, versioning, Object Lock, owner, and usage statistics for a bucket.",
+		Long:  "Fetch storage type, quotas, versioning, Object Lock, owner, caller access, and usage statistics for a bucket.",
 		Example: "  snowy bucket get backups\n" +
 			"  snowy bucket get backups -o json",
 		Args:              cobra.ExactArgs(1),
@@ -861,6 +880,9 @@ func newBucketGrantDeleteCmd() *cobra.Command {
 
 func renderBucketDetail(cmd *cobra.Command, format OutputFormat, quiet bool, b apiBucket) error {
 	if format != OutputTable {
+		if b.CallerAccess.Permissions == nil {
+			b.CallerAccess.Permissions = []string{}
+		}
 		return WriteStructured(cmd.OutOrStdout(), format, b)
 	}
 	if quiet {
@@ -878,6 +900,14 @@ func renderBucketDetail(cmd *cobra.Command, format OutputFormat, quiet bool, b a
 	if versioning == "" {
 		versioning = "unversioned"
 	}
+	yourRole := strings.TrimSpace(b.CallerAccess.Role)
+	if yourRole == "" {
+		yourRole = "-"
+	}
+	yourPerms := "-"
+	if len(b.CallerAccess.Permissions) > 0 {
+		yourPerms = strings.Join(b.CallerAccess.Permissions, ",")
+	}
 	return WriteKeyValueTable(cmd.OutOrStdout(), lookupEnv(cmd), [][2]string{
 		{"NAME", b.Name},
 		{"TYPE", b.StorageType},
@@ -893,6 +923,8 @@ func renderBucketDetail(cmd *cobra.Command, format OutputFormat, quiet bool, b a
 		{"DIRTY_SCAN", strconv.FormatBool(b.DirtyScan)},
 		{"CREATED", FormatTimestamp(b.CreatedAt)},
 		{"UPDATED", FormatTimestamp(b.UpdatedAt)},
+		{"YOUR_ROLE", yourRole},
+		{"YOUR_PERMISSIONS", yourPerms},
 	})
 }
 

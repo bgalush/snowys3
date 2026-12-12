@@ -42,6 +42,44 @@ type apiToken struct {
 	UpdatedAt  string  `json:"updated_at" yaml:"updated_at"`
 }
 
+type apiWhoamiAuth struct {
+	Type  string    `json:"type" yaml:"type"`
+	Token *apiToken `json:"token,omitempty" yaml:"token,omitempty"`
+}
+
+type apiWhoamiCapabilities struct {
+	BucketsCreate      bool `json:"buckets_create" yaml:"buckets_create"`
+	UsersList          bool `json:"users_list" yaml:"users_list"`
+	UsersManage        bool `json:"users_manage" yaml:"users_manage"`
+	KeysListAll        bool `json:"keys_list_all" yaml:"keys_list_all"`
+	KeysManageOwn      bool `json:"keys_manage_own" yaml:"keys_manage_own"`
+	KeysManageAll      bool `json:"keys_manage_all" yaml:"keys_manage_all"`
+	TokensManageOwn    bool `json:"tokens_manage_own" yaml:"tokens_manage_own"`
+	TokensManageAll    bool `json:"tokens_manage_all" yaml:"tokens_manage_all"`
+	WebhooksView       bool `json:"webhooks_view" yaml:"webhooks_view"`
+	WebhooksManage     bool `json:"webhooks_manage" yaml:"webhooks_manage"`
+	WebhooksDeliveries bool `json:"webhooks_deliveries" yaml:"webhooks_deliveries"`
+	BackupsManage      bool `json:"backups_manage" yaml:"backups_manage"`
+	EncryptionRotate   bool `json:"encryption_rotate" yaml:"encryption_rotate"`
+	MetricsView        bool `json:"metrics_view" yaml:"metrics_view"`
+}
+
+type apiWhoamiServerInfo struct {
+	DefaultBucketType        string `json:"default_bucket_type" yaml:"default_bucket_type"`
+	DefaultBucketMaxBytes    int64  `json:"default_bucket_max_bytes" yaml:"default_bucket_max_bytes"`
+	DefaultBucketMaxObjects  int64  `json:"default_bucket_max_objects" yaml:"default_bucket_max_objects"`
+	DefaultBlockPublicAccess bool   `json:"default_block_public_access" yaml:"default_block_public_access"`
+	EncryptionAvailable      bool   `json:"encryption_available" yaml:"encryption_available"`
+	DevMode                  bool   `json:"dev_mode" yaml:"dev_mode"`
+}
+
+type apiWhoamiResponse struct {
+	User         apiUser               `json:"user" yaml:"user"`
+	Auth         apiWhoamiAuth         `json:"auth" yaml:"auth"`
+	Capabilities apiWhoamiCapabilities `json:"capabilities" yaml:"capabilities"`
+	Server       apiWhoamiServerInfo   `json:"server" yaml:"server"`
+}
+
 type authSessionResponse struct {
 	User      apiUser  `json:"user" yaml:"user"`
 	Token     string   `json:"token" yaml:"token"`
@@ -585,15 +623,15 @@ func tryShortCircuitLogin(cmd *cobra.Command, cfg ClientConfig, profileName stri
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var user apiUser
-	status, err := probeClient.DoJSON(ctx, http.MethodGet, "/snowy/api/v1/whoami", nil, &user)
+	var whoami apiWhoamiResponse
+	status, err := probeClient.DoJSON(ctx, http.MethodGet, "/snowy/api/v1/whoami", nil, &whoami)
 	if err == nil {
 		if saveTLS {
 			if err := saveSessionProfile(lookupEnv(cmd), profileName, cfg, savedToken, true); err != nil {
 				return false, err
 			}
 		}
-		return true, renderAlreadyLoggedIn(cmd, cfg.Output, cfg.Quiet, user, savedToken, profileName, cfg.Addr)
+		return true, renderAlreadyLoggedIn(cmd, cfg.Output, cfg.Quiet, whoami.User, savedToken, profileName, cfg.Addr)
 	}
 	if status == http.StatusUnauthorized {
 		return false, nil
@@ -954,11 +992,25 @@ func newLogoutCmd() *cobra.Command {
 	return cmd
 }
 
+func formatWhoamiTokenSummary(tok *apiToken) (string, string) {
+	if tok == nil {
+		return "-", "-"
+	}
+	label := strings.TrimSpace(tok.Name)
+	if label == "" {
+		label = strings.TrimSpace(tok.TokenID)
+	}
+	if label == "" {
+		label = "-"
+	}
+	return label, FormatOptionalTimestamp(tok.ExpiresAt)
+}
+
 func newWhoamiCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "whoami",
 		Short: "Show the currently authenticated SnowyS3 principal",
-		Long:  "Fetch and display the principal record associated with the active Control-Plane Bearer token.",
+		Long:  "Fetch and display the principal record, active token metadata, capabilities, and server defaults for the current Control-Plane Bearer token.",
 		Example: "  snowy whoami\n" +
 			"  snowy whoami -o json",
 		Args:              cobra.NoArgs,
@@ -968,22 +1020,25 @@ func newWhoamiCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			var user apiUser
-			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, "/snowy/api/v1/whoami", nil, &user); err != nil {
+			var whoami apiWhoamiResponse
+			if _, err := client.DoJSON(cmd.Context(), http.MethodGet, "/snowy/api/v1/whoami", nil, &whoami); err != nil {
 				return err
 			}
 			if cfg.Output != OutputTable {
-				return WriteStructured(cmd.OutOrStdout(), cfg.Output, user)
+				return WriteStructured(cmd.OutOrStdout(), cfg.Output, whoami)
 			}
 			if cfg.Quiet {
-				_, err = fmt.Fprintln(cmd.OutOrStdout(), user.Username)
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), whoami.User.Username)
 				return err
 			}
 			profileDisplay := cfg.ProfileName
 			if profileDisplay == "" {
 				profileDisplay = "-"
 			}
-			rows := append(userDetailRows(user),
+			tokenDisplay, tokenExpires := formatWhoamiTokenSummary(whoami.Auth.Token)
+			rows := append(userDetailRows(whoami.User),
+				[2]string{"TOKEN", tokenDisplay},
+				[2]string{"TOKEN_EXPIRES", tokenExpires},
 				[2]string{"PROFILE", profileDisplay},
 				[2]string{"ADDR", cfg.Addr},
 			)

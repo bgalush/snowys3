@@ -217,11 +217,23 @@ func startMockControlPlaneCompletionServer(t *testing.T) (*httptest.Server, *moc
 			if r.URL.Query().Get("limit") != "100" {
 				t.Errorf("buckets limit = %q, want 100", r.URL.Query().Get("limit"))
 			}
+			adminAccess := apiBucketCallerAccess{
+				Role:          "admin",
+				Permissions:   []string{"read", "write", "delete", "list", "manage"},
+				ViewConfig:    true,
+				ManageConfig:  true,
+				ManageGrants:  true,
+				ManageVectors: true,
+				RaiseQuota:    true,
+				TransferOwner: true,
+				Scan:          true,
+				Delete:        true,
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"items": []apiBucket{
-					{Name: "cas-bkt", StorageType: "cas", ObjectCount: 12},
-					{Name: "ft-bkt", StorageType: "filetree", ObjectCount: 3},
-					{Name: "mem-bkt", StorageType: "memory", ObjectCount: 0},
+					{Name: "cas-bkt", StorageType: "cas", ObjectCount: 12, CallerAccess: adminAccess},
+					{Name: "ft-bkt", StorageType: "filetree", ObjectCount: 3, CallerAccess: adminAccess},
+					{Name: "mem-bkt", StorageType: "memory", ObjectCount: 0, CallerAccess: adminAccess},
 				},
 				"next_cursor": "should-not-follow",
 			})
@@ -406,6 +418,143 @@ func assertScopedControlPlaneCompletions(t *testing.T, baseURL string, cmd *cobr
 		slices.Contains(grantActs, "cas-bkt:read,read") ||
 		!slices.Contains(grantActs, "cas-bkt:read,write") {
 		t.Fatalf("completeKeyGrants actions = (%v, %v)", grantActs, gaDir)
+	}
+}
+
+func startMockKeyGrantFilterServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	bucketsByAuth := map[string][]apiBucket{
+		"Bearer tok-collab": {
+			{Name: "shared", StorageType: "cas", ObjectCount: 5, CallerAccess: apiBucketCallerAccess{Role: "collaborator", Permissions: []string{"read", "list"}}},
+			{Name: "drop", StorageType: "cas", ObjectCount: 1, CallerAccess: apiBucketCallerAccess{Role: "collaborator", Permissions: []string{"write"}}},
+			{Name: "no-access", StorageType: "cas", ObjectCount: 0, CallerAccess: apiBucketCallerAccess{Role: "auditor", Permissions: []string{}}},
+		},
+		"Bearer tok-auditor": {
+			{Name: "private-bkt", StorageType: "cas", ObjectCount: 9, CallerAccess: apiBucketCallerAccess{Role: "auditor", Permissions: []string{}, ViewConfig: true}},
+		},
+		"Bearer tok-admin": {
+			{Name: "shared", StorageType: "cas", ObjectCount: 5, CallerAccess: apiBucketCallerAccess{Role: "admin", Permissions: []string{"read", "write", "delete", "list", "manage"}}},
+			{Name: "private-bkt", StorageType: "cas", ObjectCount: 9, CallerAccess: apiBucketCallerAccess{Role: "auditor", Permissions: []string{}}},
+		},
+		"Bearer tok-admin-empty":  {},
+		"Bearer tok-member-empty": {},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		auth := r.Header.Get("Authorization")
+		switch r.URL.Path {
+		case "/snowy/api/v1/buckets":
+			items, ok := bucketsByAuth[auth]
+			if !ok {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+		case "/snowy/api/v1/whoami":
+			role := "member"
+			if auth == "Bearer tok-admin-empty" {
+				role = "admin"
+			}
+			_ = json.NewEncoder(w).Encode(apiWhoamiResponse{
+				User: apiUser{ID: 1, Username: role, Kind: "human", Role: role},
+				Auth: apiWhoamiAuth{Type: "bearer"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func assertNoCandidateWithPrefix(t *testing.T, cands []string, prefix string) {
+	t.Helper()
+	for _, c := range cands {
+		if strings.HasPrefix(c, prefix) {
+			t.Fatalf("candidates must omit prefix %q: %v", prefix, cands)
+		}
+	}
+}
+
+func TestCompleteKeyGrantsCallerAccessFiltering(t *testing.T) {
+	isolateHome(t)
+	srv := startMockKeyGrantFilterServer(t)
+
+	runComplete := func(t *testing.T, token, verb, keyName string, extraFlags []string, grantsPrefix string) ([]string, string) {
+		t.Helper()
+		full := []string{"__complete", "key", verb, keyName, "--addr", srv.URL, "--token", token}
+		full = append(full, extraFlags...)
+		full = append(full, "--grants", grantsPrefix)
+		res := execCLI(nil, full...)
+		if res.Code != ExitOK {
+			t.Fatalf("__complete %v failed (%d): %s", full[1:], res.Code, res.Stderr)
+		}
+		return parseCompleteOutput(t, res.Stdout)
+	}
+
+	// 1. Collaborator: omits empty-permission buckets and filters <bucket>:, <bucket>/<prefix>:, multi-entry, and *:
+	cands, dir := runComplete(t, "tok-collab", "create", "my-key", nil, "")
+	if dir != ":6" ||
+		!slices.Contains(cands, "inherit\tInherit principal permissions") ||
+		!slices.Contains(cands, "shared:\tcas, 5 objects") ||
+		!slices.Contains(cands, "drop:\tcas, 1 objects") {
+		t.Fatalf("collab root = (%v, %q)", cands, dir)
+	}
+	assertNoCandidateWithPrefix(t, cands, "no-access:")
+
+	for _, verb := range []string{"create", "update"} {
+		perms, pDir := runComplete(t, "tok-collab", verb, "my-key", nil, "shared:")
+		if pDir != ":6" || !slices.Equal(perms, []string{"shared:read", "shared:list"}) {
+			t.Fatalf("collab key %s shared: = (%v, %q), want [shared:read shared:list]", verb, perms, pDir)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		token  string
+		prefix string
+		want   []string
+	}{
+		{"collab csv continuation", "tok-collab", "shared:read,", []string{"shared:read,list"}},
+		{"collab key prefix", "tok-collab", "shared/reports/:", []string{"shared/reports/:read", "shared/reports/:list"}},
+		{"collab multi-entry", "tok-collab", "shared:read;drop:", []string{"shared:read;drop:write"}},
+		{"collab wildcard union", "tok-collab", "*:", []string{"*:read", "*:write", "*:list"}},
+		{"collab empty-perm bucket", "tok-collab", "no-access:", nil},
+		{"auditor private bucket", "tok-auditor", "private-bkt:", nil},
+		{"auditor wildcard", "tok-auditor", "*:", nil},
+		{"admin zero-bucket wildcard", "tok-admin-empty", "*:", []string{"*:read", "*:write", "*:delete", "*:list", "*:manage"}},
+		{"member zero-bucket wildcard", "tok-member-empty", "*:", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _ := runComplete(t, tc.token, "create", "my-key", nil, tc.prefix)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("%s (%q) = %v, want %v", tc.name, tc.prefix, got, tc.want)
+			}
+		})
+	}
+
+	// 2. Ungranted auditor omits private-bkt: bucket candidate.
+	audRoot, _ := runComplete(t, "tok-auditor", "create", "audit-key", nil, "")
+	if !slices.Contains(audRoot, "inherit\tInherit principal permissions") {
+		t.Fatalf("auditor root missing inherit: %v", audRoot)
+	}
+	assertNoCandidateWithPrefix(t, audRoot, "private-bkt:")
+
+	// 3. Admin targeting --user bob stays unrestricted on both key create and key update.
+	wantAllPrivate := []string{"private-bkt:read", "private-bkt:write", "private-bkt:delete", "private-bkt:list", "private-bkt:manage"}
+	userBob := []string{"--user", "bob"}
+	admRoot, _ := runComplete(t, "tok-admin", "create", "bob-key", userBob, "")
+	if !slices.Contains(admRoot, "shared:\tcas, 5 objects") || !slices.Contains(admRoot, "private-bkt:\tcas, 9 objects") {
+		t.Fatalf("admin --user bob root candidates must stay unrestricted: %v", admRoot)
+	}
+	for _, verb := range []string{"create", "update"} {
+		admPerms, _ := runComplete(t, "tok-admin", verb, "bob-key", userBob, "private-bkt:")
+		if !slices.Equal(admPerms, wantAllPrivate) {
+			t.Fatalf("admin --user bob key %s private-bkt: = %v, want %v", verb, admPerms, wantAllPrivate)
+		}
+	}
+	admWild, _ := runComplete(t, "tok-admin", "create", "bob-key", userBob, "*:")
+	if !slices.Equal(admWild, []string{"*:read", "*:write", "*:delete", "*:list", "*:manage"}) {
+		t.Fatalf("admin --user bob *: = %v", admWild)
 	}
 }
 

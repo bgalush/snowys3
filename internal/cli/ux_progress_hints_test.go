@@ -353,8 +353,42 @@ func TestProfileTypoLevenshteinSuggestions(t *testing.T) {
 	}
 }
 
-func TestWhoamiIncludesProfileAndAddrWithoutChangingStructuredPayload(t *testing.T) {
+func TestWhoamiEnvelopeTableQuietAndStructuredFormats(t *testing.T) {
 	isolateHome(t)
+
+	exp := "2027-01-15T14:00:00+02:00"
+	baseUser := apiUser{
+		ID:        7,
+		Username:  "alice",
+		Kind:      "human",
+		Role:      "admin",
+		CreatedAt: "2026-12-01T00:00:00Z",
+		UpdatedAt: "2026-12-01T00:00:00Z",
+	}
+	baseCaps := apiWhoamiCapabilities{
+		BucketsCreate:      true,
+		UsersList:          true,
+		UsersManage:        true,
+		KeysListAll:        true,
+		KeysManageOwn:      true,
+		KeysManageAll:      true,
+		TokensManageOwn:    true,
+		TokensManageAll:    true,
+		WebhooksView:       true,
+		WebhooksManage:     true,
+		WebhooksDeliveries: true,
+		BackupsManage:      true,
+		EncryptionRotate:   true,
+		MetricsView:        true,
+	}
+	baseServer := apiWhoamiServerInfo{
+		DefaultBucketType:        "cas",
+		DefaultBucketMaxBytes:    1073741824,
+		DefaultBucketMaxObjects:  10000,
+		DefaultBlockPublicAccess: true,
+		EncryptionAvailable:      true,
+		DevMode:                  false,
+	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/snowy/api/v1/whoami" {
@@ -362,14 +396,39 @@ func TestWhoamiIncludesProfileAndAddrWithoutChangingStructuredPayload(t *testing
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(apiUser{
-			ID:        7,
-			Username:  "alice",
-			Kind:      "human",
-			Role:      "admin",
-			CreatedAt: "2026-12-01T00:00:00Z",
-			UpdatedAt: "2026-12-01T00:00:00Z",
-		})
+		resp := apiWhoamiResponse{
+			User:         baseUser,
+			Capabilities: baseCaps,
+			Server:       baseServer,
+		}
+		switch r.Header.Get("Authorization") {
+		case "Bearer tok-unnamed":
+			resp.Auth = apiWhoamiAuth{
+				Type: "bearer",
+				Token: &apiToken{
+					UserID:    7,
+					TokenID:   "tok_unnamed_1",
+					Name:      "",
+					CreatedAt: "2026-12-01T00:00:00Z",
+					UpdatedAt: "2026-12-01T00:00:00Z",
+				},
+			}
+		case "Bearer tok-session":
+			resp.Auth = apiWhoamiAuth{Type: "session"}
+		default:
+			resp.Auth = apiWhoamiAuth{
+				Type: "bearer",
+				Token: &apiToken{
+					UserID:    7,
+					TokenID:   "tok_abc123",
+					Name:      "laptop-cli",
+					ExpiresAt: &exp,
+					CreatedAt: "2026-12-01T00:00:00Z",
+					UpdatedAt: "2026-12-01T00:00:00Z",
+				},
+			}
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	}))
 	defer srv.Close()
 
@@ -382,63 +441,94 @@ func TestWhoamiIncludesProfileAndAddrWithoutChangingStructuredPayload(t *testing
 		t.Fatalf("SaveProfiles: %v", err)
 	}
 
-	// 1. Table output with active profile shows PROFILE prod and ADDR.
+	assertKVRow := func(t *testing.T, stdout, key, want string) {
+		t.Helper()
+		for line := range strings.SplitSeq(stdout, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 2 && fields[0] == key && fields[1] == want {
+				return
+			}
+		}
+		t.Fatalf("table output missing row %s=%s:\n%s", key, want, stdout)
+	}
+
+	// 1. Table output with active profile shows TOKEN name, normalized TOKEN_EXPIRES, PROFILE, and ADDR.
 	res := execCLI(nil, "whoami")
 	if res.Code != ExitOK {
 		t.Fatalf("whoami failed (%d): %s", res.Code, res.Stderr)
 	}
-	for _, want := range []string{"NAME", "alice", "PROFILE", "prod", "ADDR", srv.URL} {
-		if !strings.Contains(res.Stdout, want) {
-			t.Fatalf("whoami table missing %q:\n%s", want, res.Stdout)
-		}
-	}
+	assertKVRow(t, res.Stdout, "NAME", "alice")
+	assertKVRow(t, res.Stdout, "ROLE", "admin")
+	assertKVRow(t, res.Stdout, "TOKEN", "laptop-cli")
+	assertKVRow(t, res.Stdout, "TOKEN_EXPIRES", "2027-01-15T12:00:00Z")
+	assertKVRow(t, res.Stdout, "PROFILE", "prod")
+	assertKVRow(t, res.Stdout, "ADDR", srv.URL)
 
-	// 2. Table output without any profile shows PROFILE - and ADDR.
+	// 2. Unnamed non-expiring token without a profile falls back to token_id, TOKEN_EXPIRES -, and PROFILE -.
 	isolateHome(t)
-	res = execCLI(nil, "whoami", "--addr", srv.URL, "--token", "tok-direct")
+	res = execCLI(nil, "whoami", "--addr", srv.URL, "--token", "tok-unnamed")
 	if res.Code != ExitOK {
-		t.Fatalf("whoami direct failed (%d): %s", res.Code, res.Stderr)
+		t.Fatalf("whoami unnamed failed (%d): %s", res.Code, res.Stderr)
 	}
-	hasDashProfile := false
-	for line := range strings.SplitSeq(res.Stdout, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[0] == "PROFILE" && fields[1] == "-" {
-			hasDashProfile = true
-		}
-	}
-	if !hasDashProfile || !strings.Contains(res.Stdout, srv.URL) {
-		t.Fatalf("whoami direct table expected PROFILE - and ADDR:\n%s", res.Stdout)
-	}
+	assertKVRow(t, res.Stdout, "TOKEN", "tok_unnamed_1")
+	assertKVRow(t, res.Stdout, "TOKEN_EXPIRES", "-")
+	assertKVRow(t, res.Stdout, "PROFILE", "-")
+	assertKVRow(t, res.Stdout, "ADDR", srv.URL)
 
-	// 3. Quiet mode still prints only username.
-	res = execCLI(nil, "whoami", "--addr", srv.URL, "--token", "tok-direct", "-q")
+	// 3. Session auth without token displays - for both TOKEN and TOKEN_EXPIRES.
+	res = execCLI(nil, "whoami", "--addr", srv.URL, "--token", "tok-session")
+	if res.Code != ExitOK {
+		t.Fatalf("whoami session failed (%d): %s", res.Code, res.Stderr)
+	}
+	assertKVRow(t, res.Stdout, "TOKEN", "-")
+	assertKVRow(t, res.Stdout, "TOKEN_EXPIRES", "-")
+
+	// 4. Quiet mode prints only bare username.
+	res = execCLI(nil, "whoami", "--addr", srv.URL, "--token", "tok-prod", "-q")
 	if res.Code != ExitOK || res.Stdout != "alice\n" {
 		t.Fatalf("whoami -q = (code=%d, stdout=%q)", res.Code, res.Stdout)
 	}
 
-	// 4. JSON and YAML payloads remain pure apiUser without profile/addr fields.
-	res = execCLI(nil, "whoami", "--addr", srv.URL, "--token", "tok-direct", "-o", "json")
+	// 5. JSON and YAML emit the full {user, auth, capabilities, server} envelope without profile/addr fields.
+	res = execCLI(nil, "whoami", "--addr", srv.URL, "--token", "tok-prod", "-o", "json")
 	if res.Code != ExitOK {
 		t.Fatalf("whoami -o json failed (%d): %s", res.Code, res.Stderr)
 	}
 	var rawJSON map[string]any
 	if err := json.Unmarshal([]byte(res.Stdout), &rawJSON); err != nil {
-		t.Fatalf("decode whoami json: %v", err)
+		t.Fatalf("decode whoami json map: %v", err)
 	}
-	if rawJSON["username"] != "alice" || rawJSON["profile"] != nil || rawJSON["addr"] != nil {
-		t.Fatalf("whoami -o json unexpected payload: %+v", rawJSON)
+	if rawJSON["profile"] != nil || rawJSON["addr"] != nil || rawJSON["user"] == nil || rawJSON["auth"] == nil || rawJSON["capabilities"] == nil || rawJSON["server"] == nil {
+		t.Fatalf("whoami -o json unexpected top-level keys: %+v", rawJSON)
+	}
+	var parsedJSON apiWhoamiResponse
+	if err := json.Unmarshal([]byte(res.Stdout), &parsedJSON); err != nil {
+		t.Fatalf("decode whoami json struct: %v", err)
+	}
+	if parsedJSON.User.Username != "alice" || parsedJSON.Auth.Type != "bearer" || parsedJSON.Auth.Token == nil || parsedJSON.Auth.Token.TokenID != "tok_abc123" ||
+		!parsedJSON.Capabilities.BucketsCreate || !parsedJSON.Capabilities.EncryptionRotate ||
+		parsedJSON.Server.DefaultBucketType != "cas" || !parsedJSON.Server.EncryptionAvailable || !parsedJSON.Server.DefaultBlockPublicAccess {
+		t.Fatalf("whoami -o json unexpected struct: %+v", parsedJSON)
 	}
 
-	res = execCLI(nil, "whoami", "--addr", srv.URL, "--token", "tok-direct", "-o", "yaml")
+	res = execCLI(nil, "whoami", "--addr", srv.URL, "--token", "tok-prod", "-o", "yaml")
 	if res.Code != ExitOK {
 		t.Fatalf("whoami -o yaml failed (%d): %s", res.Code, res.Stderr)
 	}
 	var rawYAML map[string]any
 	if err := yaml.Unmarshal([]byte(res.Stdout), &rawYAML); err != nil {
-		t.Fatalf("decode whoami yaml: %v", err)
+		t.Fatalf("decode whoami yaml map: %v", err)
 	}
-	if rawYAML["username"] != "alice" || rawYAML["profile"] != nil || rawYAML["addr"] != nil {
-		t.Fatalf("whoami -o yaml unexpected payload: %+v", rawYAML)
+	if rawYAML["profile"] != nil || rawYAML["addr"] != nil || rawYAML["user"] == nil || rawYAML["auth"] == nil || rawYAML["capabilities"] == nil || rawYAML["server"] == nil {
+		t.Fatalf("whoami -o yaml unexpected top-level keys: %+v", rawYAML)
+	}
+	var parsedYAML apiWhoamiResponse
+	if err := yaml.Unmarshal([]byte(res.Stdout), &parsedYAML); err != nil {
+		t.Fatalf("decode whoami yaml struct: %v", err)
+	}
+	if parsedYAML.User.Username != "alice" || parsedYAML.Auth.Type != "bearer" || parsedYAML.Auth.Token == nil || parsedYAML.Auth.Token.Name != "laptop-cli" ||
+		!parsedYAML.Capabilities.MetricsView || parsedYAML.Server.DefaultBucketMaxBytes != 1073741824 {
+		t.Fatalf("whoami -o yaml unexpected struct: %+v", parsedYAML)
 	}
 }
 

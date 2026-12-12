@@ -24,6 +24,8 @@ exists $XDG_CONFIG_HOME/snowy/profiles.yaml
 snowy whoami
 stdout 'NAME\s+admin'
 stdout 'ROLE\s+admin'
+stdout 'TOKEN\s+\S+'
+stdout 'TOKEN_EXPIRES\s+-'
 
 # 4. Subsequent bare snowy login short-circuits via /whoami (table, json, yaml, quiet) without polling.
 snowy login
@@ -35,6 +37,11 @@ stderr 'Pass --force to re-authenticate'
 snowy login -o json
 stdout '"status": "already_logged_in"'
 stdout '"username": "admin"'
+! stderr 'Verification URL'
+
+snowy login -o yaml
+stdout 'status: already_logged_in'
+stdout 'username: admin'
 ! stderr 'Verification URL'
 
 snowy login -q

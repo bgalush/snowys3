@@ -119,7 +119,8 @@ var (
 	completeAuditLevels            = completeEnum("off", "control", "mutations", "all")
 	completeAuditModes             = completeEnum("best-effort", "strict")
 	completeAuditRedactPII         = completeEnum("none", "hmac", "omit")
-	completeGrantPermissions       = completeCSVEnum("read", "write", "delete", "list", "manage")
+	allGrantPermissions            = []string{"read", "write", "delete", "list", "manage"}
+	completeGrantPermissions       = completeCSVEnum(allGrantPermissions...)
 	completeHealthcheckProbes      = completeEnum("readyz", "healthz")
 	completeRedirectProtocols      = completeEnum("http", "https")
 	completeVectorMetrics          = completeEnum("cosine", "euclidean")
@@ -570,23 +571,72 @@ func collectUsedVectorKeys(cmd *cobra.Command, passedArgs []string) map[string]s
 	return used
 }
 
-func completeKeyGrants(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-	entryPrefix := ""
-	cur := toComplete
-	if idx := strings.LastIndex(toComplete, ";"); idx >= 0 {
-		entryPrefix = toComplete[:idx+1]
-		cur = toComplete[idx+1:]
+func canonicalGrantPermissions(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
 	}
-
-	if target, actionsRaw, hasColon := strings.Cut(cur, ":"); hasColon {
-		actions, _ := completeGrantPermissions(cmd, nil, actionsRaw)
-		matches := make([]string, 0, len(actions))
-		for _, a := range actions {
-			matches = append(matches, entryPrefix+target+":"+a)
+	seen := make(map[string]struct{}, len(raw))
+	for _, p := range raw {
+		if norm := strings.ToLower(strings.TrimSpace(p)); norm != "" {
+			seen[norm] = struct{}{}
 		}
-		return matches, cobra.ShellCompDirectiveNoSpace | cobra.ShellCompDirectiveNoFileComp
 	}
+	out := make([]string, 0, len(seen))
+	for _, p := range allGrantPermissions {
+		if _, ok := seen[p]; ok {
+			out = append(out, p)
+		}
+	}
+	return out
+}
 
+func allowedGrantPermissionsForTarget(ctx context.Context, client *ControlPlaneClient, buckets []apiBucket, target string) []string {
+	bucketName, _, _ := strings.Cut(strings.TrimSpace(target), "/")
+	if bucketName == "" {
+		return nil
+	}
+	if bucketName == "*" {
+		if len(buckets) == 0 && client != nil {
+			var whoami apiWhoamiResponse
+			if _, err := client.DoJSON(ctx, http.MethodGet, "/snowy/api/v1/whoami", nil, &whoami); err == nil &&
+				strings.EqualFold(strings.TrimSpace(whoami.User.Role), "admin") {
+				return allGrantPermissions
+			}
+			return nil
+		}
+		var union []string
+		for _, b := range buckets {
+			union = append(union, b.CallerAccess.Permissions...)
+		}
+		return canonicalGrantPermissions(union)
+	}
+	for _, b := range buckets {
+		if b.Name == bucketName {
+			return canonicalGrantPermissions(b.CallerAccess.Permissions)
+		}
+	}
+	return nil
+}
+
+func completeKeyGrantActions(cmd *cobra.Command, entryPrefix, target, actionsRaw string, unrestricted bool) ([]string, cobra.ShellCompDirective) {
+	perms := allGrantPermissions
+	if !unrestricted {
+		if ctx, cancel, client, ok := completionClient(cmd); ok {
+			defer cancel()
+			if buckets, err := listCompletionPage[apiBucket](ctx, client, "/snowy/api/v1/buckets"); err == nil {
+				perms = allowedGrantPermissionsForTarget(ctx, client, buckets, target)
+			}
+		}
+	}
+	actions, _ := completeCSVEnum(perms...)(cmd, nil, actionsRaw)
+	matches := make([]string, 0, len(actions))
+	for _, a := range actions {
+		matches = append(matches, entryPrefix+target+":"+a)
+	}
+	return matches, cobra.ShellCompDirectiveNoSpace | cobra.ShellCompDirectiveNoFileComp
+}
+
+func completeKeyGrantTargets(cmd *cobra.Command, entryPrefix, cur string, unrestricted bool) ([]string, cobra.ShellCompDirective) {
 	entries := make([]completionEntry, 0)
 	if entryPrefix == "" && (cur == "" || strings.HasPrefix("inherit", strings.ToLower(cur))) {
 		entries = append(entries, completionEntry{
@@ -601,6 +651,9 @@ func completeKeyGrants(cmd *cobra.Command, _ []string, toComplete string) ([]str
 				if b.Name == "" || strings.ContainsAny(b.Name, "\t\r\n") {
 					continue
 				}
+				if !unrestricted && len(canonicalGrantPermissions(b.CallerAccess.Permissions)) == 0 {
+					continue
+				}
 				if cur == "" || strings.HasPrefix(b.Name, cur) {
 					entries = append(entries, completionEntry{
 						value: entryPrefix + b.Name + ":",
@@ -612,4 +665,19 @@ func completeKeyGrants(cmd *cobra.Command, _ []string, toComplete string) ([]str
 	}
 	matches, _ := filterSortedCompletions(entries, entryPrefix+cur)
 	return matches, cobra.ShellCompDirectiveNoSpace | cobra.ShellCompDirectiveNoFileComp
+}
+
+func completeKeyGrants(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	entryPrefix := ""
+	cur := toComplete
+	if idx := strings.LastIndex(toComplete, ";"); idx >= 0 {
+		entryPrefix = toComplete[:idx+1]
+		cur = toComplete[idx+1:]
+	}
+	unrestricted := lookupCompletionFlagString(cmd, "user") != ""
+
+	if target, actionsRaw, hasColon := strings.Cut(cur, ":"); hasColon {
+		return completeKeyGrantActions(cmd, entryPrefix, target, actionsRaw, unrestricted)
+	}
+	return completeKeyGrantTargets(cmd, entryPrefix, cur, unrestricted)
 }

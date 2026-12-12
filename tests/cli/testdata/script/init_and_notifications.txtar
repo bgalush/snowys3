@@ -19,6 +19,8 @@ stdout 'PROFILE\s+default'
 snowy whoami
 stdout 'NAME\s+admin'
 stdout 'ROLE\s+admin'
+stdout 'TOKEN\s+\S+'
+stdout 'TOKEN_EXPIRES\s+-'
 
 # Re-using the single-use setup token must fail.
 ! snowy init --addr=http://127.0.0.1:$PORT --setup-token=$SETUP_TOKEN --username=admin2 --password=supersecretpass --no-save
