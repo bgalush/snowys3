@@ -1,18 +1,15 @@
 baseURL: https://bgalush.github.io/snowys3/
 title: SnowyS3
 enableGitInfo: false
-
 module:
   imports:
     - path: github.com/imfing/hextra
-
 markup:
   goldmark:
     renderer:
       unsafe: true
   highlight:
     noClasses: false
-
 menu:
   main:
     - name: Search
@@ -21,7 +18,7 @@ menu:
         type: search
     - name: GitHub
       weight: 5
-      url: "https://github.com/bgalush/snowys3"
+      url: https://github.com/bgalush/snowys3
       params:
         icon: github
     - name: Theme
@@ -29,32 +26,25 @@ menu:
       params:
         type: theme-toggle
         label: false
-
 params:
-  version: "0.11.0"
+  version: 0.12.0
   description: Single-node S3-compatible object storage server backed by SQLite.
-
   navbar:
     displayTitle: true
     displayLogo: false
     width: wide
-
   footer:
     enable: false
     displayCopyright: false
     displayPoweredBy: false
-
   editURL:
     enable: true
-    base: "https://github.com/bgalush/snowys3/edit/main/site/content"
-
+    base: https://github.com/bgalush/snowys3/edit/main/site/content
   theme:
     default: system
     displayToggle: true
-
   page:
     width: wide
-
   search:
     enable: true
     type: flexsearch

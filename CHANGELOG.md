@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.12.0](https://github.com/bgalush/snowys3/compare/v0.11.0...v0.12.0) (2026-12-12)
+
+
+### ⚠ BREAKING CHANGES
+
+* add control-plane capabilities, bucket caller access, and S3 REST hardening ([#91](https://github.com/bgalush/snowys3/issues/91))
+
+### Features
+
+* add control-plane capabilities, bucket caller access, and S3 REST hardening ([#91](https://github.com/bgalush/snowys3/issues/91)) ([62ba29f](https://github.com/bgalush/snowys3/commit/62ba29f91c32c164a0e70e2de79d61bfcbe8163ccb9575d0efcc7bfaf395b033))
+* **cli:** add completion install and uninstall commands ([#88](https://github.com/bgalush/snowys3/issues/88)) ([577eac2](https://github.com/bgalush/snowys3/commit/577eac2d47d77be9bdee0e3662697b987c2cc82d3bfb8f39bb494c1aba8c159a))
+* **website:** add on-the-fly zstd and gzip HTTP compression ([#92](https://github.com/bgalush/snowys3/issues/92)) ([68fec4f](https://github.com/bgalush/snowys3/commit/68fec4fa878aeca728edcc2f735f3956897bfd579fe495a1616ee857d42c3827))
+
 ## [0.11.0](https://github.com/bgalush/snowys3/compare/v0.10.0...v0.11.0) (2026-12-11)
 
 
