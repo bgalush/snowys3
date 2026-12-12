@@ -366,6 +366,9 @@ func verifyWebsiteIndexErrorAndRedirects(t *testing.T, env *testEnv, host string
 	if resp.Header.Get("Cache-Control") != "public, max-age=60" {
 		t.Fatalf("Cache-Control = %q", resp.Header.Get("Cache-Control"))
 	}
+	if got := resp.Header.Get("Content-Security-Policy"); got != "" {
+		t.Fatalf("website GET / Content-Security-Policy = %q, want omitted", got)
+	}
 	etag := resp.Header.Get("ETag")
 	if etag == "" {
 		t.Fatal("missing ETag on website GET")
@@ -722,4 +725,95 @@ func TestS3WebsiteStrictAuditClassification(t *testing.T) {
 	sink.SetError(nil)
 	_, err = adminS3.GetBucketWebsite(ctx, &s3.GetBucketWebsiteInput{Bucket: aws.String("audit-web-bkt")})
 	assertS3Error(t, err, http.StatusNotFound, "NoSuchWebsiteConfiguration")
+}
+
+func TestWebsiteServingOmitsSandboxCSP(t *testing.T) {
+	t.Parallel()
+
+	env := startTestServer(t,
+		withDevMode(),
+		withConfig(func(c *server.Config) {
+			c.HTTP.PublicURL = "http://control.example.test"
+			c.HTTP.S3Domain = "s3.example.test"
+			c.HTTP.WebsiteDomain = "sites.example.test"
+			c.HTTP.WebsiteCustomDomains = []string{"www.acme.test"}
+			c.HTTP.AllowedHosts = []string{"blog.acme.test"}
+		}),
+	)
+	adminH := env.s3(env.s3Client(env.adminKey))
+
+	seedSite := func(bucket string) {
+		t.Helper()
+		env.createBucketCP(env.adminToken, bucket, storage.StorageCAS)
+		env.doControlJSON(http.MethodPatch, "/snowy/api/v1/buckets/"+bucket, env.adminToken, map[string]any{
+			"anonymous_access": "download",
+		}, http.StatusOK, nil)
+		mustPutBucketWebsite(t, adminH.client, bucket, &types.WebsiteConfiguration{
+			IndexDocument: &types.IndexDocument{Suffix: aws.String("index.html")},
+			ErrorDocument: &types.ErrorDocument{Key: aws.String("404.html")},
+		})
+		adminH.mustPut(bucket, "index.html", []byte("<h1>Interactive</h1><script>window.ok=1</script>"), func(in *s3.PutObjectInput) {
+			in.ContentType = aws.String("text/html; charset=utf-8")
+		})
+		adminH.mustPut(bucket, "guide.pdf", []byte("%PDF-1.4\n%website-pdf"), func(in *s3.PutObjectInput) {
+			in.ContentType = aws.String("application/pdf")
+		})
+		adminH.mustPut(bucket, "404.html", []byte("<h1>Not Found</h1>"), func(in *s3.PutObjectInput) {
+			in.ContentType = aws.String("text/html; charset=utf-8")
+		})
+	}
+
+	seedSite("docs-site")
+	seedSite("www.acme.test")
+	seedSite("blog.acme.test")
+
+	// Static Website Hosting (--website-domain and custom domains) MUST omit Content-Security-Policy: sandbox.
+	websiteHosts := []string{
+		"docs-site.sites.example.test",
+		"www.acme.test",
+		"blog.acme.test",
+	}
+	for _, host := range websiteHosts {
+		assertWebsiteUnsandboxed(t, env, host, "/", http.StatusOK, "text/html; charset=utf-8")
+		assertWebsiteUnsandboxed(t, env, host, "/guide.pdf", http.StatusOK, "application/pdf")
+		assertWebsiteUnsandboxed(t, env, host, "/missing-page", http.StatusNotFound, "text/html; charset=utf-8")
+	}
+
+	// Contrast: the same objects served via S3 REST (path-style and virtual-hosted) MUST emit nosniff + CSP sandbox.
+	s3Reads := []struct {
+		label  string
+		host   string
+		path   string
+		wantCT string
+	}{
+		{"path-style HTML", "control.example.test", "/docs-site/index.html", "text/html; charset=utf-8"},
+		{"path-style PDF", "control.example.test", "/docs-site/guide.pdf", "application/pdf"},
+		{"virtual-hosted HTML", "docs-site.s3.example.test", "/index.html", "text/html; charset=utf-8"},
+		{"virtual-hosted PDF", "docs-site.s3.example.test", "/guide.pdf", "application/pdf"},
+	}
+	for _, tc := range s3Reads {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			resp, body := env.doHostHTTP(method, tc.host, tc.path, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("S3 REST %s (%s) = %d %s", tc.label, method, resp.StatusCode, string(body))
+			}
+			assertIntegrationObjectHardeningHeaders(t, "S3 REST "+tc.label+" "+method, resp.Header, tc.wantCT, "")
+		}
+	}
+}
+
+func assertWebsiteUnsandboxed(t *testing.T, env *testEnv, host, path string, wantStatus int, wantCT string) {
+	t.Helper()
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		resp, body := env.doHostHTTP(method, host, path, nil)
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("website %s %s (Host=%s) = %d %s, want %d", method, path, host, resp.StatusCode, string(body), wantStatus)
+		}
+		if got := resp.Header.Get("Content-Security-Policy"); got != "" {
+			t.Fatalf("website %s %s (Host=%s) Content-Security-Policy = %q, want omitted", method, path, host, got)
+		}
+		if got := resp.Header.Get("Content-Type"); got != wantCT {
+			t.Fatalf("website %s %s (Host=%s) Content-Type = %q, want %q", method, path, host, got, wantCT)
+		}
+	}
 }

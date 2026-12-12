@@ -54,6 +54,12 @@ SnowyS3 implements a practical, conformance-tested S3 HTTP surface built for sta
 
 To prevent an unimplemented query parameter from falling through to a destructive bucket or object operation (for example, `DELETE /{bucket}?replication` deleting the bucket), SnowyS3 maintains a strict subresource allowlist (`list-type`, `uploads`, `location`, `versioning`, `versions`, `versionId`, `tagging`, `lifecycle`, `object-lock`, `retention`, `legal-hold`, `encryption`, `publicAccessBlock`, `policyStatus`, `website`, `notification`, `policy`, `cors`, `delete`, `ownershipControls`, `acl`, `uploadId`, `partNumber`, `attributes`, `renameObject`). Any other query subresource returns `501 NotImplemented` immediately.
 
+### Browser security headers
+
+Every S3 REST response—path-style and virtual-hosted `<bucket>.<s3-domain>`, including object reads, listings, `OPTIONS` preflight, `304`, and XML errors—emits `X-Content-Type-Options: nosniff`. Every S3 REST `GetObject` and `HeadObject` response (`200` and `206`) also emits `Content-Security-Policy: sandbox` without altering stored `Content-Type` or `Content-Disposition` headers or `response-*` query overrides, and without adding `Cross-Origin-Resource-Policy: same-origin` so cross-origin media embeds (`<img>`, `<video>`, `<audio>`) and CORS `fetch()` clients remain unaffected.
+
+Because direct browser navigation to a raw S3 REST object URL runs inside a sandboxed opaque origin, inline scripts in HTML or SVG and Chromium's built-in PDF viewer are blocked. Use [Static Websites](../../guides/static-websites/) (`--website-domain` or `--website-custom-domains`), which serve from isolated origins without `Content-Security-Policy: sandbox`, whenever browsers need interactive HTML, JavaScript, or direct native PDF rendering.
+
 ---
 
 ## Automated conformance and fuzzing
