@@ -498,7 +498,7 @@ Single-port HTTP routing MUST enforce 4-tier host precedence isolating `--websit
 - **THEN** the Website Handler immediately returns `403 Forbidden` HTML without executing redirects or serving private objects or private error documents
 
 ### Requirement: Static Website On-the-Fly HTTP Compression
-When enabled, Static Website Hosting `GET` and `HEAD` responses for normal objects and custom `ErrorDocument` objects SHALL negotiate `zstd` or `gzip` via RFC 9110 `Accept-Encoding` quality values (breaking ties by configured server encoding order) for compressible MIME types at or above the minimum byte threshold without persisted `Content-Encoding` or `Range`, keeping S3 REST endpoints and literal key lookups untouched.
+When enabled, Static Website Hosting `GET` and `HEAD` responses for normal objects and custom `ErrorDocument` objects SHALL negotiate `zstd` or `gzip` via RFC 9110 `Accept-Encoding` quality values (breaking ties by configured server encoding order) for compressible MIME types at or above the minimum byte threshold without persisted `Content-Encoding` or active `206` `Range`, keeping S3 REST endpoints and literal key lookups untouched.
 
 #### Scenario: Negotiating zstd and gzip via Accept-Encoding quality values and tie-break order
 - **WHEN** website compression is configured with default `zstd,gzip` and clients send `GET` for a compressible `text/html` object (`>= 1 KiB`) with `Accept-Encoding: gzip, zstd`, `Accept-Encoding: zstd;q=0.5, gzip;q=0.9`, `Accept-Encoding: zstd;q=0, gzip`, and `Accept-Encoding: identity`
