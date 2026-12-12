@@ -1,20 +1,20 @@
 ---
 title: Static Websites
-weight: 4
+weight: 6
 ---
 
-SnowyS3 can serve static websites directly from any `cas`, `filetree`, or `memory` bucket on the same HTTP port as the S3 API, without exposing Control-Plane routes.
+SnowyS3 can serve static websites directly from any CAS, filetree, or memory bucket on the same HTTP port as the S3 API, without exposing Control-Plane routes.
 
 ## Quick setup
 
-1. Start `snowy serve` with a website base domain (for `<bucket>.<domain>` routing), custom domains, or both:
+1. Start `snowy serve` with a website base domain for `<bucket>.<domain>` routing, custom domains, or both:
    ```sh
    snowy serve \
      --data-dir /var/lib/snowy \
      --website-domain sites.example.com \
      --website-custom-domains www.acme.com,docs.acme.com
    ```
-2. Allow anonymous reads on the bucket (removing the default Public Access Block first) and configure an index and error document:
+2. Remove the default Public Access Block, allow anonymous reads, and configure an index and error document:
    ```sh
    snowy bucket create docs --type cas
    snowy bucket public-access-block delete docs -y
@@ -26,7 +26,7 @@ SnowyS3 can serve static websites directly from any `cas`, `filetree`, or `memor
    snowy s3 cp ./dist/ s3://docs/ --recursive
    ```
 
-Your site is now served at `http://docs.sites.example.com/` (or `https://` behind a reverse proxy or native TLS).
+Your site is now served at `http://docs.sites.example.com/`, or over HTTPS behind a reverse proxy or native TLS.
 
 ---
 
@@ -34,13 +34,13 @@ Your site is now served at `http://docs.sites.example.com/` (or `https://` behin
 
 Because the S3 API, Control Plane, and static websites share one port, SnowyS3 evaluates the `Host` header in strict four-tier precedence:
 
-1. **`<bucket>.<s3-domain>`** — Always serves the S3 REST API (virtual-hosted style).
-2. **Primary server hosts** (`--public-url` host, bare `--s3-domain`, loopback, and bare IPs) — Always serve `/snowy*` Control-Plane endpoints and path-style S3.
-3. **`<bucket>.<website-domain>`** — Routes exclusively to the static website handler for `<bucket>`.
-4. **Custom domains** (`--website-custom-domains`, or an `--allowed-hosts` entry matching a bucket with website hosting configured) — Routes exclusively to the website handler for the bucket matching the exact hostname.
+1. **Virtual-hosted S3** (`<bucket>.<s3-domain>`): Always serves the S3 REST API.
+2. **Primary server hosts**: The `--public-url` host, bare `--s3-domain`, loopback, and bare IPs always serve `/snowy*` Control-Plane endpoints and path-style S3.
+3. **Bucket website subdomains** (`<bucket>.<website-domain>`): Routes exclusively to the static website handler for that bucket.
+4. **Custom domains**: Entries in `--website-custom-domains`, or an `--allowed-hosts` entry matching a bucket of the same name with website hosting configured, route exclusively to the matching bucket's website handler.
 
 {{< callout type="warning" >}}
-Website hosts **never** expose `/snowy*` Control-Plane or probe endpoints, and only accept unauthenticated `GET` and `HEAD` requests (other methods return `405 Method Not Allowed`).
+Website hosts **never** expose `/snowy*` Control-Plane or probe endpoints, and only accept unauthenticated `GET` and `HEAD` requests. Other methods fail with 405 Method Not Allowed.
 {{< /callout >}}
 
 `--website-domain` cannot collide with `--s3-domain` or your `--public-url` host.
@@ -51,13 +51,13 @@ Website hosts **never** expose `/snowy*` Control-Plane or probe endpoints, and o
 
 ### Per-object redirects
 
-Set `x-amz-website-redirect-location` on any object to issue a `301` redirect when fetched through the website handler:
+Set `x-amz-website-redirect-location` on any object to issue a 301 redirect when fetched through the website handler:
 
 ```sh
 snowy s3 cp ./moved.html s3://docs/old-page.html --website-redirect /new-page.html
 ```
 
-Redirect targets must begin with `/`, `http://`, or `https://` (up to 2 KiB, with no control characters).
+Redirect targets must begin with `/`, `http://`, or `https://` and stay within 2 KiB with no control characters.
 
 ### Whole-bucket redirects and routing rules
 
@@ -69,20 +69,20 @@ snowy bucket website set legacy-site \
   --redirect-all-protocol https
 ```
 
-For conditional prefix or error-code redirects (up to 50 S3 `RoutingRules`), pass a JSON configuration file via `-f`:
+For conditional prefix or error-code redirects—up to 50 S3 routing rules—pass a JSON configuration file via `-f`:
 
 ```sh
 snowy bucket website set docs -f ./website.json
 ```
 
-Standard S3 `?website` XML (`GetBucketWebsite`, `PutBucketWebsite`, `DeleteBucketWebsite`) is also supported for admin and bucket-owner callers.
+Standard S3 `?website` XML endpoints are also supported for admin and bucket-owner callers.
 
 ---
 
 ## Serving behavior
 
-- **Access enforcement:** Requests are checked against the bucket's anonymous access (`download` or `public`) and `RestrictPublicBuckets` *before* evaluating redirects or custom error pages. Blocked buckets return a plain `403 Forbidden` page with zero metadata leakage.
-- **Directory index handling:** Requests to `/` or a prefix ending in `/` resolve `<prefix><IndexDocument>`. Requests to a prefix without a trailing slash redirect (`302`) to `<prefix>/` when an index document exists.
-- **Error documents:** Missing keys return the configured `ErrorDocument` body while preserving the original `404` status code.
-- **HTTP features:** Conditional `ETag`/`If-None-Match` (`304`), byte `Range` requests (`206`), persisted HTTP headers (`Cache-Control`, `Content-Type`, `Content-Encoding`, etc.), and dynamic `x-amz-expiration` headers all work with zero SQLite writes on reads.
-- **Encryption:** `SSE-S3` objects are decrypted transparently; `SSE-C` objects cannot be served anonymously and return `400 Bad Request`.
+- **Access enforcement:** Requests are checked against the bucket's anonymous access mode and `RestrictPublicBuckets` *before* evaluating redirects or custom error pages. Blocked buckets return a plain 403 Forbidden page with zero metadata leakage.
+- **Directory index handling:** Requests to `/` or a prefix ending in `/` resolve the configured index document. Requests to a prefix without a trailing slash redirect with 302 to the trailing-slash path when an index document exists.
+- **Error documents:** Missing keys return the configured error document body while preserving the original 404 status code.
+- **HTTP features:** Conditional `ETag` and `If-None-Match` 304 responses, byte `Range` 206 requests, persisted HTTP headers such as `Cache-Control` and `Content-Type`, and dynamic `x-amz-expiration` headers all work with zero SQLite writes on reads.
+- **Encryption:** SSE-S3 objects are decrypted transparently. SSE-C objects cannot be served anonymously and return 400 Bad Request.

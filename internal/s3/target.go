@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -359,6 +360,18 @@ func validateAndResolveSubresource(q url.Values) (subresourceKind, error) {
 		return subPartNumber, nil
 	}
 	return active, nil
+}
+
+// AllowedSubresources returns a sorted defensive copy of the closed S3
+// subresource query parameter allowlist enforced by SnowyS3.
+func AllowedSubresources() []string {
+	out := make([]string, 0, len(allowedSubresourceParams)+2)
+	for name := range allowedSubresourceParams {
+		out = append(out, name)
+	}
+	out = append(out, "partNumber", "versionId")
+	slices.Sort(out)
+	return out
 }
 
 func isAllowedNonSubresourceParam(key string) bool {

@@ -1,5 +1,5 @@
 {{ define "main" }}
-<div class="hl-landing">
+<div class="hl-landing" style="--hl-wood-grain: url('{{ "images/wood-grain.svg" | relURL }}');">
   <!-- Hero Section with From the Hollow SVG -->
   <section class="hl-hero" aria-label="SnowyS3 introduction">
     <img
@@ -8,7 +8,6 @@
       class="hl-hero-img"
       fetchpriority="high"
     >
-    <div class="hl-hero-scrim" aria-hidden="true"></div>
     <div class="hl-hero-corner">
       <a
         href="https://github.com/bgalush/snowys3"
@@ -18,7 +17,7 @@
         aria-label="GitHub"
         title="GitHub"
       >
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
       </a>
       <button
         type="button"
@@ -27,9 +26,9 @@
         aria-label="Switch theme"
         title="Switch theme"
       >
-        <svg data-hl-theme-icon="light" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
-        <svg data-hl-theme-icon="dark" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
-        <svg data-hl-theme-icon="system" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+        <svg data-hl-theme-icon="light" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+        <svg data-hl-theme-icon="dark" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        <svg data-hl-theme-icon="system" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
       </button>
     </div>
     <div class="hl-container hl-hero-inner">
@@ -39,7 +38,7 @@
     </div>
   </section>
 
-  <!-- Main Card: Intro, Quickstart & Bucket Types -->
+  <!-- Main Card: Intro, Quickstart, Bucket Types & Features -->
   <section id="quickstart" class="hl-container hl-section hl-section-pb">
     <div class="hl-card">
       <div class="hl-split">
@@ -65,7 +64,7 @@
             <div class="hl-code-meta">
               <span>Docker Compose</span>
               <span aria-hidden="true">&middot;</span>
-              <a href="{{ "docs/getting-started/#installation" | relURL }}" class="hl-inline-link">Other deployment options &rarr;</a>
+              <a href="{{ "docs/installation/" | relURL }}" class="hl-inline-link">Other installation options &rarr;</a>
             </div>
           </div>
 
@@ -93,123 +92,178 @@ volumes:
         </div>
       </div>
 
-      <!-- Bucket Types Strip -->
-      <div class="hl-buckets-strip" aria-label="Bucket types">
-        <div class="hl-bucket-item">
-          <div class="hl-card-head">
-            <h3 class="hl-h3">Filetree Buckets</h3>
-            <svg class="hl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+      <!-- Bucket Types Showcase -->
+      <div class="hl-buckets-section" aria-labelledby="hl-buckets-heading">
+        <div class="hl-section-head">
+          <div class="hl-buckets-head-row">
+            <h2 id="hl-buckets-heading" class="hl-h2">Three storage backends, one server</h2>
+            <a href="{{ "docs/guides/storage-backends/" | relURL }}" class="hl-inline-link">Compare backends &rarr;</a>
           </div>
-          <p class="hl-body">
-            Buckets are folders, objects are files. Browse them in a file explorer, share buckets over SMB, and back them up with rsync or restic.
+          <p class="hl-lead">
+            Choose the right storage model for each bucket—mix plain folders, deduplicated blobs, and in-memory buckets side by side.
           </p>
         </div>
 
-        <div class="hl-bucket-item">
-          <div class="hl-card-head">
-            <h3 class="hl-h3">Content-Addressable Buckets</h3>
-            <svg class="hl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
-          </div>
-          <p class="hl-body">
-            Efficient, deduplicated blobs on disk. Zero-copy operations, integrity-verified storage, and lock-free reads. Highest performance and great for power users.
+        <div class="hl-buckets-grid">
+          <!-- Filetree -->
+          <article class="hl-bucket-card">
+            <div class="hl-bucket-title-group">
+              <svg class="hl-bucket-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              <h3 class="hl-h3">Filetree</h3>
+            </div>
+
+            <div class="hl-bucket-diagram" aria-hidden="true">
+              <svg viewBox="0 0 280 76" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <rect x="12" y="10" width="96" height="20" rx="3" class="hl-svg-node-accent"/>
+                <text x="20" y="23.5" class="hl-svg-mono hl-svg-text-accent">photos/</text>
+                <path d="M26 30 V45 H46 M26 45 V61 H46" class="hl-svg-line"/>
+                <rect x="48" y="36" width="112" height="17" rx="3" class="hl-svg-node"/>
+                <text x="56" y="47.5" class="hl-svg-mono hl-svg-text">2026/cabin.jpg</text>
+                <rect x="48" y="56" width="122" height="17" rx="3" class="hl-svg-node"/>
+                <text x="56" y="67.5" class="hl-svg-mono hl-svg-text">2026/spruce.raw</text>
+                <text x="268" y="23" text-anchor="end" class="hl-svg-mono hl-svg-muted">POSIX</text>
+              </svg>
+            </div>
+
+            <p class="hl-body">
+              Buckets are folders, objects are plain files with zero sidecars. Browse in a file manager, share over SMB, and back up with rsync or restic.
+            </p>
+          </article>
+
+          <!-- Content-Addressable -->
+          <article class="hl-bucket-card">
+            <div class="hl-bucket-title-group">
+              <svg class="hl-bucket-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+              <h3 class="hl-h3">Content-Addressable</h3>
+            </div>
+
+            <div class="hl-bucket-diagram" aria-hidden="true">
+              <svg viewBox="0 0 280 76" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <rect x="12" y="13" width="82" height="19" rx="3" class="hl-svg-node"/>
+                <text x="20" y="25.5" class="hl-svg-mono hl-svg-text">v1.tar.gz</text>
+                <rect x="12" y="44" width="82" height="19" rx="3" class="hl-svg-node"/>
+                <text x="20" y="56.5" class="hl-svg-mono hl-svg-text">v2.tar.gz</text>
+                <path d="M94 22.5 H118 V38 H144 M94 53.5 H118 V38" class="hl-svg-line"/>
+                <polygon points="144,34.5 151,38 144,41.5" class="hl-svg-arrow"/>
+                <rect x="154" y="21" width="114" height="34" rx="3" class="hl-svg-node-accent"/>
+                <text x="163" y="35.5" class="hl-svg-mono hl-svg-text-accent">sha256/a94f…</text>
+                <text x="163" y="48.5" class="hl-svg-mono hl-svg-muted">1x blob · 0400</text>
+              </svg>
+            </div>
+
+            <p class="hl-body">
+              Immutable, deduplicated blobs on disk. Zero-copy multipart and copies, lock-free reads, at-rest encryption, versioning, and Object Lock.
+            </p>
+          </article>
+
+          <!-- Memory -->
+          <article class="hl-bucket-card">
+            <div class="hl-bucket-title-group">
+              <svg class="hl-bucket-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
+              <h3 class="hl-h3">Memory</h3>
+            </div>
+
+            <div class="hl-bucket-diagram" aria-hidden="true">
+              <svg viewBox="0 0 280 76" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <rect x="12" y="13" width="256" height="50" rx="3" class="hl-svg-node"/>
+                <rect x="22" y="23" width="32" height="13" rx="2" class="hl-svg-node-accent"/>
+                <rect x="59" y="23" width="32" height="13" rx="2" class="hl-svg-node-accent"/>
+                <rect x="96" y="23" width="32" height="13" rx="2" class="hl-svg-node-accent"/>
+                <rect x="133" y="23" width="32" height="13" rx="2" class="hl-svg-slot"/>
+                <rect x="170" y="23" width="32" height="13" rx="2" class="hl-svg-slot"/>
+                <text x="22" y="53" class="hl-svg-mono hl-svg-text">ram://ci-cache</text>
+                <text x="258" y="53" text-anchor="end" class="hl-svg-mono hl-svg-muted">0 B on disk</text>
+              </svg>
+            </div>
+
+            <p class="hl-body">
+              In-memory storage with zero object data written to disk. Instant reads and writes for tests, CI pipelines, caching, and ephemeral workloads.
+            </p>
+          </article>
+        </div>
+      </div>
+
+      <!-- Features -->
+      <div id="features" class="hl-features-block" aria-labelledby="hl-features-heading">
+        <div class="hl-section-head">
+          <h2 id="hl-features-heading" class="hl-h2">Built for standalone reliability</h2>
+          <p class="hl-lead">
+            Everything you need to run S3-compatible storage on a single node, without the weight of a distributed cluster.
           </p>
         </div>
 
-        <div class="hl-bucket-item">
-          <div class="hl-card-head">
-            <h3 class="hl-h3">Memory Buckets</h3>
-            <svg class="hl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
-          </div>
-          <p class="hl-body">
-            In-memory buckets with zero object data written to disk. Use it for tests, CI systems, caching, and other ephemeral workloads.
-          </p>
+        <div class="hl-feature-grid">
+          <article class="hl-feature-item">
+            <div class="hl-card-head">
+              <h3 class="hl-h3">Single static binary</h3>
+              <svg class="hl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+            </div>
+            <p class="hl-body">
+              Server, SQLite metadata store, background workers, and CLI ship in one executable with no external services. Run it via standalone binaries, Linux packages, or distroless containers.
+            </p>
+            <a href="{{ "docs/operations/deployment/" | relURL }}" class="hl-inline-link hl-feature-link">Deployment guide &rarr;</a>
+          </article>
+
+          <article class="hl-feature-item">
+            <div class="hl-card-head">
+              <h3 class="hl-h3">Built-in admin &amp; S3 CLI</h3>
+              <svg class="hl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            </div>
+            <p class="hl-body">
+              Manage users, buckets, and keys with browser or password login, and upload, stream, sync, or presign objects using <code>snowy</code> without touching <code>~/.aws</code>.
+            </p>
+            <a href="{{ "docs/reference/cli/" | relURL }}" class="hl-inline-link hl-feature-link">CLI reference &rarr;</a>
+          </article>
+
+          <article class="hl-feature-item">
+            <div class="hl-card-head">
+              <h3 class="hl-h3">Access control &amp; encryption</h3>
+              <svg class="hl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            </div>
+            <p class="hl-body">
+              Role-based access control, prefix-scoped S3 keys, and Public Access Block pair with at-rest encryption, key rotation, and Object Lock (WORM) retention.
+            </p>
+            <a href="{{ "docs/guides/access-control/" | relURL }}" class="hl-inline-link hl-feature-link">Access control guide &rarr;</a>
+          </article>
+
+          <article class="hl-feature-item">
+            <div class="hl-card-head">
+              <h3 class="hl-h3">Rich S3 capabilities</h3>
+              <svg class="hl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+            </div>
+            <p class="hl-body">
+              Multipart uploads, object versioning, lifecycle rules, static website hosting on the same port, event webhooks, and per-bucket vector search out of the box.
+            </p>
+            <a href="{{ "docs/reference/s3-compatibility/" | relURL }}" class="hl-inline-link hl-feature-link">S3 compatibility &rarr;</a>
+          </article>
+
+          <article class="hl-feature-item">
+            <div class="hl-card-head">
+              <h3 class="hl-h3">Integrity &amp; auditability</h3>
+              <svg class="hl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+            </div>
+            <p class="hl-body">
+              End-to-end checksums, background bit-rot scrubbing, and crash-orphan sweeping protect stored data alongside append-only audit trails with PII redaction.
+            </p>
+            <a href="{{ "docs/operations/integrity/" | relURL }}" class="hl-inline-link hl-feature-link">Data integrity &rarr;</a>
+          </article>
+
+          <article class="hl-feature-item">
+            <div class="hl-card-head">
+              <h3 class="hl-h3">Simple backups &amp; recovery</h3>
+              <svg class="hl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
+            </div>
+            <p class="hl-body">
+              Online SQLite snapshots, Litestream replication, and offline disaster recovery with storage reconciliation—plus health probes and Prometheus metrics.
+            </p>
+            <a href="{{ "docs/operations/backups-and-restore/" | relURL }}" class="hl-inline-link hl-feature-link">Backups &amp; restore &rarr;</a>
+          </article>
         </div>
       </div>
     </div>
   </section>
 </div>
 
-<script>
-  (function () {
-    var snippet = document.getElementById('hl-snippet-compose');
-    var copyBtn = document.getElementById('hl-copy-btn');
-    var copyLabel = document.getElementById('hl-copy-label');
-    var copyDone = document.getElementById('hl-copy-done');
-    var copyStatus = document.getElementById('hl-copy-status');
-    var resetTimer = null;
-
-    if (copyBtn && copyLabel && copyDone && snippet) {
-      copyBtn.addEventListener('click', function () {
-        var text = snippet.textContent.trim();
-        if (!navigator.clipboard || !navigator.clipboard.writeText || !text) {
-          return;
-        }
-        navigator.clipboard.writeText(text).then(function () {
-          copyLabel.classList.add('hl-is-hidden');
-          copyDone.classList.remove('hl-is-hidden');
-          copyBtn.setAttribute('aria-label', 'Copied snippet');
-          if (copyStatus) {
-            copyStatus.textContent = 'Copied snippet to clipboard.';
-          }
-          clearTimeout(resetTimer);
-          resetTimer = setTimeout(function () {
-            copyDone.classList.add('hl-is-hidden');
-            copyLabel.classList.remove('hl-is-hidden');
-            copyBtn.setAttribute('aria-label', 'Copy snippet');
-            if (copyStatus) {
-              copyStatus.textContent = '';
-            }
-          }, 2000);
-        }).catch(function () {});
-      });
-    }
-    var themeBtn = document.getElementById('hl-theme-btn');
-    if (themeBtn) {
-      var order = ['light', 'dark', 'system'];
-      var labels = { light: 'Theme: Light', dark: 'Theme: Dark', system: 'Theme: System' };
-      var icons = {
-        light: themeBtn.querySelector('[data-hl-theme-icon="light"]'),
-        dark: themeBtn.querySelector('[data-hl-theme-icon="dark"]'),
-        system: themeBtn.querySelector('[data-hl-theme-icon="system"]')
-      };
-
-      function getMode() {
-        var saved = localStorage.getItem('color-theme');
-        return order.indexOf(saved) !== -1 ? saved : 'system';
-      }
-
-      function renderMode(mode) {
-        order.forEach(function (m) {
-          if (!icons[m]) return;
-          if (m === mode) {
-            icons[m].removeAttribute('hidden');
-          } else {
-            icons[m].setAttribute('hidden', '');
-          }
-        });
-        themeBtn.setAttribute('title', labels[mode]);
-        themeBtn.setAttribute('aria-label', labels[mode]);
-      }
-
-      renderMode(getMode());
-
-      themeBtn.addEventListener('click', function () {
-        var current = getMode();
-        var next = order[(order.indexOf(current) + 1) % order.length];
-        localStorage.setItem('color-theme', next);
-        if (typeof setTheme === 'function') {
-          setTheme(next);
-        } else {
-          var resolved = next === 'system'
-            ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-            : next;
-          document.documentElement.classList.remove('light', 'dark');
-          document.documentElement.classList.add(resolved);
-          document.documentElement.style.colorScheme = resolved;
-        }
-        renderMode(next);
-      });
-    }
-  })();
-</script>
+{{- $landingJs := resources.Get "js/landing.js" | minify | fingerprint -}}
+<script defer src="{{ $landingJs.RelPermalink }}" integrity="{{ $landingJs.Data.Integrity }}"></script>
 {{ end }}

@@ -1,0 +1,81 @@
+{{/* Always-visible sticky bottom pagination tray matching the left & right bottom trays */}}
+{{- $navRoot := cond (eq site.Home.Type "docs") site.Home .FirstSection -}}
+{{- $scratch := newScratch -}}
+{{- $scratch.Set "pages" (slice) -}}
+
+{{- if $navRoot -}}
+  {{- if ne $navRoot.Params.sidebar.exclude true -}}
+    {{- $scratch.Add "pages" (slice $navRoot) -}}
+  {{- end -}}
+  {{- template "hl-pager-collect" (dict "node" $navRoot "scratch" $scratch "depth" 0) -}}
+{{- end -}}
+
+{{- $pages := $scratch.Get "pages" -}}
+{{- $currentIdx := -1 -}}
+{{- range $idx, $p := $pages -}}
+  {{- if eq $p.RelPermalink $.RelPermalink -}}
+    {{- $currentIdx = $idx -}}
+  {{- end -}}
+{{- end -}}
+
+{{- $prev := false -}}
+{{- $next := false -}}
+{{- if ge $currentIdx 0 -}}
+  {{- if gt $currentIdx 0 -}}
+    {{- $prev = index $pages (sub $currentIdx 1) -}}
+  {{- end -}}
+  {{- if lt (add $currentIdx 1) (len $pages) -}}
+    {{- $next = index $pages (add $currentIdx 1) -}}
+  {{- end -}}
+{{- end -}}
+
+{{- if eq .Params.prev false -}}
+  {{- $prev = false -}}
+{{- else -}}
+  {{- with .Params.prev -}}
+    {{- with $.Site.GetPage . -}}{{- $prev = . -}}{{- end -}}
+  {{- end -}}
+{{- end -}}
+
+{{- if eq .Params.next false -}}
+  {{- $next = false -}}
+{{- else -}}
+  {{- with .Params.next -}}
+    {{- with $.Site.GetPage . -}}{{- $next = . -}}{{- end -}}
+  {{- end -}}
+{{- end -}}
+
+{{- if or $prev $next -}}
+  <nav class="hl-pager-tray hx:print:hidden" aria-label="Page navigation">
+    <div class="hl-pager-inner">
+      {{- if $prev -}}
+        {{- $prevTitle := partial "utils/title" $prev -}}
+        <a href="{{ $prev.RelPermalink }}" title="{{ $prevTitle }}" class="hl-pager-link hl-pager-prev">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+          <span class="hl-pager-text">{{ $prevTitle }}</span>
+        </a>
+      {{- else -}}
+        <span></span>
+      {{- end -}}
+
+      {{- if $next -}}
+        {{- $nextTitle := partial "utils/title" $next -}}
+        <a href="{{ $next.RelPermalink }}" title="{{ $nextTitle }}" class="hl-pager-link hl-pager-next">
+          <span class="hl-pager-text">{{ $nextTitle }}</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+        </a>
+      {{- end -}}
+    </div>
+  </nav>
+{{- end -}}
+
+{{- define "hl-pager-collect" -}}
+  {{- if ge .depth 4 -}}{{- return -}}{{- end -}}
+  {{- $items := where (union .node.RegularPages .node.Sections) "Params.sidebar.exclude" "!=" true -}}
+  {{- range $items.ByWeight -}}
+    {{- if not .Params.sidebar.separator -}}
+      {{- $.scratch.Add "pages" (slice .) -}}
+      {{- template "hl-pager-collect" (dict "node" . "scratch" $.scratch "depth" (add $.depth 1)) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}

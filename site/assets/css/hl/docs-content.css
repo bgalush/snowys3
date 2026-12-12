@@ -1,0 +1,272 @@
+/* ==========================================================================
+   Docs Content — Typography, Code Blocks, Tables, Cards & Callouts
+   ========================================================================== */
+
+.content h1,
+.content h2,
+.content h3 {
+  font-family: var(--hl-font-display);
+  color: var(--hl-on-surface);
+  letter-spacing: -0.015em;
+}
+
+.content h1 {
+  font-weight: 700;
+}
+
+.content h2 {
+  font-weight: 600;
+  border-bottom-color: var(--hl-outline-variant);
+}
+
+.content h3 {
+  font-weight: 600;
+}
+
+.content h4 {
+  font-family: var(--hl-font-sans);
+  font-weight: 600;
+  color: var(--hl-on-surface);
+}
+
+.content p,
+.content li {
+  color: var(--hl-on-surface);
+}
+
+.content blockquote {
+  background-color: var(--hl-surface-low);
+  border-inline-start: 2px solid var(--hl-primary);
+  border-radius: 0 4px 4px 0;
+  padding: 0.75rem 1rem;
+  color: var(--hl-on-surface-variant);
+}
+
+.content hr {
+  border-color: var(--hl-outline-variant);
+}
+
+.content a {
+  color: var(--hl-primary);
+  text-decoration-color: color-mix(in srgb, var(--hl-primary) 40%, transparent);
+  text-underline-offset: 3px;
+}
+
+.content a:hover {
+  text-decoration-color: var(--hl-primary);
+}
+
+/* Inline code & code blocks */
+.content code:not(pre code) {
+  font-family: var(--hl-font-mono);
+  background-color: var(--hl-bg-recessed);
+  border: 1px solid var(--hl-outline-variant);
+  border-radius: 3px;
+  color: var(--hl-on-surface);
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+@media (max-width: 520px) {
+  .content p code,
+  .content li code,
+  .content blockquote code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+.hextra-code-block pre {
+  font-family: var(--hl-font-mono);
+  background-color: var(--hl-bg-recessed) !important;
+  border: 1px solid var(--hl-outline-variant);
+  border-radius: 4px !important;
+}
+
+.hextra-code-block .hextra-code-filename {
+  font-family: var(--hl-font-mono);
+  background-color: var(--hl-surface-container) !important;
+  color: var(--hl-on-surface-variant) !important;
+  border: 1px solid var(--hl-outline-variant);
+  border-bottom: 0;
+  border-radius: 4px 4px 0 0 !important;
+}
+
+.hextra-code-block .hextra-code-filename + div pre {
+  border-top-left-radius: 0 !important;
+  border-top-right-radius: 0 !important;
+}
+
+.hextra-code-block .hextra-code-copy-btn {
+  border-radius: 3px !important;
+  background-color: var(--hl-bg-control) !important;
+  border: 1px solid var(--hl-outline-variant) !important;
+  color: var(--hl-on-surface-variant) !important;
+  transition: background-color 100ms ease-out, color 100ms ease-out !important;
+}
+
+.hextra-code-block .hextra-code-copy-btn:hover {
+  background-color: var(--hl-bg-control-hover) !important;
+  color: var(--hl-on-surface) !important;
+}
+
+/* Tables: full-width table inside overflow-x wrapper */
+.hl-doc-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin-block: 1.5rem;
+  border: 1px solid var(--hl-outline-variant);
+  border-radius: 4px;
+  background-color: var(--hl-bg-elevated);
+}
+
+.hl-doc-table-wrap:first-child {
+  margin-top: 0;
+}
+
+.content .hl-doc-table-wrap > table,
+.content table {
+  display: table !important;
+  width: 100% !important;
+  margin: 0 !important;
+  border-collapse: collapse;
+  font-family: var(--hl-font-sans);
+  font-variant-numeric: tabular-nums;
+  background-color: transparent;
+}
+
+.content th,
+.content td {
+  border-color: var(--hl-outline-variant);
+}
+
+.content .hl-doc-table-wrap > table th,
+.content .hl-doc-table-wrap > table td {
+  border-left: 0;
+  border-right: 0;
+  padding: 0.625rem 0.875rem;
+  vertical-align: top;
+}
+
+.content .hl-doc-table-wrap > table thead tr,
+.content .hl-doc-table-wrap > table thead th {
+  border-top: 0;
+}
+
+.content .hl-doc-table-wrap > table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.content .hl-doc-table-wrap > table th + th,
+.content .hl-doc-table-wrap > table td + td {
+  border-left: 1px solid var(--hl-outline-variant);
+}
+
+.content thead {
+  background-color: var(--hl-bg-panel);
+}
+
+.content tbody tr:nth-child(even) {
+  background-color: var(--hl-bg-table-stripe);
+}
+
+/* Guide cards ({{< cards >}}) — clean custom classes from card.html */
+.hl-doc-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  overflow: hidden;
+  border-radius: 4px;
+  border: 1px solid var(--hl-outline-variant);
+  background-color: var(--hl-bg-elevated);
+  color: var(--hl-on-surface);
+  text-decoration: none;
+  box-shadow: none;
+  transition: background-color 100ms ease-out, border-color 100ms ease-out;
+}
+
+.hl-doc-card:hover {
+  background-color: var(--hl-bg-panel);
+  border-color: var(--hl-outline);
+}
+
+.hl-doc-card-body {
+  margin-top: 0;
+}
+
+.hl-doc-card-body--below-image {
+  margin-top: auto;
+}
+
+.hl-doc-card .hextra-card-title,
+.hl-doc-card .hextra-card-icon {
+  font-family: var(--hl-font-sans);
+  color: var(--hl-on-surface);
+}
+
+.hl-doc-card .hextra-card-subtitle {
+  font-family: var(--hl-font-sans);
+  color: var(--hl-on-surface-variant);
+}
+
+/* Semantic callouts ({{< callout >}}) — zero Tailwind utility-class hacks */
+.hl-callout {
+  display: flex;
+  overflow-x: auto;
+  margin-top: 1.5rem;
+  padding: 0.625rem 1rem 0.625rem 0;
+  border-radius: 4px;
+  border: 1px solid var(--hl-outline-variant);
+  background-color: var(--hl-surface-low);
+  color: var(--hl-on-surface);
+}
+
+.hl-callout-icon {
+  flex: 0 0 auto;
+  padding-inline: 0.75rem 0.5rem;
+  line-height: 1.75rem;
+}
+
+.hl-callout-emoji {
+  user-select: none;
+  font-size: 1.15rem;
+}
+
+.hl-callout-body {
+  width: 100%;
+  min-width: 0;
+  line-height: 1.7;
+}
+
+.hl-callout-body > :first-child {
+  margin-top: 0;
+}
+
+.hl-callout-body > :last-child {
+  margin-bottom: 0;
+}
+
+.hl-callout--default,
+.hl-callout--info {
+  background-color: var(--hl-surface-low);
+  border-color: color-mix(in srgb, var(--hl-secondary) 45%, var(--hl-outline-variant));
+}
+
+.hl-callout--default .hl-callout-icon svg,
+.hl-callout--info .hl-callout-icon svg {
+  color: var(--hl-secondary);
+}
+
+.hl-callout--warning,
+.hl-callout--error,
+.hl-callout--important {
+  background-color: var(--hl-bg-callout-warn);
+  border-color: color-mix(in srgb, var(--hl-primary) 40%, var(--hl-outline-variant));
+}
+
+.hl-callout--warning .hl-callout-icon svg,
+.hl-callout--error .hl-callout-icon svg,
+.hl-callout--important .hl-callout-icon svg {
+  color: var(--hl-primary);
+}

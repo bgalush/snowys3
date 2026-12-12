@@ -1,0 +1,28 @@
+{{/* Shared recursive TOC item list used by both desktop toc.html and narrow-screen hl-docs-subbar.html */}}
+{{- $headings := .headings -}}
+{{- $level := .level | default 0 -}}
+{{- if ge $level 6 -}}
+  {{- return -}}
+{{- end -}}
+
+{{- $itemClass := cond (eq $level 0) "hl-toc-item hl-toc-section" "hl-toc-item hl-toc-subitem" -}}
+{{- $linkClass := cond (eq $level 0) "hl-toc-link hl-toc-link-top" "hl-toc-link hl-toc-link-sub" -}}
+
+{{- range $headings }}
+  {{- if .Title }}
+    <li class="{{ $itemClass }}">
+      <a class="{{ $linkClass }} hx:hextra-focus-visible-inset" href="#{{ anchorize .ID }}">
+        {{- .Title | safeHTML | plainify | htmlUnescape }}
+      </a>
+      {{- with .Headings -}}
+        <ul class="hl-toc-sublist">
+          {{- partial "hl-toc-items.html" (dict "headings" . "level" (add $level 1)) -}}
+        </ul>
+      {{- end -}}
+    </li>
+  {{- else -}}
+    {{- with .Headings -}}
+      {{- partial "hl-toc-items.html" (dict "headings" . "level" (add $level 1)) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}

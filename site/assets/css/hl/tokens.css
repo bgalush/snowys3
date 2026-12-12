@@ -1,0 +1,177 @@
+/* ==========================================================================
+   Hollow Ledger — Design Tokens & Theme Palette
+   Warm archival paper meets crisp architectural precision.
+   ========================================================================== */
+
+:root {
+  /* Layout & chrome dimensions */
+  --hl-tray-height: 3.5rem;
+  --hl-subbar-height: 2.85rem;
+  --hextra-max-page-width: 100rem;
+  --hextra-max-navbar-width: 100rem;
+
+  /* Z-index scale */
+  --hl-z-pager: 10;
+  --hl-z-backdrop: 21;
+  --hl-z-drawer: 22;
+  --hl-z-subbar: 25;
+  --hl-z-nav: 30;
+
+  /* Raw palette (light: warm archival paper) */
+  --hl-primary: #6D1619;
+  --hl-on-primary: #FFFFFF;
+  --hl-primary-container: #8C2D2D;
+  --hl-secondary: #426748;
+  --hl-secondary-container: #C1EAC3;
+  --hl-on-secondary-container: #14371D;
+  --hl-surface: #EFE9DA;
+  --hl-surface-bright: #F8F4EA;
+  --hl-surface-lowest: #F8F4EA;
+  --hl-surface-low: #E8E1D0;
+  --hl-surface-container: #E1D9C6;
+  --hl-surface-high: #D8CEB8;
+  --hl-on-surface: #201B14;
+  --hl-on-surface-variant: #574F47;
+  --hl-outline: #7F756D;
+  --hl-outline-variant: #C2B9A8;
+
+  /* Semantic roles (flip cleanly in dark mode without per-component overrides) */
+  --hl-bg-elevated: var(--hl-surface-lowest);
+  --hl-bg-recessed: var(--hl-surface-low);
+  --hl-bg-panel: var(--hl-surface-low);
+  --hl-bg-control: var(--hl-surface-lowest);
+  --hl-bg-control-hover: var(--hl-surface-container);
+  --hl-bg-nav: color-mix(in srgb, var(--hl-surface-lowest) 94%, transparent);
+  --hl-bg-sidebar-active: color-mix(in srgb, var(--hl-primary) 12%, transparent);
+  --hl-bg-table-stripe: color-mix(in srgb, var(--hl-surface-low) 55%, transparent);
+  --hl-bg-callout-warn: color-mix(in srgb, var(--hl-primary) 7%, var(--hl-surface-lowest));
+  --hl-mark-bg: rgba(209, 73, 91, 0.2);
+  --hl-backdrop-bg: rgba(12, 10, 8, 0.38);
+  --hl-shadow-popover: 0 10px 28px rgba(12, 10, 8, 0.14);
+  --hl-shadow-dialog: 0 18px 44px rgba(12, 10, 8, 0.2);
+
+  /* Landing & diagram tuning */
+  --hl-hero-bg: #5f7d8a;
+  --hl-hero-brightness: 2.5;
+  --hl-wood-opacity: 0.065;
+  --hl-sdiag-stage-bg: var(--hl-surface-lowest);
+  --hl-sdiag-dot-mix: 50%;
+  --hl-sdiag-zone-mix: 62%;
+  --hl-sdiag-tint-primary: 12%;
+  --hl-sdiag-tint-secondary: 14%;
+  --hl-sdiag-pill-bg: var(--hl-surface-low);
+  --hl-sdiag-pill-num-bg: var(--hl-surface-container);
+
+  /* Typography */
+  --hl-font-display: "Brygada 1918", Georgia, Cambria, serif;
+  --hl-font-sans: "Instrument Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --hl-font-mono: "Red Hat Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Hextra theme overrides */
+  --primary-hue: 358deg;
+  --primary-saturation: 66%;
+  --primary-lightness: 26%;
+  --hx-font-sans: var(--hl-font-sans);
+  --hx-default-font-family: var(--hl-font-sans);
+  --hx-font-mono: var(--hl-font-mono);
+  --hx-default-mono-font-family: var(--hl-font-mono);
+  --hx-color-white: #EFE9DA;
+  --hx-color-dark: #141210;
+  --hx-color-gray-50: #E8E1D0;
+  --hx-color-gray-100: #E1D9C6;
+  --hx-color-gray-200: #C2B9A8;
+  --hx-color-gray-300: #B3A999;
+  --hx-color-gray-400: #7F756D;
+  --hx-color-gray-500: #7F756D;
+  --hx-color-gray-600: #574F47;
+  --hx-color-gray-700: #3E372F;
+  --hx-color-gray-800: #2C261F;
+  --hx-color-gray-900: #201B14;
+  --hx-color-neutral-50: #E8E1D0;
+  --hx-color-neutral-200: #C2B9A8;
+  --hx-color-neutral-300: #B3A999;
+  --hx-color-neutral-400: #7F756D;
+  --hx-color-neutral-500: #574F47;
+  --hx-color-neutral-600: #574F47;
+  --hx-color-neutral-700: #3E372F;
+  --hx-color-neutral-800: #2C261F;
+  --hx-color-neutral-900: #201B14;
+  --hx-color-slate-50: #E8E1D0;
+  --hx-color-slate-100: #E1D9C6;
+  --hx-color-slate-900: #201B14;
+}
+
+html.dark {
+  /* Raw palette (dark: warm graphite-stone) */
+  --hl-primary: #D48884;
+  --hl-on-primary: #1F1212;
+  --hl-primary-container: #8C3639;
+  --hl-secondary: #8FB896;
+  --hl-secondary-container: #243C29;
+  --hl-on-secondary-container: #CBE8CE;
+  --hl-surface: #141210;
+  --hl-surface-bright: #433E38;
+  --hl-surface-lowest: #11100E;
+  --hl-surface-low: #25221E;
+  --hl-surface-container: #2F2B26;
+  --hl-surface-high: #3A352F;
+  --hl-on-surface: #EAE5DC;
+  --hl-on-surface-variant: #ACA499;
+  --hl-outline: #70685F;
+  --hl-outline-variant: #464039;
+
+  /* Semantic roles (dark) */
+  --hl-bg-elevated: var(--hl-surface-low);
+  --hl-bg-recessed: var(--hl-surface-lowest);
+  --hl-bg-panel: var(--hl-surface-container);
+  --hl-bg-control: var(--hl-surface-container);
+  --hl-bg-control-hover: var(--hl-surface-high);
+  --hl-bg-nav: color-mix(in srgb, var(--hl-surface-low) 94%, transparent);
+  --hl-bg-sidebar-active: color-mix(in srgb, var(--hl-primary) 16%, transparent);
+  --hl-bg-table-stripe: color-mix(in srgb, var(--hl-surface-container) 50%, transparent);
+  --hl-bg-callout-warn: color-mix(in srgb, var(--hl-primary) 10%, var(--hl-surface-low));
+  --hl-mark-bg: rgba(212, 136, 132, 0.22);
+  --hl-shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --hl-shadow-dialog: 0 20px 50px rgba(0, 0, 0, 0.55);
+
+  /* Landing & diagram tuning (dark) */
+  --hl-hero-bg: #506973;
+  --hl-hero-brightness: 2.15;
+  --hl-wood-opacity: 0.055;
+  --hl-sdiag-stage-bg: var(--hl-surface);
+  --hl-sdiag-dot-mix: 45%;
+  --hl-sdiag-zone-mix: 55%;
+  --hl-sdiag-tint-primary: 18%;
+  --hl-sdiag-tint-secondary: 18%;
+  --hl-sdiag-pill-bg: var(--hl-surface-container);
+  --hl-sdiag-pill-num-bg: var(--hl-surface-high);
+
+  /* Hextra dark theme overrides */
+  --primary-hue: 3deg;
+  --primary-saturation: 46%;
+  --primary-lightness: 67%;
+  --hx-color-white: #EAE5DC;
+  --hx-color-dark: #141210;
+  --hx-color-gray-50: #EAE5DC;
+  --hx-color-gray-100: #EAE5DC;
+  --hx-color-gray-200: #D6CFC4;
+  --hx-color-gray-300: #C2B9AC;
+  --hx-color-gray-400: #ACA499;
+  --hx-color-gray-500: #8D857B;
+  --hx-color-gray-600: #70685F;
+  --hx-color-gray-700: #3D3832;
+  --hx-color-gray-800: #282521;
+  --hx-color-gray-900: #211F1C;
+  --hx-color-neutral-50: #EAE5DC;
+  --hx-color-neutral-200: #D6CFC4;
+  --hx-color-neutral-300: #C2B9AC;
+  --hx-color-neutral-400: #ACA499;
+  --hx-color-neutral-500: #8D857B;
+  --hx-color-neutral-600: #70685F;
+  --hx-color-neutral-700: #3D3832;
+  --hx-color-neutral-800: #3D3832;
+  --hx-color-neutral-900: #211F1C;
+  --hx-color-slate-50: #282521;
+  --hx-color-slate-100: #312D28;
+  --hx-color-slate-900: #EAE5DC;
+}

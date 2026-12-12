@@ -129,19 +129,19 @@ func (r *Registry) initInstruments(meter otelmetric.Meter) {
 }
 
 func (r *Registry) initSyncInstruments(meter otelmetric.Meter) {
-	r.httpRequests = mustCounter(meter, "snowy_http_requests_total", "Total number of HTTP requests handled by SnowyS3.")
-	r.httpDuration = mustHistogram(meter, "snowy_http_request_duration_seconds", "HTTP request latency in seconds.")
-	r.s3Operations = mustCounter(meter, "snowy_s3_operations_total", "Total number of S3 API operations processed.")
-	r.authOutcomes = mustCounter(meter, "snowy_auth_outcomes_total", "Total number of authentication and authorization outcomes.")
-	r.lifecycleRuns = mustCounter(meter, "snowy_lifecycle_runs_total", "Total number of bucket lifecycle evaluation runs.")
-	r.auditEvents = mustCounter(meter, "snowy_audit_events_total", "Total number of audit events recorded by SnowyS3.")
-	r.auditDropped = mustCounter(meter, "snowy_audit_dropped_total", "Total number of audit events dropped because all configured sinks failed.")
-	r.auditSinkErrors = mustCounter(meter, "snowy_audit_sink_errors_total", "Total number of audit sink write or reopen errors by bounded sink name.")
-	r.webhookDeliveries = mustCounter(meter, "snowy_webhook_deliveries_total", "Total number of outbound bucket event webhook deliveries by bounded status.")
-	r.webhookDropped = mustCounter(meter, "snowy_webhook_dropped_total", "Total number of bucket event notifications dropped because the in-memory delivery queue was full or closed.")
-	r.vectorQueries = mustCounter(meter, "snowy_vector_queries_total", "Total number of bucket vector similarity queries executed by bounded distance metric.")
-	r.vectorMutations = mustCounter(meter, "snowy_vector_mutations_total", "Total number of bucket vector index and item mutations by bounded operation.")
-	r.vectorCleanupDropped = mustCounter(meter, "snowy_vector_cleanup_dropped_total", "Total number of async vector object-deletion cleanup events dropped because the in-memory queue was full or closed.")
+	r.httpRequests = mustCounter(meter, "snowy_http_requests_total", catalogDescription("snowy_http_requests_total"))
+	r.httpDuration = mustHistogram(meter, "snowy_http_request_duration_seconds", catalogDescription("snowy_http_request_duration_seconds"))
+	r.s3Operations = mustCounter(meter, "snowy_s3_operations_total", catalogDescription("snowy_s3_operations_total"))
+	r.authOutcomes = mustCounter(meter, "snowy_auth_outcomes_total", catalogDescription("snowy_auth_outcomes_total"))
+	r.lifecycleRuns = mustCounter(meter, "snowy_lifecycle_runs_total", catalogDescription("snowy_lifecycle_runs_total"))
+	r.auditEvents = mustCounter(meter, "snowy_audit_events_total", catalogDescription("snowy_audit_events_total"))
+	r.auditDropped = mustCounter(meter, "snowy_audit_dropped_total", catalogDescription("snowy_audit_dropped_total"))
+	r.auditSinkErrors = mustCounter(meter, "snowy_audit_sink_errors_total", catalogDescription("snowy_audit_sink_errors_total"))
+	r.webhookDeliveries = mustCounter(meter, "snowy_webhook_deliveries_total", catalogDescription("snowy_webhook_deliveries_total"))
+	r.webhookDropped = mustCounter(meter, "snowy_webhook_dropped_total", catalogDescription("snowy_webhook_dropped_total"))
+	r.vectorQueries = mustCounter(meter, "snowy_vector_queries_total", catalogDescription("snowy_vector_queries_total"))
+	r.vectorMutations = mustCounter(meter, "snowy_vector_mutations_total", catalogDescription("snowy_vector_mutations_total"))
+	r.vectorCleanupDropped = mustCounter(meter, "snowy_vector_cleanup_dropped_total", catalogDescription("snowy_vector_cleanup_dropped_total"))
 
 	// Seed label-free scalar counters at 0 so Prometheus scrapes always expose them.
 	ctx := context.Background()
@@ -151,18 +151,18 @@ func (r *Registry) initSyncInstruments(meter otelmetric.Meter) {
 }
 
 func (r *Registry) initObservableInstruments(meter otelmetric.Meter) {
-	bucketBytes := mustObservableGauge(meter, "snowy_bucket_logical_bytes", "Logical bytes stored in each bucket including active staged multipart parts.")
-	bucketObjects := mustObservableGauge(meter, "snowy_bucket_objects", "Number of committed objects in each bucket.")
-	corruptedObjs := mustObservableGauge(meter, "snowy_integrity_corrupted_objects", "Current number of latest objects flagged as corrupted or referencing corrupted blobs.")
-	corruptedBlobs := mustObservableGauge(meter, "snowy_integrity_corrupted_blobs", "Current number of CAS blobs flagged as corrupted.")
-	unverifiableBlobs := mustObservableGauge(meter, "snowy_integrity_unverifiable_blobs", "Number of SSE-S3 CAS blobs whose DEK could not be unwrapped with configured master keys during the latest scrubber pass.")
-	scrubberLastRun := mustObservableGauge(meter, "snowy_scrubber_last_run_timestamp_seconds", "Unix timestamp in seconds of the last completed bit-rot scrubber run (0 if never run).")
-	webhookQueueDepth := mustObservableGauge(meter, "snowy_webhook_queue_depth", "Current number of bucket event notifications queued in memory awaiting delivery.")
-	vectorIndexes := mustObservableGauge(meter, "snowy_vector_indexes_total", "Current number of bucket vector indexes across persistent and ephemeral stores.")
-	vectorItems := mustObservableGauge(meter, "snowy_vector_items_total", "Current number of vector items stored across all bucket vector indexes.")
-	lifecycleExpObjs := mustObservableCounter(meter, "snowy_lifecycle_expired_objects_total", "Total number of current objects and expired delete markers expired by lifecycle rules per bucket.")
-	lifecycleExpVers := mustObservableCounter(meter, "snowy_lifecycle_expired_versions_total", "Total number of noncurrent object versions expired by lifecycle rules per bucket.")
-	lifecycleAborts := mustObservableCounter(meter, "snowy_lifecycle_aborted_multiparts_total", "Total number of incomplete multipart uploads aborted by lifecycle rules per bucket.")
+	bucketBytes := mustObservableGauge(meter, "snowy_bucket_logical_bytes", catalogDescription("snowy_bucket_logical_bytes"))
+	bucketObjects := mustObservableGauge(meter, "snowy_bucket_objects", catalogDescription("snowy_bucket_objects"))
+	corruptedObjs := mustObservableGauge(meter, "snowy_integrity_corrupted_objects", catalogDescription("snowy_integrity_corrupted_objects"))
+	corruptedBlobs := mustObservableGauge(meter, "snowy_integrity_corrupted_blobs", catalogDescription("snowy_integrity_corrupted_blobs"))
+	unverifiableBlobs := mustObservableGauge(meter, "snowy_integrity_unverifiable_blobs", catalogDescription("snowy_integrity_unverifiable_blobs"))
+	scrubberLastRun := mustObservableGauge(meter, "snowy_scrubber_last_run_timestamp_seconds", catalogDescription("snowy_scrubber_last_run_timestamp_seconds"))
+	webhookQueueDepth := mustObservableGauge(meter, "snowy_webhook_queue_depth", catalogDescription("snowy_webhook_queue_depth"))
+	vectorIndexes := mustObservableGauge(meter, "snowy_vector_indexes_total", catalogDescription("snowy_vector_indexes_total"))
+	vectorItems := mustObservableGauge(meter, "snowy_vector_items_total", catalogDescription("snowy_vector_items_total"))
+	lifecycleExpObjs := mustObservableCounter(meter, "snowy_lifecycle_expired_objects_total", catalogDescription("snowy_lifecycle_expired_objects_total"))
+	lifecycleExpVers := mustObservableCounter(meter, "snowy_lifecycle_expired_versions_total", catalogDescription("snowy_lifecycle_expired_versions_total"))
+	lifecycleAborts := mustObservableCounter(meter, "snowy_lifecycle_aborted_multiparts_total", catalogDescription("snowy_lifecycle_aborted_multiparts_total"))
 
 	_, err := meter.RegisterCallback(func(_ context.Context, obs otelmetric.Observer) error {
 		obs.ObserveInt64(corruptedObjs, r.corruptedObjects.Load())

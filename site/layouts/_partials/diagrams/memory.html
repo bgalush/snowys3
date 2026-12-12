@@ -1,0 +1,168 @@
+<svg class="hl-sdiag-svg" viewBox="0 0 760 284" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Diagram of in-memory CAS RAM pool, feature parity, and restart persistence behavior">
+  <!-- Column Zones -->
+  <text x="24" y="22" class="sd-zone-label">S3 &amp; Lifecycle</text>
+  <rect x="14" y="30" width="174" height="240" rx="5" class="sd-zone"/>
+  <text x="214" y="22" class="sd-zone-label">RAM Pool &amp; CAS Engine</text>
+  <rect x="204" y="30" width="314" height="240" rx="5" class="sd-zone"/>
+  <text x="544" y="22" class="sd-zone-label">SQLite on Disk</text>
+  <rect x="534" y="30" width="212" height="240" rx="5" class="sd-zone"/>
+
+  <!-- STEP 1: RAM-Backed Blobs -->
+  <g class="mem-s1-only">
+    <rect x="26" y="54" width="150" height="58" rx="4" class="sd-box-active"/>
+    <text x="36" y="75" class="sd-mono-primary">PUT cache/a.bin</text>
+    <text x="36" y="94" class="sd-mono-sm">64 MiB · RAM bucket</text>
+
+    <rect x="26" y="126" width="150" height="58" rx="4" class="sd-box-active"/>
+    <text x="36" y="147" class="sd-mono-primary">PUT tests/a.bin</text>
+    <text x="36" y="166" class="sd-mono-sm">64 MiB · same bytes</text>
+
+    <rect x="26" y="200" width="150" height="52" rx="4" class="sd-pill-ok"/>
+    <text x="36" y="221" class="sd-sans-ok">0 bytes on disk</text>
+    <text x="36" y="238" class="sd-mono-sm">Instant RAM I/O</text>
+
+    <rect x="216" y="46" width="290" height="208" rx="4" class="sd-box-active"/>
+    <text x="228" y="66" class="sd-sans-primary">Bounded RAM Pool</text>
+    <text x="494" y="66" text-anchor="end" class="sd-mono-sm">64 / 512 MiB</text>
+
+    <rect x="228" y="76" width="48" height="16" rx="2" class="sd-pill-primary"/>
+    <rect x="282" y="76" width="48" height="16" rx="2" class="sd-box-dashed"/>
+    <rect x="336" y="76" width="48" height="16" rx="2" class="sd-box-dashed"/>
+    <rect x="390" y="76" width="48" height="16" rx="2" class="sd-box-dashed"/>
+    <rect x="444" y="76" width="50" height="16" rx="2" class="sd-box-dashed"/>
+    <text x="228" y="106" class="sd-mono-sm">Cap: --memory-max-bytes (default 512 MiB)</text>
+
+    <rect x="228" y="120" width="108" height="28" rx="3" class="sd-box"/>
+    <text x="236" y="138" class="sd-mono-sm">cache/a.bin</text>
+    <rect x="228" y="156" width="108" height="28" rx="3" class="sd-box"/>
+    <text x="236" y="174" class="sd-mono-sm">tests/a.bin</text>
+
+    <path d="M336 134 H352 V152 H366 M336 170 H352 V152" class="sd-wire-ok"/>
+    <polygon points="365,148 372,152 365,156" class="sd-head-ok"/>
+
+    <rect x="374" y="122" width="120" height="62" rx="4" class="sd-box-ok"/>
+    <text x="384" y="142" class="sd-mono">blob[a94f…]</text>
+    <text x="384" y="158" class="sd-mono-sm">1× in RAM · 64 MiB</text>
+    <text x="384" y="173" class="sd-mono-ok">refs: 2</text>
+
+    <rect x="228" y="202" width="266" height="38" rx="3" class="sd-box-muted"/>
+    <text x="238" y="218" class="sd-mono-sm">Same CAS dedup &amp; manifest engine as disk</text>
+    <text x="238" y="232" class="sd-mono-sm">Zero-copy multipart &amp; CopyObject in RAM</text>
+
+    <rect x="546" y="46" width="188" height="208" rx="4" class="sd-box"/>
+    <text x="558" y="66" class="sd-sans">db/snowy.sqlite</text>
+    <text x="558" y="84" class="sd-mono-sm">Bucket definitions only:</text>
+    <rect x="558" y="96" width="164" height="32" rx="3" class="sd-box-muted"/>
+    <text x="568" y="116" class="sd-mono">cache (type=memory)</text>
+    <rect x="558" y="136" width="164" height="32" rx="3" class="sd-box-muted"/>
+    <text x="568" y="156" class="sd-mono">tests (type=memory)</text>
+    <rect x="558" y="186" width="164" height="54" rx="3" class="sd-box-dashed"/>
+    <text x="568" y="207" class="sd-mono-sm">0 object rows on disk</text>
+    <text x="568" y="224" class="sd-mono-sm">All bytes stay in RAM</text>
+
+    <path d="M176 83 H196 V134 H221" class="sd-wire-active"/>
+    <polygon points="220,129.5 228,134 220,138.5" class="sd-head-active"/>
+    <path d="M176 155 H196 V170 H221" class="sd-wire-active"/>
+    <polygon points="220,165.5 228,170 220,174.5" class="sd-head-active"/>
+  </g>
+
+  <!-- STEP 2: Full Feature Parity -->
+  <g class="mem-s2-only">
+    <rect x="26" y="64" width="150" height="148" rx="4" class="sd-box-active"/>
+    <text x="36" y="87" class="sd-sans-primary">Production S3 API</text>
+    <text x="36" y="108" class="sd-mono-sm">Test real workflows</text>
+    <text x="36" y="124" class="sd-mono-sm">in CI without disk I/O</text>
+    <rect x="36" y="140" width="130" height="24" rx="3" class="sd-box"/>
+    <text x="44" y="156" class="sd-mono-sm">Versioned PUT/DEL</text>
+    <rect x="36" y="172" width="130" height="24" rx="3" class="sd-box"/>
+    <text x="44" y="188" class="sd-mono-sm">WORM + SSE-S3</text>
+
+    <rect x="216" y="46" width="290" height="208" rx="4" class="sd-box-active"/>
+    <text x="228" y="66" class="sd-sans-primary">Full Feature Parity with CAS</text>
+
+    <rect x="228" y="80" width="128" height="46" rx="3" class="sd-box"/>
+    <text x="238" y="99" class="sd-sans">Versioning</text>
+    <text x="238" y="115" class="sd-mono-sm">v1, v2 &amp; markers</text>
+
+    <rect x="366" y="80" width="128" height="46" rx="3" class="sd-box"/>
+    <text x="376" y="99" class="sd-sans">Object Lock</text>
+    <text x="376" y="115" class="sd-mono-sm">Gov · Comp · Hold</text>
+
+    <rect x="228" y="136" width="128" height="46" rx="3" class="sd-box"/>
+    <text x="238" y="155" class="sd-sans">SSE-S3 / SSE-C</text>
+    <text x="238" y="171" class="sd-mono-sm">AES-256-GCM</text>
+
+    <rect x="366" y="136" width="128" height="46" rx="3" class="sd-box"/>
+    <text x="376" y="155" class="sd-sans">Checksums</text>
+    <text x="376" y="171" class="sd-mono-sm">CRC32C · SHA-256</text>
+
+    <rect x="228" y="192" width="128" height="46" rx="3" class="sd-box"/>
+    <text x="238" y="211" class="sd-sans">Tags &amp; Headers</text>
+    <text x="238" y="227" class="sd-mono-sm">Full S3 metadata</text>
+
+    <rect x="366" y="192" width="128" height="46" rx="3" class="sd-box"/>
+    <text x="376" y="211" class="sd-sans">Lifecycle</text>
+    <text x="376" y="227" class="sd-mono-sm">Auto-expiration</text>
+
+    <rect x="546" y="46" width="188" height="208" rx="4" class="sd-box-ok"/>
+    <text x="558" y="66" class="sd-sans">Bucket Policies Saved</text>
+    <text x="558" y="84" class="sd-mono-sm">Persisted in SQLite:</text>
+    <rect x="558" y="98" width="164" height="28" rx="3" class="sd-box"/>
+    <text x="568" y="116" class="sd-mono-sm">Versioning: Enabled</text>
+    <rect x="558" y="132" width="164" height="28" rx="3" class="sd-box"/>
+    <text x="568" y="150" class="sd-mono-sm">Object Lock: Active</text>
+    <rect x="558" y="166" width="164" height="28" rx="3" class="sd-box"/>
+    <text x="568" y="184" class="sd-mono-sm">Default SSE-S3</text>
+    <rect x="558" y="200" width="164" height="28" rx="3" class="sd-box"/>
+    <text x="568" y="218" class="sd-mono-sm">Tags &amp; lifecycle rules</text>
+
+    <path d="M176 138 H209" class="sd-wire-active"/>
+    <polygon points="208,133.5 216,138 208,142.5" class="sd-head-active"/>
+    <path d="M506 138 H539" class="sd-wire-ok"/>
+    <polygon points="538,133.5 546,138 538,142.5" class="sd-head-ok"/>
+  </g>
+
+  <!-- STEP 3: Restart Behavior -->
+  <g class="mem-s3-only">
+    <rect x="26" y="88" width="150" height="96" rx="4" class="sd-box-active"/>
+    <text x="36" y="112" class="sd-sans-primary">Server Restart</text>
+    <text x="36" y="132" class="sd-mono">snowy serve</text>
+    <text x="36" y="150" class="sd-mono-sm">or snowy restore</text>
+    <text x="36" y="170" class="sd-mono-sm">Process restarts cleanly</text>
+
+    <rect x="216" y="46" width="290" height="208" rx="4" class="sd-box-dashed"/>
+    <text x="228" y="66" class="sd-sans">RAM Pool Cleared</text>
+    <text x="494" y="66" text-anchor="end" class="sd-mono-sm">0 / 512 MiB</text>
+
+    <rect x="228" y="78" width="48" height="16" rx="2" class="sd-box-dashed"/>
+    <rect x="282" y="78" width="48" height="16" rx="2" class="sd-box-dashed"/>
+    <rect x="336" y="78" width="48" height="16" rx="2" class="sd-box-dashed"/>
+    <rect x="390" y="78" width="48" height="16" rx="2" class="sd-box-dashed"/>
+    <rect x="444" y="78" width="50" height="16" rx="2" class="sd-box-dashed"/>
+
+    <rect x="234" y="116" width="254" height="72" rx="4" class="sd-box-muted"/>
+    <text x="361" y="143" text-anchor="middle" class="sd-sans">Object bytes discarded</text>
+    <text x="361" y="162" text-anchor="middle" class="sd-mono-sm">0 objects · 0 B used</text>
+    <text x="361" y="178" text-anchor="middle" class="sd-mono-sm">Usage counters reset cleanly</text>
+
+    <rect x="234" y="202" width="254" height="36" rx="3" class="sd-pill-ok"/>
+    <text x="361" y="224" text-anchor="middle" class="sd-mono-ok">Buckets ready immediately on boot</text>
+
+    <rect x="546" y="46" width="188" height="208" rx="4" class="sd-box-ok"/>
+    <text x="558" y="66" class="sd-sans-ok">SQLite · Persisted</text>
+    <text x="558" y="84" class="sd-mono-sm">Reloaded at startup:</text>
+    <rect x="558" y="98" width="164" height="28" rx="3" class="sd-box"/>
+    <text x="568" y="116" class="sd-mono-ok">✓ cache &amp; tests buckets</text>
+    <rect x="558" y="132" width="164" height="28" rx="3" class="sd-box"/>
+    <text x="568" y="150" class="sd-mono-ok">✓ Versioning &amp; Lock</text>
+    <rect x="558" y="166" width="164" height="28" rx="3" class="sd-box"/>
+    <text x="568" y="184" class="sd-mono-ok">✓ Default encryption</text>
+    <rect x="558" y="200" width="164" height="28" rx="3" class="sd-box"/>
+    <text x="568" y="218" class="sd-mono-ok">✓ Tags &amp; lifecycle</text>
+
+    <path d="M176 136 H209" class="sd-wire-active"/>
+    <polygon points="208,131.5 216,136 208,140.5" class="sd-head-active"/>
+    <path d="M546 220 H513" class="sd-wire-ok"/>
+    <polygon points="514,215.5 506,220 514,224.5" class="sd-head-ok"/>
+  </g>
+</svg>

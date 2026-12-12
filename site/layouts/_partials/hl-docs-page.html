@@ -1,0 +1,31 @@
+{{- $docsJs := resources.Get "js/docs-chrome.js" | minify | fingerprint -}}
+<div class="hl-docs-shell hx:mx-auto hx:flex hextra-max-page-width">
+  {{ partial "sidebar.html" (dict "context" .) }}
+  {{ partial "toc.html" . }}
+  <article class="hl-docs-article hx:w-full hx:break-words hx:min-w-0">
+    {{ partial "hl-docs-subbar.html" . }}
+    <main id="content" class="hl-docs-main hx:w-full hx:min-w-0 hextra-max-content-width hx:mx-auto hx:px-6 hx:pt-4 hx:md:px-12">
+      <div class="hl-desktop-breadcrumb">
+        {{ partial "breadcrumb.html" (dict "page" . "enable" true) }}
+      </div>
+      <div class="content">
+        {{ if .Title }}
+          <div class="hx:flex hx:flex-col hx:sm:flex-row hx:items-start hx:sm:items-center hx:sm:justify-between hx:gap-4 hx:mb-4">
+            <h1 class="hx:mb-0">{{ .Title }}</h1>
+            {{ partial "components/page-context-menu" . }}
+          </div>
+        {{ end }}
+        {{ partial "custom/content-begin.html" . }}
+        {{ .Content }}
+        {{ partial "custom/content-end.html" . }}
+      </div>
+      {{ partial "components/last-updated.html" . }}
+      {{ partial "components/comments.html" . }}
+      {{ partial "custom/page-end.html" . }}
+    </main>
+    {{- if (site.Params.page.displayPagination | default true) -}}
+      {{- partial "components/pager.html" . -}}
+    {{- end -}}
+  </article>
+</div>
+<script defer src="{{ $docsJs.RelPermalink }}" integrity="{{ $docsJs.Data.Integrity }}"></script>

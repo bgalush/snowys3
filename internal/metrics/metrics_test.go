@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -465,4 +466,115 @@ func TestRegistryConcurrencyRace(t *testing.T) {
 
 	wg.Wait()
 	testutil.AssertValidPrometheus(t, renderPrometheus(t, reg), forbiddenPromLabels...)
+}
+
+func TestCatalogMatchesRegisteredMetrics(t *testing.T) {
+	t.Parallel()
+
+	reg := metrics.NewRegistry()
+	seedAllMetricFamilies(reg, time.Date(2026, 12, 6, 15, 30, 0, 0, time.UTC))
+	reg.SetScrubberUnverifiableBlobs(1)
+	reg.SetVectorStats(2, 10)
+
+	out := renderPrometheus(t, reg)
+	exportedTypes, exportedHelp, exportedLabels := parseSnowyPrometheusFamilies(out)
+
+	catalog := metrics.Catalog()
+	if len(catalog) == 0 {
+		t.Fatal("metrics.Catalog() returned empty slice")
+	}
+
+	seen := make(map[string]bool, len(catalog))
+	for _, entry := range catalog {
+		if seen[entry.Name] {
+			t.Errorf("duplicate metric %q in metrics.Catalog()", entry.Name)
+		}
+		seen[entry.Name] = true
+
+		gotType, ok := exportedTypes[entry.Name]
+		if !ok {
+			t.Errorf("catalog metric %q is not exported by NewRegistry()", entry.Name)
+			continue
+		}
+		if wantType := strings.ToLower(string(entry.Type)); gotType != wantType {
+			t.Errorf("metric %q type = %q, catalog has %q", entry.Name, gotType, entry.Type)
+		}
+		if gotHelp := exportedHelp[entry.Name]; gotHelp != entry.Description {
+			t.Errorf("metric %q HELP = %q, catalog Description = %q", entry.Name, gotHelp, entry.Description)
+		}
+		wantLabels := slices.Clone(entry.Labels)
+		slices.Sort(wantLabels)
+		gotLabels := exportedLabels[entry.Name]
+		if !slices.Equal(gotLabels, wantLabels) {
+			t.Errorf("metric %q labels = %v, catalog has %v", entry.Name, gotLabels, wantLabels)
+		}
+	}
+
+	for name := range exportedTypes {
+		if !seen[name] {
+			t.Errorf("registered metric %q is missing from metrics.Catalog()", name)
+		}
+	}
+}
+
+func parseSnowyPrometheusFamilies(text string) (types, help map[string]string, labels map[string][]string) {
+	types = make(map[string]string)
+	help = make(map[string]string)
+	labelSets := make(map[string]map[string]bool)
+
+	for line := range strings.SplitSeq(text, "\n") {
+		switch {
+		case strings.HasPrefix(line, "# TYPE snowy_"):
+			fields := strings.Fields(line)
+			if len(fields) >= 4 {
+				types[fields[2]] = fields[3]
+			}
+		case strings.HasPrefix(line, "# HELP snowy_"):
+			rest := strings.TrimPrefix(line, "# HELP ")
+			if name, desc, ok := strings.Cut(rest, " "); ok {
+				help[name] = desc
+			}
+		case strings.HasPrefix(line, "snowy_"):
+			recordSampleLabels(line, labelSets)
+		}
+	}
+
+	labels = make(map[string][]string, len(types))
+	for name := range types {
+		var keys []string
+		for k := range labelSets[name] {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		labels[name] = keys
+	}
+	return types, help, labels
+}
+
+func recordSampleLabels(line string, labelSets map[string]map[string]bool) {
+	braceIdx := strings.IndexByte(line, '{')
+	endIdx := strings.IndexByte(line, '}')
+	if braceIdx < 0 || endIdx <= braceIdx {
+		return
+	}
+	sampleName := line[:braceIdx]
+	familyName := sampleName
+	isHistogramBucket := false
+	for _, suffix := range []string{"_bucket", "_sum", "_count"} {
+		if trimmed, ok := strings.CutSuffix(sampleName, suffix); ok {
+			familyName = trimmed
+			isHistogramBucket = suffix == "_bucket"
+			break
+		}
+	}
+	if labelSets[familyName] == nil {
+		labelSets[familyName] = make(map[string]bool)
+	}
+	for pair := range strings.SplitSeq(line[braceIdx+1:endIdx], ",") {
+		k, _, ok := strings.Cut(pair, "=")
+		if !ok || k == "" || (isHistogramBucket && k == "le") {
+			continue
+		}
+		labelSets[familyName][k] = true
+	}
 }
